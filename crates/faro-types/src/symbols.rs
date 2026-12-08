@@ -17,7 +17,8 @@ pub const CLOSED_ATTRS: &[&str] = &[
     "test",
 ];
 
-pub const GLOBAL_RESERVED_NAMES: &[&str] = &["Some", "None", "Ok", "Err", "assert"];
+pub const GLOBAL_RESERVED_NAMES: &[&str] =
+    &["Some", "None", "Ok", "Err", "assert", "size_of", "align_of"];
 pub const CONTRACT_RESERVED_NAMES: &[&str] = &["old", "forall", "exists", "result", "err"];
 
 #[derive(Debug, Clone)]
@@ -223,6 +224,11 @@ impl SymbolTable {
         );
         let mut prelude_diags = Vec::new();
         table.collect_file("<prelude>", &parsed.file, &mut prelude_diags);
+        assert!(
+            prelude_diags.is_empty(),
+            "built-in prelude produced diagnostics: {:?}",
+            prelude_diags
+        );
         table.register_builtin_primitives();
         table
     }
@@ -449,12 +455,16 @@ impl SymbolTable {
             validate_attrs(&item.attrs, diags);
             match &item.kind {
                 ItemKind::Struct(s) => {
-                    if module_id != "<prelude>" && self.structs.contains_key(&s.name) {
-                        diags.push(Diagnostic::error(
-                            "E_DUPLICATE_DEF",
-                            s.span.clone(),
-                            format!("Duplicate struct definition `{}`.", s.name),
-                        ));
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(&s.name, &s.span, false, diags);
+                        check_generics_reserved(&s.generics, diags);
+                        if self.structs.contains_key(&s.name) {
+                            diags.push(Diagnostic::error(
+                                "E_DUPLICATE_DEF",
+                                s.span.clone(),
+                                format!("Duplicate struct definition `{}`.", s.name),
+                            ));
+                        }
                     }
                     let type_params = extract_type_params(&s.generics);
                     self.structs.insert(
@@ -472,12 +482,16 @@ impl SymbolTable {
                     );
                 }
                 ItemKind::Enum(e) => {
-                    if module_id != "<prelude>" && self.enums.contains_key(&e.name) {
-                        diags.push(Diagnostic::error(
-                            "E_DUPLICATE_DEF",
-                            e.span.clone(),
-                            format!("Duplicate enum definition `{}`.", e.name),
-                        ));
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(&e.name, &e.span, false, diags);
+                        check_generics_reserved(&e.generics, diags);
+                        if self.enums.contains_key(&e.name) {
+                            diags.push(Diagnostic::error(
+                                "E_DUPLICATE_DEF",
+                                e.span.clone(),
+                                format!("Duplicate enum definition `{}`.", e.name),
+                            ));
+                        }
                     }
                     self.enums.insert(
                         e.name.clone(),
@@ -492,6 +506,9 @@ impl SymbolTable {
                     );
                 }
                 ItemKind::Cap(c) => {
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(&c.name, &c.span, false, diags);
+                    }
                     self.caps.insert(
                         c.name.clone(),
                         CapInfo {
@@ -508,6 +525,10 @@ impl SymbolTable {
                     );
                 }
                 ItemKind::Trait(t) => {
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(&t.name, &t.span, false, diags);
+                        check_generics_reserved(&t.generics, diags);
+                    }
                     self.traits.insert(
                         t.name.clone(),
                         TraitInfo {
@@ -519,14 +540,17 @@ impl SymbolTable {
                     );
                 }
                 ItemKind::TypeAlias(ta) => {
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(&ta.name, &ta.span, false, diags);
+                        check_generics_reserved(&ta.generics, diags);
+                    }
                     let tps = extract_type_params(&ta.generics);
-                    let resolved = self.resolve_type_expr(&ta.ty, &tps, diags);
                     self.type_aliases.insert(
                         ta.name.clone(),
                         TypeAliasInfo {
                             name: ta.name.clone(),
                             type_params: tps,
-                            ty: resolved,
+                            ty: Ty::Error,
                             span: ta.span.clone(),
                         },
                     );
@@ -535,7 +559,18 @@ impl SymbolTable {
             }
         }
 
-        // Pass 2: populate fields, variants, signatures, impls, consts, statics, externs, inline mods
+        // Pass 2a: resolve type alias targets now that all nominal types are registered
+        for item in &file.items {
+            if let ItemKind::TypeAlias(ta) = &item.kind {
+                let tps = extract_type_params(&ta.generics);
+                let resolved = self.resolve_type_expr(&ta.ty, &tps, diags);
+                if let Some(info) = self.type_aliases.get_mut(&ta.name) {
+                    info.ty = resolved;
+                }
+            }
+        }
+
+        // Pass 2b: populate fields, variants, signatures, impls, consts, statics, externs, inline mods
         for item in &file.items {
             match &item.kind {
                 ItemKind::Struct(s) => {
@@ -573,15 +608,18 @@ impl SymbolTable {
                 }
                 ItemKind::Fn(f) => {
                     let is_test = item.attrs.iter().any(|a| a.name == "test");
-                    if !item.is_pub && f.sig.has_uses_clause && module_id != "<prelude>" {
-                        diags.push(Diagnostic::error(
-                            "E_PRIVATE_FN_USES",
-                            f.sig.span.clone(),
-                            format!(
-                                "Private function `{}` must omit `uses [...]`; capabilities are inferred per module.",
-                                f.sig.name
-                            ),
-                        ));
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(&f.sig.name, &f.sig.span, false, diags);
+                        if !item.is_pub && f.sig.has_uses_clause {
+                            diags.push(Diagnostic::error(
+                                "E_PRIVATE_FN_USES",
+                                f.sig.span.clone(),
+                                format!(
+                                    "Private function `{}` must omit `uses [...]`; capabilities are inferred per module.",
+                                    f.sig.name
+                                ),
+                            ));
+                        }
                     }
                     let info = self.build_fn_info(
                         module_id,
@@ -593,7 +631,7 @@ impl SymbolTable {
                         &[],
                         diags,
                     );
-                    if module_id != "<prelude>" && self.fns.contains_key(&info.name) {
+                    if !is_prelude(module_id) && self.fns.contains_key(&info.name) {
                         diags.push(Diagnostic::error(
                             "E_DUPLICATE_DEF",
                             info.span.clone(),
@@ -650,12 +688,29 @@ impl SymbolTable {
                     }
                 }
                 ItemKind::Impl(imp) => {
+                    if !is_prelude(module_id) {
+                        check_generics_reserved(&imp.generics, diags);
+                    }
                     let impl_tps = extract_type_params(&imp.generics);
                     let self_ty_ast = imp.for_type.as_ref().unwrap_or(&imp.target_or_trait);
                     let self_ty = self.resolve_type_expr(self_ty_ast, &impl_tps, diags);
                     let recv_name = type_head_name(&self_ty);
                     for m in &imp.methods {
                         validate_attrs(&m.attrs, diags);
+                        if imp.for_type.is_none()
+                            && !m.is_pub
+                            && m.func.sig.has_uses_clause
+                            && !is_prelude(module_id)
+                        {
+                            diags.push(Diagnostic::error(
+                                "E_PRIVATE_FN_USES",
+                                m.func.sig.span.clone(),
+                                format!(
+                                    "Private function `{}` must omit `uses [...]`; capabilities are inferred per module.",
+                                    m.func.sig.name
+                                ),
+                            ));
+                        }
                         let minfo = self.build_fn_info(
                             module_id,
                             m.is_pub,
@@ -673,6 +728,9 @@ impl SymbolTable {
                     }
                 }
                 ItemKind::Const(c) => {
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(&c.name, &c.span, false, diags);
+                    }
                     let ty = self.resolve_type_expr(&c.ty, &[], diags);
                     self.consts.insert(
                         c.name.clone(),
@@ -684,6 +742,9 @@ impl SymbolTable {
                     );
                 }
                 ItemKind::Static(s) => {
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(&s.name, &s.span, false, diags);
+                    }
                     let ty = self.resolve_type_expr(&s.ty, &[], diags);
                     self.statics.insert(
                         s.name.clone(),
@@ -712,10 +773,25 @@ impl SymbolTable {
                 }
                 ItemKind::Mod(m) => {
                     if let Some(items) = &m.items {
+                        let mod_id = format!("{module_id}::{}", m.name);
                         for sub in items {
+                            validate_attrs(&sub.attrs, diags);
                             if let ItemKind::Fn(f) = &sub.kind {
+                                if !is_prelude(&mod_id) {
+                                    check_reserved_shadow(&f.sig.name, &f.sig.span, false, diags);
+                                    if !sub.is_pub && f.sig.has_uses_clause {
+                                        diags.push(Diagnostic::error(
+                                            "E_PRIVATE_FN_USES",
+                                            f.sig.span.clone(),
+                                            format!(
+                                                "Private function `{}` must omit `uses [...]`; capabilities are inferred per module.",
+                                                f.sig.name
+                                            ),
+                                        ));
+                                    }
+                                }
                                 let finfo = self.build_fn_info(
-                                    &format!("{module_id}::{}", m.name),
+                                    &mod_id,
                                     sub.is_pub,
                                     false,
                                     false,
@@ -751,8 +827,18 @@ impl SymbolTable {
         let mut cap_params = Vec::new();
         for gp in &sig.generics {
             match gp {
-                GenericParam::Type { name, .. } => type_params.push(name.clone()),
-                GenericParam::Cap { name, .. } => cap_params.push(name.clone()),
+                GenericParam::Type { name, span, .. } => {
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(name, span, false, diags);
+                    }
+                    type_params.push(name.clone());
+                }
+                GenericParam::Cap { name, span } => {
+                    if !is_prelude(module_id) {
+                        check_reserved_shadow(name, span, false, diags);
+                    }
+                    cap_params.push(name.clone());
+                }
             }
         }
 
@@ -773,7 +859,7 @@ impl SymbolTable {
                     ty,
                     span,
                 } => {
-                    if module_id != "<prelude>" {
+                    if !is_prelude(module_id) {
                         check_reserved_shadow(name, span, false, diags);
                     }
                     let resolved = self.resolve_type_expr(ty, &type_params, diags);
@@ -956,6 +1042,20 @@ impl SymbolTable {
     }
 }
 
+fn is_prelude(module_id: &str) -> bool {
+    module_id == "<prelude>" || module_id.starts_with("<prelude>::")
+}
+
+fn check_generics_reserved(generics: &[GenericParam], diags: &mut Vec<Diagnostic>) {
+    for gp in generics {
+        match gp {
+            GenericParam::Type { name, span, .. } | GenericParam::Cap { name, span } => {
+                check_reserved_shadow(name, span, false, diags);
+            }
+        }
+    }
+}
+
 fn extract_type_params(generics: &[GenericParam]) -> Vec<String> {
     generics
         .iter()
@@ -1027,5 +1127,124 @@ mod tests {
             table.expand_cap_alias("Backend"),
             vec!["Alloc", "Async", "Db"]
         );
+    }
+
+    #[test]
+    fn rejects_size_of_align_of_and_item_or_generic_reserved_shadowing() {
+        let src = "\
+pub fn size_of() {}
+pub fn ok_name<align_of>() {}
+pub struct Ok {}
+pub const Err: u64 = 1
+pub static assert: bool = true
+pub type None = u64
+mod m {
+    pub fn Some() {}
+}
+";
+        let parsed = parse_file("r.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        table.collect_file("r.faro", &parsed.file, &mut diags);
+        let shadow_count = diags
+            .iter()
+            .filter(|d| d.code == "E_RESERVED_NAME_SHADOWED")
+            .count();
+        assert_eq!(shadow_count, 7, "{diags:?}");
+    }
+
+    #[test]
+    fn resolves_forward_referencing_type_alias() {
+        let src = "\
+pub type MyAlias = LaterStruct
+pub struct LaterStruct {
+    pub x: u64,
+}
+pub fn takes_alias(v: MyAlias) -> MyAlias {
+    return v
+}
+";
+        let parsed = parse_file("alias.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        table.collect_file("alias.faro", &parsed.file, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        let alias = table
+            .type_aliases
+            .get("MyAlias")
+            .expect("MyAlias registered");
+        assert_eq!(
+            alias.ty,
+            Ty::Named {
+                name: "LaterStruct".into(),
+                args: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn checks_private_fn_uses_and_attrs_in_impl_and_mod_while_allowing_cap_impl() {
+        let src = "\
+pub cap Db {
+    fn op(self) uses [Alloc]
+}
+pub struct PgPool {}
+impl PgPool {
+    @bogus_impl_attr
+    fn bad_priv(self) uses [Alloc] {}
+    pub fn good_pub(self) uses [Alloc] {}
+}
+impl Db for PgPool {
+    fn op(self) uses [Alloc] {}
+}
+mod sub {
+    @bogus_mod_attr
+    fn bad_mod_priv() uses [Alloc] {}
+    pub fn good_mod_pub() uses [Alloc] {}
+}
+";
+        let parsed = parse_file("im.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        table.collect_file("im.faro", &parsed.file, &mut diags);
+        let priv_uses: Vec<&Diagnostic> = diags
+            .iter()
+            .filter(|d| d.code == "E_PRIVATE_FN_USES")
+            .collect();
+        assert_eq!(priv_uses.len(), 2, "{diags:?}");
+        let unknown_attrs: Vec<&Diagnostic> = diags
+            .iter()
+            .filter(|d| d.code == "E_UNKNOWN_ATTR")
+            .collect();
+        assert_eq!(unknown_attrs.len(), 2, "{diags:?}");
+    }
+
+    #[test]
+    fn rejects_non_enum_error_set_and_duplicate_defs() {
+        let src = "\
+pub struct NotAnEnum {}
+pub fn f() -> u64 ! NotAnEnum { return 0 }
+pub struct DupS {}
+pub struct DupS {}
+pub enum DupE { A }
+pub enum DupE { B }
+pub fn dup_f() {}
+pub fn dup_f() {}
+";
+        let parsed = parse_file("d.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        table.collect_file("d.faro", &parsed.file, &mut diags);
+        let err_not_enum = diags
+            .iter()
+            .filter(|d| d.code == "E_ERROR_NOT_ENUM")
+            .count();
+        let dup_defs = diags.iter().filter(|d| d.code == "E_DUPLICATE_DEF").count();
+        assert_eq!(err_not_enum, 1, "{diags:?}");
+        assert_eq!(dup_defs, 3, "{diags:?}");
     }
 }
