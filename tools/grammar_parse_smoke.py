@@ -63,7 +63,7 @@ class ParseError(Exception):
     pass
 
 
-def _raw_tokenize(source: str) -> list[Token]:
+def _raw_tokenize(source: str, filename: str = "<input>") -> list[Token]:
     tokens: list[Token] = []
     i = 0
     n = len(source)
@@ -88,6 +88,7 @@ def _raw_tokenize(source: str) -> list[Token]:
                 col += 1
             continue
         if source.startswith("/*", i):
+            start_line, start_col = line, col
             depth = 1
             i += 2
             col += 2
@@ -108,7 +109,7 @@ def _raw_tokenize(source: str) -> list[Token]:
                     i += 1
                     col += 1
             if depth != 0:
-                raise ParseError(f"Unterminated block comment at {line}:{col}")
+                raise ParseError(f"{filename}:{start_line}:{start_col}: Unterminated block comment")
             continue
 
         if ch == ";":
@@ -120,7 +121,7 @@ def _raw_tokenize(source: str) -> list[Token]:
         if ch == '"':
             m = _STR_RE.match(source, i)
             if not m:
-                raise ParseError(f"Unterminated string literal at {line}:{col}")
+                raise ParseError(f"{filename}:{line}:{col}: Unterminated string literal")
             lex = m.group()
             tokens.append(Token("STRING_LIT", lex, line, col))
             i = m.end()
@@ -130,7 +131,7 @@ def _raw_tokenize(source: str) -> list[Token]:
         if ch == "'":
             m = _CHAR_RE.match(source, i)
             if not m:
-                raise ParseError(f"Invalid char literal or Rust lifetime at {line}:{col}")
+                raise ParseError(f"{filename}:{line}:{col}: Invalid char literal or Rust lifetime")
             lex = m.group()
             tokens.append(Token("CHAR_LIT", lex, line, col))
             i = m.end()
@@ -183,14 +184,14 @@ def _raw_tokenize(source: str) -> list[Token]:
             col += 1
             continue
 
-        raise ParseError(f"Unexpected character {ch!r} at {line}:{col}")
+        raise ParseError(f"{filename}:{line}:{col}: Unexpected character {ch!r}")
 
     tokens.append(Token(ll1_check.EOF, "", line, col))
     return tokens
 
 
-def tokenize(source: str) -> list[Token]:
-    raw = _raw_tokenize(source)
+def tokenize(source: str, filename: str = "<input>") -> list[Token]:
+    raw = _raw_tokenize(source, filename)
     out: list[Token] = []
     delim_stack: list[str] = []
     matching = {"')'": "'('", "']'": "'['", "'}'": "'{'"}
@@ -234,7 +235,7 @@ class LL1SmokeParser:
             raise ValueError(f"Grammar {grammar_path} has LL(1) conflicts: {conflicts}")
 
     def parse(self, source: str, filename: str = "<input>") -> None:
-        tokens = tokenize(source)
+        tokens = tokenize(source, filename)
         stack: list[str] = [ll1_check.EOF, self.grammar.start]
         pos = 0
 

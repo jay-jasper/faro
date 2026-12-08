@@ -1,3 +1,5 @@
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
@@ -50,6 +52,42 @@ class TestGrammarSmoke(unittest.TestCase):
             with self.subTest(file=path.name):
                 with self.assertRaises(smoke.ParseError):
                     self.parser.parse(path.read_text(encoding="utf-8"), str(path))
+
+    def test_lexical_errors_include_filename_and_position(self):
+        cases = [
+            ("unexpected.faro", "fn f() { let x = $ }\n", "unexpected.faro:1:18:"),
+            ("unterm_str.faro", 'fn f() { let s = "abc\n}\n', "unterm_str.faro:1:18:"),
+            ("lifetime.faro", "fn f(x: 'a) {}\n", "lifetime.faro:1:9:"),
+            (
+                "unterm_comment.faro",
+                "fn f() {}\n  /* outer\n  /* inner */\nstill open",
+                "unterm_comment.faro:2:3:",
+            ),
+        ]
+        for filename, src, expected_prefix in cases:
+            with self.subTest(filename=filename):
+                with self.assertRaises(smoke.ParseError) as ctx:
+                    self.parser.parse(src, filename)
+                self.assertIn(expected_prefix, str(ctx.exception))
+
+    def test_nested_block_comments_succeed(self):
+        src = "/* outer /* inner */ still comment */\npub fn f() -> u64 { return 1 }\n"
+        self.parser.parse(src, "nested_comment.faro")
+
+    def test_cli_main_exit_codes(self):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc_ok = smoke.main([str(VALID_DIR / "01_ledger_contract.faro")])
+        self.assertEqual(rc_ok, 0)
+        self.assertIn("OK", out.getvalue())
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc_fail = smoke.main([str(INVALID_DIR / "01_rust_ref_borrow.faro")])
+        self.assertEqual(rc_fail, 1)
+        self.assertIn("FAIL", err.getvalue())
 
 
 if __name__ == "__main__":
