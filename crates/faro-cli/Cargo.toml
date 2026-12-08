@@ -1,0 +1,12 @@
+[package]
+name = "faro-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "faro"
+path = "src/main.rs"
+
+[dependencies]
+faro-diag = { path = "../faro-diag" }
+faro-syntax = { path = "../faro-syntax" }

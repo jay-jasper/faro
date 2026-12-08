@@ -1,0 +1,152 @@
+use faro_diag::{CheckReport, Diagnostic};
+use faro_syntax::parse_file_with_verified_patches;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
+
+fn print_usage() {
+    eprintln!(
+        "Usage:\n  faro check [--json] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help"
+    );
+}
+
+fn collect_faro_paths(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !input.exists() {
+        return Err(format!("Path does not exist: {}", input.display()));
+    }
+    if input.is_file() {
+        out.push(input.to_path_buf());
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(input)
+        .map_err(|e| format!("Failed to read directory {}: {e}", input.display()))?
+        .map(|res| res.map(|e| e.path()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("Failed to iterate {}: {e}", input.display()))?;
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_faro_paths(&path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("faro") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn run_check(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    for arg in args {
+        if arg == "--json" {
+            json_mode = true;
+        } else if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro check`: {arg}");
+            print_usage();
+            return ExitCode::from(2);
+        } else {
+            inputs.push(PathBuf::from(arg));
+        }
+    }
+    if inputs.is_empty() {
+        eprintln!("`faro check` requires at least one file or directory.");
+        print_usage();
+        return ExitCode::from(2);
+    }
+
+    let mut files = Vec::new();
+    for input in &inputs {
+        if let Err(err) = collect_faro_paths(input, &mut files) {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    }
+    if files.is_empty() {
+        eprintln!("error: no `.faro` files found in specified path(s).");
+        return ExitCode::from(2);
+    }
+
+    let start = Instant::now();
+    let mut all_diags: Vec<Diagnostic> = Vec::new();
+    for path in &files {
+        let source = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        };
+        let display_name = path.to_string_lossy().to_string();
+        let res = parse_file_with_verified_patches(&display_name, &source);
+        all_diags.extend(res.diagnostics);
+    }
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let ok = all_diags.is_empty();
+
+    if json_mode {
+        let report = CheckReport {
+            ok,
+            elapsed_ms,
+            diagnostics: all_diags,
+        };
+        println!("{}", report.to_json());
+    } else if ok {
+        println!("OK: checked {} file(s) in {elapsed_ms}ms", files.len());
+    } else {
+        for d in &all_diags {
+            eprintln!(
+                "{} [{}] {}:{}-{}: {}",
+                d.severity.as_str(),
+                d.code,
+                d.span.file,
+                d.span.start,
+                d.span.end,
+                d.message
+            );
+        }
+    }
+
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_usage();
+        return ExitCode::from(2);
+    };
+
+    match cmd {
+        "check" => run_check(&args[1..]),
+        "spec" => {
+            if args.get(1).map(String::as_str) == Some("--ai") && args.len() == 2 {
+                print!("{AI_PRIMER}");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("Usage: faro spec --ai");
+                ExitCode::from(2)
+            }
+        }
+        "--version" | "-V" => {
+            println!("faro 0.1.0 (spec v0.2)");
+            ExitCode::SUCCESS
+        }
+        "--help" | "-h" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
