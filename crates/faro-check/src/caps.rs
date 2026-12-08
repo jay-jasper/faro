@@ -52,12 +52,12 @@ pub fn analyze_capabilities(units: &[(&str, &File)], typed: &TypeCheckOutput) ->
         diagnostics: Vec::new(),
     };
 
-    // Pass 1: collect all private functions and run least fixed-point inference per module
+    // Pass 1: collect all private functions/methods/mod-fns and run least fixed-point inference per module
     analyzer.infer_all_private_uses(units);
 
-    // Pass 2: validate statics, entry roots, pub fns, private fns (unsafe/with/async), and impl methods
+    // Pass 2: validate statics, entry roots, pub fns, private fns (unsafe/with/async), mods, and impl methods
     for &(module_id, file) in units {
-        analyzer.check_file(module_id, file);
+        analyzer.check_items(module_id, &file.items);
     }
 
     CapAnalysis {
@@ -74,17 +74,33 @@ struct CapAnalyzer<'a> {
     diagnostics: Vec<Diagnostic>,
 }
 
+struct PrivTarget<'a> {
+    module_id: String,
+    key_name: String,
+    is_bare_metal_entry: bool,
+    decl: &'a FnDecl,
+}
+
+enum CalleeResolved<'a> {
+    Fn {
+        info: &'a FnInfo,
+        priv_key: Option<(String, String)>,
+    },
+}
+
 #[derive(Clone)]
 struct CheckCtx {
     module_id: String,
     fn_name: String,
     fn_sig_span: Span,
     is_pub: bool,
+    is_bare_metal_entry: bool,
     has_uses_clause: bool,
     declared_caps: BTreeSet<String>,
     cap_params: BTreeSet<String>,
     with_caps: BTreeSet<String>,
     in_unsafe: bool,
+    ret_fn_uses: Option<BTreeSet<String>>,
 }
 
 impl CheckCtx {
@@ -92,7 +108,7 @@ impl CheckCtx {
         if self.declared_caps.contains(cap) || self.cap_params.contains(cap) {
             return true;
         }
-        // Structural caps cannot be encapsulated by `with` (except `Alloc` explicitly bound via `with { Alloc: ... }`)
+        // Structural caps cannot be encapsulated by `with` (except `Alloc` explicitly bound in bare-metal entries)
         if cap == "Async" {
             return false;
         }
@@ -128,32 +144,111 @@ impl<'a> CapAnalyzer<'a> {
         out
     }
 
-    fn infer_all_private_uses(&mut self, units: &[(&str, &File)]) {
-        let mut priv_fns: Vec<(String, String, &FnDecl)> = Vec::new();
-        for &(module_id, file) in units {
-            for item in &file.items {
-                if let ItemKind::Fn(f) = &item.kind {
+    fn type_expr_fn_uses(&self, ty: &TypeExpr) -> Option<BTreeSet<String>> {
+        match ty {
+            TypeExpr::Fn { uses, .. } => {
+                let names: Vec<String> = uses.iter().map(|p| p.segments.join(".")).collect();
+                Some(self.expand_uses(&names))
+            }
+            TypeExpr::Named { path, .. } => {
+                let name = path.segments.join(".");
+                if let Some(alias) = self.symbols().type_aliases.get(&name) {
+                    if let Ty::Fn { uses, .. } = &alias.ty {
+                        return Some(self.expand_uses(uses));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_priv_targets<'b>(
+        &mut self,
+        module_id: &str,
+        items: &'b [Item],
+        out: &mut Vec<PrivTarget<'b>>,
+    ) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(f) => {
                     if !item.is_pub {
                         let is_test = item.attrs.iter().any(|a| a.name == "test");
                         if !is_test {
+                            let is_bare_metal_entry = item.attrs.iter().any(|a| {
+                                matches!(a.name.as_str(), "export" | "interrupt" | "panic_handler")
+                            });
                             let key = (module_id.to_string(), f.sig.name.clone());
-                            self.inferred_private_uses
-                                .insert(key.clone(), BTreeSet::new());
-                            priv_fns.push((module_id.to_string(), f.sig.name.clone(), f));
+                            self.inferred_private_uses.insert(key, BTreeSet::new());
+                            out.push(PrivTarget {
+                                module_id: module_id.to_string(),
+                                key_name: f.sig.name.clone(),
+                                is_bare_metal_entry,
+                                decl: f,
+                            });
                         }
                     }
                 }
+                ItemKind::Impl(imp) => {
+                    if imp.for_type.is_none() {
+                        let recv_name = match &imp.target_or_trait {
+                            TypeExpr::Named { path, .. } => path.segments.join("."),
+                            _ => String::new(),
+                        };
+                        for m in &imp.methods {
+                            if !m.is_pub {
+                                let key_name = format!("{recv_name}.{}", m.func.sig.name);
+                                let key = (module_id.to_string(), key_name.clone());
+                                self.inferred_private_uses.insert(key, BTreeSet::new());
+                                out.push(PrivTarget {
+                                    module_id: module_id.to_string(),
+                                    key_name,
+                                    is_bare_metal_entry: false,
+                                    decl: &m.func,
+                                });
+                            }
+                        }
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(sub_items) = &m.items {
+                        let sub_mod_id = format!("{module_id}::{}", m.name);
+                        self.collect_priv_targets(&sub_mod_id, sub_items, out);
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+
+    fn infer_all_private_uses(&mut self, units: &[(&str, &File)]) {
+        let mut priv_targets: Vec<PrivTarget<'_>> = Vec::new();
+        for &(module_id, file) in units {
+            self.collect_priv_targets(module_id, &file.items, &mut priv_targets);
         }
 
         // Least fixed-point iteration
         loop {
             let mut changed = false;
-            for (module_id, name, decl) in &priv_fns {
+            for target in &priv_targets {
                 let mut needed = BTreeSet::new();
                 let provided = BTreeSet::new();
-                self.collect_block_caps(module_id, &decl.body, &provided, &mut needed);
-                let key = (module_id.clone(), name.clone());
+                let ret_fn_uses = target
+                    .decl
+                    .sig
+                    .ret
+                    .as_ref()
+                    .and_then(|r| self.type_expr_fn_uses(&r.ty));
+                self.collect_block_caps(
+                    &target.module_id,
+                    &target.decl.body,
+                    target.is_bare_metal_entry,
+                    ret_fn_uses.as_ref(),
+                    true,
+                    &provided,
+                    &mut needed,
+                );
+                let key = (target.module_id.clone(), target.key_name.clone());
                 let entry = self.inferred_private_uses.entry(key).or_default();
                 let before = entry.len();
                 entry.extend(needed);
@@ -171,44 +266,145 @@ impl<'a> CapAnalyzer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_block_caps(
         &self,
         module_id: &str,
         block: &Block,
+        is_bare_metal_entry: bool,
+        ret_fn_uses: Option<&BTreeSet<String>>,
+        is_fn_tail_block: bool,
         provided: &BTreeSet<String>,
         out: &mut BTreeSet<String>,
     ) {
-        for stmt in &block.stmts {
-            self.collect_stmt_caps(module_id, stmt, provided, out);
+        let len = block.stmts.len();
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let tail_fn_uses = if is_fn_tail_block && i + 1 == len {
+                ret_fn_uses
+            } else {
+                None
+            };
+            self.collect_stmt_caps(
+                module_id,
+                stmt,
+                is_bare_metal_entry,
+                ret_fn_uses,
+                tail_fn_uses,
+                provided,
+                out,
+            );
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_stmt_caps(
         &self,
         module_id: &str,
         stmt: &Stmt,
+        is_bare_metal_entry: bool,
+        ret_fn_uses: Option<&BTreeSet<String>>,
+        tail_fn_uses: Option<&BTreeSet<String>>,
         provided: &BTreeSet<String>,
         out: &mut BTreeSet<String>,
     ) {
         match &stmt.kind {
-            StmtKind::Let { value, .. } | StmtKind::Fail(value) | StmtKind::Expr(value) => {
-                self.collect_expr_caps(module_id, value, provided, out);
+            StmtKind::Let { ty, value, .. } => {
+                let expected = ty.as_ref().and_then(|t| self.type_expr_fn_uses(t));
+                self.collect_expr_caps(
+                    module_id,
+                    value,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    expected.as_ref(),
+                    provided,
+                    out,
+                );
             }
-            StmtKind::Return(Some(e)) => self.collect_expr_caps(module_id, e, provided, out),
+            StmtKind::Fail(value) => {
+                self.collect_expr_caps(
+                    module_id,
+                    value,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
+            }
+            StmtKind::Expr(value) => {
+                self.collect_expr_caps(
+                    module_id,
+                    value,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    tail_fn_uses,
+                    provided,
+                    out,
+                );
+            }
+            StmtKind::Return(Some(e)) => self.collect_expr_caps(
+                module_id,
+                e,
+                is_bare_metal_entry,
+                ret_fn_uses,
+                ret_fn_uses,
+                provided,
+                out,
+            ),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::While { cond, body, .. } => {
-                self.collect_expr_caps(module_id, cond, provided, out);
-                self.collect_block_caps(module_id, body, provided, out);
+                self.collect_expr_caps(
+                    module_id,
+                    cond,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
+                self.collect_block_caps(
+                    module_id,
+                    body,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    false,
+                    provided,
+                    out,
+                );
             }
             StmtKind::For { iter, body, .. } => {
-                self.collect_expr_caps(module_id, iter, provided, out);
-                self.collect_block_caps(module_id, body, provided, out);
+                self.collect_expr_caps(
+                    module_id,
+                    iter,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
+                self.collect_block_caps(
+                    module_id,
+                    body,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    false,
+                    provided,
+                    out,
+                );
             }
             StmtKind::With { bindings, body } => {
                 let mut inner_provided = provided.clone();
                 for b in bindings {
-                    self.collect_expr_caps(module_id, &b.value, provided, out);
-                    if b.cap_name != "Async" {
+                    self.collect_expr_caps(
+                        module_id,
+                        &b.value,
+                        is_bare_metal_entry,
+                        ret_fn_uses,
+                        None,
+                        provided,
+                        out,
+                    );
+                    if b.cap_name != "Async" && (b.cap_name != "Alloc" || is_bare_metal_entry) {
                         inner_provided.insert(b.cap_name.clone());
                     }
                     for req in self.impl_required_caps(&b.cap_name, &b.value) {
@@ -217,11 +413,35 @@ impl<'a> CapAnalyzer<'a> {
                         }
                     }
                 }
-                self.collect_block_caps(module_id, body, &inner_provided, out);
+                self.collect_block_caps(
+                    module_id,
+                    body,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    tail_fn_uses.is_some(),
+                    &inner_provided,
+                    out,
+                );
             }
             StmtKind::Assign { target, value } => {
-                self.collect_expr_caps(module_id, target, provided, out);
-                self.collect_expr_caps(module_id, value, provided, out);
+                self.collect_expr_caps(
+                    module_id,
+                    target,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
+                self.collect_expr_caps(
+                    module_id,
+                    value,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
             }
         }
     }
@@ -232,10 +452,14 @@ impl<'a> CapAnalyzer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_expr_caps(
         &self,
         module_id: &str,
         expr: &Expr,
+        is_bare_metal_entry: bool,
+        ret_fn_uses: Option<&BTreeSet<String>>,
+        expected_fn_uses: Option<&BTreeSet<String>>,
         provided: &BTreeSet<String>,
         out: &mut BTreeSet<String>,
     ) {
@@ -250,22 +474,48 @@ impl<'a> CapAnalyzer<'a> {
                 }
             }
             ExprKind::Call { callee, args } => {
-                for a in args {
-                    self.collect_expr_caps(module_id, &a.value, provided, out);
+                let param_fn_uses = self.call_param_fn_uses(module_id, callee);
+                for (i, a) in args.iter().enumerate() {
+                    let arg_expected = param_fn_uses.get(i).and_then(|o| o.as_ref());
+                    self.collect_expr_caps(
+                        module_id,
+                        &a.value,
+                        is_bare_metal_entry,
+                        ret_fn_uses,
+                        arg_expected,
+                        provided,
+                        out,
+                    );
                 }
                 for cap in self.call_required_caps(module_id, callee, args) {
                     Self::record_cap(provided, out, &cap);
                 }
                 if let ExprKind::Field { base, .. } = &callee.kind {
                     if !self.is_static_namespace_base(base) {
-                        self.collect_expr_caps(module_id, base, provided, out);
+                        self.collect_expr_caps(
+                            module_id,
+                            base,
+                            is_bare_metal_entry,
+                            ret_fn_uses,
+                            None,
+                            provided,
+                            out,
+                        );
                     }
                 }
             }
             ExprKind::Unary { expr: e, .. }
             | ExprKind::Field { base: e, .. }
             | ExprKind::Await(e)
-            | ExprKind::Try(e) => self.collect_expr_caps(module_id, e, provided, out),
+            | ExprKind::Try(e) => self.collect_expr_caps(
+                module_id,
+                e,
+                is_bare_metal_entry,
+                ret_fn_uses,
+                None,
+                provided,
+                out,
+            ),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Index {
                 base: lhs,
@@ -275,45 +525,156 @@ impl<'a> CapAnalyzer<'a> {
                 elem: lhs,
                 count: rhs,
             } => {
-                self.collect_expr_caps(module_id, lhs, provided, out);
-                self.collect_expr_caps(module_id, rhs, provided, out);
+                self.collect_expr_caps(
+                    module_id,
+                    lhs,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
+                self.collect_expr_caps(
+                    module_id,
+                    rhs,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
             }
             ExprKind::Tuple(es) | ExprKind::Array(es) => {
                 for e in es {
-                    self.collect_expr_caps(module_id, e, provided, out);
+                    self.collect_expr_caps(
+                        module_id,
+                        e,
+                        is_bare_metal_entry,
+                        ret_fn_uses,
+                        None,
+                        provided,
+                        out,
+                    );
                 }
             }
             ExprKind::Closure { body, .. } => {
-                // Non-escaping closure body executes in enclosing context; escaping closure caps resolve at call site
-                self.collect_expr_caps(module_id, body, provided, out);
+                let mut closure_caps = BTreeSet::new();
+                if let Some(Ty::Fn { uses, .. }) = self.expr_ty(&expr.span) {
+                    closure_caps.extend(self.expand_uses(uses));
+                }
+                if let Some(exp_uses) = expected_fn_uses {
+                    closure_caps.extend(exp_uses.iter().cloned());
+                }
+                if closure_caps.is_empty() {
+                    self.collect_expr_caps(module_id, body, false, None, None, provided, out);
+                } else {
+                    let mut inner_provided = provided.clone();
+                    inner_provided.extend(closure_caps.iter().cloned());
+                    let mut body_out = BTreeSet::new();
+                    self.collect_expr_caps(
+                        module_id,
+                        body,
+                        false,
+                        None,
+                        None,
+                        &inner_provided,
+                        &mut body_out,
+                    );
+                    for c in body_out {
+                        if !closure_caps.contains(&c) {
+                            out.insert(c);
+                        }
+                    }
+                }
             }
             ExprKind::If {
                 cond,
                 then_block,
                 else_branch,
             } => {
-                self.collect_expr_caps(module_id, cond, provided, out);
-                self.collect_block_caps(module_id, then_block, provided, out);
+                self.collect_expr_caps(
+                    module_id,
+                    cond,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
+                self.collect_block_caps(
+                    module_id,
+                    then_block,
+                    is_bare_metal_entry,
+                    expected_fn_uses.or(ret_fn_uses),
+                    expected_fn_uses.is_some(),
+                    provided,
+                    out,
+                );
                 if let Some(eb) = else_branch {
-                    self.collect_expr_caps(module_id, eb, provided, out);
+                    self.collect_expr_caps(
+                        module_id,
+                        eb,
+                        is_bare_metal_entry,
+                        ret_fn_uses,
+                        expected_fn_uses,
+                        provided,
+                        out,
+                    );
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                self.collect_expr_caps(module_id, scrutinee, provided, out);
+                self.collect_expr_caps(
+                    module_id,
+                    scrutinee,
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    None,
+                    provided,
+                    out,
+                );
                 for arm in arms {
                     match &arm.body {
-                        ArmBody::Expr(e) | ArmBody::Fail(e) => {
-                            self.collect_expr_caps(module_id, e, provided, out);
-                        }
-                        ArmBody::Return(Some(e)) => {
-                            self.collect_expr_caps(module_id, e, provided, out);
-                        }
+                        ArmBody::Expr(e) => self.collect_expr_caps(
+                            module_id,
+                            e,
+                            is_bare_metal_entry,
+                            ret_fn_uses,
+                            expected_fn_uses,
+                            provided,
+                            out,
+                        ),
+                        ArmBody::Fail(e) => self.collect_expr_caps(
+                            module_id,
+                            e,
+                            is_bare_metal_entry,
+                            ret_fn_uses,
+                            None,
+                            provided,
+                            out,
+                        ),
+                        ArmBody::Return(Some(e)) => self.collect_expr_caps(
+                            module_id,
+                            e,
+                            is_bare_metal_entry,
+                            ret_fn_uses,
+                            ret_fn_uses,
+                            provided,
+                            out,
+                        ),
                         _ => {}
                     }
                 }
             }
             ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => {
-                self.collect_block_caps(module_id, b, provided, out);
+                self.collect_block_caps(
+                    module_id,
+                    b,
+                    is_bare_metal_entry,
+                    expected_fn_uses.or(ret_fn_uses),
+                    expected_fn_uses.is_some(),
+                    provided,
+                    out,
+                );
             }
             _ => {}
         }
@@ -324,6 +685,7 @@ impl<'a> CapAnalyzer<'a> {
             return self.symbols().caps.contains_key(name)
                 || self.symbols().structs.contains_key(name)
                 || self.symbols().enums.contains_key(name)
+                || self.symbols().mod_fns.keys().any(|(m, _)| m == name)
                 || PrimTy::from_name(name).is_some()
                 || name == "ui";
         }
@@ -347,28 +709,66 @@ impl<'a> CapAnalyzer<'a> {
         BTreeSet::new()
     }
 
-    fn resolve_callee_fn_info(&self, module_id: &str, callee: &Expr) -> Option<(&'a FnInfo, bool)> {
+    fn resolve_callee(&self, module_id: &str, callee: &Expr) -> Option<CalleeResolved<'a>> {
         match &callee.kind {
             ExprKind::Ident(name) => {
+                if let Some((_, mod_name)) = module_id.rsplit_once("::") {
+                    if let Some(mf) = self
+                        .symbols()
+                        .mod_fns
+                        .get(&(mod_name.to_string(), name.clone()))
+                    {
+                        let priv_key = if !mf.is_pub {
+                            Some((mf.module_id.clone(), mf.name.clone()))
+                        } else {
+                            None
+                        };
+                        return Some(CalleeResolved::Fn { info: mf, priv_key });
+                    }
+                }
                 if let Some(f) = self
                     .symbols()
                     .private_fns
                     .get(&(module_id.to_string(), name.clone()))
                 {
-                    return Some((f, true));
+                    return Some(CalleeResolved::Fn {
+                        info: f,
+                        priv_key: Some((module_id.to_string(), name.clone())),
+                    });
                 }
-                self.symbols().fns.get(name).map(|f| (f, false))
+                self.symbols().fns.get(name).map(|f| CalleeResolved::Fn {
+                    info: f,
+                    priv_key: None,
+                })
             }
             ExprKind::Field { base, field } => {
                 if let ExprKind::Ident(head) = &base.kind {
                     if let Some(op) = self.symbols().lookup_cap_op(head, field) {
-                        return Some((op, false));
+                        return Some(CalleeResolved::Fn {
+                            info: op,
+                            priv_key: None,
+                        });
                     }
                     if let Some(mf) = self.symbols().mod_fns.get(&(head.clone(), field.clone())) {
-                        return Some((mf, false));
+                        let priv_key = if !mf.is_pub {
+                            Some((mf.module_id.clone(), mf.name.clone()))
+                        } else {
+                            None
+                        };
+                        return Some(CalleeResolved::Fn { info: mf, priv_key });
                     }
-                    if let Some(m) = self.symbols().lookup_method(head, field) {
-                        return Some((m, false));
+                    if self.symbols().structs.contains_key(head)
+                        || self.symbols().enums.contains_key(head)
+                    {
+                        if let Some(m) = self.symbols().lookup_method(head, field) {
+                            let key = (m.module_id.clone(), format!("{head}.{field}"));
+                            let priv_key = if self.inferred_private_uses.contains_key(&key) {
+                                Some(key)
+                            } else {
+                                None
+                            };
+                            return Some(CalleeResolved::Fn { info: m, priv_key });
+                        }
                     }
                 }
                 let base_ty = self.expr_ty(&base.span)?;
@@ -382,12 +782,46 @@ impl<'a> CapAnalyzer<'a> {
                     Ty::Prim(PrimTy::StaticStr) | Ty::StrLit => Some("str".to_string()),
                     other => type_head_name(other),
                 }?;
-                self.symbols()
-                    .lookup_method(&head, field)
-                    .map(|m| (m, false))
+                self.symbols().lookup_method(&head, field).map(|m| {
+                    let key = (m.module_id.clone(), format!("{head}.{field}"));
+                    let priv_key = if self.inferred_private_uses.contains_key(&key) {
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    CalleeResolved::Fn { info: m, priv_key }
+                })
             }
             _ => None,
         }
+    }
+
+    fn call_param_fn_uses(&self, module_id: &str, callee: &Expr) -> Vec<Option<BTreeSet<String>>> {
+        let Some(CalleeResolved::Fn { info: finfo, .. }) = self.resolve_callee(module_id, callee)
+        else {
+            return Vec::new();
+        };
+        finfo
+            .params
+            .iter()
+            .filter(|p| !p.is_self)
+            .map(|p| {
+                if let Ty::Fn { uses, .. } = &p.ty {
+                    let concrete: Vec<String> = uses
+                        .iter()
+                        .filter(|u| !finfo.cap_params.contains(u))
+                        .cloned()
+                        .collect();
+                    if concrete.is_empty() {
+                        None
+                    } else {
+                        Some(self.expand_uses(&concrete))
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     fn call_required_caps(
@@ -397,15 +831,16 @@ impl<'a> CapAnalyzer<'a> {
         args: &[CallArg],
     ) -> BTreeSet<String> {
         let mut caps = BTreeSet::new();
-        if let Some((finfo, is_priv)) = self.resolve_callee_fn_info(module_id, callee) {
+        if let Some(CalleeResolved::Fn {
+            info: finfo,
+            priv_key,
+        }) = self.resolve_callee(module_id, callee)
+        {
             if finfo.is_extern {
                 caps.insert("Ffi".to_string());
             }
-            if is_priv {
-                if let Some(inferred) = self
-                    .inferred_private_uses
-                    .get(&(module_id.to_string(), finfo.name.clone()))
-                {
+            if let Some(key) = priv_key {
+                if let Some(inferred) = self.inferred_private_uses.get(&key) {
                     caps.extend(inferred.iter().cloned());
                 }
             } else {
@@ -429,8 +864,8 @@ impl<'a> CapAnalyzer<'a> {
         caps
     }
 
-    fn check_file(&mut self, module_id: &str, file: &File) {
-        for item in &file.items {
+    fn check_items(&mut self, module_id: &str, items: &[Item]) {
+        for item in items {
             match &item.kind {
                 ItemKind::Static(s) => {
                     if let Some(st) = self.symbols().statics.get(&s.name) {
@@ -451,7 +886,13 @@ impl<'a> CapAnalyzer<'a> {
                     let is_export = item.attrs.iter().any(|a| a.name == "export");
                     let is_interrupt = item.attrs.iter().any(|a| a.name == "interrupt");
                     let is_panic = item.attrs.iter().any(|a| a.name == "panic_handler");
-                    let finfo = if item.is_pub {
+                    let is_bare_metal_entry = is_export || is_interrupt || is_panic;
+
+                    let finfo = if let Some((_, mod_name)) = module_id.rsplit_once("::") {
+                        self.symbols()
+                            .mod_fns
+                            .get(&(mod_name.to_string(), f.sig.name.clone()))
+                    } else if item.is_pub {
                         self.symbols().fns.get(&f.sig.name)
                     } else {
                         self.symbols()
@@ -462,7 +903,11 @@ impl<'a> CapAnalyzer<'a> {
                     let Some(info) = finfo else { continue };
 
                     let declared = if is_test {
-                        TEST_ROOT_CAPS.iter().map(|s| (*s).to_string()).collect()
+                        if item.is_pub && info.has_uses_clause {
+                            self.expand_uses(&info.uses)
+                        } else {
+                            TEST_ROOT_CAPS.iter().map(|s| (*s).to_string()).collect()
+                        }
                     } else if item.is_pub {
                         self.expand_uses(&info.uses)
                     } else {
@@ -473,7 +918,16 @@ impl<'a> CapAnalyzer<'a> {
                     };
 
                     // Validate entry root capabilities (§5.4)
-                    if is_interrupt || is_panic || (is_export && f.sig.name == "kmain") {
+                    if is_test {
+                        if item.is_pub && info.has_uses_clause {
+                            self.check_root_caps(
+                                &f.sig.name,
+                                &declared,
+                                TEST_ROOT_CAPS,
+                                &f.sig.span,
+                            );
+                        }
+                    } else if is_interrupt || is_panic || (is_export && f.sig.name == "kmain") {
                         self.check_root_caps(
                             &f.sig.name,
                             &declared,
@@ -489,18 +943,26 @@ impl<'a> CapAnalyzer<'a> {
                         declared.clone(),
                     );
 
+                    let ret_fn_uses = f
+                        .sig
+                        .ret
+                        .as_ref()
+                        .and_then(|r| self.type_expr_fn_uses(&r.ty));
+
                     let mut ctx = CheckCtx {
                         module_id: module_id.to_string(),
                         fn_name: f.sig.name.clone(),
                         fn_sig_span: f.sig.span.clone(),
                         is_pub: item.is_pub,
+                        is_bare_metal_entry,
                         has_uses_clause: f.sig.has_uses_clause,
                         declared_caps: declared,
                         cap_params: info.cap_params.iter().cloned().collect(),
                         with_caps: BTreeSet::new(),
                         in_unsafe: false,
+                        ret_fn_uses,
                     };
-                    self.check_block(&f.body, &mut ctx);
+                    self.check_block(&f.body, true, &mut ctx);
                 }
                 ItemKind::Impl(imp) => {
                     let impl_uses = self.expand_uses(
@@ -523,23 +985,45 @@ impl<'a> CapAnalyzer<'a> {
                         else {
                             continue;
                         };
-                        let mut declared = self.expand_uses(&minfo.uses);
-                        declared.extend(impl_uses.iter().cloned());
                         let key_name = format!("{recv_name}.{}", m.func.sig.name);
+                        let is_private_inherent = imp.for_type.is_none() && !m.is_pub;
+                        let mut declared = if is_private_inherent {
+                            self.inferred_private_uses
+                                .get(&(module_id.to_string(), key_name.clone()))
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            self.expand_uses(&minfo.uses)
+                        };
+                        declared.extend(impl_uses.iter().cloned());
                         self.fn_available_caps
                             .insert((module_id.to_string(), key_name.clone()), declared.clone());
+                        let ret_fn_uses = m
+                            .func
+                            .sig
+                            .ret
+                            .as_ref()
+                            .and_then(|r| self.type_expr_fn_uses(&r.ty));
                         let mut ctx = CheckCtx {
                             module_id: module_id.to_string(),
                             fn_name: key_name,
                             fn_sig_span: m.func.sig.span.clone(),
                             is_pub: m.is_pub || imp.for_type.is_some(),
+                            is_bare_metal_entry: false,
                             has_uses_clause: m.func.sig.has_uses_clause,
                             declared_caps: declared,
                             cap_params: minfo.cap_params.iter().cloned().collect(),
                             with_caps: BTreeSet::new(),
                             in_unsafe: false,
+                            ret_fn_uses,
                         };
-                        self.check_block(&m.func.body, &mut ctx);
+                        self.check_block(&m.func.body, true, &mut ctx);
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(sub_items) = &m.items {
+                        let sub_mod_id = format!("{module_id}::{}", m.name);
+                        self.check_items(&sub_mod_id, sub_items);
                     }
                 }
                 _ => {}
@@ -652,36 +1136,61 @@ impl<'a> CapAnalyzer<'a> {
         }
     }
 
-    fn check_block(&mut self, block: &Block, ctx: &mut CheckCtx) {
-        for stmt in &block.stmts {
-            self.check_stmt(stmt, ctx);
+    fn check_block(&mut self, block: &Block, is_tail_block: bool, ctx: &mut CheckCtx) {
+        let len = block.stmts.len();
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let is_tail_stmt = is_tail_block && i + 1 == len;
+            self.check_stmt(stmt, is_tail_stmt, ctx);
         }
     }
 
-    fn check_stmt(&mut self, stmt: &Stmt, ctx: &mut CheckCtx) {
+    fn check_stmt(&mut self, stmt: &Stmt, is_tail_stmt: bool, ctx: &mut CheckCtx) {
         match &stmt.kind {
-            StmtKind::Let { value, .. } | StmtKind::Fail(value) | StmtKind::Expr(value) => {
-                self.check_expr(value, false, ctx);
+            StmtKind::Let { ty, value, .. } => {
+                let expected = ty.as_ref().and_then(|t| self.type_expr_fn_uses(t));
+                self.check_expr(value, false, expected.as_ref(), ctx);
             }
-            StmtKind::Return(Some(e)) => self.check_expr(e, false, ctx),
+            StmtKind::Fail(value) => {
+                self.check_expr(value, false, None, ctx);
+            }
+            StmtKind::Expr(value) => {
+                let expected = if is_tail_stmt {
+                    ctx.ret_fn_uses.clone()
+                } else {
+                    None
+                };
+                self.check_expr(value, false, expected.as_ref(), ctx);
+            }
+            StmtKind::Return(Some(e)) => {
+                let expected = ctx.ret_fn_uses.clone();
+                self.check_expr(e, false, expected.as_ref(), ctx);
+            }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::While { cond, body, .. } => {
-                self.check_expr(cond, false, ctx);
-                self.check_block(body, ctx);
+                self.check_expr(cond, false, None, ctx);
+                self.check_block(body, false, ctx);
             }
             StmtKind::For { iter, body, .. } => {
-                self.check_expr(iter, false, ctx);
-                self.check_block(body, ctx);
+                self.check_expr(iter, false, None, ctx);
+                self.check_block(body, false, ctx);
             }
             StmtKind::With { bindings, body } => {
                 let mut added_caps = Vec::new();
                 for b in bindings {
-                    self.check_expr(&b.value, false, ctx);
+                    self.check_expr(&b.value, false, None, ctx);
                     if b.cap_name == "Async" {
                         self.diagnostics.push(Diagnostic::error(
                             "E_STRUCTURAL_CAP_WITH",
                             b.span.clone(),
                             "Structural capability `Async` cannot be bound with `with`.",
+                        ));
+                        continue;
+                    }
+                    if b.cap_name == "Alloc" && !ctx.is_bare_metal_entry {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_STRUCTURAL_CAP_WITH",
+                            b.span.clone(),
+                            "Structural capability `Alloc` can only be bound with `with` inside bare-metal entry functions (`@export`, `@interrupt`, `@panic_handler`).",
                         ));
                         continue;
                     }
@@ -714,19 +1223,25 @@ impl<'a> CapAnalyzer<'a> {
                         added_caps.push(b.cap_name.clone());
                     }
                 }
-                self.check_block(body, ctx);
+                self.check_block(body, is_tail_stmt, ctx);
                 for c in added_caps {
                     ctx.with_caps.remove(&c);
                 }
             }
             StmtKind::Assign { target, value } => {
-                self.check_expr(target, false, ctx);
-                self.check_expr(value, false, ctx);
+                self.check_expr(target, false, None, ctx);
+                self.check_expr(value, false, None, ctx);
             }
         }
     }
 
-    fn check_expr(&mut self, expr: &Expr, immediately_awaited: bool, ctx: &mut CheckCtx) {
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        immediately_awaited: bool,
+        expected_fn_uses: Option<&BTreeSet<String>>,
+        ctx: &mut CheckCtx,
+    ) {
         match &expr.kind {
             ExprKind::Ident(name) => {
                 if let Some(st) = self.symbols().statics.get(name) {
@@ -753,15 +1268,24 @@ impl<'a> CapAnalyzer<'a> {
                 }
             }
             ExprKind::Await(inner) => {
-                self.check_expr(inner, true, ctx);
+                if !matches!(inner.kind, ExprKind::Call { .. }) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E_AWAIT_NON_ASYNC",
+                        expr.span.clone(),
+                        "`.await` can only be applied to a call requiring `Async`.",
+                    ));
+                }
+                self.check_expr(inner, true, None, ctx);
             }
             ExprKind::Call { callee, args } => {
-                for a in args {
-                    self.check_expr(&a.value, false, ctx);
+                let param_fn_uses = self.call_param_fn_uses(&ctx.module_id, callee);
+                for (i, a) in args.iter().enumerate() {
+                    let arg_expected = param_fn_uses.get(i).and_then(|o| o.as_ref());
+                    self.check_expr(&a.value, false, arg_expected, ctx);
                 }
                 if let ExprKind::Field { base, .. } = &callee.kind {
                     if !self.is_static_namespace_base(base) {
-                        self.check_expr(base, false, ctx);
+                        self.check_expr(base, false, None, ctx);
                     }
                 }
 
@@ -777,7 +1301,9 @@ impl<'a> CapAnalyzer<'a> {
                         }
                     }
                 }
-                if let Some((finfo, _)) = self.resolve_callee_fn_info(&ctx.module_id, callee) {
+                if let Some(CalleeResolved::Fn { info: finfo, .. }) =
+                    self.resolve_callee(&ctx.module_id, callee)
+                {
                     if finfo.is_extern {
                         self.require_unsafe(
                             &expr.span,
@@ -810,13 +1336,15 @@ impl<'a> CapAnalyzer<'a> {
             ExprKind::Unsafe(b) => {
                 let prev = ctx.in_unsafe;
                 ctx.in_unsafe = true;
-                self.check_block(b, ctx);
+                self.check_block(b, expected_fn_uses.is_some(), ctx);
                 ctx.in_unsafe = prev;
             }
-            ExprKind::Comptime(b) | ExprKind::Block(b) => self.check_block(b, ctx),
+            ExprKind::Comptime(b) | ExprKind::Block(b) => {
+                self.check_block(b, expected_fn_uses.is_some(), ctx);
+            }
             ExprKind::Unary { expr: e, .. }
             | ExprKind::Field { base: e, .. }
-            | ExprKind::Try(e) => self.check_expr(e, false, ctx),
+            | ExprKind::Try(e) => self.check_expr(e, false, None, ctx),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Index {
                 base: lhs,
@@ -826,36 +1354,67 @@ impl<'a> CapAnalyzer<'a> {
                 elem: lhs,
                 count: rhs,
             } => {
-                self.check_expr(lhs, false, ctx);
-                self.check_expr(rhs, false, ctx);
+                self.check_expr(lhs, false, None, ctx);
+                self.check_expr(rhs, false, None, ctx);
             }
             ExprKind::Tuple(es) | ExprKind::Array(es) => {
                 for e in es {
-                    self.check_expr(e, false, ctx);
+                    self.check_expr(e, false, None, ctx);
                 }
             }
             ExprKind::Closure { body, .. } => {
-                // Closure body's required capabilities are checked at call site for escaping closures,
-                // or inline for non-escaping closures; check unsafe & async rules inside body too.
-                self.check_expr(body, false, ctx);
+                // Closure body is its own `unsafe` boundary; grant capabilities declared on the
+                // closure's own `Ty::Fn.uses` so escaping closures do not require those caps on the factory.
+                let mut closure_caps = BTreeSet::new();
+                if let Some(Ty::Fn { uses, .. }) = self.expr_ty(&expr.span) {
+                    closure_caps.extend(self.expand_uses(uses));
+                }
+                if let Some(exp_uses) = expected_fn_uses {
+                    closure_caps.extend(exp_uses.iter().cloned());
+                }
+                let prev_unsafe = ctx.in_unsafe;
+                ctx.in_unsafe = false;
+                let mut added_with = Vec::new();
+                let mut added_decl = Vec::new();
+                for cap in closure_caps {
+                    if cap == "Async" {
+                        if ctx.declared_caps.insert(cap.clone()) {
+                            added_decl.push(cap);
+                        }
+                    } else if ctx.with_caps.insert(cap.clone()) {
+                        added_with.push(cap);
+                    }
+                }
+                self.check_expr(body, false, None, ctx);
+                for c in added_with {
+                    ctx.with_caps.remove(&c);
+                }
+                for c in added_decl {
+                    ctx.declared_caps.remove(&c);
+                }
+                ctx.in_unsafe = prev_unsafe;
             }
             ExprKind::If {
                 cond,
                 then_block,
                 else_branch,
             } => {
-                self.check_expr(cond, false, ctx);
-                self.check_block(then_block, ctx);
+                self.check_expr(cond, false, None, ctx);
+                self.check_block(then_block, expected_fn_uses.is_some(), ctx);
                 if let Some(eb) = else_branch {
-                    self.check_expr(eb, false, ctx);
+                    self.check_expr(eb, false, expected_fn_uses, ctx);
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                self.check_expr(scrutinee, false, ctx);
+                self.check_expr(scrutinee, false, None, ctx);
                 for arm in arms {
                     match &arm.body {
-                        ArmBody::Expr(e) | ArmBody::Fail(e) => self.check_expr(e, false, ctx),
-                        ArmBody::Return(Some(e)) => self.check_expr(e, false, ctx),
+                        ArmBody::Expr(e) => self.check_expr(e, false, expected_fn_uses, ctx),
+                        ArmBody::Fail(e) => self.check_expr(e, false, None, ctx),
+                        ArmBody::Return(Some(e)) => {
+                            let expected = ctx.ret_fn_uses.clone();
+                            self.check_expr(e, false, expected.as_ref(), ctx);
+                        }
                         _ => {}
                     }
                 }
@@ -961,5 +1520,161 @@ pub fn bad_with(d: Dummy) {
         let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&"E_ROOT_CAP_DISALLOWED"), "{codes:?}");
         assert!(codes.contains(&"E_WITH_INOUT_REQUIRED"), "{codes:?}");
+    }
+
+    #[test]
+    fn rejects_with_alloc_outside_bare_metal_and_allows_in_bare_metal() {
+        let src = r#"
+pub struct BumpAlloc {}
+impl Alloc for BumpAlloc {
+    fn alloc(inout self, size: usize, align: usize) -> usize { return 0 }
+    fn free(inout self, ptr: usize, size: usize, align: usize) {}
+}
+pub fn bad_hosted() {
+    let mut a = BumpAlloc()
+    with { Alloc: inout a } {
+        let _x = 1
+    }
+}
+@export("C")
+pub fn kmain() -> Never uses [Hardware] {
+    let mut a = BumpAlloc()
+    with { Alloc: inout a } {
+        let _x = 1
+    }
+    while true {}
+}
+"#;
+        let out = run_caps(src);
+        let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            vec!["E_STRUCTURAL_CAP_WITH"],
+            "{:#?}",
+            out.diagnostics
+        );
+    }
+
+    #[test]
+    fn rejects_disallowed_test_root_caps_when_uses_declared() {
+        let src = r#"
+@test
+pub fn bad() uses [Hardware] {}
+
+@test
+pub fn ok_default() {}
+
+@test
+pub fn ok_declared() uses [Alloc] {}
+"#;
+        let out = run_caps(src);
+        let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            vec!["E_ROOT_CAP_DISALLOWED"],
+            "{:#?}",
+            out.diagnostics
+        );
+    }
+
+    #[test]
+    fn infers_private_inherent_method_and_inline_mod_fn_caps() {
+        let src = r#"
+pub struct Timer {}
+impl Timer {
+    fn read_now(self) -> u64 {
+        return Clock.now()
+    }
+    pub fn pub_read(self) -> u64 uses [Clock] {
+        return self.read_now()
+    }
+    pub fn bad_read(self) -> u64 {
+        return self.read_now()
+    }
+}
+mod inner {
+    fn helper() -> u64 {
+        return Clock.now()
+    }
+    pub fn ok() -> u64 uses [Clock] {
+        return helper()
+    }
+}
+pub fn call_mod_ok() -> u64 uses [Clock] {
+    return inner.helper()
+}
+pub fn call_mod_bad() -> u64 {
+    return inner.helper()
+}
+"#;
+        let out = run_caps(src);
+        assert!(
+            out.inferred_private_uses[&("t.faro".into(), "Timer.read_now".into())]
+                .contains("Clock")
+        );
+        assert!(
+            out.inferred_private_uses[&("t.faro::inner".into(), "helper".into())].contains("Clock")
+        );
+        let missing_fns: Vec<&str> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_CAP_MISSING")
+            .filter_map(|d| d.context.get("fn"))
+            .filter_map(|v| match v {
+                JsonValue::Str(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            missing_fns,
+            vec!["Timer.bad_read", "call_mod_bad"],
+            "{:#?}",
+            out.diagnostics
+        );
+    }
+
+    #[test]
+    fn escaping_closure_grants_declared_uses_and_resets_unsafe_boundary() {
+        let src = r#"
+pub cap Rpc {
+    fn ping(self) -> u64
+}
+type Fetcher = fn() -> u64 uses [Rpc]
+type HwWorker = fn() -> Never uses [Hardware]
+
+pub fn make_fetcher() -> Fetcher {
+    return || Rpc.ping()
+}
+pub fn let_fetcher() -> u64 uses [Rpc] {
+    let f: fn() -> u64 uses [Rpc] = || Rpc.ping()
+    return f()
+}
+pub fn bad_unsafe_closure() -> HwWorker {
+    return unsafe {
+        || {
+            Hardware.asm("wfi")
+            while true {}
+        }
+    }
+}
+"#;
+        let out = run_caps(src);
+        let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, vec!["E_UNSAFE_REQUIRED"], "{:#?}", out.diagnostics);
+    }
+
+    #[test]
+    fn rejects_await_on_non_call_and_static_string() {
+        let src = r#"
+static S: String = "a"
+
+pub fn bad_await(x: u64) -> u64 {
+    return x.await
+}
+"#;
+        let out = run_caps(src);
+        let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"E_AWAIT_NON_ASYNC"), "{codes:?}");
+        assert!(codes.contains(&"E_STATIC_SHARED_FORBIDDEN"), "{codes:?}");
     }
 }
