@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,10 +16,15 @@ fn faro_bin() -> Command {
 }
 
 #[test]
-fn check_json_succeeds_on_valid_corpus_and_meets_latency_budget() {
+fn check_syntax_only_json_succeeds_on_all_valid_syntax_examples() {
     let valid_dir = repo_root().join("spec/examples/valid");
     let out = faro_bin()
-        .args(["check", "--json", valid_dir.to_str().unwrap()])
+        .args([
+            "check",
+            "--syntax-only",
+            "--json",
+            valid_dir.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(
@@ -33,28 +39,67 @@ fn check_json_succeeds_on_valid_corpus_and_meets_latency_budget() {
         "{stdout}"
     );
     assert!(
-        stdout.ends_with(r#","diagnostics":[]}"#)
-            || stdout.trim_end().ends_with(r#","diagnostics":[]}"#),
+        stdout.trim_end().ends_with(r#","diagnostics":[]}"#),
         "{stdout}"
     );
+}
 
-    // Single-file latency check (< 50ms target)
-    let single = repo_root().join("spec/examples/valid/06_kernel_uart.faro");
-    let out_single = faro_bin()
-        .args(["check", "--json", single.to_str().unwrap()])
+#[test]
+fn full_check_json_succeeds_on_self_contained_spec_files_under_50ms() {
+    for rel in [
+        "spec/examples/valid/01_ledger_contract.faro",
+        "spec/examples/valid/02_view_lexer.faro",
+        "spec/examples/valid/06_kernel_uart.faro",
+        "spec/examples/valid/08_ui_counter_view.faro",
+        "spec/examples/valid/09_verify_find.faro",
+    ] {
+        let path = repo_root().join(rel);
+        let out = faro_bin()
+            .args(["check", "--json", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "full check failed on {rel}: {stdout}"
+        );
+        let ms_str = stdout
+            .split(r#""elapsed_ms":"#)
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        let ms: u64 = ms_str.parse().unwrap();
+        assert!(
+            ms < 50,
+            "expected full single-file check < 50ms on {rel}, got {ms}ms"
+        );
+    }
+}
+
+#[test]
+fn full_check_json_reports_value_form_and_type_errors_with_exit_1() {
+    let tmp = std::env::temp_dir().join("faro_cli_type_err_test.faro");
+    fs::write(
+        &tmp,
+        "pub struct BadCache { key: str }\npub fn bad(x: u32) -> u64 { return x }\n",
+    )
+    .unwrap();
+    let out = faro_bin()
+        .args(["check", "--json", tmp.to_str().unwrap()])
         .output()
         .unwrap();
-    assert_eq!(out_single.status.code(), Some(0));
-    let s = String::from_utf8(out_single.stdout).unwrap();
-    let ms_str = s
-        .split(r#""elapsed_ms":"#)
-        .nth(1)
-        .unwrap()
-        .split(',')
-        .next()
-        .unwrap();
-    let ms: u64 = ms_str.parse().unwrap();
-    assert!(ms < 50, "expected single-file check < 50ms, got {ms}ms");
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains(r#""ok":false"#), "{stdout}");
+    assert!(
+        stdout.contains(r#""code":"E_VIEW_IN_NON_VIEW""#),
+        "{stdout}"
+    );
+    assert!(stdout.contains(r#""code":"E_TYPE_MISMATCH""#), "{stdout}");
 }
 
 #[test]
@@ -95,24 +140,14 @@ fn check_returns_exit_2_on_missing_path() {
 #[test]
 fn help_writes_usage_to_stdout_and_errors_write_to_stderr() {
     for flag in ["--help", "-h"] {
-        let out = faro_bin().arg(flag).output().unwrap();
-        assert_eq!(out.status.code(), Some(0));
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert!(
-            stdout.contains("Usage:"),
-            "expected usage on stdout for {flag}: {stdout}"
-        );
-        assert!(
-            stderr.is_empty(),
-            "expected empty stderr for {flag}: {stderr}"
-        );
+        let help = faro_bin().arg(flag).output().unwrap();
+        assert_eq!(help.status.code(), Some(0));
+        assert!(String::from_utf8(help.stdout).unwrap().contains("Usage:"));
+        assert!(help.stderr.is_empty());
     }
 
-    let err_out = faro_bin().output().unwrap();
-    assert_eq!(err_out.status.code(), Some(2));
-    assert!(String::from_utf8(err_out.stdout).unwrap().is_empty());
-    assert!(String::from_utf8(err_out.stderr)
-        .unwrap()
-        .contains("Usage:"));
+    let bad = faro_bin().args(["unknown-cmd"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8(bad.stderr).unwrap().contains("Usage:"));
 }

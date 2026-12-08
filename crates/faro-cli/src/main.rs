@@ -1,5 +1,6 @@
 use faro_diag::{CheckReport, Diagnostic};
-use faro_syntax::parse_file_with_verified_patches;
+use faro_syntax::{ast, parse_file_with_verified_patches};
+use faro_types::{check_files, CheckUnit};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,10 +9,9 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str =
-    "Usage:\n  faro check [--json] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help";
 
-fn print_usage() {
+fn print_usage_stderr() {
     eprintln!("{USAGE}");
 }
 
@@ -41,13 +41,16 @@ fn collect_faro_paths(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
 
 fn run_check(args: &[String]) -> ExitCode {
     let mut json_mode = false;
+    let mut syntax_only = false;
     let mut inputs: Vec<PathBuf> = Vec::new();
     for arg in args {
         if arg == "--json" {
             json_mode = true;
+        } else if arg == "--syntax-only" {
+            syntax_only = true;
         } else if arg.starts_with('-') {
             eprintln!("Unknown option for `faro check`: {arg}");
-            print_usage();
+            print_usage_stderr();
             return ExitCode::from(2);
         } else {
             inputs.push(PathBuf::from(arg));
@@ -55,7 +58,7 @@ fn run_check(args: &[String]) -> ExitCode {
     }
     if inputs.is_empty() {
         eprintln!("`faro check` requires at least one file or directory.");
-        print_usage();
+        print_usage_stderr();
         return ExitCode::from(2);
     }
 
@@ -73,6 +76,7 @@ fn run_check(args: &[String]) -> ExitCode {
 
     let start = Instant::now();
     let mut all_diags: Vec<Diagnostic> = Vec::new();
+    let mut parsed_files: Vec<(String, ast::File)> = Vec::new();
     for path in &files {
         let source = match fs::read_to_string(path) {
             Ok(s) => s,
@@ -84,7 +88,21 @@ fn run_check(args: &[String]) -> ExitCode {
         let display_name = path.to_string_lossy().to_string();
         let res = parse_file_with_verified_patches(&display_name, &source);
         all_diags.extend(res.diagnostics);
+        parsed_files.push((display_name, res.file));
     }
+
+    if !syntax_only && all_diags.is_empty() {
+        let units: Vec<CheckUnit<'_>> = parsed_files
+            .iter()
+            .map(|(name, file)| CheckUnit {
+                module_id: name.as_str(),
+                file,
+            })
+            .collect();
+        let typed = check_files(&units);
+        all_diags.extend(typed.diagnostics);
+    }
+
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let ok = all_diags.is_empty();
 
@@ -121,7 +139,7 @@ fn run_check(args: &[String]) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        print_usage();
+        print_usage_stderr();
         return ExitCode::from(2);
     };
 
@@ -146,7 +164,7 @@ fn main() -> ExitCode {
         }
         other => {
             eprintln!("Unknown subcommand: {other}");
-            print_usage();
+            print_usage_stderr();
             ExitCode::from(2)
         }
     }

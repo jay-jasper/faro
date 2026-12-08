@@ -10,3 +10,4 @@ path = "src/main.rs"
 [dependencies]
 faro-diag = { path = "../faro-diag" }
 faro-syntax = { path = "../faro-syntax" }
+faro-types = { path = "../faro-types" }
