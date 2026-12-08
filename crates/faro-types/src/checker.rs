@@ -3206,4 +3206,131 @@ contract {
         );
         assert_eq!(res.diagnostics.len(), 9, "{:#?}", res.diagnostics);
     }
+
+    #[test]
+    fn enforces_error_set_subset_and_fail_membership() {
+        let src = r#"
+pub enum E1 { A }
+pub enum E2 { B }
+pub struct NotAnEnum { x: u64 }
+
+pub fn inner() -> u64 ! E1 | E2 { fail E1.A }
+pub fn bad_prop() -> u64 ! E1 {
+    return inner()?
+}
+pub fn bad_fail() -> u64 ! E1 {
+    fail E2.B
+}
+pub fn bad_err_kind() -> u64 ! NotAnEnum {
+    return 1
+}
+pub fn ok_prop() -> u64 ! E1 | E2 {
+    return inner()?
+}
+"#;
+        let parsed = parse_file("err.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let res = check_single_file("err.faro", &parsed.file);
+        let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"E_ERROR_NOT_SUBSET"), "{codes:?}");
+        assert!(codes.contains(&"E_UNDECLARED_ERROR"), "{codes:?}");
+        assert!(codes.contains(&"E_ERROR_NOT_ENUM"), "{codes:?}");
+        assert_eq!(res.diagnostics.len(), 3, "{:#?}", res.diagnostics);
+    }
+
+    #[test]
+    fn rejects_try_on_infallible() {
+        let src = r#"
+pub enum E1 { A }
+
+pub fn infallible() -> u64 { return 1 }
+pub fn bad_try_call() -> u64 ! E1 {
+    return infallible()?
+}
+pub fn bad_try_in_infallible() -> u64 {
+    return infallible()?
+}
+pub fn bad_try_lit() -> u64 ! E1 {
+    return (1 + 2)?
+}
+"#;
+        let parsed = parse_file("try_infallible.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let res = check_single_file("try_infallible.faro", &parsed.file);
+        let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "E_TRY_ON_INFALLIBLE")
+                .count(),
+            3,
+            "{:#?}",
+            res.diagnostics
+        );
+        assert_eq!(res.diagnostics.len(), 3, "{:#?}", res.diagnostics);
+    }
+
+    #[test]
+    fn enforces_match_exhaustiveness_on_option_enum_and_fallible() {
+        let src = r#"
+pub enum Color { Red, Green, Blue }
+pub enum ErrA { Fail1, Fail2 }
+pub fn fallible() -> u64 ! ErrA { return 1 }
+
+pub fn bad_opt(x: Option<u64>) -> u64 {
+    return match x {
+        Some(v) => v,
+    }
+}
+pub fn bad_enum(c: Color) -> u64 {
+    return match c {
+        Color.Red => 1,
+        Color.Green => 2,
+    }
+}
+pub fn bad_fallible() -> u64 {
+    return match fallible() {
+        Ok(v) => v,
+        Err(ErrA.Fail1) => 0,
+    }
+}
+"#;
+        let parsed = parse_file("m.faro", src);
+        assert!(parsed.diagnostics.is_empty());
+        let res = check_single_file("m.faro", &parsed.file);
+        let non_exh = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_MATCH_NON_EXHAUSTIVE")
+            .count();
+        assert_eq!(non_exh, 3, "{:#?}", res.diagnostics);
+    }
+
+    #[test]
+    fn enforces_contract_bool_purity_old_scope_and_decreases_int() {
+        let src = r#"
+pub fn bad_contracts(inout x: u64) -> u64 uses [Clock]
+contract {
+    require old(x) > 0
+    ensure Clock.now() > 0
+    ensure 42
+} {
+    while x > 0
+        invariant x
+        decreases true
+    {
+        x = x - 1
+    }
+    return x
+}
+"#;
+        let parsed = parse_file("c.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let res = check_single_file("c.faro", &parsed.file);
+        let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"E_OLD_OUTSIDE_POSTCONDITION"), "{codes:?}");
+        assert!(codes.contains(&"E_CONTRACT_IMPURE"), "{codes:?}");
+        assert!(codes.contains(&"E_CONTRACT_NOT_BOOL"), "{codes:?}");
+        assert!(codes.contains(&"E_DECREASES_NOT_INT"), "{codes:?}");
+    }
 }
