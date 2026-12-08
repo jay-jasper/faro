@@ -33,33 +33,51 @@ impl<'a> ExclusivityChecker<'a> {
             ExprKind::Ident(n) => Some(n.clone()),
             ExprKind::SelfRef => Some("self".to_string()),
             ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => Self::root_place(base),
+            ExprKind::Tuple(elems) if elems.len() == 1 => Self::root_place(&elems[0]),
             _ => None,
         }
     }
 
-    fn is_static_namespace_base(&self, base: &Expr) -> bool {
-        if let ExprKind::Ident(name) = &base.kind {
-            return self.typed.symbols.caps.contains_key(name)
-                || self.typed.symbols.structs.contains_key(name)
-                || self.typed.symbols.enums.contains_key(name)
-                || self.typed.symbols.mod_fns.keys().any(|(m, _)| m == name)
-                || PrimTy::from_name(name).is_some()
-                || name == "ui";
+    fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
+        match &pat.kind {
+            PatternKind::Ident(n) if n != "_" => out.push(n.clone()),
+            PatternKind::Tuple(elems) => {
+                for p in elems {
+                    Self::collect_pattern_names(p, out);
+                }
+            }
+            PatternKind::Call { args, .. } => {
+                for p in args {
+                    Self::collect_pattern_names(p, out);
+                }
+            }
+            _ => {}
         }
-        false
+    }
+
+    fn unlock_pattern(locked: &BTreeSet<String>, pat: &Pattern) -> BTreeSet<String> {
+        let mut names = Vec::new();
+        Self::collect_pattern_names(pat, &mut names);
+        let mut inner = locked.clone();
+        for n in names {
+            inner.remove(&n);
+        }
+        inner
     }
 
     fn is_value_ctor(&self, callee: &Expr) -> bool {
         match &callee.kind {
             ExprKind::Ident(name) => {
-                self.typed.symbols.structs.contains_key(name)
-                    || matches!(name.as_str(), "Some" | "Ok" | "Err")
+                self.expr_ty(&callee.span).is_none()
+                    && (self.typed.symbols.structs.contains_key(name)
+                        || matches!(name.as_str(), "Some" | "Ok" | "Err"))
             }
             ExprKind::Field { base, field } => {
-                matches!(
-                    &base.kind,
-                    ExprKind::Ident(e) if self.typed.symbols.enums.get(e).is_some_and(|info| info.variants.contains_key(field))
-                )
+                self.expr_ty(&base.span).is_none()
+                    && matches!(
+                        &base.kind,
+                        ExprKind::Ident(e) if self.typed.symbols.enums.get(e).is_some_and(|info| info.variants.contains_key(field))
+                    )
             }
             _ => false,
         }
@@ -68,6 +86,9 @@ impl<'a> ExclusivityChecker<'a> {
     fn resolve_callee(&self, module_id: &str, callee: &Expr) -> Option<&'a FnInfo> {
         match &callee.kind {
             ExprKind::Ident(name) => {
+                if self.expr_ty(&callee.span).is_some() {
+                    return None;
+                }
                 if let Some((_, mod_name)) = module_id.rsplit_once("::") {
                     if let Some(mf) = self
                         .typed
@@ -85,25 +106,29 @@ impl<'a> ExclusivityChecker<'a> {
                     .or_else(|| self.typed.symbols.fns.get(name))
             }
             ExprKind::Field { base, field } => {
-                if let ExprKind::Ident(head) = &base.kind {
-                    if let Some(op) = self.typed.symbols.lookup_cap_op(head, field) {
-                        return Some(op);
-                    }
-                    if let Some(mf) = self
-                        .typed
-                        .symbols
-                        .mod_fns
-                        .get(&(head.clone(), field.clone()))
-                    {
-                        return Some(mf);
-                    }
-                    if self.typed.symbols.structs.contains_key(head)
-                        || self.typed.symbols.enums.contains_key(head)
-                    {
-                        if let Some(m) = self.typed.symbols.lookup_method(head, field) {
-                            return Some(m);
+                if self.expr_ty(&base.span).is_none() {
+                    if let ExprKind::Ident(head) = &base.kind {
+                        if let Some(op) = self.typed.symbols.lookup_cap_op(head, field) {
+                            return Some(op);
+                        }
+                        if let Some(mf) = self
+                            .typed
+                            .symbols
+                            .mod_fns
+                            .get(&(head.clone(), field.clone()))
+                        {
+                            return Some(mf);
+                        }
+                        if self.typed.symbols.structs.contains_key(head)
+                            || self.typed.symbols.enums.contains_key(head)
+                            || PrimTy::from_name(head).is_some()
+                        {
+                            if let Some(m) = self.typed.symbols.lookup_method(head, field) {
+                                return Some(m);
+                            }
                         }
                     }
+                    return None;
                 }
                 let base_ty = self.expr_ty(&base.span)?;
                 let unwrapped = match base_ty {
@@ -114,6 +139,8 @@ impl<'a> ExclusivityChecker<'a> {
                 };
                 let head = match unwrapped {
                     Ty::Prim(PrimTy::StaticStr) | Ty::StrLit => Some("str".to_string()),
+                    Ty::IntVar => Some("i64".to_string()),
+                    Ty::FloatVar => Some("f64".to_string()),
                     other => type_head_name(other),
                 }?;
                 self.typed.symbols.lookup_method(&head, field)
@@ -151,8 +178,18 @@ impl<'a> ExclusivityChecker<'a> {
     }
 
     fn check_block(&mut self, module_id: &str, block: &Block, locked: &BTreeSet<String>) {
+        let mut block_locked = locked.clone();
         for stmt in &block.stmts {
-            self.check_stmt(module_id, stmt, locked);
+            self.check_stmt(module_id, stmt, &block_locked);
+            if let StmtKind::Let { pattern, .. } = &stmt.kind {
+                if !block_locked.is_empty() {
+                    let mut names = Vec::new();
+                    Self::collect_pattern_names(pattern, &mut names);
+                    for n in names {
+                        block_locked.remove(&n);
+                    }
+                }
+            }
         }
     }
 
@@ -167,9 +204,19 @@ impl<'a> ExclusivityChecker<'a> {
                 self.check_expr(module_id, cond, locked);
                 self.check_block(module_id, body, locked);
             }
-            StmtKind::For { iter, body, .. } => {
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
                 self.check_expr(module_id, iter, locked);
-                self.check_block(module_id, body, locked);
+                if locked.is_empty() {
+                    self.check_block(module_id, body, locked);
+                } else {
+                    let inner_locked = Self::unlock_pattern(locked, pattern);
+                    self.check_block(module_id, body, &inner_locked);
+                }
             }
             StmtKind::With { bindings, body } => {
                 let mut inner_locked = locked.clone();
@@ -188,7 +235,7 @@ impl<'a> ExclusivityChecker<'a> {
                                 ));
                             }
                         }
-                        seen_roots.insert(root.clone(), b.is_inout);
+                        *seen_roots.entry(root.clone()).or_insert(false) |= b.is_inout;
                         if b.is_inout {
                             inner_locked.insert(root);
                         }
@@ -257,10 +304,7 @@ impl<'a> ExclusivityChecker<'a> {
                 let mut root_uses: HashMap<String, (bool, Span)> = HashMap::new();
 
                 if let ExprKind::Field { base, .. } = &callee.kind {
-                    let has_self_receiver = finfo
-                        .map(|f| f.params.first().is_some_and(|p| p.is_self))
-                        .unwrap_or_else(|| !is_ctor && !self.is_static_namespace_base(base));
-                    if has_self_receiver {
+                    if self.expr_ty(&base.span).is_some() {
                         self.check_expr(module_id, base, locked);
                         let recv_is_mut = finfo
                             .and_then(|f| f.params.first())
@@ -288,11 +332,14 @@ impl<'a> ExclusivityChecker<'a> {
                 for (i, arg) in args.iter().enumerate() {
                     self.check_expr(module_id, &arg.value, locked);
                     let matched_mode = if let Some(ref name) = arg.name {
-                        param_modes
-                            .iter()
-                            .find(|(pname, _)| *pname == Some(name.as_str()))
-                            .map(|(_, m)| *m)
-                            .or_else(|| param_modes.get(i).map(|(_, m)| *m))
+                        if finfo.is_some() {
+                            param_modes
+                                .iter()
+                                .find(|(pname, _)| *pname == Some(name.as_str()))
+                                .map(|(_, m)| *m)
+                        } else {
+                            param_modes.get(i).map(|(_, m)| *m)
+                        }
                     } else {
                         param_modes.get(i).map(|(_, m)| *m)
                     };
@@ -325,14 +372,15 @@ impl<'a> ExclusivityChecker<'a> {
 
                     let is_mut = expected_inout || arg.is_inout;
                     if let Some(root) = Self::root_place(&arg.value) {
-                        if let Some((prev_mut, _)) = root_uses.get(&root) {
+                        if let Some((prev_mut, _)) = root_uses.get_mut(&root) {
                             if *prev_mut || is_mut {
+                                *prev_mut |= is_mut;
                                 self.diagnostics.push(
                                     Diagnostic::error(
                                         "E_EXCLUSIVITY_CONFLICT",
                                         arg.span.clone(),
                                         format!(
-                                            "Exclusivity conflict: root place `{root}` cannot be passed as `inout` alongside another borrow of `{root}` in the same call."
+                                            "Exclusivity conflict: `{root}` cannot be borrowed as `inout` alongside another borrow of `{root}` in the same call."
                                         ),
                                     )
                                     .with_context("root", JsonValue::Str(root.clone())),
@@ -390,11 +438,17 @@ impl<'a> ExclusivityChecker<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 self.check_expr(module_id, scrutinee, locked);
                 for arm in arms {
+                    let arm_locked = if locked.is_empty() {
+                        None
+                    } else {
+                        Some(Self::unlock_pattern(locked, &arm.pattern))
+                    };
+                    let body_locked = arm_locked.as_ref().unwrap_or(locked);
                     match &arm.body {
                         ArmBody::Expr(e) | ArmBody::Fail(e) => {
-                            self.check_expr(module_id, e, locked)
+                            self.check_expr(module_id, e, body_locked)
                         }
-                        ArmBody::Return(Some(e)) => self.check_expr(module_id, e, locked),
+                        ArmBody::Return(Some(e)) => self.check_expr(module_id, e, body_locked),
                         _ => {}
                     }
                 }
@@ -546,19 +600,25 @@ pub fn good(inout v: Vec<u64>) -> u64 {
         let bad_with = r#"
 pub cap A { fn op_a(inout self) }
 pub cap B { fn op_b(self) }
+pub cap C { fn op_c(self) }
 pub struct Dev { pub count: u64 }
 impl A for Dev { fn op_a(inout self) {} }
 impl B for Dev { fn op_b(self) {} }
+impl C for Dev { fn op_c(self) {} }
 pub fn f() {
     let mut d = Dev(count: 0)
-    with { A: inout d, B: d } {
+    with { A: inout d, B: d, C: d } {
         A.op_a()
     }
 }
 "#;
         let diags = run_excl(bad_with);
-        assert!(
-            diags.iter().any(|d| d.code == "E_EXCLUSIVITY_CONFLICT"),
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.code == "E_EXCLUSIVITY_CONFLICT")
+                .count(),
+            2,
             "{diags:#?}"
         );
 
@@ -582,5 +642,116 @@ pub fn f() {
         let u_edit = &unexpected.verified_patches[0].edits[0];
         assert_eq!(u_edit.replacement, "");
         assert_eq!(&patch_src[u_edit.start..u_edit.end], "inout ");
+    }
+
+    #[test]
+    fn handles_with_shadowing_for_let_for_and_match_bindings() {
+        let ok = r#"
+pub cap Uart { fn write_byte(inout self, b: u8) }
+pub struct Dev { pub count: u64 }
+impl Uart for Dev { fn write_byte(inout self, b: u8) {} }
+pub fn shadow_ok(xs: Vec<u64>, opt: Option<u64>) -> u64 {
+    let mut d = Dev(count: 0)
+    let mut total: u64 = 0
+    with { Uart: inout d } {
+        Uart.write_byte(1)
+        for d in xs {
+            total = total + d
+        }
+        let m = match opt {
+            Some(d) => d,
+            None => 0,
+        }
+        total = total + m
+        let d: u64 = 42
+        total = total + d
+    }
+    return total
+}
+"#;
+        assert!(run_excl(ok).is_empty());
+
+        let bad_self_init = r#"
+pub cap Uart { fn write_byte(inout self, b: u8) }
+pub struct Dev { pub count: u64 }
+impl Uart for Dev { fn write_byte(inout self, b: u8) {} }
+pub fn bad() -> u64 {
+    let mut d = Dev(count: 0)
+    with { Uart: inout d } {
+        let d = d.count
+        return d
+    }
+}
+"#;
+        let diags = run_excl(bad_self_init);
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.code == "E_EXCLUSIVITY_CONFLICT")
+                .count(),
+            1,
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn detects_parenthesized_place_aliasing_and_symmetric_three_arg_conflict() {
+        let bad = r#"
+pub fn swap_two(inout a: u64, inout b: u64) {}
+pub fn three(a: u64, inout b: u64, c: u64) {}
+pub fn test_bad(inout v: Vec<u64>) {
+    swap_two(inout (v[0]), inout v[1])
+    three(v[0], inout v[1], v[2])
+}
+"#;
+        let diags = run_excl(bad);
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.code == "E_EXCLUSIVITY_CONFLICT")
+                .count(),
+            3,
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn closure_shadowing_top_level_inout_fn_and_cap_op_no_false_positive() {
+        let ok = r#"
+pub cap Uart { fn write_byte(inout self, b: u8) }
+pub struct Dev { pub count: u64 }
+impl Uart for Dev { fn write_byte(inout self, b: u8) {} }
+
+pub fn inc(inout x: u64) {}
+
+pub fn test_ok() -> u64 {
+    let inc: fn(u64) -> u64 = |x| x + 1
+    let a: u64 = 5
+    let res = inc(a)
+    let mut d = Dev(count: res)
+    with { Uart: inout d } {
+        Uart.write_byte(1)
+    }
+    return d.count
+}
+"#;
+        assert!(run_excl(ok).is_empty());
+    }
+
+    #[test]
+    fn emits_missing_inout_patch_at_named_arg_value_start() {
+        let src = "pub fn pair(first: u64, inout second: u64) {}\npub fn t() {\n    let a: u64 = 1\n    let mut b: u64 = 2\n    pair(second: b, first: a)\n}\n";
+        let diags = run_excl(src);
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+        let missing = &diags[0];
+        assert_eq!(missing.code, "E_MISSING_INOUT");
+        assert_eq!(missing.verified_patches.len(), 1);
+        let edit = &missing.verified_patches[0].edits[0];
+        let mut patched = src.to_string();
+        patched.replace_range(edit.start..edit.end, &edit.replacement);
+        assert!(
+            patched.contains("pair(second: inout b, first: a)"),
+            "{patched}"
+        );
     }
 }
