@@ -223,8 +223,14 @@ pub fn apply_edits(source: &str, edits: &[PatchEdit]) -> Option<String> {
 pub fn verify_syntax_patches(file_name: &str, source: &str, diagnostics: &mut [Diagnostic]) {
     for diag in diagnostics.iter_mut() {
         for patch in diag.verified_patches.iter_mut() {
-            if patch.edits.is_empty() || patch.edits.iter().any(|e| e.file != file_name) {
+            if patch.edits.is_empty() {
                 patch.verified = false;
+                patch.blocked_by = Some("Patch contains no edits".into());
+                continue;
+            }
+            if patch.edits.iter().any(|e| e.file != file_name) {
+                patch.verified = false;
+                patch.blocked_by = Some("Patch edits target a different file".into());
                 continue;
             }
             let Some(patched_src) = apply_edits(source, &patch.edits) else {
@@ -456,6 +462,14 @@ mod tests {
                     }],
                 },
             ),
+            Diagnostic::error("E_TEST", Span::new("t.faro", 0, 3), "test").with_patch(
+                VerifiedPatch {
+                    title: "Empty edits".into(),
+                    verified: true,
+                    blocked_by: None,
+                    edits: vec![],
+                },
+            ),
         ];
 
         verify_syntax_patches("t.faro", src, &mut diags);
@@ -466,5 +480,16 @@ mod tests {
             Some("Invalid or overlapping patch edit spans")
         );
         assert!(!diags[1].verified_patches[0].verified);
+        assert!(diags[1].verified_patches[0].blocked_by.is_some());
+        assert_eq!(
+            diags[1].verified_patches[0].blocked_by.as_deref(),
+            Some("Patch edits target a different file")
+        );
+        assert!(!diags[2].verified_patches[0].verified);
+        assert!(diags[2].verified_patches[0].blocked_by.is_some());
+        assert_eq!(
+            diags[2].verified_patches[0].blocked_by.as_deref(),
+            Some("Patch contains no edits")
+        );
     }
 }
