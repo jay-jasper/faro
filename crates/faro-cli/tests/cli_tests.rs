@@ -21,10 +21,22 @@ fn check_json_succeeds_on_valid_corpus_and_meets_latency_budget() {
         .args(["check", "--json", valid_dir.to_str().unwrap()])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.starts_with(r#"{"ok":true,"elapsed_ms":"#), "{stdout}");
-    assert!(stdout.ends_with(r#","diagnostics":[]}"#) || stdout.trim_end().ends_with(r#","diagnostics":[]}"#), "{stdout}");
+    assert!(
+        stdout.starts_with(r#"{"ok":true,"elapsed_ms":"#),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with(r#","diagnostics":[]}"#)
+            || stdout.trim_end().ends_with(r#","diagnostics":[]}"#),
+        "{stdout}"
+    );
 
     // Single-file latency check (< 50ms target)
     let single = repo_root().join("spec/examples/valid/06_kernel_uart.faro");
@@ -55,7 +67,10 @@ fn check_json_reports_rustism_with_verified_patch_and_exit_1() {
     assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains(r#""ok":false"#), "{stdout}");
-    assert!(stdout.contains(r#""code":"E_RUSTISM_BRACE_STRUCT""#), "{stdout}");
+    assert!(
+        stdout.contains(r#""code":"E_RUSTISM_BRACE_STRUCT""#),
+        "{stdout}"
+    );
     assert!(stdout.contains(r#""verified":true"#), "{stdout}");
 }
 
@@ -75,4 +90,29 @@ fn check_returns_exit_2_on_missing_path() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn help_writes_usage_to_stdout_and_errors_write_to_stderr() {
+    for flag in ["--help", "-h"] {
+        let out = faro_bin().arg(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stdout.contains("Usage:"),
+            "expected usage on stdout for {flag}: {stdout}"
+        );
+        assert!(
+            stderr.is_empty(),
+            "expected empty stderr for {flag}: {stderr}"
+        );
+    }
+
+    let err_out = faro_bin().output().unwrap();
+    assert_eq!(err_out.status.code(), Some(2));
+    assert!(String::from_utf8(err_out.stdout).unwrap().is_empty());
+    assert!(String::from_utf8(err_out.stderr)
+        .unwrap()
+        .contains("Usage:"));
 }

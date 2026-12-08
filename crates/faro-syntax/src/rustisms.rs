@@ -1,16 +1,6 @@
 use faro_diag::{Diagnostic, JsonValue, PatchEdit, Span, VerifiedPatch};
 
 pub fn rustism_ref_borrow(span: Span, is_mut: bool, is_type_pos: bool) -> Diagnostic {
-    let title = if is_mut {
-        if is_type_pos {
-            "Remove `&mut` from type and put `inout` before parameter name"
-        } else {
-            "Replace `&mut ` with `inout `"
-        }
-    } else {
-        "Remove `&` (Faro borrows read-only by default)"
-    };
-
     let mut diag = Diagnostic::error(
         "E_RUSTISM_REF_BORROW",
         span.clone(),
@@ -22,23 +12,27 @@ pub fn rustism_ref_borrow(span: Span, is_mut: bool, is_type_pos: bool) -> Diagno
     )
     .with_context("rust_syntax", JsonValue::Str(if is_mut { "&mut" } else { "&" }.into()));
 
-    let replacement = if is_mut && !is_type_pos {
-        "inout ".to_string()
-    } else {
-        String::new()
-    };
-
-    diag = diag.with_patch(VerifiedPatch {
-        title: title.into(),
-        verified: false,
-        blocked_by: None,
-        edits: vec![PatchEdit {
-            file: span.file,
-            start: span.start,
-            end: span.end,
-            replacement,
-        }],
-    });
+    if !(is_mut && is_type_pos) {
+        let (title, replacement) = if is_mut {
+            ("Replace `&mut ` with `inout `", "inout ".to_string())
+        } else {
+            (
+                "Remove `&` (Faro borrows read-only by default)",
+                String::new(),
+            )
+        };
+        diag = diag.with_patch(VerifiedPatch {
+            title: title.into(),
+            verified: false,
+            blocked_by: None,
+            edits: vec![PatchEdit {
+                file: span.file,
+                start: span.start,
+                end: span.end,
+                replacement,
+            }],
+        });
+    }
     diag
 }
 
@@ -193,7 +187,9 @@ pub fn rustism_dyn_impl_trait(span: Span, kw: &str) -> Diagnostic {
     Diagnostic::error(
         "E_RUSTISM_DYN_IMPL_TRAIT",
         span,
-        format!("Faro has no `{kw} Trait` types; use generic bounds `<T: Trait>`, `enum`, or `cap`."),
+        format!(
+            "Faro has no `{kw} Trait` types; use generic bounds `<T: Trait>`, `enum`, or `cap`."
+        ),
     )
     .with_context("rust_syntax", JsonValue::Str(format!("{kw} Trait")))
 }
@@ -294,6 +290,27 @@ mod tests {
     }
 
     #[test]
+    fn does_not_emit_verified_patch_for_mut_borrow_in_type_position() {
+        let src = "pub fn inc(x: &mut u64) { x = x + 1 }\n";
+        let res = parse_file_with_verified_patches("t.faro", src);
+        let ref_diags: Vec<_> = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_RUSTISM_REF_BORROW")
+            .collect();
+        assert_eq!(ref_diags.len(), 1, "got: {:#?}", res.diagnostics);
+        assert!(
+            ref_diags[0].verified_patches.is_empty(),
+            "expected no partial auto-patch for `&mut` in type position, got: {:#?}",
+            ref_diags[0].verified_patches
+        );
+        assert!(
+            !ref_diags[0].verified_patches.iter().any(|p| p.verified),
+            "must not emit verified: true patch for `&mut` in type position"
+        );
+    }
+
+    #[test]
     fn detects_all_remaining_rustism_codes() {
         let r_async =
             parse_file_with_verified_patches("a.faro", "pub async fn f() -> u64 { return 1 }\n");
@@ -304,7 +321,11 @@ mod tests {
             "b.faro",
             "pub fn f() -> Vec<u8> { return Vec::<u8>::new() }\n",
         );
-        let codes: Vec<_> = r_turbo.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        let codes: Vec<_> = r_turbo
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
         assert!(codes.contains(&"E_RUSTISM_TURBOFISH"), "{codes:?}");
         assert!(codes.contains(&"E_RUSTISM_DOUBLE_COLON"), "{codes:?}");
 

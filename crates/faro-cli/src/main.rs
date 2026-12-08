@@ -8,10 +8,11 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
+const USAGE: &str =
+    "Usage:\n  faro check [--json] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help";
+
 fn print_usage() {
-    eprintln!(
-        "Usage:\n  faro check [--json] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help"
-    );
+    eprintln!("{USAGE}");
 }
 
 fn collect_faro_paths(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -140,7 +141,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "--help" | "-h" => {
-            print_usage();
+            println!("{USAGE}");
             ExitCode::SUCCESS
         }
         other => {

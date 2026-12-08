@@ -100,16 +100,16 @@ pub fn lex(file_name: &str, source: &str) -> LexOutput {
                     && bytes[i + 3] == b'\''
                 {
                     Some(i + 4)
-                    } else if let Some(ch) = source[i + 1..].chars().next() {
-                        let after_ch = i + 1 + ch.len_utf8();
-                        if ch != '\'' && ch != '\n' && after_ch < n && bytes[after_ch] == b'\'' {
-                            Some(after_ch + 1)
-                        } else {
-                            None
-                        }
+                } else if let Some(ch) = source[i + 1..].chars().next() {
+                    let after_ch = i + 1 + ch.len_utf8();
+                    if ch != '\'' && ch != '\n' && after_ch < n && bytes[after_ch] == b'\'' {
+                        Some(after_ch + 1)
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
 
                 if let Some(end) = char_end {
                     raw.push(RawItem::Tok(Token {
@@ -119,7 +119,8 @@ pub fn lex(file_name: &str, source: &str) -> LexOutput {
                         is_virtual_semi: false,
                     }));
                     i = end;
-                } else if i + 1 < n && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                } else if i + 1 < n && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                {
                     i += 2;
                     while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                         i += 1;
@@ -409,7 +410,10 @@ mod tests {
         let src = "fn f() { task.scope(|s| {\n a()\n b()\n}) }\n";
         let out = lex("t.faro", src);
         assert!(out.diagnostics.is_empty());
-        assert!(out.tokens.iter().any(|t| t.kind == Semi && t.is_virtual_semi));
+        assert!(out
+            .tokens
+            .iter()
+            .any(|t| t.kind == Semi && t.is_virtual_semi));
     }
 
     #[test]
@@ -456,7 +460,10 @@ mod tests {
     #[test]
     fn detects_rust_lifetime_and_double_colon_tokens() {
         let out = lex("r.faro", "fn f<'a>(x: &'a u8) { Vec::new() }");
-        assert!(out.tokens.iter().any(|t| t.kind == Lifetime && t.lexeme == "'a"));
+        assert!(out
+            .tokens
+            .iter()
+            .any(|t| t.kind == Lifetime && t.lexeme == "'a"));
         assert!(out.tokens.iter().any(|t| t.kind == ColonColon));
     }
 
@@ -479,7 +486,10 @@ mod tests {
 
     #[test]
     fn suppresses_virtual_semi_inside_parens_and_before_dot_or_explicit_semi() {
-        let out = lex("p.faro", "call(\n  a,\n  b\n)\nobj\n  .method()\nx = 1\n;\n");
+        let out = lex(
+            "p.faro",
+            "call(\n  a,\n  b\n)\nobj\n  .method()\nx = 1\n;\n",
+        );
         assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
         let virtual_semis: Vec<_> = out
             .tokens

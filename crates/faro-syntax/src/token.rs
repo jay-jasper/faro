@@ -190,15 +190,7 @@ impl TokenKind {
         use TokenKind::*;
         matches!(
             self,
-            KwElse
-                | KwContract
-                | KwUses
-                | KwInvariant
-                | KwDecreases
-                | LBrace
-                | Dot
-                | Semi
-                | Eof
+            KwElse | KwContract | KwUses | KwInvariant | KwDecreases | LBrace | Dot | Semi | Eof
         )
     }
 }

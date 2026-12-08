@@ -831,7 +831,9 @@ impl Parser {
 
     fn parse_extern_block(&mut self) -> ExternBlock {
         let start = self.expect(TokenKind::KwExtern, "`extern`").span;
-        let abi = self.expect(TokenKind::StringLit, "ABI string literal").lexeme;
+        let abi = self
+            .expect(TokenKind::StringLit, "ABI string literal")
+            .lexeme;
         self.expect(TokenKind::LBrace, "`{`");
         self.skip_semis();
         let mut sigs = Vec::new();
@@ -860,7 +862,8 @@ impl Parser {
         while self.at(TokenKind::Dot) || self.at(TokenKind::ColonColon) {
             if self.at(TokenKind::ColonColon) {
                 let cc = self.bump();
-                self.diagnostics.push(rustisms::rustism_double_colon(cc.span));
+                self.diagnostics
+                    .push(rustisms::rustism_double_colon(cc.span));
             } else {
                 self.bump();
             }
@@ -984,7 +987,9 @@ impl Parser {
             return self.parse_non_fn_type();
         }
         // Rustism: `dyn Trait` / `impl Trait` in type position
-        if (self.at(TokenKind::Ident) && self.cur().lexeme == "dyn" && self.peek(1).kind == TokenKind::Ident)
+        if (self.at(TokenKind::Ident)
+            && self.cur().lexeme == "dyn"
+            && self.peek(1).kind == TokenKind::Ident)
             || (self.at(TokenKind::KwImpl) && self.peek(1).kind == TokenKind::Ident)
         {
             let kw = self.bump();
@@ -1067,7 +1072,8 @@ impl Parser {
         while self.at(TokenKind::Dot) || self.at(TokenKind::ColonColon) {
             if self.at(TokenKind::ColonColon) {
                 let cc = self.bump();
-                self.diagnostics.push(rustisms::rustism_double_colon(cc.span));
+                self.diagnostics
+                    .push(rustisms::rustism_double_colon(cc.span));
             } else {
                 self.bump();
             }
@@ -1940,7 +1946,10 @@ impl Parser {
                     "Expected expression, found {:?} ({:?}).",
                     tok.kind, tok.lexeme
                 ));
-                if !self.at(TokenKind::Eof) && !self.at(TokenKind::RBrace) && !self.at(TokenKind::Semi) {
+                if !self.at(TokenKind::Eof)
+                    && !self.at(TokenKind::RBrace)
+                    && !self.at(TokenKind::Semi)
+                {
                     self.bump();
                 }
                 Expr {
@@ -2057,7 +2066,8 @@ impl Parser {
                 while self.at(TokenKind::Dot) || self.at(TokenKind::ColonColon) {
                     if self.at(TokenKind::ColonColon) {
                         let cc = self.bump();
-                        self.diagnostics.push(rustisms::rustism_double_colon(cc.span));
+                        self.diagnostics
+                            .push(rustisms::rustism_double_colon(cc.span));
                     } else {
                         self.bump();
                     }
@@ -2299,10 +2309,7 @@ async fn bad<'a>(x: &mut u64, y: &str, d: dyn Show, i: impl Show) -> u64 {
             "E_RUSTISM_MACRO",
             "E_RUSTISM_AS_CAST",
         ] {
-            assert!(
-                codes.contains(&expected),
-                "missing {expected} in {codes:?}"
-            );
+            assert!(codes.contains(&expected), "missing {expected} in {codes:?}");
         }
     }
 

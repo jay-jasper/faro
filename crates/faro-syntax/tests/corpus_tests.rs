@@ -80,6 +80,10 @@ fn parses_all_faro_blocks_in_ai_primer() {
             "unexpected diagnostics in {name}: {:#?}",
             res.diagnostics
         );
+        assert!(
+            !res.file.items.is_empty(),
+            "{name} parsed zero items in ai-primer.md"
+        );
     }
 }
 
@@ -87,19 +91,59 @@ fn parses_all_faro_blocks_in_ai_primer() {
 fn rejects_all_invalid_rustism_examples_with_dedicated_codes() {
     let dir = repo_root().join("spec/examples/invalid");
     let expected = [
-        ("01_rust_ref_borrow.faro", "E_RUSTISM_REF_BORROW"),
-        ("02_rust_brace_struct.faro", "E_RUSTISM_BRACE_STRUCT"),
-        ("03_rust_turbofish.faro", "E_RUSTISM_TURBOFISH"),
-        ("04_rust_async_fn.faro", "E_RUSTISM_ASYNC_FN"),
+        (
+            "01_rust_ref_borrow.faro",
+            "E_RUSTISM_REF_BORROW",
+            false,
+            true,
+        ),
+        (
+            "02_rust_brace_struct.faro",
+            "E_RUSTISM_BRACE_STRUCT",
+            true,
+            false,
+        ),
+        ("03_rust_turbofish.faro", "E_RUSTISM_TURBOFISH", false, true),
+        ("04_rust_async_fn.faro", "E_RUSTISM_ASYNC_FN", true, false),
     ];
-    for (file, expected_code) in expected {
+    let files = collect_faro_files(&dir);
+    let actual_names: Vec<String> = files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let expected_names: Vec<&str> = expected.iter().map(|(file, _, _, _)| *file).collect();
+    assert_eq!(
+        actual_names, expected_names,
+        "invalid corpus files must match expected test table"
+    );
+
+    for (file, expected_code, expected_verified, expected_blocked) in expected {
         let path = dir.join(file);
         let src = fs::read_to_string(&path).unwrap();
         let res = parse_file_with_verified_patches(file, &src);
+        let diag = res
+            .diagnostics
+            .iter()
+            .find(|d| d.code == expected_code)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected {expected_code} for {file}, got: {:#?}",
+                    res.diagnostics
+                )
+            });
         assert!(
-            res.diagnostics.iter().any(|d| d.code == expected_code),
-            "expected {expected_code} for {file}, got: {:#?}",
-            res.diagnostics
+            !diag.verified_patches.is_empty(),
+            "expected non-empty verified_patches for {file} ({expected_code})"
+        );
+        let patch = &diag.verified_patches[0];
+        assert_eq!(
+            patch.verified, expected_verified,
+            "unexpected verified flag for {file} ({expected_code}): {patch:#?}"
+        );
+        assert_eq!(
+            patch.blocked_by.is_some(),
+            expected_blocked,
+            "unexpected blocked_by for {file} ({expected_code}): {patch:#?}"
         );
     }
 }
