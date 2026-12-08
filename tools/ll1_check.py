@@ -91,7 +91,7 @@ def parse_grammar(text: str) -> Grammar:
                 alts.append([] if current == [EPSILON] else current)
                 current = []
             elif tk in ("IDENT", "QUOTED"):
-                if tv == EPSILON and current:
+                if (tv == EPSILON and current) or current == [EPSILON]:
                     raise ValueError(f"Line {tl}: EMPTY must appear alone in alternative of {lhs!r}")
                 current.append(tv)
             else:
@@ -221,6 +221,36 @@ def build_ll1_table(
                         table[key] = alt
                         origin[key] = (alt, "FOLLOW")
 
+    # Detect direct and indirect left recursion via leftmost-derivation graph
+    left_edges: dict[str, set[str]] = {nt: set() for nt in grammar.nonterminals}
+    for nt, alts in grammar.rules.items():
+        for alt in alts:
+            for sym in alt:
+                if is_terminal(sym):
+                    break
+                left_edges[nt].add(sym)
+                if EPSILON not in first[sym]:
+                    break
+
+    state: dict[str, int] = {nt: 0 for nt in grammar.nonterminals}
+    path: list[str] = []
+
+    def _dfs_left(u: str) -> None:
+        state[u] = 1
+        path.append(u)
+        for v in sorted(left_edges[u]):
+            if state[v] == 1:
+                cycle = path[path.index(v) :] + [v]
+                conflicts.append(f"Left recursion detected: {' -> '.join(cycle)}")
+            elif state[v] == 0:
+                _dfs_left(v)
+        path.pop()
+        state[u] = 2
+
+    for nt in sorted(grammar.nonterminals):
+        if state[nt] == 0:
+            _dfs_left(nt)
+
     # Check unreachable nonterminals
     reachable: set[str] = {grammar.start}
     work = [grammar.start]
@@ -235,6 +265,11 @@ def build_ll1_table(
     for nt in unreachable:
         conflicts.append(f"Unreachable nonterminal: {nt}")
 
+    # Check reachable unproductive nonterminals (empty FIRST set)
+    for nt in sorted(reachable):
+        if not first[nt]:
+            conflicts.append(f"Unproductive nonterminal: {nt}")
+
     return table, conflicts
 
 
@@ -246,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         g = parse_grammar(args.grammar.read_text(encoding="utf-8"))
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
