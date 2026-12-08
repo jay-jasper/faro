@@ -30,6 +30,15 @@ class TestGrammarSmoke(unittest.TestCase):
         src = "pub fn f() -> u64\ncontract {\n require true\n} {\n if true { return 1 }\n else { return 2 }\n}\n"
         self.parser.parse(src, "contract_else.faro")
 
+    def test_lexer_suppresses_semi_before_uses(self):
+        cases = [
+            ("fn_uses.faro", "pub fn f() -> u64\nuses [Alloc] { return 1 }\n"),
+            ("impl_uses.faro", "impl Db for PgPool\nuses [Net] { fn ping(self) {} }\n"),
+        ]
+        for filename, src in cases:
+            with self.subTest(filename=filename):
+                self.parser.parse(src, filename)
+
     def test_lexer_range_not_float(self):
         toks = smoke.tokenize("0..10")
         self.assertEqual([t.kind for t in toks], ["INT_LIT", "'..'", "INT_LIT", "EOF"])

@@ -44,7 +44,7 @@ When a newline (`\n`) is encountered:
      `{ IDENT, INT_LIT, FLOAT_LIT, STRING_LIT, CHAR_LIT, 'true', 'false', 'self', ')', ']', '}', '?', 'break', 'continue', 'return', 'await', '>' }`.
 2. Look ahead past any whitespace, comments, and further newlines to the next real token `next_tok`.
    - Suppress virtual `SEMI` if `next_tok` is in `CONTINUATION_TOKENS`:
-     `{ 'else', 'contract', 'invariant', 'decreases', '{', '.' }`.
+     `{ 'else', 'contract', 'uses', 'invariant', 'decreases', '{', '.' }`.
    - Suppress virtual `SEMI` if `next_tok` is `EOF` or `SEMI`.
 3. Otherwise emit a single `SEMI` token (coalescing consecutive blank lines into at most one virtual `SEMI`).
 

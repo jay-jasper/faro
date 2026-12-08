@@ -35,7 +35,7 @@ STMT_END_TOKENS: frozenset[str] = frozenset(
 )
 
 CONTINUATION_TOKENS: frozenset[str] = frozenset(
-    {"'else'", "'contract'", "'invariant'", "'decreases'", "'{'", "'.'", "SEMI", "EOF"}
+    {"'else'", "'contract'", "'uses'", "'invariant'", "'decreases'", "'{'", "'.'", "SEMI", "EOF"}
 )
 
 _MULTI_OPS = ("->", "=>", "..", "||", "&&", "==", "!=", "<=", ">=", "<<", ">>")

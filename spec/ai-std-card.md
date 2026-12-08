@@ -25,5 +25,5 @@ Built-in types, capabilities, and methods in Phase 0a (`spec/std/phase0a_prelude
 ## Systems
 - `Clock.now() -> u64`
 - `Atomic<T>`: `Atomic.new(v), .load(Ordering), .store(v, Ordering), .fetch_add(delta, Ordering) -> T`
-- `Hardware.map<T>(addr: usize) -> Mmio<T>, Hardware.asm(instr: static str)` (both require `unsafe` + `uses [Hardware]`)
+- `Hardware.map(addr: usize) -> Mmio<T>, Hardware.asm(instr: static str)` (both require `unsafe` + `uses [Hardware]`)
 - `Volatile<T>`: `.read() -> T uses [Hardware], .write(v) uses [Hardware]`
