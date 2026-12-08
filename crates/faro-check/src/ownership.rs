@@ -142,7 +142,7 @@ impl<'a> OwnershipChecker<'a> {
                 );
             }
         }
-        self.check_block(module_id, &decl.body, &mut env, has_alloc, false);
+        self.check_block(module_id, &decl.body, &mut env, has_alloc, None);
     }
 
     fn check_block(
@@ -151,11 +151,11 @@ impl<'a> OwnershipChecker<'a> {
         block: &Block,
         env: &mut HashMap<String, BindingState>,
         has_alloc: bool,
-        in_loop: bool,
+        loop_outer: Option<&BTreeSet<String>>,
     ) {
         let outer_keys: BTreeSet<String> = env.keys().cloned().collect();
         for stmt in &block.stmts {
-            self.check_stmt(module_id, stmt, env, has_alloc, in_loop, &outer_keys);
+            self.check_stmt(module_id, stmt, env, has_alloc, loop_outer);
         }
         // Remove block-local bindings while preserving move updates on outer bindings
         env.retain(|k, _| outer_keys.contains(k));
@@ -167,8 +167,7 @@ impl<'a> OwnershipChecker<'a> {
         stmt: &Stmt,
         env: &mut HashMap<String, BindingState>,
         has_alloc: bool,
-        in_loop: bool,
-        loop_outer: &BTreeSet<String>,
+        loop_outer: Option<&BTreeSet<String>>,
     ) {
         match &stmt.kind {
             StmtKind::Let {
@@ -177,24 +176,24 @@ impl<'a> OwnershipChecker<'a> {
                 value,
                 ..
             } => {
-                self.check_value_move_or_copy(
-                    module_id, value, env, has_alloc, in_loop, loop_outer,
-                );
+                self.check_value_move_or_copy(module_id, value, env, has_alloc, loop_outer);
                 let val_ty = self.expr_ty(&value.span).cloned().unwrap_or(Ty::Error);
                 self.bind_pattern(pattern, &val_ty, *is_mut, Some(stmt.span.clone()), env);
             }
             StmtKind::Return(Some(e)) => {
-                self.check_value_move_or_copy(module_id, e, env, has_alloc, in_loop, loop_outer);
+                self.check_value_move_or_copy(module_id, e, env, has_alloc, loop_outer);
             }
             StmtKind::Fail(e) => {
-                self.check_value_move_or_copy(module_id, e, env, has_alloc, in_loop, loop_outer);
+                self.check_value_move_or_copy(module_id, e, env, has_alloc, loop_outer);
             }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::While { cond, body, .. } => {
-                self.check_expr_borrow(module_id, cond, env, has_alloc);
-                let pre_loop_keys: BTreeSet<String> = env.keys().cloned().collect();
-                self.check_block(module_id, body, env, has_alloc, true);
-                let _ = pre_loop_keys;
+                self.check_expr_borrow(module_id, cond, env, has_alloc, loop_outer);
+                let mut new_outer: BTreeSet<String> = env.keys().cloned().collect();
+                if let Some(enclosing) = loop_outer {
+                    new_outer.extend(enclosing.iter().cloned());
+                }
+                self.check_block(module_id, body, env, has_alloc, Some(&new_outer));
             }
             StmtKind::For {
                 is_inout,
@@ -205,7 +204,7 @@ impl<'a> OwnershipChecker<'a> {
                 if *is_inout {
                     self.check_place_mutable(iter, env);
                 } else {
-                    self.check_expr_borrow(module_id, iter, env, has_alloc);
+                    self.check_expr_borrow(module_id, iter, env, has_alloc, loop_outer);
                 }
                 let elem_ty = match self.expr_ty(&iter.span) {
                     Some(Ty::Range(inner)) => (**inner).clone(),
@@ -220,9 +219,13 @@ impl<'a> OwnershipChecker<'a> {
                     }
                     _ => Ty::Error,
                 };
+                let mut new_outer: BTreeSet<String> = env.keys().cloned().collect();
+                if let Some(enclosing) = loop_outer {
+                    new_outer.extend(enclosing.iter().cloned());
+                }
                 let mut inner_env = env.clone();
                 self.bind_pattern(pattern, &elem_ty, *is_inout, None, &mut inner_env);
-                self.check_block(module_id, body, &mut inner_env, has_alloc, true);
+                self.check_block(module_id, body, &mut inner_env, has_alloc, Some(&new_outer));
                 for (k, st) in inner_env {
                     if let Some(outer) = env.get_mut(&k) {
                         if st.moved_at.is_some() {
@@ -237,18 +240,16 @@ impl<'a> OwnershipChecker<'a> {
                     if b.is_inout {
                         self.check_place_mutable(&b.value, env);
                     } else {
-                        self.check_expr_borrow(module_id, &b.value, env, has_alloc);
+                        self.check_expr_borrow(module_id, &b.value, env, has_alloc, loop_outer);
                     }
                     if b.cap_name == "Alloc" {
                         inner_alloc = true;
                     }
                 }
-                self.check_block(module_id, body, env, inner_alloc, in_loop);
+                self.check_block(module_id, body, env, inner_alloc, loop_outer);
             }
             StmtKind::Assign { target, value } => {
-                self.check_value_move_or_copy(
-                    module_id, value, env, has_alloc, in_loop, loop_outer,
-                );
+                self.check_value_move_or_copy(module_id, value, env, has_alloc, loop_outer);
                 // Reassigning a whole local variable revives it if previously moved
                 if let ExprKind::Ident(name) = &target.kind {
                     if let Some(st) = env.get_mut(name) {
@@ -262,7 +263,7 @@ impl<'a> OwnershipChecker<'a> {
                 }
             }
             StmtKind::Expr(e) => {
-                self.check_expr_borrow(module_id, e, env, has_alloc);
+                self.check_expr_borrow(module_id, e, env, has_alloc, loop_outer);
             }
         }
     }
@@ -383,67 +384,99 @@ impl<'a> OwnershipChecker<'a> {
         self.diagnostics.push(diag);
     }
 
+    fn check_binding_move_or_copy(
+        &mut self,
+        name: &str,
+        span: &Span,
+        env: &mut HashMap<String, BindingState>,
+        has_alloc: bool,
+        loop_outer: Option<&BTreeSet<String>>,
+    ) {
+        if let Some(st) = env.get_mut(name) {
+            if let Some(ref moved) = st.moved_at {
+                let moved_clone = moved.clone();
+                self.emit_use_after_move(name, span, &moved_clone);
+                return;
+            }
+            match st.form {
+                ValueForm::Shared => {
+                    if !has_alloc {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_SHARED_COPY_NO_ALLOC",
+                            span.clone(),
+                            format!(
+                                "Copying or moving `shared` value `{name}` requires `Alloc` capability (RC operations are forbidden without `Alloc`)."
+                            ),
+                        ));
+                    }
+                }
+                ValueForm::Owned | ValueForm::Unique => {
+                    if st.is_borrow_param {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_MOVE_FROM_BORROW",
+                            span.clone(),
+                            format!(
+                                "Cannot move `{name}` out of a read-only borrow parameter; declare `take {name}` or call `.copy()`."
+                            ),
+                        ));
+                    } else {
+                        if loop_outer.is_some_and(|o| o.contains(name)) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E_USE_AFTER_MOVE",
+                                span.clone(),
+                                format!("Cannot move outer value `{name}` inside a loop body."),
+                            ));
+                        }
+                        st.moved_at = Some(span.clone());
+                    }
+                }
+                ValueForm::View if Self::is_mut_view(&st.ty) => {
+                    if loop_outer.is_some_and(|o| o.contains(name)) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_USE_AFTER_MOVE",
+                            span.clone(),
+                            format!("Cannot move outer value `{name}` inside a loop body."),
+                        ));
+                    }
+                    st.moved_at = Some(span.clone());
+                }
+                ValueForm::Trivial | ValueForm::View => {}
+            }
+        }
+    }
+
+    fn check_binding_borrow(
+        &mut self,
+        name: &str,
+        span: &Span,
+        env: &HashMap<String, BindingState>,
+    ) {
+        if let Some(st) = env.get(name) {
+            if let Some(ref moved) = st.moved_at {
+                let moved_clone = moved.clone();
+                self.emit_use_after_move(name, span, &moved_clone);
+            }
+        }
+    }
+
     fn check_value_move_or_copy(
         &mut self,
         module_id: &str,
         expr: &Expr,
         env: &mut HashMap<String, BindingState>,
         has_alloc: bool,
-        in_loop: bool,
-        loop_outer: &BTreeSet<String>,
+        loop_outer: Option<&BTreeSet<String>>,
     ) {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                if let Some(st) = env.get_mut(name) {
-                    if let Some(ref moved) = st.moved_at {
-                        let moved_clone = moved.clone();
-                        self.emit_use_after_move(name, &expr.span, &moved_clone);
-                        return;
-                    }
-                    match st.form {
-                        ValueForm::Shared => {
-                            if !has_alloc {
-                                self.diagnostics.push(Diagnostic::error(
-                                    "E_SHARED_COPY_NO_ALLOC",
-                                    expr.span.clone(),
-                                    format!(
-                                        "Copying or moving `shared` value `{name}` requires `Alloc` capability (RC operations are forbidden without `Alloc`)."
-                                    ),
-                                ));
-                            }
-                        }
-                        ValueForm::Owned | ValueForm::Unique => {
-                            if st.is_borrow_param {
-                                self.diagnostics.push(Diagnostic::error(
-                                    "E_MOVE_FROM_BORROW",
-                                    expr.span.clone(),
-                                    format!(
-                                        "Cannot move `{name}` out of a read-only borrow parameter; declare `take {name}` or call `.copy()`."
-                                    ),
-                                ));
-                            } else {
-                                if in_loop && loop_outer.contains(name) {
-                                    self.diagnostics.push(Diagnostic::error(
-                                        "E_USE_AFTER_MOVE",
-                                        expr.span.clone(),
-                                        format!(
-                                            "Cannot move outer value `{name}` inside a loop body."
-                                        ),
-                                    ));
-                                }
-                                st.moved_at = Some(expr.span.clone());
-                            }
-                        }
-                        ValueForm::View if Self::is_mut_view(&st.ty) => {
-                            st.moved_at = Some(expr.span.clone());
-                        }
-                        ValueForm::Trivial | ValueForm::View => {}
-                    }
-                }
+                self.check_binding_move_or_copy(name, &expr.span, env, has_alloc, loop_outer);
+            }
+            ExprKind::SelfRef => {
+                self.check_binding_move_or_copy("self", &expr.span, env, has_alloc, loop_outer);
             }
             ExprKind::Index { base, index } => {
-                self.check_expr_borrow(module_id, base, env, has_alloc);
-                self.check_expr_borrow(module_id, index, env, has_alloc);
+                self.check_expr_borrow(module_id, base, env, has_alloc, loop_outer);
+                self.check_expr_borrow(module_id, index, env, has_alloc, loop_outer);
                 if let Some(elem_ty) = self.expr_ty(&expr.span) {
                     let form = self.form_of(elem_ty);
                     if matches!(form, ValueForm::Owned | ValueForm::Unique)
@@ -466,14 +499,12 @@ impl<'a> OwnershipChecker<'a> {
                     }
                 }
             }
-            ExprKind::Tuple(elems) => {
+            ExprKind::Tuple(elems) | ExprKind::Array(elems) => {
                 for e in elems {
-                    self.check_value_move_or_copy(
-                        module_id, e, env, has_alloc, in_loop, loop_outer,
-                    );
+                    self.check_value_move_or_copy(module_id, e, env, has_alloc, loop_outer);
                 }
             }
-            _ => self.check_expr_borrow(module_id, expr, env, has_alloc),
+            _ => self.check_expr_borrow(module_id, expr, env, has_alloc, loop_outer),
         }
     }
 
@@ -536,33 +567,34 @@ impl<'a> OwnershipChecker<'a> {
         expr: &Expr,
         env: &mut HashMap<String, BindingState>,
         has_alloc: bool,
+        loop_outer: Option<&BTreeSet<String>>,
     ) {
-        let empty_outer = BTreeSet::new();
         match &expr.kind {
             ExprKind::Ident(name) => {
-                if let Some(st) = env.get(name) {
-                    if let Some(ref moved) = st.moved_at {
-                        let moved_clone = moved.clone();
-                        self.emit_use_after_move(name, &expr.span, &moved_clone);
-                    }
-                }
+                self.check_binding_borrow(name, &expr.span, env);
+            }
+            ExprKind::SelfRef => {
+                self.check_binding_borrow("self", &expr.span, env);
             }
             ExprKind::Call { callee, args } => {
-                // Struct constructor moves/copies each field argument
-                if let ExprKind::Ident(name) = &callee.kind {
-                    if self.typed.symbols.structs.contains_key(name) {
-                        for a in args {
-                            self.check_value_move_or_copy(
-                                module_id,
-                                &a.value,
-                                env,
-                                has_alloc,
-                                false,
-                                &empty_outer,
-                            );
-                        }
-                        return;
+                // Struct and enum variant constructors move/copy each argument
+                let is_value_ctor = match &callee.kind {
+                    ExprKind::Ident(name) => {
+                        self.typed.symbols.structs.contains_key(name)
+                            || matches!(name.as_str(), "Some" | "Ok" | "Err")
                     }
+                    ExprKind::Field { base, field } => {
+                        matches!(&base.kind, ExprKind::Ident(e) if self.typed.symbols.enums.get(e).is_some_and(|info| info.variants.contains_key(field)))
+                    }
+                    _ => false,
+                };
+                if is_value_ctor {
+                    for a in args {
+                        self.check_value_move_or_copy(
+                            module_id, &a.value, env, has_alloc, loop_outer,
+                        );
+                    }
+                    return;
                 }
 
                 let finfo = self.resolve_callee(module_id, callee);
@@ -573,15 +605,9 @@ impl<'a> OwnershipChecker<'a> {
                         .map(|p| p.mode);
                     match recv_mode {
                         Some(ParamMode::Inout) => self.check_place_mutable(base, env),
-                        Some(ParamMode::Take) => self.check_value_move_or_copy(
-                            module_id,
-                            base,
-                            env,
-                            has_alloc,
-                            false,
-                            &empty_outer,
-                        ),
-                        _ => self.check_expr_borrow(module_id, base, env, has_alloc),
+                        Some(ParamMode::Take) => self
+                            .check_value_move_or_copy(module_id, base, env, has_alloc, loop_outer),
+                        _ => self.check_expr_borrow(module_id, base, env, has_alloc, loop_outer),
                     }
                 }
 
@@ -612,24 +638,20 @@ impl<'a> OwnershipChecker<'a> {
                     });
                     match mode {
                         ParamMode::Take => self.check_value_move_or_copy(
-                            module_id,
-                            &arg.value,
-                            env,
-                            has_alloc,
-                            false,
-                            &empty_outer,
+                            module_id, &arg.value, env, has_alloc, loop_outer,
                         ),
                         ParamMode::Inout => self.check_place_mutable(&arg.value, env),
-                        ParamMode::Borrow => {
-                            self.check_expr_borrow(module_id, &arg.value, env, has_alloc)
-                        }
+                        ParamMode::Borrow => self
+                            .check_expr_borrow(module_id, &arg.value, env, has_alloc, loop_outer),
                     }
                 }
             }
             ExprKind::Unary { expr: e, .. }
             | ExprKind::Field { base: e, .. }
             | ExprKind::Await(e)
-            | ExprKind::Try(e) => self.check_expr_borrow(module_id, e, env, has_alloc),
+            | ExprKind::Try(e) => {
+                self.check_expr_borrow(module_id, e, env, has_alloc, loop_outer);
+            }
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Index {
                 base: lhs,
@@ -639,12 +661,17 @@ impl<'a> OwnershipChecker<'a> {
                 elem: lhs,
                 count: rhs,
             } => {
-                self.check_expr_borrow(module_id, lhs, env, has_alloc);
-                self.check_expr_borrow(module_id, rhs, env, has_alloc);
+                self.check_expr_borrow(module_id, lhs, env, has_alloc, loop_outer);
+                self.check_expr_borrow(module_id, rhs, env, has_alloc, loop_outer);
             }
-            ExprKind::Tuple(es) | ExprKind::Array(es) => {
+            ExprKind::Tuple(es) => {
                 for e in es {
-                    self.check_expr_borrow(module_id, e, env, has_alloc);
+                    self.check_expr_borrow(module_id, e, env, has_alloc, loop_outer);
+                }
+            }
+            ExprKind::Array(es) => {
+                for e in es {
+                    self.check_value_move_or_copy(module_id, e, env, has_alloc, loop_outer);
                 }
             }
             ExprKind::If {
@@ -652,12 +679,12 @@ impl<'a> OwnershipChecker<'a> {
                 then_block,
                 else_branch,
             } => {
-                self.check_expr_borrow(module_id, cond, env, has_alloc);
+                self.check_expr_borrow(module_id, cond, env, has_alloc, loop_outer);
                 let mut then_env = env.clone();
-                self.check_block(module_id, then_block, &mut then_env, has_alloc, false);
+                self.check_block(module_id, then_block, &mut then_env, has_alloc, loop_outer);
                 let mut else_env = env.clone();
                 if let Some(eb) = else_branch {
-                    self.check_expr_borrow(module_id, eb, &mut else_env, has_alloc);
+                    self.check_expr_borrow(module_id, eb, &mut else_env, has_alloc, loop_outer);
                 }
                 for (k, st) in env.iter_mut() {
                     let t_moved = then_env.get(k).and_then(|s| s.moved_at.clone());
@@ -666,13 +693,19 @@ impl<'a> OwnershipChecker<'a> {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                self.check_expr_borrow(module_id, scrutinee, env, has_alloc);
+                self.check_expr_borrow(module_id, scrutinee, env, has_alloc, loop_outer);
                 let mut merged = env.clone();
                 for arm in arms {
                     let mut arm_env = env.clone();
                     match &arm.body {
                         ArmBody::Expr(e) | ArmBody::Fail(e) => {
-                            self.check_expr_borrow(module_id, e, &mut arm_env, has_alloc);
+                            self.check_expr_borrow(
+                                module_id,
+                                e,
+                                &mut arm_env,
+                                has_alloc,
+                                loop_outer,
+                            );
                         }
                         ArmBody::Return(Some(e)) => {
                             self.check_value_move_or_copy(
@@ -680,8 +713,7 @@ impl<'a> OwnershipChecker<'a> {
                                 e,
                                 &mut arm_env,
                                 has_alloc,
-                                false,
-                                &empty_outer,
+                                loop_outer,
                             );
                         }
                         _ => {}
@@ -695,10 +727,10 @@ impl<'a> OwnershipChecker<'a> {
                 *env = merged;
             }
             ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => {
-                self.check_block(module_id, b, env, has_alloc, false);
+                self.check_block(module_id, b, env, has_alloc, loop_outer);
             }
             ExprKind::Closure { body, .. } => {
-                self.check_expr_borrow(module_id, body, env, has_alloc);
+                self.check_expr_borrow(module_id, body, env, has_alloc, loop_outer);
             }
             _ => {}
         }
@@ -812,5 +844,125 @@ mod inner {
             "{diags:#?}"
         );
         assert!(codes.contains(&"E_SHARED_COPY_NO_ALLOC"), "{diags:#?}");
+    }
+
+    #[test]
+    fn rejects_moving_outer_binding_in_loop_while_allowing_loop_local_move() {
+        let bad_while = r#"
+pub fn take_vec(take v: Vec<u64>) -> usize { return v.len() }
+pub fn bad(cond: bool) uses [Alloc] {
+    let v: Vec<u64> = Vec.new()
+    while cond {
+        let _n = take_vec(v)
+    }
+}
+"#;
+        let diags = run_ownership(bad_while);
+        assert!(
+            diags.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+            "{diags:#?}"
+        );
+
+        let bad_nested_if = r#"
+pub fn take_vec(take v: Vec<u64>) -> usize { return v.len() }
+pub fn bad_nested(cond: bool) uses [Alloc] {
+    let v: Vec<u64> = Vec.new()
+    while cond {
+        if cond {
+            let _n = take_vec(v)
+        }
+    }
+}
+"#;
+        let diags_nested = run_ownership(bad_nested_if);
+        assert!(
+            diags_nested.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+            "{diags_nested:#?}"
+        );
+
+        let ok_local = r#"
+pub fn take_vec(take v: Vec<u64>) -> usize { return v.len() }
+pub fn good(cond: bool) uses [Alloc] {
+    while cond {
+        let inner: Vec<u64> = Vec.new()
+        let _n = take_vec(inner)
+    }
+}
+"#;
+        assert!(run_ownership(ok_local).is_empty());
+    }
+
+    #[test]
+    fn checks_self_moves_and_shared_copies() {
+        let src = r#"
+pub struct Boxed { items: Vec<u64> }
+pub fn take_boxed(take b: Boxed) -> usize { return b.items.len() }
+impl Boxed {
+    pub fn bad_borrow_move(self) -> usize {
+        return take_boxed(self)
+    }
+    pub fn bad_double_take(take self) -> usize {
+        let a = take_boxed(self)
+        return a + take_boxed(self)
+    }
+}
+pub struct SharedBox { val: String }
+impl SharedBox {
+    pub fn bad_shared_copy(self) -> usize {
+        let _copy_self = self
+        return 0
+    }
+}
+"#;
+        let diags = run_ownership(src);
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"E_MOVE_FROM_BORROW"), "{diags:#?}");
+        assert!(codes.contains(&"E_USE_AFTER_MOVE"), "{diags:#?}");
+        assert!(codes.contains(&"E_SHARED_COPY_NO_ALLOC"), "{diags:#?}");
+    }
+
+    #[test]
+    fn moves_values_in_enum_constructors_and_array_literals() {
+        let opt_bad = r#"
+pub fn bad_some() -> usize uses [Alloc] {
+    let v: Vec<u64> = Vec.new()
+    let _o = Some(v)
+    return v.len()
+}
+"#;
+        let diags_opt = run_ownership(opt_bad);
+        assert!(
+            diags_opt.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+            "{diags_opt:#?}"
+        );
+
+        let enum_bad = r#"
+pub enum Wrap {
+    Item(Vec<u64>),
+}
+pub fn bad_enum() -> usize uses [Alloc] {
+    let v: Vec<u64> = Vec.new()
+    let _w = Wrap.Item(v)
+    return v.len()
+}
+"#;
+        let diags_enum = run_ownership(enum_bad);
+        assert!(
+            diags_enum.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+            "{diags_enum:#?}"
+        );
+
+        let arr_bad = r#"
+pub fn bad_arr() -> usize uses [Alloc] {
+    let v: Vec<u64> = Vec.new()
+    let _arr = [v]
+    return v.len()
+}
+"#;
+        let diags_arr = run_ownership(arr_bad);
+        assert!(
+            diags_arr.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+            "{diags_arr:#?}"
+        );
     }
 }
