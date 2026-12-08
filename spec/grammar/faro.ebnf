@@ -1,0 +1,514 @@
+# Faro v0.2 Complete Formal Grammar (Strict LL(1) BNF)
+# Verified by: python3 tools/ll1_check.py spec/grammar/faro.ebnf
+# Convention:
+#   - lowercase_ident : nonterminal
+#   - 'literal'       : keyword, boolean literal, or operator/punctuation terminal
+#   - UPPERCASE_IDENT : lexer token class (IDENT, INT_LIT, FLOAT_LIT, STRING_LIT, CHAR_LIT, SEMI)
+#   - EMPTY           : epsilon production
+
+file = semi_opt item_list ;
+
+semi_opt = SEMI semi_opt | EMPTY ;
+
+item_list = item semi_opt item_list | EMPTY ;
+
+item
+    = attr_list item_after_attrs
+    | 'comptime' block
+    ;
+
+attr_list = attr semi_opt attr_list | EMPTY ;
+
+attr = '@' IDENT attr_args_opt ;
+
+attr_args_opt = '(' attr_arg_list ')' | EMPTY ;
+
+attr_arg_list = attr_arg attr_arg_tail | EMPTY ;
+
+attr_arg_tail = ',' attr_arg_after_comma | EMPTY ;
+
+attr_arg_after_comma = attr_arg attr_arg_tail | EMPTY ;
+
+attr_arg
+    = IDENT
+    | INT_LIT
+    | FLOAT_LIT
+    | STRING_LIT
+    | CHAR_LIT
+    | 'true'
+    | 'false'
+    ;
+
+item_after_attrs = pub_opt item_body ;
+
+pub_opt = 'pub' | EMPTY ;
+
+item_body
+    = fn_decl
+    | struct_decl
+    | enum_decl
+    | trait_decl
+    | impl_decl
+    | cap_decl
+    | type_alias
+    | const_decl
+    | static_decl
+    | extern_block
+    | use_decl
+    | mod_decl
+    ;
+
+# ---------------------------------------------------------------------------
+# Functions, Generics, Parameters & Contracts
+# ---------------------------------------------------------------------------
+
+fn_decl = fn_sig contract_opt block ;
+
+fn_sig = 'fn' IDENT generics_opt '(' param_list_opt ')' ret_type_opt uses_opt ;
+
+generics_opt = '<' gparam gparam_tail '>' | EMPTY ;
+
+gparam_tail = ',' gparam_after_comma | EMPTY ;
+
+gparam_after_comma = gparam gparam_tail | EMPTY ;
+
+gparam
+    = 'cap' IDENT
+    | IDENT bound_opt
+    ;
+
+bound_opt = ':' bound bound_tail | EMPTY ;
+
+bound_tail = '+' bound bound_tail | EMPTY ;
+
+bound = type_path type_args_opt ;
+
+param_list_opt = param param_list_tail | EMPTY ;
+
+param_list_tail = ',' param_after_comma | EMPTY ;
+
+param_after_comma = param param_list_tail | EMPTY ;
+
+param = param_mode_opt param_target ;
+
+param_mode_opt = 'inout' | 'take' | EMPTY ;
+
+param_target
+    = 'self'
+    | IDENT ':' type
+    ;
+
+ret_type_opt = '->' ret_type | EMPTY ;
+
+ret_type = non_fn_type err_set_opt ;
+
+err_set_opt = '!' type_path err_set_tail | EMPTY ;
+
+err_set_tail = '|' type_path err_set_tail | EMPTY ;
+
+uses_opt = 'uses' '[' type_path_list_opt ']' | EMPTY ;
+
+type_path_list_opt = type_path type_path_list_tail | EMPTY ;
+
+type_path_list_tail = ',' type_path_after_comma | EMPTY ;
+
+type_path_after_comma = type_path type_path_list_tail | EMPTY ;
+
+contract_opt = 'contract' '{' semi_opt contract_clause_list '}' | EMPTY ;
+
+contract_clause_list = contract_clause semi_opt contract_clause_list | EMPTY ;
+
+contract_clause
+    = 'require' expr
+    | 'ensure' expr
+    | 'onfail' expr
+    ;
+
+# ---------------------------------------------------------------------------
+# Type, Trait, Capability, Static, Extern, Use & Module Declarations
+# ---------------------------------------------------------------------------
+
+struct_decl = struct_mod_opt 'struct' IDENT generics_opt '{' semi_opt struct_member_list '}' ;
+
+struct_mod_opt = 'unique' | 'view' | EMPTY ;
+
+struct_member_list = struct_member struct_sep_opt struct_member_list | EMPTY ;
+
+struct_sep_opt = ',' struct_sep_opt | SEMI struct_sep_opt | EMPTY ;
+
+struct_member
+    = pub_opt IDENT ':' type
+    | 'invariant' expr
+    ;
+
+enum_decl = 'enum' IDENT generics_opt '{' semi_opt enum_variant_list '}' ;
+
+enum_variant_list = enum_variant struct_sep_opt enum_variant_list | EMPTY ;
+
+enum_variant = IDENT enum_payload_opt ;
+
+enum_payload_opt = '(' type_list_opt ')' | EMPTY ;
+
+trait_decl = 'trait' IDENT generics_opt '{' semi_opt fn_sig_list '}' ;
+
+fn_sig_list = fn_sig semi_opt fn_sig_list | EMPTY ;
+
+impl_decl = 'impl' generics_opt named_type impl_for_opt uses_opt '{' semi_opt impl_item_list '}' ;
+
+impl_for_opt = 'for' non_fn_type | EMPTY ;
+
+impl_item_list = attr_list pub_opt fn_decl semi_opt impl_item_list | EMPTY ;
+
+cap_decl = 'cap' IDENT cap_body ;
+
+cap_body
+    = '{' semi_opt fn_sig_list '}'
+    | '=' '[' type_path_list_opt ']'
+    ;
+
+type_alias = 'type' IDENT generics_opt '=' type ;
+
+const_decl = 'const' IDENT ':' type '=' expr ;
+
+static_decl = 'static' mut_opt IDENT ':' type '=' expr ;
+
+mut_opt = 'mut' | EMPTY ;
+
+extern_block = 'extern' STRING_LIT '{' semi_opt fn_sig_list '}' ;
+
+use_decl = 'use' IDENT use_tail ;
+
+use_tail = '.' use_after_dot | EMPTY ;
+
+use_after_dot
+    = IDENT use_tail
+    | '{' ident_list_opt '}'
+    ;
+
+ident_list_opt = IDENT ident_list_tail | EMPTY ;
+
+ident_list_tail = ',' ident_after_comma | EMPTY ;
+
+ident_after_comma = IDENT ident_list_tail | EMPTY ;
+
+mod_decl = 'mod' IDENT mod_body_opt ;
+
+mod_body_opt = '{' semi_opt item_list '}' | EMPTY ;
+
+# ---------------------------------------------------------------------------
+# Types
+# ---------------------------------------------------------------------------
+
+type
+    = fn_type
+    | non_fn_type
+    ;
+
+fn_type = 'fn' '(' fn_param_type_list_opt ')' ret_type_opt uses_opt ;
+
+fn_param_type_list_opt = fn_param_type fn_param_type_tail | EMPTY ;
+
+fn_param_type_tail = ',' fn_param_type_after_comma | EMPTY ;
+
+fn_param_type_after_comma = fn_param_type fn_param_type_tail | EMPTY ;
+
+fn_param_type = param_mode_opt type ;
+
+non_fn_type
+    = 'static' named_type
+    | '(' type_list_opt ')'
+    | '[' type SEMI expr ']'
+    | named_type
+    ;
+
+named_type = type_path type_args_opt ;
+
+type_path = IDENT type_path_tail ;
+
+type_path_tail = '.' IDENT type_path_tail | EMPTY ;
+
+type_args_opt = '<' type_list_opt '>' | EMPTY ;
+
+type_list_opt = type type_list_tail | EMPTY ;
+
+type_list_tail = ',' type_after_comma | EMPTY ;
+
+type_after_comma = type type_list_tail | EMPTY ;
+
+# ---------------------------------------------------------------------------
+# Statements & Blocks
+# ---------------------------------------------------------------------------
+
+block = '{' semi_opt stmt_list '}' ;
+
+stmt_list = stmt stmt_list_tail | EMPTY ;
+
+stmt_list_tail = SEMI semi_opt stmt_list | EMPTY ;
+
+stmt
+    = let_stmt
+    | return_stmt
+    | fail_stmt
+    | 'break'
+    | 'continue'
+    | while_stmt
+    | for_stmt
+    | with_stmt
+    | expr assign_opt
+    ;
+
+let_stmt = 'let' mut_opt pattern type_annot_opt '=' expr ;
+
+type_annot_opt = ':' type | EMPTY ;
+
+return_stmt = 'return' opt_expr ;
+
+opt_expr = expr | EMPTY ;
+
+fail_stmt = 'fail' expr ;
+
+while_stmt = 'while' expr loop_clause_list block ;
+
+loop_clause_list
+    = 'invariant' expr loop_clause_list
+    | 'decreases' expr loop_clause_list
+    | EMPTY
+    ;
+
+for_stmt = 'for' inout_opt pattern 'in' expr block ;
+
+inout_opt = 'inout' | EMPTY ;
+
+with_stmt = 'with' '{' semi_opt binding_list_opt '}' block ;
+
+binding_list_opt = binding binding_sep_opt | EMPTY ;
+
+binding_sep_opt = ',' binding_after_sep | SEMI binding_after_sep | EMPTY ;
+
+binding_after_sep = binding binding_sep_opt | EMPTY ;
+
+binding = IDENT ':' inout_opt expr ;
+
+assign_opt = '=' expr | EMPTY ;
+
+# ---------------------------------------------------------------------------
+# Expressions (Strict LL(1) Precedence Hierarchy + Left-Factored Named Args)
+# ---------------------------------------------------------------------------
+
+expr
+    = closure
+    | or_expr
+    ;
+
+closure
+    = '||' expr
+    | '|' cparam_list_opt '|' expr
+    ;
+
+cparam_list_opt = cparam cparam_list_tail | EMPTY ;
+
+cparam_list_tail = ',' cparam_after_comma | EMPTY ;
+
+cparam_after_comma = cparam cparam_list_tail | EMPTY ;
+
+cparam = inout_opt IDENT ;
+
+or_expr = and_expr or_tail ;
+
+or_tail = '||' and_expr or_tail | EMPTY ;
+
+and_expr = cmp_expr and_tail ;
+
+and_tail = '&&' cmp_expr and_tail | EMPTY ;
+
+cmp_expr = range_expr cmp_tail ;
+
+cmp_tail
+    = '==' range_expr
+    | '!=' range_expr
+    | '<' range_expr
+    | '<=' range_expr
+    | '>' range_expr
+    | '>=' range_expr
+    | EMPTY
+    ;
+
+range_expr = bitor_expr range_tail ;
+
+range_tail = '..' bitor_expr | EMPTY ;
+
+bitor_expr = bitxor_expr bitor_tail ;
+
+bitor_tail = '|' bitxor_expr bitor_tail | EMPTY ;
+
+bitxor_expr = bitand_expr bitxor_tail ;
+
+bitxor_tail = '^' bitand_expr bitxor_tail | EMPTY ;
+
+bitand_expr = shift_expr bitand_tail ;
+
+bitand_tail = '&' shift_expr bitand_tail | EMPTY ;
+
+shift_expr = add_expr shift_tail ;
+
+shift_tail
+    = '<<' add_expr shift_tail
+    | '>>' add_expr shift_tail
+    | EMPTY
+    ;
+
+add_expr = mul_expr add_tail ;
+
+add_tail
+    = '+' mul_expr add_tail
+    | '-' mul_expr add_tail
+    | EMPTY
+    ;
+
+mul_expr = unary_expr mul_tail ;
+
+mul_tail
+    = '*' unary_expr mul_tail
+    | '/' unary_expr mul_tail
+    | '%' unary_expr mul_tail
+    | EMPTY
+    ;
+
+unary_expr
+    = '-' unary_expr
+    | '!' unary_expr
+    | postfix_expr
+    ;
+
+postfix_expr = primary postfix_tail ;
+
+postfix_tail
+    = '.' postfix_dot postfix_tail
+    | '?' postfix_tail
+    | '[' expr ']' postfix_tail
+    | '(' arg_list_opt ')' postfix_tail
+    | EMPTY
+    ;
+
+postfix_dot
+    = IDENT
+    | 'await'
+    ;
+
+primary
+    = IDENT
+    | primary_no_ident
+    ;
+
+primary_no_ident
+    = INT_LIT
+    | FLOAT_LIT
+    | STRING_LIT
+    | CHAR_LIT
+    | 'true'
+    | 'false'
+    | 'self'
+    | '(' expr_list_opt ')'
+    | '[' array_lit_opt ']'
+    | if_expr
+    | match_expr
+    | 'unsafe' block
+    | 'comptime' block
+    | block
+    ;
+
+expr_list_opt = expr expr_list_tail | EMPTY ;
+
+expr_list_tail = ',' expr_after_comma | EMPTY ;
+
+expr_after_comma = expr expr_list_tail | EMPTY ;
+
+array_lit_opt = expr array_lit_tail | EMPTY ;
+
+array_lit_tail
+    = SEMI expr
+    | ',' expr_after_comma
+    | EMPTY
+    ;
+
+if_expr = 'if' expr block opt_else ;
+
+opt_else = 'else' else_tail | EMPTY ;
+
+else_tail
+    = block
+    | 'if' expr block opt_else
+    ;
+
+match_expr = 'match' expr '{' semi_opt match_arm_list '}' ;
+
+match_arm_list = match_arm match_arm_tail | EMPTY ;
+
+match_arm_tail = struct_sep_req match_arm_list | EMPTY ;
+
+struct_sep_req = ',' struct_sep_opt | SEMI struct_sep_opt ;
+
+match_arm = pattern '=>' arm_body ;
+
+arm_body
+    = 'fail' expr
+    | 'return' opt_expr
+    | 'break'
+    | 'continue'
+    | expr
+    ;
+
+arg_list_opt = arg arg_list_tail | EMPTY ;
+
+arg_list_tail = ',' arg_after_comma | EMPTY ;
+
+arg_after_comma = arg arg_list_tail | EMPTY ;
+
+arg
+    = 'inout' expr
+    | IDENT arg_after_ident
+    | closure
+    | expr_no_ident_start
+    ;
+
+arg_after_ident
+    = ':' inout_opt expr
+    | postfix_tail mul_tail add_tail shift_tail bitand_tail bitxor_tail bitor_tail range_tail cmp_tail and_tail or_tail
+    ;
+
+expr_no_ident_start
+    = unary_no_ident mul_tail add_tail shift_tail bitand_tail bitxor_tail bitor_tail range_tail cmp_tail and_tail or_tail
+    ;
+
+unary_no_ident
+    = '-' unary_expr
+    | '!' unary_expr
+    | primary_no_ident postfix_tail
+    ;
+
+# ---------------------------------------------------------------------------
+# Patterns
+# ---------------------------------------------------------------------------
+
+pattern
+    = IDENT pattern_after_ident
+    | INT_LIT
+    | FLOAT_LIT
+    | STRING_LIT
+    | CHAR_LIT
+    | 'true'
+    | 'false'
+    | '(' pattern_list_opt ')'
+    ;
+
+pattern_after_ident
+    = '.' IDENT pattern_after_ident
+    | '(' pattern_list_opt ')'
+    | EMPTY
+    ;
+
+pattern_list_opt = pattern pattern_list_tail | EMPTY ;
+
+pattern_list_tail = ',' pattern_after_comma | EMPTY ;
+
+pattern_after_comma = pattern pattern_list_tail | EMPTY ;

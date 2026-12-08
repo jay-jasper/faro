@@ -182,6 +182,31 @@ class TestLL1Check(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("ERROR:", stderr.getvalue())
 
+    def test_faro_grammar_is_strictly_ll1_and_covers_all_41_keywords(self):
+        grammar_path = Path(__file__).resolve().parents[2] / "spec" / "grammar" / "faro.ebnf"
+        self.assertTrue(grammar_path.exists(), f"Missing {grammar_path}")
+        g = ll1_check.parse_grammar(grammar_path.read_text(encoding="utf-8"))
+        table, conflicts = ll1_check.build_ll1_table(g)
+        self.assertEqual(conflicts, [], "\n".join(conflicts))
+        self.assertGreater(len(table), 100)
+
+        expected_keywords = {
+            "mod", "pub", "use", "fn", "struct", "enum", "trait", "impl",
+            "type", "const", "static", "extern", "cap",
+            "let", "mut", "self", "inout", "take", "unique", "view", "unsafe",
+            "if", "else", "match", "for", "in", "while", "return", "break",
+            "continue", "fail", "await",
+            "uses", "with", "contract", "require", "ensure", "onfail",
+            "invariant", "decreases", "comptime",
+        }
+        self.assertEqual(len(expected_keywords), 41)
+        grammar_kw_terminals = {
+            t.strip("'") for t in g.terminals if t.startswith("'") and t.strip("'").isalpha()
+        }
+        # 'true' and 'false' are boolean literals, not keywords
+        grammar_kw_terminals -= {"true", "false"}
+        self.assertEqual(grammar_kw_terminals, expected_keywords)
+
 
 if __name__ == "__main__":
     unittest.main()
