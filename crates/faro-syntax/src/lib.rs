@@ -19,3 +19,9 @@ pub fn parse_file(file_name: &str, source: &str) -> ParseResult {
     diagnostics.extend(parse_diags);
     ParseResult { file, diagnostics }
 }
+
+pub fn parse_file_with_verified_patches(file_name: &str, source: &str) -> ParseResult {
+    let mut res = parse_file(file_name, source);
+    rustisms::verify_syntax_patches(file_name, source, &mut res.diagnostics);
+    res
+}

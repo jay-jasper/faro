@@ -197,3 +197,274 @@ pub fn rustism_dyn_impl_trait(span: Span, kw: &str) -> Diagnostic {
     )
     .with_context("rust_syntax", JsonValue::Str(format!("{kw} Trait")))
 }
+
+pub fn apply_edits(source: &str, edits: &[PatchEdit]) -> Option<String> {
+    if edits.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&PatchEdit> = edits.iter().collect();
+    sorted.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| b.end.cmp(&a.end)));
+
+    let mut prev_start = source.len();
+    let mut out = source.to_string();
+    for edit in sorted {
+        if edit.start > edit.end || edit.end > prev_start {
+            return None;
+        }
+        if !out.is_char_boundary(edit.start) || !out.is_char_boundary(edit.end) {
+            return None;
+        }
+        out.replace_range(edit.start..edit.end, &edit.replacement);
+        prev_start = edit.start;
+    }
+    Some(out)
+}
+
+pub fn verify_syntax_patches(file_name: &str, source: &str, diagnostics: &mut [Diagnostic]) {
+    for diag in diagnostics.iter_mut() {
+        for patch in diag.verified_patches.iter_mut() {
+            if patch.edits.is_empty() || patch.edits.iter().any(|e| e.file != file_name) {
+                patch.verified = false;
+                continue;
+            }
+            let Some(patched_src) = apply_edits(source, &patch.edits) else {
+                patch.verified = false;
+                patch.blocked_by = Some("Invalid or overlapping patch edit spans".into());
+                continue;
+            };
+            let recheck = crate::parse_file(file_name, &patched_src);
+            if recheck.diagnostics.is_empty() {
+                patch.verified = true;
+                patch.blocked_by = None;
+            } else {
+                let first = &recheck.diagnostics[0];
+                patch.verified = false;
+                patch.blocked_by = Some(format!(
+                    "{} at {}:{}: {}",
+                    first.code, first.span.file, first.span.start, first.message
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_file_with_verified_patches;
+
+    #[test]
+    fn verifies_double_colon_patch_as_true() {
+        let src = "pub fn f() -> Vec<u8> uses [Alloc] { return Vec::new() }\n";
+        let res = parse_file_with_verified_patches("t.faro", src);
+        assert_eq!(res.diagnostics.len(), 1);
+        assert_eq!(res.diagnostics[0].code, "E_RUSTISM_DOUBLE_COLON");
+        assert!(res.diagnostics[0].verified_patches[0].verified);
+        assert!(res.diagnostics[0].verified_patches[0].blocked_by.is_none());
+    }
+
+    #[test]
+    fn verifies_brace_struct_patch_as_true() {
+        let src = "pub fn f() -> Account { return Account { id: 1, balance: 0 } }\n";
+        let res = parse_file_with_verified_patches("t.faro", src);
+        assert_eq!(res.diagnostics.len(), 1);
+        assert_eq!(res.diagnostics[0].code, "E_RUSTISM_BRACE_STRUCT");
+        assert!(res.diagnostics[0].verified_patches[0].verified);
+    }
+
+    #[test]
+    fn marks_patch_blocked_when_other_error_remains() {
+        let src = "pub fn bad(x: &u64) -> u64 { return *x }\n";
+        let res = parse_file_with_verified_patches("t.faro", src);
+        assert_eq!(res.diagnostics.len(), 2);
+        assert_eq!(res.diagnostics[0].code, "E_RUSTISM_REF_BORROW");
+        assert_eq!(res.diagnostics[1].code, "E_RUSTISM_DEREF");
+        // Fixing only `&` still leaves `*x`, so verified=false with blocked_by
+        assert!(!res.diagnostics[0].verified_patches[0].verified);
+        assert!(res.diagnostics[0].verified_patches[0]
+            .blocked_by
+            .as_deref()
+            .is_some_and(|b| b.contains("E_RUSTISM_DEREF")));
+    }
+
+    #[test]
+    fn detects_all_remaining_rustism_codes() {
+        let r_async =
+            parse_file_with_verified_patches("a.faro", "pub async fn f() -> u64 { return 1 }\n");
+        assert_eq!(r_async.diagnostics[0].code, "E_RUSTISM_ASYNC_FN");
+        assert!(r_async.diagnostics[0].verified_patches[0].verified);
+
+        let r_turbo = parse_file_with_verified_patches(
+            "b.faro",
+            "pub fn f() -> Vec<u8> { return Vec::<u8>::new() }\n",
+        );
+        let codes: Vec<_> = r_turbo.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"E_RUSTISM_TURBOFISH"), "{codes:?}");
+        assert!(codes.contains(&"E_RUSTISM_DOUBLE_COLON"), "{codes:?}");
+
+        let r_life = parse_file_with_verified_patches(
+            "c.faro",
+            "pub fn f<'a>(x: &'a u8) -> u8 { return x }\n",
+        );
+        assert!(r_life
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_RUSTISM_LIFETIME"));
+
+        let r_macro =
+            parse_file_with_verified_patches("d.faro", "pub fn f() { println!(\"hi\") }\n");
+        assert_eq!(r_macro.diagnostics[0].code, "E_RUSTISM_MACRO");
+
+        let r_cast = parse_file_with_verified_patches(
+            "e.faro",
+            "pub fn f(x: u32) -> u64 { return x as u64 }\n",
+        );
+        assert_eq!(r_cast.diagnostics[0].code, "E_RUSTISM_AS_CAST");
+
+        let r_dyn = parse_file_with_verified_patches("f.faro", "pub fn f(x: dyn Display) {}\n");
+        assert_eq!(r_dyn.diagnostics[0].code, "E_RUSTISM_DYN_IMPL_TRAIT");
+    }
+
+    #[test]
+    fn apply_edits_handles_valid_and_invalid_spans() {
+        let src = "let x = Foo { a: 1 }";
+        let open = src.find('{').unwrap();
+        let close = src.find('}').unwrap();
+        let valid = apply_edits(
+            src,
+            &[
+                PatchEdit {
+                    file: "t.faro".into(),
+                    start: open,
+                    end: open + 1,
+                    replacement: "(".into(),
+                },
+                PatchEdit {
+                    file: "t.faro".into(),
+                    start: close,
+                    end: close + 1,
+                    replacement: ")".into(),
+                },
+            ],
+        );
+        assert_eq!(valid.as_deref(), Some("let x = Foo ( a: 1 )"));
+
+        // Empty edits list
+        assert_eq!(apply_edits(src, &[]), None);
+
+        // Overlapping edits
+        assert_eq!(
+            apply_edits(
+                src,
+                &[
+                    PatchEdit {
+                        file: "t.faro".into(),
+                        start: 0,
+                        end: 5,
+                        replacement: "a".into(),
+                    },
+                    PatchEdit {
+                        file: "t.faro".into(),
+                        start: 4,
+                        end: 7,
+                        replacement: "b".into(),
+                    },
+                ],
+            ),
+            None
+        );
+
+        // Out-of-bounds span
+        assert_eq!(
+            apply_edits(
+                src,
+                &[PatchEdit {
+                    file: "t.faro".into(),
+                    start: 0,
+                    end: src.len() + 1,
+                    replacement: "x".into(),
+                }],
+            ),
+            None
+        );
+
+        // Reversed span (start > end)
+        assert_eq!(
+            apply_edits(
+                src,
+                &[PatchEdit {
+                    file: "t.faro".into(),
+                    start: 5,
+                    end: 2,
+                    replacement: "x".into(),
+                }],
+            ),
+            None
+        );
+
+        // Non-UTF-8-boundary span ("é" is 2 bytes: indices 0..2)
+        let utf8_src = "é = 1";
+        assert_eq!(
+            apply_edits(
+                utf8_src,
+                &[PatchEdit {
+                    file: "t.faro".into(),
+                    start: 1,
+                    end: 2,
+                    replacement: "e".into(),
+                }],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn verify_syntax_patches_handles_invalid_spans_and_foreign_file_edits() {
+        let src = "pub fn f() -> u64 { return 1 }\n";
+        let mut diags = vec![
+            Diagnostic::error("E_TEST", Span::new("t.faro", 0, 3), "test").with_patch(
+                VerifiedPatch {
+                    title: "Overlapping".into(),
+                    verified: true,
+                    blocked_by: None,
+                    edits: vec![
+                        PatchEdit {
+                            file: "t.faro".into(),
+                            start: 0,
+                            end: 4,
+                            replacement: "fn".into(),
+                        },
+                        PatchEdit {
+                            file: "t.faro".into(),
+                            start: 2,
+                            end: 6,
+                            replacement: "fn".into(),
+                        },
+                    ],
+                },
+            ),
+            Diagnostic::error("E_TEST", Span::new("t.faro", 0, 3), "test").with_patch(
+                VerifiedPatch {
+                    title: "Wrong file".into(),
+                    verified: true,
+                    blocked_by: None,
+                    edits: vec![PatchEdit {
+                        file: "other.faro".into(),
+                        start: 0,
+                        end: 3,
+                        replacement: "fn".into(),
+                    }],
+                },
+            ),
+        ];
+
+        verify_syntax_patches("t.faro", src, &mut diags);
+
+        assert!(!diags[0].verified_patches[0].verified);
+        assert_eq!(
+            diags[0].verified_patches[0].blocked_by.as_deref(),
+            Some("Invalid or overlapping patch edit spans")
+        );
+        assert!(!diags[1].verified_patches[0].verified);
+    }
+}
