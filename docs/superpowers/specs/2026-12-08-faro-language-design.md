@@ -184,7 +184,7 @@ file        = { item } ;
 item        = { attr } [ "pub" ] ( fn_decl | struct_decl | enum_decl | trait_decl | impl_decl
             | cap_decl | type_alias | const_decl | static_decl | extern_block | use_decl | mod_decl )
             | "comptime" block ;
-attr        = "@" IDENT [ "(" literal { "," literal } ")" ] ;
+attr        = "@" IDENT [ "(" ( literal | IDENT ) { "," ( literal | IDENT ) } ")" ] ;
 
 fn_sig      = "fn" IDENT [ generics ] "(" [ params ] ")" [ "->" ret_type ] [ uses ] ;
 fn_decl     = fn_sig [ contract ] block ;
@@ -223,9 +223,9 @@ closure     = ( "||" | "|" [ cparam { "," cparam } ] "|" ) expr ;
 cparam      = [ "inout" ] IDENT ;
 ```
 
-未展开的非终结符（`pattern`、`arm`、`block`、`literal`、`path`、`type_path`、`bound`、`enum_decl` 等）见完整 EBNF。
+未展开的非终结符（`pattern`、`arm`、`block`、`literal`、`path`、`type_path`、`bound`、`enum_decl`、`use_decl`、范围运算 `..`、定长重复数组 `[v; N]` 等）以及词法层换行自动语句分隔规则见完整规范 `spec/grammar/faro.ebnf` 与 `spec/grammar/lexer_spec.md`。
 
-要点：结构体构造是普通调用；`.await` 是后缀，`f().await?` 的结合顺序唯一；`while expr {` 中，完整表达式之后的 `{` 不可能延续表达式；`||` 在前缀位置是零参闭包，在中缀位置是逻辑或。
+要点：结构体构造是普通调用；`.await` 是后缀，`f().await?` 的结合顺序唯一；`while expr {` 中，完整表达式之后的 `{` 不可能延续表达式；`||` 在前缀位置是零参闭包，在中缀位置是逻辑或；函数返回类型中若直接返回函数类型须用括号包裹 `-> (fn(...) -> T)` 以避免 `!`/`uses` 归属歧义。
 
 ### 3.6 四段式结构与 `faro audit`
 
@@ -406,7 +406,7 @@ pub struct Cache {
 
 **`Shared<T>`**：
 - 要求 `T` **深度不可变**：不含 unique、视图、`Atomic`、锁或任何内部可变性。这使得引用环在构造上不可能出现，因此不需要循环回收器。
-- `Shared.update(take s, |inout v| ...)`：引用计数为 1 时原地修改（FBIP），否则复制一份再修改（需 `Alloc`）。由于 `s` 已被移入，闭包内无法引用它自身，因此不会造成环。
+- `Shared.update(s, |inout v| ...)`：引用计数为 1 时原地修改（FBIP），否则复制一份再修改（需 `Alloc`）。由于 `s` 已被移入，闭包内无法引用它自身，因此不会造成环。
 - 引用计数**默认非原子**；当值被 `spawn_parallel` 捕获而跨线程时，运行时将其对象图标记为 MT，此后改用原子操作（Lean 4 的做法）。
 
 **可变共享状态**：通过 Store/Arena 加可拷贝句柄表达，禁止把可变状态塞进 `Shared<T>`。
@@ -607,7 +607,7 @@ task.scope(|s| {
 ### 7.4 取消与完成式 I/O
 
 - 取消是协作式的，只发生在 `.await` 点；被取消任务帧中存活的 unique 值按 §4.5 执行 `discard`。
-- 完成式 I/O（`io_uring`）的缓冲区**必须以 `take` 移交所有权**，完成时再归还：`let (n, buf) = Net.read(sock, take buf).await?`。取消时缓冲区仍归运行时所有，直到内核完成该操作后才丢弃。借用式缓冲区不允许用于完成式 I/O。
+- 完成式 I/O（`io_uring`）的缓冲区**必须以 `take` 移交所有权**，完成时再归还：`let (n, buf) = Net.read(sock, buf).await?`。取消时缓冲区仍归运行时所有，直到内核完成该操作后才丢弃。借用式缓冲区不允许用于完成式 I/O。
 
 ---
 
