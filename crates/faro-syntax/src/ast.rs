@@ -183,27 +183,31 @@ pub struct TraitDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplDecl {
     pub generics: Vec<GenericParam>,
-    pub trait_path: Option<TypePath>,
-    pub self_ty: TypeExpr,
-    pub items: Vec<Item>,
+    pub target_or_trait: TypeExpr,
+    pub for_type: Option<TypeExpr>,
+    pub uses: Vec<TypePath>,
+    pub methods: Vec<ImplMethod>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplMethod {
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub func: FnDecl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapDecl {
     pub name: String,
-    pub generics: Vec<GenericParam>,
     pub body: CapBody,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapBody {
-    Provided(Vec<FnSig>),
-    Delegated {
-        target: TypePath,
-        methods: Vec<FnSig>,
-    },
+    Ops(Vec<FnSig>),
+    Alias(Vec<TypePath>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,8 +237,8 @@ pub struct StaticDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternBlock {
-    pub abi: Option<String>,
-    pub items: Vec<Item>,
+    pub abi: String,
+    pub sigs: Vec<FnSig>,
     pub span: Span,
 }
 
@@ -245,28 +249,15 @@ pub struct UseDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UseTree {
-    Path {
-        segment: String,
-        child: Box<UseTree>,
-        span: Span,
-    },
-    Name {
-        name: String,
-        alias: Option<String>,
-        span: Span,
-    },
-    Glob(Span),
-    List {
-        prefix: Vec<String>,
-        trees: Vec<UseTree>,
-        span: Span,
-    },
+pub struct UseTree {
+    pub prefix: Vec<String>,
+    pub group: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModDecl {
     pub name: String,
+    pub items: Option<Vec<Item>>,
     pub span: Span,
 }
 
@@ -277,6 +268,12 @@ pub struct TypePath {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnParamType {
+    pub mode: ParamMode,
+    pub ty: TypeExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeExpr {
     Named {
         path: TypePath,
@@ -284,20 +281,22 @@ pub enum TypeExpr {
         span: Span,
     },
     Static {
-        base: Box<TypeExpr>,
-        lifetime: String,
+        inner: Box<TypeExpr>,
         span: Span,
     },
-    Tuple(Vec<TypeExpr>, Span),
+    Tuple {
+        elems: Vec<TypeExpr>,
+        span: Span,
+    },
     Array {
         elem: Box<TypeExpr>,
-        count: Box<Expr>,
+        len: Box<Expr>,
         span: Span,
     },
     Fn {
-        params: Vec<TypeExpr>,
-        ret: Box<TypeExpr>,
-        errors: Vec<TypePath>,
+        params: Vec<FnParamType>,
+        ret: Option<Box<RetType>>,
+        uses: Vec<TypePath>,
         span: Span,
     },
     Error(Span),
@@ -308,7 +307,7 @@ impl TypeExpr {
         match self {
             TypeExpr::Named { span, .. }
             | TypeExpr::Static { span, .. }
-            | TypeExpr::Tuple(_, span)
+            | TypeExpr::Tuple { span, .. }
             | TypeExpr::Array { span, .. }
             | TypeExpr::Fn { span, .. }
             | TypeExpr::Error(span) => span,
@@ -538,5 +537,138 @@ mod tests {
             span: s.clone(),
         };
         assert_eq!(t.span(), &s);
+    }
+
+    #[test]
+    fn type_expr_span_covers_all_variants_and_decls() {
+        let s_named = Span::new("t.faro", 0, 3);
+        let named = TypeExpr::Named {
+            path: TypePath {
+                segments: vec!["u64".into()],
+                span: s_named.clone(),
+            },
+            args: vec![],
+            span: s_named.clone(),
+        };
+        assert_eq!(named.span(), &s_named);
+
+        let s_static = Span::new("t.faro", 4, 14);
+        let static_ty = TypeExpr::Static {
+            inner: Box::new(named.clone()),
+            span: s_static.clone(),
+        };
+        assert_eq!(static_ty.span(), &s_static);
+
+        let s_tuple = Span::new("t.faro", 15, 25);
+        let tuple_ty = TypeExpr::Tuple {
+            elems: vec![named.clone(), static_ty.clone()],
+            span: s_tuple.clone(),
+        };
+        assert_eq!(tuple_ty.span(), &s_tuple);
+
+        let s_array = Span::new("t.faro", 26, 35);
+        let array_ty = TypeExpr::Array {
+            elem: Box::new(named.clone()),
+            len: Box::new(Expr {
+                kind: ExprKind::Int("4".into()),
+                span: Span::new("t.faro", 32, 33),
+            }),
+            span: s_array.clone(),
+        };
+        assert_eq!(array_ty.span(), &s_array);
+
+        let s_fn = Span::new("t.faro", 36, 60);
+        let fn_ty = TypeExpr::Fn {
+            params: vec![FnParamType {
+                mode: ParamMode::Inout,
+                ty: named.clone(),
+            }],
+            ret: Some(Box::new(RetType {
+                ty: named.clone(),
+                errors: vec![TypePath {
+                    segments: vec!["IoError".into()],
+                    span: Span::new("t.faro", 50, 57),
+                }],
+                span: Span::new("t.faro", 45, 57),
+            })),
+            uses: vec![TypePath {
+                segments: vec!["Log".into()],
+                span: Span::new("t.faro", 58, 60),
+            }],
+            span: s_fn.clone(),
+        };
+        assert_eq!(fn_ty.span(), &s_fn);
+
+        let s_err = Span::new("t.faro", 61, 65);
+        let err_ty = TypeExpr::Error(s_err.clone());
+        assert_eq!(err_ty.span(), &s_err);
+
+        let impl_decl = ImplDecl {
+            generics: vec![GenericParam::Cap {
+                name: "E".into(),
+                span: Span::new("t.faro", 70, 75),
+            }],
+            target_or_trait: named.clone(),
+            for_type: Some(tuple_ty),
+            uses: vec![TypePath {
+                segments: vec!["E".into()],
+                span: Span::new("t.faro", 80, 81),
+            }],
+            methods: vec![ImplMethod {
+                attrs: vec![],
+                is_pub: true,
+                func: FnDecl {
+                    sig: FnSig {
+                        name: "update".into(),
+                        generics: vec![],
+                        params: vec![Param::SelfParam {
+                            mode: ParamMode::Inout,
+                            span: Span::new("t.faro", 90, 100),
+                        }],
+                        ret: None,
+                        uses: vec![],
+                        has_uses_clause: true,
+                        span: Span::new("t.faro", 85, 105),
+                    },
+                    contract: None,
+                    body: Block {
+                        stmts: vec![],
+                        span: Span::new("t.faro", 106, 108),
+                    },
+                    span: Span::new("t.faro", 85, 108),
+                },
+            }],
+            span: Span::new("t.faro", 66, 110),
+        };
+        assert_eq!(impl_decl.methods.len(), 1);
+        assert!(impl_decl.methods[0].func.sig.has_uses_clause);
+
+        let cap_decl = CapDecl {
+            name: "NetIo".into(),
+            body: CapBody::Alias(vec![
+                TypePath {
+                    segments: vec!["Net".into()],
+                    span: Span::new("t.faro", 115, 118),
+                },
+                TypePath {
+                    segments: vec!["Clock".into()],
+                    span: Span::new("t.faro", 120, 125),
+                },
+            ]),
+            span: Span::new("t.faro", 111, 126),
+        };
+        assert!(matches!(cap_decl.body, CapBody::Alias(ref caps) if caps.len() == 2));
+
+        let mod_decl = ModDecl {
+            name: "inner".into(),
+            items: Some(vec![Item {
+                attrs: vec![],
+                is_pub: false,
+                kind: ItemKind::Cap(cap_decl),
+                span: Span::new("t.faro", 111, 126),
+            }]),
+            span: Span::new("t.faro", 110, 130),
+        };
+        assert_eq!(mod_decl.items.as_ref().map(Vec::len), Some(1));
     }
 }
