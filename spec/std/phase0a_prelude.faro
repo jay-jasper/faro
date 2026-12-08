@@ -1,0 +1,209 @@
+// Phase 0a Frozen Core Prelude & Minimal Standard Library Declarations.
+// Parsed by tools/grammar_parse_smoke.py and loaded by faroc in Plan 3.
+// All built-in types and methods used across the 15 Phase 0a stress problems
+// (zero-alloc parsers, Store+Handle graphs, UI Signal forms) are declared here.
+
+// ---------------------------------------------------------------------------
+// 1. Built-in Capabilities (Structural / Environment / Privileged)
+// ---------------------------------------------------------------------------
+
+pub cap Alloc {}
+pub cap Async {}
+pub cap Global {}
+pub cap RawMem {}
+pub cap Ffi {}
+
+pub cap Clock {
+    fn now(self) -> u64
+}
+
+pub cap Hardware {
+    fn map<T>(self, addr: usize) -> Mmio<T>
+    fn asm(self, instr: static str)
+}
+
+pub cap Ui {
+    fn signal<T>(inout self, initial: T) -> Signal<T> uses [Alloc]
+    fn read<T>(self, sig: Signal<T>) -> T
+    fn try_read<T>(self, sig: Signal<T>) -> Option<T>
+    fn set<T>(inout self, sig: Signal<T>, value: T)
+    fn update<T>(inout self, sig: Signal<T>, f: fn(T) -> T)
+    fn dispose<T>(inout self, sig: Signal<T>)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Core Errors & Enums
+// ---------------------------------------------------------------------------
+
+pub enum AllocErr { OutOfMemory }
+
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+
+pub enum Ordering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+// ---------------------------------------------------------------------------
+// 3. Text: str (view) & String (shared)
+// ---------------------------------------------------------------------------
+
+pub view struct str {}
+pub struct String {}
+
+impl str {
+    pub fn len(self) -> usize { return 0 }
+    pub fn is_empty(self) -> bool { return false }
+    pub fn byte_at(self, index: usize) -> u8 { return 0 }
+    pub fn slice(self, start: usize, end: usize) -> str { return self }
+    pub fn bytes(self) -> Slice<u8> { return Slice.empty() }
+    pub fn starts_with(self, prefix: str) -> bool { return false }
+    pub fn ends_with(self, suffix: str) -> bool { return false }
+    pub fn trim(self) -> str { return self }
+    pub fn eq(self, other: str) -> bool { return false }
+    pub fn parse_u64(self) -> Option<u64> { return None }
+    pub fn parse_i64(self) -> Option<i64> { return None }
+    pub fn to_string(self) -> String uses [Alloc] { return "" }
+}
+
+impl String {
+    pub fn new() -> String uses [Alloc] { return "" }
+    pub fn len(self) -> usize { return 0 }
+    pub fn is_empty(self) -> bool { return false }
+    pub fn as_str(self) -> str { return "" }
+    pub fn fmt(template: static str, args: Slice<String>) -> String uses [Alloc] { return "" }
+    pub fn concat(parts: Slice<str>) -> String uses [Alloc] { return "" }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Views & Containers: Slice<T>, MutSlice<T>, Ref<T>, MutRef<T>, Vec<T>, Map<K, V>
+// ---------------------------------------------------------------------------
+
+pub view struct Slice<T> {}
+pub view struct MutSlice<T> {}
+pub view struct Ref<T> {}
+pub view struct MutRef<T> {}
+
+impl<T> Slice<T> {
+    pub fn empty() -> Slice<T> { return Slice.empty() }
+    pub fn len(self) -> usize { return 0 }
+    pub fn is_empty(self) -> bool { return false }
+    pub fn at(self, index: usize) -> Ref<T> { return self.at(index) }
+    pub fn slice(self, start: usize, end: usize) -> Slice<T> { return self }
+}
+
+impl<T> MutSlice<T> {
+    pub fn len(self) -> usize { return 0 }
+    pub fn is_empty(self) -> bool { return false }
+    pub fn at(self, index: usize) -> Ref<T> { return self.at(index) }
+    pub fn at_mut(inout self, index: usize) -> MutRef<T> { return self.at_mut(index) }
+    pub fn swap(inout self, i: usize, j: usize) {}
+    pub fn as_slice(self) -> Slice<T> { return Slice.empty() }
+}
+
+pub struct Vec<T> {}
+
+impl<T> Vec<T> {
+    pub fn new() -> Vec<T> uses [Alloc] { return Vec.new() }
+    pub fn with_capacity(capacity: usize) -> Vec<T> uses [Alloc] { return Vec.new() }
+    pub fn len(self) -> usize { return 0 }
+    pub fn is_empty(self) -> bool { return false }
+    pub fn push(inout self, take value: T) uses [Alloc] {}
+    pub fn try_push(inout self, take value: T) -> () ! AllocErr uses [Alloc] { return () }
+    pub fn pop(inout self) -> Option<T> { return None }
+    pub fn at(self, index: usize) -> Ref<T> { return self.at(index) }
+    pub fn at_mut(inout self, index: usize) -> MutRef<T> { return self.at_mut(index) }
+    pub fn take_at(inout self, index: usize) -> T { return self.take_at(index) }
+    pub fn swap(inout self, i: usize, j: usize) {}
+    pub fn clear(inout self) {}
+    pub fn as_slice(self) -> Slice<T> { return Slice.empty() }
+    pub fn as_mut_slice(inout self) -> MutSlice<T> { return self.as_mut_slice() }
+    pub fn copy(self) -> Vec<T> uses [Alloc] { return Vec.new() }
+}
+
+pub struct Map<K, V> {}
+
+impl<K, V> Map<K, V> {
+    pub fn new() -> Map<K, V> uses [Alloc] { return Map.new() }
+    pub fn len(self) -> usize { return 0 }
+    pub fn is_empty(self) -> bool { return false }
+    pub fn contains(self, key: K) -> bool { return false }
+    pub fn get(self, key: K) -> Option<Ref<V>> { return None }
+    pub fn insert(inout self, take key: K, take value: V) -> Option<V> uses [Alloc] { return None }
+    pub fn remove(inout self, key: K) -> Option<V> { return None }
+    pub fn copy(self) -> Map<K, V> uses [Alloc] { return Map.new() }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Shared<T>, Store<T>, Handle<T>, Signal<T>
+// ---------------------------------------------------------------------------
+
+pub struct Shared<T> {}
+
+impl<T> Shared<T> {
+    pub fn new(take value: T) -> Shared<T> uses [Alloc] { return Shared.new(value) }
+    pub fn try_new(take value: T) -> Shared<T> ! AllocErr uses [Alloc] { return Shared.new(value) }
+    pub fn get(self) -> Ref<T> { return self.get() }
+    pub fn update(take s: Shared<T>, f: fn(inout T)) -> Shared<T> uses [Alloc] { return s }
+}
+
+pub struct Handle<T> {}
+pub struct Signal<T> {}
+pub struct Store<T> {}
+
+impl<T> Store<T> {
+    pub fn new() -> Store<T> uses [Alloc] { return Store.new() }
+    pub fn len(self) -> usize { return 0 }
+    pub fn is_empty(self) -> bool { return false }
+    pub fn insert(inout self, take value: T) -> Handle<T> uses [Alloc] { return self.insert(value) }
+    pub fn get(self, h: Handle<T>) -> Option<Ref<T>> { return None }
+    pub fn get_mut(inout self, h: Handle<T>) -> Option<MutRef<T>> { return None }
+    pub fn contains(self, h: Handle<T>) -> bool { return false }
+    pub fn remove(inout self, h: Handle<T>) -> Option<T> { return None }
+    pub fn handles(self) -> Vec<Handle<T>> uses [Alloc] { return Vec.new() }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Systems Primitives: Atomic<T>, Mmio<T>, Volatile<T>, Ptr<T>, MutPtr<T>
+// ---------------------------------------------------------------------------
+
+pub struct Atomic<T> {}
+
+impl<T> Atomic<T> {
+    pub fn new(value: T) -> Atomic<T> { return Atomic.new(value) }
+    pub fn load(self, order: Ordering) -> T { return self.load(order) }
+    pub fn store(self, value: T, order: Ordering) {}
+    pub fn fetch_add(self, delta: T, order: Ordering) -> T { return delta }
+}
+
+pub unique struct Mmio<T> {}
+pub struct Volatile<T> {}
+
+impl<T> Volatile<T> {
+    pub fn read(self) -> T uses [Hardware] { return self.read() }
+    pub fn write(self, value: T) uses [Hardware] {}
+}
+
+pub struct Ptr<T> {}
+pub struct MutPtr<T> {}
+
+// ---------------------------------------------------------------------------
+// 7. Minimal UI View Constructors (for Phase 0a UI Signal Form Problems)
+// ---------------------------------------------------------------------------
+
+pub struct View {}
+
+mod ui {
+    pub fn text(content: String) -> View uses [Alloc] { return ui.text(content) }
+    pub fn vstack(gap: u32, take children: Vec<View>) -> View uses [Alloc] { return ui.text("") }
+    pub fn hstack(gap: u32, take children: Vec<View>) -> View uses [Alloc] { return ui.text("") }
+    pub fn button(label: String, take on_click: fn() uses [Ui]) -> View uses [Alloc] { return ui.text("") }
+    pub fn input(value: String, take on_change: fn(String) uses [Ui]) -> View uses [Alloc] { return ui.text("") }
+    pub fn checkbox(checked: bool, take on_toggle: fn(bool) uses [Ui]) -> View uses [Alloc] { return ui.text("") }
+}

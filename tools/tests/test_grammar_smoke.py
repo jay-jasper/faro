@@ -89,6 +89,11 @@ class TestGrammarSmoke(unittest.TestCase):
         self.assertEqual(rc_fail, 1)
         self.assertIn("FAIL", err.getvalue())
 
+    def test_phase0a_prelude_parses(self):
+        prelude = REPO_ROOT / "spec" / "std" / "phase0a_prelude.faro"
+        self.assertTrue(prelude.exists(), f"Missing {prelude}")
+        self.parser.parse(prelude.read_text(encoding="utf-8"), str(prelude))
+
 
 if __name__ == "__main__":
     unittest.main()
