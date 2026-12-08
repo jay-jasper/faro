@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "faro-check"
+version = "0.1.0"
+dependencies = [
+ "faro-diag",
+ "faro-syntax",
+ "faro-types",
+]
+
+[[package]]
 name = "faro-cli"
 version = "0.1.0"
 dependencies = [

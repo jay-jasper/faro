@@ -4,5 +4,6 @@ members = [
     "crates/faro-diag",
     "crates/faro-syntax",
     "crates/faro-types",
+    "crates/faro-check",
     "crates/faro-cli",
 ]
