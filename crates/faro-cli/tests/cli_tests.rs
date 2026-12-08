@@ -167,6 +167,10 @@ fn full_check_json_verifies_rustism_patches_against_workspace() {
         "{blocked_stdout}"
     );
     assert!(
+        blocked_stdout.contains(r#""blocked_by":"#),
+        "{blocked_stdout}"
+    );
+    assert!(
         blocked_stdout.contains("E_UNKNOWN_TYPE"),
         "{blocked_stdout}"
     );
@@ -203,6 +207,11 @@ fn help_writes_usage_to_stdout_and_errors_write_to_stderr() {
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty());
     assert!(String::from_utf8(bad.stderr).unwrap().contains("Usage:"));
+
+    let bogus = faro_bin().args(["check", "--bogus"]).output().unwrap();
+    assert_eq!(bogus.status.code(), Some(2));
+    assert!(bogus.stdout.is_empty());
+    assert!(String::from_utf8(bogus.stderr).unwrap().contains("Usage:"));
 }
 
 #[test]
@@ -315,14 +324,67 @@ fn check_directory_workspace_is_deterministic_across_files() {
         .args(["check", "--json", dir.to_str().unwrap()])
         .output()
         .unwrap();
+    let helper_path = dir.join("a_helper.faro");
+    let overlap = faro_bin()
+        .args([
+            "check",
+            "--json",
+            dir.to_str().unwrap(),
+            helper_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
     let _ = fs::remove_dir_all(&dir);
 
     assert_eq!(out1.status.code(), Some(0));
     assert_eq!(out2.status.code(), Some(0));
+    assert_eq!(
+        overlap.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&overlap.stdout)
+    );
     let s1 = String::from_utf8(out1.stdout).unwrap();
     let s2 = String::from_utf8(out2.stdout).unwrap();
+    let s_overlap = String::from_utf8(overlap.stdout).unwrap();
     assert!(s1.contains(r#""ok":true"#), "{s1}");
     assert!(s1.contains(r#""diagnostics":[]}"#), "{s1}");
     assert!(s2.contains(r#""ok":true"#), "{s2}");
     assert!(s2.contains(r#""diagnostics":[]}"#), "{s2}");
+    assert!(s_overlap.contains(r#""ok":true"#), "{s_overlap}");
+    assert!(s_overlap.contains(r#""diagnostics":[]}"#), "{s_overlap}");
+}
+
+#[test]
+fn full_check_json_reports_bare_metal_kmain_blocked_by_cap_missing() {
+    let dir = std::env::temp_dir().join(format!("faro_cli_kmain_blocked_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("console.faro"),
+        "pub fn console_log(n: u64) -> String { return String.fmt(\"{}\", [n.to_string()]) }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.faro"),
+        "@export(\"C\")\npub fn kmain() -> Never uses [Hardware] {\n    let s = console_log(1)\n    while true {}\n}\n",
+    )
+    .unwrap();
+
+    let out = faro_bin()
+        .args(["check", "--json", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains(r#""code":"E_CAP_MISSING""#), "{stdout}");
+    assert!(stdout.contains(r#""verified":false"#), "{stdout}");
+    let blocked_segment = stdout.split(r#""blocked_by":""#).nth(1).unwrap_or("");
+    let blocked_msg = blocked_segment.split('"').next().unwrap_or("");
+    assert!(
+        blocked_msg.contains("E_CAP_MISSING") && blocked_msg.contains("main.faro"),
+        "expected blocked_by citing E_CAP_MISSING in main.faro, got: {stdout}"
+    );
 }
