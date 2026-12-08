@@ -392,6 +392,9 @@ impl Parser {
         if self.eat(TokenKind::Lt).is_none() {
             return params;
         }
+        if self.at_gt_or_shr() {
+            self.error_here("Expected at least one generic parameter inside `<>`.");
+        }
         while !self.at_gt_or_shr() && !self.at(TokenKind::Eof) {
             // Rustism: lifetime parameter `<'a>`
             if self.at(TokenKind::Lifetime) {
@@ -707,11 +710,17 @@ impl Parser {
                 && self.peek(1).kind == TokenKind::KwFn
             {
                 let async_tok = self.bump();
-                self.diagnostics
-                    .push(rustisms::rustism_async_fn(async_tok.span));
+                let mut del_span = async_tok.span.clone();
+                if self.cur().span.start == del_span.end + 1 {
+                    del_span.end += 1;
+                }
+                self.diagnostics.push(rustisms::rustism_async_fn(del_span));
             }
             if !self.at(TokenKind::KwFn) {
                 self.error_here("Expected `fn` declaration in `impl` block.");
+                if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
+                    break;
+                }
                 self.bump();
                 self.skip_semis();
                 continue;
@@ -2016,7 +2025,7 @@ impl Parser {
             });
             if self.at(TokenKind::Comma) || self.at(TokenKind::Semi) {
                 self.skip_struct_seps();
-            } else if !self.at(TokenKind::RBrace) {
+            } else if !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
                 self.error_here("Expected `,` or newline after match arm.");
                 self.sync_to_stmt();
             }
@@ -2295,5 +2304,107 @@ async fn bad<'a>(x: &mut u64, y: &str, d: dyn Show, i: impl Show) -> u64 {
                 "missing {expected} in {codes:?}"
             );
         }
+    }
+
+    #[test]
+    fn verifies_operator_precedence_and_non_associativity() {
+        use crate::ast::{BinaryOp, ExprKind, ItemKind, StmtKind};
+
+        let src = "fn f() {\n    let x = 1 + 2 * 3\n    let y = a || b && c\n}\n";
+        let res = parse_file("prec.faro", src);
+        assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+        let ItemKind::Fn(f) = &res.file.items[0].kind else {
+            panic!("expected fn item");
+        };
+        let StmtKind::Let { value: v1, .. } = &f.body.stmts[0].kind else {
+            panic!("expected first let");
+        };
+        match &v1.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+            } => {
+                assert!(matches!(&lhs.kind, ExprKind::Int(s) if s == "1"));
+                match &rhs.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::Mul,
+                        lhs: ml,
+                        rhs: mr,
+                    } => {
+                        assert!(matches!(&ml.kind, ExprKind::Int(s) if s == "2"));
+                        assert!(matches!(&mr.kind, ExprKind::Int(s) if s == "3"));
+                    }
+                    other => panic!("expected Mul rhs, got {other:?}"),
+                }
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+
+        let StmtKind::Let { value: v2, .. } = &f.body.stmts[1].kind else {
+            panic!("expected second let");
+        };
+        match &v2.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Or,
+                lhs,
+                rhs,
+            } => {
+                assert!(matches!(&lhs.kind, ExprKind::Ident(s) if s == "a"));
+                match &rhs.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::And,
+                        lhs: al,
+                        rhs: ar,
+                    } => {
+                        assert!(matches!(&al.kind, ExprKind::Ident(s) if s == "b"));
+                        assert!(matches!(&ar.kind, ExprKind::Ident(s) if s == "c"));
+                    }
+                    other => panic!("expected And rhs, got {other:?}"),
+                }
+            }
+            other => panic!("expected Or, got {other:?}"),
+        }
+
+        let chained_cmp = parse_file("cmp.faro", "fn f() { let x = a < b < c }\n");
+        assert!(
+            !chained_cmp.diagnostics.is_empty(),
+            "expected diagnostic for chained comparison"
+        );
+
+        let chained_range = parse_file("range.faro", "fn f() { let x = 0..1..2 }\n");
+        assert!(
+            !chained_range.diagnostics.is_empty(),
+            "expected diagnostic for chained range"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_generics_list() {
+        let res = parse_file("empty_gen.faro", "fn f<>() {}\n");
+        assert!(
+            res.diagnostics.iter().any(|d| d.code == "E_SYNTAX"),
+            "{:?}",
+            res.diagnostics
+        );
+    }
+
+    #[test]
+    fn recovers_in_impl_without_swallowing_closing_brace() {
+        let res = parse_file("impl_rec.faro", "impl Foo { pub } fn bar() {}\n");
+        assert!(
+            res.diagnostics.iter().any(|d| d.code == "E_SYNTAX"),
+            "{:?}",
+            res.diagnostics
+        );
+        assert_eq!(res.file.items.len(), 2);
+    }
+
+    #[test]
+    fn rustism_negative_boundaries_produce_zero_diagnostics() {
+        let src = "fn g() {\n    if Foo {}\n    while Foo {}\n    match Foo {}\n}\nfn f(x: dyn) {\n    let as = 1\n    let y = as + 1\n    let z = a & b\n}\n";
+        let res = parse_file("neg.faro", src);
+        assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+        assert_eq!(res.file.items.len(), 2);
     }
 }
