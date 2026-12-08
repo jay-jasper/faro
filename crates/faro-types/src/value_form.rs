@@ -31,7 +31,13 @@ pub fn classify_ty(ty: &Ty, symbols: &SymbolTable) -> TypeProperties {
 
 fn classify_rec(ty: &Ty, symbols: &SymbolTable, visiting: &mut HashSet<String>) -> TypeProperties {
     match ty {
-        Ty::Error | Ty::IntVar | Ty::FloatVar | Ty::StrLit | Ty::Range(_) => trivial_props(),
+        Ty::Error | Ty::IntVar | Ty::StrLit | Ty::Range(_) => trivial_props(),
+        Ty::FloatVar => TypeProperties {
+            form: ValueForm::Trivial,
+            sendable: true,
+            deeply_immutable: true,
+            structural_eq: false,
+        },
         Ty::TypeParam(_) => TypeProperties {
             form: ValueForm::Owned,
             sendable: true,
@@ -111,7 +117,7 @@ fn classify_rec(ty: &Ty, symbols: &SymbolTable, visiting: &mut HashSet<String>) 
                     let inner = args.first().map(|a| classify_rec(a, symbols, visiting));
                     return TypeProperties {
                         form: ValueForm::Shared,
-                        sendable: true,
+                        sendable: inner.map_or(true, |p| p.sendable),
                         deeply_immutable: true,
                         structural_eq: inner.map_or(true, |p| p.structural_eq),
                     };
@@ -274,7 +280,44 @@ fn check_nested_shared(ty: &Ty, span: &Span, symbols: &SymbolTable, diags: &mut 
             }
         }
         Ty::Array(elem, _) => check_nested_shared(elem, span, symbols, diags),
+        Ty::Fn { params, ret, .. } => {
+            for (_, p) in params {
+                check_nested_shared(p, span, symbols, diags);
+            }
+            check_nested_shared(&ret.ty, span, symbols, diags);
+        }
+        Ty::Range(inner) => check_nested_shared(inner, span, symbols, diags),
         _ => {}
+    }
+}
+
+fn ty_reaches_struct(
+    start: &str,
+    ty: &Ty,
+    symbols: &SymbolTable,
+    seen: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        Ty::Tuple(elems) => elems
+            .iter()
+            .any(|e| ty_reaches_struct(start, e, symbols, seen)),
+        Ty::Array(elem, _) => ty_reaches_struct(start, elem, symbols, seen),
+        Ty::Named { name, args } => {
+            if name == start {
+                return true;
+            }
+            match name.as_str() {
+                "Option" => args
+                    .iter()
+                    .any(|a| ty_reaches_struct(start, a, symbols, seen)),
+                "Vec" | "Map" | "Store" | "Shared" | "Handle" | "Signal" | "Ptr" | "MutPtr"
+                | "Slice" | "MutSlice" | "Ref" | "MutRef" => false,
+                _ => {
+                    seen.insert(name.clone()) && check_recursive_struct(start, name, symbols, seen)
+                }
+            }
+        }
+        _ => false,
     }
 }
 
@@ -287,17 +330,9 @@ fn check_recursive_struct(
     let Some(s) = symbols.structs.get(cur) else {
         return false;
     };
-    for f in &s.fields {
-        if let Ty::Named { name, .. } = &f.ty {
-            if name == start {
-                return true;
-            }
-            if seen.insert(name.clone()) && check_recursive_struct(start, name, symbols, seen) {
-                return true;
-            }
-        }
-    }
-    false
+    s.fields
+        .iter()
+        .any(|f| ty_reaches_struct(start, &f.ty, symbols, seen))
 }
 
 pub fn validate_type_definitions(
@@ -377,7 +412,14 @@ pub fn validate_type_definitions(
         );
     }
 
-    for name in symbols.enums.keys() {
+    for (name, e) in &symbols.enums {
+        if e.module_id != "<prelude>" {
+            for payload in e.variants.values() {
+                for pty in payload {
+                    check_nested_shared(pty, &e.span, symbols, diags);
+                }
+            }
+        }
         out.insert(
             name.clone(),
             classify_ty(
@@ -474,5 +516,100 @@ pub struct BadShared { s: Shared<Atomic<u64>> }
         table.collect_file("rec.faro", &parsed.file, &mut diags);
         validate_type_definitions(&table, &mut diags);
         assert!(diags.iter().any(|d| d.code == "E_RECURSIVE_TYPE"));
+    }
+
+    #[test]
+    fn shared_propagates_sendable_and_float_var_lacks_structural_eq() {
+        let table = SymbolTable::with_prelude();
+        let shared_sig = classify_ty(
+            &Ty::Named {
+                name: "Shared".into(),
+                args: vec![Ty::Named {
+                    name: "Signal".into(),
+                    args: vec![Ty::Prim(PrimTy::I32)],
+                }],
+            },
+            &table,
+        );
+        assert_eq!(shared_sig.form, ValueForm::Shared);
+        assert!(!shared_sig.sendable);
+
+        let float_var = classify_ty(&Ty::FloatVar, &table);
+        assert_eq!(float_var.form, ValueForm::Trivial);
+        assert!(!float_var.structural_eq);
+    }
+
+    #[test]
+    fn validates_enum_payload_and_fn_range_nested_shared() {
+        let src = r#"
+pub enum Bad { A(Shared<Atomic<u64>>) }
+pub struct FnHolder { cb: fn(Shared<Atomic<u64>>) -> u64 }
+"#;
+        let parsed = parse_file("bad_enum_shared.faro", src);
+        let mut table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        table.collect_file("bad_enum_shared.faro", &parsed.file, &mut diags);
+        validate_type_definitions(&table, &mut diags);
+        let shared_errs = diags
+            .iter()
+            .filter(|d| d.code == "E_SHARED_NOT_IMMUTABLE")
+            .count();
+        assert_eq!(shared_errs, 2, "{diags:?}");
+
+        let mut range_diags = Vec::new();
+        check_nested_shared(
+            &Ty::Range(Box::new(Ty::Named {
+                name: "Shared".into(),
+                args: vec![Ty::Named {
+                    name: "Atomic".into(),
+                    args: vec![Ty::Prim(PrimTy::U64)],
+                }],
+            })),
+            &Span::new("test.faro", 0, 1),
+            &table,
+            &mut range_diags,
+        );
+        assert!(
+            range_diags
+                .iter()
+                .any(|d| d.code == "E_SHARED_NOT_IMMUTABLE"),
+            "{range_diags:?}"
+        );
+    }
+
+    #[test]
+    fn detects_indirect_value_recursion_and_allows_heap_indirection() {
+        let src = r#"
+pub struct Indirect { pair: (u64, Indirect) }
+pub struct IndirectArr { items: [IndirectArr; 2] }
+pub struct IndirectOpt { next: Option<IndirectOpt> }
+pub struct Tree { children: Vec<Tree> }
+"#;
+        let parsed = parse_file("indirect_rec.faro", src);
+        let mut table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        table.collect_file("indirect_rec.faro", &parsed.file, &mut diags);
+        validate_type_definitions(&table, &mut diags);
+        let rec_msgs: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "E_RECURSIVE_TYPE")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            rec_msgs.iter().any(|m| m.contains("`Indirect`")),
+            "{rec_msgs:?}"
+        );
+        assert!(
+            rec_msgs.iter().any(|m| m.contains("`IndirectArr`")),
+            "{rec_msgs:?}"
+        );
+        assert!(
+            rec_msgs.iter().any(|m| m.contains("`IndirectOpt`")),
+            "{rec_msgs:?}"
+        );
+        assert!(
+            !rec_msgs.iter().any(|m| m.contains("`Tree`")),
+            "{rec_msgs:?}"
+        );
     }
 }
