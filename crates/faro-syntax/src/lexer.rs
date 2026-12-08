@@ -94,9 +94,12 @@ pub fn lex(file_name: &str, source: &str) -> LexOutput {
             b'\'' => {
                 let start = i;
                 // Distinguish char literal ('a', '\n', 'λ') from Rust lifetime ('a, 'static)
-                let char_end =
-                    if i + 2 < n && bytes[i + 1] == b'\\' && i + 3 < n && bytes[i + 3] == b'\'' {
-                        Some(i + 4)
+                let char_end = if i + 3 < n
+                    && bytes[i + 1] == b'\\'
+                    && bytes[i + 2] != b'\n'
+                    && bytes[i + 3] == b'\''
+                {
+                    Some(i + 4)
                     } else if let Some(ch) = source[i + 1..].chars().next() {
                         let after_ch = i + 1 + ch.len_utf8();
                         if ch != '\'' && ch != '\n' && after_ch < n && bytes[after_ch] == b'\'' {
@@ -235,7 +238,11 @@ pub fn lex(file_name: &str, source: &str) -> LexOutput {
             }
             _ => {
                 let start = i;
-                let two = if i + 1 < n { &source[i..i + 2] } else { "" };
+                let two = if i + 1 < n && bytes[i].is_ascii() && bytes[i + 1].is_ascii() {
+                    &source[i..i + 2]
+                } else {
+                    ""
+                };
                 let multi = match two {
                     "->" => Some(TokenKind::Arrow),
                     "=>" => Some(TokenKind::FatArrow),
@@ -481,5 +488,31 @@ mod tests {
             .collect();
         // Only after `)` and after `obj.method()`, NOT inside `call(...)`, NOT before `.method`, NOT before explicit `;`
         assert_eq!(virtual_semis.len(), 2);
+    }
+
+    #[test]
+    fn handles_multibyte_unexpected_utf8_chars_without_panicking() {
+        let out = lex("utf8.faro", "中 € 😀");
+        assert_eq!(out.diagnostics.len(), 3);
+        assert!(out
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "E_LEX_UNEXPECTED_CHAR"));
+        assert_eq!(out.diagnostics[0].span, Span::new("utf8.faro", 0, 3));
+        assert_eq!(out.diagnostics[1].span, Span::new("utf8.faro", 4, 7));
+        assert_eq!(out.diagnostics[2].span, Span::new("utf8.faro", 8, 12));
+        assert_eq!(out.tokens.len(), 1);
+        assert_eq!(out.tokens[0].kind, Eof);
+    }
+
+    #[test]
+    fn rejects_raw_newline_inside_char_escape() {
+        let out = lex("nl_char.faro", "'\\\n'");
+        assert!(
+            !out.tokens.iter().any(|t| t.kind == CharLit),
+            "expected no CharLit for escaped raw newline, got {:?}",
+            out.tokens
+        );
+        assert!(!out.diagnostics.is_empty());
     }
 }
