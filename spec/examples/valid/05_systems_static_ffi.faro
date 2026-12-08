@@ -1,0 +1,22 @@
+static TICKS: Atomic<u64> = Atomic.new(0)
+static BANNER: static str = "faro kernel v0"
+static mut BOOT_STACK: [u8; 16384] = [0; 16384]
+
+extern "C" {
+    fn memcmp(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32
+}
+
+@export("C")
+pub fn faro_ledger_debit(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32 uses [Ffi] {
+    return unsafe { memcmp(a, b, n) }
+}
+
+@interrupt
+pub fn timer_isr() uses [Global] {
+    TICKS.fetch_add(1, Ordering.Relaxed)
+}
+
+@panic_handler
+pub fn on_panic(info: PanicInfo) -> Never uses [Hardware] {
+    while true { unsafe { Hardware.asm("wfi") } }
+}

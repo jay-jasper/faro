@@ -1,0 +1,38 @@
+pub view struct Lexer {
+    src: str,
+    pos: usize,
+}
+
+pub view struct Word {
+    pub text: str,
+}
+
+impl Lexer {
+    pub fn new(src: str) -> Lexer {
+        return Lexer(src: src, pos: 0)
+    }
+
+    pub fn next(inout self) -> Option<Word> {
+        while self.pos < self.src.len() && self.src.byte_at(self.pos) == 0x20 {
+            self.pos = self.pos + 1
+        }
+        if self.pos >= self.src.len() { return None }
+        let start = self.pos
+        while self.pos < self.src.len() && self.src.byte_at(self.pos) != 0x20 {
+            self.pos = self.pos + 1
+        }
+        return Some(Word(text: self.src.slice(start, self.pos)))
+    }
+}
+
+fn first_and_last(input: str) -> (Option<Word>, Option<Word>) {
+    let mut lx = Lexer.new(input)
+    let first = lx.next()
+    let mut last = first
+    let mut next = lx.next()
+    while next != None {
+        last = next
+        next = lx.next()
+    }
+    return (first, last)
+}

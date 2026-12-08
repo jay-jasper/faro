@@ -1,0 +1,29 @@
+pub cap Db {
+    fn find_user(self, id: u64) -> User ! DbErr uses [Alloc, Async]
+    fn insert_order(self, user_id: u64, amount_cents: u64) -> OrderId ! DbErr uses [Alloc, Async]
+}
+
+pub cap Backend = [Alloc, Async, Db]
+
+pub fn map<T, U, cap C>(xs: Slice<T>, f: fn(T) -> U uses [C]) -> Vec<U> uses [Alloc, C] {
+    let mut out: Vec<U> = Vec.new()
+    for x in xs {
+        out.push(f(x))
+    }
+    return out
+}
+
+impl Db for PgPool uses [Net] {
+    fn find_user(self, id: u64) -> User ! DbErr uses [Alloc, Async] {
+        return self.query_user(id).await?
+    }
+    fn insert_order(self, user_id: u64, amount_cents: u64) -> OrderId ! DbErr uses [Alloc, Async] {
+        return self.exec_insert(user_id, amount_cents).await?
+    }
+}
+
+pub fn run_with_pool(pg_pool: PgPool, req: OrderReq) -> OrderId ! ApiErr | DbErr uses [Alloc, Async, Net] {
+    with { Db: pg_pool } {
+        return create_order(req).await?
+    }
+}

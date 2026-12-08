@@ -1,0 +1,44 @@
+@repr(C)
+pub struct Ns16550Regs {
+    thr: Volatile<u8>,
+    _reserved: [u8; 4],
+    lsr: Volatile<u8>,
+}
+
+comptime { assert(size_of(Ns16550Regs) == 6) }
+
+pub cap Uart {
+    fn write_byte(inout self, b: u8)
+}
+
+pub unique struct Ns16550 {
+    regs: Mmio<Ns16550Regs>,
+}
+
+impl Ns16550 {
+    pub fn new(take regs: Mmio<Ns16550Regs>) -> Ns16550 {
+        return Ns16550(regs: regs)
+    }
+}
+
+impl Uart for Ns16550 uses [Hardware] {
+    fn write_byte(inout self, b: u8) {
+        while (self.regs.lsr.read() & 0x20) == 0 {}
+        self.regs.thr.write(b)
+    }
+}
+
+fn console_print(s: str) {
+    for b in s.bytes() { Uart.write_byte(b) }
+}
+
+@export("C")
+@section(".text.boot")
+pub fn kmain() -> Never uses [Hardware] {
+    let regs: Mmio<Ns16550Regs> = unsafe { Hardware.map(0x1000_0000) }
+    let mut uart0 = Ns16550.new(regs)
+    with { Uart: inout uart0 } {
+        console_print("hello, faro\n")
+    }
+    while true {}
+}

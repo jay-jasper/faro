@@ -1,0 +1,12 @@
+pub fn load_both(inout profile: Profile, data: Slice<u8>) -> u64 ! NetErr uses [Alloc, Async, Net] {
+    task.scope(|s| {
+        s.spawn(|| load_profile(inout profile).await)
+        s.spawn_parallel(|| checksum(data))
+    }).await?
+    return 0
+}
+
+pub fn read_frame(sock: Socket, take buf: Vec<u8>) -> (usize, Vec<u8>) ! NetErr uses [Alloc, Async, Net] {
+    let (n, buf) = Net.read(sock, buf).await?
+    return (n, buf)
+}

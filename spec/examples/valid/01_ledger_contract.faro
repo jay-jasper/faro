@@ -1,0 +1,24 @@
+pub enum LedgerErr { Insufficient, Frozen }
+
+pub struct Account {
+    pub id: u64,
+    pub balance: u64,
+    pub frozen: bool,
+    pub updated_at: u64,
+}
+
+/// 扣减账户余额并返回新余额；失败时账户余额与更新时间保持不变
+pub fn debit(inout acc: Account, amount: u64) -> u64 ! LedgerErr uses [Clock]
+contract {
+    require amount > 0
+    ensure  result == old(acc.balance) - amount
+    ensure  acc.balance == result
+    onfail  acc.balance == old(acc.balance)
+    onfail  acc.updated_at == old(acc.updated_at)
+} {
+    if acc.frozen { fail LedgerErr.Frozen }
+    if acc.balance < amount { fail LedgerErr.Insufficient }
+    acc.balance = acc.balance - amount
+    acc.updated_at = Clock.now()
+    return acc.balance
+}

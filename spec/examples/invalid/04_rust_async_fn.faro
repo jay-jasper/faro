@@ -1,0 +1,3 @@
+pub async fn bad() -> u64 {
+    return 1
+}

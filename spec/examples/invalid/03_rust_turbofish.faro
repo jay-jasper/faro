@@ -1,0 +1,3 @@
+pub fn bad() -> Vec<u8> uses [Alloc] {
+    return Vec::<u8>::new()
+}

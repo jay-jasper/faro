@@ -1,0 +1,7 @@
+pub fn counter_view(count: Signal<i32>) -> View uses [Alloc, Ui] {
+    let label = String.fmt("Count: {}", [Ui.read(count).to_string()])
+    return ui.vstack(gap: 12, children: [
+        ui.text(label),
+        ui.button(label: "Increment", on_click: || Ui.update(count, |v| v + 1)),
+    ])
+}

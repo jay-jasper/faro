@@ -1,0 +1,19 @@
+@verify
+pub fn find(xs: Slice<u32>, key: u32) -> Option<usize>
+contract {
+    ensure match result {
+        Some(i) => i < xs.len() && xs[i] == key,
+        None    => forall(0..xs.len(), |j| xs[j] != key),
+    }
+} {
+    let mut i: usize = 0
+    while i < xs.len()
+        invariant i <= xs.len()
+        invariant forall(0..i, |j| xs[j] != key)
+        decreases xs.len() - i
+    {
+        if xs[i] == key { return Some(i) }
+        i = i + 1
+    }
+    return None
+}

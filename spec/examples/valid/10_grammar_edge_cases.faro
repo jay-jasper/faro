@@ -1,0 +1,30 @@
+use std.collections.{Vec, Map}
+use std.io
+
+mod helpers {
+    pub const MAX_ITEMS: usize = 128
+    pub type Callback = fn(u64) -> bool uses [Clock]
+
+    pub trait Hash {
+        fn hash(self) -> u64
+    }
+
+    pub enum Tree<T> {
+        Leaf(T),
+        Empty,
+    }
+}
+
+pub fn control_and_semis(inout xs: Vec<u32>) -> (fn(u32) -> u32) {
+    console_print("tick="); console_print_u64(42)
+    for inout x in xs {
+        if x == 0 {
+            continue
+        } else if x == 1 {
+            break
+        } else {
+            x = x + 1
+        }
+    }
+    return |v| v + 1
+}

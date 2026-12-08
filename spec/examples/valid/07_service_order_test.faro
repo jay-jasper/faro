@@ -1,0 +1,36 @@
+pub enum DbErr { NotFound, Timeout, Conflict }
+pub enum ApiErr { UserNotFound }
+
+pub struct User {
+    pub id: u64,
+    pub name: String,
+}
+
+pub struct OrderId {
+    pub raw: u64,
+    invariant raw > 0
+}
+
+pub struct OrderReq {
+    pub user_id: u64,
+    pub amount_cents: u64,
+    invariant amount_cents > 0
+}
+
+pub fn create_order(req: OrderReq) -> OrderId ! ApiErr | DbErr uses [Backend] {
+    let user = match Db.find_user(req.user_id).await {
+        Ok(u) => u,
+        Err(DbErr.NotFound) => fail ApiErr.UserNotFound,
+        Err(e) => fail e,
+    }
+    return Db.insert_order(user.id, req.amount_cents).await?
+}
+
+@test
+fn missing_user_maps_to_api_err() {
+    let db = FakeDb.empty()
+    with { Db: db } {
+        let r = create_order(OrderReq(user_id: 7, amount_cents: 100)).await
+        assert(r == Err(ApiErr.UserNotFound))
+    }
+}
