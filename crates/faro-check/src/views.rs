@@ -381,24 +381,36 @@ impl FlowState {
     }
 
     fn join_existing_from(&mut self, other: &FlowState) {
-        for (k, v) in &mut self.origins {
-            if let Some(ov) = other.origins.get(k) {
-                v.extend(ov.iter().cloned());
+        for (k, ov) in &other.origins {
+            if self.var_names.contains_key(k) {
+                self.origins
+                    .entry(*k)
+                    .or_default()
+                    .extend(ov.iter().cloned());
             }
         }
-        for (k, v) in &mut self.closure_captures {
-            if let Some(ov) = other.closure_captures.get(k) {
-                v.extend(ov.iter().cloned());
+        for (k, ov) in &other.closure_captures {
+            if self.var_names.contains_key(k) {
+                self.closure_captures
+                    .entry(*k)
+                    .or_default()
+                    .extend(ov.iter().cloned());
             }
         }
-        for (k, v) in &mut self.closure_ret_origins {
-            if let Some(ov) = other.closure_ret_origins.get(k) {
-                v.extend(ov.iter().cloned());
+        for (k, ov) in &other.closure_ret_origins {
+            if self.var_names.contains_key(k) {
+                self.closure_ret_origins
+                    .entry(*k)
+                    .or_default()
+                    .extend(ov.iter().cloned());
             }
         }
-        for (k, v) in &mut self.closure_env_origins {
-            if let Some(ov) = other.closure_env_origins.get(k) {
-                v.extend(ov.iter().cloned());
+        for (k, ov) in &other.closure_env_origins {
+            if self.var_names.contains_key(k) {
+                self.closure_env_origins
+                    .entry(*k)
+                    .or_default()
+                    .extend(ov.iter().cloned());
             }
         }
     }
@@ -426,7 +438,23 @@ impl ExprEval {
         self.closure_captures.extend(other.closure_captures);
         self.closure_ret_origins.extend(other.closure_ret_origins);
         self.closure_env_origins.extend(other.closure_env_origins);
+        match (&mut self.elem_evals, other.elem_evals) {
+            (Some(a), Some(b)) if a.len() == b.len() => {
+                for (ea, eb) in a.iter_mut().zip(b) {
+                    ea.merge(eb);
+                }
+            }
+            _ => self.elem_evals = None,
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+struct BlockCtx {
+    escaping_context: bool,
+    tail_view_escapes: bool,
+    is_fn_body: bool,
+    is_loop_body: bool,
 }
 
 struct ClosureCtx {
@@ -666,7 +694,18 @@ impl<'a> ViewChecker<'a> {
             self.init_param_binding(*id, name, *mode, ty, &mut flow);
         }
 
-        let tail_eval = self.check_block(module_id, &decl.body, &bindings, &mut flow, true, true);
+        let tail_eval = self.check_block(
+            module_id,
+            &decl.body,
+            &bindings,
+            &mut flow,
+            BlockCtx {
+                escaping_context: true,
+                tail_view_escapes: self.is_view_ty(&info.ret.ty),
+                is_fn_body: true,
+                is_loop_body: false,
+            },
+        );
         if self.is_view_ty(&info.ret.ty) {
             let tail_span = decl
                 .body
@@ -1134,21 +1173,25 @@ impl<'a> ViewChecker<'a> {
         block: &Block,
         bindings: &BindingTable,
         flow: &mut FlowState,
-        escaping_context: bool,
-        is_fn_body: bool,
+        ctx: BlockCtx,
     ) -> ExprEval {
         let mut tail_eval = ExprEval::default();
         let len = block.stmts.len();
         for (idx, stmt) in block.stmts.iter().enumerate() {
             let is_last = idx + 1 == len;
-            let stmt_escaping = escaping_context && is_last;
-            let ev = self.check_stmt(module_id, stmt, bindings, flow, stmt_escaping);
+            let stmt_ctx = BlockCtx {
+                escaping_context: ctx.escaping_context && is_last,
+                tail_view_escapes: ctx.tail_view_escapes && is_last,
+                is_fn_body: false,
+                is_loop_body: false,
+            };
+            let ev = self.check_stmt(module_id, stmt, bindings, flow, stmt_ctx);
             if is_last {
                 tail_eval = ev;
             }
         }
 
-        if !is_fn_body {
+        if !ctx.is_fn_body {
             if let Some(local_ids) = bindings
                 .block_locals
                 .get(&BindingTable::span_key(&block.span))
@@ -1165,9 +1208,13 @@ impl<'a> ViewChecker<'a> {
                             if local_set.contains(outer_id) {
                                 continue;
                             }
-                            if bindings.last_use.get(outer_id).copied().unwrap_or(0)
-                                <= block.span.end
-                            {
+                            let last_use = bindings.last_use.get(outer_id).copied().unwrap_or(0);
+                            let escapes_block = if ctx.is_loop_body {
+                                last_use >= block.span.end
+                            } else {
+                                last_use > block.span.end
+                            };
+                            if !escapes_block {
                                 continue;
                             }
                             for orig in origs {
@@ -1203,20 +1250,55 @@ impl<'a> ViewChecker<'a> {
         block: &Block,
         tail_eval: &mut ExprEval,
         expr_span: &Span,
-        escaping_context: bool,
+        tail_view_escapes: bool,
         bindings: &BindingTable,
     ) {
-        let is_view = self.expr_ty(expr_span).is_some_and(|t| self.is_view_ty(t));
-        if !(is_view || escaping_context) {
-            return;
-        }
         let Some(local_ids) = bindings
             .block_locals
             .get(&BindingTable::span_key(&block.span))
         else {
             return;
         };
+        if local_ids.is_empty() {
+            return;
+        }
         let local_set: BTreeSet<BindingId> = local_ids.iter().copied().collect();
+
+        // Check closure return & env origins unconditionally against block-local bindings
+        let mut reported_closure_locals: BTreeSet<BindingId> = BTreeSet::new();
+        for origs in [
+            &tail_eval.closure_ret_origins,
+            &tail_eval.closure_env_origins,
+        ] {
+            for orig in origs {
+                if let Origin::LocalDirect(lid, lname) = orig {
+                    if local_set.contains(lid) && reported_closure_locals.insert(*lid) {
+                        self.emit(
+                            Diagnostic::error(
+                                "E_VIEW_ESCAPES_LOCAL",
+                                expr_span.clone(),
+                                format!(
+                                    "Closure borrows from block-local variable `{lname}`, which does not outlive the block."
+                                ),
+                            )
+                            .with_context("local", JsonValue::Str(lname.clone())),
+                        );
+                    }
+                }
+            }
+        }
+        tail_eval
+            .closure_ret_origins
+            .retain(|o| !matches!(o, Origin::LocalDirect(lid, _) if local_set.contains(lid)));
+        tail_eval
+            .closure_env_origins
+            .retain(|o| !matches!(o, Origin::LocalDirect(lid, _) if local_set.contains(lid)));
+
+        let is_view = self.expr_ty(expr_span).is_some_and(|t| self.is_view_ty(t));
+        if !(is_view || tail_view_escapes) {
+            return;
+        }
+
         let mut remaining = BTreeSet::new();
         for orig in &tail_eval.origins {
             if let Origin::LocalDirect(lid, lname) = orig {
@@ -1289,7 +1371,7 @@ impl<'a> ViewChecker<'a> {
         stmt: &Stmt,
         bindings: &BindingTable,
         flow: &mut FlowState,
-        escaping_context: bool,
+        ctx: BlockCtx,
     ) -> ExprEval {
         match &stmt.kind {
             StmtKind::Let { pattern, value, .. } => {
@@ -1402,11 +1484,17 @@ impl<'a> ViewChecker<'a> {
                 let mut loop_entry = pre_loop.clone();
                 let prev_suppress = self.suppress_diags;
                 self.suppress_diags = true;
+                let loop_ctx = BlockCtx {
+                    escaping_context: false,
+                    tail_view_escapes: false,
+                    is_fn_body: false,
+                    is_loop_body: true,
+                };
 
                 for _ in 0..16 {
                     let mut iter_flow = loop_entry.clone();
                     self.eval_expr(module_id, cond, bindings, &mut iter_flow, false, false);
-                    self.check_block(module_id, body, bindings, &mut iter_flow, false, false);
+                    self.check_block(module_id, body, bindings, &mut iter_flow, loop_ctx);
                     let mut next_entry = pre_loop.clone();
                     next_entry.join_existing_from(&iter_flow);
                     if next_entry == loop_entry {
@@ -1418,7 +1506,7 @@ impl<'a> ViewChecker<'a> {
                 self.suppress_diags = prev_suppress;
                 let mut final_flow = loop_entry;
                 self.eval_expr(module_id, cond, bindings, &mut final_flow, false, false);
-                self.check_block(module_id, body, bindings, &mut final_flow, false, false);
+                self.check_block(module_id, body, bindings, &mut final_flow, loop_ctx);
                 let mut after = pre_loop;
                 after.join_existing_from(&final_flow);
                 *flow = after;
@@ -1457,6 +1545,12 @@ impl<'a> ViewChecker<'a> {
                 let mut loop_entry = pre_loop.clone();
                 let prev_suppress = self.suppress_diags;
                 self.suppress_diags = true;
+                let loop_ctx = BlockCtx {
+                    escaping_context: false,
+                    tail_view_escapes: false,
+                    is_fn_body: false,
+                    is_loop_body: true,
+                };
 
                 for _ in 0..16 {
                     let mut iter_flow = loop_entry.clone();
@@ -1469,7 +1563,7 @@ impl<'a> ViewChecker<'a> {
                         &mut iter_flow,
                         inherit,
                     );
-                    self.check_block(module_id, body, bindings, &mut iter_flow, false, false);
+                    self.check_block(module_id, body, bindings, &mut iter_flow, loop_ctx);
                     let mut next_entry = pre_loop.clone();
                     next_entry.join_existing_from(&iter_flow);
                     if next_entry == loop_entry {
@@ -1489,7 +1583,7 @@ impl<'a> ViewChecker<'a> {
                     &mut final_flow,
                     inherit,
                 );
-                self.check_block(module_id, body, bindings, &mut final_flow, false, false);
+                self.check_block(module_id, body, bindings, &mut final_flow, loop_ctx);
                 let mut after = pre_loop;
                 after.join_existing_from(&final_flow);
                 *flow = after;
@@ -1510,10 +1604,29 @@ impl<'a> ViewChecker<'a> {
                         }
                     }
                 }
-                self.check_block(module_id, body, bindings, flow, escaping_context, false)
+                let mut ev = self.check_block(
+                    module_id,
+                    body,
+                    bindings,
+                    flow,
+                    BlockCtx {
+                        escaping_context: ctx.escaping_context,
+                        tail_view_escapes: ctx.tail_view_escapes,
+                        is_fn_body: false,
+                        is_loop_body: false,
+                    },
+                );
+                self.check_block_expr_tail_escape(
+                    body,
+                    &mut ev,
+                    &stmt.span,
+                    ctx.tail_view_escapes || ctx.escaping_context,
+                    bindings,
+                );
+                ev
             }
             StmtKind::Expr(e) => {
-                self.eval_expr(module_id, e, bindings, flow, escaping_context, false)
+                self.eval_expr(module_id, e, bindings, flow, ctx.escaping_context, false)
             }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => ExprEval::default(),
         }
@@ -1820,20 +1933,26 @@ impl<'a> ViewChecker<'a> {
                 else_branch,
             } => {
                 self.eval_expr(module_id, cond, bindings, flow, false, false);
+                let tail_view_escapes = escaping_context
+                    || self.expr_ty(&expr.span).is_some_and(|t| self.is_view_ty(t));
                 let pre_if = flow.clone();
                 let mut then_ev = self.check_block(
                     module_id,
                     then_block,
                     bindings,
                     flow,
-                    escaping_context,
-                    false,
+                    BlockCtx {
+                        escaping_context,
+                        tail_view_escapes,
+                        is_fn_body: false,
+                        is_loop_body: false,
+                    },
                 );
                 self.check_block_expr_tail_escape(
                     then_block,
                     &mut then_ev,
                     &expr.span,
-                    escaping_context,
+                    tail_view_escapes,
                     bindings,
                 );
                 if let Some(eb) = else_branch {
@@ -1861,7 +1980,7 @@ impl<'a> ViewChecker<'a> {
                 }
                 let pre_match = flow.clone();
                 let mut joined_flow: Option<FlowState> = None;
-                let mut combined = ExprEval::default();
+                let mut combined: Option<ExprEval> = None;
                 for arm in arms {
                     let mut arm_flow = pre_match.clone();
                     self.bind_pattern(
@@ -1887,7 +2006,10 @@ impl<'a> ViewChecker<'a> {
                                 escaping_context,
                                 false,
                             );
-                            combined.merge(ev);
+                            match &mut combined {
+                                None => combined = Some(ev),
+                                Some(c) => c.merge(ev),
+                            }
                         }
                         ArmBody::Fail(e) => {
                             self.eval_expr(module_id, e, bindings, &mut arm_flow, true, false);
@@ -1911,16 +2033,28 @@ impl<'a> ViewChecker<'a> {
                 if let Some(jf) = joined_flow {
                     *flow = jf;
                 }
-                combined
+                combined.unwrap_or_default()
             }
             ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => {
-                let mut ev =
-                    self.check_block(module_id, b, bindings, flow, escaping_context, false);
+                let tail_view_escapes = escaping_context
+                    || self.expr_ty(&expr.span).is_some_and(|t| self.is_view_ty(t));
+                let mut ev = self.check_block(
+                    module_id,
+                    b,
+                    bindings,
+                    flow,
+                    BlockCtx {
+                        escaping_context,
+                        tail_view_escapes,
+                        is_fn_body: false,
+                        is_loop_body: false,
+                    },
+                );
                 self.check_block_expr_tail_escape(
                     b,
                     &mut ev,
                     &expr.span,
-                    escaping_context,
+                    tail_view_escapes,
                     bindings,
                 );
                 ev
@@ -2008,7 +2142,7 @@ impl<'a> ViewChecker<'a> {
                             let base_is_user_view =
                                 self.is_view_ty(base_ty) && !Self::is_builtin_ptr_view_ty(base_ty);
                             if base_is_mut_view {
-                                if flow.param_ids.contains(&root_id) {
+                                if flow.borrow_or_inout_param_ids.contains(&root_id) {
                                     derived.insert(Origin::ParamDirect(root_id, root_name));
                                 } else {
                                     derived.insert(Origin::LocalDirect(root_id, root_name));
@@ -2091,9 +2225,7 @@ impl<'a> ViewChecker<'a> {
                 ParamMode::Borrow
             });
             let arg_is_fn = matches!(self.expr_ty(&arg.value.span), Some(Ty::Fn { .. }));
-            let arg_escaping = mode == ParamMode::Take
-                || (is_ctor && (!ret_is_view || arg_is_fn))
-                || (finfo.is_none() && is_ctor && arg_is_fn);
+            let arg_escaping = mode == ParamMode::Take || (is_ctor && (!ret_is_view || arg_is_fn));
 
             let is_mut_arg = arg.is_inout || mode == ParamMode::Inout;
             if is_mut_arg {
@@ -2125,7 +2257,7 @@ impl<'a> ViewChecker<'a> {
                     if ret_is_mut_view && is_mut_arg && Self::is_mut_view_ty(arg_ty) {
                         if let Some((root_id, root_name)) = self.root_binding(&arg.value, bindings)
                         {
-                            if flow.param_ids.contains(&root_id) {
+                            if flow.borrow_or_inout_param_ids.contains(&root_id) {
                                 derived.insert(Origin::ParamDirect(root_id, root_name));
                             } else {
                                 derived.insert(Origin::LocalDirect(root_id, root_name));
@@ -2438,6 +2570,12 @@ impl<'a, 'b> CaptureWalk<'a, 'b> {
             if let Some(origs) = self.flow.origins.get(&id) {
                 self.env_origins.extend(origs.iter().cloned());
             }
+        }
+        if let Some(caps) = self.flow.closure_captures.get(&id) {
+            self.captures.extend(caps.iter().cloned());
+        }
+        if let Some(env_origs) = self.flow.closure_env_origins.get(&id) {
+            self.env_origins.extend(env_origs.iter().cloned());
         }
     }
 
@@ -3216,5 +3354,109 @@ pub fn bad_for_borrow(inout v: Vec<String>) -> usize uses [Alloc] {
         );
         assert!(codes.contains(&"E_VIEW_ESCAPE_ASSIGN"), "{diags:#?}");
         assert!(codes.contains(&"E_BORROWED_BY_VIEW"), "{diags:#?}");
+    }
+
+    #[test]
+    fn round3_tuple_merge_loop_closures_nested_closures_and_with_if_escapes() {
+        let ok = r#"
+pub fn ok_if_tuple_destructure(cond: bool, p: str) -> str uses [Alloc] {
+    let loc1: String = String.new()
+    let loc2: String = String.new()
+    let (a, b) = if cond { (loc1.as_str(), p) } else { (loc2.as_str(), p) }
+    let _ = a
+    return b
+}
+"#;
+        let ok_diags = run_views(ok);
+        assert!(ok_diags.is_empty(), "{ok_diags:#?}");
+
+        let bad = r#"
+pub cap Log { fn emit(self) }
+pub struct NoopLog {}
+impl Log for NoopLog { fn emit(self) {} }
+pub fn store_cb(take cb: fn() -> usize) {}
+pub fn make_vec() -> Vec<u64> uses [Alloc] {
+    return Vec.new()
+}
+pub fn bad_if_tuple_destructure(cond: bool, p: str) -> str uses [Alloc] {
+    let loc1: String = String.new()
+    let loc2: String = String.new()
+    let (a, b) = if cond { (loc1.as_str(), p) } else { (p, loc2.as_str()) }
+    let _ = a
+    return b
+}
+pub fn bad_while_closure_capture(cond: bool, s: str) {
+    let mut f = || 0
+    while cond {
+        f = || s.len()
+    }
+    store_cb(f)
+}
+pub fn bad_while_closure_ret(cond: bool, p: str) -> str uses [Alloc] {
+    let mut f = || p
+    let loc: String = String.new()
+    while cond {
+        f = || loc.as_str()
+    }
+    return f()
+}
+pub fn bad_nested_escaping_closure_call(s: str) {
+    let f = || s.len()
+    store_cb(|| f())
+}
+pub fn bad_loop_local_read_only_in_loop(cond: bool) -> usize uses [Alloc] {
+    let mut sl: str = ""
+    while cond {
+        let _n = sl.len()
+        let s: String = String.new()
+        sl = s.as_str()
+    }
+    return 0
+}
+pub fn bad_with_tail_inner_local() -> str uses [Alloc] {
+    let lg = NoopLog()
+    with { Log: lg } {
+        let s: String = String.new()
+        s.as_str()
+    }
+}
+pub fn bad_with_block_tail_inner_local() -> usize uses [Alloc] {
+    let lg = NoopLog()
+    let sl = {
+        with { Log: lg } {
+            let s: String = String.new()
+            s.as_str()
+        }
+    }
+    return sl.len()
+}
+pub fn bad_if_returned_closure_capturing_inner_local(cond: bool) -> usize uses [Alloc] {
+    let f = if cond {
+        let v = make_vec()
+        || v.as_slice()
+    } else {
+        || Slice.empty()
+    }
+    return f().len()
+}
+"#;
+        let diags = run_views(bad);
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "E_VIEW_ESCAPES_LOCAL")
+                .count(),
+            6,
+            "expected 6 E_VIEW_ESCAPES_LOCAL in {diags:#?}"
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "E_ESCAPING_CLOSURE_BORROW")
+                .count(),
+            2,
+            "expected 2 E_ESCAPING_CLOSURE_BORROW in {diags:#?}"
+        );
     }
 }
