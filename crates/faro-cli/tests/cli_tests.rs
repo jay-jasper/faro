@@ -49,6 +49,7 @@ fn full_check_json_succeeds_on_self_contained_spec_files_under_50ms() {
     for rel in [
         "spec/examples/valid/01_ledger_contract.faro",
         "spec/examples/valid/02_view_lexer.faro",
+        "spec/examples/valid/05_systems_static_ffi.faro",
         "spec/examples/valid/06_kernel_uart.faro",
         "spec/examples/valid/08_ui_counter_view.faro",
         "spec/examples/valid/09_verify_find.faro",
@@ -81,7 +82,10 @@ fn full_check_json_succeeds_on_self_contained_spec_files_under_50ms() {
 
 #[test]
 fn full_check_json_reports_value_form_and_type_errors_with_exit_1() {
-    let tmp = std::env::temp_dir().join("faro_cli_type_err_test.faro");
+    let tmp = std::env::temp_dir().join(format!(
+        "faro_cli_type_err_test_{}.faro",
+        std::process::id()
+    ));
     fs::write(
         &tmp,
         "pub struct BadCache { key: str }\npub fn bad(x: u32) -> u64 { return x }\n",

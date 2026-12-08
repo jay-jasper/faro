@@ -5,7 +5,7 @@ pub mod value_form;
 
 use faro_diag::Diagnostic;
 use faro_syntax::ast;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub struct CheckUnit<'a> {
     pub module_id: &'a str,
@@ -17,6 +17,7 @@ pub struct TypeCheckOutput {
     pub symbols: symbols::SymbolTable,
     pub type_props: HashMap<String, ty::TypeProperties>,
     pub expr_types: HashMap<(String, usize, usize), ty::Ty>,
+    pub expr_errors: HashMap<(String, usize, usize), BTreeSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 

@@ -2,7 +2,7 @@ use crate::symbols::{
     check_reserved_shadow, eval_const_usize, type_head_name, FnInfo, SymbolTable,
 };
 use crate::ty::{PrimTy, RetTy, Ty, TypeProperties};
-use crate::value_form::{classify_ty, validate_type_definitions};
+use crate::value_form::{check_type_well_formed, classify_ty, validate_type_definitions};
 use crate::{CheckUnit, TypeCheckOutput};
 use faro_diag::{Diagnostic, JsonValue, Span};
 use faro_syntax::ast::*;
@@ -13,7 +13,10 @@ pub fn check_files(units: &[CheckUnit<'_>]) -> TypeCheckOutput {
     let mut diagnostics = Vec::new();
 
     for unit in units {
-        symbols.collect_file(unit.module_id, unit.file, &mut diagnostics);
+        symbols.collect_file_pass1(unit.module_id, unit.file, &mut diagnostics);
+    }
+    for unit in units {
+        symbols.collect_file_pass2(unit.module_id, unit.file, &mut diagnostics);
     }
     let type_props = validate_type_definitions(&symbols, &mut diagnostics);
 
@@ -42,6 +45,7 @@ pub fn check_files(units: &[CheckUnit<'_>]) -> TypeCheckOutput {
         symbols: checker.symbols,
         type_props: checker.type_props,
         expr_types: checker.expr_types,
+        expr_errors: checker.expr_errors,
         diagnostics: checker.diagnostics,
     }
 }
@@ -60,6 +64,13 @@ impl ContractMode {
     fn is_contract(self) -> bool {
         self != ContractMode::None
     }
+}
+
+struct MatchScrutinee<'a> {
+    ty: &'a Ty,
+    errs: &'a BTreeSet<String>,
+    enum_name: Option<&'a str>,
+    union_errs: Option<&'a BTreeSet<String>>,
 }
 
 struct TypeChecker {
@@ -162,6 +173,71 @@ impl TypeChecker {
         self.expr_errors.get(&Self::span_key(&expr.span)).cloned()
     }
 
+    fn require_handled_error(&mut self, expr: &Expr, span: &Span) {
+        if let Some(errs) = self.expr_errors_of(expr) {
+            if !errs.is_empty() {
+                let joined: Vec<String> = errs.iter().cloned().collect();
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E_UNHANDLED_ERROR",
+                        span.clone(),
+                        format!(
+                            "Unhandled fallible expression with error(s) `{}`: handle with `?` or `match`.",
+                            joined.join(" | ")
+                        ),
+                    )
+                    .with_context(
+                        "errors",
+                        JsonValue::List(joined.into_iter().map(JsonValue::Str).collect()),
+                    ),
+                );
+            }
+        }
+    }
+
+    fn result_ctor_arg<'a>(&self, expr: &'a Expr) -> Option<(bool, &'a Expr)> {
+        let mut cur = expr;
+        while let ExprKind::Tuple(elems) = &cur.kind {
+            if elems.len() == 1 {
+                cur = &elems[0];
+            } else {
+                break;
+            }
+        }
+        if let ExprKind::Call { callee, args } = &cur.kind {
+            if let ExprKind::Ident(name) = &callee.kind {
+                if self.lookup_local(name).is_none() && args.len() == 1 {
+                    if name == "Ok" {
+                        return Some((true, &args[0].value));
+                    }
+                    if name == "Err" {
+                        return Some((false, &args[0].value));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn check_let_none_shadow(&mut self, pat: &Pattern) {
+        match &pat.kind {
+            PatternKind::Ident(name) if name == "None" => {
+                check_reserved_shadow(
+                    name,
+                    &pat.span,
+                    self.contract_mode.is_contract(),
+                    &mut self.diagnostics,
+                );
+            }
+            PatternKind::Tuple(elems) => {
+                for e in elems {
+                    self.check_let_none_shadow(e);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn block_tail_errors(&self, block: &Block) -> Option<BTreeSet<String>> {
         match block.stmts.last() {
             Some(Stmt {
@@ -187,7 +263,9 @@ impl TypeChecker {
                         .get(&(mod_name.clone(), f.sig.name.clone()))
                         .cloned()
                 } else {
-                    self.symbols.fns.get(&f.sig.name).cloned()
+                    self.symbols
+                        .lookup_fn(&self.current_module, &f.sig.name)
+                        .cloned()
                 };
                 if let Some(info) = finfo {
                     self.check_fn_decl(f, &info);
@@ -205,6 +283,7 @@ impl TypeChecker {
                     for m in &s.members {
                         if let StructMember::Invariant(expr, sp) = m {
                             let ty = self.check_expr(expr, Some(&Ty::Prim(PrimTy::Bool)));
+                            self.require_handled_error(expr, &expr.span);
                             if !ty.is_error() && ty != Ty::Prim(PrimTy::Bool) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "E_CONTRACT_NOT_BOOL",
@@ -249,6 +328,7 @@ impl TypeChecker {
             ItemKind::Const(c) => {
                 let expected = self.symbols.consts.get(&c.name).map(|ci| ci.ty.clone());
                 let ty = self.check_expr(&c.value, expected.as_ref());
+                self.require_handled_error(&c.value, &c.value.span);
                 if let Some(exp) = expected {
                     self.expect_assignable(&ty, &exp, &c.value.span);
                 }
@@ -256,13 +336,14 @@ impl TypeChecker {
             ItemKind::Static(s) => {
                 let expected = self.symbols.statics.get(&s.name).map(|si| si.ty.clone());
                 let ty = self.check_expr(&s.value, expected.as_ref());
+                self.require_handled_error(&s.value, &s.value.span);
                 if let Some(exp) = expected {
                     self.expect_assignable(&ty, &exp, &s.value.span);
                 }
             }
             ItemKind::Comptime(block) => {
                 self.push_scope();
-                self.check_block(block, None);
+                self.check_block(block, None, false);
                 self.pop_scope();
             }
             ItemKind::Mod(m) => {
@@ -305,7 +386,10 @@ impl TypeChecker {
             self.check_contract(contract, info);
         }
 
-        self.check_block(&f.body, Some(&info.ret.ty));
+        let body_ty = self.check_block(&f.body, Some(&info.ret.ty), false);
+        if !info.ret.ty.is_error() && info.ret.ty != Ty::Prim(PrimTy::Unit) && !body_ty.is_never() {
+            self.expect_assignable(&body_ty, &info.ret.ty, &f.body.span);
+        }
 
         self.pop_scope();
         self.current_ret = prev_ret;
@@ -338,6 +422,7 @@ impl TypeChecker {
             };
             self.contract_mode = mode;
             let ty = self.check_expr(expr, Some(&Ty::Prim(PrimTy::Bool)));
+            self.require_handled_error(expr, &expr.span);
             if !ty.is_error() && ty != Ty::Prim(PrimTy::Bool) {
                 self.diagnostics.push(Diagnostic::error(
                     "E_CONTRACT_NOT_BOOL",
@@ -353,19 +438,26 @@ impl TypeChecker {
         }
     }
 
-    fn check_block(&mut self, block: &Block, expected_tail: Option<&Ty>) -> Ty {
+    fn check_block(
+        &mut self,
+        block: &Block,
+        expected_tail: Option<&Ty>,
+        is_value_expr: bool,
+    ) -> Ty {
         self.push_scope();
         let mut last_ty = Ty::Prim(PrimTy::Unit);
         let len = block.stmts.len();
         for (idx, stmt) in block.stmts.iter().enumerate() {
             let is_last = idx + 1 == len;
-            last_ty = self.check_stmt(stmt, if is_last { expected_tail } else { None });
+            let stmt_expected = if is_last { expected_tail } else { None };
+            let tail_value = is_last && is_value_expr;
+            last_ty = self.check_stmt(stmt, stmt_expected, tail_value);
         }
         self.pop_scope();
         last_ty
     }
 
-    fn check_stmt(&mut self, stmt: &Stmt, expected: Option<&Ty>) -> Ty {
+    fn check_stmt(&mut self, stmt: &Stmt, expected: Option<&Ty>, is_tail_value_expr: bool) -> Ty {
         match &stmt.kind {
             StmtKind::Let {
                 pattern, ty, value, ..
@@ -376,11 +468,23 @@ impl TypeChecker {
                         .resolve_type_expr(t, &self.current_type_params, &mut resolve_diags)
                 });
                 self.diagnostics.extend(resolve_diags);
+                if let (Some(ref texpr), Some(ref exp)) = (ty, &annot) {
+                    check_type_well_formed(exp, texpr.span(), &self.symbols, &mut self.diagnostics);
+                }
+                self.check_let_none_shadow(pattern);
                 let val_ty = self.check_expr(value, annot.as_ref());
                 let bound_ty = if let Some(exp) = annot {
+                    self.require_handled_error(value, &value.span);
                     self.expect_assignable(&val_ty, &exp, &value.span);
                     exp
                 } else {
+                    let is_bindable_ident = matches!(
+                        &pattern.kind,
+                        PatternKind::Ident(n) if n != "_" && n != "None"
+                    );
+                    if !is_bindable_ident {
+                        self.require_handled_error(value, &value.span);
+                    }
                     self.default_literal_ty(&val_ty)
                 };
                 self.bind_pattern(pattern, &bound_ty);
@@ -413,6 +517,7 @@ impl TypeChecker {
                     ));
                 }
                 let err_ty = self.check_expr(expr, None);
+                self.require_handled_error(expr, &expr.span);
                 self.check_error_membership(&err_ty, &expr.span);
                 Ty::Prim(PrimTy::Never)
             }
@@ -423,6 +528,7 @@ impl TypeChecker {
                 body,
             } => {
                 let cty = self.check_expr(cond, Some(&Ty::Prim(PrimTy::Bool)));
+                self.require_handled_error(cond, &cond.span);
                 self.expect_assignable(&cty, &Ty::Prim(PrimTy::Bool), &cond.span);
                 for clause in clauses {
                     let prev = self.contract_mode;
@@ -430,6 +536,7 @@ impl TypeChecker {
                         LoopClause::Invariant(e, sp) => {
                             self.contract_mode = ContractMode::Invariant;
                             let ty = self.check_expr(e, Some(&Ty::Prim(PrimTy::Bool)));
+                            self.require_handled_error(e, &e.span);
                             if !ty.is_error() && ty != Ty::Prim(PrimTy::Bool) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "E_CONTRACT_NOT_BOOL",
@@ -444,6 +551,7 @@ impl TypeChecker {
                         LoopClause::Decreases(e, sp) => {
                             self.contract_mode = ContractMode::Decreases;
                             let ty = self.check_expr(e, None);
+                            self.require_handled_error(e, &e.span);
                             if !ty.is_error() && !ty.is_int_like() {
                                 self.diagnostics.push(Diagnostic::error(
                                     "E_DECREASES_NOT_INT",
@@ -458,8 +566,12 @@ impl TypeChecker {
                     }
                     self.contract_mode = prev;
                 }
-                self.check_block(body, None);
-                Ty::Prim(PrimTy::Unit)
+                self.check_block(body, None, false);
+                if matches!(cond.kind, ExprKind::Bool(true)) && !block_contains_break(body) {
+                    Ty::Prim(PrimTy::Never)
+                } else {
+                    Ty::Prim(PrimTy::Unit)
+                }
             }
             StmtKind::For {
                 pattern,
@@ -468,18 +580,20 @@ impl TypeChecker {
                 ..
             } => {
                 let iter_ty = self.check_expr(iter, None);
+                self.require_handled_error(iter, &iter.span);
                 let elem_ty = self.iterable_elem_ty(&iter_ty, &iter.span);
                 self.push_scope();
                 self.bind_pattern(pattern, &elem_ty);
-                self.check_block(body, None);
+                self.check_block(body, None, false);
                 self.pop_scope();
                 Ty::Prim(PrimTy::Unit)
             }
             StmtKind::With { bindings, body } => {
                 for b in bindings {
                     self.check_expr(&b.value, None);
+                    self.require_handled_error(&b.value, &b.value.span);
                 }
-                self.check_block(body, expected)
+                self.check_block(body, expected, is_tail_value_expr)
             }
             StmtKind::Assign { target, value } => {
                 if self.contract_mode.is_contract() {
@@ -492,21 +606,31 @@ impl TypeChecker {
                 let lhs_ty = self.check_expr(target, None);
                 self.check_place_write_permission(target, &target.span, false);
                 let rhs_ty = self.check_expr(value, Some(&lhs_ty));
+                self.require_handled_error(value, &value.span);
                 self.expect_assignable(&rhs_ty, &lhs_ty, &value.span);
                 if let ExprKind::Ident(name) = &target.kind {
-                    let errs = self.expr_errors_of(value);
-                    self.assign_local_errors(name, errs);
+                    self.assign_local_errors(name, None);
                 }
                 Ty::Prim(PrimTy::Unit)
             }
-            StmtKind::Expr(e) => self.check_expr(e, expected),
+            StmtKind::Expr(e) => {
+                let ty = self.check_expr(e, expected);
+                if !is_tail_value_expr {
+                    self.require_handled_error(e, &e.span);
+                }
+                ty
+            }
         }
     }
 
     fn check_return_value(&mut self, opt_expr: Option<&Expr>, span: &Span) {
         if let Some(mut acc) = self.infer_closure_ret.take() {
             let got = match opt_expr {
-                Some(e) => self.check_expr(e, acc.as_ref()),
+                Some(e) => {
+                    let t = self.check_expr(e, acc.as_ref());
+                    self.require_handled_error(e, &e.span);
+                    t
+                }
                 None => Ty::Prim(PrimTy::Unit),
             };
             let err_span = opt_expr.map_or(span, |e| &e.span);
@@ -521,6 +645,7 @@ impl TypeChecker {
         match opt_expr {
             Some(e) => {
                 let got = self.check_expr(e, Some(&expected_ret));
+                self.require_handled_error(e, &e.span);
                 self.expect_assignable(&got, &expected_ret, &e.span);
             }
             None => {
@@ -774,7 +899,7 @@ impl TypeChecker {
                         };
                     }
                 }
-                if let Some(f) = self.symbols.fns.get(name) {
+                if let Some(f) = self.symbols.lookup_fn(&self.current_module, name) {
                     return Ty::Fn {
                         params: f.params.iter().map(|p| (p.mode, p.ty.clone())).collect(),
                         ret: Box::new(f.ret.clone()),
@@ -819,7 +944,9 @@ impl TypeChecker {
                         .enumerate()
                         .map(|(i, e)| {
                             let exp = exp_elems.and_then(|ts| ts.get(i));
-                            self.check_expr(e, exp)
+                            let t = self.check_expr(e, exp);
+                            self.require_handled_error(e, &e.span);
+                            t
                         })
                         .collect();
                     Ty::Tuple(tys)
@@ -843,6 +970,7 @@ impl TypeChecker {
                 for e in elems {
                     let hint = elem_ty.as_ref().or(exp_elem.as_ref());
                     let t = self.check_expr(e, hint);
+                    self.require_handled_error(e, &e.span);
                     if let Some(ref fixed) = concrete_exp {
                         self.expect_assignable(&t, fixed, &e.span);
                     } else {
@@ -882,7 +1010,9 @@ impl TypeChecker {
                     _ => None,
                 };
                 let et = self.check_expr(elem, exp_elem.as_ref());
+                self.require_handled_error(elem, &elem.span);
                 let ct = self.check_expr(count, Some(&Ty::Prim(PrimTy::Usize)));
+                self.require_handled_error(count, &count.span);
                 self.expect_assignable(&ct, &Ty::Prim(PrimTy::Usize), &count.span);
                 let n = eval_const_usize(count).unwrap_or(0);
                 match expected {
@@ -903,6 +1033,7 @@ impl TypeChecker {
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Neg => {
                     let t = self.check_expr(inner, expected);
+                    self.require_handled_error(inner, &inner.span);
                     if !t.is_error() && !t.is_numeric_like() {
                         self.diagnostics.push(Diagnostic::error(
                             "E_TYPE_MISMATCH",
@@ -918,6 +1049,7 @@ impl TypeChecker {
                 }
                 UnaryOp::Not => {
                     let t = self.check_expr(inner, Some(&Ty::Prim(PrimTy::Bool)));
+                    self.require_handled_error(inner, &inner.span);
                     self.expect_assignable(&t, &Ty::Prim(PrimTy::Bool), &inner.span);
                     Ty::Prim(PrimTy::Bool)
                 }
@@ -936,7 +1068,9 @@ impl TypeChecker {
             ExprKind::Try(inner) => self.check_try(inner, expected, &expr.span),
             ExprKind::Index { base, index } => {
                 let bty = self.check_expr(base, None);
+                self.require_handled_error(base, &base.span);
                 let ity = self.check_expr(index, Some(&Ty::Prim(PrimTy::Usize)));
+                self.require_handled_error(index, &index.span);
                 self.expect_assignable(&ity, &Ty::Prim(PrimTy::Usize), &index.span);
                 let unwrapped = self.unwrap_ref_ty(&bty);
                 match unwrapped {
@@ -979,6 +1113,12 @@ impl TypeChecker {
                 self.push_scope();
                 let mut bound_params = Vec::new();
                 for (i, cp) in params.iter().enumerate() {
+                    check_reserved_shadow(
+                        &cp.name,
+                        &cp.span,
+                        self.contract_mode.is_contract(),
+                        &mut self.diagnostics,
+                    );
                     let pty = exp_params
                         .as_ref()
                         .and_then(|ps| ps.get(i))
@@ -1009,6 +1149,7 @@ impl TypeChecker {
                     self.infer_closure_ret = Some(None);
                 }
                 let body_ty = self.check_expr(body, exp_ret_ty.as_ref());
+                self.require_handled_error(body, &body.span);
                 let inferred_ret = self.infer_closure_ret.take().flatten();
                 self.current_ret = prev_ret;
                 self.infer_closure_ret = prev_infer_ret;
@@ -1046,8 +1187,9 @@ impl TypeChecker {
                 else_branch,
             } => {
                 let cty = self.check_expr(cond, Some(&Ty::Prim(PrimTy::Bool)));
+                self.require_handled_error(cond, &cond.span);
                 self.expect_assignable(&cty, &Ty::Prim(PrimTy::Bool), &cond.span);
-                let then_ty = self.check_block(then_block, expected);
+                let then_ty = self.check_block(then_block, expected, else_branch.is_some());
                 if let Some(eb) = else_branch {
                     let else_hint = expected.or(if then_ty.is_never() {
                         None
@@ -1069,7 +1211,7 @@ impl TypeChecker {
                 self.check_match(scrutinee, arms, expected, &expr.span)
             }
             ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => {
-                let ty = self.check_block(b, expected);
+                let ty = self.check_block(b, expected, true);
                 if let Some(errs) = self.block_tail_errors(b) {
                     self.record_expr_errors(&expr.span, errs);
                 }
@@ -1090,14 +1232,18 @@ impl TypeChecker {
         match op {
             And | Or => {
                 let lt = self.check_expr(lhs, Some(&Ty::Prim(PrimTy::Bool)));
+                self.require_handled_error(lhs, &lhs.span);
                 let rt = self.check_expr(rhs, Some(&Ty::Prim(PrimTy::Bool)));
+                self.require_handled_error(rhs, &rhs.span);
                 self.expect_assignable(&lt, &Ty::Prim(PrimTy::Bool), &lhs.span);
                 self.expect_assignable(&rt, &Ty::Prim(PrimTy::Bool), &rhs.span);
                 Ty::Prim(PrimTy::Bool)
             }
             Add | Sub | Mul | Div | Rem => {
                 let lt = self.check_expr(lhs, expected);
+                self.require_handled_error(lhs, &lhs.span);
                 let rt = self.check_expr(rhs, Some(&lt));
+                self.require_handled_error(rhs, &rhs.span);
                 if lt.is_error() || rt.is_error() {
                     return Ty::Error;
                 }
@@ -1126,7 +1272,9 @@ impl TypeChecker {
             }
             BitOr | BitXor | BitAnd | Shl | Shr => {
                 let lt = self.check_expr(lhs, expected);
+                self.require_handled_error(lhs, &lhs.span);
                 let rt = self.check_expr(rhs, Some(&lt));
+                self.require_handled_error(rhs, &rhs.span);
                 if lt.is_error() || rt.is_error() {
                     return Ty::Error;
                 }
@@ -1146,7 +1294,9 @@ impl TypeChecker {
             }
             Lt | Le | Gt | Ge => {
                 let lt = self.check_expr(lhs, None);
+                self.require_handled_error(lhs, &lhs.span);
                 let rt = self.check_expr(rhs, Some(&lt));
+                self.require_handled_error(rhs, &rhs.span);
                 if !lt.is_error() && !rt.is_error() {
                     if !lt.is_numeric_like() || !rt.is_numeric_like() {
                         self.diagnostics.push(Diagnostic::error(
@@ -1165,30 +1315,50 @@ impl TypeChecker {
                 Ty::Prim(PrimTy::Bool)
             }
             Eq | Ne => {
+                let lhs_is_err_ctor = matches!(self.result_ctor_arg(lhs), Some((false, _)));
                 let lt = self.check_expr(lhs, None);
-                let rt = self.check_expr(rhs, Some(&lt));
-                if !lt.is_error() && !rt.is_error() {
-                    let lprops = classify_ty(&lt, &self.symbols);
-                    let rprops = classify_ty(&rt, &self.symbols);
-                    if !lprops.structural_eq || !rprops.structural_eq {
-                        self.diagnostics.push(Diagnostic::error(
-                            "E_NO_STRUCTURAL_EQ",
-                            span.clone(),
-                            format!(
-                                "Structural `==`/`!=` is not defined for `{}` and `{}` (forbidden on floats, `unique`, mutable views, and closures).",
-                                lt.display(),
-                                rt.display()
-                            ),
-                        ));
-                    } else {
-                        self.expect_common_type(&lt, &rt, span);
+                let rt = self.check_expr(rhs, if lhs_is_err_ctor { None } else { Some(&lt) });
+                let lhs_errs = self.expr_errors_of(lhs).unwrap_or_default();
+                let rhs_errs = self.expr_errors_of(rhs).unwrap_or_default();
+                let lhs_ctor = self.result_ctor_arg(lhs).map(|(ok, _)| ok);
+                let rhs_ctor = self.result_ctor_arg(rhs).map(|(ok, _)| ok);
+
+                if let (false, Some(is_ok), true) =
+                    (lhs_errs.is_empty(), rhs_ctor, rhs_errs.is_empty())
+                {
+                    self.check_fallible_eq(&lt, &lhs_errs, &rt, is_ok, span);
+                } else if let (false, Some(is_ok), true) =
+                    (rhs_errs.is_empty(), lhs_ctor, lhs_errs.is_empty())
+                {
+                    self.check_fallible_eq(&rt, &rhs_errs, &lt, is_ok, span);
+                } else {
+                    self.require_handled_error(lhs, &lhs.span);
+                    self.require_handled_error(rhs, &rhs.span);
+                    if !lt.is_error() && !rt.is_error() {
+                        let lprops = classify_ty(&lt, &self.symbols);
+                        let rprops = classify_ty(&rt, &self.symbols);
+                        if !lprops.structural_eq || !rprops.structural_eq {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E_NO_STRUCTURAL_EQ",
+                                span.clone(),
+                                format!(
+                                    "Structural `==`/`!=` is not defined for `{}` and `{}` (forbidden on floats, `unique`, mutable views, and closures).",
+                                    lt.display(),
+                                    rt.display()
+                                ),
+                            ));
+                        } else {
+                            self.expect_common_type(&lt, &rt, span);
+                        }
                     }
                 }
                 Ty::Prim(PrimTy::Bool)
             }
             Range => {
                 let lt = self.check_expr(lhs, None);
+                self.require_handled_error(lhs, &lhs.span);
                 let rt = self.check_expr(rhs, Some(&lt));
+                self.require_handled_error(rhs, &rhs.span);
                 if lt.is_error() || rt.is_error() {
                     return Ty::Error;
                 }
@@ -1206,6 +1376,65 @@ impl TypeChecker {
                 }
                 let inner = self.unify_numeric(&lt, &rt, span);
                 Ty::Range(Box::new(self.default_literal_ty(&inner)))
+            }
+        }
+    }
+
+    fn check_fallible_eq(
+        &mut self,
+        ok_ty: &Ty,
+        errs: &BTreeSet<String>,
+        ctor_inner_ty: &Ty,
+        is_ok: bool,
+        span: &Span,
+    ) {
+        if is_ok {
+            if !ok_ty.is_error() && !ctor_inner_ty.is_error() {
+                let lprops = classify_ty(ok_ty, &self.symbols);
+                let rprops = classify_ty(ctor_inner_ty, &self.symbols);
+                if !lprops.structural_eq || !rprops.structural_eq {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E_NO_STRUCTURAL_EQ",
+                        span.clone(),
+                        format!(
+                            "Structural `==`/`!=` is not defined for `{}` and `{}` (forbidden on floats, `unique`, mutable views, and closures).",
+                            ok_ty.display(),
+                            ctor_inner_ty.display()
+                        ),
+                    ));
+                } else {
+                    self.expect_common_type(ok_ty, ctor_inner_ty, span);
+                }
+            }
+        } else if !ctor_inner_ty.is_error() {
+            let rprops = classify_ty(ctor_inner_ty, &self.symbols);
+            if !rprops.structural_eq {
+                self.diagnostics.push(Diagnostic::error(
+                    "E_NO_STRUCTURAL_EQ",
+                    span.clone(),
+                    format!(
+                        "Structural `==`/`!=` is not defined for error type `{}`.",
+                        ctor_inner_ty.display()
+                    ),
+                ));
+            } else {
+                let matches_err = match ctor_inner_ty {
+                    Ty::Named { name, .. } => errs.contains(name),
+                    Ty::ErrorUnion(es) => es.is_subset(errs),
+                    _ => false,
+                };
+                if !matches_err {
+                    let expected_str = errs.iter().cloned().collect::<Vec<_>>().join(" | ");
+                    self.diagnostics.push(Diagnostic::error(
+                        "E_TYPE_MISMATCH",
+                        span.clone(),
+                        format!(
+                            "Type mismatch: error `{}` is not in fallible error set `{}`.",
+                            ctor_inner_ty.display(),
+                            expected_str
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -1267,6 +1496,7 @@ impl TypeChecker {
         }
 
         let base_ty = self.check_expr(base, None);
+        self.require_handled_error(base, &base.span);
         if base_ty.is_error() {
             return Ty::Error;
         }
@@ -1389,6 +1619,7 @@ impl TypeChecker {
                         let mut res = Ty::Error;
                         for (i, a) in args.iter().enumerate() {
                             let t = self.check_expr(&a.value, if i == 0 { expected } else { None });
+                            self.require_handled_error(&a.value, &a.value.span);
                             if i == 0 {
                                 res = t;
                             }
@@ -1413,9 +1644,11 @@ impl TypeChecker {
                             ));
                             for a in args {
                                 self.check_expr(&a.value, None);
+                                self.require_handled_error(&a.value, &a.value.span);
                             }
                         } else {
                             let rty = self.check_expr(&args[0].value, None);
+                            self.require_handled_error(&args[0].value, &args[0].span);
                             let idx_ty = match rty {
                                 Ty::Range(inner) => *inner,
                                 _ => Ty::Prim(PrimTy::Usize),
@@ -1426,6 +1659,7 @@ impl TypeChecker {
                                 uses: vec![],
                             };
                             let pty = self.check_expr(&args[1].value, Some(&pred_exp));
+                            self.require_handled_error(&args[1].value, &args[1].span);
                             if let Ty::Fn { ret, .. } = pty {
                                 self.expect_assignable(
                                     &ret.ty,
@@ -1462,6 +1696,7 @@ impl TypeChecker {
                         for (i, a) in args.iter().enumerate() {
                             let t =
                                 self.check_expr(&a.value, if i == 0 { exp_inner } else { None });
+                            self.require_handled_error(&a.value, &a.value.span);
                             if i == 0 {
                                 inner = t;
                             }
@@ -1482,6 +1717,7 @@ impl TypeChecker {
                         let mut res = Ty::Error;
                         for (i, a) in args.iter().enumerate() {
                             let t = self.check_expr(&a.value, if i == 0 { expected } else { None });
+                            self.require_handled_error(&a.value, &a.value.span);
                             if i == 0 {
                                 res = t;
                             }
@@ -1499,6 +1735,7 @@ impl TypeChecker {
                         let mut res = Ty::Error;
                         for (i, a) in args.iter().enumerate() {
                             let t = self.check_expr(&a.value, None);
+                            self.require_handled_error(&a.value, &a.value.span);
                             if i == 0 {
                                 res = t;
                             }
@@ -1524,7 +1761,7 @@ impl TypeChecker {
                         return self.check_fn_call(&finfo, None, args, expected, span);
                     }
                 }
-                if let Some(finfo) = self.symbols.fns.get(name).cloned() {
+                if let Some(finfo) = self.symbols.lookup_fn(&self.current_module, name).cloned() {
                     return self.check_fn_call(&finfo, None, args, expected, span);
                 }
             }
@@ -1581,6 +1818,7 @@ impl TypeChecker {
                                     &arg.value,
                                     if pass_expected { Some(&exp_t) } else { None },
                                 );
+                                self.require_handled_error(&arg.value, &arg.value.span);
                                 self.unify_type_params(pty, &got, &mut map);
                                 let final_exp = pty.subst(&map);
                                 if !contains_type_param(&final_exp) {
@@ -1589,6 +1827,7 @@ impl TypeChecker {
                             }
                             for arg in args.iter().skip(payload.len()) {
                                 self.check_expr(&arg.value, None);
+                                self.require_handled_error(&arg.value, &arg.value.span);
                             }
                             let resolved_args = einfo
                                 .type_params
@@ -1603,7 +1842,16 @@ impl TypeChecker {
                     }
                     // Associated method on type: `Vec.new()`, `Lexer.new(input)`, `u64.from_u32(x)`
                     if let Some(minfo) = self.symbols.lookup_method(head, field).cloned() {
-                        return self.check_fn_call(&minfo, None, args, expected, span);
+                        let ret_ty = self.check_fn_call(&minfo, None, args, expected, span);
+                        if head == "Shared" && (field == "new" || field == "try_new") {
+                            check_type_well_formed(
+                                &ret_ty,
+                                span,
+                                &self.symbols,
+                                &mut self.diagnostics,
+                            );
+                        }
+                        return ret_ty;
                     }
                 }
             }
@@ -1641,6 +1889,7 @@ impl TypeChecker {
 
         // 3. Indirect closure / function-value call: `f(args)`
         let callee_ty = self.check_expr(callee, None);
+        self.require_handled_error(callee, &callee.span);
         if callee_ty.is_error() {
             return Ty::Error;
         }
@@ -1672,6 +1921,7 @@ impl TypeChecker {
                     ));
                 }
                 let got = self.check_expr(&arg.value, Some(pty));
+                self.require_handled_error(&arg.value, &arg.value.span);
                 if arg.is_inout || *mode == ParamMode::Inout {
                     self.check_place_write_permission(&arg.value, &arg.span, false);
                 }
@@ -1679,6 +1929,7 @@ impl TypeChecker {
             }
             for arg in args.iter().skip(params.len()) {
                 self.check_expr(&arg.value, None);
+                self.require_handled_error(&arg.value, &arg.value.span);
             }
             self.record_expr_errors(span, ret.errors.clone());
             return ret.ty;
@@ -1757,6 +2008,7 @@ impl TypeChecker {
                     !contains_type_param(&exp_ty) || matches!(exp_ty, Ty::Fn { .. });
                 let got =
                     self.check_expr(&arg.value, if pass_expected { Some(&exp_ty) } else { None });
+                self.require_handled_error(&arg.value, &arg.value.span);
                 self.unify_type_params(&finfo.ty, &got, &mut subst);
                 let final_exp = finfo.ty.subst(&subst);
                 if !contains_type_param(&final_exp) {
@@ -1774,6 +2026,7 @@ impl TypeChecker {
                     ));
                 }
                 self.check_expr(&arg.value, None);
+                self.require_handled_error(&arg.value, &arg.value.span);
                 self.diagnostics.push(Diagnostic::error(
                     "E_UNKNOWN_FIELD",
                     arg.span.clone(),
@@ -1781,6 +2034,7 @@ impl TypeChecker {
                 ));
             } else {
                 self.check_expr(&arg.value, None);
+                self.require_handled_error(&arg.value, &arg.value.span);
             }
         }
         let type_args = sinfo
@@ -1817,6 +2071,7 @@ impl TypeChecker {
         let mut subst = HashMap::new();
         // Seed type params from receiver type (e.g. `Vec<u64>.push(...)` -> T = u64)
         if let Some((rexpr, rty)) = recv {
+            self.require_handled_error(rexpr, &rexpr.span);
             let unwrapped_rty = self.unwrap_ref_ty(rty);
             if let Some(first_param) = finfo.params.first() {
                 if first_param.is_self {
@@ -1882,6 +2137,7 @@ impl TypeChecker {
             };
             let Some(pinfo) = param else {
                 self.check_expr(&arg.value, None);
+                self.require_handled_error(&arg.value, &arg.value.span);
                 if let Some(ref aname) = arg.name {
                     self.diagnostics.push(Diagnostic::error(
                         "E_UNKNOWN_ARG",
@@ -1905,6 +2161,7 @@ impl TypeChecker {
             let exp_ty = pinfo.ty.subst(&subst);
             let pass_expected = !contains_type_param(&exp_ty) || matches!(exp_ty, Ty::Fn { .. });
             let got = self.check_expr(&arg.value, if pass_expected { Some(&exp_ty) } else { None });
+            self.require_handled_error(&arg.value, &arg.value.span);
             if arg.is_inout || pinfo.mode == ParamMode::Inout {
                 self.check_place_write_permission(&arg.value, &arg.span, false);
             }
@@ -2007,6 +2264,84 @@ impl TypeChecker {
         }
     }
 
+    fn check_enum_arm_pattern(
+        &mut self,
+        ename: &str,
+        vname: &str,
+        args: Option<&[Pattern]>,
+        pat: &Pattern,
+        scrut: &MatchScrutinee<'_>,
+        covered_variants: &mut BTreeSet<String>,
+    ) {
+        let variant_exists = if let Some(einfo) = self.symbols.enums.get(ename) {
+            if einfo.variants.contains_key(vname) {
+                true
+            } else {
+                self.diagnostics.push(Diagnostic::error(
+                    "E_UNKNOWN_VARIANT",
+                    pat.span.clone(),
+                    format!("Enum `{ename}` has no variant `{vname}`."),
+                ));
+                false
+            }
+        } else {
+            false
+        };
+
+        let all_irref = args.is_none_or(|a| a.iter().all(is_irrefutable_pattern));
+        if !scrut.errs.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "E_TYPE_MISMATCH",
+                pat.span.clone(),
+                format!(
+                    "Pattern `{ename}.{vname}` does not match fallible scrutinee; use `Ok(...)`/`Err(...)`."
+                ),
+            ));
+        } else if let Some(es) = scrut.union_errs {
+            if !es.contains(ename) {
+                self.diagnostics.push(Diagnostic::error(
+                    "E_TYPE_MISMATCH",
+                    pat.span.clone(),
+                    format!(
+                        "Pattern `{ename}.{vname}` does not match error union `{}`.",
+                        scrut.ty.display()
+                    ),
+                ));
+            } else if variant_exists && all_irref {
+                covered_variants.insert(format!("{ename}.{vname}"));
+            }
+            if args.is_some() {
+                let err_enum_ty = Ty::Named {
+                    name: ename.to_string(),
+                    args: vec![],
+                };
+                self.bind_pattern(pat, &err_enum_ty);
+            }
+        } else if let Some(en) = scrut.enum_name {
+            if ename != en {
+                self.diagnostics.push(Diagnostic::error(
+                    "E_TYPE_MISMATCH",
+                    pat.span.clone(),
+                    format!("Pattern `{ename}.{vname}` does not match scrutinee enum `{en}`."),
+                ));
+            } else if variant_exists && all_irref {
+                covered_variants.insert(vname.to_string());
+            }
+            if args.is_some() {
+                self.bind_pattern(pat, scrut.ty);
+            }
+        } else if !scrut.ty.is_error() {
+            self.diagnostics.push(Diagnostic::error(
+                "E_TYPE_MISMATCH",
+                pat.span.clone(),
+                format!(
+                    "Pattern `{ename}.{vname}` does not match scrutinee of type `{}`.",
+                    scrut.ty.display()
+                ),
+            ));
+        }
+    }
+
     fn check_match(
         &mut self,
         scrutinee: &Expr,
@@ -2025,6 +2360,20 @@ impl TypeChecker {
             }
         } else {
             None
+        };
+        let scrut_union_errs: Option<&BTreeSet<String>> = if scrut_errs.is_empty() {
+            match &scrut_ty {
+                Ty::ErrorUnion(es) => Some(es),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let scrut_info = MatchScrutinee {
+            ty: &scrut_ty,
+            errs: &scrut_errs,
+            enum_name: scrut_enum_name,
+            union_errs: scrut_union_errs,
         };
 
         let concrete_expected =
@@ -2050,25 +2399,80 @@ impl TypeChecker {
                     saw_wildcard = true;
                 }
                 PatternKind::Ident(name) if name == "None" => {
+                    if !scrut_errs.is_empty()
+                        || (!scrut_ty.is_error()
+                            && !matches!(&scrut_ty, Ty::Named { name, .. } if name == "Option"))
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_TYPE_MISMATCH",
+                            arm.pattern.span.clone(),
+                            format!(
+                                "Pattern `None` requires an `Option` scrutinee, found `{}`.",
+                                scrut_ty.display()
+                            ),
+                        ));
+                    }
                     saw_none = true;
                 }
                 PatternKind::Ident(_) => {
                     saw_wildcard = true;
                     self.bind_pattern(&arm.pattern, &scrut_ty);
                 }
-                PatternKind::Bool(true) => {
-                    saw_true = true;
+                PatternKind::Tuple(_) => {
+                    if is_irrefutable_pattern(&arm.pattern) {
+                        saw_wildcard = true;
+                    }
+                    self.bind_pattern(&arm.pattern, &scrut_ty);
                 }
-                PatternKind::Bool(false) => {
-                    saw_false = true;
+                PatternKind::Bool(b) => {
+                    if !scrut_errs.is_empty()
+                        || (!scrut_ty.is_error() && scrut_ty != Ty::Prim(PrimTy::Bool))
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_TYPE_MISMATCH",
+                            arm.pattern.span.clone(),
+                            format!(
+                                "Boolean pattern `{b}` requires a `bool` scrutinee, found `{}`.",
+                                scrut_ty.display()
+                            ),
+                        ));
+                    }
+                    if *b {
+                        saw_true = true;
+                    } else {
+                        saw_false = true;
+                    }
                 }
                 PatternKind::Call { path, args } if path.len() == 1 && path[0] == "Some" => {
+                    if !scrut_errs.is_empty()
+                        || (!scrut_ty.is_error()
+                            && !matches!(&scrut_ty, Ty::Named { name, .. } if name == "Option"))
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_TYPE_MISMATCH",
+                            arm.pattern.span.clone(),
+                            format!(
+                                "Pattern `Some(...)` requires an `Option` scrutinee, found `{}`.",
+                                scrut_ty.display()
+                            ),
+                        ));
+                    }
                     if args.len() == 1 && is_irrefutable_pattern(&args[0]) {
                         saw_some = true;
                     }
                     self.bind_pattern(&arm.pattern, &scrut_ty);
                 }
                 PatternKind::Call { path, args } if path.len() == 1 && path[0] == "Ok" => {
+                    if scrut_errs.is_empty() && !scrut_ty.is_error() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_TYPE_MISMATCH",
+                            arm.pattern.span.clone(),
+                            format!(
+                                "Pattern `Ok(...)` requires a fallible scrutinee, found `{}`.",
+                                scrut_ty.display()
+                            ),
+                        ));
+                    }
                     if args.len() == 1 && is_irrefutable_pattern(&args[0]) {
                         saw_ok = true;
                     }
@@ -2077,6 +2481,16 @@ impl TypeChecker {
                     }
                 }
                 PatternKind::Call { path, args } if path.len() == 1 && path[0] == "Err" => {
+                    if scrut_errs.is_empty() && !scrut_ty.is_error() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E_TYPE_MISMATCH",
+                            arm.pattern.span.clone(),
+                            format!(
+                                "Pattern `Err(...)` requires a fallible scrutinee, found `{}`.",
+                                scrut_ty.display()
+                            ),
+                        ));
+                    }
                     if let Some(p) = args.first() {
                         match &p.kind {
                             PatternKind::Ident(name) if name != "None" => {
@@ -2110,21 +2524,59 @@ impl TypeChecker {
                                 self.bind_pattern(p, &err_ty);
                             }
                             PatternKind::Path(segs) if segs.len() == 2 => {
-                                if scrut_errs.contains(&segs[0]) {
-                                    covered_variants.insert(format!("{}.{}", segs[0], segs[1]));
+                                let (ename, vname) = (&segs[0], &segs[1]);
+                                if !scrut_errs.is_empty() && !scrut_errs.contains(ename) {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E_TYPE_MISMATCH",
+                                        p.span.clone(),
+                                        format!(
+                                            "Error pattern `{ename}.{vname}` does not belong to scrutinee error set `{}`.",
+                                            scrut_errs.iter().cloned().collect::<Vec<_>>().join(" | ")
+                                        ),
+                                    ));
+                                }
+                                if let Some(einfo) = self.symbols.enums.get(ename) {
+                                    if !einfo.variants.contains_key(vname) {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E_UNKNOWN_VARIANT",
+                                            p.span.clone(),
+                                            format!("Enum `{ename}` has no variant `{vname}`."),
+                                        ));
+                                    } else if scrut_errs.contains(ename) {
+                                        covered_variants.insert(format!("{ename}.{vname}"));
+                                    }
                                 }
                             }
                             PatternKind::Call {
                                 path: epath,
                                 args: eargs,
                             } if epath.len() == 2 => {
-                                if scrut_errs.contains(&epath[0])
-                                    && eargs.iter().all(is_irrefutable_pattern)
-                                {
-                                    covered_variants.insert(format!("{}.{}", epath[0], epath[1]));
+                                let (ename, vname) = (&epath[0], &epath[1]);
+                                if !scrut_errs.is_empty() && !scrut_errs.contains(ename) {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E_TYPE_MISMATCH",
+                                        p.span.clone(),
+                                        format!(
+                                            "Error pattern `{ename}.{vname}(...)` does not belong to scrutinee error set `{}`.",
+                                            scrut_errs.iter().cloned().collect::<Vec<_>>().join(" | ")
+                                        ),
+                                    ));
+                                }
+                                if let Some(einfo) = self.symbols.enums.get(ename) {
+                                    if !einfo.variants.contains_key(vname) {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E_UNKNOWN_VARIANT",
+                                            p.span.clone(),
+                                            format!("Enum `{ename}` has no variant `{vname}`."),
+                                        ));
+                                    } else if scrut_errs.contains(ename)
+                                        && eargs.iter().all(is_irrefutable_pattern)
+                                    {
+                                        covered_variants.insert(format!("{ename}.{vname}"));
+                                    }
                                 }
                                 let err_enum_ty = Ty::Named {
-                                    name: epath[0].clone(),
+                                    name: ename.clone(),
                                     args: vec![],
                                 };
                                 self.bind_pattern(p, &err_enum_ty);
@@ -2134,39 +2586,24 @@ impl TypeChecker {
                     }
                 }
                 PatternKind::Path(segs) if segs.len() == 2 => {
-                    if let Some(en) = scrut_enum_name {
-                        if segs[0] == en {
-                            covered_variants.insert(segs[1].clone());
-                        } else {
-                            self.diagnostics.push(Diagnostic::error(
-                                "E_TYPE_MISMATCH",
-                                arm.pattern.span.clone(),
-                                format!(
-                                    "Pattern `{}.{}` does not match scrutinee enum `{en}`.",
-                                    segs[0], segs[1]
-                                ),
-                            ));
-                        }
-                    }
+                    self.check_enum_arm_pattern(
+                        &segs[0],
+                        &segs[1],
+                        None,
+                        &arm.pattern,
+                        &scrut_info,
+                        &mut covered_variants,
+                    );
                 }
                 PatternKind::Call { path, args } if path.len() == 2 => {
-                    if let Some(en) = scrut_enum_name {
-                        if path[0] == en {
-                            if args.iter().all(is_irrefutable_pattern) {
-                                covered_variants.insert(path[1].clone());
-                            }
-                        } else {
-                            self.diagnostics.push(Diagnostic::error(
-                                "E_TYPE_MISMATCH",
-                                arm.pattern.span.clone(),
-                                format!(
-                                    "Pattern `{}.{}` does not match scrutinee enum `{en}`.",
-                                    path[0], path[1]
-                                ),
-                            ));
-                        }
-                    }
-                    self.bind_pattern(&arm.pattern, &scrut_ty);
+                    self.check_enum_arm_pattern(
+                        &path[0],
+                        &path[1],
+                        Some(args),
+                        &arm.pattern,
+                        &scrut_info,
+                        &mut covered_variants,
+                    );
                 }
                 _ => {
                     self.bind_pattern(&arm.pattern, &scrut_ty);
@@ -2257,6 +2694,29 @@ impl TypeChecker {
                         "Non-exhaustive `match` on `bool`: must cover both `true` and `false`.",
                     ));
                 }
+            } else if let Ty::ErrorUnion(es) = &scrut_ty {
+                let mut missing = Vec::new();
+                for ename in es {
+                    if let Some(einfo) = self.symbols.enums.get(ename) {
+                        for v in einfo.variants.keys() {
+                            let key = format!("{ename}.{v}");
+                            if !covered_variants.contains(&key) {
+                                missing.push(key);
+                            }
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E_MATCH_NON_EXHAUSTIVE",
+                        span.clone(),
+                        format!(
+                            "Non-exhaustive `match` on error union `{}`; missing variant(s): {}.",
+                            scrut_ty.display(),
+                            missing.join(", ")
+                        ),
+                    ));
+                }
             } else if let Ty::Named { name, .. } = &scrut_ty {
                 if name == "Option" {
                     if !(saw_some && saw_none) {
@@ -2286,7 +2746,25 @@ impl TypeChecker {
                             ),
                         ));
                     }
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E_MATCH_NON_EXHAUSTIVE",
+                        span.clone(),
+                        format!(
+                            "Non-exhaustive `match` on `{}`: add a wildcard `_` or binding catch-all arm.",
+                            scrut_ty.display()
+                        ),
+                    ));
                 }
+            } else if !scrut_ty.is_error() && !scrut_ty.is_never() {
+                self.diagnostics.push(Diagnostic::error(
+                    "E_MATCH_NON_EXHAUSTIVE",
+                    span.clone(),
+                    format!(
+                        "Non-exhaustive `match` on `{}`: add a wildcard `_` or binding catch-all arm.",
+                        scrut_ty.display()
+                    ),
+                ));
             }
         }
 
@@ -2629,6 +3107,35 @@ fn is_placeholder_ty(ty: &Ty) -> bool {
         || matches!(ty, Ty::TypeParam(s) if s == "_")
 }
 
+fn block_contains_break(block: &Block) -> bool {
+    block.stmts.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Break => true,
+        StmtKind::With { body, .. } => block_contains_break(body),
+        StmtKind::Expr(e) => expr_contains_break(e),
+        _ => false,
+    })
+}
+
+fn expr_contains_break(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            block_contains_break(then_block)
+                || else_branch.as_deref().is_some_and(expr_contains_break)
+        }
+        ExprKind::Match { arms, .. } => arms.iter().any(|arm| match &arm.body {
+            ArmBody::Break => true,
+            ArmBody::Expr(e) => expr_contains_break(e),
+            _ => false,
+        }),
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => block_contains_break(b),
+        _ => false,
+    }
+}
+
 fn is_irrefutable_pattern(pat: &Pattern) -> bool {
     match &pat.kind {
         PatternKind::Ident(name) => name != "None",
@@ -2930,7 +3437,7 @@ pub enum ErrA { A }
 pub enum ErrB { B }
 pub enum MyErr {
     Code(u32),
-    Msg(str),
+    Msg(static str),
 }
 pub struct Counter { pub n: u64 }
 impl Counter {
@@ -3332,5 +3839,294 @@ contract {
         assert!(codes.contains(&"E_CONTRACT_IMPURE"), "{codes:?}");
         assert!(codes.contains(&"E_CONTRACT_NOT_BOOL"), "{codes:?}");
         assert!(codes.contains(&"E_DECREASES_NOT_INT"), "{codes:?}");
+    }
+
+    #[test]
+    fn enforces_unhandled_error_and_exposes_expr_errors_and_result_eq() {
+        let ok_src = r#"
+pub enum DbErr { NotFound, Timeout }
+pub enum ApiErr { UserNotFound }
+pub struct OrderId { pub raw: u64 }
+
+pub fn create_order() -> OrderId ! ApiErr | DbErr {
+    return OrderId(raw: 1)
+}
+pub fn may_bool() -> bool ! ApiErr {
+    return true
+}
+
+pub fn ok_cases() -> OrderId ! ApiErr | DbErr {
+    let r = create_order()
+    assert(r == Err(ApiErr.UserNotFound))
+    assert(Err(DbErr.Timeout) == r)
+    assert(r != Ok(OrderId(raw: 2)))
+    assert(Ok(OrderId(raw: 1)) != r)
+    let b = may_bool()
+    assert(b == Ok(true))
+    return r?
+}
+"#;
+        let p_ok = parse_file("err_ok.faro", ok_src);
+        assert!(p_ok.diagnostics.is_empty(), "{:?}", p_ok.diagnostics);
+        let r_ok = check_single_file("err_ok.faro", &p_ok.file);
+        assert!(r_ok.diagnostics.is_empty(), "{:#?}", r_ok.diagnostics);
+        assert!(
+            !r_ok.expr_errors.is_empty(),
+            "expected TypeCheckOutput.expr_errors to be populated"
+        );
+
+        let bad_src = r#"
+pub enum MyErr { Fail }
+pub fn may_fail() -> u64 ! MyErr { return 1 }
+pub fn may_bool() -> bool ! MyErr { return true }
+pub fn take_u64(x: u64) {}
+
+pub fn bad_cases(cond: bool) -> u64 {
+    let r = may_fail()
+    let x: u64 = may_fail()
+    let mut y: u64 = 0
+    y = may_fail()
+    may_fail()
+    take_u64(may_fail())
+    if may_bool() {}
+    while may_bool() {}
+    let neg = -may_fail()
+    let sum = may_fail() + 1
+    let cmp = r == 1
+    if cond {
+        return may_fail()
+    }
+    match cond {
+        true => return may_fail(),
+        false => return 0,
+    }
+}
+"#;
+        let p_bad = parse_file("err_bad.faro", bad_src);
+        assert!(p_bad.diagnostics.is_empty(), "{:?}", p_bad.diagnostics);
+        let r_bad = check_single_file("err_bad.faro", &p_bad.file);
+        let unhandled = r_bad
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_UNHANDLED_ERROR")
+            .count();
+        assert_eq!(unhandled, 11, "{:#?}", r_bad.diagnostics);
+    }
+
+    #[test]
+    fn workspace_two_pass_cross_file_forward_refs_and_private_fn_scoping() {
+        let mod_a = r#"
+fn helper() -> u64 { return 1 }
+pub fn make_b() -> BType {
+    let n: u64 = helper()
+    return BType(val: n)
+}
+"#;
+        let mod_b = r#"
+pub struct BType { pub val: u64 }
+fn helper() -> bool { return true }
+pub fn check_b() -> bool {
+    return helper()
+}
+"#;
+        let pa = parse_file("a.faro", mod_a);
+        let pb = parse_file("b.faro", mod_b);
+        assert!(pa.diagnostics.is_empty(), "{:?}", pa.diagnostics);
+        assert!(pb.diagnostics.is_empty(), "{:?}", pb.diagnostics);
+        let res = check_files(&[
+            CheckUnit {
+                module_id: "a",
+                file: &pa.file,
+            },
+            CheckUnit {
+                module_id: "b",
+                file: &pb.file,
+            },
+        ]);
+        assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+        assert!(res
+            .symbols
+            .private_fns
+            .contains_key(&("a".into(), "helper".into())));
+        assert!(res
+            .symbols
+            .private_fns
+            .contains_key(&("b".into(), "helper".into())));
+    }
+
+    #[test]
+    fn enforces_fn_return_completeness_and_infinite_while_never() {
+        let src = r#"
+pub fn diverge_loop() -> Never {
+    while true {}
+}
+pub fn bad_diverge_with_break() -> Never {
+    while true { break }
+}
+pub fn bad_missing_ret() -> u64 {
+    let x = 1
+}
+pub fn ok_tail_expr() -> u64 {
+    42
+}
+"#;
+        let parsed = parse_file("ret.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let res = check_single_file("ret.faro", &parsed.file);
+        let mismatches = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_TYPE_MISMATCH")
+            .count();
+        assert_eq!(mismatches, 2, "{:#?}", res.diagnostics);
+    }
+
+    #[test]
+    fn hardened_match_checks_variants_scrutinee_error_union_and_non_enum() {
+        let src = r#"
+pub enum Color { Red, Blue }
+pub enum ErrA { A1, A2 }
+pub enum ErrB { B1 }
+pub enum ErrC { C1 }
+pub fn may_a() -> u64 ! ErrA { return 1 }
+pub fn may_ab() -> u64 ! ErrA | ErrB { return 1 }
+
+pub fn bad_variants(c: Color) -> u64 {
+    let a = match c {
+        Color.Red => 1,
+        Color.Bogus => 2,
+    }
+    return match may_a() {
+        Ok(v) => v,
+        Err(ErrA.Bogus) => 0,
+    }
+}
+
+pub fn bad_scrutinee_patterns(n: u64) -> u64 {
+    let a = match n {
+        Some(v) => v,
+        None => 0,
+    }
+    let b = match n {
+        true => 1,
+        false => 0,
+    }
+    let c = match n {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+    return match n {
+        1 => 10,
+    }
+}
+
+pub fn onfail_union_ok(x: u64) -> u64 ! ErrA | ErrB
+contract {
+    onfail match err {
+        ErrA.A1 => true,
+        ErrA.A2 => true,
+        ErrB.B1 => true,
+    }
+} {
+    return x
+}
+
+pub fn onfail_union_bad(x: u64) -> u64 ! ErrA | ErrB
+contract {
+    onfail match err {
+        ErrA.A1 => true,
+        ErrA.Bogus => true,
+        ErrC.C1 => true,
+    }
+} {
+    return x
+}
+"#;
+        let parsed = parse_file("hard_match.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let res = check_single_file("hard_match.faro", &parsed.file);
+        let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "E_UNKNOWN_VARIANT").count(),
+            3,
+            "{:#?}",
+            res.diagnostics
+        );
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "E_TYPE_MISMATCH").count(),
+            7,
+            "{:#?}",
+            res.diagnostics
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "E_MATCH_NON_EXHAUSTIVE")
+                .count(),
+            7,
+            "{:#?}",
+            res.diagnostics
+        );
+    }
+
+    #[test]
+    fn enforces_shared_immut_and_container_view_on_sigs_let_and_shared_new() {
+        let src = r#"
+pub fn bad_sig(a: Shared<Atomic<u64>>, b: Vec<str>, w: str) -> Shared<str> uses [Alloc] {
+    let s1: Shared<Atomic<u64>> = Shared.new(Atomic.new(0))
+    let s2 = Shared.new(Atomic.new(1))
+    let s3 = Shared.try_new(w)
+    let v1: Vec<str> = Vec.new()
+    let st1: Store<str> = Store.new()
+    let m1: Map<str, u64> = Map.new()
+    let m2: Map<u64, str> = Map.new()
+    return s3?
+}
+"#;
+        let parsed = parse_file("wf_checks.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let res = check_single_file("wf_checks.faro", &parsed.file);
+        let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"E_SHARED_NOT_IMMUTABLE"), "{codes:?}");
+        assert!(codes.contains(&"E_VIEW_IN_NON_VIEW"), "{codes:?}");
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "E_SHARED_NOT_IMMUTABLE")
+                .count(),
+            6,
+            "{:#?}",
+            res.diagnostics
+        );
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "E_VIEW_IN_NON_VIEW").count(),
+            5,
+            "{:#?}",
+            res.diagnostics
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_shadowing_in_let_none_and_closure_params() {
+        let src = r#"
+pub fn bad_shadow(opt: Option<u64>) -> u64 {
+    let None = 1
+    let f = |Some| Some + 1
+    let g = |None| 0
+    return match opt {
+        Some(v) => v,
+        None => 0,
+    }
+}
+"#;
+        let parsed = parse_file("shadow_let_closure.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let res = check_single_file("shadow_let_closure.faro", &parsed.file);
+        let shadow_count = res
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_RESERVED_NAME_SHADOWED")
+            .count();
+        assert_eq!(shadow_count, 3, "{:#?}", res.diagnostics);
     }
 }

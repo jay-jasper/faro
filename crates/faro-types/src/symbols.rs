@@ -26,6 +26,7 @@ pub struct SymbolTable {
     pub structs: HashMap<String, StructInfo>,
     pub enums: HashMap<String, EnumInfo>,
     pub fns: HashMap<String, FnInfo>,
+    pub private_fns: HashMap<(String, String), FnInfo>,
     pub methods: HashMap<(String, String), FnInfo>,
     pub caps: HashMap<String, CapInfo>,
     pub traits: HashMap<String, TraitInfo>,
@@ -33,6 +34,16 @@ pub struct SymbolTable {
     pub consts: HashMap<String, ConstInfo>,
     pub statics: HashMap<String, StaticInfo>,
     pub mod_fns: HashMap<(String, String), FnInfo>,
+    pub impls: Vec<ImplInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplInfo {
+    pub module_id: String,
+    pub target_or_trait: String,
+    pub for_type: Option<String>,
+    pub uses: Vec<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +215,7 @@ impl SymbolTable {
             structs: HashMap::new(),
             enums: HashMap::new(),
             fns: HashMap::new(),
+            private_fns: HashMap::new(),
             methods: HashMap::new(),
             caps: HashMap::new(),
             traits: HashMap::new(),
@@ -211,6 +223,7 @@ impl SymbolTable {
             consts: HashMap::new(),
             statics: HashMap::new(),
             mod_fns: HashMap::new(),
+            impls: Vec::new(),
         }
     }
 
@@ -450,7 +463,17 @@ impl SymbolTable {
 
     /// Two-pass declaration collection per file so forward references between structs/enums/fns resolve cleanly.
     pub fn collect_file(&mut self, module_id: &str, file: &File, diags: &mut Vec<Diagnostic>) {
-        // Pass 1: register type names (structs, enums, caps, traits, type aliases)
+        self.collect_file_pass1(module_id, file, diags);
+        self.collect_file_pass2(module_id, file, diags);
+    }
+
+    /// Pass 1: register nominal type names (structs, enums, caps, traits, type-alias shells).
+    pub fn collect_file_pass1(
+        &mut self,
+        module_id: &str,
+        file: &File,
+        diags: &mut Vec<Diagnostic>,
+    ) {
         for item in &file.items {
             validate_attrs(&item.attrs, diags);
             match &item.kind {
@@ -558,7 +581,15 @@ impl SymbolTable {
                 _ => {}
             }
         }
+    }
 
+    /// Pass 2: resolve type aliases, fields, variants, fns, caps, traits, impls, consts, statics, externs, and inline mods.
+    pub fn collect_file_pass2(
+        &mut self,
+        module_id: &str,
+        file: &File,
+        diags: &mut Vec<Diagnostic>,
+    ) {
         // Pass 2a: resolve type alias targets now that all nominal types are registered
         for item in &file.items {
             if let ItemKind::TypeAlias(ta) = &item.kind {
@@ -631,14 +662,36 @@ impl SymbolTable {
                         &[],
                         diags,
                     );
-                    if !is_prelude(module_id) && self.fns.contains_key(&info.name) {
-                        diags.push(Diagnostic::error(
-                            "E_DUPLICATE_DEF",
-                            info.span.clone(),
-                            format!("Duplicate function definition `{}`.", info.name),
-                        ));
+                    if item.is_pub || is_prelude(module_id) {
+                        if !is_prelude(module_id)
+                            && (self.fns.contains_key(&info.name)
+                                || self
+                                    .private_fns
+                                    .contains_key(&(module_id.to_string(), info.name.clone())))
+                        {
+                            diags.push(Diagnostic::error(
+                                "E_DUPLICATE_DEF",
+                                info.span.clone(),
+                                format!("Duplicate function definition `{}`.", info.name),
+                            ));
+                        }
+                        self.fns.insert(info.name.clone(), info);
+                    } else {
+                        let key = (module_id.to_string(), info.name.clone());
+                        if self.private_fns.contains_key(&key)
+                            || self
+                                .fns
+                                .get(&info.name)
+                                .is_some_and(|existing| existing.module_id == module_id)
+                        {
+                            diags.push(Diagnostic::error(
+                                "E_DUPLICATE_DEF",
+                                info.span.clone(),
+                                format!("Duplicate function definition `{}`.", info.name),
+                            ));
+                        }
+                        self.private_fns.insert(key, info);
                     }
-                    self.fns.insert(info.name.clone(), info);
                 }
                 ItemKind::Cap(c) => {
                     if let CapBody::Ops(sigs) = &c.body {
@@ -694,6 +747,25 @@ impl SymbolTable {
                     let impl_tps = extract_type_params(&imp.generics);
                     let self_ty_ast = imp.for_type.as_ref().unwrap_or(&imp.target_or_trait);
                     let self_ty = self.resolve_type_expr(self_ty_ast, &impl_tps, diags);
+                    let target_ty = if imp.for_type.is_some() {
+                        self.resolve_type_expr(&imp.target_or_trait, &impl_tps, diags)
+                    } else {
+                        self_ty.clone()
+                    };
+                    let target_or_trait =
+                        type_head_name(&target_ty).unwrap_or_else(|| target_ty.display());
+                    let for_type = imp
+                        .for_type
+                        .as_ref()
+                        .map(|_| type_head_name(&self_ty).unwrap_or_else(|| self_ty.display()));
+                    let impl_uses = imp.uses.iter().map(|p| p.segments.join(".")).collect();
+                    self.impls.push(ImplInfo {
+                        module_id: module_id.to_string(),
+                        target_or_trait,
+                        for_type,
+                        uses: impl_uses,
+                        span: imp.span.clone(),
+                    });
                     let recv_name = type_head_name(&self_ty);
                     for m in &imp.methods {
                         validate_attrs(&m.attrs, diags);
@@ -1010,6 +1082,12 @@ impl SymbolTable {
         }
     }
 
+    pub fn lookup_fn(&self, current_module: &str, name: &str) -> Option<&FnInfo> {
+        self.private_fns
+            .get(&(current_module.to_string(), name.to_string()))
+            .or_else(|| self.fns.get(name))
+    }
+
     pub fn lookup_method(&self, receiver_type_name: &str, method: &str) -> Option<&FnInfo> {
         self.methods
             .get(&(receiver_type_name.to_string(), method.to_string()))
@@ -1246,5 +1324,45 @@ pub fn dup_f() {}
         let dup_defs = diags.iter().filter(|d| d.code == "E_DUPLICATE_DEF").count();
         assert_eq!(err_not_enum, 1, "{diags:?}");
         assert_eq!(dup_defs, 3, "{diags:?}");
+    }
+
+    #[test]
+    fn two_pass_cross_file_private_fns_and_impl_info() {
+        let mod_a = "\
+pub fn use_b(b: TargetB) -> u64 { return 1 }
+fn helper() -> u64 { return 10 }
+";
+        let mod_b = "\
+pub struct TargetB { pub x: u64 }
+pub cap MyCap { fn ping(self) }
+impl MyCap for TargetB uses [Alloc] {
+    fn ping(self) {}
+}
+fn helper() -> u64 { return 20 }
+";
+        let pa = parse_file("a.faro", mod_a);
+        let pb = parse_file("b.faro", mod_b);
+        assert!(pa.diagnostics.is_empty(), "{:?}", pa.diagnostics);
+        assert!(pb.diagnostics.is_empty(), "{:?}", pb.diagnostics);
+
+        let mut table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        table.collect_file_pass1("a", &pa.file, &mut diags);
+        table.collect_file_pass1("b", &pb.file, &mut diags);
+        table.collect_file_pass2("a", &pa.file, &mut diags);
+        table.collect_file_pass2("b", &pb.file, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        assert_eq!(table.private_fns.len(), 2);
+        assert_eq!(table.lookup_fn("a", "helper").unwrap().module_id, "a");
+        assert_eq!(table.lookup_fn("b", "helper").unwrap().module_id, "b");
+
+        let cap_impl = table
+            .impls
+            .iter()
+            .find(|i| i.module_id == "b" && i.target_or_trait == "MyCap")
+            .expect("ImplInfo for MyCap for TargetB");
+        assert_eq!(cap_impl.for_type.as_deref(), Some("TargetB"));
+        assert_eq!(cap_impl.uses, vec!["Alloc"]);
     }
 }

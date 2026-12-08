@@ -104,6 +104,12 @@ fn classify_rec(ty: &Ty, symbols: &SymbolTable, visiting: &mut HashSet<String>) 
         Ty::Named { name, args } => {
             // Built-in generic primitives with fixed value-form semantics (§4.1, §4.6, §7.3)
             match name.as_str() {
+                "String" => {
+                    return classify_rec(&Ty::Prim(PrimTy::String), symbols, visiting);
+                }
+                "str" => {
+                    return classify_rec(&Ty::Prim(PrimTy::Str), symbols, visiting);
+                }
                 "StaticSlice" => {
                     let inner = args.first().map(|a| classify_rec(a, symbols, visiting));
                     return TypeProperties {
@@ -264,6 +270,9 @@ pub fn check_shared_arg(
     symbols: &SymbolTable,
     diags: &mut Vec<Diagnostic>,
 ) {
+    if inner.is_error() {
+        return;
+    }
     let props = classify_ty(inner, symbols);
     if !props.deeply_immutable || props.form == ValueForm::Unique || props.form == ValueForm::View {
         diags.push(
@@ -280,7 +289,12 @@ pub fn check_shared_arg(
     }
 }
 
-fn check_nested_shared(ty: &Ty, span: &Span, symbols: &SymbolTable, diags: &mut Vec<Diagnostic>) {
+pub fn check_nested_shared(
+    ty: &Ty,
+    span: &Span,
+    symbols: &SymbolTable,
+    diags: &mut Vec<Diagnostic>,
+) {
     match ty {
         Ty::Named { name, args } => {
             if name == "Shared" {
@@ -305,6 +319,57 @@ fn check_nested_shared(ty: &Ty, span: &Span, symbols: &SymbolTable, diags: &mut 
             check_nested_shared(&ret.ty, span, symbols, diags);
         }
         Ty::Range(inner) => check_nested_shared(inner, span, symbols, diags),
+        _ => {}
+    }
+}
+
+pub fn check_type_well_formed(
+    ty: &Ty,
+    span: &Span,
+    symbols: &SymbolTable,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match ty {
+        Ty::Named { name, args } => {
+            if name == "Shared" {
+                if let Some(inner) = args.first() {
+                    check_shared_arg(inner, span, symbols, diags);
+                }
+            } else if matches!(name.as_str(), "Vec" | "Store" | "Map") {
+                for a in args {
+                    if !a.is_error() && classify_ty(a, symbols).form == ValueForm::View {
+                        diags.push(
+                            Diagnostic::error(
+                                "E_VIEW_IN_NON_VIEW",
+                                span.clone(),
+                                format!(
+                                    "Container `{name}` cannot store view type `{}`; use an owned type such as `String`.",
+                                    a.display()
+                                ),
+                            )
+                            .with_context("container", JsonValue::Str(name.clone()))
+                            .with_context("element_type", JsonValue::Str(a.display())),
+                        );
+                    }
+                }
+            }
+            for a in args {
+                check_type_well_formed(a, span, symbols, diags);
+            }
+        }
+        Ty::Tuple(elems) => {
+            for e in elems {
+                check_type_well_formed(e, span, symbols, diags);
+            }
+        }
+        Ty::Array(elem, _) => check_type_well_formed(elem, span, symbols, diags),
+        Ty::Fn { params, ret, .. } => {
+            for (_, p) in params {
+                check_type_well_formed(p, span, symbols, diags);
+            }
+            check_type_well_formed(&ret.ty, span, symbols, diags);
+        }
+        Ty::Range(inner) => check_type_well_formed(inner, span, symbols, diags),
         _ => {}
     }
 }
@@ -384,7 +449,7 @@ pub fn validate_type_definitions(
         }
 
         for f in &s.fields {
-            check_nested_shared(&f.ty, &f.span, symbols, diags);
+            check_type_well_formed(&f.ty, &f.span, symbols, diags);
             let fprops = classify_ty(&f.ty, symbols);
             if fprops.form == ValueForm::View && s.modifier != StructMod::View {
                 diags.push(
@@ -434,7 +499,21 @@ pub fn validate_type_definitions(
         if e.module_id != "<prelude>" {
             for payload in e.variants.values() {
                 for pty in payload {
-                    check_nested_shared(pty, &e.span, symbols, diags);
+                    check_type_well_formed(pty, &e.span, symbols, diags);
+                    if !pty.is_error() && classify_ty(pty, symbols).form == ValueForm::View {
+                        diags.push(
+                            Diagnostic::error(
+                                "E_VIEW_IN_NON_VIEW",
+                                e.span.clone(),
+                                format!(
+                                    "Enum `{name}` cannot store view payload `{}`; change to `String`/`static str`.",
+                                    pty.display()
+                                ),
+                            )
+                            .with_context("enum", JsonValue::Str(name.clone()))
+                            .with_context("payload_type", JsonValue::Str(pty.display())),
+                        );
+                    }
                 }
             }
         }
@@ -448,6 +527,22 @@ pub fn validate_type_definitions(
                 symbols,
             ),
         );
+    }
+
+    for finfo in symbols
+        .fns
+        .values()
+        .chain(symbols.private_fns.values())
+        .chain(symbols.methods.values())
+        .chain(symbols.mod_fns.values())
+    {
+        if finfo.module_id == "<prelude>" || finfo.module_id.starts_with("<prelude>::") {
+            continue;
+        }
+        for p in &finfo.params {
+            check_type_well_formed(&p.ty, &finfo.span, symbols, diags);
+        }
+        check_type_well_formed(&finfo.ret.ty, &finfo.span, symbols, diags);
     }
 
     out
@@ -629,5 +724,42 @@ pub struct Tree { children: Vec<Tree> }
             !rec_msgs.iter().any(|m| m.contains("`Tree`")),
             "{rec_msgs:?}"
         );
+    }
+
+    #[test]
+    fn classifies_builtin_string_and_str_accurately() {
+        let table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        let props = validate_type_definitions(&table, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(props["String"].form, ValueForm::Shared);
+        assert!(props["String"].deeply_immutable);
+        assert_eq!(props["str"].form, ValueForm::View);
+        assert!(props["str"].deeply_immutable);
+    }
+
+    #[test]
+    fn rejects_view_in_enum_payload_and_owned_containers() {
+        let src = r#"
+pub view struct Word { pub text: str }
+pub enum BadEnum { Text(str), Wrapped(Word) }
+pub struct BadContainers {
+    a: Vec<str>,
+    b: Store<Word>,
+    c: Map<str, u64>,
+    d: Map<u64, Word>,
+}
+"#;
+        let parsed = parse_file("bad_enum_containers.faro", src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut table = SymbolTable::with_prelude();
+        let mut diags = Vec::new();
+        table.collect_file("bad_enum_containers.faro", &parsed.file, &mut diags);
+        validate_type_definitions(&table, &mut diags);
+        let view_errs = diags
+            .iter()
+            .filter(|d| d.code == "E_VIEW_IN_NON_VIEW")
+            .count();
+        assert_eq!(view_errs, 10, "{diags:?}");
     }
 }

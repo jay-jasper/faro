@@ -18,6 +18,7 @@ fn self_contained_spec_examples_typecheck_with_zero_diagnostics() {
     let self_contained = [
         "01_ledger_contract.faro",
         "02_view_lexer.faro",
+        "05_systems_static_ffi.faro",
         "06_kernel_uart.faro",
         "08_ui_counter_view.faro",
         "09_verify_find.faro",
