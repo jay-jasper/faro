@@ -154,6 +154,8 @@ pub enum Ty {
     FloatVar,
     /// String literal awaiting `static str`, `str`, or `String`
     StrLit,
+    /// Multi-error union bound by `Err(e)` or `onfail`
+    ErrorUnion(BTreeSet<String>),
     Error,
 }
 
@@ -215,6 +217,10 @@ impl Ty {
             Ty::IntVar => "{integer}".to_string(),
             Ty::FloatVar => "{float}".to_string(),
             Ty::StrLit => "static str".to_string(),
+            Ty::ErrorUnion(errs) => {
+                let rendered: Vec<&str> = errs.iter().map(String::as_str).collect();
+                rendered.join(" | ")
+            }
             Ty::Error => "<error>".to_string(),
         }
     }
@@ -234,6 +240,7 @@ impl Ty {
                 uses: uses.clone(),
             },
             Ty::Range(inner) => Ty::Range(Box::new(inner.subst(map))),
+            Ty::ErrorUnion(errs) => Ty::ErrorUnion(errs.clone()),
             other => other.clone(),
         }
     }

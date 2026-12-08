@@ -32,6 +32,24 @@ pub fn classify_ty(ty: &Ty, symbols: &SymbolTable) -> TypeProperties {
 fn classify_rec(ty: &Ty, symbols: &SymbolTable, visiting: &mut HashSet<String>) -> TypeProperties {
     match ty {
         Ty::Error | Ty::IntVar | Ty::StrLit | Ty::Range(_) => trivial_props(),
+        Ty::ErrorUnion(errs) => {
+            let mut acc = trivial_props();
+            for ename in errs {
+                let ep = classify_rec(
+                    &Ty::Named {
+                        name: ename.clone(),
+                        args: vec![],
+                    },
+                    symbols,
+                    visiting,
+                );
+                acc.form = combine_forms(acc.form, ep.form);
+                acc.sendable &= ep.sendable;
+                acc.deeply_immutable &= ep.deeply_immutable;
+                acc.structural_eq &= ep.structural_eq;
+            }
+            acc
+        }
         Ty::FloatVar => TypeProperties {
             form: ValueForm::Trivial,
             sendable: true,
@@ -90,25 +108,25 @@ fn classify_rec(ty: &Ty, symbols: &SymbolTable, visiting: &mut HashSet<String>) 
                     let inner = args.first().map(|a| classify_rec(a, symbols, visiting));
                     return TypeProperties {
                         form: ValueForm::Trivial,
-                        sendable: inner.map_or(true, |p| p.sendable),
+                        sendable: inner.is_none_or(|p| p.sendable),
                         deeply_immutable: true,
-                        structural_eq: inner.map_or(true, |p| p.structural_eq),
+                        structural_eq: inner.is_none_or(|p| p.structural_eq),
                     };
                 }
                 "Slice" | "Ref" => {
                     let inner = args.first().map(|a| classify_rec(a, symbols, visiting));
                     return TypeProperties {
                         form: ValueForm::View,
-                        sendable: inner.map_or(true, |p| p.sendable),
+                        sendable: inner.is_none_or(|p| p.sendable),
                         deeply_immutable: false,
-                        structural_eq: inner.map_or(true, |p| p.structural_eq),
+                        structural_eq: inner.is_none_or(|p| p.structural_eq),
                     };
                 }
                 "MutSlice" | "MutRef" => {
                     let inner = args.first().map(|a| classify_rec(a, symbols, visiting));
                     return TypeProperties {
                         form: ValueForm::View,
-                        sendable: inner.map_or(true, |p| p.sendable),
+                        sendable: inner.is_none_or(|p| p.sendable),
                         deeply_immutable: false,
                         structural_eq: false,
                     };
@@ -117,9 +135,9 @@ fn classify_rec(ty: &Ty, symbols: &SymbolTable, visiting: &mut HashSet<String>) 
                     let inner = args.first().map(|a| classify_rec(a, symbols, visiting));
                     return TypeProperties {
                         form: ValueForm::Shared,
-                        sendable: inner.map_or(true, |p| p.sendable),
+                        sendable: inner.is_none_or(|p| p.sendable),
                         deeply_immutable: true,
-                        structural_eq: inner.map_or(true, |p| p.structural_eq),
+                        structural_eq: inner.is_none_or(|p| p.structural_eq),
                     };
                 }
                 "Vec" | "Map" | "Store" => {

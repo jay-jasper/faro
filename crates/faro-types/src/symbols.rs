@@ -171,7 +171,7 @@ fn has_repr_c(attrs: &[Attr]) -> bool {
     })
 }
 
-fn eval_const_usize(expr: &Expr) -> Option<usize> {
+pub(crate) fn eval_const_usize(expr: &Expr) -> Option<usize> {
     match &expr.kind {
         ExprKind::Int(raw) => {
             let clean = raw.replace('_', "");
