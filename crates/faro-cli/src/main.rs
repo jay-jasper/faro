@@ -1,6 +1,8 @@
+use faro_check::{check_workspace, SourceFile};
 use faro_diag::{CheckReport, Diagnostic};
 use faro_syntax::{ast, parse_file_with_verified_patches};
 use faro_types::{check_files, CheckUnit};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +11,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -42,12 +44,15 @@ fn collect_faro_paths(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
 fn run_check(args: &[String]) -> ExitCode {
     let mut json_mode = false;
     let mut syntax_only = false;
+    let mut types_only = false;
     let mut inputs: Vec<PathBuf> = Vec::new();
     for arg in args {
         if arg == "--json" {
             json_mode = true;
         } else if arg == "--syntax-only" {
             syntax_only = true;
+        } else if arg == "--types-only" {
+            types_only = true;
         } else if arg.starts_with('-') {
             eprintln!("Unknown option for `faro check`: {arg}");
             print_usage_stderr();
@@ -56,17 +61,30 @@ fn run_check(args: &[String]) -> ExitCode {
             inputs.push(PathBuf::from(arg));
         }
     }
+    if syntax_only && types_only {
+        eprintln!("Cannot combine `--syntax-only` and `--types-only`.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
     if inputs.is_empty() {
         eprintln!("`faro check` requires at least one file or directory.");
         print_usage_stderr();
         return ExitCode::from(2);
     }
 
-    let mut files = Vec::new();
+    let mut raw_files = Vec::new();
     for input in &inputs {
-        if let Err(err) = collect_faro_paths(input, &mut files) {
+        if let Err(err) = collect_faro_paths(input, &mut raw_files) {
             eprintln!("error: {err}");
             return ExitCode::from(2);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut files = Vec::with_capacity(raw_files.len());
+    for path in raw_files {
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            files.push(path);
         }
     }
     if files.is_empty() {
@@ -75,33 +93,49 @@ fn run_check(args: &[String]) -> ExitCode {
     }
 
     let start = Instant::now();
-    let mut all_diags: Vec<Diagnostic> = Vec::new();
-    let mut parsed_files: Vec<(String, ast::File)> = Vec::new();
+    let mut source_files: Vec<SourceFile> = Vec::with_capacity(files.len());
     for path in &files {
-        let source = match fs::read_to_string(path) {
+        let content = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("error: failed to read {}: {e}", path.display());
                 return ExitCode::from(2);
             }
         };
-        let display_name = path.to_string_lossy().to_string();
-        let res = parse_file_with_verified_patches(&display_name, &source);
-        all_diags.extend(res.diagnostics);
-        parsed_files.push((display_name, res.file));
+        source_files.push(SourceFile {
+            name: path.to_string_lossy().to_string(),
+            content,
+        });
     }
 
-    if !syntax_only && all_diags.is_empty() {
-        let units: Vec<CheckUnit<'_>> = parsed_files
-            .iter()
-            .map(|(name, file)| CheckUnit {
-                module_id: name.as_str(),
-                file,
-            })
-            .collect();
-        let typed = check_files(&units);
-        all_diags.extend(typed.diagnostics);
-    }
+    let all_diags: Vec<Diagnostic> = if syntax_only {
+        let mut diags = Vec::new();
+        for sf in &source_files {
+            diags.extend(parse_file_with_verified_patches(&sf.name, &sf.content).diagnostics);
+        }
+        diags
+    } else if types_only {
+        let mut diags = Vec::new();
+        let mut parsed: Vec<(String, ast::File)> = Vec::new();
+        for sf in &source_files {
+            let res = parse_file_with_verified_patches(&sf.name, &sf.content);
+            diags.extend(res.diagnostics);
+            parsed.push((sf.name.clone(), res.file));
+        }
+        if diags.is_empty() {
+            let units: Vec<CheckUnit<'_>> = parsed
+                .iter()
+                .map(|(name, file)| CheckUnit {
+                    module_id: name.as_str(),
+                    file,
+                })
+                .collect();
+            diags.extend(check_files(&units).diagnostics);
+        }
+        diags
+    } else {
+        check_workspace(&source_files).diagnostics
+    };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let ok = all_diags.is_empty();

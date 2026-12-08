@@ -15,6 +15,7 @@ dependencies = [
 name = "faro-cli"
 version = "0.1.0"
 dependencies = [
+ "faro-check",
  "faro-diag",
  "faro-syntax",
  "faro-types",

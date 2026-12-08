@@ -110,7 +110,12 @@ fn full_check_json_reports_value_form_and_type_errors_with_exit_1() {
 fn check_json_reports_rustism_with_verified_patch_and_exit_1() {
     let invalid = repo_root().join("spec/examples/invalid/02_rust_brace_struct.faro");
     let out = faro_bin()
-        .args(["check", "--json", invalid.to_str().unwrap()])
+        .args([
+            "check",
+            "--syntax-only",
+            "--json",
+            invalid.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -121,6 +126,50 @@ fn check_json_reports_rustism_with_verified_patch_and_exit_1() {
         "{stdout}"
     );
     assert!(stdout.contains(r#""verified":true"#), "{stdout}");
+}
+
+#[test]
+fn full_check_json_verifies_rustism_patches_against_workspace() {
+    let tmp =
+        std::env::temp_dir().join(format!("faro_cli_rustism_full_{}.faro", std::process::id()));
+    fs::write(
+        &tmp,
+        "pub struct Account { id: u64, balance: u64 }\npub fn ok() -> Account {\n    return Account { id: 1, balance: 0 }\n}\n",
+    )
+    .unwrap();
+    let out = faro_bin()
+        .args(["check", "--json", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains(r#""code":"E_RUSTISM_BRACE_STRUCT""#),
+        "{stdout}"
+    );
+    assert!(stdout.contains(r#""verified":true"#), "{stdout}");
+
+    // When fixing the syntax error still leaves an undefined type, full check marks verified:false.
+    let invalid = repo_root().join("spec/examples/invalid/02_rust_brace_struct.faro");
+    let blocked = faro_bin()
+        .args(["check", "--json", invalid.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(1));
+    let blocked_stdout = String::from_utf8(blocked.stdout).unwrap();
+    assert!(
+        blocked_stdout.contains(r#""code":"E_RUSTISM_BRACE_STRUCT""#),
+        "{blocked_stdout}"
+    );
+    assert!(
+        blocked_stdout.contains(r#""verified":false"#),
+        "{blocked_stdout}"
+    );
+    assert!(
+        blocked_stdout.contains("E_UNKNOWN_TYPE"),
+        "{blocked_stdout}"
+    );
 }
 
 #[test]
@@ -154,4 +203,126 @@ fn help_writes_usage_to_stdout_and_errors_write_to_stderr() {
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty());
     assert!(String::from_utf8(bad.stderr).unwrap().contains("Usage:"));
+}
+
+#[test]
+fn full_check_json_reports_cap_missing_and_use_after_move_with_verified_patches() {
+    let tmp = std::env::temp_dir().join(format!(
+        "faro_cli_full_check_err_{}.faro",
+        std::process::id()
+    ));
+    fs::write(
+        &tmp,
+        "pub fn inc(inout x: u64) { x = x + 1 }\npub fn bad() {\n    let mut n: u64 = 0\n    inc(n)\n}\n",
+    )
+    .unwrap();
+    let out = faro_bin()
+        .args(["check", "--json", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains(r#""code":"E_MISSING_INOUT""#), "{stdout}");
+    assert!(stdout.contains(r#""verified":true"#), "{stdout}");
+
+    let tmp_cap_uam =
+        std::env::temp_dir().join(format!("faro_cli_cap_uam_err_{}.faro", std::process::id()));
+    fs::write(
+        &tmp_cap_uam,
+        "pub fn take_vec(take v: Vec<u64>) -> usize { return v.len() }\npub fn bad() -> usize {\n    let v: Vec<u64> = Vec.new()\n    let a = take_vec(v)\n    return a + v.len()\n}\n",
+    )
+    .unwrap();
+    let out2 = faro_bin()
+        .args(["check", "--json", tmp_cap_uam.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&tmp_cap_uam);
+    assert_eq!(out2.status.code(), Some(1));
+    let stdout2 = String::from_utf8(out2.stdout).unwrap();
+    assert!(stdout2.contains(r#""code":"E_CAP_MISSING""#), "{stdout2}");
+    assert!(
+        stdout2.contains(r#""code":"E_USE_AFTER_MOVE""#),
+        "{stdout2}"
+    );
+}
+
+#[test]
+fn check_types_only_runs_syntax_and_types_but_skips_capability_checks() {
+    let tmp = std::env::temp_dir().join(format!("faro_cli_types_only_{}.faro", std::process::id()));
+    fs::write(&tmp, "pub fn tick() -> u64 { return Clock.now() }\n").unwrap();
+
+    // Under --types-only, missing `uses [Clock]` is not reported.
+    let types_only = faro_bin()
+        .args(["check", "--types-only", "--json", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        types_only.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&types_only.stdout)
+    );
+    assert!(String::from_utf8(types_only.stdout)
+        .unwrap()
+        .contains(r#""ok":true"#));
+
+    // Under full check, missing `uses [Clock]` is reported as E_CAP_MISSING.
+    let full = faro_bin()
+        .args(["check", "--json", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(full.status.code(), Some(1));
+    let full_stdout = String::from_utf8(full.stdout).unwrap();
+    assert!(
+        full_stdout.contains(r#""code":"E_CAP_MISSING""#),
+        "{full_stdout}"
+    );
+    assert!(full_stdout.contains(r#""verified":true"#), "{full_stdout}");
+
+    // Combining --syntax-only and --types-only is rejected with exit 2.
+    let combo = faro_bin()
+        .args(["check", "--syntax-only", "--types-only", "unused.faro"])
+        .output()
+        .unwrap();
+    assert_eq!(combo.status.code(), Some(2));
+    assert!(combo.stdout.is_empty());
+    assert!(String::from_utf8(combo.stderr).unwrap().contains("Usage:"));
+}
+
+#[test]
+fn check_directory_workspace_is_deterministic_across_files() {
+    let dir = std::env::temp_dir().join(format!("faro_cli_ws_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("b_app.faro"),
+        "pub fn run() -> u64 uses [Clock] { return read_time() }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("a_helper.faro"),
+        "fn tick() -> u64 { return Clock.now() }\npub fn read_time() -> u64 uses [Clock] { return tick() }\n",
+    )
+    .unwrap();
+
+    let out1 = faro_bin()
+        .args(["check", "--json", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let out2 = faro_bin()
+        .args(["check", "--json", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(out1.status.code(), Some(0));
+    assert_eq!(out2.status.code(), Some(0));
+    let s1 = String::from_utf8(out1.stdout).unwrap();
+    let s2 = String::from_utf8(out2.stdout).unwrap();
+    assert!(s1.contains(r#""ok":true"#), "{s1}");
+    assert!(s1.contains(r#""diagnostics":[]}"#), "{s1}");
+    assert!(s2.contains(r#""ok":true"#), "{s2}");
+    assert!(s2.contains(r#""diagnostics":[]}"#), "{s2}");
 }
