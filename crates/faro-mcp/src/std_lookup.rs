@@ -237,14 +237,22 @@ fn build_std_index() -> Vec<StdSymbolDoc> {
                 }
             })
             .collect();
+        let (value_form, sendable) = if name == "Option" {
+            (None, None)
+        } else {
+            (
+                props.map(|p| value_form_str(p.form).to_string()),
+                props.map(|p| p.sendable),
+            )
+        };
         insert_doc(
             &mut docs,
             StdSymbolDoc {
                 symbol: name.clone(),
                 kind: "enum".into(),
                 signature: format!("{vis}enum {name}{generics} {{ {} }}", variants.join(", ")),
-                value_form: props.map(|p| value_form_str(p.form).to_string()),
-                sendable: props.map(|p| p.sendable),
+                value_form: value_form.clone(),
+                sendable,
                 uses: vec![],
                 notes: enum_notes(name).to_string(),
             },
@@ -262,8 +270,8 @@ fn build_std_index() -> Vec<StdSymbolDoc> {
                     symbol: format!("{name}.{vname}"),
                     kind: "variant".into(),
                     signature: vsig,
-                    value_form: props.map(|p| value_form_str(p.form).to_string()),
-                    sendable: props.map(|p| p.sendable),
+                    value_form: value_form.clone(),
+                    sendable,
                     uses: vec![],
                     notes: format!("Variant of `{name}{generics}`."),
                 },
@@ -759,6 +767,8 @@ mod tests {
 
         let opt_docs = lookup_std_symbol("Option");
         assert_eq!(opt_docs[0].symbol, "Option");
+        assert_eq!(opt_docs[0].value_form, None);
+        assert_eq!(opt_docs[0].sendable, None);
         assert!(opt_docs.iter().any(|d| d.symbol == "Option.Some"));
         assert!(opt_docs.iter().any(|d| d.symbol == "Option.None"));
 
@@ -810,5 +820,16 @@ mod tests {
         assert!(j.get("signature").and_then(Json::as_str).is_some());
         assert!(j.get("uses").and_then(Json::as_array).is_some());
         assert!(j.get("notes").and_then(Json::as_str).is_some());
+
+        let sig_docs = lookup_std_symbol("Signal");
+        let sj = sig_docs[0].to_json();
+        assert_eq!(sj.get("symbol").and_then(Json::as_str), Some("Signal"));
+        assert_eq!(sj.get("value_form").and_then(Json::as_str), Some("trivial"));
+        assert_eq!(sj.get("sendable").and_then(Json::as_bool), Some(false));
+
+        let vec_docs = lookup_std_symbol("Vec");
+        let vj = vec_docs[0].to_json();
+        assert_eq!(vj.get("value_form").and_then(Json::as_str), Some("owned"));
+        assert_eq!(vj.get("sendable").and_then(Json::as_bool), Some(true));
     }
 }

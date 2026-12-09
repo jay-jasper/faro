@@ -285,9 +285,9 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         code: "E_IMMUTABLE_REF_WRITE",
         category: "Types, Value Forms & MMIO",
         title: "Write through immutable `Ref<T>` or `Slice<T>`",
-        rule: "`Ref<T>` and `Slice<T>` are read-only views. Writing through a `Ref<T>` is forbidden; obtain a `MutRef<T>` or `MutSlice<T>` via `inout` instead.",
-        bad_example: "let r: Ref<u32> = v.at(0)\nr = 42",
-        good_example: "let r: MutRef<u32> = v.at_mut(0)\nr = 42",
+        rule: "`Ref<T>` and `Slice<T>` are read-only views. Writing fields through `Ref<T>` or elements through `Slice<T>` is forbidden; obtain a `MutRef<T>` or `MutSlice<T>` via `inout` instead.",
+        bad_example: "let r: Ref<Acc> = v.at(0)\nr.balance = 10",
+        good_example: "let r: MutRef<Acc> = v.at_mut(0)\nr.balance = 10",
     },
     ErrorExplanation {
         code: "E_MATCH_NON_EXHAUSTIVE",
@@ -302,16 +302,16 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         category: "Types, Value Forms & MMIO",
         title: "Non-`Volatile` field accessed through `Mmio<T>`",
         rule: "On an `Mmio<T>` register struct, fields that are not `Volatile<U>` represent reserved padding and cannot be read or written directly.",
-        bad_example: "@repr(C) pub struct Regs { pub reserved: u32 }\nlet x = mmio.reserved",
-        good_example: "@repr(C) pub struct Regs { pub ctrl: Volatile<u32> }\nlet x = mmio.ctrl.read()",
+        bad_example: "@repr(C)\npub struct Regs { pub reserved: u32 }\npub fn read_reg(mmio: Mmio<Regs>) -> u32 { return mmio.reserved }",
+        good_example: "@repr(C)\npub struct Regs { pub ctrl: Volatile<u32> }\npub fn read_reg(mmio: Mmio<Regs>) -> u32 uses [Hardware] { return mmio.ctrl.read() }",
     },
     ErrorExplanation {
         code: "E_MMIO_NOT_REPR_C",
         category: "Types, Value Forms & MMIO",
         title: "`Mmio<T>` requires `@repr(C)`",
         rule: "Any register layout struct wrapped in `Mmio<T>` must carry `@repr(C)` so hardware field offsets are guaranteed.",
-        bad_example: "pub struct Regs { pub ctrl: Volatile<u32> }\npub fn map_regs(h: Hardware) -> Mmio<Regs> { return h.map(0x1000) }",
-        good_example: "@repr(C)\npub struct Regs { pub ctrl: Volatile<u32> }\npub fn map_regs(h: Hardware) -> Mmio<Regs> { return h.map(0x1000) }",
+        bad_example: "pub struct Regs { pub ctrl: Volatile<u32> }\npub fn map_regs() -> Mmio<Regs> uses [Hardware] { unsafe { return Hardware.map(0x1000) } }",
+        good_example: "@repr(C)\npub struct Regs { pub ctrl: Volatile<u32> }\npub fn map_regs() -> Mmio<Regs> uses [Hardware] { unsafe { return Hardware.map(0x1000) } }",
     },
     ErrorExplanation {
         code: "E_NO_OP_OVERLOAD",
@@ -335,7 +335,7 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         title: "Value is not callable",
         rule: "Only functions, closures (`fn(...) -> T`), and enum/struct constructors can be invoked with `(...)`.",
         bad_example: "let x = 5\nlet y = x(1)",
-        good_example: "let f = |n: u32| n + 1\nlet y = f(5)",
+        good_example: "let f: fn(u32) -> u32 = |n| n + 1\nlet y = f(5)",
     },
     ErrorExplanation {
         code: "E_NOT_INDEXABLE",
@@ -382,8 +382,8 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         category: "Types, Value Forms & MMIO",
         title: "Type mismatch",
         rule: "Expression, binding, argument, field, or return type does not match the expected type. Faro never performs implicit numeric or value conversions.",
-        bad_example: "let x: u64 = 1u32",
-        good_example: "let x: u64 = u64.from_u32(1u32)",
+        bad_example: "let a: u32 = 1\nlet x: u64 = a",
+        good_example: "let a: u32 = 1\nlet x: u64 = u64.from_u32(a)",
     },
     ErrorExplanation {
         code: "E_UNIQUE_IN_NON_UNIQUE",
@@ -530,8 +530,8 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         category: "Capabilities, Unsafe & Async",
         title: "Privileged operation requires `unsafe { ... }`",
         rule: "Raw pointer/memory, inline asm, `@export`/`@interrupt`, and FFI/privileged operations (`Hardware.map`, `Hardware.asm`, `Ptr`/`MutPtr` deref, `extern`) require an explicit `unsafe { ... }` block in addition to their capability.",
-        bad_example: "pub fn map_dev(h: Hardware) -> Mmio<Regs> uses [Hardware] { return h.map(0x1000) }",
-        good_example: "pub fn map_dev(h: Hardware) -> Mmio<Regs> uses [Hardware] { unsafe { return h.map(0x1000) } }",
+        bad_example: "pub fn map_dev() -> Mmio<Regs> uses [Hardware] { return Hardware.map(0x1000) }",
+        good_example: "pub fn map_dev() -> Mmio<Regs> uses [Hardware] { unsafe { return Hardware.map(0x1000) } }",
     },
     ErrorExplanation {
         code: "E_WITH_INOUT_REQUIRED",
@@ -628,8 +628,8 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         category: "Ownership, Exclusivity, Views & Linearity",
         title: "`unique` linear value not consumed on normal exit",
         rule: "Every `unique` value must be explicitly consumed along every normal control-flow path (returned, moved into a `take` consumer, or `.discard()`ed). On `fail`/`?`/cancel paths, the compiler calls `discard(take self)` automatically.",
-        bad_example: "pub fn open_and_forget(h: Hardware) uses [Hardware] {\n    unsafe { let m = h.map(0x1000) }\n}",
-        good_example: "pub fn open_and_close(h: Hardware) uses [Hardware] {\n    unsafe {\n        let m = h.map(0x1000)\n        close_mmio(m)\n    }\n}",
+        bad_example: "pub fn open_and_forget() uses [Hardware] {\n    unsafe { let m: Mmio<Regs> = Hardware.map(0x1000) }\n}",
+        good_example: "pub fn open_and_close() uses [Hardware] {\n    unsafe {\n        let m: Mmio<Regs> = Hardware.map(0x1000)\n        close_mmio(m)\n    }\n}",
     },
     ErrorExplanation {
         code: "E_USE_AFTER_MOVE",
@@ -645,7 +645,7 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         title: "Cannot store view into `inout` parameter from unrelated origin",
         rule: "Assigning a view into an `inout` parameter (or its field) is only allowed if the view derives from that same parameter or from `static` storage; otherwise it could outlive the local owner.",
         bad_example: "pub fn stash(inout slot: Token, local_buf: String) {\n    slot = Token(text: local_buf.as_str())\n}",
-        good_example: "pub fn stash(inout slot: Token, src: str) {\n    slot = Token(text: \"static\")\n}",
+        good_example: "pub fn stash(inout slot: Token) {\n    slot = Token(text: \"static\")\n}",
     },
     ErrorExplanation {
         code: "E_VIEW_ESCAPES_LOCAL",
@@ -660,8 +660,8 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         category: "Ownership, Exclusivity, Views & Linearity",
         title: "Cannot return reference to a `view` parameter's own storage",
         rule: "By Faro's Content-Origin Derivation Rule, returning a view derived from a `view` parameter's content (e.g., `self.src.slice(...)`) is valid, but returning a `Ref<T>`/`MutRef<T>` to the `view` parameter's own fields/storage (e.g., `Ref` to `self.pos`) is forbidden because the `view` struct itself is passed by value/temporary borrow.",
-        bad_example: "pub fn bad_ref(self: Lexer) -> Ref<usize> { return self.pos_ref() }",
-        good_example: "pub fn next_word(inout self) -> Option<str> { return Some(self.src.slice(0, 1)) }",
+        bad_example: "impl Lexer {\n    pub fn bad_ref(self) -> Ref<usize> { return self.pos_ref() }\n}",
+        good_example: "impl Lexer {\n    pub fn next_word(inout self) -> Option<str> { return Some(self.src.slice(0, 1)) }\n}",
     },
 ];
 
@@ -947,5 +947,53 @@ mod tests {
         assert!(j.get("rule").and_then(Json::as_str).is_some());
         assert!(j.get("bad_example").and_then(Json::as_str).is_some());
         assert!(j.get("good_example").and_then(Json::as_str).is_some());
+    }
+
+    #[test]
+    fn all_good_examples_parse_without_syntax_or_lex_diagnostics() {
+        for &code in EXPECTED_CODES {
+            let exp = explain_code(code).unwrap_or_else(|| panic!("missing {code}"));
+            let stripped = exp
+                .good_example
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("//"))
+                .unwrap_or("");
+            let wrapped = if stripped.starts_with("contract") {
+                format!(
+                    "pub fn _ex(x: i32, xs: Slice<i32>) -> i32\n{}\n{{ return x + 1 }}",
+                    exp.good_example
+                )
+            } else if [
+                "pub ",
+                "fn ",
+                "struct ",
+                "unique struct ",
+                "view struct ",
+                "enum ",
+                "cap ",
+                "impl ",
+                "static ",
+                "const ",
+                "type ",
+                "mod ",
+                "use ",
+                "@",
+                "/*",
+            ]
+            .iter()
+            .any(|p| stripped.starts_with(p))
+            {
+                exp.good_example.to_string()
+            } else {
+                format!("fn _ex() {{\n{}\n}}", exp.good_example)
+            };
+            let parsed = faro_syntax::parse_file(code, &wrapped);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{code} good_example failed to parse cleanly:\nsource:\n{wrapped}\ndiagnostics: {:#?}",
+                parsed.diagnostics
+            );
+        }
     }
 }
