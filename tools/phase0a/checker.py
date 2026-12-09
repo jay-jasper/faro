@@ -118,10 +118,10 @@ def strip_comments_and_strings(source: str) -> str:
             out.append('""' + ("\n" * newlines))
             continue
 
-        # Character literal (e.g. 'x', '"', '\\', '\n', '\x22', '\u{22}') vs Rust lifetime ('a)
+        # Character literal (e.g. 'x', '"', '\\', '\'', '\n', '\x22', '\u{22}') vs Rust lifetime ('a)
         if ch == "'":
-            if i + 2 < n and source[i + 1] == "\\":
-                j = i + 2
+            if i + 3 < n and source[i + 1] == "\\" and source[i + 2] != "\n":
+                j = i + 3
                 limit = min(n, i + 16)
                 while j < limit and source[j] not in ("'", "\n"):
                     j += 1
@@ -140,7 +140,7 @@ def strip_comments_and_strings(source: str) -> str:
     return "".join(out)
 
 
-def _find_matching_brace(text: str, open_idx: int) -> int:
+def find_matching_brace(text: str, open_idx: int) -> int:
     """Return index of matching '}' for '{' at open_idx, or len(text) if unclosed."""
     depth = 1
     i = open_idx + 1
@@ -181,20 +181,51 @@ def _impl_bodies_for_type(cleaned: str, type_name: str) -> list[str]:
     bodies: list[str] = []
     for match in pattern.finditer(cleaned):
         open_idx = match.end() - 1
-        close_idx = _find_matching_brace(cleaned, open_idx)
+        close_idx = find_matching_brace(cleaned, open_idx)
         bodies.append(cleaned[open_idx + 1 : close_idx])
     return bodies
 
 
+def parse_cap_aliases(cleaned: str) -> dict[str, list[str]]:
+    """Parse `[pub] cap <Alias> = [CapA, CapB]` declarations from stripped source."""
+    aliases: dict[str, list[str]] = {}
+    for match in re.finditer(
+        r"\b(?:pub\s+)?cap\s+([A-Za-z_]\w*)\s*=\s*\[([^\]]*)\]",
+        cleaned,
+    ):
+        alias = match.group(1)
+        members = [c.strip() for c in match.group(2).split(",") if c.strip()]
+        aliases[alias] = members
+    return aliases
+
+
+def expand_cap_names(
+    names: list[str] | set[str],
+    aliases: dict[str, list[str]],
+) -> set[str]:
+    """Transitively expand capability alias names with a cycle guard."""
+    expanded: set[str] = set()
+    stack = list(names)
+    visited_aliases: set[str] = set()
+    while stack:
+        cap = stack.pop()
+        expanded.add(cap)
+        if cap in aliases and cap not in visited_aliases:
+            visited_aliases.add(cap)
+            stack.extend(aliases[cap])
+    return expanded
+
+
 def _used_capabilities(cleaned: str) -> set[str]:
-    """Collect all capability identifiers appearing inside `uses [...]` clauses."""
-    caps: set[str] = set()
+    """Collect all capability identifiers in `uses [...]` clauses, expanding cap aliases."""
+    aliases = parse_cap_aliases(cleaned)
+    raw_caps: list[str] = []
     for match in re.finditer(r"\buses\s*\[([^\]]*)\]", cleaned):
         for raw_cap in match.group(1).split(","):
             cap = raw_cap.strip()
             if cap:
-                caps.add(cap)
-    return caps
+                raw_caps.append(cap)
+    return expand_cap_names(raw_caps, aliases)
 
 
 def check_compliance(source: str, lang: str, compliance: dict) -> list[str]:
@@ -305,18 +336,20 @@ def check_faro_source(
     if stdout:
         try:
             payload = json.loads(stdout)
+            if not isinstance(payload, dict):
+                raise ValueError(f"Expected JSON object, got {type(payload).__name__}")
             compiler_ok = bool(payload.get("ok", False)) and proc.returncode == 0
             elapsed_ms = int(payload.get("elapsed_ms", wall_ms))
             raw_diags = payload.get("diagnostics", [])
             if isinstance(raw_diags, list):
                 diagnostics = raw_diags
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
             compiler_ok = False
             diagnostics = [
                 {
                     "code": "E_INTERNAL_JSON",
                     "severity": "error",
-                    "message": f"Invalid JSON from faro check: {stdout}",
+                    "message": f"Invalid JSON from faro check ({exc}): {stdout}",
                 }
             ]
     else:
@@ -330,7 +363,10 @@ def check_faro_source(
 
     compliance_errors = check_compliance(source, "faro", problem.get("faro_compliance", {}))
     ok = compiler_ok and (len(compliance_errors) == 0)
-    compiler_text = stdout or stderr
+    if compiler_ok and compliance_errors:
+        compiler_text = ""
+    else:
+        compiler_text = stdout or stderr
     raw_feedback = _combine_feedback(compiler_text, compliance_errors)
 
     return CheckOutcome(
@@ -414,6 +450,16 @@ def check_rust_source(
                 "severity": level,
                 "message": msg.get("message", ""),
                 "rendered": msg.get("rendered", ""),
+            }
+        )
+
+    if proc.returncode != 0 and len(diagnostics) == 0:
+        diagnostics.append(
+            {
+                "code": "E_PROCESS_FAIL",
+                "severity": "error",
+                "message": proc.stderr.strip() or f"cargo check exited with status {proc.returncode}",
+                "rendered": proc.stderr.strip(),
             }
         )
 

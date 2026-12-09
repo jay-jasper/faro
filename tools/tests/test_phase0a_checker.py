@@ -1,7 +1,9 @@
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -52,11 +54,17 @@ class TestStripCommentsAndStrings(unittest.TestCase):
     def test_handles_rust_char_literals_and_lifetimes(self):
         src = (
             "pub struct Tok<'a> { pub s: &'a str }\n"
-            "fn f(b: u8) -> bool { b == b'\"' || b == b'\\\\' }\n"
+            "fn f(b: u8, c: char) -> bool {\n"
+            "    let raw = r#\"unsafe \"quoted\" uses [Alloc]\"#;\n"
+            "    let esc = \"\\\"unsafe\\\"\";\n"
+            "    b == b'\"' || b == b'\\\\' || b == b'\\'' || c == '\\'' || c == '/'\n"
+            "}\n"
             "pub fn ok() -> usize { 42 }\n"
         )
         stripped = strip_comments_and_strings(src)
         self.assertIn("pub struct Tok<'a>", stripped)
+        self.assertNotIn("unsafe", stripped)
+        self.assertNotIn("Alloc", stripped)
         self.assertIn("pub fn ok()", stripped)
 
 
@@ -127,6 +135,21 @@ class TestCheckCompliance(unittest.TestCase):
         compliance = _problem_by_id("p03_http_header_parser")["faro_compliance"]
         self.assertEqual(check_compliance(clean_src, "faro", compliance), [])
 
+    def test_cap_alias_expansion_catches_forbid_caps_and_cycles(self):
+        src = (
+            "cap MyMem = [Alloc]\n"
+            "pub cap AppCaps = [MyMem, Ui]\n"
+            "cap CycleA = [CycleB]\n"
+            "cap CycleB = [CycleA]\n"
+            "pub fn helper() uses [AppCaps, CycleA] {\n"
+            "}\n"
+        )
+        errs = check_compliance(src, "faro", {"forbid_caps": ["Alloc"]})
+        self.assertEqual(
+            errs,
+            ["Forbidden capability `Alloc` used in `uses [...]` clause"],
+        )
+
 
 class TestDetectWorkarounds(unittest.TestCase):
     def test_all_15_faro_and_15_rust_references_have_zero_workarounds(self):
@@ -177,6 +200,42 @@ class TestDetectWorkarounds(unittest.TestCase):
         )
         findings3 = detect_workarounds(bad_rust_tuple, "parsers", lang="rust")
         self.assertTrue(any(f.pattern == "index_bypass_view" for f in findings3))
+
+        # Offset-only struct (without any str/Slice/view field) must be caught even without tuple returns
+        offset_struct_only = (
+            "pub struct SpanTok { pub start: usize, pub end: usize }\n"
+            "pub fn next_tok(src: str) -> Option<SpanTok> {\n"
+            "    return None\n"
+            "}\n"
+        )
+        findings4 = detect_workarounds(offset_struct_only, "parsers", lang="faro")
+        self.assertEqual(len(findings4), 1)
+        self.assertEqual(findings4[0].pattern, "index_bypass_view")
+        self.assertEqual(findings4[0].count, 1)
+
+        # Function matching both (usize, usize) and usize fallback must not double-count
+        single_fn_no_struct = (
+            "pub fn next_span(src: str) -> Option<(usize, usize)> {\n"
+            "    return None\n"
+            "}\n"
+        )
+        findings5 = detect_workarounds(single_fn_no_struct, "parsers", lang="faro")
+        self.assertEqual(len(findings5), 1)
+        self.assertEqual(findings5[0].pattern, "index_bypass_view")
+        self.assertEqual(findings5[0].count, 1)
+
+    def test_detects_redundant_copy_via_cap_alias(self):
+        aliased = (
+            "cap MyMem = [Alloc]\n"
+            "pub view struct Tok { pub s: str }\n"
+            "pub fn parse(s: str) -> Tok uses [MyMem] {\n"
+            "    return Tok(s: s)\n"
+            "}\n"
+        )
+        findings = detect_workarounds(aliased, "parsers", lang="faro")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].pattern, "redundant_copy")
+        self.assertEqual(findings[0].count, 1)
 
     def test_detects_redundant_copy(self):
         bad_faro = (
@@ -297,6 +356,27 @@ class TestLiveCheckers(unittest.TestCase):
         self.assertFalse(outcome.ok)
         self.assertTrue(len(outcome.compliance_errors) > 0)
         self.assertIn("KvLexer", outcome.raw_feedback)
+        self.assertNotIn('{"ok":true', outcome.raw_feedback)
+
+    def test_check_faro_source_handles_non_dict_and_malformed_json(self):
+        prob = _problem_by_id("p01_kv_lexer")
+        src = "pub fn helper() -> usize { return 1 }\n"
+
+        for bad_stdout in ("[1, 2, 3]", "not-valid-json"):
+            fake_proc = subprocess.CompletedProcess(
+                args=["faro", "check", "--json", "solution.faro"],
+                returncode=0,
+                stdout=bad_stdout,
+                stderr="",
+            )
+            with patch("phase0a.checker.subprocess.run", return_value=fake_proc):
+                outcome = check_faro_source(src, prob, self.faro_bin)
+            self.assertFalse(outcome.ok)
+            self.assertFalse(outcome.compiler_ok)
+            self.assertTrue(
+                any(d.get("code") == "E_INTERNAL_JSON" for d in outcome.diagnostics),
+                outcome.diagnostics,
+            )
 
     def test_check_rust_source_pass_baseline_crate_and_fail(self):
         prob = _problem_by_id("p01_kv_lexer")

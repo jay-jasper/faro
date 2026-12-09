@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from .checker import strip_comments_and_strings
+from .checker import (
+    expand_cap_names,
+    find_matching_brace,
+    parse_cap_aliases,
+    strip_comments_and_strings,
+)
 
 
 @dataclass
@@ -17,6 +22,9 @@ class WorkaroundFinding:
 
 
 _CONSTRUCTOR_NAME_RE = re.compile(r"^(?:new|init|create|make|empty|default)(?:_|$)")
+_OFFSET_FIELD_RE = re.compile(
+    r"(?:^|_)(?:start|end|begin|stop|pos|len|offset|idx|index)(?:_|$)"
+)
 
 
 def _skip_balanced(text: str, start: int, open_ch: str, close_ch: str) -> int:
@@ -70,6 +78,49 @@ def _extract_fn_signatures(cleaned: str) -> list[tuple[str, str, str]]:
     return sigs
 
 
+def _extract_structs(cleaned: str) -> list[tuple[str | None, str, str]]:
+    """Return list of (qualifier, struct_name, body_str) from stripped source."""
+    structs: list[tuple[str | None, str, str]] = []
+    pattern = re.compile(
+        r"\b(?:pub\s+)?(?:(view|unique)\s+)?struct\s+([A-Za-z_]\w*)(?:\s*<[^>]*>)?\s*\{"
+    )
+    for match in pattern.finditer(cleaned):
+        qualifier = match.group(1)
+        struct_name = match.group(2)
+        open_idx = match.end() - 1
+        close_idx = find_matching_brace(cleaned, open_idx)
+        structs.append((qualifier, struct_name, cleaned[open_idx + 1 : close_idx]))
+    return structs
+
+
+def _detect_offset_only_structs(cleaned: str) -> list[str]:
+    """Return names of parser structs storing usize offset/index fields with no view/str field."""
+    structs = _extract_structs(cleaned)
+    view_struct_names = {name for qual, name, _ in structs if qual == "view"}
+    view_type_parts = [
+        r"\bstr\b",
+        r"\bSlice\b",
+        r"&\s*(?:'[A-Za-z_]\w*\s+)?\[\s*u8\s*\]",
+    ] + [rf"\b{re.escape(name)}\b" for name in sorted(view_struct_names)]
+    has_view_type_re = re.compile("|".join(view_type_parts))
+
+    flagged: list[str] = []
+    for _, struct_name, body in structs:
+        fields = re.findall(r"\b([A-Za-z_]\w*)\s*:\s*([^,\n]+)", body)
+        if not fields:
+            continue
+        if any(has_view_type_re.search(ftype) for _, ftype in fields):
+            continue
+        usize_fields = [fname for fname, ftype in fields if re.search(r"\busize\b", ftype)]
+        if len(usize_fields) >= 2:
+            flagged.append(struct_name)
+        elif len(usize_fields) == len(fields) and any(
+            _OFFSET_FIELD_RE.search(fname) for fname in usize_fields
+        ):
+            flagged.append(struct_name)
+    return flagged
+
+
 def _detect_index_bypass_view(
     cleaned: str,
     sigs: list[tuple[str, str, str]],
@@ -79,26 +130,35 @@ def _detect_index_bypass_view(
     if category != "parsers":
         return None
 
-    tuple_returns = [
+    tuple_returns = {
         name for name, _, ret in sigs if re.search(r"\(\s*usize\s*,\s*usize\s*\)", ret)
-    ]
-    usize_bypass_returns: list[str] = []
+    }
+    usize_bypass_returns: set[str] = set()
     if lang == "faro" and not re.search(r"\b(?:pub\s+)?view\s+struct\b", cleaned):
-        usize_bypass_returns = [
+        usize_bypass_returns = {
             name for name, _, ret in sigs if re.search(r"\busize\b", ret)
-        ]
+        }
 
-    hits = sorted(set(tuple_returns + usize_bypass_returns))
-    if not hits:
+    fn_hits = sorted(tuple_returns | usize_bypass_returns)
+    struct_hits = sorted(set(_detect_offset_only_structs(cleaned)))
+    if not fn_hits and not struct_hits:
         return None
 
-    count = len(tuple_returns) + len(usize_bypass_returns)
-    detail = f"Parser functions returning span indices instead of views: {', '.join(hits)}"
+    detail_parts: list[str] = []
+    if fn_hits:
+        detail_parts.append(
+            f"functions returning span indices instead of views: {', '.join(fn_hits)}"
+        )
+    if struct_hits:
+        detail_parts.append(
+            f"offset-only structs without view/str fields: {', '.join(struct_hits)}"
+        )
+
     return WorkaroundFinding(
         rule_family="§4.4 views",
         pattern="index_bypass_view",
-        count=count,
-        detail=detail,
+        count=len(fn_hits) + len(struct_hits),
+        detail="; ".join(detail_parts),
     )
 
 
@@ -130,11 +190,12 @@ def _detect_redundant_copy(
                 total += clone_hits
                 details.append(f".clone() x{clone_hits}")
         elif lang == "faro":
-            alloc_hits = sum(
-                1
-                for m in re.finditer(r"\buses\s*\[([^\]]*)\]", cleaned)
-                if "Alloc" in [c.strip() for c in m.group(1).split(",")]
-            )
+            aliases = parse_cap_aliases(cleaned)
+            alloc_hits = 0
+            for m in re.finditer(r"\buses\s*\[([^\]]*)\]", cleaned):
+                clause_caps = [c.strip() for c in m.group(1).split(",") if c.strip()]
+                if "Alloc" in expand_cap_names(clause_caps, aliases):
+                    alloc_hits += 1
             if alloc_hits:
                 total += alloc_hits
                 details.append(f"uses [Alloc] x{alloc_hits}")
