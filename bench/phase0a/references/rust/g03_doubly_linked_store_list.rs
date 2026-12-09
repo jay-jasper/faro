@@ -30,7 +30,9 @@ pub fn unlink(
     head: Option<Handle<ListNode>>,
     target: Handle<ListNode>,
 ) -> Option<Handle<ListNode>> {
-    let node = store.remove(target)?;
+    let Some(node) = store.remove(target) else {
+        return head;
+    };
     let prev_h = node.prev;
     let next_h = node.next;
 
