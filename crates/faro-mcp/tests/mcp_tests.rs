@@ -640,3 +640,110 @@ fn rejects_oversized_content_length_and_recovers_from_invalid_utf8_newline() {
         Some(1)
     );
 }
+
+#[test]
+fn header_order_missing_and_conflicting_content_length_and_truncated_eof() {
+    let tmp = create_sample_workspace("headers");
+
+    // 1. Content-Type before Content-Length, followed by missing Content-Length, then valid frame
+    let ping_req = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+    let mut wire1 = Vec::new();
+    wire1.extend_from_slice(
+        format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            ping_req.len(),
+            ping_req
+        )
+        .as_bytes(),
+    );
+    wire1.extend_from_slice(b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n");
+    wire1.extend_from_slice(&frame_content_length(ping_req));
+
+    let mut out1 = Vec::new();
+    serve_stdio(Cursor::new(wire1), &mut out1, tmp.path.clone())
+        .expect("serve_stdio should handle Content-Type before Content-Length and missing length");
+
+    let frames1 = parse_content_length_frames(&out1);
+    assert_eq!(frames1.len(), 3);
+    assert_eq!(frames1[0].get("id").and_then(Json::as_i64), Some(7));
+    assert!(frames1[0].get("result").is_some());
+    assert_eq!(frames1[1].get("id"), Some(&Json::Null));
+    assert_eq!(
+        frames1[1]
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Json::as_i64),
+        Some(-32700)
+    );
+    assert_eq!(frames1[2].get("id").and_then(Json::as_i64), Some(7));
+    assert!(frames1[2].get("result").is_some());
+
+    // 2. Conflicting duplicate Content-Length emits -32700 in Content-Length framing
+    let conflicting = b"Content-Length: 10\r\nContent-Length: 20\r\n\r\n{\"a\":12345}";
+    let mut out2 = Vec::new();
+    serve_stdio(Cursor::new(conflicting), &mut out2, tmp.path.clone())
+        .expect("conflicting Content-Length emits -32700 cleanly");
+    let frames2 = parse_content_length_frames(&out2);
+    assert_eq!(frames2.len(), 1);
+    assert_eq!(frames2[0].get("id"), Some(&Json::Null));
+    assert_eq!(
+        frames2[0]
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Json::as_i64),
+        Some(-32700)
+    );
+
+    // 3. Truncated Content-Length body EOF returns io::ErrorKind::UnexpectedEof
+    let truncated_body = b"Content-Length: 50\r\n\r\n{\"jsonrpc\"";
+    let mut out3 = Vec::new();
+    let err = serve_stdio(Cursor::new(truncated_body), &mut out3, tmp.path.clone())
+        .expect_err("truncated Content-Length body must return UnexpectedEof");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn invalid_id_types_return_minus_32600_and_null_id_is_preserved() {
+    let tmp = create_sample_workspace("ids");
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":[],"method":"ping"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+        "\n",
+    );
+
+    let mut output = Vec::new();
+    serve_stdio(Cursor::new(input.as_bytes()), &mut output, tmp.path.clone())
+        .expect("serve_stdio handles id edge cases");
+
+    let out_str = String::from_utf8(output).unwrap();
+    let resps: Vec<Json> = out_str
+        .lines()
+        .map(|l| parse_json(l).expect("valid response JSON"))
+        .collect();
+    assert_eq!(resps.len(), 4);
+
+    for resp in &resps[..3] {
+        assert_eq!(resp.get("id"), Some(&Json::Null));
+        assert_eq!(
+            resp.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Json::as_i64),
+            Some(-32600)
+        );
+    }
+
+    assert_eq!(resps[3].get("id"), Some(&Json::Null));
+    assert!(resps[3].get("error").is_none());
+    assert_eq!(
+        resps[3]
+            .get("result")
+            .and_then(Json::as_obj)
+            .map(|m| m.len()),
+        Some(0)
+    );
+}

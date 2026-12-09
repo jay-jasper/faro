@@ -19,6 +19,12 @@ enum Framing {
     Newline,
 }
 
+enum HeaderResult {
+    Length(usize),
+    MissingLength,
+    ConflictingLength,
+}
+
 /// Serve Faro MCP JSON-RPC 2.0 requests over `reader` and `writer` for the workspace at `root`.
 ///
 /// Automatically detects `Content-Length: N\r\n\r\n` framing versus newline-delimited JSON-RPC
@@ -43,14 +49,34 @@ pub fn serve_stdio<R: BufRead, W: Write>(
             continue;
         }
 
-        if let Some(len_bytes) = strip_prefix_ignore_ascii_case(trimmed, b"content-length:") {
-            let content_len = parse_content_length(len_bytes)?;
-            drain_headers_until_blank_line(&mut reader, &mut line_buf)?;
-
-            let mut body = vec![0u8; content_len];
-            reader.read_exact(&mut body)?;
-
-            dispatch_raw_payload(&ws, &body, Framing::ContentLength, &mut writer)?;
+        if let Some((first_name, first_val)) = detect_header_line(trimmed) {
+            let first_name = first_name.to_vec();
+            let first_val = first_val.to_vec();
+            match read_header_block(&mut reader, &first_name, &first_val, &mut line_buf)? {
+                HeaderResult::Length(content_len) => {
+                    let mut body = vec![0u8; content_len];
+                    reader.read_exact(&mut body)?;
+                    dispatch_raw_payload(&ws, &body, Framing::ContentLength, &mut writer)?;
+                }
+                HeaderResult::MissingLength => {
+                    let resp = error_response(
+                        Json::Null,
+                        ERR_PARSE,
+                        "Parse error: missing Content-Length header",
+                    );
+                    write_response(&mut writer, Framing::ContentLength, &resp)?;
+                }
+                HeaderResult::ConflictingLength => {
+                    let resp = error_response(
+                        Json::Null,
+                        ERR_PARSE,
+                        "Parse error: conflicting duplicate Content-Length headers",
+                    );
+                    write_response(&mut writer, Framing::ContentLength, &resp)?;
+                    // Framing boundary is ambiguous after conflicting lengths; stop reading stream.
+                    return Ok(());
+                }
+            }
         } else {
             dispatch_raw_payload(&ws, trimmed, Framing::Newline, &mut writer)?;
         }
@@ -82,6 +108,27 @@ fn dispatch_raw_payload<W: Write>(
     Ok(())
 }
 
+fn detect_header_line(trimmed: &[u8]) -> Option<(&[u8], &[u8])> {
+    if matches!(trimmed.first(), Some(b'{' | b'[' | b'"')) {
+        return None;
+    }
+    parse_header_line(trimmed)
+}
+
+fn parse_header_line(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon_idx = line.iter().position(|&b| b == b':')?;
+    let name = trim_ascii_ws(&line[..colon_idx]);
+    if name.is_empty()
+        || !name
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let value = trim_ascii_ws(&line[colon_idx + 1..]);
+    Some((name, value))
+}
+
 fn parse_content_length(raw: &[u8]) -> io::Result<usize> {
     let text = std::str::from_utf8(raw).map_err(|_| {
         io::Error::new(
@@ -104,7 +151,29 @@ fn parse_content_length(raw: &[u8]) -> io::Result<usize> {
     Ok(len)
 }
 
-fn drain_headers_until_blank_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<()> {
+fn read_header_block<R: BufRead>(
+    reader: &mut R,
+    first_name: &[u8],
+    first_val: &[u8],
+    buf: &mut Vec<u8>,
+) -> io::Result<HeaderResult> {
+    let mut content_len: Option<usize> = None;
+    let mut conflict = false;
+
+    let mut record_header = |name: &[u8], val: &[u8]| -> io::Result<()> {
+        if name.eq_ignore_ascii_case(b"content-length") {
+            let parsed = parse_content_length(val)?;
+            match content_len {
+                None => content_len = Some(parsed),
+                Some(prev) if prev != parsed => conflict = true,
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    };
+
+    record_header(first_name, first_val)?;
+
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', buf)?;
@@ -114,9 +183,21 @@ fn drain_headers_until_blank_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>)
                 "unexpected EOF while reading message headers",
             ));
         }
-        if trim_ascii_ws(buf).is_empty() {
-            return Ok(());
+        let trimmed = trim_ascii_ws(buf);
+        if trimmed.is_empty() {
+            break;
         }
+        if let Some((name, val)) = parse_header_line(trimmed) {
+            record_header(name, val)?;
+        }
+    }
+
+    if conflict {
+        Ok(HeaderResult::ConflictingLength)
+    } else if let Some(len) = content_len {
+        Ok(HeaderResult::Length(len))
+    } else {
+        Ok(HeaderResult::MissingLength)
     }
 }
 
@@ -149,18 +230,6 @@ fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    if bytes.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = bytes.split_at(prefix.len());
-    if head.eq_ignore_ascii_case(prefix) {
-        Some(tail)
-    } else {
-        None
-    }
 }
 
 /// Dispatch a single parsed JSON-RPC 2.0 request or notification.
