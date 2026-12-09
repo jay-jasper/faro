@@ -1,3 +1,4 @@
+use faro_audit::audit_workspace;
 use faro_check::{check_workspace, SourceFile};
 use faro_diag::{CheckReport, Diagnostic};
 use faro_syntax::{ast, parse_file_with_verified_patches};
@@ -11,7 +12,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--json] [--show-private] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -41,11 +42,40 @@ fn collect_faro_paths(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     Ok(())
 }
 
+fn collect_workspace_sources(paths: &[String]) -> Result<Vec<SourceFile>, String> {
+    let mut raw_files = Vec::new();
+    for input in paths {
+        collect_faro_paths(Path::new(input), &mut raw_files)?;
+    }
+    let mut seen = HashSet::new();
+    let mut files = Vec::with_capacity(raw_files.len());
+    for path in raw_files {
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return Err("no `.faro` files found in specified path(s).".to_string());
+    }
+
+    let mut source_files = Vec::with_capacity(files.len());
+    for path in &files {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        source_files.push(SourceFile {
+            name: path.to_string_lossy().to_string(),
+            content,
+        });
+    }
+    Ok(source_files)
+}
+
 fn run_check(args: &[String]) -> ExitCode {
     let mut json_mode = false;
     let mut syntax_only = false;
     let mut types_only = false;
-    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut inputs: Vec<String> = Vec::new();
     for arg in args {
         if arg == "--json" {
             json_mode = true;
@@ -58,7 +88,7 @@ fn run_check(args: &[String]) -> ExitCode {
             print_usage_stderr();
             return ExitCode::from(2);
         } else {
-            inputs.push(PathBuf::from(arg));
+            inputs.push(arg.clone());
         }
     }
     if syntax_only && types_only {
@@ -72,42 +102,15 @@ fn run_check(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut raw_files = Vec::new();
-    for input in &inputs {
-        if let Err(err) = collect_faro_paths(input, &mut raw_files) {
+    let source_files = match collect_workspace_sources(&inputs) {
+        Ok(files) => files,
+        Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
-    }
-    let mut seen = HashSet::new();
-    let mut files = Vec::with_capacity(raw_files.len());
-    for path in raw_files {
-        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen.insert(key) {
-            files.push(path);
-        }
-    }
-    if files.is_empty() {
-        eprintln!("error: no `.faro` files found in specified path(s).");
-        return ExitCode::from(2);
-    }
+    };
 
     let start = Instant::now();
-    let mut source_files: Vec<SourceFile> = Vec::with_capacity(files.len());
-    for path in &files {
-        let content = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: failed to read {}: {e}", path.display());
-                return ExitCode::from(2);
-            }
-        };
-        source_files.push(SourceFile {
-            name: path.to_string_lossy().to_string(),
-            content,
-        });
-    }
-
     let all_diags: Vec<Diagnostic> = if syntax_only {
         let mut diags = Vec::new();
         for sf in &source_files {
@@ -148,7 +151,10 @@ fn run_check(args: &[String]) -> ExitCode {
         };
         println!("{}", report.to_json());
     } else if ok {
-        println!("OK: checked {} file(s) in {elapsed_ms}ms", files.len());
+        println!(
+            "OK: checked {} file(s) in {elapsed_ms}ms",
+            source_files.len()
+        );
     } else {
         for d in &all_diags {
             eprintln!(
@@ -170,6 +176,57 @@ fn run_check(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_audit(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    let mut show_private = false;
+    let mut inputs: Vec<String> = Vec::new();
+    for arg in args {
+        if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--show-private" {
+            show_private = true;
+        } else if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro audit`: {arg}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        } else {
+            inputs.push(arg.clone());
+        }
+    }
+    if inputs.is_empty() {
+        eprintln!("`faro audit` requires at least one file or directory.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+
+    let source_files = match collect_workspace_sources(&inputs) {
+        Ok(files) => files,
+        Err(err) => {
+            eprintln!("error: {err}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
+    };
+
+    let report = audit_workspace(&source_files);
+    if json_mode {
+        println!("{}", report.to_json());
+    } else {
+        let rendered = report.to_text(show_private);
+        if report.ok {
+            print!("{rendered}");
+        } else {
+            eprint!("{rendered}");
+        }
+    }
+
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -179,6 +236,7 @@ fn main() -> ExitCode {
 
     match cmd {
         "check" => run_check(&args[1..]),
+        "audit" => run_audit(&args[1..]),
         "spec" => {
             if args.get(1).map(String::as_str) == Some("--ai") && args.len() == 2 {
                 print!("{AI_PRIMER}");

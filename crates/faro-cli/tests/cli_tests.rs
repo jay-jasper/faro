@@ -447,3 +447,216 @@ pub fn total_neighbor_weight(store: Store<GraphNode>, h: Handle<GraphNode>) -> u
         .unwrap();
     assert!(ms < 50, "expected graph check < 50ms, got {ms}ms");
 }
+
+#[test]
+fn audit_text_on_ledger_contract_shows_contracts_and_omits_impl_body() {
+    let path = repo_root().join("spec/examples/valid/01_ledger_contract.faro");
+    let out = faro_bin()
+        .args(["audit", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("struct Account"), "{stdout}");
+    assert!(stdout.contains("LedgerErr.Frozen"), "{stdout}");
+    assert!(stdout.contains("LedgerErr.Insufficient"), "{stdout}");
+    assert!(stdout.contains("contract"), "{stdout}");
+    assert!(!stdout.contains("Clock.now()"), "{stdout}");
+}
+
+#[test]
+fn audit_json_on_kernel_uart_emits_unsafe_and_hardware_map_summary() {
+    let path = repo_root().join("spec/examples/valid/06_kernel_uart.faro");
+    let out = faro_bin()
+        .args(["audit", "--json", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let trimmed = stdout.trim_end();
+    assert!(
+        trimmed.starts_with(r#"{"ok":true,"elapsed_ms":"#),
+        "{stdout}"
+    );
+    assert!(trimmed.contains(r#""diagnostics":[]"#), "{stdout}");
+    assert!(trimmed.contains(r#""modules":[{"#), "{stdout}");
+    assert!(trimmed.ends_with("]}"), "{stdout}");
+    assert!(trimmed.contains(r#""kind":"hardware_map""#), "{stdout}");
+    assert!(trimmed.contains(r#""kind":"unsafe_block""#), "{stdout}");
+    assert!(trimmed.contains("Hardware.map(0x1000_0000)"), "{stdout}");
+    assert!(trimmed.contains("Ns16550"), "{stdout}");
+}
+
+#[test]
+fn audit_directory_workspace_handles_show_private_and_with_bindings() {
+    let dir = std::env::temp_dir().join(format!("faro_cli_audit_ws_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("a_cap.faro"),
+        r#"pub cap Logger {
+    fn log(inout self, msg: str)
+}
+
+pub struct MemLog {
+    pub count: u64,
+}
+
+impl Logger for MemLog {
+    fn log(inout self, msg: str) {
+        self.count = self.count + 1
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b_service.faro"),
+        r#"fn secret_tick() -> u64 {
+    return Clock.now()
+}
+
+pub fn run_step() -> u64 uses [Clock] {
+    let mut logger = MemLog(count: 0)
+    with { Logger: inout logger } {
+        Logger.log("step")
+    }
+    return secret_tick()
+}
+"#,
+    )
+    .unwrap();
+
+    let default_out = faro_bin()
+        .args(["audit", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let show_private_out = faro_bin()
+        .args(["audit", "--show-private", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let service_file = dir.join("b_service.faro");
+    let overlap_out = faro_bin()
+        .args([
+            "audit",
+            dir.to_str().unwrap(),
+            service_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        default_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    assert_eq!(
+        show_private_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&show_private_out.stderr)
+    );
+    assert_eq!(
+        overlap_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&overlap_out.stderr)
+    );
+
+    let default_text = String::from_utf8(default_out.stdout).unwrap();
+    let expanded_text = String::from_utf8(show_private_out.stdout).unwrap();
+    let overlap_text = String::from_utf8(overlap_out.stdout).unwrap();
+
+    assert_eq!(default_text, overlap_text);
+    assert!(
+        default_text.contains("private fns: 1 (use --show-private to expand)"),
+        "{default_text}"
+    );
+    assert!(!default_text.contains("secret_tick"), "{default_text}");
+    assert!(
+        default_text.contains("cap bindings (with):"),
+        "{default_text}"
+    );
+    assert!(
+        default_text.contains("Logger -> inout MemLog"),
+        "{default_text}"
+    );
+
+    assert!(
+        !expanded_text.contains("use --show-private to expand"),
+        "{expanded_text}"
+    );
+    assert!(expanded_text.contains("fn secret_tick"), "{expanded_text}");
+    assert!(expanded_text.contains("uses [Clock]"), "{expanded_text}");
+    assert!(
+        expanded_text.contains("cap bindings (with):"),
+        "{expanded_text}"
+    );
+}
+
+#[test]
+fn audit_reports_invalid_file_with_exit_1_in_text_and_json() {
+    let tmp = std::env::temp_dir().join(format!("faro_cli_audit_err_{}.faro", std::process::id()));
+    fs::write(&tmp, "pub fn bad() -> u64 { return Clock.now() }\n").unwrap();
+
+    let text_out = faro_bin()
+        .args(["audit", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let json_out = faro_bin()
+        .args(["audit", "--json", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&tmp);
+
+    assert_eq!(text_out.status.code(), Some(1));
+    assert!(text_out.stdout.is_empty());
+    let text_stderr = String::from_utf8(text_out.stderr).unwrap();
+    assert!(text_stderr.contains("E_CAP_MISSING"), "{text_stderr}");
+
+    assert_eq!(json_out.status.code(), Some(1));
+    assert!(json_out.stderr.is_empty());
+    let json_stdout = String::from_utf8(json_out.stdout).unwrap();
+    assert!(json_stdout.contains(r#""ok":false"#), "{json_stdout}");
+    assert!(json_stdout.contains(r#""diagnostics":[{"#), "{json_stdout}");
+    assert!(json_stdout.contains("E_CAP_MISSING"), "{json_stdout}");
+}
+
+#[test]
+fn audit_returns_exit_2_and_usage_on_bad_flags_missing_paths_or_no_paths() {
+    let bogus = faro_bin().args(["audit", "--bogus"]).output().unwrap();
+    assert_eq!(bogus.status.code(), Some(2));
+    assert!(bogus.stdout.is_empty());
+    let bogus_err = String::from_utf8(bogus.stderr).unwrap();
+    assert!(bogus_err.contains("Usage:"), "{bogus_err}");
+    assert!(bogus_err.contains("faro audit"), "{bogus_err}");
+
+    let no_paths = faro_bin().args(["audit"]).output().unwrap();
+    assert_eq!(no_paths.status.code(), Some(2));
+    assert!(no_paths.stdout.is_empty());
+    let no_paths_err = String::from_utf8(no_paths.stderr).unwrap();
+    assert!(no_paths_err.contains("Usage:"), "{no_paths_err}");
+
+    let missing = faro_bin()
+        .args(["audit", "/nonexistent/does_not_exist.faro"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(missing.stdout.is_empty());
+    let missing_err = String::from_utf8(missing.stderr).unwrap();
+    assert!(missing_err.contains("Usage:"), "{missing_err}");
+}
