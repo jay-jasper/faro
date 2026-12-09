@@ -1,4 +1,5 @@
 pub mod ir;
+pub mod lower;
 pub mod value;
 
 pub use ir::{
@@ -7,6 +8,7 @@ pub use ir::{
     MirStaticDef, MirStaticInit, MirStmt, MirStructDef, Operand, Place, Projection, Rvalue,
     Terminator,
 };
+pub use lower::lower_workspace;
 pub use value::{
     ContractMode, EvalOutcome, PlaceRef, RuntimeProj, StoreSlot, Trap, TrapKind, Value, ViewNode,
 };

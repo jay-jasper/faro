@@ -1,0 +1,4763 @@
+use crate::ir::{
+    BlockId, ContractKind, LocalId, MatchTestKind, MirArg, MirCallee, MirConst, MirContractClause,
+    MirFn, MirFnId, MirOldCapture, MirParam, MirProgram, MirStaticDef, MirStmt, MirStructDef,
+    Operand, Place, Projection, Rvalue, Terminator,
+};
+use faro_check::CheckedWorkspace;
+use faro_diag::Span;
+use faro_syntax::ast::{
+    ArmBody, BinaryOp, Block, CallArg, Contract, ContractClause, Expr, ExprKind, FnDecl,
+    GenericParam, Item, ItemKind, LoopClause, MatchArm, ParamMode, Pattern, PatternKind, RetType,
+    Stmt, StmtKind, StructMember, StructMod, TypeExpr, UnaryOp,
+};
+use faro_types::symbols::{type_head_name, FnInfo, ParamInfo, SymbolTable};
+use faro_types::ty::{PrimTy, Ty, ValueForm};
+use faro_types::value_form::classify_ty;
+use faro_types::TypeCheckOutput;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Lowers a validated [`CheckedWorkspace`] into an executable [`MirProgram`].
+pub fn lower_workspace(checked: &CheckedWorkspace) -> Result<MirProgram, String> {
+    if !checked.diagnostics.is_empty() {
+        return Err(format!(
+            "cannot lower workspace with {} diagnostic(s)",
+            checked.diagnostics.len()
+        ));
+    }
+    let Some(typed) = checked.typed.as_ref() else {
+        return Err("cannot lower workspace without type-check output".to_string());
+    };
+
+    let mut lowerer = Lowerer::new(typed);
+    lowerer.register_workspace(&checked.parsed)?;
+    lowerer.lower_workspace_bodies()?;
+    Ok(lowerer.program)
+}
+
+#[derive(Debug, Clone)]
+struct PendingFn {
+    fn_id: MirFnId,
+    module_id: String,
+    inline_mod: Option<String>,
+    decl: FnDecl,
+}
+
+#[derive(Debug, Clone)]
+struct PendingStructInvariant {
+    struct_name: String,
+    module_id: String,
+    expr: Expr,
+    index: usize,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct PendingInit {
+    fn_id: MirFnId,
+    module_id: String,
+    expr: Expr,
+    expected_ty: Ty,
+}
+
+struct Lowerer<'a> {
+    typed: &'a TypeCheckOutput,
+    program: MirProgram,
+    top_fns: HashMap<(String, String), MirFnId>,
+    pub_fns: HashMap<String, MirFnId>,
+    inherent_methods: HashMap<(String, String), MirFnId>,
+    trait_methods: HashMap<(String, String, String), MirFnId>,
+    any_methods: HashMap<(String, String), MirFnId>,
+    mod_fns: HashMap<(String, String), MirFnId>,
+    pending_fns: Vec<PendingFn>,
+    pending_invariants: Vec<PendingStructInvariant>,
+    pending_inits: Vec<PendingInit>,
+    closure_counter: usize,
+}
+
+impl<'a> Lowerer<'a> {
+    fn new(typed: &'a TypeCheckOutput) -> Self {
+        Self {
+            typed,
+            program: MirProgram::new(),
+            top_fns: HashMap::new(),
+            pub_fns: HashMap::new(),
+            inherent_methods: HashMap::new(),
+            trait_methods: HashMap::new(),
+            any_methods: HashMap::new(),
+            mod_fns: HashMap::new(),
+            pending_fns: Vec::new(),
+            pending_invariants: Vec::new(),
+            pending_inits: Vec::new(),
+            closure_counter: 0,
+        }
+    }
+
+    fn symbols(&self) -> &SymbolTable {
+        &self.typed.symbols
+    }
+
+    fn is_unique_ty(&self, ty: &Ty) -> bool {
+        classify_ty(ty, self.symbols()).form == ValueForm::Unique
+    }
+
+    fn lookup_workspace_fn(&self, module_id: &str, name: &str) -> Option<MirFnId> {
+        self.top_fns
+            .get(&(module_id.to_string(), name.to_string()))
+            .copied()
+            .or_else(|| self.pub_fns.get(name).copied())
+    }
+
+    fn lookup_workspace_method(&self, owner: &str, method: &str) -> Option<MirFnId> {
+        self.inherent_methods
+            .get(&(owner.to_string(), method.to_string()))
+            .copied()
+            .or_else(|| {
+                self.any_methods
+                    .get(&(owner.to_string(), method.to_string()))
+                    .copied()
+            })
+    }
+
+    fn register_workspace(
+        &mut self,
+        files: &[(String, faro_syntax::ast::File)],
+    ) -> Result<(), String> {
+        let mut pending_discards: Vec<(String, MirFnId)> = Vec::new();
+        for (module_id, file) in files {
+            for item in &file.items {
+                self.register_item(module_id, None, item, &mut pending_discards)?;
+            }
+        }
+        for (owner, fn_id) in pending_discards {
+            if let Some(sdef) = self.program.structs.get_mut(&owner) {
+                sdef.discard_fn = Some(fn_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn register_item(
+        &mut self,
+        module_id: &str,
+        inline_mod: Option<&str>,
+        item: &Item,
+        pending_discards: &mut Vec<(String, MirFnId)>,
+    ) -> Result<(), String> {
+        match &item.kind {
+            ItemKind::Struct(s) => {
+                let sinfo = self
+                    .symbols()
+                    .structs
+                    .get(&s.name)
+                    .ok_or_else(|| format!("missing StructInfo for `{}`", s.name))?;
+                let fields = sinfo
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), default_ty(&f.ty)))
+                    .collect();
+                self.program.structs.insert(
+                    s.name.clone(),
+                    MirStructDef {
+                        name: s.name.clone(),
+                        module_id: module_id.to_string(),
+                        fields,
+                        is_unique: s.modifier == StructMod::Unique,
+                        is_repr_c: sinfo.is_repr_c,
+                        invariants: Vec::new(),
+                        discard_fn: None,
+                    },
+                );
+                let mut inv_idx = 0usize;
+                for member in &s.members {
+                    if let StructMember::Invariant(expr, span) = member {
+                        self.pending_invariants.push(PendingStructInvariant {
+                            struct_name: s.name.clone(),
+                            module_id: module_id.to_string(),
+                            expr: expr.clone(),
+                            index: inv_idx,
+                            span: span.clone(),
+                        });
+                        inv_idx += 1;
+                    }
+                }
+            }
+            ItemKind::Enum(e) => {
+                let variants = e.variants.iter().map(|v| v.name.clone()).collect();
+                self.program.enums.insert(e.name.clone(), variants);
+            }
+            ItemKind::Const(c) => {
+                let ty = self
+                    .symbols()
+                    .consts
+                    .get(&c.name)
+                    .map(|ci| default_ty(&ci.ty))
+                    .unwrap_or(Ty::Error);
+                let init_fn = MirFn::new(
+                    format!("__const_{}", c.name),
+                    module_id,
+                    ty.clone(),
+                    c.span.clone(),
+                );
+                let fn_id = self.program.alloc_fn(init_fn);
+                self.program.consts.insert(c.name.clone(), fn_id);
+                self.pending_inits.push(PendingInit {
+                    fn_id,
+                    module_id: module_id.to_string(),
+                    expr: c.value.clone(),
+                    expected_ty: ty,
+                });
+            }
+            ItemKind::Static(s) => {
+                let ty = self
+                    .symbols()
+                    .statics
+                    .get(&s.name)
+                    .map(|si| default_ty(&si.ty))
+                    .unwrap_or(Ty::Error);
+                let init_fn = MirFn::new(
+                    format!("__static_{}", s.name),
+                    module_id,
+                    ty.clone(),
+                    s.span.clone(),
+                );
+                let fn_id = self.program.alloc_fn(init_fn);
+                self.program.statics.push(MirStaticDef {
+                    name: s.name.clone(),
+                    is_mut: s.is_mut,
+                    ty: ty.clone(),
+                    init_fn: fn_id,
+                });
+                self.pending_inits.push(PendingInit {
+                    fn_id,
+                    module_id: module_id.to_string(),
+                    expr: s.value.clone(),
+                    expected_ty: ty,
+                });
+            }
+            ItemKind::Fn(f) => {
+                let is_test = item.attrs.iter().any(|a| a.name == "test");
+                let finfo = if let Some(mname) = inline_mod {
+                    self.symbols()
+                        .mod_fns
+                        .get(&(mname.to_string(), f.sig.name.clone()))
+                        .cloned()
+                } else {
+                    self.symbols().lookup_fn(module_id, &f.sig.name).cloned()
+                }
+                .ok_or_else(|| format!("missing FnInfo for `{}`", f.sig.name))?;
+
+                let func = self.build_mir_fn_shell(
+                    &finfo,
+                    module_id,
+                    None,
+                    None,
+                    item.is_pub,
+                    is_test,
+                    &f.span,
+                );
+                let fn_id = self.program.alloc_fn(func);
+                if let Some(mname) = inline_mod {
+                    self.mod_fns
+                        .insert((mname.to_string(), f.sig.name.clone()), fn_id);
+                    self.program
+                        .fn_by_key
+                        .insert((mname.to_string(), f.sig.name.clone()), fn_id);
+                    self.program
+                        .fn_by_key
+                        .insert((module_id.to_string(), f.sig.name.clone()), fn_id);
+                } else {
+                    self.top_fns
+                        .insert((module_id.to_string(), f.sig.name.clone()), fn_id);
+                    self.program
+                        .fn_by_key
+                        .insert((module_id.to_string(), f.sig.name.clone()), fn_id);
+                    if item.is_pub {
+                        self.pub_fns.insert(f.sig.name.clone(), fn_id);
+                        self.program
+                            .pub_fn_by_name
+                            .insert(f.sig.name.clone(), fn_id);
+                    }
+                    if f.sig.name == "main" {
+                        self.program.entry_main = Some(fn_id);
+                    }
+                }
+                self.pending_fns.push(PendingFn {
+                    fn_id,
+                    module_id: module_id.to_string(),
+                    inline_mod: inline_mod.map(str::to_string),
+                    decl: f.clone(),
+                });
+            }
+            ItemKind::Impl(imp) => {
+                let impl_tps: Vec<String> = imp
+                    .generics
+                    .iter()
+                    .filter_map(|g| match g {
+                        GenericParam::Type { name, .. } => Some(name.clone()),
+                        GenericParam::Cap { .. } => None,
+                    })
+                    .collect();
+                let self_ty_ast = imp.for_type.as_ref().unwrap_or(&imp.target_or_trait);
+                let mut tmp_diags = Vec::new();
+                let self_ty =
+                    self.symbols()
+                        .resolve_type_expr(self_ty_ast, &impl_tps, &mut tmp_diags);
+                let owner = type_head_name(&self_ty).unwrap_or_else(|| self_ty.display());
+                let trait_name = imp.for_type.as_ref().map(|_| match &imp.target_or_trait {
+                    TypeExpr::Named { path, .. } => path.segments.join("."),
+                    other => format!("{other:?}"),
+                });
+
+                for m in &imp.methods {
+                    let minfo = self
+                        .symbols()
+                        .lookup_impl_method(trait_name.as_deref(), &owner, &m.func.sig.name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("missing ImplMethod FnInfo `{}.{}`", owner, m.func.sig.name)
+                        })?;
+                    let func = self.build_mir_fn_shell(
+                        &minfo,
+                        module_id,
+                        Some(owner.clone()),
+                        trait_name.clone(),
+                        m.is_pub,
+                        false,
+                        &m.func.span,
+                    );
+                    let fn_id = self.program.alloc_fn(func);
+                    if let Some(ref tname) = trait_name {
+                        self.trait_methods.insert(
+                            (tname.clone(), owner.clone(), m.func.sig.name.clone()),
+                            fn_id,
+                        );
+                        self.program.fn_by_key.insert(
+                            (
+                                MirProgram::trait_impl_scope(tname, &owner),
+                                m.func.sig.name.clone(),
+                            ),
+                            fn_id,
+                        );
+                        if self.symbols().caps.contains_key(tname) {
+                            self.program
+                                .cap_impls
+                                .entry((tname.clone(), owner.clone()))
+                                .or_default()
+                                .insert(m.func.sig.name.clone(), fn_id);
+                        }
+                        self.any_methods
+                            .entry((owner.clone(), m.func.sig.name.clone()))
+                            .or_insert(fn_id);
+                        self.program
+                            .fn_by_key
+                            .entry((owner.clone(), m.func.sig.name.clone()))
+                            .or_insert(fn_id);
+                    } else {
+                        self.inherent_methods
+                            .insert((owner.clone(), m.func.sig.name.clone()), fn_id);
+                        self.any_methods
+                            .insert((owner.clone(), m.func.sig.name.clone()), fn_id);
+                        self.program
+                            .fn_by_key
+                            .insert((owner.clone(), m.func.sig.name.clone()), fn_id);
+                    }
+                    if m.func.sig.name == "discard" {
+                        pending_discards.push((owner.clone(), fn_id));
+                    }
+                    self.pending_fns.push(PendingFn {
+                        fn_id,
+                        module_id: module_id.to_string(),
+                        inline_mod: inline_mod.map(str::to_string),
+                        decl: m.func.clone(),
+                    });
+                }
+            }
+            ItemKind::Mod(m) => {
+                if let Some(items) = &m.items {
+                    let mod_id = format!("{module_id}::{}", m.name);
+                    for sub in items {
+                        self.register_item(&mod_id, Some(&m.name), sub, pending_discards)?;
+                    }
+                }
+            }
+            ItemKind::Trait(_)
+            | ItemKind::Cap(_)
+            | ItemKind::TypeAlias(_)
+            | ItemKind::Extern(_)
+            | ItemKind::Use(_)
+            | ItemKind::Comptime(_) => {}
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_mir_fn_shell(
+        &self,
+        info: &FnInfo,
+        module_id: &str,
+        owner: Option<String>,
+        impl_trait: Option<String>,
+        is_pub: bool,
+        is_test: bool,
+        span: &Span,
+    ) -> MirFn {
+        let mut func = MirFn::new(
+            info.name.clone(),
+            module_id,
+            default_ty(&info.ret.ty),
+            span.clone(),
+        );
+        func.owner = owner;
+        func.impl_trait = impl_trait;
+        func.is_pub = is_pub;
+        func.is_test = is_test;
+        func.is_fallible = !info.ret.errors.is_empty();
+        let is_discard_fn = func.owner.is_some() && info.name == "discard";
+
+        for p in &info.params {
+            let pname = p.name.clone().unwrap_or_else(|| "self".to_string());
+            let pty = default_ty(&p.ty);
+            let is_mut = p.mode == ParamMode::Inout;
+            let is_unique = p.mode == ParamMode::Take
+                && self.is_unique_ty(&pty)
+                && !(is_discard_fn && p.is_self);
+            let local = func.alloc_local(Some(pname.clone()), pty.clone(), is_mut, is_unique);
+            func.params.push(MirParam {
+                local,
+                name: pname,
+                mode: p.mode,
+                ty: pty,
+            });
+        }
+        func
+    }
+
+    fn lower_workspace_bodies(&mut self) -> Result<(), String> {
+        let invariants = std::mem::take(&mut self.pending_invariants);
+        for inv in invariants {
+            self.lower_struct_invariant(inv)?;
+        }
+
+        let inits = std::mem::take(&mut self.pending_inits);
+        for init in inits {
+            self.lower_init_expr(init)?;
+        }
+
+        let fns = std::mem::take(&mut self.pending_fns);
+        for pfn in fns {
+            self.lower_pending_fn(pfn)?;
+        }
+        Ok(())
+    }
+
+    fn lower_struct_invariant(&mut self, inv: PendingStructInvariant) -> Result<(), String> {
+        let Some(sdef) = self.program.structs.get(&inv.struct_name).cloned() else {
+            return Err(format!(
+                "missing struct `{}` for invariant",
+                inv.struct_name
+            ));
+        };
+        let self_ty = Ty::Named {
+            name: inv.struct_name.clone(),
+            args: vec![],
+        };
+        let mut func = MirFn::new(
+            format!("{}::invariant#{}", inv.struct_name, inv.index),
+            &inv.module_id,
+            Ty::Prim(PrimTy::Bool),
+            inv.span.clone(),
+        );
+        func.owner = Some(inv.struct_name.clone());
+        let self_local = func.alloc_local(Some("self".into()), self_ty.clone(), false, false);
+        func.params.push(MirParam {
+            local: self_local,
+            name: "self".into(),
+            mode: ParamMode::Borrow,
+            ty: self_ty,
+        });
+
+        let field_names: HashSet<String> = sdef.fields.iter().map(|(n, _)| n.clone()).collect();
+        let fn_name = func.name.clone();
+        let mut fl = FnLowerer::new(self, func, inv.module_id, None, fn_name);
+        fl.struct_invariant_fields = Some((self_local, field_names));
+        fl.seed_params_scope();
+        let val = fl.lower_expr(&inv.expr, Some(&Ty::Prim(PrimTy::Bool)))?;
+        if let Some(bb) = fl.cur_bb {
+            let ret_val = val.unwrap_or(Operand::Const(MirConst::Bool(true)));
+            fl.func.set_terminator(bb, Terminator::Return(ret_val));
+        }
+        let finished = fl.func;
+        let eval_fn = self.program.alloc_fn(finished);
+        if let Some(sd) = self.program.structs.get_mut(&inv.struct_name) {
+            sd.invariants.push(MirContractClause {
+                kind: ContractKind::LoopInvariant,
+                index: inv.index,
+                label: expr_label(&inv.expr),
+                eval_fn,
+                span: inv.span,
+            });
+        }
+        Ok(())
+    }
+
+    fn lower_init_expr(&mut self, init: PendingInit) -> Result<(), String> {
+        let func = self.program.fns[init.fn_id.0].clone();
+        let fn_name = func.name.clone();
+        let mut fl = FnLowerer::new(self, func, init.module_id, None, fn_name);
+        fl.scopes.push(LexScope::default());
+        let val = fl.lower_expr(&init.expr, Some(&init.expected_ty))?;
+        if let Some(bb) = fl.cur_bb {
+            let ret_val = val.unwrap_or(Operand::Const(MirConst::Unit));
+            fl.func.set_terminator(bb, Terminator::Return(ret_val));
+        }
+        let finished = fl.func;
+        self.program.fns[init.fn_id.0] = finished;
+        Ok(())
+    }
+
+    fn lower_pending_fn(&mut self, pfn: PendingFn) -> Result<(), String> {
+        let mut func = self.program.fns[pfn.fn_id.0].clone();
+        let base_name = if let Some(ref owner) = func.owner {
+            format!("{owner}.{}", func.name)
+        } else {
+            func.name.clone()
+        };
+
+        if let Some(ref contract) = pfn.decl.contract {
+            let lowered = self.lower_contract(
+                contract,
+                &base_name,
+                &pfn.module_id,
+                pfn.inline_mod.as_deref(),
+                &func.params,
+                &func.ret_ty,
+                &pfn.decl.sig.ret,
+            )?;
+            func.requires = lowered.requires;
+            func.ensures = lowered.ensures;
+            func.onfails = lowered.onfails;
+            func.old_captures = lowered.old_captures;
+        }
+
+        let mut fl = FnLowerer::new(
+            self,
+            func,
+            pfn.module_id.clone(),
+            pfn.inline_mod.clone(),
+            base_name,
+        );
+        fl.compute_exit_invariant_checks();
+        fl.seed_params_scope();
+
+        let is_value_body =
+            fl.func.ret_ty != Ty::Prim(PrimTy::Unit) && fl.func.ret_ty != Ty::Prim(PrimTy::Never);
+        let body_val = fl.lower_block(&pfn.decl.body, is_value_body)?;
+        if let Some(bb) = fl.cur_bb {
+            if fl.func.ret_ty == Ty::Prim(PrimTy::Never) {
+                fl.func.set_terminator(bb, Terminator::Unreachable);
+            } else {
+                let ret_op = if fl.func.ret_ty == Ty::Prim(PrimTy::Unit) {
+                    Operand::Const(MirConst::Unit)
+                } else {
+                    body_val.unwrap_or(Operand::Const(MirConst::Unit))
+                };
+                fl.emit_exit_invariant_checks(&ret_op, &pfn.decl.body.span);
+                if let Some(bb_after) = fl.cur_bb {
+                    fl.func.set_terminator(bb_after, Terminator::Return(ret_op));
+                }
+            }
+        }
+        let finished = fl.func;
+        self.program.fns[pfn.fn_id.0] = finished;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_contract(
+        &mut self,
+        contract: &Contract,
+        base_name: &str,
+        module_id: &str,
+        inline_mod: Option<&str>,
+        enclosing_params: &[MirParam],
+        enclosing_ret_ty: &Ty,
+        ast_ret: &Option<RetType>,
+    ) -> Result<LoweredContract, String> {
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        let mut onfails = Vec::new();
+        let mut old_bag = OldCaptureBag {
+            enclosing_params: enclosing_params.to_vec(),
+            base_name: base_name.to_string(),
+            module_id: module_id.to_string(),
+            inline_mod: inline_mod.map(str::to_string),
+            captures: Vec::new(),
+            map: HashMap::new(),
+        };
+
+        let err_ty = resolve_contract_err_ty(self.symbols(), ast_ret);
+
+        for clause in &contract.clauses {
+            match clause {
+                ContractClause::Require(expr, span) => {
+                    let idx = requires.len();
+                    let (eval_fn, _) = self.lower_contract_clause_fn(
+                        ContractKind::Require,
+                        idx,
+                        base_name,
+                        module_id,
+                        inline_mod,
+                        enclosing_params,
+                        None,
+                        expr,
+                        span,
+                        None,
+                    )?;
+                    requires.push(MirContractClause {
+                        kind: ContractKind::Require,
+                        index: idx,
+                        label: expr_label(expr),
+                        eval_fn,
+                        span: span.clone(),
+                    });
+                }
+                ContractClause::Ensure(expr, span) => {
+                    let idx = ensures.len();
+                    let (eval_fn, returned_bag) = self.lower_contract_clause_fn(
+                        ContractKind::Ensure,
+                        idx,
+                        base_name,
+                        module_id,
+                        inline_mod,
+                        enclosing_params,
+                        Some(("result", enclosing_ret_ty.clone())),
+                        expr,
+                        span,
+                        Some(old_bag),
+                    )?;
+                    old_bag = returned_bag.expect("old_bag returned");
+                    ensures.push(MirContractClause {
+                        kind: ContractKind::Ensure,
+                        index: idx,
+                        label: expr_label(expr),
+                        eval_fn,
+                        span: span.clone(),
+                    });
+                }
+                ContractClause::Onfail(expr, span) => {
+                    let idx = onfails.len();
+                    let (eval_fn, returned_bag) = self.lower_contract_clause_fn(
+                        ContractKind::Onfail,
+                        idx,
+                        base_name,
+                        module_id,
+                        inline_mod,
+                        enclosing_params,
+                        Some(("err", err_ty.clone())),
+                        expr,
+                        span,
+                        Some(old_bag),
+                    )?;
+                    old_bag = returned_bag.expect("old_bag returned");
+                    onfails.push(MirContractClause {
+                        kind: ContractKind::Onfail,
+                        index: idx,
+                        label: expr_label(expr),
+                        eval_fn,
+                        span: span.clone(),
+                    });
+                }
+            }
+        }
+
+        Ok(LoweredContract {
+            requires,
+            ensures,
+            onfails,
+            old_captures: old_bag.captures,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_contract_clause_fn(
+        &mut self,
+        kind: ContractKind,
+        index: usize,
+        base_name: &str,
+        module_id: &str,
+        inline_mod: Option<&str>,
+        enclosing_params: &[MirParam],
+        extra_param: Option<(&str, Ty)>,
+        expr: &Expr,
+        span: &Span,
+        old_bag: Option<OldCaptureBag>,
+    ) -> Result<(MirFnId, Option<OldCaptureBag>), String> {
+        let fn_name = format!("{base_name}::{}#{index}", kind.as_str());
+        let mut func = MirFn::new(
+            fn_name.clone(),
+            module_id,
+            Ty::Prim(PrimTy::Bool),
+            span.clone(),
+        );
+        for p in enclosing_params {
+            let local = func.alloc_local(Some(p.name.clone()), p.ty.clone(), false, false);
+            func.params.push(MirParam {
+                local,
+                name: p.name.clone(),
+                mode: ParamMode::Borrow,
+                ty: p.ty.clone(),
+            });
+        }
+        if let Some((ename, ety)) = extra_param {
+            let local = func.alloc_local(Some(ename.to_string()), ety.clone(), false, false);
+            func.params.push(MirParam {
+                local,
+                name: ename.to_string(),
+                mode: ParamMode::Borrow,
+                ty: ety,
+            });
+        }
+
+        let mut fl = FnLowerer::new(
+            self,
+            func,
+            module_id.to_string(),
+            inline_mod.map(str::to_string),
+            fn_name,
+        );
+        fl.old_bag = old_bag;
+        fl.seed_params_scope();
+        let val = fl.lower_expr(expr, Some(&Ty::Prim(PrimTy::Bool)))?;
+        if let Some(bb) = fl.cur_bb {
+            let ret_op = val.unwrap_or(Operand::Const(MirConst::Bool(true)));
+            fl.func.set_terminator(bb, Terminator::Return(ret_op));
+        }
+        let returned_bag = fl.old_bag.take();
+        let finished = fl.func;
+        let id = self.program.alloc_fn(finished);
+        Ok((id, returned_bag))
+    }
+}
+
+struct LoweredContract {
+    requires: Vec<MirContractClause>,
+    ensures: Vec<MirContractClause>,
+    onfails: Vec<MirContractClause>,
+    old_captures: Vec<MirOldCapture>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LexScope {
+    bindings: HashMap<String, LocalId>,
+    live_uniques: Vec<LocalId>,
+    cap_depth: usize,
+}
+
+#[derive(Debug, Clone)]
+struct LoopTarget {
+    break_bb: BlockId,
+    continue_bb: BlockId,
+    scope_depth: usize,
+}
+
+#[derive(Debug, Clone)]
+struct OldCaptureBag {
+    enclosing_params: Vec<MirParam>,
+    base_name: String,
+    module_id: String,
+    inline_mod: Option<String>,
+    captures: Vec<MirOldCapture>,
+    map: HashMap<String, String>,
+}
+
+struct FnLowerer<'a, 'b> {
+    lowerer: &'a mut Lowerer<'b>,
+    func: MirFn,
+    cur_bb: Option<BlockId>,
+    current_module: String,
+    inline_mod: Option<String>,
+    fn_label: String,
+    scopes: Vec<LexScope>,
+    auto_deref_locals: HashSet<LocalId>,
+    loop_stack: Vec<LoopTarget>,
+    struct_invariant_fields: Option<(LocalId, HashSet<String>)>,
+    old_bag: Option<OldCaptureBag>,
+    inout_invariant_params: Vec<(LocalId, String)>,
+    ret_invariant_struct: Option<String>,
+}
+
+impl<'a, 'b> FnLowerer<'a, 'b> {
+    fn new(
+        lowerer: &'a mut Lowerer<'b>,
+        func: MirFn,
+        current_module: String,
+        inline_mod: Option<String>,
+        fn_label: String,
+    ) -> Self {
+        let entry = func.entry_block();
+        Self {
+            lowerer,
+            func,
+            cur_bb: Some(entry),
+            current_module,
+            inline_mod,
+            fn_label,
+            scopes: Vec::new(),
+            auto_deref_locals: HashSet::new(),
+            loop_stack: Vec::new(),
+            struct_invariant_fields: None,
+            old_bag: None,
+            inout_invariant_params: Vec::new(),
+            ret_invariant_struct: None,
+        }
+    }
+
+    fn compute_exit_invariant_checks(&mut self) {
+        let cur_mod = self.current_module.clone();
+        for p in &self.func.params {
+            if p.mode == ParamMode::Inout {
+                if let Some(sname) = type_head_name(&p.ty) {
+                    if let Some(sd) = self.lowerer.program.structs.get(&sname) {
+                        if sd.module_id == cur_mod && !sd.invariants.is_empty() {
+                            self.inout_invariant_params.push((p.local, sname));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sname) = type_head_name(&self.func.ret_ty) {
+            if let Some(sd) = self.lowerer.program.structs.get(&sname) {
+                if sd.module_id == cur_mod && !sd.invariants.is_empty() {
+                    self.ret_invariant_struct = Some(sname);
+                }
+            }
+        }
+    }
+
+    fn emit_exit_invariant_checks(&mut self, ret_op: &Operand, span: &Span) {
+        let checks = self.inout_invariant_params.clone();
+        for (local, sname) in checks {
+            self.push_stmt(MirStmt::InvariantCheck {
+                type_name: sname,
+                value: Operand::Copy(Place::local(local)),
+                span: span.clone(),
+            });
+        }
+        if let Some(ref sname) = self.ret_invariant_struct.clone() {
+            if matches!(ret_op, Operand::Copy(_) | Operand::Move(_)) {
+                let copy_op = match ret_op {
+                    Operand::Copy(p) | Operand::Move(p) => Operand::Copy(p.clone()),
+                    Operand::Const(c) => Operand::Const(c.clone()),
+                };
+                self.push_stmt(MirStmt::InvariantCheck {
+                    type_name: sname.clone(),
+                    value: copy_op,
+                    span: span.clone(),
+                });
+            }
+        }
+    }
+
+    fn seed_params_scope(&mut self) {
+        let mut scope = LexScope::default();
+        for p in &self.func.params {
+            scope.bindings.insert(p.name.clone(), p.local);
+            if self.func.locals[p.local.0].is_unique {
+                scope.live_uniques.push(p.local);
+            }
+        }
+        self.scopes.push(scope);
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(LexScope::default());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn push_stmt(&mut self, stmt: MirStmt) {
+        if let Some(bb) = self.cur_bb {
+            self.func.push_stmt(bb, stmt);
+        }
+    }
+
+    fn set_terminator(&mut self, term: Terminator) {
+        if let Some(bb) = self.cur_bb.take() {
+            self.func.set_terminator(bb, term);
+        }
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(&id) = scope.bindings.get(name) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn bind_local(&mut self, name: String, local: LocalId) {
+        let is_unique = self.func.locals[local.0].is_unique;
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.bindings.insert(name, local);
+            if is_unique {
+                scope.live_uniques.push(local);
+            }
+        }
+    }
+
+    fn local_place(&self, local: LocalId) -> Place {
+        if self.auto_deref_locals.contains(&local) {
+            Place::local(local).with_projection(Projection::Deref)
+        } else {
+            Place::local(local)
+        }
+    }
+
+    fn mark_consumed(&mut self, local: LocalId) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(pos) = scope.live_uniques.iter().rposition(|&id| id == local) {
+                scope.live_uniques.remove(pos);
+                return;
+            }
+        }
+    }
+
+    fn mark_live(&mut self, local: LocalId) {
+        if !self.func.locals[local.0].is_unique {
+            return;
+        }
+        for scope in self.scopes.iter_mut().rev() {
+            if scope.bindings.values().any(|&id| id == local) {
+                if !scope.live_uniques.contains(&local) {
+                    scope.live_uniques.push(local);
+                }
+                return;
+            }
+        }
+    }
+
+    fn operand_for_place(&mut self, place: Place, moving: bool) -> Operand {
+        let is_unique = self.func.locals[place.local.0].is_unique;
+        if moving && is_unique && place.projections.is_empty() {
+            self.mark_consumed(place.local);
+            Operand::Move(place)
+        } else {
+            Operand::Copy(place)
+        }
+    }
+
+    fn snapshot_live_uniques(&self) -> Vec<Vec<LocalId>> {
+        self.scopes.iter().map(|s| s.live_uniques.clone()).collect()
+    }
+
+    fn restore_live_uniques(&mut self, snap: &[Vec<LocalId>]) {
+        for (scope, saved) in self.scopes.iter_mut().zip(snap.iter()) {
+            scope.live_uniques = saved.clone();
+        }
+    }
+
+    fn intersect_live_uniques(&mut self, base_len: usize, branches: &[Vec<Vec<LocalId>>]) {
+        if branches.is_empty() {
+            return;
+        }
+        for i in 0..base_len.min(self.scopes.len()) {
+            let mut merged = branches[0][i].clone();
+            merged.retain(|id| branches[1..].iter().all(|b| b[i].contains(id)));
+            self.scopes[i].live_uniques = merged;
+        }
+    }
+
+    /// Emits `PopCap` for scopes down to `target_depth` (used on `break`, `continue`, `return`).
+    fn emit_pop_caps_to(&mut self, target_depth: usize) {
+        let pops: usize = self.scopes[target_depth..]
+            .iter()
+            .rev()
+            .map(|s| s.cap_depth)
+            .sum();
+        for _ in 0..pops {
+            self.push_stmt(MirStmt::PopCap);
+        }
+    }
+
+    /// Emits `DiscardUnique` (innermost-to-outermost, reverse declaration order) interleaved
+    /// with `PopCap` for each scope so `discard()` runs under any `with` capabilities in scope.
+    fn emit_fail_cleanup(&mut self, span: &Span) {
+        let mut stmts = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            for &local in scope.live_uniques.iter().rev() {
+                stmts.push(MirStmt::DiscardUnique {
+                    local,
+                    span: span.clone(),
+                });
+            }
+            for _ in 0..scope.cap_depth {
+                stmts.push(MirStmt::PopCap);
+            }
+        }
+        for stmt in stmts {
+            self.push_stmt(stmt);
+        }
+    }
+
+    fn raw_expr_ty(&self, expr: &Expr) -> Option<Ty> {
+        self.lowerer
+            .typed
+            .expr_types
+            .get(&(expr.span.file.clone(), expr.span.start, expr.span.end))
+            .cloned()
+    }
+
+    fn expr_ty(&self, expr: &Expr) -> Ty {
+        let mut cur = expr;
+        loop {
+            if let Some(t) = self.raw_expr_ty(cur) {
+                return default_ty(&t);
+            }
+            if let ExprKind::Tuple(elems) = &cur.kind {
+                if elems.len() == 1 {
+                    cur = &elems[0];
+                    continue;
+                }
+            }
+            return Ty::Error;
+        }
+    }
+
+    fn expr_has_errors(&self, expr: &Expr) -> bool {
+        let mut cur = expr;
+        loop {
+            if self
+                .lowerer
+                .typed
+                .expr_errors
+                .get(&(cur.span.file.clone(), cur.span.start, cur.span.end))
+                .is_some_and(|e| !e.is_empty())
+            {
+                return true;
+            }
+            if let ExprKind::Tuple(elems) = &cur.kind {
+                if elems.len() == 1 {
+                    cur = &elems[0];
+                    continue;
+                }
+            }
+            return false;
+        }
+    }
+
+    fn alloc_temp(&mut self, ty: Ty) -> Place {
+        let ty = default_ty(&ty);
+        let is_unique = self.lowerer.is_unique_ty(&ty);
+        let id = self.func.alloc_local(None, ty, true, is_unique);
+        if is_unique {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.live_uniques.push(id);
+            }
+        }
+        Place::local(id)
+    }
+
+    fn materialize_rvalue(&mut self, rvalue: Rvalue, ty: Ty) -> Operand {
+        let dst = self.alloc_temp(ty);
+        self.push_stmt(MirStmt::Assign(dst.clone(), rvalue));
+        self.operand_for_place(dst, true)
+    }
+
+    fn lower_block(
+        &mut self,
+        block: &Block,
+        is_value_expr: bool,
+    ) -> Result<Option<Operand>, String> {
+        self.push_scope();
+        let len = block.stmts.len();
+        let mut tail_val = None;
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            if self.cur_bb.is_none() {
+                break;
+            }
+            let is_last = idx + 1 == len;
+            let val = self.lower_stmt(stmt, is_last && is_value_expr)?;
+            if is_last && is_value_expr {
+                tail_val = val;
+            }
+        }
+        self.pop_scope();
+        if self.cur_bb.is_none() {
+            return Ok(None);
+        }
+        Ok(if is_value_expr {
+            Some(tail_val.unwrap_or(Operand::Const(MirConst::Unit)))
+        } else {
+            None
+        })
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt, is_tail_value: bool) -> Result<Option<Operand>, String> {
+        match &stmt.kind {
+            StmtKind::Let {
+                is_mut,
+                pattern,
+                ty,
+                value,
+            } => {
+                let annot_ty = ty.as_ref().map(|te| {
+                    let mut tmp = Vec::new();
+                    default_ty(&self.lowerer.symbols().resolve_type_expr(te, &[], &mut tmp))
+                });
+                let val_ty = annot_ty.clone().unwrap_or_else(|| self.expr_ty(value));
+                let val_op = self.lower_expr(value, annot_ty.as_ref())?;
+                if self.cur_bb.is_none() {
+                    return Ok(None);
+                }
+                let op = val_op.unwrap_or(Operand::Const(MirConst::Unit));
+                self.bind_let_pattern(pattern, op, &val_ty, *is_mut)?;
+                Ok(None)
+            }
+            StmtKind::Return(opt_expr) => {
+                let ret_ty = self.func.ret_ty.clone();
+                let val = match opt_expr {
+                    Some(e) => {
+                        let v = self.lower_expr(e, Some(&ret_ty))?;
+                        if self.cur_bb.is_none() {
+                            return Ok(None);
+                        }
+                        v.unwrap_or(Operand::Const(MirConst::Unit))
+                    }
+                    None => Operand::Const(MirConst::Unit),
+                };
+                // Save return value in a temp if needed so PopCap/InvariantCheck run safely before Return.
+                let ret_op = match val {
+                    Operand::Const(_) => val,
+                    other => {
+                        let tmp = self.alloc_temp(ret_ty);
+                        self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(other)));
+                        self.operand_for_place(tmp, true)
+                    }
+                };
+                self.emit_pop_caps_to(0);
+                self.emit_exit_invariant_checks(&ret_op, &stmt.span);
+                self.set_terminator(Terminator::Return(ret_op));
+                Ok(None)
+            }
+            StmtKind::Fail(expr) => {
+                let err_val = self.lower_expr(expr, None)?;
+                if self.cur_bb.is_none() {
+                    return Ok(None);
+                }
+                let op = err_val.unwrap_or(Operand::Const(MirConst::Unit));
+                let err_ty = self.expr_ty(expr);
+                let err_op = match op {
+                    Operand::Const(_) => op,
+                    other => {
+                        let tmp = self.alloc_temp(err_ty);
+                        self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(other)));
+                        self.operand_for_place(tmp, true)
+                    }
+                };
+                self.emit_fail_cleanup(&stmt.span);
+                self.set_terminator(Terminator::Fail(err_op));
+                Ok(None)
+            }
+            StmtKind::Break => {
+                let target = self
+                    .loop_stack
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| "`break` outside loop".to_string())?;
+                self.emit_pop_caps_to(target.scope_depth);
+                self.set_terminator(Terminator::Goto(target.break_bb));
+                Ok(None)
+            }
+            StmtKind::Continue => {
+                let target = self
+                    .loop_stack
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| "`continue` outside loop".to_string())?;
+                self.emit_pop_caps_to(target.scope_depth);
+                self.set_terminator(Terminator::Goto(target.continue_bb));
+                Ok(None)
+            }
+            StmtKind::While {
+                cond,
+                clauses,
+                body,
+            } => {
+                let header_bb = self.func.alloc_block();
+                let body_bb = self.func.alloc_block();
+                let exit_bb = self.func.alloc_block();
+
+                self.set_terminator(Terminator::Goto(header_bb));
+                self.cur_bb = Some(header_bb);
+
+                for (idx, clause) in clauses.iter().enumerate() {
+                    if let LoopClause::Invariant(inv_expr, sp) = clause {
+                        let inv_op = self
+                            .lower_expr(inv_expr, Some(&Ty::Prim(PrimTy::Bool)))?
+                            .unwrap_or(Operand::Const(MirConst::Bool(true)));
+                        self.push_stmt(MirStmt::ContractCheck {
+                            kind: ContractKind::LoopInvariant,
+                            index: idx,
+                            label: expr_label(inv_expr),
+                            cond: inv_op,
+                            span: sp.clone(),
+                        });
+                    }
+                }
+
+                let cond_op = self
+                    .lower_expr(cond, Some(&Ty::Prim(PrimTy::Bool)))?
+                    .unwrap_or(Operand::Const(MirConst::Bool(false)));
+                self.set_terminator(Terminator::Branch {
+                    cond: cond_op,
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+
+                self.cur_bb = Some(body_bb);
+                let mut dec_idx = 0usize;
+                for clause in clauses {
+                    if let LoopClause::Decreases(dec_expr, sp) = clause {
+                        let dec_op = self
+                            .lower_expr(dec_expr, None)?
+                            .unwrap_or(Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::I64))));
+                        self.push_stmt(MirStmt::ContractCheck {
+                            kind: ContractKind::LoopDecreases,
+                            index: dec_idx,
+                            label: expr_label(dec_expr),
+                            cond: dec_op,
+                            span: sp.clone(),
+                        });
+                        dec_idx += 1;
+                    }
+                }
+
+                self.loop_stack.push(LoopTarget {
+                    break_bb: exit_bb,
+                    continue_bb: header_bb,
+                    scope_depth: self.scopes.len(),
+                });
+                self.lower_block(body, false)?;
+                self.loop_stack.pop();
+                if self.cur_bb.is_some() {
+                    self.set_terminator(Terminator::Goto(header_bb));
+                }
+
+                if matches!(cond.kind, ExprKind::Bool(true)) && !block_contains_break(body) {
+                    self.func.set_terminator(exit_bb, Terminator::Unreachable);
+                    self.cur_bb = None;
+                } else {
+                    self.cur_bb = Some(exit_bb);
+                }
+                Ok(None)
+            }
+            StmtKind::For {
+                is_inout,
+                pattern,
+                iter,
+                body,
+            } => {
+                self.lower_for(*is_inout, pattern, iter, body)?;
+                Ok(None)
+            }
+            StmtKind::With { bindings, body } => {
+                let mut pushed = 0usize;
+                for b in bindings {
+                    if b.is_inout {
+                        let place = self.lower_place(&b.value)?;
+                        let op = Operand::Copy(place.clone());
+                        self.push_stmt(MirStmt::PushCap {
+                            cap_name: b.cap_name.clone(),
+                            value: op,
+                            inout_place: Some(place),
+                            span: b.span.clone(),
+                        });
+                    } else {
+                        let op = self
+                            .lower_expr(&b.value, None)?
+                            .unwrap_or(Operand::Const(MirConst::Unit));
+                        if self.cur_bb.is_none() {
+                            return Ok(None);
+                        }
+                        self.push_stmt(MirStmt::PushCap {
+                            cap_name: b.cap_name.clone(),
+                            value: op,
+                            inout_place: None,
+                            span: b.span.clone(),
+                        });
+                    }
+                    pushed += 1;
+                }
+
+                self.push_scope();
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.cap_depth = pushed;
+                }
+                let body_val = self.lower_block(body, is_tail_value)?;
+                if self.cur_bb.is_some() {
+                    for _ in 0..pushed {
+                        self.push_stmt(MirStmt::PopCap);
+                    }
+                }
+                self.pop_scope();
+                Ok(body_val)
+            }
+            StmtKind::Assign { target, value } => {
+                let target_unwrapped = unwrap_parens(target);
+                if let ExprKind::Ident(name) = &target_unwrapped.kind {
+                    if self.lookup_local(name).is_none()
+                        && !self.is_struct_invariant_field(name)
+                        && self.lowerer.symbols().statics.contains_key(name)
+                    {
+                        let static_ty = self
+                            .lowerer
+                            .symbols()
+                            .statics
+                            .get(name)
+                            .map(|s| default_ty(&s.ty));
+                        let val_op = self
+                            .lower_expr(value, static_ty.as_ref())?
+                            .unwrap_or(Operand::Const(MirConst::Unit));
+                        if self.cur_bb.is_some() {
+                            self.push_stmt(MirStmt::WriteStatic {
+                                name: name.clone(),
+                                value: val_op,
+                            });
+                        }
+                        return Ok(None);
+                    }
+                }
+
+                let lhs_ty = self.expr_ty(target);
+                let val_op = self
+                    .lower_expr(value, Some(&lhs_ty))?
+                    .unwrap_or(Operand::Const(MirConst::Unit));
+                if self.cur_bb.is_none() {
+                    return Ok(None);
+                }
+                let place = self.lower_place(target)?;
+                if place.projections.is_empty() {
+                    self.mark_live(place.local);
+                }
+                self.push_stmt(MirStmt::Assign(place, Rvalue::Use(val_op)));
+                Ok(None)
+            }
+            StmtKind::Expr(e) => {
+                let val = self.lower_expr(e, None)?;
+                Ok(if is_tail_value { val } else { None })
+            }
+        }
+    }
+
+    fn bind_let_pattern(
+        &mut self,
+        pat: &Pattern,
+        val: Operand,
+        ty: &Ty,
+        is_mut: bool,
+    ) -> Result<(), String> {
+        match &pat.kind {
+            PatternKind::Ident(name) => {
+                if name == "_" {
+                    let _ = val;
+                    return Ok(());
+                }
+                let concrete_ty = default_ty(ty);
+                let is_unique = self.lowerer.is_unique_ty(&concrete_ty);
+                let local =
+                    self.func
+                        .alloc_local(Some(name.clone()), concrete_ty, is_mut, is_unique);
+                self.push_stmt(MirStmt::Assign(Place::local(local), Rvalue::Use(val)));
+                self.bind_local(name.clone(), local);
+                Ok(())
+            }
+            PatternKind::Tuple(elems) => match elems.len() {
+                0 => Ok(()),
+                1 => self.bind_let_pattern(&elems[0], val, ty, is_mut),
+                _ => {
+                    let tuple_tmp = self.alloc_temp(ty.clone());
+                    self.push_stmt(MirStmt::Assign(tuple_tmp.clone(), Rvalue::Use(val)));
+                    let elem_tys: Vec<Ty> = match ty {
+                        Ty::Tuple(ts) => ts.clone(),
+                        _ => vec![Ty::Error; elems.len()],
+                    };
+                    for (idx, sub) in elems.iter().enumerate() {
+                        let sub_ty = elem_tys.get(idx).cloned().unwrap_or(Ty::Error);
+                        let elem_op = self.materialize_rvalue(
+                            Rvalue::ExtractField {
+                                base: Operand::Copy(tuple_tmp.clone()),
+                                index: idx,
+                            },
+                            sub_ty.clone(),
+                        );
+                        self.bind_let_pattern(sub, elem_op, &sub_ty, is_mut)?;
+                    }
+                    Ok(())
+                }
+            },
+            _ => Ok(()),
+        }
+    }
+
+    fn lower_for(
+        &mut self,
+        is_inout: bool,
+        pattern: &Pattern,
+        iter: &Expr,
+        body: &Block,
+    ) -> Result<(), String> {
+        let iter_ty = self.expr_ty(iter);
+        if let Ty::Range(inner) = &iter_ty {
+            let elem_ty = default_ty(inner);
+            let range_op = self
+                .lower_expr(iter, None)?
+                .unwrap_or(Operand::Const(MirConst::Unit));
+            if self.cur_bb.is_none() {
+                return Ok(());
+            }
+            let range_tmp = self.alloc_temp(iter_ty.clone());
+            self.push_stmt(MirStmt::Assign(range_tmp.clone(), Rvalue::Use(range_op)));
+
+            let idx_local = self.func.alloc_local(None, elem_ty.clone(), true, false);
+            let end_local = self.func.alloc_local(None, elem_ty.clone(), false, false);
+            self.push_stmt(MirStmt::Assign(
+                Place::local(idx_local),
+                Rvalue::ExtractField {
+                    base: Operand::Copy(range_tmp.clone()),
+                    index: 0,
+                },
+            ));
+            self.push_stmt(MirStmt::Assign(
+                Place::local(end_local),
+                Rvalue::ExtractField {
+                    base: Operand::Copy(range_tmp),
+                    index: 1,
+                },
+            ));
+
+            let header_bb = self.func.alloc_block();
+            let body_bb = self.func.alloc_block();
+            let step_bb = self.func.alloc_block();
+            let exit_bb = self.func.alloc_block();
+
+            self.set_terminator(Terminator::Goto(header_bb));
+            self.cur_bb = Some(header_bb);
+            let cond = self.materialize_rvalue(
+                Rvalue::Binary(
+                    BinaryOp::Lt,
+                    Operand::Copy(Place::local(idx_local)),
+                    Operand::Copy(Place::local(end_local)),
+                ),
+                Ty::Prim(PrimTy::Bool),
+            );
+            self.set_terminator(Terminator::Branch {
+                cond,
+                then_bb: body_bb,
+                else_bb: exit_bb,
+            });
+
+            self.cur_bb = Some(body_bb);
+            self.push_scope();
+            self.bind_let_pattern(
+                pattern,
+                Operand::Copy(Place::local(idx_local)),
+                &elem_ty,
+                false,
+            )?;
+            self.loop_stack.push(LoopTarget {
+                break_bb: exit_bb,
+                continue_bb: step_bb,
+                scope_depth: self.scopes.len() - 1,
+            });
+            self.lower_block(body, false)?;
+            self.loop_stack.pop();
+            self.pop_scope();
+            if self.cur_bb.is_some() {
+                self.set_terminator(Terminator::Goto(step_bb));
+            }
+
+            self.cur_bb = Some(step_bb);
+            self.push_stmt(MirStmt::Assign(
+                Place::local(idx_local),
+                Rvalue::Binary(
+                    BinaryOp::Add,
+                    Operand::Copy(Place::local(idx_local)),
+                    Operand::Const(MirConst::Int(1, elem_ty)),
+                ),
+            ));
+            self.set_terminator(Terminator::Goto(header_bb));
+            self.cur_bb = Some(exit_bb);
+            return Ok(());
+        }
+
+        // Collection loop: Vec, Slice, MutSlice, StaticSlice, Array
+        let elem_ty = match &iter_ty {
+            Ty::Array(et, _) => default_ty(et),
+            Ty::Named { args, .. } => args.first().map(default_ty).unwrap_or(Ty::Error),
+            _ => Ty::Error,
+        };
+
+        let iter_place = if is_inout && self.is_place_expr(iter) {
+            self.lower_place(iter)?
+        } else {
+            let iter_op = self
+                .lower_expr(iter, None)?
+                .unwrap_or(Operand::Const(MirConst::Unit));
+            if self.cur_bb.is_none() {
+                return Ok(());
+            }
+            let tmp = self.alloc_temp(iter_ty.clone());
+            self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(iter_op)));
+            tmp
+        };
+
+        let usize_ty = Ty::Prim(PrimTy::Usize);
+        let len_local = self.func.alloc_local(None, usize_ty.clone(), false, false);
+        self.push_stmt(MirStmt::Assign(
+            Place::local(len_local),
+            Rvalue::Len(Operand::Copy(iter_place.clone())),
+        ));
+        let idx_local = self.func.alloc_local(None, usize_ty.clone(), true, false);
+        self.push_stmt(MirStmt::Assign(
+            Place::local(idx_local),
+            Rvalue::Use(Operand::Const(MirConst::Int(0, usize_ty.clone()))),
+        ));
+
+        let header_bb = self.func.alloc_block();
+        let body_bb = self.func.alloc_block();
+        let step_bb = self.func.alloc_block();
+        let exit_bb = self.func.alloc_block();
+
+        self.set_terminator(Terminator::Goto(header_bb));
+        self.cur_bb = Some(header_bb);
+        let cond = self.materialize_rvalue(
+            Rvalue::Binary(
+                BinaryOp::Lt,
+                Operand::Copy(Place::local(idx_local)),
+                Operand::Copy(Place::local(len_local)),
+            ),
+            Ty::Prim(PrimTy::Bool),
+        );
+        self.set_terminator(Terminator::Branch {
+            cond,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+        });
+
+        self.cur_bb = Some(body_bb);
+        self.push_scope();
+        let indexed_place =
+            iter_place.with_projection(Projection::Index(Operand::Copy(Place::local(idx_local))));
+        if is_inout {
+            if let PatternKind::Ident(name) = &pattern.kind {
+                if name != "_" {
+                    let ref_ty = Ty::Named {
+                        name: "MutRef".into(),
+                        args: vec![elem_ty.clone()],
+                    };
+                    let ref_local = self
+                        .func
+                        .alloc_local(Some(name.clone()), ref_ty, true, false);
+                    self.push_stmt(MirStmt::Assign(
+                        Place::local(ref_local),
+                        Rvalue::PlaceRef {
+                            place: indexed_place,
+                            is_mut: true,
+                        },
+                    ));
+                    self.bind_local(name.clone(), ref_local);
+                    self.auto_deref_locals.insert(ref_local);
+                }
+            } else {
+                self.bind_let_pattern(pattern, Operand::Copy(indexed_place), &elem_ty, true)?;
+            }
+        } else {
+            let elem_tmp = self.alloc_temp(elem_ty.clone());
+            self.push_stmt(MirStmt::Assign(
+                elem_tmp.clone(),
+                Rvalue::Use(Operand::Copy(indexed_place)),
+            ));
+            self.bind_let_pattern(pattern, Operand::Copy(elem_tmp), &elem_ty, false)?;
+        }
+
+        self.loop_stack.push(LoopTarget {
+            break_bb: exit_bb,
+            continue_bb: step_bb,
+            scope_depth: self.scopes.len() - 1,
+        });
+        self.lower_block(body, false)?;
+        self.loop_stack.pop();
+        self.pop_scope();
+        if self.cur_bb.is_some() {
+            self.set_terminator(Terminator::Goto(step_bb));
+        }
+
+        self.cur_bb = Some(step_bb);
+        self.push_stmt(MirStmt::Assign(
+            Place::local(idx_local),
+            Rvalue::Binary(
+                BinaryOp::Add,
+                Operand::Copy(Place::local(idx_local)),
+                Operand::Const(MirConst::Int(1, usize_ty)),
+            ),
+        ));
+        self.set_terminator(Terminator::Goto(header_bb));
+        self.cur_bb = Some(exit_bb);
+        Ok(())
+    }
+
+    fn is_place_expr(&self, expr: &Expr) -> bool {
+        match &unwrap_parens(expr).kind {
+            ExprKind::Ident(name) => {
+                self.lookup_local(name).is_some() || self.is_struct_invariant_field(name)
+            }
+            ExprKind::SelfRef => self.lookup_local("self").is_some(),
+            ExprKind::Field { base, .. } => self.is_place_expr(base),
+            ExprKind::Index { base, .. } => self.is_place_expr(base),
+            _ => false,
+        }
+    }
+
+    fn is_struct_invariant_field(&self, name: &str) -> bool {
+        self.struct_invariant_fields
+            .as_ref()
+            .is_some_and(|(_, fields)| fields.contains(name))
+    }
+
+    fn lower_place(&mut self, expr: &Expr) -> Result<Place, String> {
+        let cur = unwrap_parens(expr);
+        match &cur.kind {
+            ExprKind::SelfRef => {
+                let id = self
+                    .lookup_local("self")
+                    .ok_or_else(|| "unresolved `self` place".to_string())?;
+                Ok(self.local_place(id))
+            }
+            ExprKind::Ident(name) => {
+                if let Some(id) = self.lookup_local(name) {
+                    return Ok(self.local_place(id));
+                }
+                if let Some((self_id, fields)) = &self.struct_invariant_fields {
+                    if fields.contains(name) {
+                        return Ok(
+                            Place::local(*self_id).with_projection(Projection::Field(name.clone()))
+                        );
+                    }
+                }
+                Err(format!("unresolved place identifier `{name}`"))
+            }
+            ExprKind::Field { base, field } => {
+                let base_ty = self.expr_ty(base);
+                let mut place = if self.is_place_expr(base) {
+                    self.lower_place(base)?
+                } else {
+                    let op = self
+                        .lower_expr(base, None)?
+                        .unwrap_or(Operand::Const(MirConst::Unit));
+                    let tmp = self.alloc_temp(base_ty.clone());
+                    self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(op)));
+                    tmp
+                };
+                if is_ref_ty(&base_ty) {
+                    place = place.with_projection(Projection::Deref);
+                }
+                Ok(place.with_projection(Projection::Field(field.clone())))
+            }
+            ExprKind::Index { base, index } => {
+                let base_ty = self.expr_ty(base);
+                let mut place = if self.is_place_expr(base) {
+                    self.lower_place(base)?
+                } else {
+                    let op = self
+                        .lower_expr(base, None)?
+                        .unwrap_or(Operand::Const(MirConst::Unit));
+                    let tmp = self.alloc_temp(base_ty.clone());
+                    self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(op)));
+                    tmp
+                };
+                let idx_op = self
+                    .lower_expr(index, Some(&Ty::Prim(PrimTy::Usize)))?
+                    .unwrap_or(Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::Usize))));
+                if is_ref_ty(&base_ty) {
+                    place = place.with_projection(Projection::Deref);
+                }
+                Ok(place.with_projection(Projection::Index(idx_op)))
+            }
+            _ => {
+                let ty = self.expr_ty(cur);
+                let op = self
+                    .lower_expr(cur, None)?
+                    .unwrap_or(Operand::Const(MirConst::Unit));
+                let tmp = self.alloc_temp(ty);
+                self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(op)));
+                Ok(tmp)
+            }
+        }
+    }
+
+    fn lower_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Ty>,
+    ) -> Result<Option<Operand>, String> {
+        let cur = unwrap_parens(expr);
+        match &cur.kind {
+            ExprKind::Error => Ok(Some(Operand::Const(MirConst::Unit))),
+            ExprKind::Bool(b) => Ok(Some(Operand::Const(MirConst::Bool(*b)))),
+            ExprKind::Char(raw) => {
+                let c = unescape_char_lit(raw)?;
+                Ok(Some(Operand::Const(MirConst::Char(c))))
+            }
+            ExprKind::Str(raw) => {
+                let s = unescape_str_lit(raw);
+                Ok(Some(Operand::Const(MirConst::Str(s))))
+            }
+            ExprKind::Int(raw) => {
+                let v = parse_int_lit(raw)?;
+                let ty = match expected {
+                    Some(t) if matches!(t, Ty::Prim(p) if p.is_int()) => t.clone(),
+                    _ => match self.raw_expr_ty(cur) {
+                        Some(t @ Ty::Prim(p)) if p.is_int() => t,
+                        _ => Ty::Prim(PrimTy::I64),
+                    },
+                };
+                Ok(Some(Operand::Const(MirConst::Int(v, ty))))
+            }
+            ExprKind::Float(raw) => {
+                let v = parse_float_lit(raw)?;
+                let ty = match expected {
+                    Some(t) if matches!(t, Ty::Prim(p) if p.is_float()) => t.clone(),
+                    _ => match self.raw_expr_ty(cur) {
+                        Some(t @ Ty::Prim(p)) if p.is_float() => t,
+                        _ => Ty::Prim(PrimTy::F64),
+                    },
+                };
+                Ok(Some(Operand::Const(MirConst::Float(v, ty))))
+            }
+            ExprKind::SelfRef => {
+                let id = self
+                    .lookup_local("self")
+                    .ok_or_else(|| "unresolved `self`".to_string())?;
+                let place = self.local_place(id);
+                Ok(Some(self.operand_for_place(place, false)))
+            }
+            ExprKind::Ident(name) => {
+                if name == "None" {
+                    let opt_ty = expected.cloned().unwrap_or_else(|| self.expr_ty(cur));
+                    return Ok(Some(
+                        self.materialize_rvalue(Rvalue::WrapOption(None), opt_ty),
+                    ));
+                }
+                if let Some(id) = self.lookup_local(name) {
+                    let place = self.local_place(id);
+                    return Ok(Some(self.operand_for_place(place, false)));
+                }
+                if let Some((self_id, fields)) = &self.struct_invariant_fields {
+                    if fields.contains(name) {
+                        let place =
+                            Place::local(*self_id).with_projection(Projection::Field(name.clone()));
+                        return Ok(Some(Operand::Copy(place)));
+                    }
+                }
+                if let Some(ci) = self.lowerer.symbols().consts.get(name) {
+                    let ty = default_ty(&ci.ty);
+                    return Ok(Some(
+                        self.materialize_rvalue(Rvalue::ReadConst(name.clone()), ty),
+                    ));
+                }
+                if let Some(si) = self.lowerer.symbols().statics.get(name) {
+                    let ty = default_ty(&si.ty);
+                    return Ok(Some(
+                        self.materialize_rvalue(Rvalue::ReadStatic(name.clone()), ty),
+                    ));
+                }
+                if let Some(ref mname) = self.inline_mod {
+                    if let Some(&fn_id) = self.lowerer.mod_fns.get(&(mname.clone(), name.clone())) {
+                        return Ok(Some(Operand::Const(MirConst::FnRef(fn_id))));
+                    }
+                }
+                if let Some(fn_id) = self.lowerer.lookup_workspace_fn(&self.current_module, name) {
+                    return Ok(Some(Operand::Const(MirConst::FnRef(fn_id))));
+                }
+                Err(format!("unresolved identifier `{name}` in MIR lowering"))
+            }
+            ExprKind::Tuple(elems) => {
+                if elems.is_empty() {
+                    return Ok(Some(Operand::Const(MirConst::Unit)));
+                }
+                let exp_elems = match expected {
+                    Some(Ty::Tuple(ts)) if ts.len() == elems.len() => Some(ts.clone()),
+                    _ => None,
+                };
+                let mut ops = Vec::with_capacity(elems.len());
+                for (i, e) in elems.iter().enumerate() {
+                    let exp = exp_elems.as_ref().and_then(|ts| ts.get(i));
+                    let op = self.lower_expr_moved_if_unique(e, exp)?;
+                    if self.cur_bb.is_none() {
+                        return Ok(None);
+                    }
+                    ops.push(op);
+                }
+                let ty = self.expr_ty(cur);
+                Ok(Some(self.materialize_rvalue(Rvalue::Tuple(ops), ty)))
+            }
+            ExprKind::Array(elems) => {
+                let exp_elem = expected.and_then(collection_elem_ty);
+                let mut ops = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let op = self.lower_expr_moved_if_unique(e, exp_elem.as_ref())?;
+                    if self.cur_bb.is_none() {
+                        return Ok(None);
+                    }
+                    ops.push(op);
+                }
+                let ty = expected.cloned().unwrap_or_else(|| self.expr_ty(cur));
+                Ok(Some(self.materialize_rvalue(Rvalue::Array(ops), ty)))
+            }
+            ExprKind::ArrayRepeat { elem, count } => {
+                let exp_elem = expected.and_then(collection_elem_ty);
+                let elem_op = self.lower_expr_moved_if_unique(elem, exp_elem.as_ref())?;
+                if self.cur_bb.is_none() {
+                    return Ok(None);
+                }
+                let count_op = self
+                    .lower_expr(count, Some(&Ty::Prim(PrimTy::Usize)))?
+                    .unwrap_or(Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::Usize))));
+                if self.cur_bb.is_none() {
+                    return Ok(None);
+                }
+                let ty = expected.cloned().unwrap_or_else(|| self.expr_ty(cur));
+                Ok(Some(self.materialize_rvalue(
+                    Rvalue::ArrayRepeat {
+                        elem: elem_op,
+                        count: count_op,
+                    },
+                    ty,
+                )))
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let inner_op = match self.lower_expr(inner, expected)? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                let ty = expected
+                    .filter(|t| matches!(t, Ty::Prim(p) if p.is_numeric() || *p == PrimTy::Bool))
+                    .cloned()
+                    .unwrap_or_else(|| self.expr_ty(cur));
+                Ok(Some(
+                    self.materialize_rvalue(Rvalue::Unary(*op, inner_op), ty),
+                ))
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, expected, cur),
+            ExprKind::Field { base, field } => {
+                let base_unwrapped = unwrap_parens(base);
+                if let ExprKind::Ident(ename) = &base_unwrapped.kind {
+                    if self.lookup_local(ename).is_none() && !self.is_struct_invariant_field(ename)
+                    {
+                        if let Some(einfo) = self.lowerer.symbols().enums.get(ename) {
+                            if einfo.variants.contains_key(field) {
+                                let ty = self.expr_ty(cur);
+                                return Ok(Some(self.materialize_rvalue(
+                                    Rvalue::Enum {
+                                        enum_name: ename.clone(),
+                                        variant: field.clone(),
+                                        fields: Vec::new(),
+                                    },
+                                    ty,
+                                )));
+                            }
+                        }
+                    }
+                }
+                let place = self.lower_place(cur)?;
+                Ok(Some(Operand::Copy(place)))
+            }
+            ExprKind::Index { .. } => {
+                let place = self.lower_place(cur)?;
+                Ok(Some(Operand::Copy(place)))
+            }
+            ExprKind::Await(inner) => self.lower_expr(inner, expected),
+            ExprKind::Try(inner) => self.lower_try(inner, expected, &cur.span),
+            ExprKind::Call { callee, args } => self.lower_call(callee, args, expected, cur),
+            ExprKind::Closure { params, body } => self.lower_closure(params, body, expected, cur),
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self.lower_if(cond, then_block, else_branch.as_deref(), expected, cur),
+            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, expected, cur),
+            ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => {
+                self.lower_block(b, true)
+            }
+        }
+    }
+
+    /// Lowers an expression, emitting `Operand::Move` (and consuming) if it's a bare `unique` place.
+    fn lower_expr_moved_if_unique(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Ty>,
+    ) -> Result<Operand, String> {
+        let cur = unwrap_parens(expr);
+        match &cur.kind {
+            ExprKind::Ident(name) => {
+                if let Some(id) = self.lookup_local(name) {
+                    let place = self.local_place(id);
+                    return Ok(self.operand_for_place(place, true));
+                }
+            }
+            ExprKind::SelfRef => {
+                if let Some(id) = self.lookup_local("self") {
+                    let place = self.local_place(id);
+                    return Ok(self.operand_for_place(place, true));
+                }
+            }
+            _ => {}
+        }
+        Ok(self
+            .lower_expr(cur, expected)?
+            .unwrap_or(Operand::Const(MirConst::Unit)))
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        expected: Option<&Ty>,
+        full_expr: &Expr,
+    ) -> Result<Option<Operand>, String> {
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                let bool_ty = Ty::Prim(PrimTy::Bool);
+                let lhs_op = match self.lower_expr(lhs, Some(&bool_ty))? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                let res_local = self.func.alloc_local(None, bool_ty.clone(), true, false);
+                let rhs_bb = self.func.alloc_block();
+                let short_bb = self.func.alloc_block();
+                let join_bb = self.func.alloc_block();
+
+                if op == BinaryOp::And {
+                    self.set_terminator(Terminator::Branch {
+                        cond: lhs_op,
+                        then_bb: rhs_bb,
+                        else_bb: short_bb,
+                    });
+                } else {
+                    self.set_terminator(Terminator::Branch {
+                        cond: lhs_op,
+                        then_bb: short_bb,
+                        else_bb: rhs_bb,
+                    });
+                }
+
+                self.cur_bb = Some(short_bb);
+                let short_val = op == BinaryOp::Or;
+                self.push_stmt(MirStmt::Assign(
+                    Place::local(res_local),
+                    Rvalue::Use(Operand::Const(MirConst::Bool(short_val))),
+                ));
+                self.set_terminator(Terminator::Goto(join_bb));
+
+                self.cur_bb = Some(rhs_bb);
+                let rhs_op = self.lower_expr(rhs, Some(&bool_ty))?;
+                if self.cur_bb.is_some() {
+                    self.push_stmt(MirStmt::Assign(
+                        Place::local(res_local),
+                        Rvalue::Use(rhs_op.unwrap_or(Operand::Const(MirConst::Bool(false)))),
+                    ));
+                    self.set_terminator(Terminator::Goto(join_bb));
+                }
+
+                self.cur_bb = Some(join_bb);
+                Ok(Some(Operand::Copy(Place::local(res_local))))
+            }
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::BitAnd
+            | BinaryOp::Shl
+            | BinaryOp::Shr => {
+                let res_ty = match expected {
+                    Some(t) if matches!(t, Ty::Prim(p) if p.is_numeric()) => t.clone(),
+                    _ => self.expr_ty(full_expr),
+                };
+                let lhs_op = match self.lower_expr(lhs, Some(&res_ty))? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                let rhs_op = match self.lower_expr(rhs, Some(&res_ty))? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                Ok(Some(self.materialize_rvalue(
+                    Rvalue::Binary(op, lhs_op, rhs_op),
+                    res_ty,
+                )))
+            }
+            BinaryOp::Range => {
+                let range_ty = self.expr_ty(full_expr);
+                let elem_hint = match &range_ty {
+                    Ty::Range(inner) => Some(default_ty(inner)),
+                    _ => None,
+                };
+                let lhs_op = match self.lower_expr(lhs, elem_hint.as_ref())? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                let rhs_op = match self.lower_expr(rhs, elem_hint.as_ref())? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                Ok(Some(self.materialize_rvalue(
+                    Rvalue::Binary(op, lhs_op, rhs_op),
+                    range_ty,
+                )))
+            }
+            BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Eq
+            | BinaryOp::Ne => {
+                let l_raw = self.raw_expr_ty(unwrap_parens(lhs));
+                let r_raw = self.raw_expr_ty(unwrap_parens(rhs));
+                let l_hint = match (&l_raw, &r_raw) {
+                    (Some(Ty::IntVar | Ty::FloatVar) | None, Some(rt))
+                        if !matches!(rt, Ty::IntVar | Ty::FloatVar | Ty::StrLit | Ty::Error) =>
+                    {
+                        Some(default_ty(rt))
+                    }
+                    _ => None,
+                };
+                let r_hint = match (&l_raw, &r_raw) {
+                    (Some(lt), Some(Ty::IntVar | Ty::FloatVar) | None)
+                        if !matches!(lt, Ty::IntVar | Ty::FloatVar | Ty::StrLit | Ty::Error) =>
+                    {
+                        Some(default_ty(lt))
+                    }
+                    _ => None,
+                };
+                let lhs_op = match self.lower_expr(lhs, l_hint.as_ref())? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                let rhs_op = match self.lower_expr(rhs, r_hint.as_ref())? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                Ok(Some(self.materialize_rvalue(
+                    Rvalue::Binary(op, lhs_op, rhs_op),
+                    Ty::Prim(PrimTy::Bool),
+                )))
+            }
+        }
+    }
+
+    fn lower_try(
+        &mut self,
+        inner: &Expr,
+        expected: Option<&Ty>,
+        span: &Span,
+    ) -> Result<Option<Operand>, String> {
+        // Fast path: `call()?` or `call().await?` can unwind directly on Fail without wrapping in Result.
+        let inner_call = unwrap_await_and_parens(inner);
+        if let ExprKind::Call { callee, args } = &inner_call.kind {
+            if self.expr_has_errors(inner_call) {
+                return self.lower_call_direct_try(callee, args, expected, inner_call, span);
+            }
+        }
+
+        // General path: evaluate inner (produces Value::Result), test IsOk, unwind Fail on Err.
+        let res_ty = self.expr_ty(inner);
+        let res_op = match self.lower_expr(inner, expected)? {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let is_ok = self.materialize_rvalue(
+            Rvalue::MatchTest {
+                scrutinee: res_op.clone(),
+                test: MatchTestKind::IsOk,
+            },
+            Ty::Prim(PrimTy::Bool),
+        );
+        let ok_bb = self.func.alloc_block();
+        let err_bb = self.func.alloc_block();
+        self.set_terminator(Terminator::Branch {
+            cond: is_ok,
+            then_bb: ok_bb,
+            else_bb: err_bb,
+        });
+
+        self.cur_bb = Some(err_bb);
+        let err_val = self.materialize_rvalue(
+            Rvalue::ExtractField {
+                base: res_op.clone(),
+                index: 0,
+            },
+            Ty::Error,
+        );
+        self.emit_fail_cleanup(span);
+        self.set_terminator(Terminator::Fail(err_val));
+
+        self.cur_bb = Some(ok_bb);
+        let ok_val = self.materialize_rvalue(
+            Rvalue::ExtractField {
+                base: res_op,
+                index: 0,
+            },
+            res_ty,
+        );
+        Ok(Some(ok_val))
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        expected: Option<&Ty>,
+        full_expr: &Expr,
+    ) -> Result<Option<Operand>, String> {
+        let callee_unwrapped = unwrap_parens(callee);
+
+        // 1. Predeclared special calls & constructors with `Ident` callee
+        if let ExprKind::Ident(name) = &callee_unwrapped.kind {
+            if self.lookup_local(name).is_none() && !self.is_struct_invariant_field(name) {
+                match name.as_str() {
+                    "old" if self.old_bag.is_some() => {
+                        let inner = args
+                            .first()
+                            .map(|a| &a.value)
+                            .ok_or_else(|| "`old(...)` expects 1 argument".to_string())?;
+                        return self.lower_old_capture(inner, expected, &full_expr.span);
+                    }
+                    "forall" | "exists" => {
+                        let range_op = self
+                            .lower_expr(&args[0].value, None)?
+                            .unwrap_or(Operand::Const(MirConst::Unit));
+                        if self.cur_bb.is_none() {
+                            return Ok(None);
+                        }
+                        let pred_op = self
+                            .lower_expr(&args[1].value, None)?
+                            .unwrap_or(Operand::Const(MirConst::Unit));
+                        if self.cur_bb.is_none() {
+                            return Ok(None);
+                        }
+                        let dst = self.alloc_temp(Ty::Prim(PrimTy::Bool));
+                        let next_bb = self.func.alloc_block();
+                        self.set_terminator(Terminator::Call {
+                            callee: MirCallee::Builtin {
+                                target: String::new(),
+                                method: name.clone(),
+                            },
+                            args: vec![
+                                MirArg {
+                                    operand: range_op,
+                                    inout_place: None,
+                                },
+                                MirArg {
+                                    operand: pred_op,
+                                    inout_place: None,
+                                },
+                            ],
+                            dst: dst.clone(),
+                            next_bb,
+                            unwind_fail_bb: None,
+                            span: full_expr.span.clone(),
+                        });
+                        self.cur_bb = Some(next_bb);
+                        return Ok(Some(Operand::Copy(dst)));
+                    }
+                    "size_of" | "align_of" => {
+                        let type_name = args
+                            .first()
+                            .map(|a| type_arg_name(&a.value))
+                            .unwrap_or_default();
+                        let dst = self.alloc_temp(Ty::Prim(PrimTy::Usize));
+                        let next_bb = self.func.alloc_block();
+                        self.set_terminator(Terminator::Call {
+                            callee: MirCallee::Builtin {
+                                target: String::new(),
+                                method: name.clone(),
+                            },
+                            args: vec![MirArg {
+                                operand: Operand::Const(MirConst::Str(type_name)),
+                                inout_place: None,
+                            }],
+                            dst: dst.clone(),
+                            next_bb,
+                            unwind_fail_bb: None,
+                            span: full_expr.span.clone(),
+                        });
+                        self.cur_bb = Some(next_bb);
+                        return Ok(Some(Operand::Copy(dst)));
+                    }
+                    "Some" => {
+                        let exp_inner = match expected {
+                            Some(Ty::Named { name, args: targs }) if name == "Option" => {
+                                targs.first()
+                            }
+                            _ => None,
+                        };
+                        let inner_op =
+                            self.lower_expr_moved_if_unique(&args[0].value, exp_inner)?;
+                        if self.cur_bb.is_none() {
+                            return Ok(None);
+                        }
+                        let ty = expected.cloned().unwrap_or_else(|| self.expr_ty(full_expr));
+                        return Ok(Some(
+                            self.materialize_rvalue(Rvalue::WrapOption(Some(inner_op)), ty),
+                        ));
+                    }
+                    "Ok" => {
+                        let inner_op = self.lower_expr_moved_if_unique(&args[0].value, expected)?;
+                        if self.cur_bb.is_none() {
+                            return Ok(None);
+                        }
+                        let ty = self.expr_ty(full_expr);
+                        return Ok(Some(self.materialize_rvalue(
+                            Rvalue::WrapResult {
+                                is_ok: true,
+                                value: inner_op,
+                            },
+                            ty,
+                        )));
+                    }
+                    "Err" => {
+                        let inner_op = self.lower_expr_moved_if_unique(&args[0].value, None)?;
+                        if self.cur_bb.is_none() {
+                            return Ok(None);
+                        }
+                        let ty = self.expr_ty(full_expr);
+                        return Ok(Some(self.materialize_rvalue(
+                            Rvalue::WrapResult {
+                                is_ok: false,
+                                value: inner_op,
+                            },
+                            ty,
+                        )));
+                    }
+                    _ => {}
+                }
+
+                // Struct constructor
+                if let Some(sinfo) = self.lowerer.symbols().structs.get(name).cloned() {
+                    let mut evaluated: Vec<(String, Operand)> = Vec::with_capacity(args.len());
+                    for (i, arg) in args.iter().enumerate() {
+                        let finfo = if let Some(ref fname) = arg.name {
+                            sinfo.fields.iter().find(|f| &f.name == fname)
+                        } else {
+                            sinfo.fields.get(i)
+                        };
+                        let fty = finfo.map(|f| default_ty(&f.ty));
+                        let fname = finfo
+                            .map(|f| f.name.clone())
+                            .or_else(|| arg.name.clone())
+                            .unwrap_or_else(|| format!("field_{i}"));
+                        let op = self.lower_expr_moved_if_unique(&arg.value, fty.as_ref())?;
+                        if self.cur_bb.is_none() {
+                            return Ok(None);
+                        }
+                        evaluated.push((fname, op));
+                    }
+                    // Reorder into canonical struct field order.
+                    let mut ordered = Vec::with_capacity(sinfo.fields.len());
+                    for sf in &sinfo.fields {
+                        if let Some(pos) = evaluated.iter().position(|(n, _)| n == &sf.name) {
+                            ordered.push(evaluated.remove(pos));
+                        }
+                    }
+                    ordered.extend(evaluated);
+                    let struct_ty = expected.cloned().unwrap_or_else(|| self.expr_ty(full_expr));
+                    let dst = self.alloc_temp(struct_ty);
+                    self.push_stmt(MirStmt::Assign(
+                        dst.clone(),
+                        Rvalue::Struct {
+                            type_name: name.clone(),
+                            fields: ordered,
+                        },
+                    ));
+                    if self
+                        .lowerer
+                        .program
+                        .structs
+                        .get(name)
+                        .is_some_and(|sd| !sd.invariants.is_empty())
+                    {
+                        self.push_stmt(MirStmt::InvariantCheck {
+                            type_name: name.clone(),
+                            value: Operand::Copy(dst.clone()),
+                            span: full_expr.span.clone(),
+                        });
+                    }
+                    return Ok(Some(self.operand_for_place(dst, true)));
+                }
+            }
+        }
+
+        // Enum tuple variant constructor: `Enum.Variant(args...)`
+        if let ExprKind::Field { base, field } = &callee_unwrapped.kind {
+            if let ExprKind::Ident(ename) = &unwrap_parens(base).kind {
+                if self.lookup_local(ename).is_none() && !self.is_struct_invariant_field(ename) {
+                    if let Some(einfo) = self.lowerer.symbols().enums.get(ename).cloned() {
+                        if let Some(payload_tys) = einfo.variants.get(field) {
+                            let mut ops = Vec::with_capacity(args.len());
+                            for (i, arg) in args.iter().enumerate() {
+                                let pty = payload_tys.get(i).map(default_ty);
+                                let op =
+                                    self.lower_expr_moved_if_unique(&arg.value, pty.as_ref())?;
+                                if self.cur_bb.is_none() {
+                                    return Ok(None);
+                                }
+                                ops.push(op);
+                            }
+                            let ty = expected.cloned().unwrap_or_else(|| self.expr_ty(full_expr));
+                            return Ok(Some(self.materialize_rvalue(
+                                Rvalue::Enum {
+                                    enum_name: ename.clone(),
+                                    variant: field.clone(),
+                                    fields: ops,
+                                },
+                                ty,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. General call (Fn, CapOp, Builtin, Indirect)
+        let (mir_callee, mir_args) = self.resolve_call_target_and_args(callee_unwrapped, args)?;
+        if self.cur_bb.is_none() {
+            return Ok(None);
+        }
+        let ret_ty = expected.cloned().unwrap_or_else(|| self.expr_ty(full_expr));
+        let is_fallible = self.expr_has_errors(full_expr);
+
+        if is_fallible {
+            let call_dst = self.alloc_temp(ret_ty.clone());
+            let ok_bb = self.func.alloc_block();
+            let err_bb = self.func.alloc_block();
+            let join_bb = self.func.alloc_block();
+            let result_dst = self.alloc_temp(ret_ty);
+
+            self.set_terminator(Terminator::Call {
+                callee: mir_callee,
+                args: mir_args,
+                dst: call_dst.clone(),
+                next_bb: ok_bb,
+                unwind_fail_bb: Some(err_bb),
+                span: full_expr.span.clone(),
+            });
+
+            self.cur_bb = Some(ok_bb);
+            let ok_val = self.operand_for_place(call_dst.clone(), true);
+            self.push_stmt(MirStmt::Assign(
+                result_dst.clone(),
+                Rvalue::WrapResult {
+                    is_ok: true,
+                    value: ok_val,
+                },
+            ));
+            self.set_terminator(Terminator::Goto(join_bb));
+
+            self.cur_bb = Some(err_bb);
+            self.push_stmt(MirStmt::Assign(
+                result_dst.clone(),
+                Rvalue::WrapResult {
+                    is_ok: false,
+                    value: Operand::Move(call_dst),
+                },
+            ));
+            self.set_terminator(Terminator::Goto(join_bb));
+
+            self.cur_bb = Some(join_bb);
+            Ok(Some(self.operand_for_place(result_dst, true)))
+        } else {
+            let dst = self.alloc_temp(ret_ty);
+            let next_bb = self.func.alloc_block();
+            self.set_terminator(Terminator::Call {
+                callee: mir_callee,
+                args: mir_args,
+                dst: dst.clone(),
+                next_bb,
+                unwind_fail_bb: None,
+                span: full_expr.span.clone(),
+            });
+            self.cur_bb = Some(next_bb);
+            Ok(Some(self.operand_for_place(dst, true)))
+        }
+    }
+
+    fn lower_call_direct_try(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        expected: Option<&Ty>,
+        call_expr: &Expr,
+        try_span: &Span,
+    ) -> Result<Option<Operand>, String> {
+        let callee_unwrapped = unwrap_parens(callee);
+        let (mir_callee, mir_args) = self.resolve_call_target_and_args(callee_unwrapped, args)?;
+        if self.cur_bb.is_none() {
+            return Ok(None);
+        }
+        let ok_ty = expected.cloned().unwrap_or_else(|| self.expr_ty(call_expr));
+        let dst = self.alloc_temp(ok_ty);
+        let ok_bb = self.func.alloc_block();
+        let fail_bb = self.func.alloc_block();
+
+        self.set_terminator(Terminator::Call {
+            callee: mir_callee,
+            args: mir_args,
+            dst: dst.clone(),
+            next_bb: ok_bb,
+            unwind_fail_bb: Some(fail_bb),
+            span: call_expr.span.clone(),
+        });
+
+        self.cur_bb = Some(fail_bb);
+        self.emit_fail_cleanup(try_span);
+        self.set_terminator(Terminator::Fail(Operand::Move(dst.clone())));
+
+        self.cur_bb = Some(ok_bb);
+        Ok(Some(self.operand_for_place(dst, true)))
+    }
+
+    fn resolve_call_target_and_args(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+    ) -> Result<(MirCallee, Vec<MirArg>), String> {
+        // Case A: `Ident(name)`
+        if let ExprKind::Ident(name) = &callee.kind {
+            if self.lookup_local(name).is_none() && !self.is_struct_invariant_field(name) {
+                if let Some(mname) = self.inline_mod.clone() {
+                    if let Some(finfo) = self
+                        .lowerer
+                        .symbols()
+                        .mod_fns
+                        .get(&(mname.clone(), name.clone()))
+                        .cloned()
+                    {
+                        let mir_args = self.lower_call_args_reordered(&finfo.params, None, args)?;
+                        let fn_id = self
+                            .lowerer
+                            .mod_fns
+                            .get(&(mname.clone(), name.clone()))
+                            .copied()
+                            .ok_or_else(|| format!("missing mod fn `{mname}.{name}`"))?;
+                        return Ok((MirCallee::Fn(fn_id), mir_args));
+                    }
+                }
+                if let Some(finfo) = self
+                    .lowerer
+                    .symbols()
+                    .lookup_fn(&self.current_module, name)
+                    .cloned()
+                {
+                    let mir_args = self.lower_call_args_reordered(&finfo.params, None, args)?;
+                    let mir_callee = if finfo.is_extern {
+                        MirCallee::Builtin {
+                            target: "extern".to_string(),
+                            method: finfo.name.clone(),
+                        }
+                    } else if is_prelude(&finfo.module_id) {
+                        MirCallee::Builtin {
+                            target: String::new(),
+                            method: finfo.name.clone(),
+                        }
+                    } else {
+                        let fn_id = self
+                            .lowerer
+                            .lookup_workspace_fn(&self.current_module, name)
+                            .ok_or_else(|| format!("missing workspace fn `{name}`"))?;
+                        MirCallee::Fn(fn_id)
+                    };
+                    return Ok((mir_callee, mir_args));
+                }
+            }
+        }
+
+        // Case B: `Base.member(args)`
+        if let ExprKind::Field { base, field } = &callee.kind {
+            let base_unwrapped = unwrap_parens(base);
+            if let ExprKind::Ident(head) = &base_unwrapped.kind {
+                if self.lookup_local(head).is_none() && !self.is_struct_invariant_field(head) {
+                    // Module function: `ui.vstack(...)` or `helpers.double(...)`
+                    if let Some(finfo) = self
+                        .lowerer
+                        .symbols()
+                        .mod_fns
+                        .get(&(head.clone(), field.clone()))
+                        .cloned()
+                    {
+                        let mir_args = self.lower_call_args_reordered(&finfo.params, None, args)?;
+                        let mir_callee = if is_prelude(&finfo.module_id) {
+                            MirCallee::Builtin {
+                                target: head.clone(),
+                                method: field.clone(),
+                            }
+                        } else {
+                            let fn_id = self
+                                .lowerer
+                                .mod_fns
+                                .get(&(head.clone(), field.clone()))
+                                .copied()
+                                .ok_or_else(|| format!("missing mod fn `{head}.{field}`"))?;
+                            MirCallee::Fn(fn_id)
+                        };
+                        return Ok((mir_callee, mir_args));
+                    }
+
+                    // Capability operation: `Clock.now()`, `Ui.read(...)`, `Db.find_user(...)`
+                    if let Some(op_info) =
+                        self.lowerer.symbols().lookup_cap_op(head, field).cloned()
+                    {
+                        let mir_args =
+                            self.lower_call_args_reordered(&op_info.params, None, args)?;
+                        return Ok((
+                            MirCallee::CapOp {
+                                cap_name: head.clone(),
+                                op_name: field.clone(),
+                            },
+                            mir_args,
+                        ));
+                    }
+
+                    // Associated method on type: `Vec.new()`, `Lexer.new(...)`, `u64.from_u32(...)`
+                    if let Some(minfo) = self.lowerer.symbols().lookup_method(head, field).cloned()
+                    {
+                        let mir_args = self.lower_call_args_reordered(&minfo.params, None, args)?;
+                        let mir_callee = if is_prelude(&minfo.module_id) {
+                            MirCallee::Builtin {
+                                target: head.clone(),
+                                method: field.clone(),
+                            }
+                        } else {
+                            let fn_id = self
+                                .lowerer
+                                .lookup_workspace_method(head, field)
+                                .ok_or_else(|| format!("missing method `{head}.{field}`"))?;
+                            MirCallee::Fn(fn_id)
+                        };
+                        return Ok((mir_callee, mir_args));
+                    }
+
+                    // Fallback for `task.scope(...)` if not yet in prelude symbols
+                    if head == "task" && field == "scope" {
+                        let mir_args = self.lower_raw_args(args)?;
+                        return Ok((
+                            MirCallee::Builtin {
+                                target: "task".to_string(),
+                                method: "scope".to_string(),
+                            },
+                            mir_args,
+                        ));
+                    }
+                }
+            }
+
+            // Instance method call: `recv.method(args)`
+            let recv_ty = self.expr_ty(base);
+            let unwrapped_recv = unwrap_ref_ty(&recv_ty);
+            let recv_head = match &unwrapped_recv {
+                Ty::Prim(PrimTy::StaticStr) | Ty::StrLit => Some("str".to_string()),
+                Ty::IntVar => Some("i64".to_string()),
+                Ty::FloatVar => Some("f64".to_string()),
+                other => type_head_name(other),
+            };
+            if let Some(rname) = recv_head {
+                if let Some(minfo) = self.lowerer.symbols().lookup_method(&rname, field).cloned() {
+                    let self_mode = minfo
+                        .params
+                        .first()
+                        .filter(|p| p.is_self)
+                        .map(|p| p.mode)
+                        .unwrap_or(ParamMode::Borrow);
+                    let recv_arg = self.lower_receiver_arg(base, &recv_ty, self_mode)?;
+                    let mir_args =
+                        self.lower_call_args_reordered(&minfo.params, Some(recv_arg), args)?;
+                    let mir_callee = if is_prelude(&minfo.module_id) {
+                        MirCallee::Builtin {
+                            target: rname,
+                            method: field.clone(),
+                        }
+                    } else {
+                        let fn_id = self
+                            .lowerer
+                            .lookup_workspace_method(&rname, field)
+                            .ok_or_else(|| format!("missing method `{rname}.{field}`"))?;
+                        MirCallee::Fn(fn_id)
+                    };
+                    return Ok((mir_callee, mir_args));
+                }
+            }
+        }
+
+        // Case C: Indirect call (local fn / closure / field of fn type)
+        let callee_ty = self.expr_ty(callee);
+        let callee_op = self
+            .lower_expr(callee, None)?
+            .unwrap_or(Operand::Const(MirConst::Unit));
+        let mir_args = if let Ty::Fn { params, .. } = callee_ty {
+            let mut out = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                let (mode, pty) = params
+                    .get(i)
+                    .cloned()
+                    .unwrap_or((ParamMode::Borrow, Ty::Error));
+                out.push(self.lower_single_arg(arg, mode, Some(&pty))?);
+            }
+            out
+        } else {
+            self.lower_raw_args(args)?
+        };
+        Ok((MirCallee::Indirect(callee_op), mir_args))
+    }
+
+    fn lower_receiver_arg(
+        &mut self,
+        base: &Expr,
+        recv_ty: &Ty,
+        mode: ParamMode,
+    ) -> Result<MirArg, String> {
+        let needs_deref = is_ref_ty(recv_ty);
+        match mode {
+            ParamMode::Inout => {
+                let mut place = self.lower_place(base)?;
+                if needs_deref {
+                    place = place.with_projection(Projection::Deref);
+                }
+                Ok(MirArg {
+                    operand: Operand::Copy(place.clone()),
+                    inout_place: Some(place),
+                })
+            }
+            ParamMode::Take => {
+                let op = if needs_deref {
+                    let place = self.lower_place(base)?.with_projection(Projection::Deref);
+                    Operand::Move(place)
+                } else {
+                    self.lower_expr_moved_if_unique(base, None)?
+                };
+                Ok(MirArg {
+                    operand: op,
+                    inout_place: None,
+                })
+            }
+            ParamMode::Borrow => {
+                let op = if needs_deref {
+                    let place = self.lower_place(base)?.with_projection(Projection::Deref);
+                    Operand::Copy(place)
+                } else {
+                    self.lower_expr(base, None)?
+                        .unwrap_or(Operand::Const(MirConst::Unit))
+                };
+                Ok(MirArg {
+                    operand: op,
+                    inout_place: None,
+                })
+            }
+        }
+    }
+
+    fn lower_call_args_reordered(
+        &mut self,
+        params: &[ParamInfo],
+        recv_arg: Option<MirArg>,
+        args: &[CallArg],
+    ) -> Result<Vec<MirArg>, String> {
+        let non_self: Vec<&ParamInfo> = params.iter().filter(|p| !p.is_self).collect();
+        let mut slotted: Vec<Option<MirArg>> = vec![None; non_self.len()];
+        let mut extra: Vec<MirArg> = Vec::new();
+
+        // Evaluate arguments left-to-right in source order, then place in parameter order.
+        for (i, arg) in args.iter().enumerate() {
+            let idx = if let Some(ref aname) = arg.name {
+                non_self
+                    .iter()
+                    .position(|p| p.name.as_deref() == Some(aname.as_str()))
+            } else if i < non_self.len() {
+                Some(i)
+            } else {
+                None
+            };
+            let (mode, pty) = idx
+                .map(|ix| (non_self[ix].mode, Some(default_ty(&non_self[ix].ty))))
+                .unwrap_or((
+                    if arg.is_inout {
+                        ParamMode::Inout
+                    } else {
+                        ParamMode::Borrow
+                    },
+                    None,
+                ));
+            let lowered = self.lower_single_arg(arg, mode, pty.as_ref())?;
+            if self.cur_bb.is_none() {
+                return Ok(Vec::new());
+            }
+            if let Some(ix) = idx {
+                slotted[ix] = Some(lowered);
+            } else {
+                extra.push(lowered);
+            }
+        }
+
+        let mut out = Vec::with_capacity(recv_arg.is_some() as usize + non_self.len());
+        if let Some(r) = recv_arg {
+            out.push(r);
+        }
+        for item in slotted.into_iter().flatten() {
+            out.push(item);
+        }
+        out.extend(extra);
+        Ok(out)
+    }
+
+    fn lower_raw_args(&mut self, args: &[CallArg]) -> Result<Vec<MirArg>, String> {
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            let mode = if arg.is_inout {
+                ParamMode::Inout
+            } else {
+                ParamMode::Borrow
+            };
+            out.push(self.lower_single_arg(arg, mode, None)?);
+        }
+        Ok(out)
+    }
+
+    fn lower_single_arg(
+        &mut self,
+        arg: &CallArg,
+        mode: ParamMode,
+        expected: Option<&Ty>,
+    ) -> Result<MirArg, String> {
+        if arg.is_inout || mode == ParamMode::Inout {
+            let place = self.lower_place(&arg.value)?;
+            Ok(MirArg {
+                operand: Operand::Copy(place.clone()),
+                inout_place: Some(place),
+            })
+        } else if mode == ParamMode::Take {
+            let op = self.lower_expr_moved_if_unique(&arg.value, expected)?;
+            Ok(MirArg {
+                operand: op,
+                inout_place: None,
+            })
+        } else {
+            let op = self
+                .lower_expr(&arg.value, expected)?
+                .unwrap_or(Operand::Const(MirConst::Unit));
+            Ok(MirArg {
+                operand: op,
+                inout_place: None,
+            })
+        }
+    }
+
+    fn lower_old_capture(
+        &mut self,
+        inner: &Expr,
+        expected: Option<&Ty>,
+        span: &Span,
+    ) -> Result<Option<Operand>, String> {
+        let key = canonical_expr_key(inner);
+        let existing = self.old_bag.as_ref().and_then(|b| b.map.get(&key).cloned());
+        if let Some(slot_name) = existing {
+            let ty = expected.cloned().unwrap_or_else(|| self.expr_ty(inner));
+            return Ok(Some(
+                self.materialize_rvalue(Rvalue::ReadOld(slot_name), ty),
+            ));
+        }
+
+        let bag = self
+            .old_bag
+            .take()
+            .ok_or_else(|| "`old(...)` outside postcondition".to_string())?;
+        let idx = bag.captures.len();
+        let slot_name = format!("old_{idx}_{}", expr_label(inner));
+        let inner_ty = expected
+            .filter(|t| !matches!(t, Ty::Error | Ty::TypeParam(_)))
+            .cloned()
+            .unwrap_or_else(|| self.expr_ty(inner));
+        let eval_fn_name = format!("{}::__old_{idx}", bag.base_name);
+        let mut eval_fn = MirFn::new(
+            eval_fn_name.clone(),
+            &bag.module_id,
+            inner_ty.clone(),
+            inner.span.clone(),
+        );
+        for p in &bag.enclosing_params {
+            let local = eval_fn.alloc_local(Some(p.name.clone()), p.ty.clone(), false, false);
+            eval_fn.params.push(MirParam {
+                local,
+                name: p.name.clone(),
+                mode: ParamMode::Borrow,
+                ty: p.ty.clone(),
+            });
+        }
+
+        let mut fl = FnLowerer::new(
+            self.lowerer,
+            eval_fn,
+            bag.module_id.clone(),
+            bag.inline_mod.clone(),
+            eval_fn_name,
+        );
+        fl.seed_params_scope();
+        let val = fl.lower_expr(inner, Some(&inner_ty))?;
+        if let Some(bb) = fl.cur_bb {
+            let ret_op = val.unwrap_or(Operand::Const(MirConst::Unit));
+            fl.func.set_terminator(bb, Terminator::Return(ret_op));
+        }
+        let finished = fl.func;
+        let eval_fn_id = self.lowerer.program.alloc_fn(finished);
+
+        let mut bag = bag;
+        bag.map.insert(key, slot_name.clone());
+        bag.captures.push(MirOldCapture {
+            slot_name: slot_name.clone(),
+            eval_fn: eval_fn_id,
+            span: span.clone(),
+        });
+        self.old_bag = Some(bag);
+
+        Ok(Some(
+            self.materialize_rvalue(Rvalue::ReadOld(slot_name), inner_ty),
+        ))
+    }
+
+    fn lower_closure(
+        &mut self,
+        params: &[faro_syntax::ast::ClosureParam],
+        body: &Expr,
+        expected: Option<&Ty>,
+        full_expr: &Expr,
+    ) -> Result<Option<Operand>, String> {
+        let fn_ty = match expected {
+            Some(t @ Ty::Fn { .. }) => t.clone(),
+            _ => self.expr_ty(full_expr),
+        };
+        let (param_tys, ret_ty) = match &fn_ty {
+            Ty::Fn {
+                params: ps, ret, ..
+            } => (
+                ps.iter()
+                    .map(|(m, t)| (*m, default_ty(t)))
+                    .collect::<Vec<_>>(),
+                default_ty(&ret.ty),
+            ),
+            _ => (
+                vec![(ParamMode::Borrow, Ty::Prim(PrimTy::I64)); params.len()],
+                self.expr_ty(body),
+            ),
+        };
+
+        // Collect free variables in deterministic sorted order (`BTreeSet`), including `self` if captured.
+        let mut bound_stack: Vec<HashSet<String>> =
+            vec![params.iter().map(|p| p.name.clone()).collect()];
+        let mut free_vars = BTreeSet::new();
+        self.collect_free_vars(body, &mut bound_stack, &mut free_vars);
+
+        let closure_idx = self.lowerer.closure_counter;
+        self.lowerer.closure_counter += 1;
+        let closure_name = format!("{}::__closure#{closure_idx}", self.fn_label);
+        let mut closure_fn = MirFn::new(
+            closure_name.clone(),
+            &self.current_module,
+            ret_ty.clone(),
+            full_expr.span.clone(),
+        );
+        closure_fn.is_closure = true;
+
+        let mut capture_args: Vec<(String, Operand)> = Vec::new();
+        for cap_name in &free_vars {
+            let outer_local = if cap_name == "self" {
+                self.lookup_local("self")
+                    .ok_or_else(|| "missing `self` capture".to_string())?
+            } else {
+                self.lookup_local(cap_name)
+                    .ok_or_else(|| format!("missing capture `{cap_name}`"))?
+            };
+            let cap_ty = self.func.locals[outer_local.0].ty.clone();
+            let cap_is_unique = self.func.locals[outer_local.0].is_unique;
+            let cap_mode = if cap_is_unique {
+                ParamMode::Take
+            } else {
+                ParamMode::Borrow
+            };
+            let inner_local = closure_fn.alloc_local(
+                Some(cap_name.clone()),
+                cap_ty.clone(),
+                false,
+                cap_is_unique,
+            );
+            closure_fn.params.push(MirParam {
+                local: inner_local,
+                name: cap_name.clone(),
+                mode: cap_mode,
+                ty: cap_ty,
+            });
+            let outer_place = self.local_place(outer_local);
+            let op = self.operand_for_place(outer_place, cap_is_unique);
+            capture_args.push((cap_name.clone(), op));
+        }
+
+        for (i, cp) in params.iter().enumerate() {
+            let (mode, pty) = param_tys
+                .get(i)
+                .cloned()
+                .unwrap_or((ParamMode::Borrow, Ty::Error));
+            let mode = if cp.is_inout { ParamMode::Inout } else { mode };
+            let is_unique = mode == ParamMode::Take && self.lowerer.is_unique_ty(&pty);
+            let local = closure_fn.alloc_local(
+                Some(cp.name.clone()),
+                pty.clone(),
+                mode == ParamMode::Inout,
+                is_unique,
+            );
+            closure_fn.params.push(MirParam {
+                local,
+                name: cp.name.clone(),
+                mode,
+                ty: pty,
+            });
+        }
+
+        let carried_old_bag = self.old_bag.take();
+        let mut fl = FnLowerer::new(
+            self.lowerer,
+            closure_fn,
+            self.current_module.clone(),
+            self.inline_mod.clone(),
+            closure_name,
+        );
+        fl.old_bag = carried_old_bag;
+        fl.seed_params_scope();
+        let body_val = fl.lower_expr(body, Some(&ret_ty))?;
+        if let Some(bb) = fl.cur_bb {
+            let ret_op = body_val.unwrap_or(Operand::Const(MirConst::Unit));
+            fl.func.set_terminator(bb, Terminator::Return(ret_op));
+        }
+        self.old_bag = fl.old_bag.take();
+        let finished = fl.func;
+        let fn_id = self.lowerer.program.alloc_fn(finished);
+
+        Ok(Some(self.materialize_rvalue(
+            Rvalue::Closure {
+                fn_id,
+                captures: capture_args,
+            },
+            fn_ty,
+        )))
+    }
+
+    fn collect_free_vars(
+        &self,
+        expr: &Expr,
+        bound: &mut Vec<HashSet<String>>,
+        free: &mut BTreeSet<String>,
+    ) {
+        let is_bound = |name: &str, stack: &[HashSet<String>]| -> bool {
+            stack.iter().rev().any(|s| s.contains(name))
+        };
+        match &expr.kind {
+            ExprKind::SelfRef => {
+                if !is_bound("self", bound) && self.lookup_local("self").is_some() {
+                    free.insert("self".to_string());
+                }
+            }
+            ExprKind::Ident(name) => {
+                if !is_bound(name, bound) {
+                    if self.lookup_local(name).is_some() {
+                        free.insert(name.clone());
+                    } else if self.is_struct_invariant_field(name) {
+                        free.insert("self".to_string());
+                    }
+                }
+            }
+            ExprKind::Tuple(es) | ExprKind::Array(es) => {
+                for e in es {
+                    self.collect_free_vars(e, bound, free);
+                }
+            }
+            ExprKind::ArrayRepeat { elem, count } => {
+                self.collect_free_vars(elem, bound, free);
+                self.collect_free_vars(count, bound, free);
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Await(inner)
+            | ExprKind::Try(inner)
+            | ExprKind::Field { base: inner, .. } => {
+                self.collect_free_vars(inner, bound, free);
+            }
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Index {
+                base: lhs,
+                index: rhs,
+            } => {
+                self.collect_free_vars(lhs, bound, free);
+                self.collect_free_vars(rhs, bound, free);
+            }
+            ExprKind::Call { callee, args } => {
+                self.collect_free_vars(callee, bound, free);
+                for a in args {
+                    self.collect_free_vars(&a.value, bound, free);
+                }
+            }
+            ExprKind::Closure { params, body } => {
+                bound.push(params.iter().map(|p| p.name.clone()).collect());
+                self.collect_free_vars(body, bound, free);
+                bound.pop();
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.collect_free_vars(cond, bound, free);
+                self.collect_free_vars_block(then_block, bound, free);
+                if let Some(eb) = else_branch {
+                    self.collect_free_vars(eb, bound, free);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.collect_free_vars(scrutinee, bound, free);
+                for arm in arms {
+                    let mut pat_names = HashSet::new();
+                    collect_pattern_names(&arm.pattern, &mut pat_names);
+                    bound.push(pat_names);
+                    match &arm.body {
+                        ArmBody::Expr(e) | ArmBody::Fail(e) => {
+                            self.collect_free_vars(e, bound, free);
+                        }
+                        ArmBody::Return(Some(e)) => self.collect_free_vars(e, bound, free),
+                        ArmBody::Return(None) | ArmBody::Break | ArmBody::Continue => {}
+                    }
+                    bound.pop();
+                }
+            }
+            ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => {
+                self.collect_free_vars_block(b, bound, free);
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Char(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Error => {}
+        }
+    }
+
+    fn collect_free_vars_block(
+        &self,
+        block: &Block,
+        bound: &mut Vec<HashSet<String>>,
+        free: &mut BTreeSet<String>,
+    ) {
+        bound.push(HashSet::new());
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::Let { pattern, value, .. } => {
+                    self.collect_free_vars(value, bound, free);
+                    if let Some(top) = bound.last_mut() {
+                        collect_pattern_names(pattern, top);
+                    }
+                }
+                StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr(e) => {
+                    self.collect_free_vars(e, bound, free);
+                }
+                StmtKind::Assign { target, value } => {
+                    self.collect_free_vars(target, bound, free);
+                    self.collect_free_vars(value, bound, free);
+                }
+                StmtKind::While {
+                    cond,
+                    clauses,
+                    body,
+                } => {
+                    self.collect_free_vars(cond, bound, free);
+                    for c in clauses {
+                        match c {
+                            LoopClause::Invariant(e, _) | LoopClause::Decreases(e, _) => {
+                                self.collect_free_vars(e, bound, free);
+                            }
+                        }
+                    }
+                    self.collect_free_vars_block(body, bound, free);
+                }
+                StmtKind::For {
+                    pattern,
+                    iter,
+                    body,
+                    ..
+                } => {
+                    self.collect_free_vars(iter, bound, free);
+                    let mut pnames = HashSet::new();
+                    collect_pattern_names(pattern, &mut pnames);
+                    bound.push(pnames);
+                    self.collect_free_vars_block(body, bound, free);
+                    bound.pop();
+                }
+                StmtKind::With { bindings, body } => {
+                    for b in bindings {
+                        self.collect_free_vars(&b.value, bound, free);
+                    }
+                    self.collect_free_vars_block(body, bound, free);
+                }
+                StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            }
+        }
+        bound.pop();
+    }
+
+    fn lower_if(
+        &mut self,
+        cond: &Expr,
+        then_block: &Block,
+        else_branch: Option<&Expr>,
+        expected: Option<&Ty>,
+        full_expr: &Expr,
+    ) -> Result<Option<Operand>, String> {
+        let cond_op = match self.lower_expr(cond, Some(&Ty::Prim(PrimTy::Bool)))? {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+
+        let is_val = else_branch.is_some();
+        let res_ty = if is_val {
+            expected.cloned().unwrap_or_else(|| self.expr_ty(full_expr))
+        } else {
+            Ty::Prim(PrimTy::Unit)
+        };
+        let res_place = self.alloc_temp(res_ty);
+
+        let then_bb = self.func.alloc_block();
+        let else_bb = self.func.alloc_block();
+        let join_bb = self.func.alloc_block();
+
+        self.set_terminator(Terminator::Branch {
+            cond: cond_op,
+            then_bb,
+            else_bb,
+        });
+
+        let base_live = self.snapshot_live_uniques();
+        let mut reaching_live: Vec<Vec<Vec<LocalId>>> = Vec::new();
+
+        self.cur_bb = Some(then_bb);
+        let then_val = self.lower_block(then_block, is_val)?;
+        if self.cur_bb.is_some() {
+            if let Some(v) = then_val {
+                self.push_stmt(MirStmt::Assign(res_place.clone(), Rvalue::Use(v)));
+            } else {
+                self.push_stmt(MirStmt::Assign(
+                    res_place.clone(),
+                    Rvalue::Use(Operand::Const(MirConst::Unit)),
+                ));
+            }
+            reaching_live.push(self.snapshot_live_uniques());
+            self.set_terminator(Terminator::Goto(join_bb));
+        }
+
+        self.restore_live_uniques(&base_live);
+        self.cur_bb = Some(else_bb);
+        if let Some(eb) = else_branch {
+            let else_val = self.lower_expr(eb, expected)?;
+            if self.cur_bb.is_some() {
+                let v = else_val.unwrap_or(Operand::Const(MirConst::Unit));
+                self.push_stmt(MirStmt::Assign(res_place.clone(), Rvalue::Use(v)));
+                reaching_live.push(self.snapshot_live_uniques());
+                self.set_terminator(Terminator::Goto(join_bb));
+            }
+        } else {
+            self.push_stmt(MirStmt::Assign(
+                res_place.clone(),
+                Rvalue::Use(Operand::Const(MirConst::Unit)),
+            ));
+            reaching_live.push(self.snapshot_live_uniques());
+            self.set_terminator(Terminator::Goto(join_bb));
+        }
+
+        if reaching_live.is_empty() {
+            self.func.set_terminator(join_bb, Terminator::Unreachable);
+            self.cur_bb = None;
+            Ok(None)
+        } else {
+            self.intersect_live_uniques(base_live.len(), &reaching_live);
+            self.cur_bb = Some(join_bb);
+            Ok(Some(self.operand_for_place(res_place, true)))
+        }
+    }
+
+    fn lower_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        expected: Option<&Ty>,
+        full_expr: &Expr,
+    ) -> Result<Option<Operand>, String> {
+        let scrut_ty = self.expr_ty(scrutinee);
+        let scrut_op = self.lower_expr_moved_if_unique(scrutinee, None)?;
+        if self.cur_bb.is_none() {
+            return Ok(None);
+        }
+        let scrut_place = self.alloc_temp(scrut_ty.clone());
+        self.push_stmt(MirStmt::Assign(scrut_place.clone(), Rvalue::Use(scrut_op)));
+
+        let res_ty = expected.cloned().unwrap_or_else(|| self.expr_ty(full_expr));
+        let res_place = self.alloc_temp(res_ty.clone());
+        let join_bb = self.func.alloc_block();
+
+        let base_live = self.snapshot_live_uniques();
+        let mut reaching_live: Vec<Vec<Vec<LocalId>>> = Vec::new();
+
+        for arm in arms {
+            if self.cur_bb.is_none() {
+                break;
+            }
+            let next_arm_bb = self.func.alloc_block();
+            self.restore_live_uniques(&base_live);
+            self.push_scope();
+            let matched = self.lower_pattern_test_and_bind(
+                &scrut_place,
+                &scrut_ty,
+                &arm.pattern,
+                next_arm_bb,
+            )?;
+            if matched {
+                match &arm.body {
+                    ArmBody::Expr(e) => {
+                        let arm_val = self.lower_expr(e, expected)?;
+                        if self.cur_bb.is_some() {
+                            let v = arm_val.unwrap_or(Operand::Const(MirConst::Unit));
+                            self.push_stmt(MirStmt::Assign(res_place.clone(), Rvalue::Use(v)));
+                            // Capture live_uniques up to base_live before popping arm scope.
+                            let mut snap = self.snapshot_live_uniques();
+                            snap.truncate(base_live.len());
+                            reaching_live.push(snap);
+                            self.set_terminator(Terminator::Goto(join_bb));
+                        }
+                    }
+                    ArmBody::Fail(e) => {
+                        let err_val = self.lower_expr(e, None)?;
+                        if self.cur_bb.is_some() {
+                            let op = err_val.unwrap_or(Operand::Const(MirConst::Unit));
+                            self.emit_fail_cleanup(&arm.span);
+                            self.set_terminator(Terminator::Fail(op));
+                        }
+                    }
+                    ArmBody::Return(opt_e) => {
+                        let ret_ty = self.func.ret_ty.clone();
+                        let val = match opt_e {
+                            Some(e) => self
+                                .lower_expr(e, Some(&ret_ty))?
+                                .unwrap_or(Operand::Const(MirConst::Unit)),
+                            None => Operand::Const(MirConst::Unit),
+                        };
+                        if self.cur_bb.is_some() {
+                            self.emit_pop_caps_to(0);
+                            self.emit_exit_invariant_checks(&val, &arm.span);
+                            self.set_terminator(Terminator::Return(val));
+                        }
+                    }
+                    ArmBody::Break => {
+                        let target = self
+                            .loop_stack
+                            .last()
+                            .cloned()
+                            .ok_or_else(|| "`break` outside loop".to_string())?;
+                        self.emit_pop_caps_to(target.scope_depth);
+                        self.set_terminator(Terminator::Goto(target.break_bb));
+                    }
+                    ArmBody::Continue => {
+                        let target = self
+                            .loop_stack
+                            .last()
+                            .cloned()
+                            .ok_or_else(|| "`continue` outside loop".to_string())?;
+                        self.emit_pop_caps_to(target.scope_depth);
+                        self.set_terminator(Terminator::Goto(target.continue_bb));
+                    }
+                }
+            }
+            self.pop_scope();
+            self.cur_bb = Some(next_arm_bb);
+        }
+
+        if let Some(rem_bb) = self.cur_bb.take() {
+            self.func.set_terminator(
+                rem_bb,
+                Terminator::Trap {
+                    kind: "MatchNonExhaustive".into(),
+                    message: "non-exhaustive match".into(),
+                    span: full_expr.span.clone(),
+                },
+            );
+        }
+
+        if reaching_live.is_empty() {
+            self.func.set_terminator(join_bb, Terminator::Unreachable);
+            self.cur_bb = None;
+            Ok(None)
+        } else {
+            self.restore_live_uniques(&base_live);
+            self.intersect_live_uniques(base_live.len(), &reaching_live);
+            self.cur_bb = Some(join_bb);
+            Ok(Some(self.operand_for_place(res_place, true)))
+        }
+    }
+
+    fn emit_match_branch_test(
+        &mut self,
+        scrut_place: &Place,
+        test: MatchTestKind,
+        fail_bb: BlockId,
+    ) {
+        let cond = self.materialize_rvalue(
+            Rvalue::MatchTest {
+                scrutinee: Operand::Copy(scrut_place.clone()),
+                test,
+            },
+            Ty::Prim(PrimTy::Bool),
+        );
+        let ok_bb = self.func.alloc_block();
+        self.set_terminator(Terminator::Branch {
+            cond,
+            then_bb: ok_bb,
+            else_bb: fail_bb,
+        });
+        self.cur_bb = Some(ok_bb);
+    }
+
+    fn lower_pattern_test_and_bind(
+        &mut self,
+        scrut_place: &Place,
+        scrut_ty: &Ty,
+        pat: &Pattern,
+        fail_bb: BlockId,
+    ) -> Result<bool, String> {
+        match &pat.kind {
+            PatternKind::Error => Ok(true),
+            PatternKind::Ident(name) => {
+                if name == "_" {
+                    return Ok(true);
+                }
+                if name == "None" {
+                    self.emit_match_branch_test(scrut_place, MatchTestKind::IsNone, fail_bb);
+                    return Ok(true);
+                }
+                let concrete = default_ty(scrut_ty);
+                let is_unique = self.lowerer.is_unique_ty(&concrete);
+                let local = self
+                    .func
+                    .alloc_local(Some(name.clone()), concrete, false, is_unique);
+                let val = self.operand_for_place(scrut_place.clone(), is_unique);
+                self.push_stmt(MirStmt::Assign(Place::local(local), Rvalue::Use(val)));
+                self.bind_local(name.clone(), local);
+                Ok(true)
+            }
+            PatternKind::Bool(b) => {
+                self.emit_match_branch_test(scrut_place, MatchTestKind::Bool(*b), fail_bb);
+                Ok(true)
+            }
+            PatternKind::Int(raw) => {
+                let v = parse_int_lit(raw)?;
+                self.emit_match_branch_test(scrut_place, MatchTestKind::Int(v), fail_bb);
+                Ok(true)
+            }
+            PatternKind::Float(raw) => {
+                let v = parse_float_lit(raw)?;
+                self.emit_match_branch_test(scrut_place, MatchTestKind::Float(v), fail_bb);
+                Ok(true)
+            }
+            PatternKind::Str(raw) => {
+                let s = unescape_str_lit(raw);
+                self.emit_match_branch_test(scrut_place, MatchTestKind::Str(s), fail_bb);
+                Ok(true)
+            }
+            PatternKind::Char(raw) => {
+                let c = unescape_char_lit(raw)?;
+                self.emit_match_branch_test(scrut_place, MatchTestKind::Char(c), fail_bb);
+                Ok(true)
+            }
+            PatternKind::Path(segs) => {
+                if segs.as_slice() == ["None"] {
+                    self.emit_match_branch_test(scrut_place, MatchTestKind::IsNone, fail_bb);
+                } else if segs.len() == 2 {
+                    self.emit_match_branch_test(
+                        scrut_place,
+                        MatchTestKind::EnumVariant {
+                            enum_name: Some(segs[0].clone()),
+                            variant: segs[1].clone(),
+                        },
+                        fail_bb,
+                    );
+                } else if let Some(variant) = segs.first() {
+                    self.emit_match_branch_test(
+                        scrut_place,
+                        MatchTestKind::EnumVariant {
+                            enum_name: type_head_name(scrut_ty),
+                            variant: variant.clone(),
+                        },
+                        fail_bb,
+                    );
+                }
+                Ok(true)
+            }
+            PatternKind::Call { path, args } => {
+                if path.as_slice() == ["Some"] {
+                    self.emit_match_branch_test(scrut_place, MatchTestKind::IsSome, fail_bb);
+                    if let Some(sub) = args.first() {
+                        let inner_ty = match scrut_ty {
+                            Ty::Named { name, args: targs } if name == "Option" => {
+                                targs.first().map(default_ty).unwrap_or(Ty::Error)
+                            }
+                            _ => Ty::Error,
+                        };
+                        let payload_place = self.alloc_temp(inner_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            payload_place.clone(),
+                            Rvalue::ExtractField {
+                                base: Operand::Copy(scrut_place.clone()),
+                                index: 0,
+                            },
+                        ));
+                        return self.lower_pattern_test_and_bind(
+                            &payload_place,
+                            &inner_ty,
+                            sub,
+                            fail_bb,
+                        );
+                    }
+                    return Ok(true);
+                }
+                if path.as_slice() == ["Ok"] {
+                    self.emit_match_branch_test(scrut_place, MatchTestKind::IsOk, fail_bb);
+                    if let Some(sub) = args.first() {
+                        let inner_ty = default_ty(scrut_ty);
+                        let payload_place = self.alloc_temp(inner_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            payload_place.clone(),
+                            Rvalue::ExtractField {
+                                base: Operand::Copy(scrut_place.clone()),
+                                index: 0,
+                            },
+                        ));
+                        return self.lower_pattern_test_and_bind(
+                            &payload_place,
+                            &inner_ty,
+                            sub,
+                            fail_bb,
+                        );
+                    }
+                    return Ok(true);
+                }
+                if path.as_slice() == ["Err"] {
+                    self.emit_match_branch_test(scrut_place, MatchTestKind::IsErr, fail_bb);
+                    if let Some(sub) = args.first() {
+                        let err_ty = infer_err_pattern_ty(sub).unwrap_or(Ty::Error);
+                        let payload_place = self.alloc_temp(err_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            payload_place.clone(),
+                            Rvalue::ExtractField {
+                                base: Operand::Copy(scrut_place.clone()),
+                                index: 0,
+                            },
+                        ));
+                        return self.lower_pattern_test_and_bind(
+                            &payload_place,
+                            &err_ty,
+                            sub,
+                            fail_bb,
+                        );
+                    }
+                    return Ok(true);
+                }
+
+                // Enum variant with payload: `Enum.Variant(p0, p1, ...)`
+                let (enum_name, variant) = if path.len() == 2 {
+                    (Some(path[0].clone()), path[1].clone())
+                } else {
+                    (
+                        type_head_name(scrut_ty),
+                        path.first().cloned().unwrap_or_default(),
+                    )
+                };
+                self.emit_match_branch_test(
+                    scrut_place,
+                    MatchTestKind::EnumVariant {
+                        enum_name: enum_name.clone(),
+                        variant: variant.clone(),
+                    },
+                    fail_bb,
+                );
+                let payload_tys =
+                    self.resolve_enum_payload_tys(enum_name.as_deref(), &variant, scrut_ty);
+                for (idx, sub) in args.iter().enumerate() {
+                    let pty = payload_tys.get(idx).cloned().unwrap_or(Ty::Error);
+                    let payload_place = self.alloc_temp(pty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        payload_place.clone(),
+                        Rvalue::ExtractField {
+                            base: Operand::Copy(scrut_place.clone()),
+                            index: idx,
+                        },
+                    ));
+                    self.lower_pattern_test_and_bind(&payload_place, &pty, sub, fail_bb)?;
+                }
+                Ok(true)
+            }
+            PatternKind::Tuple(elems) => {
+                if elems.len() == 1 {
+                    return self.lower_pattern_test_and_bind(
+                        scrut_place,
+                        scrut_ty,
+                        &elems[0],
+                        fail_bb,
+                    );
+                }
+                self.emit_match_branch_test(
+                    scrut_place,
+                    MatchTestKind::TupleLen(elems.len()),
+                    fail_bb,
+                );
+                let elem_tys: Vec<Ty> = match scrut_ty {
+                    Ty::Tuple(ts) => ts.iter().map(default_ty).collect(),
+                    _ => vec![Ty::Error; elems.len()],
+                };
+                for (idx, sub) in elems.iter().enumerate() {
+                    let ety = elem_tys.get(idx).cloned().unwrap_or(Ty::Error);
+                    let elem_place = self.alloc_temp(ety.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        elem_place.clone(),
+                        Rvalue::ExtractField {
+                            base: Operand::Copy(scrut_place.clone()),
+                            index: idx,
+                        },
+                    ));
+                    self.lower_pattern_test_and_bind(&elem_place, &ety, sub, fail_bb)?;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn resolve_enum_payload_tys(
+        &self,
+        enum_name: Option<&str>,
+        variant: &str,
+        scrut_ty: &Ty,
+    ) -> Vec<Ty> {
+        let Some(ename) = enum_name else {
+            return Vec::new();
+        };
+        let Some(einfo) = self.lowerer.symbols().enums.get(ename) else {
+            return Vec::new();
+        };
+        let Some(raw_payload) = einfo.variants.get(variant) else {
+            return Vec::new();
+        };
+        let mut map = HashMap::new();
+        if let Ty::Named { name, args } = scrut_ty {
+            if name == ename {
+                for (tp, arg) in einfo.type_params.iter().zip(args.iter()) {
+                    map.insert(tp.clone(), arg.clone());
+                }
+            }
+        }
+        raw_payload
+            .iter()
+            .map(|t| default_ty(&t.subst(&map)))
+            .collect()
+    }
+}
+
+fn is_prelude(module_id: &str) -> bool {
+    module_id == "<prelude>" || module_id.starts_with("<prelude>::")
+}
+
+fn is_ref_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named { name, .. } if matches!(name.as_str(), "Ref" | "MutRef"))
+}
+
+fn unwrap_ref_ty(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Named { name, args } if matches!(name.as_str(), "Ref" | "MutRef") => {
+            args.first().cloned().unwrap_or(Ty::Error)
+        }
+        other => other.clone(),
+    }
+}
+
+fn collection_elem_ty(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Array(et, _) => Some(default_ty(et)),
+        Ty::Named { name, args }
+            if matches!(name.as_str(), "Slice" | "MutSlice" | "Vec" | "StaticSlice") =>
+        {
+            args.first().map(default_ty)
+        }
+        _ => None,
+    }
+}
+
+fn default_ty(ty: &Ty) -> Ty {
+    match ty {
+        Ty::IntVar => Ty::Prim(PrimTy::I64),
+        Ty::FloatVar => Ty::Prim(PrimTy::F64),
+        Ty::StrLit => Ty::Prim(PrimTy::StaticStr),
+        Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(default_ty).collect()),
+        Ty::Array(elem, len) => Ty::Array(Box::new(default_ty(elem)), *len),
+        Ty::Range(inner) => Ty::Range(Box::new(default_ty(inner))),
+        Ty::Named { name, args } => Ty::Named {
+            name: name.clone(),
+            args: args.iter().map(default_ty).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn unwrap_parens(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Tuple(elems) = &expr.kind {
+        if elems.len() == 1 {
+            expr = &elems[0];
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
+fn unwrap_await_and_parens(mut expr: &Expr) -> &Expr {
+    loop {
+        expr = unwrap_parens(expr);
+        if let ExprKind::Await(inner) = &expr.kind {
+            expr = inner;
+        } else {
+            return expr;
+        }
+    }
+}
+
+fn resolve_contract_err_ty(symbols: &SymbolTable, ret: &Option<RetType>) -> Ty {
+    let mut errs = BTreeSet::new();
+    if let Some(rt) = ret {
+        for ep in &rt.errors {
+            let name = ep.segments.join(".");
+            if symbols.enums.contains_key(&name) {
+                errs.insert(name);
+            }
+        }
+    }
+    if errs.len() == 1 {
+        Ty::Named {
+            name: errs.into_iter().next().unwrap(),
+            args: vec![],
+        }
+    } else if errs.is_empty() {
+        Ty::Prim(PrimTy::Never)
+    } else {
+        Ty::ErrorUnion(errs)
+    }
+}
+
+fn infer_err_pattern_ty(pat: &Pattern) -> Option<Ty> {
+    match &pat.kind {
+        PatternKind::Path(segs) | PatternKind::Call { path: segs, .. } if segs.len() == 2 => {
+            Some(Ty::Named {
+                name: segs[0].clone(),
+                args: vec![],
+            })
+        }
+        _ => None,
+    }
+}
+
+fn block_contains_break(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_contains_break)
+}
+
+fn stmt_contains_break(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Break => true,
+        StmtKind::With { body, .. } => block_contains_break(body),
+        StmtKind::Expr(e) => expr_contains_break(e),
+        _ => false,
+    }
+}
+
+fn expr_contains_break(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            block_contains_break(then_block)
+                || else_branch.as_deref().is_some_and(expr_contains_break)
+        }
+        ExprKind::Match { arms, .. } => arms.iter().any(|arm| match &arm.body {
+            ArmBody::Break => true,
+            ArmBody::Expr(e) => expr_contains_break(e),
+            _ => false,
+        }),
+        ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => block_contains_break(b),
+        _ => false,
+    }
+}
+
+fn collect_pattern_names(pat: &Pattern, out: &mut HashSet<String>) {
+    match &pat.kind {
+        PatternKind::Ident(n) if n != "_" && n != "None" => {
+            out.insert(n.clone());
+        }
+        PatternKind::Tuple(ps) | PatternKind::Call { args: ps, .. } => {
+            for p in ps {
+                collect_pattern_names(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn type_arg_name(expr: &Expr) -> String {
+    match &unwrap_parens(expr).kind {
+        ExprKind::Ident(s) => s.clone(),
+        ExprKind::Field { base, field } => format!("{}.{field}", type_arg_name(base)),
+        other => format!("{other:?}"),
+    }
+}
+
+fn parse_int_lit(raw: &str) -> Result<i128, String> {
+    let clean = raw.replace('_', "");
+    let res = if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        i128::from_str_radix(hex, 16)
+    } else if let Some(bin) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        i128::from_str_radix(bin, 2)
+    } else if let Some(oct) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
+        i128::from_str_radix(oct, 8)
+    } else {
+        clean.parse::<i128>()
+    };
+    res.map_err(|e| format!("invalid integer literal `{raw}`: {e}"))
+}
+
+fn parse_float_lit(raw: &str) -> Result<f64, String> {
+    let clean = raw.replace('_', "");
+    clean
+        .parse::<f64>()
+        .map_err(|e| format!("invalid float literal `{raw}`: {e}"))
+}
+
+fn unescape_str_lit(raw: &str) -> String {
+    let inner = if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    unescape_inner(inner)
+}
+
+fn unescape_char_lit(raw: &str) -> Result<char, String> {
+    let inner = if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    let unescaped = unescape_inner(inner);
+    let mut chars = unescaped.chars();
+    let ch = chars
+        .next()
+        .ok_or_else(|| format!("empty char literal `{raw}`"))?;
+    Ok(ch)
+}
+
+fn unescape_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some('0') => out.push('\0'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn expr_label(expr: &Expr) -> String {
+    match &unwrap_parens(expr).kind {
+        ExprKind::Ident(s) => s.clone(),
+        ExprKind::SelfRef => "self".to_string(),
+        ExprKind::Int(s) | ExprKind::Float(s) | ExprKind::Str(s) | ExprKind::Char(s) => s.clone(),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Field { base, field } => format!("{}.{field}", expr_label(base)),
+        ExprKind::Index { base, index } => format!("{}[{}]", expr_label(base), expr_label(index)),
+        ExprKind::Unary { op, expr: inner } => {
+            let sym = match op {
+                UnaryOp::Neg => "-",
+                UnaryOp::Not => "!",
+            };
+            format!("{sym}{}", expr_label(inner))
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let sym = match op {
+                BinaryOp::Or => "||",
+                BinaryOp::And => "&&",
+                BinaryOp::Eq => "==",
+                BinaryOp::Ne => "!=",
+                BinaryOp::Lt => "<",
+                BinaryOp::Le => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Ge => ">=",
+                BinaryOp::Range => "..",
+                BinaryOp::BitOr => "|",
+                BinaryOp::BitXor => "^",
+                BinaryOp::BitAnd => "&",
+                BinaryOp::Shl => "<<",
+                BinaryOp::Shr => ">>",
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+                BinaryOp::Rem => "%",
+            };
+            format!("{} {sym} {}", expr_label(lhs), expr_label(rhs))
+        }
+        ExprKind::Call { callee, args } => {
+            let rendered: Vec<String> = args.iter().map(|a| expr_label(&a.value)).collect();
+            format!("{}({})", expr_label(callee), rendered.join(", "))
+        }
+        ExprKind::Tuple(elems) => {
+            let rendered: Vec<String> = elems.iter().map(expr_label).collect();
+            format!("({})", rendered.join(", "))
+        }
+        ExprKind::Match { .. } => "match".to_string(),
+        ExprKind::If { .. } => "if".to_string(),
+        _ => "expr".to_string(),
+    }
+}
+
+fn canonical_expr_key(expr: &Expr) -> String {
+    match &unwrap_parens(expr).kind {
+        ExprKind::Ident(s) => format!("id({s})"),
+        ExprKind::SelfRef => "self".to_string(),
+        ExprKind::Int(s) => format!("int({s})"),
+        ExprKind::Float(s) => format!("flt({s})"),
+        ExprKind::Str(s) => format!("str({s})"),
+        ExprKind::Char(s) => format!("chr({s})"),
+        ExprKind::Bool(b) => format!("bool({b})"),
+        ExprKind::Field { base, field } => format!("fld({}, {field})", canonical_expr_key(base)),
+        ExprKind::Index { base, index } => {
+            format!(
+                "idx({}, {})",
+                canonical_expr_key(base),
+                canonical_expr_key(index)
+            )
+        }
+        ExprKind::Unary { op, expr } => format!("un({op:?}, {})", canonical_expr_key(expr)),
+        ExprKind::Binary { op, lhs, rhs } => format!(
+            "bin({op:?}, {}, {})",
+            canonical_expr_key(lhs),
+            canonical_expr_key(rhs)
+        ),
+        ExprKind::Call { callee, args } => {
+            let ps: Vec<String> = args
+                .iter()
+                .map(|a| format!("{:?}:{}", a.name, canonical_expr_key(&a.value)))
+                .collect();
+            format!("call({}, [{}])", canonical_expr_key(callee), ps.join(","))
+        }
+        ExprKind::Tuple(elems) => {
+            let ps: Vec<String> = elems.iter().map(canonical_expr_key).collect();
+            format!("tup({})", ps.join(","))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use faro_check::{check_workspace_detailed, SourceFile};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn lower_single(name: &str, src: &str) -> MirProgram {
+        let checked = check_workspace_detailed(&[SourceFile {
+            name: name.to_string(),
+            content: src.to_string(),
+        }]);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "frontend diagnostics on {name}: {:#?}",
+            checked.diagnostics
+        );
+        lower_workspace(&checked).expect("lowering should succeed")
+    }
+
+    fn lower_spec_file(filename: &str) -> MirProgram {
+        let path = repo_root().join("spec/examples/valid").join(filename);
+        let src = fs::read_to_string(&path).expect("read spec file");
+        lower_single(filename, &src)
+    }
+
+    fn assert_valid_cfg(func: &MirFn) {
+        assert!(!func.blocks.is_empty(), "fn {} has no blocks", func.name);
+        let n = func.blocks.len();
+        for (idx, bb) in func.blocks.iter().enumerate() {
+            assert_eq!(bb.id.0, idx, "block id mismatch in {}", func.name);
+            match &bb.terminator {
+                Terminator::Goto(target) => assert!(target.0 < n, "bad goto in {}", func.name),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    assert!(then_bb.0 < n, "bad then_bb in {}", func.name);
+                    assert!(else_bb.0 < n, "bad else_bb in {}", func.name);
+                }
+                Terminator::Call {
+                    next_bb,
+                    unwind_fail_bb,
+                    ..
+                } => {
+                    assert!(next_bb.0 < n, "bad next_bb in {}", func.name);
+                    if let Some(u) = unwind_fail_bb {
+                        assert!(u.0 < n, "bad unwind_fail_bb in {}", func.name);
+                    }
+                }
+                Terminator::Return(_)
+                | Terminator::Fail(_)
+                | Terminator::Trap { .. }
+                | Terminator::Unreachable => {}
+            }
+        }
+        assert!(
+            !matches!(func.blocks[0].terminator, Terminator::Unreachable),
+            "entry block of {} is Unreachable",
+            func.name
+        );
+    }
+
+    fn has_callees(func: &MirFn, pred: impl Fn(&MirCallee) -> bool) -> bool {
+        func.blocks.iter().any(|bb| {
+            matches!(
+                &bb.terminator,
+                Terminator::Call { callee, .. } if pred(callee)
+            )
+        })
+    }
+
+    #[test]
+    fn rejects_workspace_with_diagnostics_or_missing_types() {
+        let bad = check_workspace_detailed(&[SourceFile {
+            name: "bad.faro".into(),
+            content: "pub fn f() -> u64 { return \"not_an_int\" }".into(),
+        }]);
+        assert!(!bad.diagnostics.is_empty());
+        assert!(lower_workspace(&bad).is_err());
+
+        let mut no_typed = check_workspace_detailed(&[SourceFile {
+            name: "ok.faro".into(),
+            content: "pub fn main() -> u64 { return 0 }".into(),
+        }]);
+        no_typed.typed = None;
+        assert!(lower_workspace(&no_typed).is_err());
+    }
+
+    #[test]
+    fn lowers_01_ledger_contract_with_old_captures_and_clauses() {
+        let prog = lower_spec_file("01_ledger_contract.faro");
+        let debit_id = prog
+            .lookup_fn("01_ledger_contract.faro", "debit")
+            .expect("debit fn");
+        let debit = prog.get_fn(debit_id).unwrap();
+        assert_valid_cfg(debit);
+        assert!(debit.is_fallible);
+        assert_eq!(debit.requires.len(), 1);
+        assert_eq!(debit.ensures.len(), 2);
+        assert_eq!(debit.onfails.len(), 2);
+        assert_eq!(debit.old_captures.len(), 2);
+
+        let cap_names: Vec<&str> = debit
+            .old_captures
+            .iter()
+            .map(|c| c.slot_name.as_str())
+            .collect();
+        assert!(
+            cap_names.iter().any(|n| n.contains("acc.balance")),
+            "expected acc.balance old capture, got {cap_names:?}"
+        );
+        assert!(
+            cap_names.iter().any(|n| n.contains("acc.updated_at")),
+            "expected acc.updated_at old capture, got {cap_names:?}"
+        );
+
+        for cap in &debit.old_captures {
+            let eval_fn = prog.get_fn(cap.eval_fn).unwrap();
+            assert_valid_cfg(eval_fn);
+            assert_eq!(eval_fn.params.len(), debit.params.len());
+        }
+
+        let ensure0 = prog.get_fn(debit.ensures[0].eval_fn).unwrap();
+        assert_valid_cfg(ensure0);
+        assert_eq!(ensure0.params.len(), debit.params.len() + 1);
+        assert_eq!(ensure0.params.last().unwrap().name, "result");
+        assert!(ensure0.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::Assign(_, Rvalue::ReadOld(_))))
+        }));
+
+        let onfail0 = prog.get_fn(debit.onfails[0].eval_fn).unwrap();
+        assert_valid_cfg(onfail0);
+        assert_eq!(onfail0.params.len(), debit.params.len() + 1);
+        assert_eq!(onfail0.params.last().unwrap().name, "err");
+
+        assert!(has_callees(debit, |c| {
+            matches!(c, MirCallee::CapOp { cap_name, op_name } if cap_name == "Clock" && op_name == "now")
+        }));
+    }
+
+    #[test]
+    fn lowers_02_view_lexer_with_valid_cfgs() {
+        let prog = lower_spec_file("02_view_lexer.faro");
+        let next_id = prog.lookup_method("Lexer", "next").expect("Lexer.next");
+        let next_fn = prog.get_fn(next_id).unwrap();
+        assert_valid_cfg(next_fn);
+
+        let fal_id = prog
+            .lookup_fn("02_view_lexer.faro", "first_and_last")
+            .expect("first_and_last");
+        let fal_fn = prog.get_fn(fal_id).unwrap();
+        assert_valid_cfg(fal_fn);
+        assert!(has_callees(
+            fal_fn,
+            |c| matches!(c, MirCallee::Fn(id) if *id == next_id)
+        ));
+    }
+
+    #[test]
+    fn lowers_05_systems_static_ffi_statics_and_extern_call() {
+        let prog = lower_spec_file("05_systems_static_ffi.faro");
+        let static_names: Vec<&str> = prog.statics.iter().map(|s| s.name.as_str()).collect();
+        assert!(static_names.contains(&"TICKS"));
+        assert!(static_names.contains(&"BANNER"));
+        assert!(static_names.contains(&"BOOT_STACK"));
+        for st in &prog.statics {
+            assert_valid_cfg(prog.get_fn(st.init_fn).unwrap());
+        }
+
+        let debit_ffi_id = prog
+            .lookup_fn("05_systems_static_ffi.faro", "faro_ledger_debit")
+            .expect("faro_ledger_debit");
+        let debit_ffi = prog.get_fn(debit_ffi_id).unwrap();
+        assert_valid_cfg(debit_ffi);
+        assert!(has_callees(debit_ffi, |c| {
+            matches!(c, MirCallee::Builtin { target, method } if target == "extern" && method == "memcmp")
+        }));
+
+        let isr_id = prog
+            .lookup_fn("05_systems_static_ffi.faro", "timer_isr")
+            .expect("timer_isr");
+        let isr = prog.get_fn(isr_id).unwrap();
+        assert_valid_cfg(isr);
+        assert!(isr.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::Assign(_, Rvalue::ReadStatic(n)) if n == "TICKS"))
+        }));
+    }
+
+    #[test]
+    fn lowers_06_kernel_uart_unique_repr_c_and_cap_impl() {
+        let prog = lower_spec_file("06_kernel_uart.faro");
+        let ns = prog.structs.get("Ns16550").expect("Ns16550");
+        assert!(ns.is_unique);
+        assert!(!ns.is_repr_c);
+
+        let regs = prog.structs.get("Ns16550Regs").expect("Ns16550Regs");
+        assert!(regs.is_repr_c);
+
+        assert!(prog
+            .lookup_cap_op("Uart", "Ns16550", "write_byte")
+            .is_some());
+
+        let kmain_id = prog
+            .lookup_fn("06_kernel_uart.faro", "kmain")
+            .expect("kmain");
+        let kmain = prog.get_fn(kmain_id).unwrap();
+        assert_valid_cfg(kmain);
+        assert!(has_callees(kmain, |c| {
+            matches!(c, MirCallee::CapOp { cap_name, op_name } if cap_name == "Hardware" && op_name == "map")
+        }));
+        assert!(kmain.blocks.iter().any(|bb| {
+            bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::PushCap { cap_name, inout_place: Some(_), .. } if cap_name == "Uart"
+                )
+            })
+        }));
+
+        let print_id = prog
+            .lookup_fn("06_kernel_uart.faro", "console_print")
+            .expect("console_print");
+        let print_fn = prog.get_fn(print_id).unwrap();
+        assert_valid_cfg(print_fn);
+        assert!(has_callees(print_fn, |c| {
+            matches!(c, MirCallee::CapOp { cap_name, op_name } if cap_name == "Uart" && op_name == "write_byte")
+        }));
+    }
+
+    #[test]
+    fn lowers_08_ui_counter_view_lifted_closures_and_captures() {
+        let prog = lower_spec_file("08_ui_counter_view.faro");
+        let view_id = prog
+            .lookup_fn("08_ui_counter_view.faro", "counter_view")
+            .expect("counter_view");
+        let view_fn = prog.get_fn(view_id).unwrap();
+        assert_valid_cfg(view_fn);
+
+        let closures: Vec<&MirFn> = prog.fns.iter().filter(|f| f.is_closure).collect();
+        assert_eq!(closures.len(), 2, "expected 2 lifted closures");
+        for cl in &closures {
+            assert_valid_cfg(cl);
+        }
+
+        let outer_closure = closures
+            .iter()
+            .find(|c| {
+                has_callees(c, |cal| {
+                    matches!(cal, MirCallee::CapOp { cap_name, op_name } if cap_name == "Ui" && op_name == "update")
+                })
+            })
+            .expect("outer on_click closure");
+        assert_eq!(outer_closure.params.len(), 1);
+        assert_eq!(outer_closure.params[0].name, "count");
+
+        let has_capture_assign = view_fn.blocks.iter().any(|bb| {
+            bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::Assign(_, Rvalue::Closure { fn_id, captures })
+                    if *fn_id == outer_closure.id && captures.len() == 1 && captures[0].0 == "count"
+                )
+            })
+        });
+        assert!(has_capture_assign, "counter_view must capture `count`");
+    }
+
+    #[test]
+    fn lowers_09_verify_find_loop_invariants_decreases_and_forall() {
+        let prog = lower_spec_file("09_verify_find.faro");
+        let find_id = prog.lookup_fn("09_verify_find.faro", "find").expect("find");
+        let find_fn = prog.get_fn(find_id).unwrap();
+        assert_valid_cfg(find_fn);
+        assert_eq!(find_fn.ensures.len(), 1);
+
+        let inv_count: usize = find_fn
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.stmts)
+            .filter(|s| {
+                matches!(
+                    s,
+                    MirStmt::ContractCheck {
+                        kind: ContractKind::LoopInvariant,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let dec_count: usize = find_fn
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.stmts)
+            .filter(|s| {
+                matches!(
+                    s,
+                    MirStmt::ContractCheck {
+                        kind: ContractKind::LoopDecreases,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(inv_count, 2);
+        assert_eq!(dec_count, 1);
+
+        assert!(has_callees(find_fn, |c| {
+            matches!(c, MirCallee::Builtin { target, method } if target.is_empty() && method == "forall")
+        }));
+
+        let ensure_fn = prog.get_fn(find_fn.ensures[0].eval_fn).unwrap();
+        assert_valid_cfg(ensure_fn);
+        assert!(has_callees(ensure_fn, |c| {
+            matches!(c, MirCallee::Builtin { target, method } if target.is_empty() && method == "forall")
+        }));
+    }
+
+    #[test]
+    fn lowers_with_push_pop_on_normal_return_fail_break_continue() {
+        let src = r#"
+pub enum E { Boom }
+pub cap Log {
+    fn info(self, msg: str)
+}
+pub struct StdLog {}
+impl Log for StdLog {
+    fn info(self, msg: str) {}
+}
+pub fn test_exits(l: StdLog, mode: i64) -> i64 ! E {
+    let mut i: i64 = 0
+    while i < 5 {
+        with { Log: l } {
+            if mode == 0 { return 10 }
+            if mode == 1 { fail E.Boom }
+            if mode == 2 {
+                i = i + 1
+                continue
+            }
+            if mode == 3 { break }
+            Log.info("ok")
+        }
+        i = i + 1
+    }
+    return i
+}
+"#;
+        let prog = lower_single("with_exits.faro", src);
+        let fn_id = prog.lookup_fn("with_exits.faro", "test_exits").unwrap();
+        let f = prog.get_fn(fn_id).unwrap();
+        assert_valid_cfg(f);
+
+        let mut push_count = 0usize;
+        let mut pop_before_return = false;
+        let mut pop_before_fail = false;
+        let mut pop_total = 0usize;
+        for bb in &f.blocks {
+            let pops = bb
+                .stmts
+                .iter()
+                .filter(|s| matches!(s, MirStmt::PopCap))
+                .count();
+            push_count += bb
+                .stmts
+                .iter()
+                .filter(|s| matches!(s, MirStmt::PushCap { .. }))
+                .count();
+            pop_total += pops;
+            if matches!(bb.terminator, Terminator::Return(_)) && pops > 0 {
+                pop_before_return = true;
+            }
+            if matches!(bb.terminator, Terminator::Fail(_)) && pops > 0 {
+                pop_before_fail = true;
+            }
+        }
+        assert_eq!(push_count, 1);
+        assert!(
+            pop_before_return,
+            "expected PopCap on early return inside with"
+        );
+        assert!(pop_before_fail, "expected PopCap on fail inside with");
+        assert!(
+            pop_total >= 5,
+            "expected PopCap on normal, return, fail, continue, and break paths; got {pop_total}"
+        );
+    }
+
+    #[test]
+    fn lowers_match_all_pattern_kinds() {
+        let src = r#"
+pub enum ErrK { Bad(i64), Empty }
+pub enum Shape { Circle(i64), Point }
+pub fn fallible(x: i64) -> i64 ! ErrK {
+    if x < 0 { fail ErrK.Bad(x) }
+    return x
+}
+pub fn match_all(opt: Option<i64>, s: Shape, pair: (i64, bool), k: i64) -> i64 {
+    let a = match opt {
+        Some(v) => v,
+        None => 0,
+    }
+    let b = match s {
+        Shape.Circle(r) => r,
+        Shape.Point => 1,
+    }
+    let c = match pair {
+        (1, true) => 10,
+        _ => 20,
+    }
+    let d = match fallible(k) {
+        Ok(v) => v,
+        Err(ErrK.Bad(code)) => code,
+        Err(ErrK.Empty) => -1,
+    }
+    return a + b + c + d
+}
+"#;
+        let prog = lower_single("match_all.faro", src);
+        let fn_id = prog.lookup_fn("match_all.faro", "match_all").unwrap();
+        let f = prog.get_fn(fn_id).unwrap();
+        assert_valid_cfg(f);
+
+        let tests: Vec<&MatchTestKind> = f
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.stmts)
+            .filter_map(|s| match s {
+                MirStmt::Assign(_, Rvalue::MatchTest { test, .. }) => Some(test),
+                _ => None,
+            })
+            .collect();
+        assert!(tests.iter().any(|t| matches!(t, MatchTestKind::IsSome)));
+        assert!(tests.iter().any(|t| matches!(t, MatchTestKind::IsNone)));
+        assert!(tests.iter().any(|t| matches!(t, MatchTestKind::IsOk)));
+        assert!(tests.iter().any(|t| matches!(t, MatchTestKind::IsErr)));
+        assert!(tests.iter().any(|t| matches!(
+            t,
+            MatchTestKind::EnumVariant {
+                enum_name: Some(en),
+                variant
+            } if en == "Shape" && variant == "Circle"
+        )));
+        assert!(tests.iter().any(|t| matches!(t, MatchTestKind::Int(1))));
+        assert!(tests.iter().any(|t| matches!(t, MatchTestKind::Bool(true))));
+    }
+
+    #[test]
+    fn lowers_for_and_for_inout_loops() {
+        let src = r#"
+pub fn loops(inout xs: Vec<u32>, arr: [u32; 3]) -> u32 {
+    let mut sum: u32 = 0
+    for i in 0..xs.len() {
+        if i < 3 {
+            sum = sum + arr[i]
+        }
+    }
+    for inout x in xs {
+        if x == 0 { continue }
+        if x == 1 { break }
+        x = x + 10
+    }
+    for x in xs.as_slice() {
+        sum = sum + x
+    }
+    return sum
+}
+"#;
+        let prog = lower_single("for_loops.faro", src);
+        let fn_id = prog.lookup_fn("for_loops.faro", "loops").unwrap();
+        let f = prog.get_fn(fn_id).unwrap();
+        assert_valid_cfg(f);
+
+        let has_place_ref = f.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::Assign(_, Rvalue::PlaceRef { is_mut: true, .. })))
+        });
+        assert!(has_place_ref, "for inout must bind a mutable PlaceRef");
+
+        let has_deref_write = f.blocks.iter().any(|bb| {
+            bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::Assign(p, _) if p.projections.contains(&Projection::Deref)
+                )
+            })
+        });
+        assert!(
+            has_deref_write,
+            "assigning to `x` inside `for inout` must deref PlaceRef"
+        );
+    }
+
+    #[test]
+    fn lowers_named_arg_reordering_in_calls_and_struct_ctors() {
+        let src = r#"
+pub struct Pair {
+    pub first: i64,
+    pub second: bool,
+}
+pub fn sub(a: i64, b: i64) -> i64 {
+    return a - b
+}
+pub fn call_reordered() -> (i64, Pair) {
+    let r = sub(b: 3, a: 10)
+    let p = Pair(second: true, first: r)
+    return (r, p)
+}
+"#;
+        let prog = lower_single("named_args.faro", src);
+        let sub_id = prog.lookup_fn("named_args.faro", "sub").unwrap();
+        let fn_id = prog.lookup_fn("named_args.faro", "call_reordered").unwrap();
+        let f = prog.get_fn(fn_id).unwrap();
+        assert_valid_cfg(f);
+
+        let call_args = f
+            .blocks
+            .iter()
+            .find_map(|bb| match &bb.terminator {
+                Terminator::Call {
+                    callee: MirCallee::Fn(id),
+                    args,
+                    ..
+                } if *id == sub_id => Some(args),
+                _ => None,
+            })
+            .expect("call to sub");
+        assert_eq!(call_args.len(), 2);
+        assert!(
+            matches!(call_args[0].operand, Operand::Const(MirConst::Int(10, _))),
+            "first arg must be `a: 10`, got {:?}",
+            call_args[0]
+        );
+        assert!(
+            matches!(call_args[1].operand, Operand::Const(MirConst::Int(3, _))),
+            "second arg must be `b: 3`, got {:?}",
+            call_args[1]
+        );
+
+        let struct_fields = f
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.stmts)
+            .find_map(|s| match s {
+                MirStmt::Assign(_, Rvalue::Struct { type_name, fields }) if type_name == "Pair" => {
+                    Some(fields)
+                }
+                _ => None,
+            })
+            .expect("Pair struct ctor");
+        assert_eq!(struct_fields[0].0, "first");
+        assert_eq!(struct_fields[1].0, "second");
+    }
+
+    #[test]
+    fn emits_discard_unique_in_reverse_order_on_fail_and_try() {
+        let src = r#"
+pub enum ErrA { Boom }
+pub unique struct Token {
+    pub id: u64,
+}
+impl Token {
+    pub fn new(id: u64) -> Token { return Token(id: id) }
+    pub fn discard(take self) {}
+}
+pub fn may_fail(flag: bool) -> u64 ! ErrA {
+    if flag { fail ErrA.Boom }
+    return 1
+}
+pub fn use_tokens(flag1: bool, flag2: bool) -> () ! ErrA {
+    let t1 = Token.new(1)
+    let t2 = Token.new(2)
+    if flag1 {
+        fail ErrA.Boom
+    }
+    t2.discard()
+    let _x = may_fail(flag2)?
+    t1.discard()
+}
+"#;
+        let prog = lower_single("unique_discard.faro", src);
+        let tok_def = prog.structs.get("Token").expect("Token struct");
+        assert!(tok_def.is_unique);
+        assert!(tok_def.discard_fn.is_some());
+
+        let fn_id = prog.lookup_fn("unique_discard.faro", "use_tokens").unwrap();
+        let f = prog.get_fn(fn_id).unwrap();
+        assert_valid_cfg(f);
+
+        let t1_id = f
+            .locals
+            .iter()
+            .find(|l| l.name.as_deref() == Some("t1"))
+            .unwrap()
+            .id;
+        let t2_id = f
+            .locals
+            .iter()
+            .find(|l| l.name.as_deref() == Some("t2"))
+            .unwrap()
+            .id;
+
+        let fail_blocks: Vec<&crate::ir::BasicBlock> = f
+            .blocks
+            .iter()
+            .filter(|bb| matches!(bb.terminator, Terminator::Fail(_)))
+            .collect();
+        assert_eq!(
+            fail_blocks.len(),
+            2,
+            "expected 2 fail blocks (explicit fail + ? unwind)"
+        );
+
+        let two_discards = fail_blocks.iter().find(|bb| {
+            let ds: Vec<_> = bb
+                .stmts
+                .iter()
+                .filter_map(|s| match s {
+                    MirStmt::DiscardUnique { local, .. } => Some(*local),
+                    _ => None,
+                })
+                .collect();
+            ds == vec![t2_id, t1_id]
+        });
+        assert!(
+            two_discards.is_some(),
+            "expected explicit fail to discard [t2, t1] in reverse order"
+        );
+
+        let one_discard = fail_blocks.iter().find(|bb| {
+            let ds: Vec<_> = bb
+                .stmts
+                .iter()
+                .filter_map(|s| match s {
+                    MirStmt::DiscardUnique { local, .. } => Some(*local),
+                    _ => None,
+                })
+                .collect();
+            ds == vec![t1_id]
+        });
+        assert!(
+            one_discard.is_some(),
+            "expected `?` unwind after `t2.discard()` to discard only [t1]"
+        );
+    }
+
+    #[test]
+    fn lowers_struct_invariants_mod_fns_consts_and_tests() {
+        let src = r#"
+mod helpers {
+    pub fn double(x: u64) -> u64 { return x * 2 }
+}
+pub const BASE: u64 = 10
+pub struct Positive {
+    pub val: u64,
+    invariant val > 0
+}
+impl Positive {
+    pub fn bump(inout self) {
+        self.val = self.val + 1
+    }
+}
+@test
+fn check_positive() {
+    let mut p = Positive(val: BASE)
+    p.bump()
+    let d = helpers.double(p.val)
+    assert(d > 0)
+}
+pub fn main() -> u64 { return 0 }
+"#;
+        let prog = lower_single("extras.faro", src);
+        assert!(prog.consts.contains_key("BASE"));
+        assert!(prog.entry_main.is_some());
+        assert_eq!(prog.tests.len(), 1);
+
+        let pos = prog.structs.get("Positive").expect("Positive");
+        assert_eq!(pos.invariants.len(), 1);
+        let inv_fn = prog.get_fn(pos.invariants[0].eval_fn).unwrap();
+        assert_valid_cfg(inv_fn);
+        assert_eq!(inv_fn.params.len(), 1);
+        assert_eq!(inv_fn.params[0].name, "self");
+        assert!(inv_fn.blocks.iter().any(|bb| {
+            bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::Assign(_, Rvalue::Binary(_, Operand::Copy(p), _))
+                    if p.projections == vec![Projection::Field("val".into())]
+                )
+            })
+        }));
+
+        let bump_id = prog.lookup_method("Positive", "bump").unwrap();
+        let bump_fn = prog.get_fn(bump_id).unwrap();
+        assert!(bump_fn.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::InvariantCheck { type_name, .. } if type_name == "Positive"))
+        }));
+
+        let test_fn = prog.get_fn(prog.tests[0]).unwrap();
+        assert_valid_cfg(test_fn);
+        assert!(test_fn.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::InvariantCheck { type_name, .. } if type_name == "Positive"))
+        }));
+    }
+
+    #[test]
+    fn lowers_all_fifteen_phase0a_reference_programs() {
+        let dir = repo_root().join("bench/phase0a/references/faro");
+        if !dir.exists() {
+            return;
+        }
+        let mut entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read phase0a dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("faro"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        assert_eq!(entries.len(), 15, "expected 15 phase0a reference programs");
+
+        for entry in entries {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            let src = fs::read_to_string(entry.path()).expect("read ref file");
+            let prog = lower_single(&fname, &src);
+            for func in &prog.fns {
+                assert_valid_cfg(func);
+            }
+            if fname == "g01_directed_weighted_graph.faro" {
+                let add_edge_id = prog.lookup_fn(&fname, "add_edge").unwrap();
+                let add_edge = prog.get_fn(add_edge_id).unwrap();
+                // `node.edges.push(...)` must deref MutRef<GraphNode> before `.edges`!
+                let has_deref_edges_push = add_edge.blocks.iter().any(|bb| {
+                    matches!(
+                        &bb.terminator,
+                        Terminator::Call {
+                            callee: MirCallee::Builtin { target, method },
+                            args,
+                            ..
+                        } if target == "Vec" && method == "push"
+                            && args.first().and_then(|a| a.inout_place.as_ref()).is_some_and(|p| {
+                                p.projections == vec![Projection::Deref, Projection::Field("edges".into())]
+                            })
+                    )
+                });
+                assert!(
+                    has_deref_edges_push,
+                    "expected `node.edges.push(...)` to deref MutRef<GraphNode>"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lowers_short_circuit_static_mut_self_capture_and_with_discard_order() {
+        let src = r#"
+pub enum E { Boom }
+pub cap Log {
+    fn info(self, msg: str)
+}
+pub struct StdLog {}
+impl Log for StdLog {
+    fn info(self, msg: str) {}
+}
+pub unique struct Guard {
+    pub id: u64,
+}
+impl Guard {
+    pub fn new(id: u64) -> Guard { return Guard(id: id) }
+    pub fn discard(take self) uses [Log] {
+        Log.info("discard")
+    }
+}
+static mut FLAG: bool = false
+pub struct Counter {
+    pub base: i64,
+}
+impl Counter {
+    pub fn make_adder(self) -> (fn(i64) -> i64) {
+        return |x| self.base + x
+    }
+}
+pub fn short_circuit(a: bool, b: bool) -> bool uses [Global, RawMem] {
+    unsafe { FLAG = a && b }
+    return a || b
+}
+pub fn discard_under_with(l: StdLog) -> () ! E {
+    with { Log: l } {
+        let _g = Guard.new(1)
+        fail E.Boom
+    }
+}
+"#;
+        let prog = lower_single("more.faro", src);
+
+        let sc_id = prog.lookup_fn("more.faro", "short_circuit").unwrap();
+        let sc = prog.get_fn(sc_id).unwrap();
+        assert_valid_cfg(sc);
+        assert!(sc.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::WriteStatic { name, .. } if name == "FLAG"))
+        }));
+
+        let adder_id = prog.lookup_method("Counter", "make_adder").unwrap();
+        let adder = prog.get_fn(adder_id).unwrap();
+        assert_valid_cfg(adder);
+        let self_closure = prog
+            .fns
+            .iter()
+            .find(|f| f.is_closure && f.params.iter().any(|p| p.name == "self"))
+            .expect("closure capturing self");
+        assert_eq!(self_closure.params[0].name, "self");
+        assert_eq!(self_closure.params[1].name, "x");
+
+        let dw_id = prog.lookup_fn("more.faro", "discard_under_with").unwrap();
+        let dw = prog.get_fn(dw_id).unwrap();
+        assert_valid_cfg(dw);
+        let fail_bb = dw
+            .blocks
+            .iter()
+            .find(|bb| matches!(bb.terminator, Terminator::Fail(_)))
+            .expect("fail bb");
+        let discard_pos = fail_bb
+            .stmts
+            .iter()
+            .position(|s| matches!(s, MirStmt::DiscardUnique { .. }))
+            .expect("DiscardUnique");
+        let pop_pos = fail_bb
+            .stmts
+            .iter()
+            .position(|s| matches!(s, MirStmt::PopCap))
+            .expect("PopCap");
+        assert!(
+            discard_pos < pop_pos,
+            "DiscardUnique must run before PopCap for `unique` declared inside `with`"
+        );
+    }
+}
