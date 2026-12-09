@@ -6,6 +6,7 @@ members = [
     "crates/faro-types",
     "crates/faro-check",
     "crates/faro-audit",
+    "crates/faro-mir",
     "crates/faro-cli",
     "crates/faro-mcp",
 ]

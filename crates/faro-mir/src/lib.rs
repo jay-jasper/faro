@@ -1,0 +1,12 @@
+pub mod ir;
+pub mod value;
+
+pub use ir::{
+    BasicBlock, BlockId, ContractKind, LocalId, MatchTestKind, MirArg, MirCallee, MirConst,
+    MirConstInit, MirContractClause, MirFn, MirFnId, MirLocal, MirOldCapture, MirParam, MirProgram,
+    MirStaticDef, MirStaticInit, MirStmt, MirStructDef, Operand, Place, Projection, Rvalue,
+    Terminator,
+};
+pub use value::{
+    ContractMode, EvalOutcome, PlaceRef, RuntimeProj, StoreSlot, Trap, TrapKind, Value, ViewNode,
+};

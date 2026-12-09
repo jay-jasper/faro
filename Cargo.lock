@@ -49,6 +49,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "faro-mir"
+version = "0.1.0"
+dependencies = [
+ "faro-diag",
+ "faro-syntax",
+ "faro-types",
+]
+
+[[package]]
 name = "faro-syntax"
 version = "0.1.0"
 dependencies = [
