@@ -57,7 +57,17 @@ impl McpWorkspace {
     /// that escapes `self.root` and normalizing paths inside `self.root` to forward-slash
     /// relative form (e.g. `"sub/b.faro"`).
     pub fn normalize_virtual_path(&self, raw: &str) -> Result<String, ToolError> {
+        if raw.trim().is_empty() {
+            return Err(ToolError::InvalidParams(
+                "file path must not be empty or whitespace".to_string(),
+            ));
+        }
         let (_, display) = self.resolve_path(raw)?;
+        if display == "." || display.ends_with('/') {
+            return Err(ToolError::InvalidParams(format!(
+                "file path `{raw}` must name a file, not a directory"
+            )));
+        }
         Ok(display)
     }
 
@@ -71,7 +81,14 @@ impl McpWorkspace {
             )));
         }
         let mut paths = Vec::new();
-        self.walk_faro_dir(&self.root, &mut paths)?;
+        let mut visited_dirs = HashSet::new();
+        let canon_root = fs::canonicalize(&self.root).ok();
+        self.walk_faro_dir(
+            &self.root,
+            canon_root.as_deref(),
+            &mut visited_dirs,
+            &mut paths,
+        )?;
         self.read_source_files(&paths)
     }
 
@@ -93,6 +110,8 @@ impl McpWorkspace {
             ));
         }
         let mut collected = Vec::new();
+        let mut visited_dirs = HashSet::new();
+        let canon_root = fs::canonicalize(&self.root).ok();
         for raw in paths {
             let (disk_path, _) = self.resolve_path(raw)?;
             if !disk_path.exists() {
@@ -103,7 +122,12 @@ impl McpWorkspace {
             if disk_path.is_file() {
                 collected.push(disk_path);
             } else if disk_path.is_dir() {
-                self.walk_faro_dir(&disk_path, &mut collected)?;
+                self.walk_faro_dir(
+                    &disk_path,
+                    canon_root.as_deref(),
+                    &mut visited_dirs,
+                    &mut collected,
+                )?;
             } else {
                 return Err(ToolError::InvalidParams(format!(
                     "unsupported path kind: {raw}"
@@ -114,7 +138,7 @@ impl McpWorkspace {
     }
 
     fn resolve_path(&self, raw: &str) -> Result<(PathBuf, String), ToolError> {
-        if raw.is_empty() || raw.contains('\0') {
+        if raw.trim().is_empty() || raw.contains('\0') {
             return Err(ToolError::InvalidParams(
                 "file path must be a non-empty string".to_string(),
             ));
@@ -149,7 +173,7 @@ impl McpWorkspace {
                 }
                 p
             };
-            self.ensure_not_symlink_escape(&disk_path, raw)?;
+            self.ensure_not_symlink_escape(&stack, raw)?;
 
             let display = if stack.is_empty() {
                 ".".to_string()
@@ -178,6 +202,10 @@ impl McpWorkspace {
         }
 
         if let Some(rel_display) = self.strip_root_display(&normalized_abs) {
+            if rel_display != "." {
+                let rel_segs: Vec<String> = rel_display.split('/').map(str::to_string).collect();
+                self.ensure_not_symlink_escape(&rel_segs, raw)?;
+            }
             return Ok((normalized_abs, rel_display));
         }
 
@@ -193,44 +221,105 @@ impl McpWorkspace {
         ))
     }
 
-    fn ensure_not_symlink_escape(&self, candidate: &Path, raw: &str) -> Result<(), ToolError> {
+    fn ensure_not_symlink_escape(&self, stack: &[String], raw: &str) -> Result<(), ToolError> {
         let Ok(canon_root) = fs::canonicalize(&self.root) else {
             return Ok(());
         };
-        let mut probe = candidate;
-        loop {
-            if probe.exists() {
-                if let Ok(canon_probe) = fs::canonicalize(probe) {
-                    if !canon_probe.starts_with(&canon_root) {
-                        return Err(ToolError::InvalidParams(format!(
-                            "path `{raw}` escapes workspace root via symlink"
-                        )));
+        let mut cur = self.root.clone();
+        for seg in stack {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(canon_target) = fs::canonicalize(&cur) {
+                            if !canon_target.starts_with(&canon_root) {
+                                return Err(ToolError::InvalidParams(format!(
+                                    "path `{raw}` escapes workspace root via symlink"
+                                )));
+                            }
+                        } else {
+                            let link_target = fs::read_link(&cur).map_err(|_| {
+                                ToolError::InvalidParams(format!(
+                                    "path `{raw}` contains unreadable symlink"
+                                ))
+                            })?;
+                            let resolved = if link_target.is_absolute() {
+                                lexical_normalize_abs(&link_target)
+                            } else {
+                                let parent = cur.parent().unwrap_or(&self.root);
+                                let base = fs::canonicalize(parent)
+                                    .unwrap_or_else(|_| parent.to_path_buf());
+                                lexical_normalize_abs(&base.join(&link_target))
+                            };
+                            if !resolved.starts_with(&canon_root)
+                                && !resolved.starts_with(&self.root)
+                            {
+                                return Err(ToolError::InvalidParams(format!(
+                                    "path `{raw}` escapes workspace root via broken symlink"
+                                )));
+                            }
+                        }
+                    } else if let Ok(canon_cur) = fs::canonicalize(&cur) {
+                        if !canon_cur.starts_with(&canon_root) {
+                            return Err(ToolError::InvalidParams(format!(
+                                "path `{raw}` escapes workspace root via symlink"
+                            )));
+                        }
                     }
                 }
-                break;
-            }
-            match probe.parent() {
-                Some(parent) => probe = parent,
-                None => break,
+                Err(_) => break,
             }
         }
         Ok(())
     }
 
+    fn effective_abs_root(&self) -> PathBuf {
+        if self.root.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| lexical_normalize_abs(&cwd.join(&self.root)))
+                .unwrap_or_else(|_| self.root.clone())
+        } else {
+            lexical_normalize_abs(&self.root)
+        }
+    }
+
     fn strip_root_display(&self, abs_path: &Path) -> Option<String> {
-        if let Ok(rel) = abs_path.strip_prefix(&self.root) {
+        let norm_abs = lexical_normalize_abs(abs_path);
+        let eff_root = self.effective_abs_root();
+        if let Ok(rel) = norm_abs.strip_prefix(&eff_root) {
             let s = path_to_forward_slash(rel);
             return Some(if s.is_empty() { ".".to_string() } else { s });
         }
-        if let (Ok(canon_root), Ok(canon_target)) =
-            (fs::canonicalize(&self.root), fs::canonicalize(abs_path))
-        {
-            if let Ok(rel) = canon_target.strip_prefix(&canon_root) {
-                let s = path_to_forward_slash(rel);
-                return Some(if s.is_empty() { ".".to_string() } else { s });
+
+        let canon_root = fs::canonicalize(&self.root).ok()?;
+        // Resolve the deepest existing ancestor so non-existent virtual paths inside a
+        // symlinked or relative workspace root (e.g., `.` or `/var` -> `/private/var`)
+        // still map cleanly inside `canon_root`.
+        let mut tail_rev: Vec<String> = Vec::new();
+        let mut probe: &Path = &norm_abs;
+        loop {
+            if let Ok(canon_probe) = fs::canonicalize(probe) {
+                if let Ok(rel_prefix) = canon_probe.strip_prefix(&canon_root) {
+                    let mut parts: Vec<String> = rel_prefix
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    parts.extend(tail_rev.into_iter().rev());
+                    return Some(if parts.is_empty() {
+                        ".".to_string()
+                    } else {
+                        parts.join("/")
+                    });
+                }
+                return None;
             }
+            let name = probe.file_name()?;
+            tail_rev.push(name.to_string_lossy().into_owned());
+            probe = probe.parent()?;
         }
-        None
     }
 
     fn display_name_for_path(&self, disk_path: &Path) -> String {
@@ -246,7 +335,24 @@ impl McpWorkspace {
         path_to_forward_slash(disk_path)
     }
 
-    fn walk_faro_dir(&self, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ToolError> {
+    fn walk_faro_dir(
+        &self,
+        dir: &Path,
+        canon_root: Option<&Path>,
+        visited_dirs: &mut HashSet<PathBuf>,
+        out: &mut Vec<PathBuf>,
+    ) -> Result<(), ToolError> {
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            if let Some(root) = canon_root {
+                if !canon_dir.starts_with(root) {
+                    return Ok(());
+                }
+            }
+            if !visited_dirs.insert(canon_dir) {
+                return Ok(());
+            }
+        }
+
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)
             .map_err(|e| {
                 ToolError::ExecutionError(format!(
@@ -267,12 +373,39 @@ impl McpWorkspace {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
-            if path.is_dir() {
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                ToolError::ExecutionError(format!("failed to stat {}: {e}", path.display()))
+            })?;
+
+            if meta.file_type().is_symlink() {
+                let Ok(canon_target) = fs::canonicalize(&path) else {
+                    // Broken symlink: skip during workspace discovery.
+                    continue;
+                };
+                if let Some(root) = canon_root {
+                    if !canon_target.starts_with(root) {
+                        continue;
+                    }
+                }
+                let Ok(target_meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if target_meta.is_dir() {
+                    if SKIPPED_DIRS.contains(&file_name) {
+                        continue;
+                    }
+                    self.walk_faro_dir(&path, canon_root, visited_dirs, out)?;
+                } else if target_meta.is_file()
+                    && path.extension().and_then(|s| s.to_str()) == Some("faro")
+                {
+                    out.push(path);
+                }
+            } else if meta.is_dir() {
                 if SKIPPED_DIRS.contains(&file_name) {
                     continue;
                 }
-                self.walk_faro_dir(&path, out)?;
-            } else if path.extension().and_then(|s| s.to_str()) == Some("faro") {
+                self.walk_faro_dir(&path, canon_root, visited_dirs, out)?;
+            } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("faro") {
                 out.push(path);
             }
         }
@@ -298,6 +431,24 @@ impl McpWorkspace {
         files.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(files)
     }
+}
+
+fn lexical_normalize_abs(path: &Path) -> PathBuf {
+    let mut stack: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            Component::Normal(seg) => stack.push(seg.to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                stack.pop();
+            }
+        }
+    }
+    let mut out = PathBuf::from("/");
+    for seg in &stack {
+        out.push(seg);
+    }
+    out
 }
 
 fn path_to_forward_slash(path: &Path) -> String {
@@ -510,6 +661,33 @@ fn parse_edit(ws: &McpWorkspace, entry: &Json, idx: usize) -> Result<ParsedEdit,
     })
 }
 
+fn flush_span_edits(
+    file_map: &mut BTreeMap<String, String>,
+    pending: &mut BTreeMap<String, Vec<PatchEdit>>,
+    only_file: Option<&str>,
+) -> Result<(), ToolError> {
+    let to_apply: Vec<(String, Vec<PatchEdit>)> = match only_file {
+        Some(target) => match pending.remove(target) {
+            Some(edits) => vec![(target.to_string(), edits)],
+            None => Vec::new(),
+        },
+        None => std::mem::take(pending).into_iter().collect(),
+    };
+
+    for (file, patch_edits) in to_apply {
+        let existing = file_map.get(&file).ok_or_else(|| {
+            ToolError::InvalidParams(format!("span edit targets unknown file `{file}`"))
+        })?;
+        let patched = apply_edits(existing, &patch_edits).ok_or_else(|| {
+            ToolError::InvalidParams(format!(
+                "invalid, out-of-bounds, or overlapping span edits for `{file}`"
+            ))
+        })?;
+        file_map.insert(file, patched);
+    }
+    Ok(())
+}
+
 fn handle_speculative_check(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
     let edits_arr = args
         .get("edits")
@@ -545,10 +723,12 @@ fn handle_speculative_check(ws: &McpWorkspace, args: &Json) -> Result<Json, Tool
         file_map.insert(sf.name, sf.content);
     }
 
-    let mut span_edits_by_file: BTreeMap<String, Vec<PatchEdit>> = BTreeMap::new();
+    let mut pending_spans: BTreeMap<String, Vec<PatchEdit>> = BTreeMap::new();
     for edit in parsed_edits {
         match edit {
             ParsedEdit::FullOverlay { file, content } => {
+                // Flush any preceding span edits for this file before replacing it.
+                flush_span_edits(&mut file_map, &mut pending_spans, Some(&file))?;
                 file_map.insert(file, content);
             }
             ParsedEdit::SpanEdit {
@@ -557,7 +737,7 @@ fn handle_speculative_check(ws: &McpWorkspace, args: &Json) -> Result<Json, Tool
                 end,
                 replacement,
             } => {
-                span_edits_by_file
+                pending_spans
                     .entry(file.clone())
                     .or_default()
                     .push(PatchEdit {
@@ -569,18 +749,7 @@ fn handle_speculative_check(ws: &McpWorkspace, args: &Json) -> Result<Json, Tool
             }
         }
     }
-
-    for (file, patch_edits) in span_edits_by_file {
-        let existing = file_map.get(&file).ok_or_else(|| {
-            ToolError::InvalidParams(format!("span edit targets unknown file `{file}`"))
-        })?;
-        let patched = apply_edits(existing, &patch_edits).ok_or_else(|| {
-            ToolError::InvalidParams(format!(
-                "invalid, out-of-bounds, or overlapping span edits for `{file}`"
-            ))
-        })?;
-        file_map.insert(file, patched);
-    }
+    flush_span_edits(&mut file_map, &mut pending_spans, None)?;
 
     let virtual_files: Vec<SourceFile> = file_map
         .into_iter()
@@ -601,7 +770,9 @@ fn handle_speculative_check(ws: &McpWorkspace, args: &Json) -> Result<Json, Tool
 }
 
 fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
-    let symbol = require_non_empty_str(args, "symbol")?;
+    let raw_symbol = require_non_empty_str(args, "symbol")?;
+    let symbol = raw_symbol.replace("::", ".");
+    let symbol = symbol.as_str();
     let paths_opt = optional_string_array(args, "paths")?;
     let files = ws.collect_from_optional_paths(paths_opt.as_deref())?;
     if files.is_empty() {
@@ -821,15 +992,29 @@ impl LocalScopes {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CalleeRef {
+    Node(FnNodeId),
+    External(String),
+}
+
+impl CalleeRef {
+    fn display_name(&self) -> &str {
+        match self {
+            CalleeRef::Node(n) => &n.name,
+            CalleeRef::External(s) => s,
+        }
+    }
+}
+
 struct BlastWalker<'a> {
     target: &'a str,
     checked: &'a CheckedWorkspace,
     sources: HashMap<&'a str, &'a str>,
     fn_meta: HashMap<FnNodeId, FnMetadata>,
-    fn_nodes_by_name: HashMap<String, Vec<FnNodeId>>,
     direct_refs: Vec<DirectRef>,
     direct_caller_nodes: BTreeSet<FnNodeId>,
-    direct_edges: BTreeSet<(FnNodeId, String)>,
+    direct_edges: BTreeSet<(FnNodeId, CalleeRef)>,
     reverse_edges: HashMap<FnNodeId, BTreeSet<FnNodeId>>,
     contract_ref_nodes: BTreeSet<FnNodeId>,
     struct_invariants: Vec<StructInvariantInfo>,
@@ -847,7 +1032,6 @@ impl<'a> BlastWalker<'a> {
             checked,
             sources,
             fn_meta: HashMap::new(),
-            fn_nodes_by_name: HashMap::new(),
             direct_refs: Vec::new(),
             direct_caller_nodes: BTreeSet::new(),
             direct_edges: BTreeSet::new(),
@@ -861,7 +1045,7 @@ impl<'a> BlastWalker<'a> {
         self.checked.typed.as_ref().map(|t| &t.symbols)
     }
 
-    fn run(mut self) -> Json {
+    fn run(mut self) -> Result<Json, ToolError> {
         // First pass: register all functions and their capabilities/contracts
         for (file_name, ast_file) in &self.checked.parsed {
             self.register_items(file_name, None, &ast_file.items);
@@ -961,10 +1145,6 @@ impl<'a> BlastWalker<'a> {
     }
 
     fn register_fn_node(&mut self, node: FnNodeId, meta: FnMetadata) {
-        self.fn_nodes_by_name
-            .entry(node.name.clone())
-            .or_default()
-            .push(node.clone());
         self.fn_meta.insert(node, meta);
     }
 
@@ -1936,7 +2116,11 @@ impl<'a> BlastWalker<'a> {
                     let kind = if is_struct_ctor { "construct" } else { "call" };
                     self.record_ref(&call_expr.span, enclosing, kind);
                     if let Some(caller) = enclosing {
-                        self.direct_edges.insert((caller.clone(), display_callee));
+                        let target_ref = resolved_node
+                            .filter(|_| !is_struct_ctor)
+                            .map(CalleeRef::Node)
+                            .unwrap_or_else(|| CalleeRef::External(display_callee));
+                        self.direct_edges.insert((caller.clone(), target_ref));
                     }
                 }
             }
@@ -1948,18 +2132,18 @@ impl<'a> BlastWalker<'a> {
                     if let ExprKind::Ident(head) = &base_unwrapped.kind {
                         if !locals.contains(head) {
                             let full_callee = format!("{head}.{field}");
-                            let cap_module_id = match mod_prefix {
-                                Some(p) => format!("{file_name}::{p}"),
-                                None => file_name.to_string(),
-                            };
                             let resolved_node =
-                                self.resolve_qualified_callee(&cap_module_id, head, field);
+                                self.resolve_qualified_callee(file_name, mod_prefix, head, field);
                             if let Some(caller) = enclosing {
                                 if let Some(callee_node) = &resolved_node {
                                     self.record_call_edge(caller, callee_node);
                                 }
                             }
-                            if full_callee == self.target || head == self.target {
+                            let resolved_matches = resolved_node
+                                .as_ref()
+                                .is_some_and(|n| n.name == self.target);
+                            if resolved_matches || full_callee == self.target || head == self.target
+                            {
                                 let kind = if self.is_cap_name(head) {
                                     "cap_op"
                                 } else if self.is_enum_name(head) {
@@ -1969,7 +2153,10 @@ impl<'a> BlastWalker<'a> {
                                 };
                                 self.record_ref(&call_expr.span, enclosing, kind);
                                 if let Some(caller) = enclosing {
-                                    self.direct_edges.insert((caller.clone(), full_callee));
+                                    let target_ref = resolved_node
+                                        .map(CalleeRef::Node)
+                                        .unwrap_or_else(|| CalleeRef::External(full_callee));
+                                    self.direct_edges.insert((caller.clone(), target_ref));
                                 }
                             }
                             return;
@@ -1990,21 +2177,23 @@ impl<'a> BlastWalker<'a> {
 
                 if let Some(recv_head) = receiver_ty {
                     let full_callee = format!("{recv_head}.{field}");
-                    let cap_module_id = match mod_prefix {
-                        Some(p) => format!("{file_name}::{p}"),
-                        None => file_name.to_string(),
-                    };
                     let resolved_node =
-                        self.resolve_qualified_callee(&cap_module_id, &recv_head, field);
+                        self.resolve_qualified_callee(file_name, mod_prefix, &recv_head, field);
                     if let Some(caller) = enclosing {
                         if let Some(callee_node) = &resolved_node {
                             self.record_call_edge(caller, callee_node);
                         }
                     }
-                    if full_callee == self.target || recv_head == self.target {
+                    let resolved_matches = resolved_node
+                        .as_ref()
+                        .is_some_and(|n| n.name == self.target);
+                    if resolved_matches || full_callee == self.target || recv_head == self.target {
                         self.record_ref(&call_expr.span, enclosing, "call");
                         if let Some(caller) = enclosing {
-                            self.direct_edges.insert((caller.clone(), full_callee));
+                            let target_ref = resolved_node
+                                .map(CalleeRef::Node)
+                                .unwrap_or_else(|| CalleeRef::External(full_callee));
+                            self.direct_edges.insert((caller.clone(), target_ref));
                         }
                     }
                 }
@@ -2057,15 +2246,46 @@ impl<'a> BlastWalker<'a> {
 
     fn resolve_qualified_callee(
         &self,
-        cap_module_id: &str,
+        file_name: &str,
+        mod_prefix: Option<&str>,
         head: &str,
         member: &str,
     ) -> Option<FnNodeId> {
+        let cap_module_id = match mod_prefix {
+            Some(p) => format!("{file_name}::{p}"),
+            None => file_name.to_string(),
+        };
         let full = format!("{head}.{member}");
-        let priv_node = FnNodeId::private(cap_module_id.to_string(), full.clone());
-        if self.fn_meta.contains_key(&priv_node) {
-            return Some(priv_node);
+
+        if let Some(prefix) = mod_prefix {
+            let nested_full = format!("{prefix}.{full}");
+            let nested_priv =
+                FnNodeId::private(format!("{cap_module_id}::{head}"), nested_full.clone());
+            if self.fn_meta.contains_key(&nested_priv) {
+                return Some(nested_priv);
+            }
+            let nested_pub = FnNodeId::public(nested_full);
+            if self.fn_meta.contains_key(&nested_pub) {
+                return Some(nested_pub);
+            }
         }
+
+        // Private `impl` method in the current module scope
+        let priv_same_scope = FnNodeId::private(cap_module_id.clone(), full.clone());
+        if self.fn_meta.contains_key(&priv_same_scope) {
+            return Some(priv_same_scope);
+        }
+
+        // Private `mod` function in `<cap_module_id>::<head>` or `<file_name>::<head>`
+        let priv_nested_mod = FnNodeId::private(format!("{cap_module_id}::{head}"), full.clone());
+        if self.fn_meta.contains_key(&priv_nested_mod) {
+            return Some(priv_nested_mod);
+        }
+        let priv_file_mod = FnNodeId::private(format!("{file_name}::{head}"), full.clone());
+        if self.fn_meta.contains_key(&priv_file_mod) {
+            return Some(priv_file_mod);
+        }
+
         let pub_node = FnNodeId::public(full);
         if self.fn_meta.contains_key(&pub_node) {
             return Some(pub_node);
@@ -2132,16 +2352,14 @@ impl<'a> BlastWalker<'a> {
             .is_some_and(|syms| syms.structs.contains_key(name))
     }
 
-    fn lookup_callee_uses(&self, callee_name: &str) -> BTreeSet<String> {
-        if let Some(nodes) = self.fn_nodes_by_name.get(callee_name) {
-            let mut merged = BTreeSet::new();
-            for node in nodes {
-                if let Some(meta) = self.fn_meta.get(node) {
-                    merged.extend(meta.uses.iter().cloned());
-                }
-            }
-            return merged;
-        }
+    fn lookup_node_uses(&self, node: &FnNodeId) -> BTreeSet<String> {
+        self.fn_meta
+            .get(node)
+            .map(|m| m.uses.clone())
+            .unwrap_or_default()
+    }
+
+    fn lookup_external_uses(&self, callee_name: &str) -> BTreeSet<String> {
         let Some(syms) = self.symbols() else {
             return BTreeSet::new();
         };
@@ -2165,7 +2383,14 @@ impl<'a> BlastWalker<'a> {
         BTreeSet::new()
     }
 
-    fn build_result(mut self) -> Json {
+    fn lookup_callee_ref_uses(&self, callee: &CalleeRef) -> BTreeSet<String> {
+        match callee {
+            CalleeRef::Node(node) => self.lookup_node_uses(node),
+            CalleeRef::External(name) => self.lookup_external_uses(name),
+        }
+    }
+
+    fn build_result(mut self) -> Result<Json, ToolError> {
         self.direct_refs.sort();
         self.direct_refs.dedup();
 
@@ -2176,24 +2401,17 @@ impl<'a> BlastWalker<'a> {
             .collect();
 
         // BFS fixed-point reverse call graph starting from direct_callers
-        // (plus target nodes if target is a function/method in workspace, so direct edges into target are walked).
         let mut reachable_nodes: BTreeSet<FnNodeId> = self.direct_caller_nodes.clone();
         let mut queue: VecDeque<FnNodeId> = self.direct_caller_nodes.iter().cloned().collect();
         let target_is_directly_recursive = direct_callers_set.contains(self.target);
 
-        let mut chain_edges: BTreeSet<(String, String)> = self
-            .direct_edges
-            .iter()
-            .map(|(caller, callee)| (caller.name.clone(), callee.clone()))
-            .collect();
+        let mut chain_edges: BTreeSet<(FnNodeId, CalleeRef)> = self.direct_edges.clone();
 
         while let Some(node) = queue.pop_front() {
             if let Some(callers) = self.reverse_edges.get(&node) {
                 for caller in callers {
-                    chain_edges.insert((caller.name.clone(), node.name.clone()));
+                    chain_edges.insert((caller.clone(), CalleeRef::Node(node.clone())));
                     if caller.name == self.target && !target_is_directly_recursive {
-                        // Allow mutual recursion only if target itself calls a caller;
-                        // checking caller == target here records mutual recursion if target calls node.
                         if reachable_nodes.insert(caller.clone()) {
                             queue.push_back(caller.clone());
                         }
@@ -2218,10 +2436,15 @@ impl<'a> BlastWalker<'a> {
 
         // Build capability chains along reverse call-graph edges reachable from symbol
         let mut chain_rows: Vec<(String, String, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
-        for (caller_name, callee_name) in chain_edges {
-            let caller_uses = self.lookup_callee_uses(&caller_name);
-            let callee_uses = self.lookup_callee_uses(&callee_name);
-            chain_rows.push((caller_name, callee_name, caller_uses, callee_uses));
+        for (caller_node, callee_ref) in chain_edges {
+            let caller_uses = self.lookup_node_uses(&caller_node);
+            let callee_uses = self.lookup_callee_ref_uses(&callee_ref);
+            chain_rows.push((
+                caller_node.name,
+                callee_ref.display_name().to_string(),
+                caller_uses,
+                callee_uses,
+            ));
         }
         chain_rows.sort();
         chain_rows.dedup();
@@ -2261,7 +2484,21 @@ impl<'a> BlastWalker<'a> {
         affected_contracts.sort();
         affected_contracts.dedup();
 
-        Json::obj([
+        let mut diags_json = String::from("[");
+        for (idx, diag) in self.checked.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                diags_json.push(',');
+            }
+            faro_diag::write_diagnostic(&mut diags_json, diag);
+        }
+        diags_json.push(']');
+        let diagnostics = parse_json(&diags_json).map_err(|e| {
+            ToolError::ExecutionError(format!("failed to parse diagnostics JSON: {e}"))
+        })?;
+
+        Ok(Json::obj([
+            ("ok", Json::Bool(self.checked.diagnostics.is_empty())),
+            ("diagnostics", diagnostics),
             ("symbol", Json::Str(self.target.to_string())),
             (
                 "direct_references",
@@ -2329,12 +2566,13 @@ impl<'a> BlastWalker<'a> {
                         .collect(),
                 ),
             ),
-        ])
+        ]))
     }
 }
 
 fn handle_blast_radius(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
-    let symbol = require_non_empty_str(args, "symbol")?;
+    let raw_symbol = require_non_empty_str(args, "symbol")?;
+    let symbol = raw_symbol.replace("::", ".");
     let paths_opt = optional_string_array(args, "paths")?;
     let files = ws.collect_from_optional_paths(paths_opt.as_deref())?;
     if files.is_empty() {
@@ -2344,18 +2582,16 @@ fn handle_blast_radius(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError
     }
 
     let checked = check_workspace_detailed(&files);
-    Ok(BlastWalker::new(symbol, &checked).run())
+    BlastWalker::new(&symbol, &checked).run()
 }
 
 fn unwrap_parens(mut expr: &Expr) -> &Expr {
-    while let ExprKind::Block(block) = &expr.kind {
-        if block.stmts.len() == 1 {
-            if let StmtKind::Expr(inner) = &block.stmts[0].kind {
-                expr = inner;
-                continue;
-            }
+    while let ExprKind::Tuple(elems) = &expr.kind {
+        if elems.len() == 1 {
+            expr = &elems[0];
+        } else {
+            break;
         }
-        break;
     }
     expr
 }
@@ -3123,5 +3359,347 @@ pub fn fetch_time() -> u64 uses [NetClock] {
             ),
             Err(ToolError::InvalidParams(_))
         ));
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "speculative_check",
+                &Json::obj([(
+                    "edits",
+                    Json::Array(vec![Json::obj([
+                        ("file", Json::Str("a.faro".into())),
+                        ("start", Json::Int(-1)),
+                        ("end", Json::Int(2)),
+                        ("replacement", Json::Str("x".into())),
+                    ])])
+                )])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "speculative_check",
+                &Json::obj([(
+                    "edits",
+                    Json::Array(vec![Json::obj([
+                        ("file", Json::Str("   ".into())),
+                        ("content", Json::Str("pub fn x() {}\n".into())),
+                    ])])
+                )])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "speculative_check",
+                &Json::obj([(
+                    "edits",
+                    Json::Array(vec![Json::obj([
+                        ("file", Json::Str("./".into())),
+                        ("content", Json::Str("pub fn x() {}\n".into())),
+                    ])])
+                )])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn speculative_check_applies_mixed_span_and_overlay_edits_sequentially() {
+        let tmp = TempDir::new("seq_edits");
+        let base = "pub fn f() -> u64 { return 1 }\n";
+        tmp.write("a.faro", base);
+        let ws = McpWorkspace::new(tmp.path.clone());
+
+        // [SpanEdit, FullOverlay] -> FullOverlay wins cleanly
+        let pos_one = base.find('1').unwrap();
+        let overlay_wins = call_tool(
+            &ws,
+            "speculative_check",
+            &Json::obj([(
+                "edits",
+                Json::Array(vec![
+                    Json::obj([
+                        ("file", Json::Str("a.faro".into())),
+                        ("start", Json::Int(pos_one as i64)),
+                        ("end", Json::Int((pos_one + 1) as i64)),
+                        ("replacement", Json::Str("true".into())),
+                    ]),
+                    Json::obj([
+                        ("file", Json::Str("a.faro".into())),
+                        (
+                            "content",
+                            Json::Str("pub fn f() -> u64 { return 42 }\n".into()),
+                        ),
+                    ]),
+                ]),
+            )]),
+        )
+        .expect("overlay after span edit should succeed");
+        assert_eq!(overlay_wins.get("ok").and_then(Json::as_bool), Some(true));
+
+        // [FullOverlay, SpanEdit] -> SpanEdit applies on top of FullOverlay
+        let overlay_src = "pub fn f() -> u64 { return 99 }\n";
+        let pos_99 = overlay_src.find("99").unwrap();
+        let span_after_overlay = call_tool(
+            &ws,
+            "speculative_check",
+            &Json::obj([(
+                "edits",
+                Json::Array(vec![
+                    Json::obj([
+                        ("file", Json::Str("a.faro".into())),
+                        ("content", Json::Str(overlay_src.into())),
+                    ]),
+                    Json::obj([
+                        ("file", Json::Str("a.faro".into())),
+                        ("start", Json::Int(pos_99 as i64)),
+                        ("end", Json::Int((pos_99 + 2) as i64)),
+                        ("replacement", Json::Str("true".into())),
+                    ]),
+                ]),
+            )]),
+        )
+        .expect("span edit after overlay should run");
+        assert_eq!(
+            span_after_overlay.get("ok").and_then(Json::as_bool),
+            Some(false)
+        );
+        let diags = span_after_overlay
+            .get("diagnostics")
+            .and_then(Json::as_array)
+            .unwrap();
+        assert!(diags
+            .iter()
+            .any(|d| d.get("code").and_then(Json::as_str) == Some("E_TYPE_MISMATCH")));
+    }
+
+    #[test]
+    fn blast_radius_respects_shadowing_surfaces_diagnostics_mod_fn_and_private_cap_isolation() {
+        let tmp = TempDir::new("shadow_mod_diag");
+        tmp.write(
+            "shadow.faro",
+            r#"pub fn target() -> u64 {
+    return 1
+}
+
+pub fn shadowed_param(target: u64) -> u64 {
+    return target
+}
+
+pub fn shadowed_let() -> u64 {
+    let target: u64 = 2
+    return target
+}
+
+pub fn shadowed_closure() -> u64 {
+    let g: fn(u64) -> u64 = |target| target + 1
+    return g(3)
+}
+
+pub fn real_caller() -> u64 {
+    return (target)()
+}
+"#,
+        );
+        tmp.write(
+            "mods.faro",
+            r#"mod inner {
+    fn secret() -> u64 {
+        return Clock.now()
+    }
+
+    pub fn api() -> u64 uses [Clock]
+    contract {
+        ensure result >= 0
+    }
+    {
+        return secret()
+    }
+}
+
+pub fn outer() -> u64 uses [Clock] {
+    return inner.api()
+}
+"#,
+        );
+        tmp.write(
+            "f1.faro",
+            r#"fn helper() -> u64 {
+    return Clock.now()
+}
+
+pub fn pub_a() -> u64 uses [Clock] {
+    return helper()
+}
+"#,
+        );
+        tmp.write(
+            "f2.faro",
+            r#"fn helper() -> u64 {
+    return 7
+}
+
+pub fn pub_b() -> u64 {
+    return helper()
+}
+"#,
+        );
+
+        let ws = McpWorkspace::new(tmp.path.clone());
+
+        // 1. Shadowing + parenthesized callee unwrap
+        let shadow_res = call_tool(
+            &ws,
+            "blast_radius",
+            &Json::obj([("symbol", Json::Str("target".into()))]),
+        )
+        .expect("blast_radius target");
+        assert_eq!(shadow_res.get("ok").and_then(Json::as_bool), Some(true));
+        let direct: Vec<&str> = shadow_res
+            .get("direct_callers")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(direct, vec!["real_caller"]);
+
+        // 2. `mod::fn` normalization + private `mod` fn tracing
+        let mod_priv_res = call_tool(
+            &ws,
+            "blast_radius",
+            &Json::obj([("symbol", Json::Str("inner::secret".into()))]),
+        )
+        .expect("blast_radius inner::secret");
+        let mod_direct: Vec<&str> = mod_priv_res
+            .get("direct_callers")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(mod_direct, vec!["inner.api"]);
+        let mod_trans: Vec<&str> = mod_priv_res
+            .get("transitive_callers")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(mod_trans, vec!["inner.api", "outer"]);
+
+        // `run_contracts` also normalizes `::` -> `.`
+        let rc_mod = call_tool(
+            &ws,
+            "run_contracts",
+            &Json::obj([("symbol", Json::Str("inner::api".into()))]),
+        )
+        .expect("run_contracts inner::api");
+        assert_eq!(rc_mod.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            rc_mod
+                .get("contracts")
+                .and_then(Json::as_array)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3. Same-named private functions in different files keep distinct `callee_uses`
+        let helper_res = call_tool(
+            &ws,
+            "blast_radius",
+            &Json::obj([("symbol", Json::Str("helper".into()))]),
+        )
+        .expect("blast_radius helper");
+        let chains = helper_res
+            .get("capability_chains")
+            .and_then(Json::as_array)
+            .unwrap();
+        let pub_a_chain = chains
+            .iter()
+            .find(|c| c.get("caller").and_then(Json::as_str) == Some("pub_a"))
+            .expect("pub_a chain");
+        assert!(pub_a_chain
+            .get("callee_uses")
+            .and_then(Json::as_array)
+            .unwrap()
+            .contains(&Json::Str("Clock".into())));
+        let pub_b_chain = chains
+            .iter()
+            .find(|c| c.get("caller").and_then(Json::as_str) == Some("pub_b"))
+            .expect("pub_b chain");
+        assert!(pub_b_chain
+            .get("callee_uses")
+            .and_then(Json::as_array)
+            .unwrap()
+            .is_empty());
+
+        // 4. Parse/type errors surface `ok: false` and non-empty `diagnostics` in `blast_radius`
+        tmp.write("broken.faro", "pub fn broken( {");
+        let err_res = call_tool(
+            &ws,
+            "blast_radius",
+            &Json::obj([("symbol", Json::Str("target".into()))]),
+        )
+        .expect("blast_radius with broken file");
+        assert_eq!(err_res.get("ok").and_then(Json::as_bool), Some(false));
+        assert!(!err_res
+            .get("diagnostics")
+            .and_then(Json::as_array)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_rejects_external_symlinks_handles_cycles_and_normalizes_relative_root() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("outside_sym");
+        let outside_file = outside.write("secret.faro", "pub fn secret() {}\n");
+
+        let tmp = TempDir::new("ws_sym");
+        tmp.write("ok.faro", "pub fn ok() {}\n");
+        tmp.write("sub/inner.faro", "pub fn inner() {}\n");
+
+        // External valid symlink
+        symlink(&outside_file, tmp.path.join("ext_link.faro")).expect("valid ext symlink");
+        // External broken symlink
+        symlink(
+            outside.path.join("does_not_exist.faro"),
+            tmp.path.join("broken_ext.faro"),
+        )
+        .expect("broken ext symlink");
+        // Internal directory cycle: `sub/loop -> ..`
+        symlink(Path::new(".."), tmp.path.join("sub/loop")).expect("cycle symlink");
+
+        let ws = McpWorkspace::new(tmp.path.clone());
+
+        // Directory walk skips external/broken symlinks and does not hang on cycles
+        let collected = ws.collect_faro_files().expect("collect with symlinks");
+        let names: Vec<&str> = collected.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["ok.faro", "sub/inner.faro"]);
+
+        // Explicit relative paths through valid or broken external symlinks are rejected
+        assert!(matches!(
+            ws.normalize_virtual_path("ext_link.faro"),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            ws.normalize_virtual_path("broken_ext.faro"),
+            Err(ToolError::InvalidParams(_))
+        ));
+
+        // Relative root `.` + non-existent absolute path inside cwd normalizes cleanly
+        let cwd = std::env::current_dir().expect("cwd");
+        let rel_ws = McpWorkspace::new(PathBuf::from("."));
+        let virt_abs = cwd.join("crates/faro-mcp/src/../src/virtual_test.faro");
+        let norm = rel_ws
+            .normalize_virtual_path(&virt_abs.to_string_lossy())
+            .expect("relative root with non-existent virtual path inside root");
+        assert_eq!(norm, "crates/faro-mcp/src/virtual_test.faro");
     }
 }
