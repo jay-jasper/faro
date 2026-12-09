@@ -183,15 +183,13 @@ impl McpWorkspace {
             return Ok((disk_path, display));
         }
 
-        // Absolute path: reject lexical `..` traversal outside root, strip root if inside.
+        // Absolute path: reject any path outside workspace root (including symlink escapes).
         let mut stack: Vec<String> = Vec::new();
-        let mut saw_parent = false;
         for comp in path.components() {
             match comp {
                 Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
                 Component::Normal(seg) => stack.push(seg.to_string_lossy().into_owned()),
                 Component::ParentDir => {
-                    saw_parent = true;
                     stack.pop();
                 }
             }
@@ -209,16 +207,9 @@ impl McpWorkspace {
             return Ok((normalized_abs, rel_display));
         }
 
-        if saw_parent {
-            return Err(ToolError::InvalidParams(format!(
-                "path `{raw}` escapes workspace root"
-            )));
-        }
-
-        Ok((
-            normalized_abs.clone(),
-            path_to_forward_slash(&normalized_abs),
-        ))
+        Err(ToolError::InvalidParams(format!(
+            "path `{raw}` escapes workspace root"
+        )))
     }
 
     fn ensure_not_symlink_escape(&self, stack: &[String], raw: &str) -> Result<(), ToolError> {
@@ -485,6 +476,21 @@ pub fn call_tool(ws: &McpWorkspace, name: &str, args: &Json) -> Result<Json, Too
     }
 }
 
+fn reject_unknown_keys(
+    obj: &BTreeMap<String, Json>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), ToolError> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ToolError::InvalidParams(format!(
+                "unknown field `{key}` in {context}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn require_non_empty_str<'a>(args: &'a Json, field: &str) -> Result<&'a str, ToolError> {
     let val = args
         .get(field)
@@ -533,6 +539,9 @@ fn optional_string_array(args: &Json, field: &str) -> Result<Option<Vec<String>>
 }
 
 fn handle_query_audit(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
+    if let Some(obj) = args.as_obj() {
+        reject_unknown_keys(obj, &["module", "show_private"], "query_audit arguments")?;
+    }
     let module = require_non_empty_str(args, "module")?;
     let show_private = optional_bool(args, "show_private", false)?;
     let files = ws.collect_explicit_paths(&[module.to_string()])?;
@@ -555,6 +564,9 @@ fn handle_query_audit(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError>
 }
 
 fn handle_std_lookup(args: &Json) -> Result<Json, ToolError> {
+    if let Some(obj) = args.as_obj() {
+        reject_unknown_keys(obj, &["symbol"], "std_lookup arguments")?;
+    }
     let symbol = require_non_empty_str(args, "symbol")?;
     let matches = lookup_std_symbol(symbol);
     let count = matches.len() as i64;
@@ -568,6 +580,9 @@ fn handle_std_lookup(args: &Json) -> Result<Json, ToolError> {
 }
 
 fn handle_explain(args: &Json) -> Result<Json, ToolError> {
+    if let Some(obj) = args.as_obj() {
+        reject_unknown_keys(obj, &["code"], "explain arguments")?;
+    }
     let code = require_non_empty_str(args, "code")?;
     if let Some(exp) = explain_code(code) {
         Ok(Json::obj([
@@ -601,11 +616,16 @@ enum ParsedEdit {
 }
 
 fn parse_edit(ws: &McpWorkspace, entry: &Json, idx: usize) -> Result<ParsedEdit, ToolError> {
-    if entry.as_obj().is_none() {
+    let Some(obj) = entry.as_obj() else {
         return Err(ToolError::InvalidParams(format!(
             "edits[{idx}] must be a JSON object"
         )));
-    }
+    };
+    reject_unknown_keys(
+        obj,
+        &["file", "content", "start", "end", "replacement"],
+        &format!("edits[{idx}]"),
+    )?;
     let raw_file = entry
         .get("file")
         .and_then(Json::as_str)
@@ -689,6 +709,9 @@ fn flush_span_edits(
 }
 
 fn handle_speculative_check(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
+    if let Some(obj) = args.as_obj() {
+        reject_unknown_keys(obj, &["edits", "paths"], "speculative_check arguments")?;
+    }
     let edits_arr = args
         .get("edits")
         .and_then(Json::as_array)
@@ -770,6 +793,9 @@ fn handle_speculative_check(ws: &McpWorkspace, args: &Json) -> Result<Json, Tool
 }
 
 fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
+    if let Some(obj) = args.as_obj() {
+        reject_unknown_keys(obj, &["symbol", "paths"], "run_contracts arguments")?;
+    }
     let raw_symbol = require_non_empty_str(args, "symbol")?;
     let symbol = raw_symbol.replace("::", ".");
     let symbol = symbol.as_str();
@@ -2571,6 +2597,9 @@ impl<'a> BlastWalker<'a> {
 }
 
 fn handle_blast_radius(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
+    if let Some(obj) = args.as_obj() {
+        reject_unknown_keys(obj, &["symbol", "paths"], "blast_radius arguments")?;
+    }
     let raw_symbol = require_non_empty_str(args, "symbol")?;
     let symbol = raw_symbol.replace("::", ".");
     let paths_opt = optional_string_array(args, "paths")?;
@@ -3701,5 +3730,229 @@ pub fn pub_b() -> u64 {
             .normalize_virtual_path(&virt_abs.to_string_lossy())
             .expect("relative root with non-existent virtual path inside root");
         assert_eq!(norm, "crates/faro-mcp/src/virtual_test.faro");
+    }
+
+    #[test]
+    fn rejects_external_absolute_paths_without_parent_traversal() {
+        let outside = TempDir::new("outside_abs");
+        let outside_file = outside.write("secret.faro", "pub fn secret() -> u64 { return 1 }\n");
+        let outside_str = outside_file.to_string_lossy().into_owned();
+
+        let ws_dir = TempDir::new("ws_abs");
+        ws_dir.write("ok.faro", "pub fn ok() -> u64 { return 2 }\n");
+        let ws = McpWorkspace::new(ws_dir.path.clone());
+
+        assert!(matches!(
+            ws.normalize_virtual_path(&outside_str),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "query_audit",
+                &Json::obj([("module", Json::Str(outside_str.clone()))])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "blast_radius",
+                &Json::obj([
+                    ("symbol", Json::Str("secret".into())),
+                    ("paths", Json::Array(vec![Json::Str(outside_str.clone())])),
+                ])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "run_contracts",
+                &Json::obj([
+                    ("symbol", Json::Str("secret".into())),
+                    ("paths", Json::Array(vec![Json::Str(outside_str.clone())])),
+                ])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "speculative_check",
+                &Json::obj([(
+                    "edits",
+                    Json::Array(vec![Json::obj([
+                        ("file", Json::Str(outside_str.clone())),
+                        ("content", Json::Str("pub fn secret() {}\n".into())),
+                    ])])
+                )])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "speculative_check",
+                &Json::obj([
+                    (
+                        "edits",
+                        Json::Array(vec![Json::obj([
+                            ("file", Json::Str("ok.faro".into())),
+                            (
+                                "content",
+                                Json::Str("pub fn ok() -> u64 { return 3 }\n".into())
+                            ),
+                        ])])
+                    ),
+                    ("paths", Json::Array(vec![Json::Str(outside_str)])),
+                ])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalized_root_symlink_escapes_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("outside_canon");
+        let outside_file = outside.write("secret.faro", "pub fn secret() -> u64 { return 1 }\n");
+
+        let holder = TempDir::new("canon_holder");
+        let real_ws = holder.path.join("real_ws");
+        fs::create_dir_all(&real_ws).expect("create real_ws");
+        fs::write(real_ws.join("ok.faro"), "pub fn ok() -> u64 { return 1 }\n")
+            .expect("write ok.faro");
+
+        symlink(&outside_file, real_ws.join("ext_link.faro")).expect("ext_link symlink");
+        symlink(
+            outside.path.join("missing.faro"),
+            real_ws.join("broken_ext.faro"),
+        )
+        .expect("broken_ext symlink");
+        symlink(&outside.path, real_ws.join("ext_dir")).expect("ext_dir symlink");
+
+        // Workspace root itself is a symlink (simulating `/var` -> `/private/var`).
+        let ws_link = holder.path.join("ws_link");
+        symlink(&real_ws, &ws_link).expect("ws_link symlink");
+        let ws = McpWorkspace::new(ws_link);
+        let canon_root = fs::canonicalize(&real_ws).expect("canonicalize real_ws");
+
+        assert_eq!(
+            ws.normalize_virtual_path(&canon_root.join("ok.faro").to_string_lossy())
+                .unwrap(),
+            "ok.faro"
+        );
+        for escaped in ["ext_link.faro", "broken_ext.faro", "ext_dir/virtual.faro"] {
+            let abs_escaped = canon_root.join(escaped).to_string_lossy().into_owned();
+            assert!(
+                matches!(
+                    ws.normalize_virtual_path(&abs_escaped),
+                    Err(ToolError::InvalidParams(_))
+                ),
+                "expected InvalidParams for {abs_escaped}"
+            );
+        }
+        assert!(matches!(
+            call_tool(
+                &ws,
+                "query_audit",
+                &Json::obj([(
+                    "module",
+                    Json::Str(
+                        canon_root
+                            .join("ext_link.faro")
+                            .to_string_lossy()
+                            .into_owned()
+                    )
+                )])
+            ),
+            Err(ToolError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_in_all_tools_and_edit_items() {
+        let tmp = TempDir::new("unknown_keys");
+        tmp.write("a.faro", "pub fn a() -> u64 { return 1 }\n");
+        let ws = McpWorkspace::new(tmp.path.clone());
+
+        let cases = [
+            (
+                "query_audit",
+                Json::obj([
+                    ("module", Json::Str("a.faro".into())),
+                    ("showPrivate", Json::Bool(true)),
+                ]),
+            ),
+            (
+                "std_lookup",
+                Json::obj([("symbol", Json::Str("Vec".into())), ("extra", Json::Int(1))]),
+            ),
+            (
+                "speculative_check",
+                Json::obj([
+                    ("edits", Json::Array(vec![])),
+                    ("path", Json::Array(vec![Json::Str("a.faro".into())])),
+                ]),
+            ),
+            (
+                "speculative_check",
+                Json::obj([(
+                    "edits",
+                    Json::Array(vec![Json::obj([
+                        ("file", Json::Str("a.faro".into())),
+                        (
+                            "content",
+                            Json::Str("pub fn a() -> u64 { return 2 }\n".into()),
+                        ),
+                        ("extra", Json::Bool(true)),
+                    ])]),
+                )]),
+            ),
+            (
+                "speculative_check",
+                Json::obj([(
+                    "edits",
+                    Json::Array(vec![Json::obj([
+                        ("file", Json::Str("a.faro".into())),
+                        ("start", Json::Int(0)),
+                        ("end", Json::Int(1)),
+                        ("replacement", Json::Str("x".into())),
+                        ("extra", Json::Bool(true)),
+                    ])]),
+                )]),
+            ),
+            (
+                "blast_radius",
+                Json::obj([
+                    ("symbol", Json::Str("a".into())),
+                    ("path", Json::Array(vec![Json::Str("a.faro".into())])),
+                ]),
+            ),
+            (
+                "explain",
+                Json::obj([
+                    ("code", Json::Str("E_CAP_MISSING".into())),
+                    ("verbose", Json::Bool(true)),
+                ]),
+            ),
+            (
+                "run_contracts",
+                Json::obj([("symbol", Json::Str("a".into())), ("tier", Json::Int(2))]),
+            ),
+        ];
+
+        for (tool, args) in cases {
+            assert!(
+                matches!(
+                    call_tool(&ws, tool, &args),
+                    Err(ToolError::InvalidParams(_))
+                ),
+                "expected InvalidParams for tool `{tool}` with args {args:?}"
+            );
+        }
     }
 }

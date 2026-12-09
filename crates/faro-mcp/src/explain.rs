@@ -513,7 +513,7 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         code: "E_ROOT_CAP_DISALLOWED",
         category: "Capabilities, Unsafe & Async",
         title: "Root capability not allowed on entry point",
-        rule: "Entry points have fixed allowed root capabilities: `main` gets `[Alloc, Async, Clock, Fs, Net, Global, RawMem, Ffi]`, `@test` gets `[Alloc, Async, Global]`, and bare-metal `@export`/`@interrupt`/`@panic_handler` get `[Hardware, Global, RawMem, Ffi]`. Other capabilities (such as `Ui` in `main`, or `Clock` in `@test`) must be bound via `with { Cap: ... }`.",
+        rule: "Entry points have fixed allowed root capabilities: `main` gets `[Alloc, Async, Clock, Fs, Net, Ui, Global, RawMem, Ffi]`, `@test` gets `[Alloc, Async, Global]`, and bare-metal `@export`/`@interrupt`/`@panic_handler` get `[Hardware, Global, RawMem, Ffi]`. Other capabilities (such as `Hardware` in `main`, or `Clock` in `@test`) must be bound via `with { Cap: ... }`.",
         bad_example: "@test\npub fn t() uses [Clock] { let _ = Clock.now() }",
         good_example: "@test\npub fn t() { with { Clock: fake_clock } { let _ = Clock.now() } }",
     },

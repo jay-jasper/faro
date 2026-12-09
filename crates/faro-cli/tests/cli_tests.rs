@@ -943,7 +943,10 @@ fn mcp_returns_exit_2_and_usage_on_invalid_flags_or_bad_root() {
     let cases: &[&[&str]] = &[
         &["mcp", "--bogus"],
         &["mcp", "--root"],
+        &["mcp", "--root", ""],
         &["mcp", "--root="],
+        &["mcp", "--root", "a", "--root", "b"],
+        &["mcp", "--root=a", "--root=b"],
         &["mcp", "extra_positional"],
         &["mcp", "--root", missing_dir.to_str().unwrap()],
         &["mcp", "--root", file_path.to_str().unwrap()],

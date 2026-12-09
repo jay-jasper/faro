@@ -4,6 +4,8 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 const MAX_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
+const MAX_HEADERS_PER_FRAME: usize = 128;
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_NAME: &str = "faro-mcp";
 const SERVER_VERSION: &str = "0.1.0";
@@ -38,8 +40,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     let mut line_buf = Vec::new();
 
     loop {
-        line_buf.clear();
-        let read_bytes = reader.read_until(b'\n', &mut line_buf)?;
+        let read_bytes = read_line_bounded(&mut reader, &mut line_buf, MAX_CONTENT_LENGTH)?;
         if read_bytes == 0 {
             return Ok(());
         }
@@ -50,6 +51,12 @@ pub fn serve_stdio<R: BufRead, W: Write>(
         }
 
         if let Some((first_name, first_val)) = detect_header_line(trimmed) {
+            if line_buf.len() > MAX_HEADER_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("header line exceeds maximum {MAX_HEADER_LINE_BYTES} bytes"),
+                ));
+            }
             let first_name = first_name.to_vec();
             let first_val = first_val.to_vec();
             match read_header_block(&mut reader, &first_name, &first_val, &mut line_buf)? {
@@ -129,6 +136,49 @@ fn parse_header_line(line: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((name, value))
 }
 
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = newline_pos + 1;
+            let new_total = total.saturating_add(take);
+            if new_total > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("line exceeds maximum {max_bytes} bytes"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(new_total);
+        }
+        let take = available.len();
+        let new_total = total.saturating_add(take);
+        if new_total > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("line exceeds maximum {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
+        total = new_total;
+    }
+}
+
 fn parse_content_length(raw: &[u8]) -> io::Result<usize> {
     let text = std::str::from_utf8(raw).map_err(|_| {
         io::Error::new(
@@ -136,10 +186,17 @@ fn parse_content_length(raw: &[u8]) -> io::Result<usize> {
             "Content-Length header is not valid UTF-8",
         )
     })?;
-    let len = text.trim().parse::<usize>().map_err(|_| {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid Content-Length value: `{trimmed}`"),
+        ));
+    }
+    let len = trimmed.parse::<usize>().map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid Content-Length value: `{}`", text.trim()),
+            format!("invalid Content-Length value: `{trimmed}`"),
         )
     })?;
     if len > MAX_CONTENT_LENGTH {
@@ -159,6 +216,7 @@ fn read_header_block<R: BufRead>(
 ) -> io::Result<HeaderResult> {
     let mut content_len: Option<usize> = None;
     let mut conflict = false;
+    let mut header_count: usize = 1;
 
     let mut record_header = |name: &[u8], val: &[u8]| -> io::Result<()> {
         if name.eq_ignore_ascii_case(b"content-length") {
@@ -175,8 +233,7 @@ fn read_header_block<R: BufRead>(
     record_header(first_name, first_val)?;
 
     loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', buf)?;
+        let n = read_line_bounded(reader, buf, MAX_HEADER_LINE_BYTES)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -186,6 +243,13 @@ fn read_header_block<R: BufRead>(
         let trimmed = trim_ascii_ws(buf);
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS_PER_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("header count exceeds maximum {MAX_HEADERS_PER_FRAME}"),
+            ));
         }
         if let Some((name, val)) = parse_header_line(trimmed) {
             record_header(name, val)?;
@@ -280,17 +344,35 @@ pub fn handle_message(ws: &McpWorkspace, msg: &Json) -> Option<Json> {
     let id = id_opt?;
 
     match method {
-        "initialize" => Some(result_response(id, initialize_result())),
-        "ping" => Some(result_response(id, Json::obj([] as [(&str, Json); 0]))),
-        "tools/list" => Some(result_response(
-            id,
-            Json::obj([("tools", tool_definitions())]),
-        )),
+        "initialize" => Some(
+            validate_optional_params_object(&id, msg.get("params"))
+                .unwrap_or_else(|| result_response(id, initialize_result())),
+        ),
+        "ping" => Some(
+            validate_optional_params_object(&id, msg.get("params"))
+                .unwrap_or_else(|| result_response(id, Json::obj([] as [(&str, Json); 0]))),
+        ),
+        "tools/list" => Some(
+            validate_optional_params_object(&id, msg.get("params"))
+                .unwrap_or_else(|| result_response(id, Json::obj([("tools", tool_definitions())]))),
+        ),
         "tools/call" => Some(handle_tools_call(ws, id, msg.get("params"))),
         other => Some(error_response(
             id,
             ERR_METHOD_NOT_FOUND,
             &format!("Method not found: {other}"),
+        )),
+    }
+}
+
+fn validate_optional_params_object(id: &Json, params: Option<&Json>) -> Option<Json> {
+    match params {
+        None | Some(Json::Null) => None,
+        Some(v) if v.as_obj().is_some() => None,
+        Some(_) => Some(error_response(
+            id.clone(),
+            ERR_INVALID_PARAMS,
+            "Invalid params: `params` must be a JSON object",
         )),
     }
 }
@@ -488,12 +570,12 @@ pub fn tool_definitions() -> Json {
         ),
         tool_def(
             "std_lookup",
-            "Look up Faro standard library symbols, modules, traits, capabilities, or language keywords.",
+            "Look up Faro standard library types, methods, modules, capabilities, primitive conversions, and built-in functions.",
             [(
                 "symbol",
                 schema_prop(
                     "string",
-                    "Symbol, module path, trait, capability, or keyword query (e.g. `Vec`, `std.io`, `Clock`).",
+                    "Standard library symbol or dot-path query (e.g. `Vec`, `Vec.push`, `Store`, `Clock`, `Ui.signal`, `ui.button`, `u64.from_u32`, `task.scope`).",
                     None,
                 ),
             )],
@@ -538,7 +620,7 @@ pub fn tool_definitions() -> Json {
                 "code",
                 schema_prop(
                     "string",
-                    "Faro diagnostic code (e.g. `E_CAP_MISSING`, `E_MISSING_INOUT`, `W_DEAD_CODE`).",
+                    "Faro diagnostic code (e.g. `E_CAP_MISSING`, `E_MISSING_INOUT`, `E_USE_AFTER_MOVE`).",
                     None,
                 ),
             )],

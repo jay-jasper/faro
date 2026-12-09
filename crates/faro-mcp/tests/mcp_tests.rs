@@ -187,7 +187,31 @@ fn tool_definitions_contains_all_six_schemas() {
             schema.get("required").and_then(Json::as_array).is_some(),
             "inputSchema.required must be array for {name}"
         );
+        assert_eq!(
+            schema.get("additionalProperties").and_then(Json::as_bool),
+            Some(false),
+            "inputSchema.additionalProperties must be false for {name}"
+        );
     }
+
+    let std_tool = arr
+        .iter()
+        .find(|t| t.get("name").and_then(Json::as_str) == Some("std_lookup"))
+        .unwrap();
+    let std_text = std_tool.to_json_string();
+    assert!(!std_text.contains("std.io"));
+    assert!(!std_text.contains("traits"));
+    assert!(!std_text.contains("language keywords"));
+    assert!(std_text.contains("Vec.push"));
+    assert!(std_text.contains("task.scope"));
+
+    let explain_tool = arr
+        .iter()
+        .find(|t| t.get("name").and_then(Json::as_str) == Some("explain"))
+        .unwrap();
+    let explain_text = explain_tool.to_json_string();
+    assert!(!explain_text.contains("W_DEAD_CODE"));
+    assert!(explain_text.contains("E_USE_AFTER_MOVE"));
 }
 
 #[test]
@@ -746,4 +770,145 @@ fn invalid_id_types_return_minus_32600_and_null_id_is_preserved() {
             .map(|m| m.len()),
         Some(0)
     );
+}
+
+struct RepeatingByteReader {
+    byte: u8,
+    remaining: usize,
+    bytes_read: usize,
+}
+
+impl std::io::Read for RepeatingByteReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.remaining);
+        buf[..n].fill(self.byte);
+        self.remaining -= n;
+        self.bytes_read += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn rejects_oversized_header_line_too_many_headers_oversized_ndjson_and_plus_content_length() {
+    let tmp = create_sample_workspace("bounded_reads");
+
+    // 1. Oversized subsequent header line (> 64 KiB)
+    let big_val = "a".repeat(64 * 1024 + 1);
+    let big_sub_header = format!("Content-Length: 2\r\nX-Pad: {big_val}\r\n\r\n{{}}");
+    let mut out1 = Vec::new();
+    let err1 = serve_stdio(
+        Cursor::new(big_sub_header.as_bytes()),
+        &mut out1,
+        tmp.path.clone(),
+    )
+    .expect_err("oversized subsequent header line must return InvalidData");
+    assert_eq!(err1.kind(), std::io::ErrorKind::InvalidData);
+
+    // 2. Oversized first header line (> 64 KiB)
+    let big_first_header = format!("X-Pad: {big_val}\r\nContent-Length: 2\r\n\r\n{{}}");
+    let mut out2 = Vec::new();
+    let err2 = serve_stdio(
+        Cursor::new(big_first_header.as_bytes()),
+        &mut out2,
+        tmp.path.clone(),
+    )
+    .expect_err("oversized first header line must return InvalidData");
+    assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+
+    // 3. Too many headers in one frame (> 128)
+    let mut many_headers = String::from("Content-Length: 2\r\n");
+    for i in 0..128 {
+        many_headers.push_str(&format!("X-H{i}: 1\r\n"));
+    }
+    many_headers.push_str("\r\n{}");
+    let mut out3 = Vec::new();
+    let err3 = serve_stdio(
+        Cursor::new(many_headers.as_bytes()),
+        &mut out3,
+        tmp.path.clone(),
+    )
+    .expect_err("too many headers must return InvalidData");
+    assert_eq!(err3.kind(), std::io::ErrorKind::InvalidData);
+
+    // 4. Oversized NDJSON line (> 16 MiB) fails with InvalidData without reading whole stream
+    let max_ndjson = 16 * 1024 * 1024;
+    let stream = RepeatingByteReader {
+        byte: b'{',
+        remaining: max_ndjson * 2,
+        bytes_read: 0,
+    };
+    let mut buf_reader = std::io::BufReader::with_capacity(8192, stream);
+    let mut out4 = Vec::new();
+    let err4 = serve_stdio(&mut buf_reader, &mut out4, tmp.path.clone())
+        .expect_err("oversized NDJSON line must return InvalidData");
+    assert_eq!(err4.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        buf_reader.get_ref().bytes_read <= max_ndjson + 8192,
+        "reader read too many bytes: {}",
+        buf_reader.get_ref().bytes_read
+    );
+
+    // 5. Content-Length with leading `+` sign is rejected as InvalidData
+    let plus_len = b"Content-Length: +10\r\n\r\n{\"id\":1}\n";
+    let mut out5 = Vec::new();
+    let err5 = serve_stdio(Cursor::new(plus_len), &mut out5, tmp.path.clone())
+        .expect_err("Content-Length with `+` must return InvalidData");
+    assert_eq!(err5.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn rejects_non_object_params_and_unknown_tool_argument_keys_with_minus_32602() {
+    let tmp = create_sample_workspace("params_validation");
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":[]}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":"bad"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":42}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":null}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":null}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query_audit","arguments":{"module":"ledger.faro","showPrivate":true}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"speculative_check","arguments":{"edits":[{"file":"ledger.faro","content":"","extra":1}]}}}"#,
+        "\n",
+    );
+
+    let mut output = Vec::new();
+    serve_stdio(Cursor::new(input.as_bytes()), &mut output, tmp.path.clone())
+        .expect("serve_stdio should handle invalid params");
+
+    let out_str = String::from_utf8(output).unwrap();
+    let resps: Vec<Json> = out_str
+        .lines()
+        .map(|l| parse_json(l).expect("valid JSON"))
+        .collect();
+    assert_eq!(resps.len(), 7);
+
+    for (idx, expected_id) in [(0, 1), (1, 2), (2, 3), (5, 6), (6, 7)] {
+        assert_eq!(
+            resps[idx].get("id").and_then(Json::as_i64),
+            Some(expected_id)
+        );
+        assert_eq!(
+            resps[idx]
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Json::as_i64),
+            Some(-32602),
+            "expected -32602 for id {expected_id}, got {:?}",
+            resps[idx]
+        );
+    }
+
+    // `params: null` succeeds for ping and tools/list
+    assert_eq!(resps[3].get("id").and_then(Json::as_i64), Some(4));
+    assert!(resps[3].get("result").is_some());
+    assert_eq!(resps[4].get("id").and_then(Json::as_i64), Some(5));
+    assert!(resps[4].get("result").is_some());
 }
