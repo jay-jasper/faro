@@ -178,7 +178,7 @@ fn write_verified_patch(out: &mut String, patch: &VerifiedPatch) {
     out.push_str("]}");
 }
 
-fn write_diagnostic(out: &mut String, diag: &Diagnostic) {
+pub fn write_diagnostic(out: &mut String, diag: &Diagnostic) {
     let _ = write!(
         out,
         r#"{{"code":{},"severity":{},"span":{{"file":{},"start":{},"end":{}}},"message":{},"context":{{"#,

@@ -22,7 +22,18 @@ pub struct WorkspaceCheckResult {
     pub inferred_private_uses: HashMap<(String, String), BTreeSet<String>>,
 }
 
-pub(crate) fn check_workspace_no_patch_verify(files: &[SourceFile]) -> WorkspaceCheckResult {
+#[derive(Debug, Clone)]
+pub struct CheckedWorkspace {
+    pub files: Vec<SourceFile>,
+    pub parsed: Vec<(String, ast::File)>,
+    pub typed: Option<faro_types::TypeCheckOutput>,
+    pub cap_analysis: Option<caps::CapAnalysis>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub inferred_private_uses: HashMap<(String, String), BTreeSet<String>>,
+}
+
+/// Run parsing, type checking, and all five static analysis passes without patch verification.
+pub fn check_workspace_detailed(files: &[SourceFile]) -> CheckedWorkspace {
     let mut diagnostics = Vec::new();
     let mut parsed: Vec<(String, ast::File)> = Vec::with_capacity(files.len());
     for sf in files {
@@ -32,7 +43,11 @@ pub(crate) fn check_workspace_no_patch_verify(files: &[SourceFile]) -> Workspace
     }
 
     if !diagnostics.is_empty() {
-        return WorkspaceCheckResult {
+        return CheckedWorkspace {
+            files: files.to_vec(),
+            parsed,
+            typed: None,
+            cap_analysis: None,
             diagnostics,
             inferred_private_uses: HashMap::new(),
         };
@@ -47,8 +62,13 @@ pub(crate) fn check_workspace_no_patch_verify(files: &[SourceFile]) -> Workspace
         .collect();
     let typed = check_files(&type_units);
     if !typed.diagnostics.is_empty() {
-        return WorkspaceCheckResult {
-            diagnostics: typed.diagnostics,
+        let diagnostics = typed.diagnostics.clone();
+        return CheckedWorkspace {
+            files: files.to_vec(),
+            parsed,
+            typed: Some(typed),
+            cap_analysis: None,
+            diagnostics,
             inferred_private_uses: HashMap::new(),
         };
     }
@@ -73,9 +93,23 @@ pub(crate) fn check_workspace_no_patch_verify(files: &[SourceFile]) -> Workspace
         &cap_analysis,
     ));
 
-    WorkspaceCheckResult {
+    let inferred_private_uses = cap_analysis.inferred_private_uses.clone();
+
+    CheckedWorkspace {
+        files: files.to_vec(),
+        parsed,
+        typed: Some(typed),
+        cap_analysis: Some(cap_analysis),
         diagnostics,
-        inferred_private_uses: cap_analysis.inferred_private_uses,
+        inferred_private_uses,
+    }
+}
+
+pub(crate) fn check_workspace_no_patch_verify(files: &[SourceFile]) -> WorkspaceCheckResult {
+    let checked = check_workspace_detailed(files);
+    WorkspaceCheckResult {
+        diagnostics: checked.diagnostics,
+        inferred_private_uses: checked.inferred_private_uses,
     }
 }
 
