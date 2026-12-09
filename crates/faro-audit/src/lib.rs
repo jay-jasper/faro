@@ -1,8 +1,21 @@
 pub mod errors;
 pub mod extract;
 pub mod model;
+pub mod render;
 
 pub use model::*;
+
+impl AuditReport {
+    /// Render this report in the human-readable §3.6 text layout without function bodies.
+    pub fn to_text(&self, show_private: bool) -> String {
+        render::render_text(self, show_private)
+    }
+
+    /// Render this report as deterministic, strictly valid JSON.
+    pub fn to_json(&self) -> String {
+        render::render_json(self)
+    }
+}
 
 use faro_check::{check_workspace_detailed, patches::verify_workspace_patches, SourceFile};
 use std::time::Instant;
