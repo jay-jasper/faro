@@ -1,0 +1,11 @@
+[package]
+name = "faro-mcp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+faro-audit = { path = "../faro-audit" }
+faro-check = { path = "../faro-check" }
+faro-diag = { path = "../faro-diag" }
+faro-syntax = { path = "../faro-syntax" }
+faro-types = { path = "../faro-types" }

@@ -37,6 +37,17 @@ name = "faro-diag"
 version = "0.1.0"
 
 [[package]]
+name = "faro-mcp"
+version = "0.1.0"
+dependencies = [
+ "faro-audit",
+ "faro-check",
+ "faro-diag",
+ "faro-syntax",
+ "faro-types",
+]
+
+[[package]]
 name = "faro-syntax"
 version = "0.1.0"
 dependencies = [

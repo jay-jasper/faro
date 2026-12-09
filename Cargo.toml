@@ -7,4 +7,5 @@ members = [
     "crates/faro-check",
     "crates/faro-audit",
     "crates/faro-cli",
+    "crates/faro-mcp",
 ]
