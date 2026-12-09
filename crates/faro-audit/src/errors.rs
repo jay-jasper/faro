@@ -619,6 +619,9 @@ impl<'a> ErrorInferer<'a> {
                     self.resolve_callee(lookup_module_id, callee, scopes)
                 {
                     if let Some(key) = canonical {
+                        if info.ret.errors.is_empty() {
+                            return None;
+                        }
                         return Some(self.inferred.get(&key).cloned().unwrap_or_default());
                     }
                     let mut errs = self.wildcard_expr_errors(&expr.span).unwrap_or_default();
@@ -1243,6 +1246,149 @@ pub fn subexprs_and_shadowing(flag: bool) -> u64 ! AppErr {
         assert_eq!(
             inferred.get(&("dep.faro".into(), "AppErr.assoc_fail".into())),
             Some(&set(&["AppErr.Gamma"]))
+        );
+    }
+
+    #[test]
+    fn pure_helper_returning_error_enum_falls_back_and_narrows_in_match() {
+        let src = r#"
+pub enum DbErr {
+    NotFound,
+    Timeout,
+    Denied,
+}
+
+fn make_err() -> DbErr {
+    return DbErr.NotFound
+}
+
+pub fn fail_from_pure_helper() -> () ! DbErr {
+    fail make_err()
+}
+
+pub fn match_from_pure_helper() -> () ! DbErr {
+    match make_err() {
+        DbErr.NotFound => return (),
+        other => fail other,
+    }
+}
+"#;
+        let inferred = infer_from_source(src);
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "fail_from_pure_helper".into())),
+            Some(&set(&["DbErr.*"]))
+        );
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "match_from_pure_helper".into())),
+            Some(&set(&["DbErr.Denied", "DbErr.Timeout"]))
+        );
+    }
+
+    #[test]
+    fn match_payload_narrowing_respects_irrefutable_vs_refutable_patterns() {
+        let src = r#"
+pub enum PayErr {
+    Code(u64),
+    Other,
+}
+
+pub cap Net {
+    fn fetch(self) -> u64 ! PayErr
+}
+
+fn concrete_fetch(flag: bool) -> u64 ! PayErr {
+    if flag {
+        fail PayErr.Code(1)
+    }
+    fail PayErr.Other
+}
+
+pub fn irrefutable_payload_narrows() -> u64 ! PayErr uses [Net] {
+    match Net.fetch() {
+        Ok(v) => return v,
+        Err(PayErr.Code(_)) => return 0,
+        Err(e) => fail e,
+    }
+}
+
+pub fn refutable_payload_does_not_narrow_opaque() -> u64 ! PayErr uses [Net] {
+    match Net.fetch() {
+        Ok(v) => return v,
+        Err(PayErr.Code(0)) => return 0,
+        Err(e) => fail e,
+    }
+}
+
+pub fn refutable_payload_does_not_narrow_concrete(flag: bool) -> u64 ! PayErr {
+    match concrete_fetch(flag) {
+        Ok(v) => return v,
+        Err(PayErr.Code(0)) => return 0,
+        Err(e) => fail e,
+    }
+}
+"#;
+        let inferred = infer_from_source(src);
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "irrefutable_payload_narrows".into())),
+            Some(&set(&["PayErr.Other"]))
+        );
+        assert_eq!(
+            inferred.get(&(
+                "test.faro".into(),
+                "refutable_payload_does_not_narrow_opaque".into()
+            )),
+            Some(&set(&["PayErr.*"]))
+        );
+        assert_eq!(
+            inferred.get(&(
+                "test.faro".into(),
+                "refutable_payload_does_not_narrow_concrete".into()
+            )),
+            Some(&set(&["PayErr.Code", "PayErr.Other"]))
+        );
+    }
+
+    #[test]
+    fn distinguishes_concrete_cap_impl_method_from_cap_op_call() {
+        let src = r#"
+pub enum IoErr {
+    DiskFull,
+    PermissionDenied,
+}
+
+pub cap Storage {
+    fn write(self, v: u64) -> () ! IoErr
+}
+
+pub struct DiskStore {}
+
+impl Storage for DiskStore {
+    fn write(self, v: u64) -> () ! IoErr {
+        fail IoErr.DiskFull
+    }
+}
+
+pub fn via_concrete_impl() -> () ! IoErr {
+    let d = DiskStore()
+    d.write(1)?
+}
+
+pub fn via_capability() -> () ! IoErr uses [Storage] {
+    Storage.write(1)?
+}
+"#;
+        let inferred = infer_from_source(src);
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "DiskStore.write".into())),
+            Some(&set(&["IoErr.DiskFull"]))
+        );
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "via_concrete_impl".into())),
+            Some(&set(&["IoErr.DiskFull"]))
+        );
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "via_capability".into())),
+            Some(&set(&["IoErr.*"]))
         );
     }
 }
