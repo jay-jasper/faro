@@ -16,6 +16,25 @@ pub fn check_exclusivity(units: &[(&str, &File)], typed: &TypeCheckOutput) -> Ve
     checker.diagnostics
 }
 
+/// Roots borrowed by an enclosing `with`/`for`: `excl` roots may not be accessed at all,
+/// `ro` roots may be read but not mutated.
+#[derive(Clone, Default)]
+struct Locks {
+    excl: BTreeSet<String>,
+    ro: BTreeSet<String>,
+}
+
+impl Locks {
+    fn is_empty(&self) -> bool {
+        self.excl.is_empty() && self.ro.is_empty()
+    }
+
+    fn unlock(&mut self, name: &str) {
+        self.excl.remove(name);
+        self.ro.remove(name);
+    }
+}
+
 struct ExclusivityChecker<'a> {
     typed: &'a TypeCheckOutput,
     diagnostics: Vec<Diagnostic>,
@@ -55,12 +74,12 @@ impl<'a> ExclusivityChecker<'a> {
         }
     }
 
-    fn unlock_pattern(locked: &BTreeSet<String>, pat: &Pattern) -> BTreeSet<String> {
+    fn unlock_pattern(locked: &Locks, pat: &Pattern) -> Locks {
         let mut names = Vec::new();
         Self::collect_pattern_names(pat, &mut names);
         let mut inner = locked.clone();
         for n in names {
-            inner.remove(&n);
+            inner.unlock(&n);
         }
         inner
     }
@@ -157,12 +176,12 @@ impl<'a> ExclusivityChecker<'a> {
         for item in items {
             match &item.kind {
                 ItemKind::Fn(f) => {
-                    let locked = BTreeSet::new();
+                    let locked = Locks::default();
                     self.check_block(module_id, &f.body, &locked);
                 }
                 ItemKind::Impl(imp) => {
                     for m in &imp.methods {
-                        let locked = BTreeSet::new();
+                        let locked = Locks::default();
                         self.check_block(module_id, &m.func.body, &locked);
                     }
                 }
@@ -177,7 +196,7 @@ impl<'a> ExclusivityChecker<'a> {
         }
     }
 
-    fn check_block(&mut self, module_id: &str, block: &Block, locked: &BTreeSet<String>) {
+    fn check_block(&mut self, module_id: &str, block: &Block, locked: &Locks) {
         let mut block_locked = locked.clone();
         for stmt in &block.stmts {
             self.check_stmt(module_id, stmt, &block_locked);
@@ -186,14 +205,14 @@ impl<'a> ExclusivityChecker<'a> {
                     let mut names = Vec::new();
                     Self::collect_pattern_names(pattern, &mut names);
                     for n in names {
-                        block_locked.remove(&n);
+                        block_locked.unlock(&n);
                     }
                 }
             }
         }
     }
 
-    fn check_stmt(&mut self, module_id: &str, stmt: &Stmt, locked: &BTreeSet<String>) {
+    fn check_stmt(&mut self, module_id: &str, stmt: &Stmt, locked: &Locks) {
         match &stmt.kind {
             StmtKind::Let { value, .. } | StmtKind::Fail(value) | StmtKind::Expr(value) => {
                 self.check_expr(module_id, value, locked);
@@ -205,18 +224,23 @@ impl<'a> ExclusivityChecker<'a> {
                 self.check_block(module_id, body, locked);
             }
             StmtKind::For {
+                is_inout,
                 pattern,
                 iter,
                 body,
-                ..
             } => {
                 self.check_expr(module_id, iter, locked);
-                if locked.is_empty() {
-                    self.check_block(module_id, body, locked);
-                } else {
-                    let inner_locked = Self::unlock_pattern(locked, pattern);
-                    self.check_block(module_id, body, &inner_locked);
+                let mut iter_locked = locked.clone();
+                if let Some(root) = Self::root_place(iter) {
+                    if *is_inout {
+                        self.check_ro_mutation(&root, &iter.span, locked);
+                        iter_locked.excl.insert(root);
+                    } else {
+                        iter_locked.ro.insert(root);
+                    }
                 }
+                let inner_locked = Self::unlock_pattern(&iter_locked, pattern);
+                self.check_block(module_id, body, &inner_locked);
             }
             StmtKind::With { bindings, body } => {
                 let mut inner_locked = locked.clone();
@@ -237,7 +261,10 @@ impl<'a> ExclusivityChecker<'a> {
                         }
                         *seen_roots.entry(root.clone()).or_insert(false) |= b.is_inout;
                         if b.is_inout {
-                            inner_locked.insert(root);
+                            self.check_ro_mutation(&root, &b.value.span, locked);
+                            inner_locked.excl.insert(root);
+                        } else {
+                            inner_locked.ro.insert(root);
                         }
                     }
                 }
@@ -246,6 +273,9 @@ impl<'a> ExclusivityChecker<'a> {
             StmtKind::Assign { target, value } => {
                 self.check_expr(module_id, target, locked);
                 self.check_expr(module_id, value, locked);
+                if let Some(root) = Self::root_place(target) {
+                    self.check_ro_mutation(&root, &target.span, locked);
+                }
             }
         }
     }
@@ -258,6 +288,21 @@ impl<'a> ExclusivityChecker<'a> {
                 "Cannot access `{name}` directly while it is exclusively borrowed by an enclosing `with {{ ...: inout {name} }}`."
             ),
         ));
+    }
+
+    fn check_ro_mutation(&mut self, name: &str, span: &Span, locked: &Locks) {
+        if locked.ro.contains(name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E_EXCLUSIVITY_CONFLICT",
+                    span.clone(),
+                    format!(
+                        "Cannot mutate `{name}` while it is borrowed read-only by an enclosing `with` binding or `for` loop."
+                    ),
+                )
+                .with_context("root", JsonValue::Str(name.to_string())),
+            );
+        }
     }
 
     fn emit_unexpected_inout(&mut self, arg: &CallArg) {
@@ -282,15 +327,15 @@ impl<'a> ExclusivityChecker<'a> {
         self.diagnostics.push(diag);
     }
 
-    fn check_expr(&mut self, module_id: &str, expr: &Expr, locked: &BTreeSet<String>) {
+    fn check_expr(&mut self, module_id: &str, expr: &Expr, locked: &Locks) {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                if locked.contains(name) {
+                if locked.excl.contains(name) {
                     self.emit_locked_access(name, &expr.span);
                 }
             }
             ExprKind::SelfRef => {
-                if locked.contains("self") {
+                if locked.excl.contains("self") {
                     self.emit_locked_access("self", &expr.span);
                 }
             }
@@ -310,6 +355,9 @@ impl<'a> ExclusivityChecker<'a> {
                             .and_then(|f| f.params.first())
                             .is_some_and(|p| p.is_self && p.mode == ParamMode::Inout);
                         if let Some(root) = Self::root_place(base) {
+                            if recv_is_mut {
+                                self.check_ro_mutation(&root, &base.span, locked);
+                            }
                             root_uses.insert(root, (recv_is_mut, base.span.clone()));
                         }
                     }
@@ -372,6 +420,9 @@ impl<'a> ExclusivityChecker<'a> {
 
                     let is_mut = expected_inout || arg.is_inout;
                     if let Some(root) = Self::root_place(&arg.value) {
+                        if is_mut {
+                            self.check_ro_mutation(&root, &arg.value.span, locked);
+                        }
                         if let Some((prev_mut, _)) = root_uses.get_mut(&root) {
                             if *prev_mut || is_mut {
                                 *prev_mut |= is_mut;
@@ -393,10 +444,13 @@ impl<'a> ExclusivityChecker<'a> {
                 }
             }
             ExprKind::Closure { params, body } => {
-                if params.iter().any(|p| locked.contains(&p.name)) {
+                if params
+                    .iter()
+                    .any(|p| locked.excl.contains(&p.name) || locked.ro.contains(&p.name))
+                {
                     let mut inner_locked = locked.clone();
                     for p in params {
-                        inner_locked.remove(&p.name);
+                        inner_locked.unlock(&p.name);
                     }
                     self.check_expr(module_id, body, &inner_locked);
                 } else {
@@ -753,5 +807,103 @@ pub fn test_ok() -> u64 {
             patched.contains("pair(second: inout b, first: a)"),
             "{patched}"
         );
+    }
+
+    fn conflict_count(diags: &[Diagnostic]) -> usize {
+        diags
+            .iter()
+            .filter(|d| d.code == "E_EXCLUSIVITY_CONFLICT")
+            .count()
+    }
+
+    #[test]
+    fn readonly_with_binding_allows_reads_and_rejects_mutations() {
+        let ok = r#"
+pub cap Reader { fn read(self) -> u64 }
+pub struct Dev { pub count: u64 }
+impl Reader for Dev { fn read(self) -> u64 { return self.count } }
+pub fn good() -> u64 {
+    let d = Dev(count: 1)
+    with { Reader: d } {
+        return d.count + Reader.read()
+    }
+}
+"#;
+        let diags = run_excl(ok);
+        assert!(diags.is_empty(), "{diags:#?}");
+
+        let bad = r#"
+pub cap Reader { fn read(self) -> u64 }
+pub cap Writer { fn write(inout self) }
+pub struct Dev { pub count: u64 }
+impl Reader for Dev { fn read(self) -> u64 { return self.count } }
+impl Writer for Dev { fn write(inout self) {} }
+impl Dev { pub fn bump(inout self) {} }
+pub fn inc(inout x: u64) {}
+pub fn bad() {
+    let mut d = Dev(count: 1)
+    with { Reader: d } {
+        d.count = 2
+        inc(inout d.count)
+        d.bump()
+        with { Writer: inout d } {
+            Writer.write()
+        }
+    }
+}
+"#;
+        let diags = run_excl(bad);
+        assert_eq!(conflict_count(&diags), 4, "{diags:#?}");
+    }
+
+    #[test]
+    fn for_loops_lock_iterated_roots() {
+        let bad_inout = r#"
+pub fn bad(inout v: Vec<u64>) uses [Alloc] {
+    for inout x in v {
+        v.push(1)
+        let _y = v[0]
+    }
+}
+"#;
+        let diags = run_excl(bad_inout);
+        assert_eq!(conflict_count(&diags), 2, "{diags:#?}");
+
+        let bad_ro = r#"
+pub fn bad(inout v: Vec<u64>) -> u64 uses [Alloc] {
+    let mut total: u64 = 0
+    for x in v {
+        total = total + v[0] + x
+        v.push(1)
+    }
+    return total
+}
+"#;
+        let diags = run_excl(bad_ro);
+        assert_eq!(conflict_count(&diags), 1, "{diags:#?}");
+
+        let bad_nested = r#"
+pub fn bad(inout v: Vec<u64>) {
+    for x in v {
+        for inout y in v {
+            y = x
+        }
+    }
+}
+"#;
+        let diags = run_excl(bad_nested);
+        assert_eq!(conflict_count(&diags), 1, "{diags:#?}");
+
+        let ok_shadow = r#"
+pub fn good(inout v: Vec<u64>, xs: Vec<u64>) uses [Alloc] {
+    for x in xs {
+        let mut xs: Vec<u64> = Vec.new()
+        xs.push(x)
+        v.push(x)
+    }
+}
+"#;
+        let diags = run_excl(ok_shadow);
+        assert!(diags.is_empty(), "{diags:#?}");
     }
 }

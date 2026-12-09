@@ -388,3 +388,62 @@ fn full_check_json_reports_bare_metal_kmain_blocked_by_cap_missing() {
         "expected blocked_by citing E_CAP_MISSING in main.faro, got: {stdout}"
     );
 }
+
+#[test]
+fn full_check_json_accepts_store_handle_graph_program_under_50ms() {
+    let tmp = std::env::temp_dir().join(format!(
+        "faro_cli_store_handle_graph_{}.faro",
+        std::process::id()
+    ));
+    fs::write(
+        &tmp,
+        r#"pub struct GraphNode {
+    pub weight: u64,
+    pub neighbors: Vec<Handle<GraphNode>>,
+}
+
+pub fn add_node(inout store: Store<GraphNode>, weight: u64) -> Handle<GraphNode> uses [Alloc] {
+    let empty: Vec<Handle<GraphNode>> = Vec.new()
+    return store.insert(GraphNode(weight: weight, neighbors: empty))
+}
+
+pub fn total_neighbor_weight(store: Store<GraphNode>, h: Handle<GraphNode>) -> u64 {
+    return match store.get(h) {
+        None => 0,
+        Some(node) => {
+            let mut sum: u64 = 0
+            for nh in node.neighbors {
+                sum = sum + match store.get(nh) {
+                    Some(n) => n.weight,
+                    None => 0,
+                }
+            }
+            sum
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out = faro_bin()
+        .args(["check", "--json", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&tmp);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.starts_with(r#"{"ok":true,"elapsed_ms":"#),
+        "{stdout}"
+    );
+    let ms: u64 = stdout
+        .split(r#""elapsed_ms":"#)
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(ms < 50, "expected graph check < 50ms, got {ms}ms");
+}

@@ -140,3 +140,58 @@ pub fn run() -> u64 uses [Clock] {
         .expect("expected inferred_private_uses for private_tick");
     assert!(inferred.contains("Clock"), "{inferred:?}");
 }
+
+const STORE_HANDLE_GRAPH: &str = r#"
+pub struct GraphNode {
+    pub weight: u64,
+    pub neighbors: Vec<Handle<GraphNode>>,
+}
+
+pub fn add_node(inout store: Store<GraphNode>, weight: u64) -> Handle<GraphNode> uses [Alloc] {
+    let empty: Vec<Handle<GraphNode>> = Vec.new()
+    return store.insert(GraphNode(weight: weight, neighbors: empty))
+}
+
+pub fn total_neighbor_weight(store: Store<GraphNode>, h: Handle<GraphNode>) -> u64 {
+    return match store.get(h) {
+        None => 0,
+        Some(node) => {
+            let mut sum: u64 = 0
+            for nh in node.neighbors {
+                sum = sum + match store.get(nh) {
+                    Some(n) => n.weight,
+                    None => 0,
+                }
+            }
+            sum
+        }
+    }
+}
+"#;
+
+#[test]
+fn store_handle_graph_program_passes_full_frontend_check() {
+    let res = check_single_source("graph.faro", STORE_HANDLE_GRAPH);
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+}
+
+#[test]
+fn early_return_unique_handle_passes_all_passes() {
+    let src = r#"
+pub unique struct FileHandle { fd: u64 }
+extern "C" {
+    fn raw_close(take h: FileHandle)
+}
+pub fn close(take h: FileHandle) uses [Ffi] { unsafe { raw_close(h) } }
+pub fn process(done: bool) uses [Ffi] {
+    let h = FileHandle(fd: 1)
+    if done {
+        close(h)
+        return
+    }
+    close(h)
+}
+"#;
+    let res = check_single_source("handle.faro", src);
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+}

@@ -1620,7 +1620,7 @@ impl<'a> ViewChecker<'a> {
                     body,
                     &mut ev,
                     &stmt.span,
-                    ctx.tail_view_escapes || ctx.escaping_context,
+                    ctx.tail_view_escapes,
                     bindings,
                 );
                 ev
@@ -1737,13 +1737,34 @@ impl<'a> ViewChecker<'a> {
         escaping_context: bool,
         in_mut_place: bool,
     ) -> ExprEval {
+        let ev = self.eval_expr_inner(
+            module_id,
+            expr,
+            bindings,
+            flow,
+            escaping_context,
+            in_mut_place,
+        );
+        // `static str` values never borrow from locals, but their subexpressions
+        // (e.g. a block `{ v.push(1); "ok" }`) must still be checked.
         if matches!(
             self.expr_ty(&expr.span),
             Some(Ty::Prim(PrimTy::StaticStr)) | Some(Ty::StrLit)
         ) {
             return ExprEval::default();
         }
+        ev
+    }
 
+    fn eval_expr_inner(
+        &mut self,
+        module_id: &str,
+        expr: &Expr,
+        bindings: &BindingTable,
+        flow: &mut FlowState,
+        escaping_context: bool,
+        in_mut_place: bool,
+    ) -> ExprEval {
         match &expr.kind {
             ExprKind::Ident(name) => {
                 let Some(id) = bindings.binding_for_expr(&expr.span) else {
@@ -3458,5 +3479,59 @@ pub fn bad_if_returned_closure_capturing_inner_local(cond: bool) -> usize uses [
             2,
             "expected 2 E_ESCAPING_CLOSURE_BORROW in {diags:#?}"
         );
+    }
+
+    #[test]
+    fn static_str_valued_blocks_still_check_their_subexpressions() {
+        let bad_mut = r#"
+pub fn bad() -> usize uses [Alloc] {
+    let mut v: Vec<u64> = Vec.new()
+    let sl = v.as_slice()
+    let msg = {
+        v.push(1)
+        "ok"
+    }
+    return sl.len() + msg.len()
+}
+"#;
+        let diags = run_views(bad_mut);
+        assert!(
+            diags.iter().any(|d| d.code == "E_BORROWED_BY_VIEW"),
+            "{diags:#?}"
+        );
+
+        let bad_escape = r#"
+pub fn store_cb(take cb: fn() -> usize) {}
+pub fn bad(s: str) -> usize {
+    let msg = {
+        store_cb(|| s.len())
+        "ok"
+    }
+    return msg.len()
+}
+"#;
+        let diags = run_views(bad_escape);
+        assert!(
+            diags.iter().any(|d| d.code == "E_ESCAPING_CLOSURE_BORROW"),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn with_tail_view_in_non_view_fn_does_not_escape() {
+        let ok = r#"
+pub cap Reader { fn read(self) -> u64 }
+pub struct Dev { pub count: u64 }
+impl Reader for Dev { fn read(self) -> u64 { return self.count } }
+pub fn good() uses [Alloc] {
+    let d = Dev(count: 1)
+    with { Reader: d } {
+        let s: String = String.new()
+        s.as_str()
+    }
+}
+"#;
+        let diags = run_views(ok);
+        assert!(diags.is_empty(), "{diags:#?}");
     }
 }

@@ -88,6 +88,55 @@ enum CalleeResolved<'a> {
     },
 }
 
+#[derive(Clone, Default)]
+struct LocalScopes {
+    scopes: Vec<BTreeSet<String>>,
+}
+
+impl LocalScopes {
+    fn from_fn_params(params: &[Param]) -> Self {
+        let mut s = BTreeSet::new();
+        for p in params {
+            if let Param::Named { name, .. } = p {
+                s.insert(name.clone());
+            }
+        }
+        Self { scopes: vec![s] }
+    }
+
+    fn push(&mut self) {
+        self.scopes.push(BTreeSet::new());
+    }
+
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn insert(&mut self, name: &str) {
+        if name != "_" && name != "None" {
+            if let Some(top) = self.scopes.last_mut() {
+                top.insert(name.to_string());
+            }
+        }
+    }
+
+    fn bind_pattern(&mut self, pat: &Pattern) {
+        match &pat.kind {
+            PatternKind::Ident(name) => self.insert(name),
+            PatternKind::Tuple(elems) | PatternKind::Call { args: elems, .. } => {
+                for p in elems {
+                    self.bind_pattern(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|s| s.contains(name))
+    }
+}
+
 #[derive(Clone)]
 struct CheckCtx {
     module_id: String,
@@ -96,11 +145,13 @@ struct CheckCtx {
     is_pub: bool,
     is_bare_metal_entry: bool,
     has_uses_clause: bool,
+    has_uses_entries: bool,
     declared_caps: BTreeSet<String>,
     cap_params: BTreeSet<String>,
     with_caps: BTreeSet<String>,
     in_unsafe: bool,
     ret_fn_uses: Option<BTreeSet<String>>,
+    locals: LocalScopes,
 }
 
 impl CheckCtx {
@@ -124,6 +175,17 @@ impl CheckCtx {
 }
 
 impl<'a> CapAnalyzer<'a> {
+    fn unwrap_parens(mut expr: &Expr) -> &Expr {
+        while let ExprKind::Tuple(elems) = &expr.kind {
+            if elems.len() == 1 {
+                expr = &elems[0];
+            } else {
+                break;
+            }
+        }
+        expr
+    }
+
     fn symbols(&self) -> &'a SymbolTable {
         &self.typed.symbols
     }
@@ -239,6 +301,7 @@ impl<'a> CapAnalyzer<'a> {
                     .ret
                     .as_ref()
                     .and_then(|r| self.type_expr_fn_uses(&r.ty));
+                let mut locals = LocalScopes::from_fn_params(&target.decl.sig.params);
                 self.collect_block_caps(
                     &target.module_id,
                     &target.decl.body,
@@ -246,6 +309,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses.as_ref(),
                     true,
                     &provided,
+                    &mut locals,
                     &mut needed,
                 );
                 let key = (target.module_id.clone(), target.key_name.clone());
@@ -275,8 +339,10 @@ impl<'a> CapAnalyzer<'a> {
         ret_fn_uses: Option<&BTreeSet<String>>,
         is_fn_tail_block: bool,
         provided: &BTreeSet<String>,
+        locals: &mut LocalScopes,
         out: &mut BTreeSet<String>,
     ) {
+        locals.push();
         let len = block.stmts.len();
         for (i, stmt) in block.stmts.iter().enumerate() {
             let tail_fn_uses = if is_fn_tail_block && i + 1 == len {
@@ -291,9 +357,11 @@ impl<'a> CapAnalyzer<'a> {
                 ret_fn_uses,
                 tail_fn_uses,
                 provided,
+                locals,
                 out,
             );
         }
+        locals.pop();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -305,10 +373,13 @@ impl<'a> CapAnalyzer<'a> {
         ret_fn_uses: Option<&BTreeSet<String>>,
         tail_fn_uses: Option<&BTreeSet<String>>,
         provided: &BTreeSet<String>,
+        locals: &mut LocalScopes,
         out: &mut BTreeSet<String>,
     ) {
         match &stmt.kind {
-            StmtKind::Let { ty, value, .. } => {
+            StmtKind::Let {
+                pattern, ty, value, ..
+            } => {
                 let expected = ty.as_ref().and_then(|t| self.type_expr_fn_uses(t));
                 self.collect_expr_caps(
                     module_id,
@@ -317,8 +388,10 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     expected.as_ref(),
                     provided,
+                    locals,
                     out,
                 );
+                locals.bind_pattern(pattern);
             }
             StmtKind::Fail(value) => {
                 self.collect_expr_caps(
@@ -328,6 +401,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
                     out,
                 );
             }
@@ -339,6 +413,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     tail_fn_uses,
                     provided,
+                    locals,
                     out,
                 );
             }
@@ -349,6 +424,7 @@ impl<'a> CapAnalyzer<'a> {
                 ret_fn_uses,
                 ret_fn_uses,
                 provided,
+                locals,
                 out,
             ),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
@@ -360,6 +436,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
                     out,
                 );
                 self.collect_block_caps(
@@ -369,10 +446,16 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     false,
                     provided,
+                    locals,
                     out,
                 );
             }
-            StmtKind::For { iter, body, .. } => {
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
                 self.collect_expr_caps(
                     module_id,
                     iter,
@@ -380,8 +463,11 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
                     out,
                 );
+                locals.push();
+                locals.bind_pattern(pattern);
                 self.collect_block_caps(
                     module_id,
                     body,
@@ -389,8 +475,10 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     false,
                     provided,
+                    locals,
                     out,
                 );
+                locals.pop();
             }
             StmtKind::With { bindings, body } => {
                 let mut inner_provided = provided.clone();
@@ -402,6 +490,7 @@ impl<'a> CapAnalyzer<'a> {
                         ret_fn_uses,
                         None,
                         provided,
+                        locals,
                         out,
                     );
                     if b.cap_name != "Async" && (b.cap_name != "Alloc" || is_bare_metal_entry) {
@@ -420,6 +509,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     tail_fn_uses.is_some(),
                     &inner_provided,
+                    locals,
                     out,
                 );
             }
@@ -431,6 +521,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
                     out,
                 );
                 self.collect_expr_caps(
@@ -440,6 +531,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
                     out,
                 );
             }
@@ -461,20 +553,23 @@ impl<'a> CapAnalyzer<'a> {
         ret_fn_uses: Option<&BTreeSet<String>>,
         expected_fn_uses: Option<&BTreeSet<String>>,
         provided: &BTreeSet<String>,
+        locals: &mut LocalScopes,
         out: &mut BTreeSet<String>,
     ) {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                if let Some(st) = self.symbols().statics.get(name) {
-                    if st.is_mut {
-                        Self::record_cap(provided, out, "RawMem");
-                    } else if !classify_ty(&st.ty, self.symbols()).deeply_immutable {
-                        Self::record_cap(provided, out, "Global");
+                if !locals.contains(name) {
+                    if let Some(st) = self.symbols().statics.get(name) {
+                        if st.is_mut {
+                            Self::record_cap(provided, out, "RawMem");
+                        } else if !classify_ty(&st.ty, self.symbols()).deeply_immutable {
+                            Self::record_cap(provided, out, "Global");
+                        }
                     }
                 }
             }
             ExprKind::Call { callee, args } => {
-                let param_fn_uses = self.call_param_fn_uses(module_id, callee);
+                let param_fn_uses = self.call_arg_expected_fn_uses(module_id, callee, args, locals);
                 for (i, a) in args.iter().enumerate() {
                     let arg_expected = param_fn_uses.get(i).and_then(|o| o.as_ref());
                     self.collect_expr_caps(
@@ -484,21 +579,39 @@ impl<'a> CapAnalyzer<'a> {
                         ret_fn_uses,
                         arg_expected,
                         provided,
+                        locals,
                         out,
                     );
                 }
-                for cap in self.call_required_caps(module_id, callee, args) {
+                for cap in self.call_required_caps(module_id, callee, args, locals) {
                     Self::record_cap(provided, out, &cap);
                 }
-                if let ExprKind::Field { base, .. } = &callee.kind {
-                    if !self.is_static_namespace_base(base) {
+                let callee_unwrapped = Self::unwrap_parens(callee);
+                match &callee_unwrapped.kind {
+                    ExprKind::Field { base, .. } => {
+                        if !self.is_static_namespace_base(base, locals) {
+                            self.collect_expr_caps(
+                                module_id,
+                                base,
+                                is_bare_metal_entry,
+                                ret_fn_uses,
+                                None,
+                                provided,
+                                locals,
+                                out,
+                            );
+                        }
+                    }
+                    ExprKind::Ident(name) if !self.symbols().statics.contains_key(name) => {}
+                    _ => {
                         self.collect_expr_caps(
                             module_id,
-                            base,
+                            callee,
                             is_bare_metal_entry,
                             ret_fn_uses,
                             None,
                             provided,
+                            locals,
                             out,
                         );
                     }
@@ -514,6 +627,7 @@ impl<'a> CapAnalyzer<'a> {
                 ret_fn_uses,
                 None,
                 provided,
+                locals,
                 out,
             ),
             ExprKind::Binary { lhs, rhs, .. }
@@ -532,6 +646,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
                     out,
                 );
                 self.collect_expr_caps(
@@ -541,6 +656,19 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
+                    out,
+                );
+            }
+            ExprKind::Tuple(es) if es.len() == 1 => {
+                self.collect_expr_caps(
+                    module_id,
+                    &es[0],
+                    is_bare_metal_entry,
+                    ret_fn_uses,
+                    expected_fn_uses,
+                    provided,
+                    locals,
                     out,
                 );
             }
@@ -553,11 +681,12 @@ impl<'a> CapAnalyzer<'a> {
                         ret_fn_uses,
                         None,
                         provided,
+                        locals,
                         out,
                     );
                 }
             }
-            ExprKind::Closure { body, .. } => {
+            ExprKind::Closure { params, body } => {
                 let mut closure_caps = BTreeSet::new();
                 if let Some(Ty::Fn { uses, .. }) = self.expr_ty(&expr.span) {
                     closure_caps.extend(self.expand_uses(uses));
@@ -565,8 +694,14 @@ impl<'a> CapAnalyzer<'a> {
                 if let Some(exp_uses) = expected_fn_uses {
                     closure_caps.extend(exp_uses.iter().cloned());
                 }
+                locals.push();
+                for p in params {
+                    locals.insert(&p.name);
+                }
                 if closure_caps.is_empty() {
-                    self.collect_expr_caps(module_id, body, false, None, None, provided, out);
+                    self.collect_expr_caps(
+                        module_id, body, false, None, None, provided, locals, out,
+                    );
                 } else {
                     let mut inner_provided = provided.clone();
                     inner_provided.extend(closure_caps.iter().cloned());
@@ -578,6 +713,7 @@ impl<'a> CapAnalyzer<'a> {
                         None,
                         None,
                         &inner_provided,
+                        locals,
                         &mut body_out,
                     );
                     for c in body_out {
@@ -586,6 +722,7 @@ impl<'a> CapAnalyzer<'a> {
                         }
                     }
                 }
+                locals.pop();
             }
             ExprKind::If {
                 cond,
@@ -599,6 +736,7 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
                     out,
                 );
                 self.collect_block_caps(
@@ -608,6 +746,7 @@ impl<'a> CapAnalyzer<'a> {
                     expected_fn_uses.or(ret_fn_uses),
                     expected_fn_uses.is_some(),
                     provided,
+                    locals,
                     out,
                 );
                 if let Some(eb) = else_branch {
@@ -618,6 +757,7 @@ impl<'a> CapAnalyzer<'a> {
                         ret_fn_uses,
                         expected_fn_uses,
                         provided,
+                        locals,
                         out,
                     );
                 }
@@ -630,9 +770,12 @@ impl<'a> CapAnalyzer<'a> {
                     ret_fn_uses,
                     None,
                     provided,
+                    locals,
                     out,
                 );
                 for arm in arms {
+                    locals.push();
+                    locals.bind_pattern(&arm.pattern);
                     match &arm.body {
                         ArmBody::Expr(e) => self.collect_expr_caps(
                             module_id,
@@ -641,6 +784,7 @@ impl<'a> CapAnalyzer<'a> {
                             ret_fn_uses,
                             expected_fn_uses,
                             provided,
+                            locals,
                             out,
                         ),
                         ArmBody::Fail(e) => self.collect_expr_caps(
@@ -650,6 +794,7 @@ impl<'a> CapAnalyzer<'a> {
                             ret_fn_uses,
                             None,
                             provided,
+                            locals,
                             out,
                         ),
                         ArmBody::Return(Some(e)) => self.collect_expr_caps(
@@ -659,10 +804,12 @@ impl<'a> CapAnalyzer<'a> {
                             ret_fn_uses,
                             ret_fn_uses,
                             provided,
+                            locals,
                             out,
                         ),
                         _ => {}
                     }
+                    locals.pop();
                 }
             }
             ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => {
@@ -673,6 +820,7 @@ impl<'a> CapAnalyzer<'a> {
                     expected_fn_uses.or(ret_fn_uses),
                     expected_fn_uses.is_some(),
                     provided,
+                    locals,
                     out,
                 );
             }
@@ -680,8 +828,15 @@ impl<'a> CapAnalyzer<'a> {
         }
     }
 
-    fn is_static_namespace_base(&self, base: &Expr) -> bool {
-        if let ExprKind::Ident(name) = &base.kind {
+    fn is_static_namespace_base(&self, base: &Expr, locals: &LocalScopes) -> bool {
+        let base_unwrapped = Self::unwrap_parens(base);
+        if self.expr_ty(&base.span).is_some() || self.expr_ty(&base_unwrapped.span).is_some() {
+            return false;
+        }
+        if let ExprKind::Ident(name) = &base_unwrapped.kind {
+            if locals.contains(name) {
+                return false;
+            }
             return self.symbols().caps.contains_key(name)
                 || self.symbols().structs.contains_key(name)
                 || self.symbols().enums.contains_key(name)
@@ -709,9 +864,18 @@ impl<'a> CapAnalyzer<'a> {
         BTreeSet::new()
     }
 
-    fn resolve_callee(&self, module_id: &str, callee: &Expr) -> Option<CalleeResolved<'a>> {
+    fn resolve_callee(
+        &self,
+        module_id: &str,
+        callee: &Expr,
+        locals: &LocalScopes,
+    ) -> Option<CalleeResolved<'a>> {
+        let callee = Self::unwrap_parens(callee);
         match &callee.kind {
             ExprKind::Ident(name) => {
+                if locals.contains(name) {
+                    return None;
+                }
                 if let Some((_, mod_name)) = module_id.rsplit_once("::") {
                     if let Some(mf) = self
                         .symbols()
@@ -742,36 +906,49 @@ impl<'a> CapAnalyzer<'a> {
                 })
             }
             ExprKind::Field { base, field } => {
-                if let ExprKind::Ident(head) = &base.kind {
-                    if let Some(op) = self.symbols().lookup_cap_op(head, field) {
-                        return Some(CalleeResolved::Fn {
-                            info: op,
-                            priv_key: None,
-                        });
-                    }
-                    if let Some(mf) = self.symbols().mod_fns.get(&(head.clone(), field.clone())) {
-                        let priv_key = if !mf.is_pub {
-                            Some((mf.module_id.clone(), mf.name.clone()))
-                        } else {
-                            None
-                        };
-                        return Some(CalleeResolved::Fn { info: mf, priv_key });
-                    }
-                    if self.symbols().structs.contains_key(head)
-                        || self.symbols().enums.contains_key(head)
-                    {
-                        if let Some(m) = self.symbols().lookup_method(head, field) {
-                            let key = (m.module_id.clone(), format!("{head}.{field}"));
-                            let priv_key = if self.inferred_private_uses.contains_key(&key) {
-                                Some(key)
+                let base_unwrapped = Self::unwrap_parens(base);
+                if self.expr_ty(&base.span).is_none()
+                    && self.expr_ty(&base_unwrapped.span).is_none()
+                {
+                    if let ExprKind::Ident(head) = &base_unwrapped.kind {
+                        if locals.contains(head) {
+                            return None;
+                        }
+                        if let Some(op) = self.symbols().lookup_cap_op(head, field) {
+                            return Some(CalleeResolved::Fn {
+                                info: op,
+                                priv_key: None,
+                            });
+                        }
+                        if let Some(mf) = self.symbols().mod_fns.get(&(head.clone(), field.clone()))
+                        {
+                            let priv_key = if !mf.is_pub {
+                                Some((mf.module_id.clone(), mf.name.clone()))
                             } else {
                                 None
                             };
-                            return Some(CalleeResolved::Fn { info: m, priv_key });
+                            return Some(CalleeResolved::Fn { info: mf, priv_key });
+                        }
+                        if self.symbols().structs.contains_key(head)
+                            || self.symbols().enums.contains_key(head)
+                            || PrimTy::from_name(head).is_some()
+                        {
+                            if let Some(m) = self.symbols().lookup_method(head, field) {
+                                let key = (m.module_id.clone(), format!("{head}.{field}"));
+                                let priv_key = if self.inferred_private_uses.contains_key(&key) {
+                                    Some(key)
+                                } else {
+                                    None
+                                };
+                                return Some(CalleeResolved::Fn { info: m, priv_key });
+                            }
                         }
                     }
+                    return None;
                 }
-                let base_ty = self.expr_ty(&base.span)?;
+                let base_ty = self
+                    .expr_ty(&base.span)
+                    .or_else(|| self.expr_ty(&base_unwrapped.span))?;
                 let unwrapped = match base_ty {
                     Ty::Named { name, args } if matches!(name.as_str(), "Ref" | "MutRef") => {
                         args.first().unwrap_or(base_ty)
@@ -780,6 +957,8 @@ impl<'a> CapAnalyzer<'a> {
                 };
                 let head = match unwrapped {
                     Ty::Prim(PrimTy::StaticStr) | Ty::StrLit => Some("str".to_string()),
+                    Ty::IntVar => Some("i64".to_string()),
+                    Ty::FloatVar => Some("f64".to_string()),
                     other => type_head_name(other),
                 }?;
                 self.symbols().lookup_method(&head, field).map(|m| {
@@ -796,32 +975,77 @@ impl<'a> CapAnalyzer<'a> {
         }
     }
 
-    fn call_param_fn_uses(&self, module_id: &str, callee: &Expr) -> Vec<Option<BTreeSet<String>>> {
-        let Some(CalleeResolved::Fn { info: finfo, .. }) = self.resolve_callee(module_id, callee)
-        else {
-            return Vec::new();
-        };
-        finfo
-            .params
-            .iter()
-            .filter(|p| !p.is_self)
-            .map(|p| {
-                if let Ty::Fn { uses, .. } = &p.ty {
-                    let concrete: Vec<String> = uses
-                        .iter()
-                        .filter(|u| !finfo.cap_params.contains(u))
-                        .cloned()
-                        .collect();
-                    if concrete.is_empty() {
-                        None
+    fn call_arg_expected_fn_uses(
+        &self,
+        module_id: &str,
+        callee: &Expr,
+        args: &[CallArg],
+        locals: &LocalScopes,
+    ) -> Vec<Option<BTreeSet<String>>> {
+        let callee_unwrapped = Self::unwrap_parens(callee);
+        if let Some(CalleeResolved::Fn { info: finfo, .. }) =
+            self.resolve_callee(module_id, callee_unwrapped, locals)
+        {
+            let params: Vec<(Option<&str>, Option<BTreeSet<String>>)> = finfo
+                .params
+                .iter()
+                .filter(|p| !p.is_self)
+                .map(|p| {
+                    let uses = if let Ty::Fn { uses, .. } = &p.ty {
+                        let concrete: Vec<String> = uses
+                            .iter()
+                            .filter(|u| !finfo.cap_params.contains(u))
+                            .cloned()
+                            .collect();
+                        if concrete.is_empty() {
+                            None
+                        } else {
+                            Some(self.expand_uses(&concrete))
+                        }
                     } else {
-                        Some(self.expand_uses(&concrete))
+                        None
+                    };
+                    (p.name.as_deref(), uses)
+                })
+                .collect();
+            return args
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    if let Some(ref name) = arg.name {
+                        params
+                            .iter()
+                            .find(|(pname, _)| *pname == Some(name.as_str()))
+                            .and_then(|(_, u)| u.clone())
+                    } else {
+                        params.get(i).and_then(|(_, u)| u.clone())
                     }
-                } else {
-                    None
-                }
-            })
-            .collect()
+                })
+                .collect();
+        }
+        if let Some(Ty::Fn { params, .. }) = self
+            .expr_ty(&callee.span)
+            .or_else(|| self.expr_ty(&callee_unwrapped.span))
+        {
+            return args
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    params.get(i).and_then(|(_, ty)| {
+                        if let Ty::Fn { uses, .. } = ty {
+                            if uses.is_empty() {
+                                None
+                            } else {
+                                Some(self.expand_uses(uses))
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+        }
+        vec![None; args.len()]
     }
 
     fn call_required_caps(
@@ -829,12 +1053,14 @@ impl<'a> CapAnalyzer<'a> {
         module_id: &str,
         callee: &Expr,
         args: &[CallArg],
+        locals: &LocalScopes,
     ) -> BTreeSet<String> {
         let mut caps = BTreeSet::new();
+        let callee_unwrapped = Self::unwrap_parens(callee);
         if let Some(CalleeResolved::Fn {
             info: finfo,
             priv_key,
-        }) = self.resolve_callee(module_id, callee)
+        }) = self.resolve_callee(module_id, callee_unwrapped, locals)
         {
             if finfo.is_extern {
                 caps.insert("Ffi".to_string());
@@ -858,7 +1084,10 @@ impl<'a> CapAnalyzer<'a> {
                     }
                 }
             }
-        } else if let Some(Ty::Fn { uses, .. }) = self.expr_ty(&callee.span) {
+        } else if let Some(Ty::Fn { uses, .. }) = self
+            .expr_ty(&callee.span)
+            .or_else(|| self.expr_ty(&callee_unwrapped.span))
+        {
             caps.extend(self.expand_uses(uses));
         }
         caps
@@ -956,11 +1185,13 @@ impl<'a> CapAnalyzer<'a> {
                         is_pub: item.is_pub,
                         is_bare_metal_entry,
                         has_uses_clause: f.sig.has_uses_clause,
+                        has_uses_entries: !f.sig.uses.is_empty(),
                         declared_caps: declared,
                         cap_params: info.cap_params.iter().cloned().collect(),
                         with_caps: BTreeSet::new(),
                         in_unsafe: false,
                         ret_fn_uses,
+                        locals: LocalScopes::from_fn_params(&f.sig.params),
                     };
                     self.check_block(&f.body, true, &mut ctx);
                 }
@@ -1011,11 +1242,13 @@ impl<'a> CapAnalyzer<'a> {
                             is_pub: m.is_pub || imp.for_type.is_some(),
                             is_bare_metal_entry: false,
                             has_uses_clause: m.func.sig.has_uses_clause,
+                            has_uses_entries: !m.func.sig.uses.is_empty(),
                             declared_caps: declared,
                             cap_params: minfo.cap_params.iter().cloned().collect(),
                             with_caps: BTreeSet::new(),
                             in_unsafe: false,
                             ret_fn_uses,
+                            locals: LocalScopes::from_fn_params(&m.func.sig.params),
                         };
                         self.check_block(&m.func.body, true, &mut ctx);
                     }
@@ -1097,11 +1330,7 @@ impl<'a> CapAnalyzer<'a> {
         // Attach candidate patch adding `cap` to pub fn `uses [...]` (verified later by `patches.rs`)
         if ctx.is_pub && !ctx.fn_name.contains('.') {
             let edit = if ctx.has_uses_clause {
-                let sep = if ctx.declared_caps.is_empty() {
-                    ""
-                } else {
-                    ", "
-                };
+                let sep = if ctx.has_uses_entries { ", " } else { "" };
                 PatchEdit {
                     file: ctx.fn_sig_span.file.clone(),
                     start: ctx.fn_sig_span.end.saturating_sub(1),
@@ -1137,18 +1366,23 @@ impl<'a> CapAnalyzer<'a> {
     }
 
     fn check_block(&mut self, block: &Block, is_tail_block: bool, ctx: &mut CheckCtx) {
+        ctx.locals.push();
         let len = block.stmts.len();
         for (i, stmt) in block.stmts.iter().enumerate() {
             let is_tail_stmt = is_tail_block && i + 1 == len;
             self.check_stmt(stmt, is_tail_stmt, ctx);
         }
+        ctx.locals.pop();
     }
 
     fn check_stmt(&mut self, stmt: &Stmt, is_tail_stmt: bool, ctx: &mut CheckCtx) {
         match &stmt.kind {
-            StmtKind::Let { ty, value, .. } => {
+            StmtKind::Let {
+                pattern, ty, value, ..
+            } => {
                 let expected = ty.as_ref().and_then(|t| self.type_expr_fn_uses(t));
                 self.check_expr(value, false, expected.as_ref(), ctx);
+                ctx.locals.bind_pattern(pattern);
             }
             StmtKind::Fail(value) => {
                 self.check_expr(value, false, None, ctx);
@@ -1170,9 +1404,17 @@ impl<'a> CapAnalyzer<'a> {
                 self.check_expr(cond, false, None, ctx);
                 self.check_block(body, false, ctx);
             }
-            StmtKind::For { iter, body, .. } => {
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
                 self.check_expr(iter, false, None, ctx);
+                ctx.locals.push();
+                ctx.locals.bind_pattern(pattern);
                 self.check_block(body, false, ctx);
+                ctx.locals.pop();
             }
             StmtKind::With { bindings, body } => {
                 let mut added_caps = Vec::new();
@@ -1244,31 +1486,33 @@ impl<'a> CapAnalyzer<'a> {
     ) {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                if let Some(st) = self.symbols().statics.get(name) {
-                    if st.is_mut {
-                        self.require_unsafe(
-                            &expr.span,
-                            ctx,
-                            &format!("Access to `static mut {name}`"),
-                        );
-                        self.require_cap(
-                            "RawMem",
-                            &expr.span,
-                            ctx,
-                            &format!("Access to `static mut {name}`"),
-                        );
-                    } else if !classify_ty(&st.ty, self.symbols()).deeply_immutable {
-                        self.require_cap(
-                            "Global",
-                            &expr.span,
-                            ctx,
-                            &format!("Access to mutable static `{name}`"),
-                        );
+                if !ctx.locals.contains(name) {
+                    if let Some(st) = self.symbols().statics.get(name) {
+                        if st.is_mut {
+                            self.require_unsafe(
+                                &expr.span,
+                                ctx,
+                                &format!("Access to `static mut {name}`"),
+                            );
+                            self.require_cap(
+                                "RawMem",
+                                &expr.span,
+                                ctx,
+                                &format!("Access to `static mut {name}`"),
+                            );
+                        } else if !classify_ty(&st.ty, self.symbols()).deeply_immutable {
+                            self.require_cap(
+                                "Global",
+                                &expr.span,
+                                ctx,
+                                &format!("Access to mutable static `{name}`"),
+                            );
+                        }
                     }
                 }
             }
             ExprKind::Await(inner) => {
-                if !matches!(inner.kind, ExprKind::Call { .. }) {
+                if !matches!(Self::unwrap_parens(inner).kind, ExprKind::Call { .. }) {
                     self.diagnostics.push(Diagnostic::error(
                         "E_AWAIT_NON_ASYNC",
                         expr.span.clone(),
@@ -1278,31 +1522,47 @@ impl<'a> CapAnalyzer<'a> {
                 self.check_expr(inner, true, None, ctx);
             }
             ExprKind::Call { callee, args } => {
-                let param_fn_uses = self.call_param_fn_uses(&ctx.module_id, callee);
+                let param_fn_uses =
+                    self.call_arg_expected_fn_uses(&ctx.module_id, callee, args, &ctx.locals);
                 for (i, a) in args.iter().enumerate() {
                     let arg_expected = param_fn_uses.get(i).and_then(|o| o.as_ref());
                     self.check_expr(&a.value, false, arg_expected, ctx);
                 }
-                if let ExprKind::Field { base, .. } = &callee.kind {
-                    if !self.is_static_namespace_base(base) {
-                        self.check_expr(base, false, None, ctx);
+                let callee_unwrapped = Self::unwrap_parens(callee);
+                match &callee_unwrapped.kind {
+                    ExprKind::Field { base, .. } => {
+                        if !self.is_static_namespace_base(base, &ctx.locals) {
+                            self.check_expr(base, false, None, ctx);
+                        }
+                    }
+                    ExprKind::Ident(name) if !self.symbols().statics.contains_key(name) => {}
+                    _ => {
+                        self.check_expr(callee, false, None, ctx);
                     }
                 }
 
                 // Check privileged unsafe ops: `Hardware.map`, `Hardware.asm`, `extern` calls
-                if let ExprKind::Field { base, field } = &callee.kind {
-                    if let ExprKind::Ident(head) = &base.kind {
-                        if head == "Hardware" && matches!(field.as_str(), "map" | "asm") {
-                            self.require_unsafe(
-                                &expr.span,
-                                ctx,
-                                &format!("Call to `Hardware.{field}`"),
-                            );
+                if let ExprKind::Field { base, field } = &callee_unwrapped.kind {
+                    let base_unwrapped = Self::unwrap_parens(base);
+                    if self.expr_ty(&base.span).is_none()
+                        && self.expr_ty(&base_unwrapped.span).is_none()
+                    {
+                        if let ExprKind::Ident(head) = &base_unwrapped.kind {
+                            if head == "Hardware"
+                                && matches!(field.as_str(), "map" | "asm")
+                                && !ctx.locals.contains(head)
+                            {
+                                self.require_unsafe(
+                                    &expr.span,
+                                    ctx,
+                                    &format!("Call to `Hardware.{field}`"),
+                                );
+                            }
                         }
                     }
                 }
                 if let Some(CalleeResolved::Fn { info: finfo, .. }) =
-                    self.resolve_callee(&ctx.module_id, callee)
+                    self.resolve_callee(&ctx.module_id, callee_unwrapped, &ctx.locals)
                 {
                     if finfo.is_extern {
                         self.require_unsafe(
@@ -1313,7 +1573,7 @@ impl<'a> CapAnalyzer<'a> {
                     }
                 }
 
-                let reqs = self.call_required_caps(&ctx.module_id, callee, args);
+                let reqs = self.call_required_caps(&ctx.module_id, callee, args, &ctx.locals);
                 let is_async = reqs.contains("Async");
                 if is_async && !immediately_awaited {
                     self.diagnostics.push(Diagnostic::error(
@@ -1357,12 +1617,15 @@ impl<'a> CapAnalyzer<'a> {
                 self.check_expr(lhs, false, None, ctx);
                 self.check_expr(rhs, false, None, ctx);
             }
+            ExprKind::Tuple(es) if es.len() == 1 => {
+                self.check_expr(&es[0], immediately_awaited, expected_fn_uses, ctx);
+            }
             ExprKind::Tuple(es) | ExprKind::Array(es) => {
                 for e in es {
                     self.check_expr(e, false, None, ctx);
                 }
             }
-            ExprKind::Closure { body, .. } => {
+            ExprKind::Closure { params, body } => {
                 // Closure body is its own `unsafe` boundary; grant capabilities declared on the
                 // closure's own `Ty::Fn.uses` so escaping closures do not require those caps on the factory.
                 let mut closure_caps = BTreeSet::new();
@@ -1385,7 +1648,12 @@ impl<'a> CapAnalyzer<'a> {
                         added_with.push(cap);
                     }
                 }
+                ctx.locals.push();
+                for p in params {
+                    ctx.locals.insert(&p.name);
+                }
                 self.check_expr(body, false, None, ctx);
+                ctx.locals.pop();
                 for c in added_with {
                     ctx.with_caps.remove(&c);
                 }
@@ -1408,6 +1676,8 @@ impl<'a> CapAnalyzer<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 self.check_expr(scrutinee, false, None, ctx);
                 for arm in arms {
+                    ctx.locals.push();
+                    ctx.locals.bind_pattern(&arm.pattern);
                     match &arm.body {
                         ArmBody::Expr(e) => self.check_expr(e, false, expected_fn_uses, ctx),
                         ArmBody::Fail(e) => self.check_expr(e, false, None, ctx),
@@ -1417,6 +1687,7 @@ impl<'a> CapAnalyzer<'a> {
                         }
                         _ => {}
                     }
+                    ctx.locals.pop();
                 }
             }
             _ => {}
@@ -1676,5 +1947,133 @@ pub fn bad_await(x: u64) -> u64 {
         let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&"E_AWAIT_NON_ASYNC"), "{codes:?}");
         assert!(codes.contains(&"E_STATIC_SHARED_FORBIDDEN"), "{codes:?}");
+    }
+
+    fn missing_cap_fns(out: &CapAnalysis) -> Vec<String> {
+        out.diagnostics
+            .iter()
+            .filter(|d| d.code == "E_CAP_MISSING")
+            .filter_map(|d| d.context.get("fn"))
+            .filter_map(|v| match v {
+                JsonValue::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn named_arg_closure_uses_match_parameter_names() {
+        let src = r#"
+pub fn run(n: u64, f: fn() -> u64 uses [Clock]) -> u64 uses [Clock] {
+    return f() + n
+}
+pub fn named_ok() -> u64 uses [Clock] {
+    return run(f: || Clock.now(), n: 1)
+}
+"#;
+        let out = run_caps(src);
+        assert!(out.diagnostics.is_empty(), "{:#?}", out.diagnostics);
+    }
+
+    #[test]
+    fn traverses_indirect_and_parenthesized_callees() {
+        let src = r#"
+type Getter = fn() -> u64
+fn get_cb() -> Getter {
+    let _t = Clock.now()
+    return || 1
+}
+fn helper() -> u64 {
+    return Clock.now()
+}
+fn outer() -> u64 {
+    return (helper)()
+}
+pub fn bad_chain() -> u64 {
+    return get_cb()()
+}
+pub fn bad_paren_chain() -> u64 {
+    return (get_cb())()
+}
+pub fn bad_paren_priv() -> u64 {
+    return (helper)()
+}
+"#;
+        let out = run_caps(src);
+        assert!(
+            out.inferred_private_uses[&("t.faro".into(), "outer".into())].contains("Clock"),
+            "{:#?}",
+            out.inferred_private_uses
+        );
+        assert_eq!(
+            missing_cap_fns(&out),
+            vec!["bad_chain", "bad_paren_chain", "bad_paren_priv"],
+            "{:#?}",
+            out.diagnostics
+        );
+    }
+
+    #[test]
+    fn locals_shadowing_statics_do_not_require_unsafe() {
+        let src = r#"
+static mut COUNTER: u64 = 0
+pub fn ok_let() -> u64 {
+    let COUNTER: u64 = 1
+    return COUNTER
+}
+pub fn ok_param(COUNTER: u64) -> u64 {
+    return COUNTER
+}
+pub fn bad_global() -> u64 {
+    return COUNTER
+}
+mod inner {
+    fn helper() -> u64 {
+        return Clock.now()
+    }
+}
+pub struct Probe {}
+impl Probe {
+    pub fn helper(self) -> u64 {
+        return 0
+    }
+}
+pub fn ok_mod_shadow(inner: Probe) -> u64 {
+    return inner.helper()
+}
+pub fn ok_mod_let_shadow() -> u64 {
+    let inner = Probe()
+    return inner.helper()
+}
+"#;
+        let out = run_caps(src);
+        let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            vec!["E_UNSAFE_REQUIRED", "E_CAP_MISSING"],
+            "{:#?}",
+            out.diagnostics
+        );
+        assert_eq!(missing_cap_fns(&out), vec!["bad_global"]);
+    }
+
+    #[test]
+    fn cap_missing_patch_separator_follows_uses_entries() {
+        let src = "pub cap Empty = []\npub fn a() -> u64 uses [Empty] {\n    return Clock.now()\n}\npub fn b() -> u64 uses [] {\n    return Clock.now()\n}\n";
+        let out = run_caps(src);
+        let mut patched = src.to_string();
+        let mut edits: Vec<&PatchEdit> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_CAP_MISSING")
+            .map(|d| &d.verified_patches[0].edits[0])
+            .collect();
+        assert_eq!(edits.len(), 2, "{:#?}", out.diagnostics);
+        edits.sort_by_key(|e| std::cmp::Reverse(e.start));
+        for e in edits {
+            patched.replace_range(e.start..e.end, &e.replacement);
+        }
+        assert!(patched.contains("uses [Empty, Clock]"), "{patched}");
+        assert!(patched.contains("uses [Clock]"), "{patched}");
     }
 }
