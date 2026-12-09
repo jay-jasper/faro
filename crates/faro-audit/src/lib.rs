@@ -1,23 +1,21 @@
 pub mod errors;
+pub mod extract;
 pub mod model;
 
 pub use model::*;
 
-use faro_check::{check_workspace_detailed, SourceFile};
+use faro_check::{check_workspace_detailed, patches::verify_workspace_patches, SourceFile};
 use std::time::Instant;
 
 /// Run the frontend check pipeline and produce an [`AuditReport`] for the workspace.
 pub fn audit_workspace(files: &[SourceFile]) -> AuditReport {
     let start = Instant::now();
-    let checked = check_workspace_detailed(files);
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    let ok = checked.diagnostics.is_empty();
-    AuditReport {
-        ok,
-        elapsed_ms,
-        diagnostics: checked.diagnostics,
-        modules: Vec::new(),
+    let mut checked = check_workspace_detailed(files);
+    if !checked.diagnostics.is_empty() {
+        verify_workspace_patches(files, &mut checked.diagnostics);
     }
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    extract::extract_audit(&checked, elapsed_ms)
 }
 
 /// Convenience wrapper around [`audit_workspace`] for a single source file.
@@ -116,6 +114,17 @@ pub fn ping(acc: Account) -> u64 ! LedgerErr uses [Clock] {
         let audit =
             audit_single_source("bad_cap.faro", "pub fn f() -> u64 { return Clock.now() }\n");
         assert!(!audit.ok);
-        assert_eq!(audit.diagnostics, cap_err.diagnostics);
+        assert!(audit.modules.is_empty());
+        assert_eq!(audit.diagnostics.len(), cap_err.diagnostics.len());
+        assert_eq!(audit.diagnostics[0].code, cap_err.diagnostics[0].code);
+        assert!(audit.diagnostics[0].verified_patches[0].verified);
+        assert_eq!(
+            audit.diagnostics,
+            faro_check::check_single_source(
+                "bad_cap.faro",
+                "pub fn f() -> u64 { return Clock.now() }\n"
+            )
+            .diagnostics
+        );
     }
 }
