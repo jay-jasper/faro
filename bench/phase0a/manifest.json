@@ -140,14 +140,14 @@
       "faro_reference": "references/faro/g01_directed_weighted_graph.faro",
       "rust_reference": "references/rust/g01_directed_weighted_graph.rs",
       "faro_compliance": {
-        "required_types": ["GraphNode"],
+        "required_types": ["Edge", "GraphNode"],
         "required_fns": ["add_node", "add_edge", "total_neighbor_weight", "has_outgoing"],
         "require_view_struct": false,
         "forbid_caps": [],
         "forbid_unsafe": true
       },
       "rust_compliance": {
-        "required_types": ["GraphNode"],
+        "required_types": ["Edge", "GraphNode"],
         "required_fns": ["add_node", "add_edge", "total_neighbor_weight", "has_outgoing"],
         "forbid_unsafe": true
       }
@@ -308,14 +308,14 @@
       "faro_reference": "references/faro/u03_todo_filter_panel.faro",
       "rust_reference": "references/rust/u03_todo_filter_panel.rs",
       "faro_compliance": {
-        "required_types": ["TodoFilter", "TodoPanelState"],
+        "required_types": ["TodoFilter", "TodoItem", "TodoPanelState"],
         "required_fns": ["remaining_count", "todo_panel_view"],
         "require_view_struct": false,
         "forbid_caps": [],
         "forbid_unsafe": true
       },
       "rust_compliance": {
-        "required_types": ["TodoFilter", "TodoPanelState"],
+        "required_types": ["TodoFilter", "TodoItem", "TodoPanelState"],
         "required_fns": ["remaining_count", "todo_panel_view"],
         "forbid_unsafe": true
       }

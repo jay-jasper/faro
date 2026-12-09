@@ -28,7 +28,7 @@ pub struct SettingsState {
 
 pub fn is_port_valid(state: SettingsState) -> bool uses [Ui]
 
-pub fn reset_settings(state: SettingsState) uses [Alloc, Ui]
+pub fn reset_settings(state: SettingsState) uses [Ui]
 
 pub fn settings_view(state: SettingsState) -> View uses [Alloc, Ui]
 ```

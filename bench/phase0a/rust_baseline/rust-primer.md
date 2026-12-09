@@ -69,16 +69,12 @@ For graph problems (`g01`–`g05`), use `Store<T>` and `Handle<T>` instead of `R
   - `store.contains(h: Handle<T>) -> bool`
   - `store.remove(h: Handle<T>) -> Option<T>`
   - `store.handles() -> Vec<Handle<T>>`
-- **Borrow-checker discipline**: `store.get_mut(a)` borrows `store` mutably, so drop/finish one `get_mut` scope before calling `store.get(b)` or `store.get_mut(b)`:
+- **Borrow-checker discipline**: `store.get_mut(a)` borrows `store` mutably, so drop/finish one `get` or `get_mut` scope before calling `store.get_mut(b)`:
   ```rust
-  let old_parent = store.get(node)?.parent;
-  if let Some(op) = old_parent {
-      if let Some(op_node) = store.get_mut(op) {
-          op_node.children.retain(|&c| c != node);
+  if let Some(delta) = store.get(src).map(|n| n.value) {
+      if let Some(dst_node) = store.get_mut(dst) {
+          dst_node.value += delta;
       }
-  }
-  if let Some(n) = store.get_mut(node) {
-      n.parent = Some(new_parent);
   }
   ```
 
