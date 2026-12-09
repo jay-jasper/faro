@@ -1,0 +1,3180 @@
+use crate::builtins::{self, eval_checked_add, int_from_i128, value_to_i128, value_to_usize};
+use crate::ir::{
+    BlockId, ContractKind, LocalId, MatchTestKind, MirCallee, MirConst, MirFn, MirFnId, MirProgram,
+    MirStmt, Operand, Place, Projection, Rvalue, Terminator,
+};
+use crate::value::{ContractMode, EvalOutcome, PlaceRef, RuntimeProj, Trap, TrapKind, Value};
+use faro_diag::Span;
+use faro_syntax::ast::{BinaryOp, ParamMode, UnaryOp};
+use faro_types::ty::{PrimTy, Ty};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+/// Runtime configuration controlling contract checks, execution step budget, and root clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    pub contract_mode: ContractMode,
+    pub max_steps: usize,
+    pub clock_now: u64,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            contract_mode: ContractMode::All,
+            max_steps: 1_000_000,
+            clock_now: 1_000,
+        }
+    }
+}
+
+/// Outcome of a single `@test` function run by [`Interpreter::run_tests`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestCaseResult {
+    pub name: String,
+    pub module: String,
+    pub passed: bool,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Aggregated report produced by [`Interpreter::run_tests`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSuiteReport {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub passed: usize,
+    pub failed: usize,
+    pub tests: Vec<TestCaseResult>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Frame {
+    pub(crate) frame_id: usize,
+    pub(crate) fn_id: MirFnId,
+    pub(crate) locals: Vec<Value>,
+    pub(crate) old_values: BTreeMap<String, Value>,
+    pub(crate) active_decreases: BTreeMap<(BlockId, usize), i128>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CapBinding {
+    pub(crate) cap_name: String,
+    pub(crate) value: Value,
+    pub(crate) inout_place: Option<PlaceRef>,
+}
+
+/// Step-budgeted MIR CFG interpreter.
+#[derive(Debug)]
+pub struct Interpreter {
+    pub program: MirProgram,
+    pub config: RuntimeConfig,
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) next_frame_id: usize,
+    pub(crate) cap_stack: Vec<CapBinding>,
+    pub(crate) consts: BTreeMap<String, Value>,
+    pub(crate) statics: BTreeMap<String, Value>,
+    pub(crate) snapshots: Vec<Value>,
+    pub(crate) steps: usize,
+    pub(crate) initialized: bool,
+}
+
+impl Interpreter {
+    /// Creates a new interpreter for `program` using `config`.
+    pub fn new(program: MirProgram, config: RuntimeConfig) -> Self {
+        Self {
+            program,
+            config,
+            frames: Vec::new(),
+            next_frame_id: 1,
+            cap_stack: Vec::new(),
+            consts: BTreeMap::new(),
+            statics: BTreeMap::new(),
+            snapshots: Vec::new(),
+            steps: 0,
+            initialized: false,
+        }
+    }
+
+    fn reset_runtime_state(&mut self) {
+        self.frames.clear();
+        self.next_frame_id = 1;
+        self.cap_stack.clear();
+        self.consts.clear();
+        self.statics.clear();
+        self.snapshots.clear();
+        self.steps = 0;
+        self.initialized = false;
+    }
+
+    fn ensure_initialized(&mut self) -> Result<(), Trap> {
+        if self.initialized {
+            return Ok(());
+        }
+        let consts: Vec<(String, MirFnId)> = self
+            .program
+            .consts
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (name, init_fn) in consts {
+            if !self.consts.contains_key(&name) {
+                let val = self.eval_init_fn(init_fn, &name)?;
+                self.consts.insert(name, val);
+            }
+        }
+        let statics: Vec<(String, MirFnId)> = self
+            .program
+            .statics
+            .iter()
+            .map(|s| (s.name.clone(), s.init_fn))
+            .collect();
+        for (name, init_fn) in statics {
+            if !self.statics.contains_key(&name) {
+                let val = self.eval_init_fn(init_fn, &name)?;
+                self.statics.insert(name, val);
+            }
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn eval_init_fn(&mut self, init_fn: MirFnId, name: &str) -> Result<Value, Trap> {
+        let (outcome, _) = self.call_fn_id_raw(init_fn, Vec::new(), Vec::new(), BTreeMap::new())?;
+        match outcome {
+            EvalOutcome::Return(v) => Ok(v),
+            EvalOutcome::Fail(err) => Err(Trap::new(
+                TrapKind::Custom,
+                format!("initializer `{name}` failed with `{err}`"),
+            )),
+        }
+    }
+
+    /// Invokes a named function (public or top-level, or `Owner.method`) with `args`.
+    pub fn call_fn_by_name(&mut self, name: &str, args: Vec<Value>) -> Result<EvalOutcome, Trap> {
+        let fn_id = self.resolve_fn_name(name)?;
+        self.call_fn_id(fn_id, args)
+    }
+
+    fn resolve_fn_name(&self, name: &str) -> Result<MirFnId, Trap> {
+        if let Some(&id) = self.program.pub_fn_by_name.get(name) {
+            return Ok(id);
+        }
+        if let Some((owner, method)) = name.split_once('.') {
+            if let Some(id) = self.program.lookup_method(owner, method) {
+                return Ok(id);
+            }
+            if let Some(id) = self.program.lookup_fn(owner, method) {
+                return Ok(id);
+            }
+        }
+        if let Some(f) = self
+            .program
+            .fns
+            .iter()
+            .find(|f| f.name == name && f.owner.is_none() && f.impl_trait.is_none())
+        {
+            return Ok(f.id);
+        }
+        Err(Trap::new(
+            TrapKind::Custom,
+            format!("function `{name}` not found"),
+        ))
+    }
+
+    /// Invokes the function with `fn_id` and `args`.
+    pub fn call_fn_id(&mut self, fn_id: MirFnId, args: Vec<Value>) -> Result<EvalOutcome, Trap> {
+        self.ensure_initialized()?;
+        let inout_targets = vec![None; args.len()];
+        let (outcome, _) = self.call_fn_id_raw(fn_id, args, inout_targets, BTreeMap::new())?;
+        Ok(outcome)
+    }
+
+    /// Runs `program.entry_main` with zero arguments.
+    pub fn run_main(&mut self) -> Result<EvalOutcome, Trap> {
+        let main_id = self
+            .program
+            .entry_main
+            .ok_or_else(|| Trap::new(TrapKind::Custom, "no `main` function in program"))?;
+        self.call_fn_id(main_id, Vec::new())
+    }
+
+    /// Runs all `@test` functions matching `filter` in isolated runtime environments.
+    pub fn run_tests(&mut self, filter: Option<&str>) -> TestSuiteReport {
+        let suite_start = Instant::now();
+        let test_ids: Vec<MirFnId> = self.program.tests.clone();
+        let mut tests = Vec::new();
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+
+        for fn_id in test_ids {
+            let Some(func) = self.program.get_fn(fn_id).cloned() else {
+                continue;
+            };
+            if let Some(pat) = filter {
+                let qualified = format!("{}::{}", func.module_id, func.name);
+                if !func.name.contains(pat) && !qualified.contains(pat) {
+                    continue;
+                }
+            }
+
+            self.reset_runtime_state();
+            let case_start = Instant::now();
+            let result = self
+                .ensure_initialized()
+                .and_then(|()| self.call_fn_id_raw(fn_id, Vec::new(), Vec::new(), BTreeMap::new()));
+            let elapsed_ms = case_start.elapsed().as_millis() as u64;
+
+            match result {
+                Ok((EvalOutcome::Return(_), _)) => {
+                    passed += 1;
+                    tests.push(TestCaseResult {
+                        name: func.name,
+                        module: func.module_id,
+                        passed: true,
+                        elapsed_ms,
+                        error: None,
+                    });
+                }
+                Ok((EvalOutcome::Fail(err), _)) => {
+                    failed += 1;
+                    tests.push(TestCaseResult {
+                        name: func.name,
+                        module: func.module_id,
+                        passed: false,
+                        elapsed_ms,
+                        error: Some(format!("test failed with error: {err}")),
+                    });
+                }
+                Err(trap) => {
+                    failed += 1;
+                    tests.push(TestCaseResult {
+                        name: func.name,
+                        module: func.module_id,
+                        passed: false,
+                        elapsed_ms,
+                        error: Some(trap.to_string()),
+                    });
+                }
+            }
+        }
+
+        TestSuiteReport {
+            ok: failed == 0,
+            elapsed_ms: suite_start.elapsed().as_millis() as u64,
+            passed,
+            failed,
+            tests,
+        }
+    }
+
+    fn bump_step(&mut self, span: &Span) -> Result<(), Trap> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > self.config.max_steps {
+            return Err(Trap::with_span(
+                TrapKind::StepLimitExceeded,
+                format!("step limit {} exceeded", self.config.max_steps),
+                span.clone(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn should_check_requires(&self, func: &MirFn) -> bool {
+        match self.config.contract_mode {
+            ContractMode::All => true,
+            ContractMode::PubOnly => func.is_pub,
+            ContractMode::None => false,
+        }
+    }
+
+    fn should_check_all_contracts(&self) -> bool {
+        self.config.contract_mode == ContractMode::All
+    }
+
+    pub(crate) fn invoke_closure(
+        &mut self,
+        closure: Value,
+        args: Vec<Value>,
+        inout_targets: Vec<Option<PlaceRef>>,
+    ) -> Result<(EvalOutcome, Vec<Value>), Trap> {
+        let Value::Closure { fn_id, captures } = closure else {
+            return Err(Trap::new(
+                TrapKind::Custom,
+                format!("expected closure or fn value, got `{closure}`"),
+            ));
+        };
+        let cap_len = captures.len();
+        let mut full_args = Vec::with_capacity(cap_len + args.len());
+        let mut full_inout = Vec::with_capacity(cap_len + inout_targets.len());
+        for (_, cap_val) in captures {
+            full_args.push(cap_val);
+            full_inout.push(None);
+        }
+        full_args.extend(args);
+        full_inout.extend(inout_targets);
+        let (outcome, final_params) =
+            self.call_fn_id_raw(fn_id, full_args, full_inout, BTreeMap::new())?;
+        let explicit_params = if final_params.len() >= cap_len {
+            final_params[cap_len..].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok((outcome, explicit_params))
+    }
+
+    fn call_fn_id_raw(
+        &mut self,
+        fn_id: MirFnId,
+        args: Vec<Value>,
+        inout_targets: Vec<Option<PlaceRef>>,
+        inherited_old: BTreeMap<String, Value>,
+    ) -> Result<(EvalOutcome, Vec<Value>), Trap> {
+        let func = self
+            .program
+            .get_fn(fn_id)
+            .cloned()
+            .ok_or_else(|| Trap::new(TrapKind::Custom, format!("missing function {fn_id}")))?;
+
+        if args.len() != func.params.len() {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!(
+                    "arity mismatch calling `{}`: expected {}, got {}",
+                    func.name,
+                    func.params.len(),
+                    args.len()
+                ),
+                func.span.clone(),
+            ));
+        }
+
+        let param_vals = args.clone();
+
+        if self.should_check_requires(&func) {
+            for req in &func.requires {
+                let (outcome, _) = self.call_fn_id_raw(
+                    req.eval_fn,
+                    param_vals.clone(),
+                    vec![None; param_vals.len()],
+                    BTreeMap::new(),
+                )?;
+                match outcome {
+                    EvalOutcome::Return(Value::Bool(true)) => {}
+                    EvalOutcome::Return(Value::Bool(false)) => {
+                        return Err(Trap::with_span(
+                            TrapKind::ContractViolation,
+                            format!("precondition `{}` failed", req.label),
+                            req.span.clone(),
+                        ));
+                    }
+                    EvalOutcome::Return(other) => {
+                        return Err(Trap::with_span(
+                            TrapKind::Custom,
+                            format!("precondition `{}` returned non-bool `{other}`", req.label),
+                            req.span.clone(),
+                        ));
+                    }
+                    EvalOutcome::Fail(err) => {
+                        return Err(Trap::with_span(
+                            TrapKind::ContractViolation,
+                            format!("precondition `{}` failed with `{err}`", req.label),
+                            req.span.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut old_values = inherited_old;
+        if self.should_check_all_contracts() {
+            for cap in &func.old_captures {
+                let (outcome, _) = self.call_fn_id_raw(
+                    cap.eval_fn,
+                    param_vals.clone(),
+                    vec![None; param_vals.len()],
+                    BTreeMap::new(),
+                )?;
+                let captured = match outcome {
+                    EvalOutcome::Return(v) => v,
+                    EvalOutcome::Fail(err) => {
+                        return Err(Trap::with_span(
+                            TrapKind::ContractViolation,
+                            format!("old capture `{}` failed with `{err}`", cap.slot_name),
+                            cap.span.clone(),
+                        ));
+                    }
+                };
+                old_values.insert(cap.slot_name.clone(), captured);
+            }
+        }
+
+        let mut locals = vec![Value::Unit; func.locals.len()];
+        for (p, val) in func.params.iter().zip(args) {
+            locals[p.local.0] = val;
+        }
+
+        let frame_id = self.next_frame_id;
+        self.next_frame_id += 1;
+        let frame_idx = self.frames.len();
+        self.frames.push(Frame {
+            frame_id,
+            fn_id,
+            locals,
+            old_values,
+            active_decreases: BTreeMap::new(),
+        });
+
+        let result = self.execute_frame(frame_idx, &func, &inout_targets);
+        let popped = self.frames.pop();
+        match result {
+            Ok(outcome) => {
+                let final_params = match popped {
+                    Some(fr) => func
+                        .params
+                        .iter()
+                        .map(|p| fr.locals[p.local.0].clone())
+                        .collect(),
+                    None => Vec::new(),
+                };
+                Ok((outcome, final_params))
+            }
+            Err(trap) => Err(trap),
+        }
+    }
+
+    fn execute_frame(
+        &mut self,
+        frame_idx: usize,
+        func: &MirFn,
+        inout_targets: &[Option<PlaceRef>],
+    ) -> Result<EvalOutcome, Trap> {
+        let mut cur_bb = func.entry_block();
+        loop {
+            let block = func.blocks.get(cur_bb.0).ok_or_else(|| {
+                Trap::with_span(
+                    TrapKind::Custom,
+                    format!("invalid block {cur_bb} in `{}`", func.name),
+                    func.span.clone(),
+                )
+            })?;
+
+            for stmt in &block.stmts {
+                self.bump_step(&func.span)?;
+                self.exec_stmt(frame_idx, func, cur_bb, stmt)?;
+            }
+
+            self.bump_step(&func.span)?;
+            match &block.terminator {
+                Terminator::Goto(target) => {
+                    self.on_edge(frame_idx, cur_bb, *target);
+                    cur_bb = *target;
+                }
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let cond_val = self.eval_operand(frame_idx, cond)?;
+                    let b = match cond_val {
+                        Value::Bool(b) => b,
+                        other => {
+                            return Err(Trap::with_span(
+                                TrapKind::Custom,
+                                format!("branch condition expected bool, got `{other}`"),
+                                func.span.clone(),
+                            ))
+                        }
+                    };
+                    let target = if b { *then_bb } else { *else_bb };
+                    self.on_edge(frame_idx, cur_bb, target);
+                    cur_bb = target;
+                }
+                Terminator::Return(op) => {
+                    let ret_val = self.eval_operand(frame_idx, op)?;
+                    if self.should_check_all_contracts() && !func.ensures.is_empty() {
+                        self.check_postconditions(frame_idx, func, &func.ensures, &ret_val)?;
+                    }
+                    self.perform_inout_writebacks(frame_idx, func, inout_targets)?;
+                    return Ok(EvalOutcome::Return(ret_val));
+                }
+                Terminator::Fail(op) => {
+                    let err_val = self.eval_operand(frame_idx, op)?;
+                    if self.should_check_all_contracts() && !func.onfails.is_empty() {
+                        self.check_postconditions(frame_idx, func, &func.onfails, &err_val)?;
+                    }
+                    self.perform_inout_writebacks(frame_idx, func, inout_targets)?;
+                    return Ok(EvalOutcome::Fail(err_val));
+                }
+                Terminator::Call {
+                    callee,
+                    args,
+                    dst,
+                    next_bb,
+                    unwind_fail_bb,
+                    span,
+                } => {
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    let mut inout_refs = Vec::with_capacity(args.len());
+                    let is_atomic_mut = matches!(
+                        callee,
+                        MirCallee::Builtin { target, method }
+                        if target == "Atomic" && (method == "store" || method == "fetch_add")
+                    );
+                    for (idx, arg) in args.iter().enumerate() {
+                        arg_vals.push(self.eval_operand(frame_idx, &arg.operand)?);
+                        let iref = if let Some(ref p) = arg.inout_place {
+                            Some(self.eval_place_to_ref(frame_idx, p, true)?)
+                        } else if is_atomic_mut && idx == 0 {
+                            match &arg.operand {
+                                Operand::Copy(p) | Operand::Move(p) => {
+                                    Some(self.eval_place_to_ref(frame_idx, p, true)?)
+                                }
+                                Operand::Const(_) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        inout_refs.push(iref);
+                    }
+
+                    let (outcome, _) = match callee {
+                        MirCallee::Fn(fid) => {
+                            self.call_fn_id_raw(*fid, arg_vals, inout_refs, BTreeMap::new())?
+                        }
+                        MirCallee::Indirect(op) => {
+                            let callee_val = self.eval_operand(frame_idx, op)?;
+                            self.invoke_closure(callee_val, arg_vals, inout_refs)?
+                        }
+                        MirCallee::CapOp { cap_name, op_name } => {
+                            let out = self.dispatch_cap_op(cap_name, op_name, arg_vals, span)?;
+                            (out, Vec::new())
+                        }
+                        MirCallee::Builtin { target, method } => {
+                            let out = builtins::eval_builtin(
+                                self, target, method, arg_vals, inout_refs, span,
+                            )?;
+                            (out, Vec::new())
+                        }
+                    };
+
+                    match outcome {
+                        EvalOutcome::Return(val) => {
+                            let dst_ref = self.eval_place_to_ref(frame_idx, dst, true)?;
+                            self.write_place_ref(&dst_ref, val)?;
+                            self.on_edge(frame_idx, cur_bb, *next_bb);
+                            cur_bb = *next_bb;
+                        }
+                        EvalOutcome::Fail(err) => {
+                            if let Some(fail_bb) = unwind_fail_bb {
+                                let dst_ref = self.eval_place_to_ref(frame_idx, dst, true)?;
+                                self.write_place_ref(&dst_ref, err)?;
+                                self.on_edge(frame_idx, cur_bb, *fail_bb);
+                                cur_bb = *fail_bb;
+                            } else {
+                                self.perform_inout_writebacks(frame_idx, func, inout_targets)?;
+                                return Ok(EvalOutcome::Fail(err));
+                            }
+                        }
+                    }
+                }
+                Terminator::Trap {
+                    kind,
+                    message,
+                    span,
+                } => {
+                    return Err(Trap::with_span(
+                        parse_trap_kind(kind),
+                        message.clone(),
+                        span.clone(),
+                    ));
+                }
+                Terminator::Unreachable => {
+                    return Err(Trap::with_span(
+                        TrapKind::Custom,
+                        format!("entered unreachable code in `{}`", func.name),
+                        func.span.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn on_edge(&mut self, frame_idx: usize, from_bb: BlockId, to_bb: BlockId) {
+        if from_bb.0 < to_bb.0 {
+            self.frames[frame_idx]
+                .active_decreases
+                .retain(|(bb, _), _| bb.0 <= to_bb.0);
+        }
+    }
+
+    fn check_postconditions(
+        &mut self,
+        frame_idx: usize,
+        func: &MirFn,
+        clauses: &[crate::ir::MirContractClause],
+        extra_val: &Value,
+    ) -> Result<(), Trap> {
+        let mut args: Vec<Value> = func
+            .params
+            .iter()
+            .map(|p| self.frames[frame_idx].locals[p.local.0].clone())
+            .collect();
+        args.push(extra_val.clone());
+        let old_vals = self.frames[frame_idx].old_values.clone();
+        for clause in clauses {
+            let (outcome, _) = self.call_fn_id_raw(
+                clause.eval_fn,
+                args.clone(),
+                vec![None; args.len()],
+                old_vals.clone(),
+            )?;
+            match outcome {
+                EvalOutcome::Return(Value::Bool(true)) => {}
+                EvalOutcome::Return(Value::Bool(false)) => {
+                    return Err(Trap::with_span(
+                        TrapKind::ContractViolation,
+                        format!("{} `{}` failed", clause.kind.as_str(), clause.label),
+                        clause.span.clone(),
+                    ));
+                }
+                EvalOutcome::Return(other) => {
+                    return Err(Trap::with_span(
+                        TrapKind::Custom,
+                        format!(
+                            "{} `{}` returned non-bool `{other}`",
+                            clause.kind.as_str(),
+                            clause.label
+                        ),
+                        clause.span.clone(),
+                    ));
+                }
+                EvalOutcome::Fail(err) => {
+                    return Err(Trap::with_span(
+                        TrapKind::ContractViolation,
+                        format!(
+                            "{} `{}` failed with `{err}`",
+                            clause.kind.as_str(),
+                            clause.label
+                        ),
+                        clause.span.clone(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn perform_inout_writebacks(
+        &mut self,
+        frame_idx: usize,
+        func: &MirFn,
+        inout_targets: &[Option<PlaceRef>],
+    ) -> Result<(), Trap> {
+        for (param, target_opt) in func.params.iter().zip(inout_targets.iter()) {
+            if let Some(pref) = target_opt {
+                let updated = self.frames[frame_idx].locals[param.local.0].clone();
+                self.write_place_ref(pref, updated)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_stmt(
+        &mut self,
+        frame_idx: usize,
+        func: &MirFn,
+        cur_bb: BlockId,
+        stmt: &MirStmt,
+    ) -> Result<(), Trap> {
+        match stmt {
+            MirStmt::Assign(place, rval) => {
+                let dst_ty = if place.projections.is_empty() {
+                    Some(&func.locals[place.local.0].ty)
+                } else {
+                    None
+                };
+                let val = self.eval_rvalue(frame_idx, rval, dst_ty, &func.span)?;
+                let target_ref = self.eval_place_to_ref(frame_idx, place, true)?;
+                self.write_place_ref(&target_ref, val)?;
+            }
+            MirStmt::WriteStatic { name, value } => {
+                let val = self.eval_operand(frame_idx, value)?;
+                self.statics.insert(name.clone(), val);
+            }
+            MirStmt::PushCap {
+                cap_name,
+                value,
+                inout_place,
+                ..
+            } => {
+                let val = self.eval_operand(frame_idx, value)?;
+                let wb = match inout_place {
+                    Some(p) => Some(self.eval_place_to_ref(frame_idx, p, true)?),
+                    None => None,
+                };
+                self.cap_stack.push(CapBinding {
+                    cap_name: cap_name.clone(),
+                    value: val,
+                    inout_place: wb,
+                });
+            }
+            MirStmt::PopCap => {
+                let binding = self.cap_stack.pop().ok_or_else(|| {
+                    Trap::with_span(
+                        TrapKind::Custom,
+                        "PopCap on empty capability stack",
+                        func.span.clone(),
+                    )
+                })?;
+                if let Some(pref) = binding.inout_place {
+                    self.write_place_ref(&pref, binding.value)?;
+                }
+            }
+            MirStmt::ContractCheck {
+                kind,
+                index,
+                label,
+                cond,
+                span,
+            } => {
+                if self.should_check_all_contracts() {
+                    let val = self.eval_operand(frame_idx, cond)?;
+                    if *kind == ContractKind::LoopDecreases {
+                        let measure = value_to_i128(&val, Some(span))?;
+                        if measure < 0 {
+                            return Err(Trap::with_span(
+                                TrapKind::ContractViolation,
+                                format!("loop decreases `{label}` became negative ({measure})"),
+                                span.clone(),
+                            ));
+                        }
+                        if let Some(&prev) = self.frames[frame_idx]
+                            .active_decreases
+                            .get(&(cur_bb, *index))
+                        {
+                            if measure >= prev {
+                                return Err(Trap::with_span(
+                                    TrapKind::ContractViolation,
+                                    format!(
+                                        "loop decreases `{label}` did not decrease ({prev} -> {measure})"
+                                    ),
+                                    span.clone(),
+                                ));
+                            }
+                        }
+                        self.frames[frame_idx]
+                            .active_decreases
+                            .insert((cur_bb, *index), measure);
+                    } else {
+                        match val {
+                            Value::Bool(true) => {}
+                            Value::Bool(false) => {
+                                return Err(Trap::with_span(
+                                    TrapKind::ContractViolation,
+                                    format!("{} `{label}` failed", kind.as_str()),
+                                    span.clone(),
+                                ));
+                            }
+                            other => {
+                                return Err(Trap::with_span(
+                                    TrapKind::Custom,
+                                    format!(
+                                        "{} `{label}` evaluated to non-bool `{other}`",
+                                        kind.as_str()
+                                    ),
+                                    span.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            MirStmt::InvariantCheck {
+                type_name,
+                value,
+                span,
+            } => {
+                if self.config.contract_mode != ContractMode::None {
+                    let val = self.eval_operand(frame_idx, value)?;
+                    let invariants = self
+                        .program
+                        .structs
+                        .get(type_name)
+                        .map(|s| s.invariants.clone())
+                        .unwrap_or_default();
+                    for inv in invariants {
+                        let (outcome, _) = self.call_fn_id_raw(
+                            inv.eval_fn,
+                            vec![val.clone()],
+                            vec![None],
+                            BTreeMap::new(),
+                        )?;
+                        match outcome {
+                            EvalOutcome::Return(Value::Bool(true)) => {}
+                            EvalOutcome::Return(Value::Bool(false)) => {
+                                return Err(Trap::with_span(
+                                    TrapKind::InvariantViolation,
+                                    format!("invariant `{}` on `{type_name}` failed", inv.label),
+                                    span.clone(),
+                                ));
+                            }
+                            EvalOutcome::Return(other) => {
+                                return Err(Trap::with_span(
+                                    TrapKind::Custom,
+                                    format!(
+                                        "invariant `{}` on `{type_name}` returned non-bool `{other}`",
+                                        inv.label
+                                    ),
+                                    span.clone(),
+                                ));
+                            }
+                            EvalOutcome::Fail(err) => {
+                                return Err(Trap::with_span(
+                                    TrapKind::InvariantViolation,
+                                    format!(
+                                        "invariant `{}` on `{type_name}` failed with `{err}`",
+                                        inv.label
+                                    ),
+                                    span.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            MirStmt::DiscardUnique { local, span } => {
+                let val =
+                    std::mem::replace(&mut self.frames[frame_idx].locals[local.0], Value::Unit);
+                self.discard_unique_value(val, span)?;
+            }
+            MirStmt::Nop => {}
+        }
+        Ok(())
+    }
+
+    fn discard_unique_value(&mut self, val: Value, span: &Span) -> Result<(), Trap> {
+        match val {
+            Value::Struct { type_name, fields } => {
+                let sdef = self.program.structs.get(&type_name).cloned();
+                if let Some(sd) = sdef {
+                    if let Some(discard_fn) = sd.discard_fn {
+                        let tname = type_name.clone();
+                        let full_val = Value::Struct { type_name, fields };
+                        let (outcome, _) = self.call_fn_id_raw(
+                            discard_fn,
+                            vec![full_val],
+                            vec![None],
+                            BTreeMap::new(),
+                        )?;
+                        if let EvalOutcome::Fail(err) = outcome {
+                            return Err(Trap::with_span(
+                                TrapKind::Custom,
+                                format!("discard for `{tname}` failed with `{err}`"),
+                                span.clone(),
+                            ));
+                        }
+                    } else {
+                        for (fname, _) in sd.fields.iter().rev() {
+                            if let Some(fval) = fields.get(fname) {
+                                self.discard_unique_value(fval.clone(), span)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Value::Tuple(elems) | Value::Array(elems) | Value::Vec(elems) => {
+                for elem in elems.into_iter().rev() {
+                    self.discard_unique_value(elem, span)?;
+                }
+            }
+            Value::Option(Some(inner)) => {
+                self.discard_unique_value(*inner, span)?;
+            }
+            Value::Result(Ok(inner)) | Value::Result(Err(inner)) => {
+                self.discard_unique_value(*inner, span)?;
+            }
+            Value::Enum { fields, .. } => {
+                for f in fields.into_iter().rev() {
+                    self.discard_unique_value(f, span)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn dispatch_cap_op(
+        &mut self,
+        cap_name: &str,
+        op_name: &str,
+        args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        if let Some(cap_idx) = self.cap_stack.iter().rposition(|b| b.cap_name == cap_name) {
+            let bound_val = self.cap_stack[cap_idx].value.clone();
+            let impl_type = match &bound_val {
+                Value::Struct { type_name, .. } => type_name.clone(),
+                Value::Enum { enum_name, .. } => enum_name.clone(),
+                Value::Str(_) => "String".into(),
+                other => other.to_string(),
+            };
+            let op_fn_id = self
+                .program
+                .lookup_cap_op(cap_name, &impl_type, op_name)
+                .ok_or_else(|| {
+                    Trap::with_span(
+                        TrapKind::UnboundCapability,
+                        format!("missing cap impl `{cap_name}.{op_name}` for `{impl_type}`"),
+                        span.clone(),
+                    )
+                })?;
+            let op_fn = self.program.get_fn(op_fn_id).cloned().ok_or_else(|| {
+                Trap::with_span(
+                    TrapKind::Custom,
+                    format!("missing cap op fn {op_fn_id}"),
+                    span.clone(),
+                )
+            })?;
+            let has_self = op_fn.params.first().is_some_and(|p| p.name == "self");
+            let self_is_inout = has_self && op_fn.params[0].mode == ParamMode::Inout;
+
+            let mut full_args = Vec::with_capacity(args.len() + usize::from(has_self));
+            if has_self {
+                full_args.push(bound_val);
+            }
+            full_args.extend(args);
+            let inout_targets = vec![None; full_args.len()];
+            let (outcome, final_params) =
+                self.call_fn_id_raw(op_fn_id, full_args, inout_targets, BTreeMap::new())?;
+            if self_is_inout {
+                if let Some(updated_self) = final_params.into_iter().next() {
+                    self.cap_stack[cap_idx].value = updated_self;
+                }
+            }
+            return Ok(outcome);
+        }
+
+        match (cap_name, op_name) {
+            ("Clock", "now") => Ok(EvalOutcome::Return(Value::U64(self.config.clock_now))),
+            ("Hardware", _) => self.eval_hardware_cap_op(op_name, args, span),
+            ("Ui", _) => self.eval_ui_cap_op(op_name, args, span),
+            _ => Err(Trap::with_span(
+                TrapKind::UnboundCapability,
+                format!("unbound capability `{cap_name}.{op_name}`"),
+                span.clone(),
+            )),
+        }
+    }
+
+    /// Hook for Task 4's `Hardware.*` capability operations.
+    pub(crate) fn eval_hardware_cap_op(
+        &mut self,
+        op_name: &str,
+        _args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        Err(Trap::with_span(
+            TrapKind::UnboundCapability,
+            format!("unbound capability `Hardware.{op_name}`"),
+            span.clone(),
+        ))
+    }
+
+    /// Hook for Task 4's `Ui.*` capability operations.
+    pub(crate) fn eval_ui_cap_op(
+        &mut self,
+        op_name: &str,
+        _args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        Err(Trap::with_span(
+            TrapKind::UnboundCapability,
+            format!("unbound capability `Ui.{op_name}`"),
+            span.clone(),
+        ))
+    }
+
+    /// Hook for Task 4's `Volatile.*` operations.
+    pub(crate) fn eval_volatile_op(
+        &mut self,
+        method: &str,
+        _args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        Err(Trap::with_span(
+            TrapKind::Custom,
+            format!("`Volatile.{method}` requires hardware simulation"),
+            span.clone(),
+        ))
+    }
+
+    /// Hook for Task 4's `extern` FFI operations.
+    pub(crate) fn eval_extern_fn(
+        &mut self,
+        method: &str,
+        _args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        Err(Trap::with_span(
+            TrapKind::Custom,
+            format!("extern function `{method}` is not implemented"),
+            span.clone(),
+        ))
+    }
+
+    fn eval_operand(&mut self, frame_idx: usize, op: &Operand) -> Result<Value, Trap> {
+        match op {
+            Operand::Copy(place) => {
+                let pref = self.eval_place_to_ref(frame_idx, place, false)?;
+                self.read_place_ref(&pref)
+            }
+            Operand::Move(place) => {
+                let pref = self.eval_place_to_ref(frame_idx, place, false)?;
+                let val = self.read_place_ref(&pref)?;
+                if place.projections.is_empty()
+                    && self
+                        .program
+                        .get_fn(self.frames[frame_idx].fn_id)
+                        .is_some_and(|f| f.locals[place.local.0].is_unique)
+                {
+                    self.frames[frame_idx].locals[place.local.0] = Value::Unit;
+                }
+                Ok(val)
+            }
+            Operand::Const(c) => Ok(eval_const(c)),
+        }
+    }
+
+    fn eval_rvalue(
+        &mut self,
+        frame_idx: usize,
+        rval: &Rvalue,
+        dst_ty: Option<&Ty>,
+        span: &Span,
+    ) -> Result<Value, Trap> {
+        match rval {
+            Rvalue::Use(op) => self.eval_operand(frame_idx, op),
+            Rvalue::Unary(op, inner) => {
+                let v = self.eval_operand(frame_idx, inner)?;
+                eval_unary(*op, v, span)
+            }
+            Rvalue::Binary(op, lhs, rhs) => {
+                let l = self.eval_operand(frame_idx, lhs)?;
+                let r = self.eval_operand(frame_idx, rhs)?;
+                self.eval_binary(*op, l, r, span)
+            }
+            Rvalue::Tuple(ops) => {
+                let mut vals = Vec::with_capacity(ops.len());
+                for op in ops {
+                    vals.push(self.eval_operand(frame_idx, op)?);
+                }
+                Ok(Value::Tuple(vals))
+            }
+            Rvalue::Array(ops) => {
+                let mut vals = Vec::with_capacity(ops.len());
+                for op in ops {
+                    vals.push(self.eval_operand(frame_idx, op)?);
+                }
+                Ok(Value::Array(vals))
+            }
+            Rvalue::ArrayRepeat { elem, count } => {
+                let elem_val = self.eval_operand(frame_idx, elem)?;
+                let count_val = self.eval_operand(frame_idx, count)?;
+                let n = value_to_usize(&count_val, Some(span))?;
+                Ok(Value::Array(vec![elem_val; n]))
+            }
+            Rvalue::Struct { type_name, fields } => {
+                let mut map = BTreeMap::new();
+                for (fname, op) in fields {
+                    let v = self.eval_operand(frame_idx, op)?;
+                    map.insert(fname.clone(), v);
+                }
+                Ok(Value::Struct {
+                    type_name: type_name.clone(),
+                    fields: map,
+                })
+            }
+            Rvalue::Enum {
+                enum_name,
+                variant,
+                fields,
+            } => {
+                let mut vals = Vec::with_capacity(fields.len());
+                for op in fields {
+                    vals.push(self.eval_operand(frame_idx, op)?);
+                }
+                Ok(Value::Enum {
+                    enum_name: enum_name.clone(),
+                    variant: variant.clone(),
+                    fields: vals,
+                })
+            }
+            Rvalue::WrapOption(Some(op)) => {
+                let v = self.eval_operand(frame_idx, op)?;
+                Ok(Value::Option(Some(Box::new(v))))
+            }
+            Rvalue::WrapOption(None) => Ok(Value::Option(None)),
+            Rvalue::WrapResult { is_ok, value } => {
+                let v = self.eval_operand(frame_idx, value)?;
+                if *is_ok {
+                    Ok(Value::Result(Ok(Box::new(v))))
+                } else {
+                    Ok(Value::Result(Err(Box::new(v))))
+                }
+            }
+            Rvalue::Closure { fn_id, captures } => {
+                let mut cap_vals = Vec::with_capacity(captures.len());
+                for (cname, op) in captures {
+                    cap_vals.push((cname.clone(), self.eval_operand(frame_idx, op)?));
+                }
+                Ok(Value::Closure {
+                    fn_id: *fn_id,
+                    captures: cap_vals,
+                })
+            }
+            Rvalue::PlaceRef { place, is_mut } => {
+                let pref = self.eval_place_to_ref(frame_idx, place, *is_mut)?;
+                Ok(Value::PlaceRef(pref))
+            }
+            Rvalue::ReadStatic(name) => {
+                if !self.statics.contains_key(name) {
+                    if let Some(st) = self.program.statics.iter().find(|s| &s.name == name) {
+                        let init_fn = st.init_fn;
+                        let val = self.eval_init_fn(init_fn, name)?;
+                        self.statics.insert(name.clone(), val);
+                    }
+                }
+                self.statics.get(name).cloned().ok_or_else(|| {
+                    Trap::with_span(
+                        TrapKind::Custom,
+                        format!("undefined static `{name}`"),
+                        span.clone(),
+                    )
+                })
+            }
+            Rvalue::ReadConst(name) => {
+                if !self.consts.contains_key(name) {
+                    if let Some(&init_fn) = self.program.consts.get(name) {
+                        let val = self.eval_init_fn(init_fn, name)?;
+                        self.consts.insert(name.clone(), val);
+                    }
+                }
+                self.consts.get(name).cloned().ok_or_else(|| {
+                    Trap::with_span(
+                        TrapKind::Custom,
+                        format!("undefined const `{name}`"),
+                        span.clone(),
+                    )
+                })
+            }
+            Rvalue::ReadOld(slot_name) => {
+                for frame in self.frames[..=frame_idx].iter().rev() {
+                    if let Some(v) = frame.old_values.get(slot_name) {
+                        return Ok(v.clone());
+                    }
+                }
+                Err(Trap::with_span(
+                    TrapKind::Custom,
+                    format!("missing old(...) capture `{slot_name}`"),
+                    span.clone(),
+                ))
+            }
+            Rvalue::Len(op) => {
+                let val = self.eval_operand(frame_idx, op)?;
+                let len = match &val {
+                    Value::Array(v) | Value::Vec(v) | Value::Tuple(v) => v.len(),
+                    Value::Slice { len, .. } => *len,
+                    Value::Str(s) => s.len(),
+                    Value::Map(m) => m.len(),
+                    Value::Store { .. } => val.store_len().unwrap_or(0),
+                    other => {
+                        return Err(Trap::with_span(
+                            TrapKind::Custom,
+                            format!("len() unsupported for `{other}`"),
+                            span.clone(),
+                        ))
+                    }
+                };
+                Ok(Value::Usize(len))
+            }
+            Rvalue::Discriminant(op) => {
+                let val = self.eval_operand(frame_idx, op)?;
+                let disc = match val {
+                    Value::Option(None) => 0,
+                    Value::Option(Some(_)) => 1,
+                    Value::Result(Ok(_)) => 0,
+                    Value::Result(Err(_)) => 1,
+                    Value::Enum {
+                        enum_name, variant, ..
+                    } => self
+                        .program
+                        .enums
+                        .get(&enum_name)
+                        .and_then(|vs| vs.iter().position(|v| v == &variant))
+                        .unwrap_or(0),
+                    other => {
+                        return Err(Trap::with_span(
+                            TrapKind::Custom,
+                            format!("discriminant() unsupported for `{other}`"),
+                            span.clone(),
+                        ))
+                    }
+                };
+                Ok(Value::Usize(disc))
+            }
+            Rvalue::ExtractField { base, index } => {
+                let val = self.eval_operand(frame_idx, base)?;
+                match val {
+                    Value::Tuple(mut elems) | Value::Array(mut elems) | Value::Vec(mut elems) => {
+                        if *index >= elems.len() {
+                            Err(Trap::with_span(
+                                TrapKind::OutOfBounds,
+                                format!(
+                                    "extract index {index} out of bounds (len {})",
+                                    elems.len()
+                                ),
+                                span.clone(),
+                            ))
+                        } else {
+                            Ok(elems.swap_remove(*index))
+                        }
+                    }
+                    Value::Range { start, end } => {
+                        let raw = match *index {
+                            0 => start,
+                            1 => end,
+                            other => {
+                                return Err(Trap::with_span(
+                                    TrapKind::OutOfBounds,
+                                    format!("invalid range field index {other}"),
+                                    span.clone(),
+                                ))
+                            }
+                        };
+                        Ok(int_from_i128(raw, dst_ty))
+                    }
+                    Value::Option(Some(inner)) => Ok(*inner),
+                    Value::Result(Ok(inner)) | Value::Result(Err(inner)) => Ok(*inner),
+                    Value::Enum { mut fields, .. } => {
+                        if *index >= fields.len() {
+                            Err(Trap::with_span(
+                                TrapKind::OutOfBounds,
+                                format!(
+                                    "enum extract index {index} out of bounds (len {})",
+                                    fields.len()
+                                ),
+                                span.clone(),
+                            ))
+                        } else {
+                            Ok(fields.swap_remove(*index))
+                        }
+                    }
+                    other => Err(Trap::with_span(
+                        TrapKind::Custom,
+                        format!("cannot extract field {index} from `{other}`"),
+                        span.clone(),
+                    )),
+                }
+            }
+            Rvalue::MatchTest { scrutinee, test } => {
+                let val = self.eval_operand(frame_idx, scrutinee)?;
+                Ok(Value::Bool(eval_match_test(&val, test)))
+            }
+        }
+    }
+
+    pub(crate) fn alloc_snapshot(&mut self, value: Value) -> PlaceRef {
+        let idx = self.snapshots.len();
+        self.snapshots.push(value);
+        PlaceRef {
+            frame_id: 0,
+            local: LocalId(idx),
+            projections: Vec::new(),
+            is_mut: false,
+        }
+    }
+
+    fn eval_place_to_ref(
+        &mut self,
+        frame_idx: usize,
+        place: &Place,
+        is_mut: bool,
+    ) -> Result<PlaceRef, Trap> {
+        let mut cur_frame_id = self.frames[frame_idx].frame_id;
+        let mut cur_local = place.local;
+        let mut cur_projs: Vec<RuntimeProj> = Vec::new();
+        let mut cur_is_mut = is_mut;
+
+        for proj in &place.projections {
+            match proj {
+                Projection::Field(name) => cur_projs.push(RuntimeProj::Field(name.clone())),
+                Projection::TupleIndex(idx) => cur_projs.push(RuntimeProj::TupleIndex(*idx)),
+                Projection::Index(idx_op) => {
+                    let idx_val = self.eval_operand(frame_idx, idx_op)?;
+                    let idx = value_to_usize(&idx_val, None)?;
+                    let cur_ref = PlaceRef {
+                        frame_id: cur_frame_id,
+                        local: cur_local,
+                        projections: cur_projs.clone(),
+                        is_mut: false,
+                    };
+                    let cur_val = self.read_place_ref(&cur_ref)?;
+                    if let Value::Slice {
+                        backing: Some(backing_pref),
+                        offset,
+                        len,
+                        is_mut: slice_is_mut,
+                        ..
+                    } = cur_val
+                    {
+                        if idx >= len {
+                            return Err(Trap::new(
+                                TrapKind::OutOfBounds,
+                                format!("index {idx} out of bounds for slice of length {len}"),
+                            ));
+                        }
+                        if is_mut && !slice_is_mut {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                "cannot mutably index immutable Slice",
+                            ));
+                        }
+                        cur_frame_id = backing_pref.frame_id;
+                        cur_local = backing_pref.local;
+                        cur_projs = backing_pref.projections.clone();
+                        cur_projs.push(RuntimeProj::Index(offset + idx));
+                        cur_is_mut = is_mut && backing_pref.is_mut;
+                    } else {
+                        cur_projs.push(RuntimeProj::Index(idx));
+                    }
+                }
+                Projection::Deref => {
+                    let cur_ref = PlaceRef {
+                        frame_id: cur_frame_id,
+                        local: cur_local,
+                        projections: cur_projs.clone(),
+                        is_mut: false,
+                    };
+                    let cur_val = self.read_place_ref(&cur_ref)?;
+                    match cur_val {
+                        Value::PlaceRef(inner) => {
+                            if is_mut && !inner.is_mut {
+                                return Err(Trap::new(
+                                    TrapKind::Custom,
+                                    "cannot mutably dereference immutable Ref",
+                                ));
+                            }
+                            cur_frame_id = inner.frame_id;
+                            cur_local = inner.local;
+                            cur_projs = inner.projections;
+                            cur_is_mut = is_mut && inner.is_mut;
+                        }
+                        Value::Shared(_) => {
+                            if is_mut {
+                                return Err(Trap::new(
+                                    TrapKind::Custom,
+                                    "cannot mutably dereference Shared<T>",
+                                ));
+                            }
+                            cur_projs.push(RuntimeProj::Deref);
+                        }
+                        other => {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                format!("cannot dereference `{other}`"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(PlaceRef {
+            frame_id: cur_frame_id,
+            local: cur_local,
+            projections: cur_projs,
+            is_mut: cur_is_mut,
+        })
+    }
+
+    pub(crate) fn read_place_ref(&self, pref: &PlaceRef) -> Result<Value, Trap> {
+        self.read_place_ref_inner(pref, &pref.projections)
+    }
+
+    fn read_place_ref_inner(&self, pref: &PlaceRef, projs: &[RuntimeProj]) -> Result<Value, Trap> {
+        let mut cur: &Value = if pref.frame_id == 0 {
+            self.snapshots
+                .get(pref.local.0)
+                .ok_or_else(|| Trap::new(TrapKind::Custom, "invalid snapshot reference"))?
+        } else {
+            let frame = self
+                .frames
+                .iter()
+                .rev()
+                .find(|f| f.frame_id == pref.frame_id)
+                .ok_or_else(|| {
+                    Trap::new(
+                        TrapKind::Custom,
+                        format!("dangling reference to frame #{}", pref.frame_id),
+                    )
+                })?;
+            frame.locals.get(pref.local.0).ok_or_else(|| {
+                Trap::new(TrapKind::Custom, format!("invalid local {}", pref.local))
+            })?
+        };
+
+        for (step, proj) in projs.iter().enumerate() {
+            match proj {
+                RuntimeProj::Field(name) => {
+                    let Value::Struct { fields, type_name } = cur else {
+                        return Err(Trap::new(
+                            TrapKind::Custom,
+                            format!("expected struct for field `{name}`, got `{cur}`"),
+                        ));
+                    };
+                    cur = fields.get(name).ok_or_else(|| {
+                        Trap::new(
+                            TrapKind::Custom,
+                            format!("missing field `{name}` on `{type_name}`"),
+                        )
+                    })?;
+                }
+                RuntimeProj::TupleIndex(idx) => {
+                    let Value::Tuple(elems) = cur else {
+                        return Err(Trap::new(
+                            TrapKind::Custom,
+                            format!("expected tuple for index {idx}, got `{cur}`"),
+                        ));
+                    };
+                    cur = elems.get(*idx).ok_or_else(|| {
+                        Trap::new(
+                            TrapKind::OutOfBounds,
+                            format!("tuple index {idx} out of bounds (len {})", elems.len()),
+                        )
+                    })?;
+                }
+                RuntimeProj::Index(idx) => match cur {
+                    Value::Vec(elems) | Value::Array(elems) => {
+                        cur = elems.get(*idx).ok_or_else(|| {
+                            Trap::new(
+                                TrapKind::OutOfBounds,
+                                format!("index {idx} out of bounds (len {})", elems.len()),
+                            )
+                        })?;
+                    }
+                    Value::Slice {
+                        elems,
+                        backing: Some(inner_pref),
+                        offset,
+                        len,
+                        ..
+                    } => {
+                        if *idx >= *len {
+                            return Err(Trap::new(
+                                TrapKind::OutOfBounds,
+                                format!("slice index {idx} out of bounds (len {len})"),
+                            ));
+                        }
+                        let _ = elems;
+                        let mut rebased = inner_pref.projections.clone();
+                        rebased.push(RuntimeProj::Index(*offset + *idx));
+                        rebased.extend_from_slice(&projs[step + 1..]);
+                        return self.read_place_ref_inner(inner_pref, &rebased);
+                    }
+                    Value::Slice { elems, len, .. } => {
+                        if *idx >= *len {
+                            return Err(Trap::new(
+                                TrapKind::OutOfBounds,
+                                format!("slice index {idx} out of bounds (len {len})"),
+                            ));
+                        }
+                        cur = elems.get(*idx).ok_or_else(|| {
+                            Trap::new(
+                                TrapKind::OutOfBounds,
+                                format!("slice index {idx} out of bounds"),
+                            )
+                        })?;
+                    }
+                    other => {
+                        return Err(Trap::new(
+                            TrapKind::Custom,
+                            format!("cannot index `{other}`"),
+                        ));
+                    }
+                },
+                RuntimeProj::Deref => match cur {
+                    Value::PlaceRef(inner_pref) => {
+                        let mut rebased = inner_pref.projections.clone();
+                        rebased.extend_from_slice(&projs[step + 1..]);
+                        return self.read_place_ref_inner(inner_pref, &rebased);
+                    }
+                    Value::Shared(inner) => {
+                        cur = inner;
+                    }
+                    other => {
+                        return Err(Trap::new(
+                            TrapKind::Custom,
+                            format!("cannot deref `{other}`"),
+                        ));
+                    }
+                },
+                RuntimeProj::StoreSlot { index, generation } => {
+                    let Value::Store { store_id, .. } = cur else {
+                        return Err(Trap::new(
+                            TrapKind::Custom,
+                            format!("expected Store for StoreSlot, got `{cur}`"),
+                        ));
+                    };
+                    cur = cur
+                        .store_get(*store_id, *index, *generation)
+                        .ok_or_else(|| {
+                            Trap::new(
+                                TrapKind::Custom,
+                                format!("invalid or stale store slot {index}@{generation}"),
+                            )
+                        })?;
+                }
+            }
+        }
+
+        Ok(cur.clone())
+    }
+
+    pub(crate) fn write_place_ref(&mut self, pref: &PlaceRef, value: Value) -> Result<(), Trap> {
+        self.mutate_place_ref(pref, |slot| {
+            *slot = value;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn mutate_place_ref<R>(
+        &mut self,
+        pref: &PlaceRef,
+        f: impl FnOnce(&mut Value) -> Result<R, Trap>,
+    ) -> Result<R, Trap> {
+        if !pref.is_mut {
+            return Err(Trap::new(
+                TrapKind::Custom,
+                "cannot mutate through immutable PlaceRef",
+            ));
+        }
+        self.mutate_place_ref_inner(pref, &pref.projections, f)
+    }
+
+    fn mutate_place_ref_inner<R>(
+        &mut self,
+        pref: &PlaceRef,
+        projs: &[RuntimeProj],
+        f: impl FnOnce(&mut Value) -> Result<R, Trap>,
+    ) -> Result<R, Trap> {
+        if pref.frame_id == 0 {
+            return Err(Trap::new(
+                TrapKind::Custom,
+                "cannot mutate read-only snapshot",
+            ));
+        }
+        let frame_pos = self
+            .frames
+            .iter()
+            .rposition(|fr| fr.frame_id == pref.frame_id)
+            .ok_or_else(|| {
+                Trap::new(
+                    TrapKind::Custom,
+                    format!("dangling mutable reference to frame #{}", pref.frame_id),
+                )
+            })?;
+
+        let mut redirect: Option<(PlaceRef, Vec<RuntimeProj>)> = None;
+        {
+            let mut cur: &mut Value = self.frames[frame_pos]
+                .locals
+                .get_mut(pref.local.0)
+                .ok_or_else(|| {
+                    Trap::new(TrapKind::Custom, format!("invalid local {}", pref.local))
+                })?;
+
+            for (step, proj) in projs.iter().enumerate() {
+                match proj {
+                    RuntimeProj::Field(name) => {
+                        let Value::Struct { fields, type_name } = cur else {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                format!("expected struct for field `{name}`, got `{cur}`"),
+                            ));
+                        };
+                        cur = fields.get_mut(name).ok_or_else(|| {
+                            Trap::new(
+                                TrapKind::Custom,
+                                format!("missing field `{name}` on `{type_name}`"),
+                            )
+                        })?;
+                    }
+                    RuntimeProj::TupleIndex(idx) => {
+                        let Value::Tuple(elems) = cur else {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                format!("expected tuple for index {idx}, got `{cur}`"),
+                            ));
+                        };
+                        let len = elems.len();
+                        cur = elems.get_mut(*idx).ok_or_else(|| {
+                            Trap::new(
+                                TrapKind::OutOfBounds,
+                                format!("tuple index {idx} out of bounds (len {len})"),
+                            )
+                        })?;
+                    }
+                    RuntimeProj::Index(idx) => match cur {
+                        Value::Vec(elems) | Value::Array(elems) => {
+                            let len = elems.len();
+                            cur = elems.get_mut(*idx).ok_or_else(|| {
+                                Trap::new(
+                                    TrapKind::OutOfBounds,
+                                    format!("index {idx} out of bounds (len {len})"),
+                                )
+                            })?;
+                        }
+                        Value::Slice {
+                            backing: Some(inner_pref),
+                            offset,
+                            len,
+                            is_mut,
+                            ..
+                        } => {
+                            if !*is_mut {
+                                return Err(Trap::new(
+                                    TrapKind::Custom,
+                                    "cannot mutate immutable Slice",
+                                ));
+                            }
+                            if *idx >= *len {
+                                return Err(Trap::new(
+                                    TrapKind::OutOfBounds,
+                                    format!("slice index {idx} out of bounds (len {len})"),
+                                ));
+                            }
+                            let mut rebased = inner_pref.projections.clone();
+                            rebased.push(RuntimeProj::Index(*offset + *idx));
+                            rebased.extend_from_slice(&projs[step + 1..]);
+                            redirect = Some(((**inner_pref).clone(), rebased));
+                            break;
+                        }
+                        Value::Slice {
+                            elems, is_mut, len, ..
+                        } => {
+                            if !*is_mut {
+                                return Err(Trap::new(
+                                    TrapKind::Custom,
+                                    "cannot mutate immutable Slice",
+                                ));
+                            }
+                            if *idx >= *len {
+                                return Err(Trap::new(
+                                    TrapKind::OutOfBounds,
+                                    format!("slice index {idx} out of bounds (len {len})"),
+                                ));
+                            }
+                            cur = elems.get_mut(*idx).ok_or_else(|| {
+                                Trap::new(
+                                    TrapKind::OutOfBounds,
+                                    format!("slice index {idx} out of bounds"),
+                                )
+                            })?;
+                        }
+                        other => {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                format!("cannot mutably index `{other}`"),
+                            ));
+                        }
+                    },
+                    RuntimeProj::Deref => {
+                        let Value::PlaceRef(inner_pref) = cur else {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                format!("cannot mutably deref `{cur}`"),
+                            ));
+                        };
+                        if !inner_pref.is_mut {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                "cannot mutate through immutable Ref",
+                            ));
+                        }
+                        let mut rebased = inner_pref.projections.clone();
+                        rebased.extend_from_slice(&projs[step + 1..]);
+                        redirect = Some((inner_pref.clone(), rebased));
+                        break;
+                    }
+                    RuntimeProj::StoreSlot { index, generation } => {
+                        let Value::Store { store_id, .. } = cur else {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                format!("expected Store for StoreSlot, got `{cur}`"),
+                            ));
+                        };
+                        let sid = *store_id;
+                        cur = cur.store_get_mut(sid, *index, *generation).ok_or_else(|| {
+                            Trap::new(
+                                TrapKind::Custom,
+                                format!("invalid or stale store slot {index}@{generation}"),
+                            )
+                        })?;
+                    }
+                }
+            }
+
+            if redirect.is_none() {
+                return f(cur);
+            }
+        }
+
+        let (inner_pref, rebased) = redirect.expect("redirect checked above");
+        self.mutate_place_ref_inner(&inner_pref, &rebased, f)
+    }
+
+    pub(crate) fn materialize_slice(&self, val: &Value) -> Result<Vec<Value>, Trap> {
+        match val {
+            Value::Array(elems) | Value::Vec(elems) => Ok(elems.clone()),
+            Value::Slice {
+                elems,
+                backing: Some(pref),
+                offset,
+                len,
+                ..
+            } => {
+                if let Ok(backing_val) = self.read_place_ref(pref) {
+                    let backing_elems = self.materialize_slice(&backing_val)?;
+                    let end = offset.saturating_add(*len);
+                    if end > backing_elems.len() {
+                        return Err(Trap::new(
+                            TrapKind::OutOfBounds,
+                            format!(
+                                "slice range {offset}..{end} out of bounds (len {})",
+                                backing_elems.len()
+                            ),
+                        ));
+                    }
+                    Ok(backing_elems[*offset..end].to_vec())
+                } else {
+                    Ok(elems.clone())
+                }
+            }
+            Value::Slice { elems, .. } => Ok(elems.clone()),
+            other => Err(Trap::new(
+                TrapKind::Custom,
+                format!("expected Slice/Array/Vec, got `{other}`"),
+            )),
+        }
+    }
+
+    pub(crate) fn prepare_for_structural_eq(&self, val: &Value) -> Result<Value, Trap> {
+        Ok(match val {
+            Value::PlaceRef(pref) if !pref.is_mut => {
+                let inner = self.read_place_ref(pref)?;
+                self.prepare_for_structural_eq(&inner)?
+            }
+            Value::Slice { is_mut: false, .. } => {
+                let elems = self.materialize_slice(val)?;
+                let mut prepped = Vec::with_capacity(elems.len());
+                for e in &elems {
+                    prepped.push(self.prepare_for_structural_eq(e)?);
+                }
+                Value::slice_from_vec(prepped)
+            }
+            Value::Tuple(vs) => Value::Tuple(
+                vs.iter()
+                    .map(|v| self.prepare_for_structural_eq(v))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Value::Array(vs) => Value::Array(
+                vs.iter()
+                    .map(|v| self.prepare_for_structural_eq(v))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Value::Vec(vs) => Value::Vec(
+                vs.iter()
+                    .map(|v| self.prepare_for_structural_eq(v))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Value::Struct { type_name, fields } => {
+                let mut out = BTreeMap::new();
+                for (k, v) in fields {
+                    out.insert(k.clone(), self.prepare_for_structural_eq(v)?);
+                }
+                Value::Struct {
+                    type_name: type_name.clone(),
+                    fields: out,
+                }
+            }
+            Value::Enum {
+                enum_name,
+                variant,
+                fields,
+            } => Value::Enum {
+                enum_name: enum_name.clone(),
+                variant: variant.clone(),
+                fields: fields
+                    .iter()
+                    .map(|v| self.prepare_for_structural_eq(v))
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
+            Value::Option(Some(v)) => {
+                Value::Option(Some(Box::new(self.prepare_for_structural_eq(v)?)))
+            }
+            Value::Result(Ok(v)) => Value::Result(Ok(Box::new(self.prepare_for_structural_eq(v)?))),
+            Value::Result(Err(v)) => {
+                Value::Result(Err(Box::new(self.prepare_for_structural_eq(v)?)))
+            }
+            Value::Map(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    out.push((
+                        self.prepare_for_structural_eq(k)?,
+                        self.prepare_for_structural_eq(v)?,
+                    ));
+                }
+                Value::Map(out)
+            }
+            Value::Shared(v) => Value::Shared(Box::new(self.prepare_for_structural_eq(v)?)),
+            other => other.clone(),
+        })
+    }
+
+    fn eval_binary(
+        &self,
+        op: BinaryOp,
+        lhs: Value,
+        rhs: Value,
+        span: &Span,
+    ) -> Result<Value, Trap> {
+        match op {
+            BinaryOp::Add => eval_checked_add(&lhs, &rhs, span),
+            BinaryOp::Sub => eval_checked_sub(&lhs, &rhs, span),
+            BinaryOp::Mul => eval_checked_mul(&lhs, &rhs, span),
+            BinaryOp::Div => eval_checked_div(&lhs, &rhs, span),
+            BinaryOp::Rem => eval_checked_rem(&lhs, &rhs, span),
+            BinaryOp::Shl => eval_checked_shl(&lhs, &rhs, span),
+            BinaryOp::Shr => eval_checked_shr(&lhs, &rhs, span),
+            BinaryOp::BitOr => eval_bitwise(&lhs, &rhs, BitOp::Or, span),
+            BinaryOp::BitXor => eval_bitwise(&lhs, &rhs, BitOp::Xor, span),
+            BinaryOp::BitAnd => eval_bitwise(&lhs, &rhs, BitOp::And, span),
+            BinaryOp::And => match (lhs, rhs) {
+                (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
+                _ => Err(Trap::with_span(
+                    TrapKind::Custom,
+                    "&& requires bool",
+                    span.clone(),
+                )),
+            },
+            BinaryOp::Or => match (lhs, rhs) {
+                (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a || b)),
+                _ => Err(Trap::with_span(
+                    TrapKind::Custom,
+                    "|| requires bool",
+                    span.clone(),
+                )),
+            },
+            BinaryOp::Eq | BinaryOp::Ne => {
+                let l = self.prepare_for_structural_eq(&lhs)?;
+                let r = self.prepare_for_structural_eq(&rhs)?;
+                let eq = l.structural_eq(&r).ok_or_else(|| {
+                    Trap::with_span(
+                        TrapKind::Custom,
+                        format!("structural equality undefined for `{l}` and `{r}`"),
+                        span.clone(),
+                    )
+                })?;
+                Ok(Value::Bool(if op == BinaryOp::Eq { eq } else { !eq }))
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                eval_cmp(op, &lhs, &rhs, span)
+            }
+            BinaryOp::Range => {
+                let start = value_to_i128(&lhs, Some(span))?;
+                let end = value_to_i128(&rhs, Some(span))?;
+                Ok(Value::Range { start, end })
+            }
+        }
+    }
+}
+
+fn parse_trap_kind(kind: &str) -> TrapKind {
+    match kind {
+        "Overflow" => TrapKind::Overflow,
+        "DivByZero" => TrapKind::DivByZero,
+        "ShiftOverflow" => TrapKind::ShiftOverflow,
+        "OutOfBounds" => TrapKind::OutOfBounds,
+        "ContractViolation" => TrapKind::ContractViolation,
+        "InvariantViolation" => TrapKind::InvariantViolation,
+        "AssertionFailed" => TrapKind::AssertionFailed,
+        "InvalidSignal" => TrapKind::InvalidSignal,
+        "StepLimitExceeded" => TrapKind::StepLimitExceeded,
+        "UnboundCapability" => TrapKind::UnboundCapability,
+        _ => TrapKind::Custom,
+    }
+}
+
+fn eval_const(c: &MirConst) -> Value {
+    match c {
+        MirConst::Unit => Value::Unit,
+        MirConst::Bool(b) => Value::Bool(*b),
+        MirConst::Char(ch) => Value::Char(*ch),
+        MirConst::Int(v, ty) => int_from_i128(*v, Some(ty)),
+        MirConst::Float(v, ty) => match ty {
+            Ty::Prim(PrimTy::F32) => Value::F32(*v as f32),
+            _ => Value::F64(*v),
+        },
+        MirConst::Str(s) => Value::Str(s.clone()),
+        MirConst::FnRef(fn_id) => Value::Closure {
+            fn_id: *fn_id,
+            captures: Vec::new(),
+        },
+    }
+}
+
+fn eval_unary(op: UnaryOp, val: Value, span: &Span) -> Result<Value, Trap> {
+    let overflow = || Trap::with_span(TrapKind::Overflow, "unary negation overflow", span.clone());
+    match op {
+        UnaryOp::Neg => Ok(match val {
+            Value::I8(x) => Value::I8(x.checked_neg().ok_or_else(overflow)?),
+            Value::I16(x) => Value::I16(x.checked_neg().ok_or_else(overflow)?),
+            Value::I32(x) => Value::I32(x.checked_neg().ok_or_else(overflow)?),
+            Value::I64(x) => Value::I64(x.checked_neg().ok_or_else(overflow)?),
+            Value::Isize(x) => Value::Isize(x.checked_neg().ok_or_else(overflow)?),
+            Value::F32(x) => Value::F32(-x),
+            Value::F64(x) => Value::F64(-x),
+            other => {
+                return Err(Trap::with_span(
+                    TrapKind::Custom,
+                    format!("cannot negate `{other}`"),
+                    span.clone(),
+                ))
+            }
+        }),
+        UnaryOp::Not => Ok(match val {
+            Value::Bool(b) => Value::Bool(!b),
+            Value::I8(x) => Value::I8(!x),
+            Value::I16(x) => Value::I16(!x),
+            Value::I32(x) => Value::I32(!x),
+            Value::I64(x) => Value::I64(!x),
+            Value::Isize(x) => Value::Isize(!x),
+            Value::U8(x) => Value::U8(!x),
+            Value::U16(x) => Value::U16(!x),
+            Value::U32(x) => Value::U32(!x),
+            Value::U64(x) => Value::U64(!x),
+            Value::Usize(x) => Value::Usize(!x),
+            other => {
+                return Err(Trap::with_span(
+                    TrapKind::Custom,
+                    format!("cannot apply `!` to `{other}`"),
+                    span.clone(),
+                ))
+            }
+        }),
+    }
+}
+
+fn eval_checked_sub(lhs: &Value, rhs: &Value, span: &Span) -> Result<Value, Trap> {
+    let overflow = || {
+        Trap::with_span(
+            TrapKind::Overflow,
+            "integer subtraction overflow",
+            span.clone(),
+        )
+    };
+    Ok(match (lhs, rhs) {
+        (Value::I8(a), Value::I8(b)) => Value::I8(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::I16(a), Value::I16(b)) => Value::I16(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::I32(a), Value::I32(b)) => Value::I32(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::I64(a), Value::I64(b)) => Value::I64(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::Isize(a), Value::Isize(b)) => Value::Isize(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::U8(a), Value::U8(b)) => Value::U8(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::U16(a), Value::U16(b)) => Value::U16(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::U32(a), Value::U32(b)) => Value::U32(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::U64(a), Value::U64(b)) => Value::U64(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::Usize(a), Value::Usize(b)) => Value::Usize(a.checked_sub(*b).ok_or_else(overflow)?),
+        (Value::F32(a), Value::F32(b)) => Value::F32(a - b),
+        (Value::F64(a), Value::F64(b)) => Value::F64(a - b),
+        _ => {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("cannot subtract `{lhs}` and `{rhs}`"),
+                span.clone(),
+            ))
+        }
+    })
+}
+
+fn eval_checked_mul(lhs: &Value, rhs: &Value, span: &Span) -> Result<Value, Trap> {
+    let overflow = || {
+        Trap::with_span(
+            TrapKind::Overflow,
+            "integer multiplication overflow",
+            span.clone(),
+        )
+    };
+    Ok(match (lhs, rhs) {
+        (Value::I8(a), Value::I8(b)) => Value::I8(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::I16(a), Value::I16(b)) => Value::I16(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::I32(a), Value::I32(b)) => Value::I32(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::I64(a), Value::I64(b)) => Value::I64(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::Isize(a), Value::Isize(b)) => Value::Isize(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::U8(a), Value::U8(b)) => Value::U8(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::U16(a), Value::U16(b)) => Value::U16(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::U32(a), Value::U32(b)) => Value::U32(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::U64(a), Value::U64(b)) => Value::U64(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::Usize(a), Value::Usize(b)) => Value::Usize(a.checked_mul(*b).ok_or_else(overflow)?),
+        (Value::F32(a), Value::F32(b)) => Value::F32(a * b),
+        (Value::F64(a), Value::F64(b)) => Value::F64(a * b),
+        _ => {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("cannot multiply `{lhs}` and `{rhs}`"),
+                span.clone(),
+            ))
+        }
+    })
+}
+
+fn eval_checked_div(lhs: &Value, rhs: &Value, span: &Span) -> Result<Value, Trap> {
+    let div0 = || Trap::with_span(TrapKind::DivByZero, "division by zero", span.clone());
+    let overflow = || {
+        Trap::with_span(
+            TrapKind::Overflow,
+            "integer division overflow",
+            span.clone(),
+        )
+    };
+    macro_rules! div_int {
+        ($a:expr, $b:expr, $wrap:ident) => {{
+            if *$b == 0 {
+                return Err(div0());
+            }
+            $wrap($a.checked_div(*$b).ok_or_else(overflow)?)
+        }};
+    }
+    Ok(match (lhs, rhs) {
+        (Value::I8(a), Value::I8(b)) => div_int!(a, b, i8_v),
+        (Value::I16(a), Value::I16(b)) => div_int!(a, b, i16_v),
+        (Value::I32(a), Value::I32(b)) => div_int!(a, b, i32_v),
+        (Value::I64(a), Value::I64(b)) => div_int!(a, b, i64_v),
+        (Value::Isize(a), Value::Isize(b)) => div_int!(a, b, isize_v),
+        (Value::U8(a), Value::U8(b)) => div_int!(a, b, u8_v),
+        (Value::U16(a), Value::U16(b)) => div_int!(a, b, u16_v),
+        (Value::U32(a), Value::U32(b)) => div_int!(a, b, u32_v),
+        (Value::U64(a), Value::U64(b)) => div_int!(a, b, u64_v),
+        (Value::Usize(a), Value::Usize(b)) => div_int!(a, b, usize_v),
+        (Value::F32(a), Value::F32(b)) => Value::F32(a / b),
+        (Value::F64(a), Value::F64(b)) => Value::F64(a / b),
+        _ => {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("cannot divide `{lhs}` and `{rhs}`"),
+                span.clone(),
+            ))
+        }
+    })
+}
+
+fn eval_checked_rem(lhs: &Value, rhs: &Value, span: &Span) -> Result<Value, Trap> {
+    let div0 = || Trap::with_span(TrapKind::DivByZero, "remainder by zero", span.clone());
+    let overflow = || {
+        Trap::with_span(
+            TrapKind::Overflow,
+            "integer remainder overflow",
+            span.clone(),
+        )
+    };
+    macro_rules! rem_int {
+        ($a:expr, $b:expr, $wrap:ident) => {{
+            if *$b == 0 {
+                return Err(div0());
+            }
+            $wrap($a.checked_rem(*$b).ok_or_else(overflow)?)
+        }};
+    }
+    Ok(match (lhs, rhs) {
+        (Value::I8(a), Value::I8(b)) => rem_int!(a, b, i8_v),
+        (Value::I16(a), Value::I16(b)) => rem_int!(a, b, i16_v),
+        (Value::I32(a), Value::I32(b)) => rem_int!(a, b, i32_v),
+        (Value::I64(a), Value::I64(b)) => rem_int!(a, b, i64_v),
+        (Value::Isize(a), Value::Isize(b)) => rem_int!(a, b, isize_v),
+        (Value::U8(a), Value::U8(b)) => rem_int!(a, b, u8_v),
+        (Value::U16(a), Value::U16(b)) => rem_int!(a, b, u16_v),
+        (Value::U32(a), Value::U32(b)) => rem_int!(a, b, u32_v),
+        (Value::U64(a), Value::U64(b)) => rem_int!(a, b, u64_v),
+        (Value::Usize(a), Value::Usize(b)) => rem_int!(a, b, usize_v),
+        (Value::F32(a), Value::F32(b)) => Value::F32(a % b),
+        (Value::F64(a), Value::F64(b)) => Value::F64(a % b),
+        _ => {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("cannot take remainder of `{lhs}` and `{rhs}`"),
+                span.clone(),
+            ))
+        }
+    })
+}
+
+fn shift_amount(rhs: &Value, span: &Span) -> Result<u32, Trap> {
+    let raw = value_to_i128(rhs, Some(span))?;
+    u32::try_from(raw).map_err(|_| {
+        Trap::with_span(
+            TrapKind::ShiftOverflow,
+            format!("invalid shift amount {raw}"),
+            span.clone(),
+        )
+    })
+}
+
+fn eval_checked_shl(lhs: &Value, rhs: &Value, span: &Span) -> Result<Value, Trap> {
+    let shift = shift_amount(rhs, span)?;
+    let sov = || {
+        Trap::with_span(
+            TrapKind::ShiftOverflow,
+            format!("shift left overflow by {shift}"),
+            span.clone(),
+        )
+    };
+    Ok(match lhs {
+        Value::I8(a) => Value::I8(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::I16(a) => Value::I16(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::I32(a) => Value::I32(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::I64(a) => Value::I64(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::Isize(a) => Value::Isize(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::U8(a) => Value::U8(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::U16(a) => Value::U16(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::U32(a) => Value::U32(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::U64(a) => Value::U64(a.checked_shl(shift).ok_or_else(sov)?),
+        Value::Usize(a) => Value::Usize(a.checked_shl(shift).ok_or_else(sov)?),
+        other => {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("cannot shift `{other}`"),
+                span.clone(),
+            ))
+        }
+    })
+}
+
+fn eval_checked_shr(lhs: &Value, rhs: &Value, span: &Span) -> Result<Value, Trap> {
+    let shift = shift_amount(rhs, span)?;
+    let sov = || {
+        Trap::with_span(
+            TrapKind::ShiftOverflow,
+            format!("shift right overflow by {shift}"),
+            span.clone(),
+        )
+    };
+    Ok(match lhs {
+        Value::I8(a) => Value::I8(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::I16(a) => Value::I16(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::I32(a) => Value::I32(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::I64(a) => Value::I64(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::Isize(a) => Value::Isize(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::U8(a) => Value::U8(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::U16(a) => Value::U16(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::U32(a) => Value::U32(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::U64(a) => Value::U64(a.checked_shr(shift).ok_or_else(sov)?),
+        Value::Usize(a) => Value::Usize(a.checked_shr(shift).ok_or_else(sov)?),
+        other => {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("cannot shift `{other}`"),
+                span.clone(),
+            ))
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum BitOp {
+    Or,
+    Xor,
+    And,
+}
+
+fn eval_bitwise(lhs: &Value, rhs: &Value, op: BitOp, span: &Span) -> Result<Value, Trap> {
+    macro_rules! bw {
+        ($a:expr, $b:expr, $wrap:ident) => {
+            match op {
+                BitOp::Or => $wrap($a | $b),
+                BitOp::Xor => $wrap($a ^ $b),
+                BitOp::And => $wrap($a & $b),
+            }
+        };
+    }
+    Ok(match (lhs, rhs) {
+        (Value::I8(a), Value::I8(b)) => bw!(a, b, i8_v),
+        (Value::I16(a), Value::I16(b)) => bw!(a, b, i16_v),
+        (Value::I32(a), Value::I32(b)) => bw!(a, b, i32_v),
+        (Value::I64(a), Value::I64(b)) => bw!(a, b, i64_v),
+        (Value::Isize(a), Value::Isize(b)) => bw!(a, b, isize_v),
+        (Value::U8(a), Value::U8(b)) => bw!(a, b, u8_v),
+        (Value::U16(a), Value::U16(b)) => bw!(a, b, u16_v),
+        (Value::U32(a), Value::U32(b)) => bw!(a, b, u32_v),
+        (Value::U64(a), Value::U64(b)) => bw!(a, b, u64_v),
+        (Value::Usize(a), Value::Usize(b)) => bw!(a, b, usize_v),
+        (Value::Bool(a), Value::Bool(b)) => match op {
+            BitOp::Or => Value::Bool(*a || *b),
+            BitOp::Xor => Value::Bool(*a ^ *b),
+            BitOp::And => Value::Bool(*a && *b),
+        },
+        _ => {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("bitwise type mismatch: `{lhs}` and `{rhs}`"),
+                span.clone(),
+            ))
+        }
+    })
+}
+
+fn eval_cmp(op: BinaryOp, lhs: &Value, rhs: &Value, span: &Span) -> Result<Value, Trap> {
+    let ord = match (lhs, rhs) {
+        (Value::I8(a), Value::I8(b)) => a.partial_cmp(b),
+        (Value::I16(a), Value::I16(b)) => a.partial_cmp(b),
+        (Value::I32(a), Value::I32(b)) => a.partial_cmp(b),
+        (Value::I64(a), Value::I64(b)) => a.partial_cmp(b),
+        (Value::Isize(a), Value::Isize(b)) => a.partial_cmp(b),
+        (Value::U8(a), Value::U8(b)) => a.partial_cmp(b),
+        (Value::U16(a), Value::U16(b)) => a.partial_cmp(b),
+        (Value::U32(a), Value::U32(b)) => a.partial_cmp(b),
+        (Value::U64(a), Value::U64(b)) => a.partial_cmp(b),
+        (Value::Usize(a), Value::Usize(b)) => a.partial_cmp(b),
+        (Value::F32(a), Value::F32(b)) => a.partial_cmp(b),
+        (Value::F64(a), Value::F64(b)) => a.partial_cmp(b),
+        (Value::Char(a), Value::Char(b)) => a.partial_cmp(b),
+        (Value::Str(a), Value::Str(b)) => a.partial_cmp(b),
+        _ => {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("cannot compare `{lhs}` and `{rhs}`"),
+                span.clone(),
+            ))
+        }
+    };
+    let b = matches!(
+        (op, ord),
+        (BinaryOp::Lt, Some(std::cmp::Ordering::Less))
+            | (
+                BinaryOp::Le,
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
+            | (BinaryOp::Gt, Some(std::cmp::Ordering::Greater))
+            | (
+                BinaryOp::Ge,
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+    );
+    Ok(Value::Bool(b))
+}
+
+fn eval_match_test(val: &Value, test: &MatchTestKind) -> bool {
+    match test {
+        MatchTestKind::Bool(b) => matches!(val, Value::Bool(x) if x == b),
+        MatchTestKind::Char(c) => matches!(val, Value::Char(x) if x == c),
+        MatchTestKind::Int(i) => value_to_i128(val, None).is_ok_and(|x| x == *i),
+        MatchTestKind::Float(f) => match val {
+            Value::F32(x) => (*x as f64) == *f,
+            Value::F64(x) => x == f,
+            _ => false,
+        },
+        MatchTestKind::Str(s) => matches!(val, Value::Str(x) if x == s),
+        MatchTestKind::IsSome => matches!(val, Value::Option(Some(_))),
+        MatchTestKind::IsNone => matches!(val, Value::Option(None)),
+        MatchTestKind::IsOk => matches!(val, Value::Result(Ok(_))),
+        MatchTestKind::IsErr => matches!(val, Value::Result(Err(_))),
+        MatchTestKind::EnumVariant { enum_name, variant } => match val {
+            Value::Enum {
+                enum_name: en,
+                variant: v,
+                ..
+            } => v == variant && enum_name.as_ref().is_none_or(|e| e == en),
+            _ => false,
+        },
+        MatchTestKind::TupleLen(n) => matches!(val, Value::Tuple(elems) if elems.len() == *n),
+    }
+}
+
+fn i8_v(v: i8) -> Value {
+    Value::I8(v)
+}
+fn i16_v(v: i16) -> Value {
+    Value::I16(v)
+}
+fn i32_v(v: i32) -> Value {
+    Value::I32(v)
+}
+fn i64_v(v: i64) -> Value {
+    Value::I64(v)
+}
+fn isize_v(v: isize) -> Value {
+    Value::Isize(v)
+}
+fn u8_v(v: u8) -> Value {
+    Value::U8(v)
+}
+fn u16_v(v: u16) -> Value {
+    Value::U16(v)
+}
+fn u32_v(v: u32) -> Value {
+    Value::U32(v)
+}
+fn u64_v(v: u64) -> Value {
+    Value::U64(v)
+}
+fn usize_v(v: usize) -> Value {
+    Value::Usize(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::lower_workspace;
+    use faro_check::{check_workspace_detailed, SourceFile};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn compile_program(name: &str, src: &str) -> MirProgram {
+        let checked = check_workspace_detailed(&[SourceFile {
+            name: name.to_string(),
+            content: src.to_string(),
+        }]);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "frontend diagnostics on {name}: {:#?}",
+            checked.diagnostics
+        );
+        lower_workspace(&checked).expect("lowering should succeed")
+    }
+
+    fn interp(src: &str) -> Interpreter {
+        let prog = compile_program("test.faro", src);
+        Interpreter::new(prog, RuntimeConfig::default())
+    }
+
+    fn interp_with(src: &str, config: RuntimeConfig) -> Interpreter {
+        let prog = compile_program("test.faro", src);
+        Interpreter::new(prog, config)
+    }
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    #[test]
+    fn checked_arithmetic_and_numeric_methods() {
+        let valid_src = r#"
+pub fn arith_ok() -> (i64, u64, u64, u64, Option<u8>, Option<u8>, String) uses [Alloc] {
+    let a: i64 = -10
+    let b: i64 = -a + 5 * 3 - 4 / 2 + 7 % 4
+    let x: u32 = 12
+    let c: u64 = u64.from_u32(x)
+    let wrap: u64 = c.wrapping_add(5)
+    let sat_lhs: u8 = 250
+    let sat: u8 = sat_lhs.saturating_add(20)
+    let chk_lhs: u8 = 100
+    let chk_ok: Option<u8> = chk_lhs.checked_add(50)
+    let chk_hi: u8 = 200
+    let chk_none: Option<u8> = chk_hi.checked_add(100)
+    let s: String = c.to_string()
+    return (b, c, wrap, u64.from_u8(sat), chk_ok, chk_none, s)
+}
+pub fn add_overflow(x: u8, y: u8) -> u8 { return x + y }
+pub fn sub_overflow(x: u8, y: u8) -> u8 { return x - y }
+pub fn mul_overflow(x: i8, y: i8) -> i8 { return x * y }
+pub fn neg_overflow(x: i8) -> i8 { return -x }
+pub fn div_zero(x: i64, y: i64) -> i64 { return x / y }
+pub fn rem_zero(x: i64, y: i64) -> i64 { return x % y }
+pub fn shl_overflow(x: u8, s: u8) -> u8 { return x << s }
+pub fn shr_overflow(x: u8, s: u8) -> u8 { return x >> s }
+pub fn arr_oob(i: usize) -> i64 {
+    let a: [i64; 3] = [10, 20, 30]
+    return a[i]
+}
+pub fn wrapping_u8(x: u8, y: u8) -> (u8, u8, u8) {
+    return (x.wrapping_add(y), x.wrapping_sub(y), x.wrapping_mul(y))
+}
+pub fn saturating_u8(x: u8, y: u8) -> (u8, u8, u8) {
+    return (x.saturating_add(y), x.saturating_sub(y), x.saturating_mul(y))
+}
+"#;
+        let mut it = interp(valid_src);
+        let res = it.call_fn_by_name("arith_ok", vec![]).unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::I64(26),
+                Value::U64(12),
+                Value::U64(17),
+                Value::U64(255),
+                Value::Option(Some(Box::new(Value::U8(150)))),
+                Value::Option(None),
+                Value::Str("12".into()),
+            ]))
+        );
+
+        assert_eq!(
+            it.call_fn_by_name("wrapping_u8", vec![Value::U8(250), Value::U8(10)])
+                .unwrap(),
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::U8(4),
+                Value::U8(240),
+                Value::U8(250u8.wrapping_mul(10)),
+            ]))
+        );
+        assert_eq!(
+            it.call_fn_by_name("saturating_u8", vec![Value::U8(200), Value::U8(100)])
+                .unwrap(),
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::U8(255),
+                Value::U8(100),
+                Value::U8(255),
+            ]))
+        );
+
+        assert_eq!(
+            it.call_fn_by_name("add_overflow", vec![Value::U8(250), Value::U8(10)])
+                .unwrap_err()
+                .kind,
+            TrapKind::Overflow
+        );
+        assert_eq!(
+            it.call_fn_by_name("sub_overflow", vec![Value::U8(1), Value::U8(2)])
+                .unwrap_err()
+                .kind,
+            TrapKind::Overflow
+        );
+        assert_eq!(
+            it.call_fn_by_name("mul_overflow", vec![Value::I8(16), Value::I8(16)])
+                .unwrap_err()
+                .kind,
+            TrapKind::Overflow
+        );
+        assert_eq!(
+            it.call_fn_by_name("neg_overflow", vec![Value::I8(i8::MIN)])
+                .unwrap_err()
+                .kind,
+            TrapKind::Overflow
+        );
+        assert_eq!(
+            it.call_fn_by_name("div_zero", vec![Value::I64(10), Value::I64(0)])
+                .unwrap_err()
+                .kind,
+            TrapKind::DivByZero
+        );
+        assert_eq!(
+            it.call_fn_by_name("rem_zero", vec![Value::I64(10), Value::I64(0)])
+                .unwrap_err()
+                .kind,
+            TrapKind::DivByZero
+        );
+        assert_eq!(
+            it.call_fn_by_name("shl_overflow", vec![Value::U8(1), Value::U8(8)])
+                .unwrap_err()
+                .kind,
+            TrapKind::ShiftOverflow
+        );
+        assert_eq!(
+            it.call_fn_by_name("shr_overflow", vec![Value::U8(8), Value::U8(8)])
+                .unwrap_err()
+                .kind,
+            TrapKind::ShiftOverflow
+        );
+        assert_eq!(
+            it.call_fn_by_name("arr_oob", vec![Value::Usize(3)])
+                .unwrap_err()
+                .kind,
+            TrapKind::OutOfBounds
+        );
+    }
+
+    #[test]
+    fn inout_mut_ref_mut_slice_and_for_inout() {
+        let src = r#"
+pub struct Acc {
+    pub balance: u64,
+}
+pub fn bump(inout x: u64) {
+    x = x + 10
+}
+pub fn mutate_containers() -> (u64, u64, u64, u64, bool) uses [Alloc] {
+    let mut v: Vec<Acc> = Vec.new()
+    v.push(Acc(balance: 10))
+    v.push(Acc(balance: 20))
+    v.push(Acc(balance: 30))
+
+    let mr = v.at_mut(0)
+    mr.balance = 42
+
+    let mut ms = v.as_mut_slice()
+    ms.swap(0, 2)
+    let ms_ref = ms.at_mut(1)
+    ms_ref.balance = 99
+
+    for inout elem in v {
+        bump(inout elem.balance)
+    }
+
+    let sl = v.as_slice()
+    let eq_check = sl == v.as_slice()
+    return (v.at(0).balance, v.at(1).balance, v.at(2).balance, sl.at(0).balance, eq_check)
+}
+"#;
+        let mut it = interp(src);
+        let res = it.call_fn_by_name("mutate_containers", vec![]).unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::U64(40),
+                Value::U64(109),
+                Value::U64(52),
+                Value::U64(40),
+                Value::Bool(true),
+            ]))
+        );
+    }
+
+    #[test]
+    fn vec_map_shared_and_store_generational_handles() {
+        let src = r#"
+pub struct Node {
+    pub val: i64,
+}
+pub fn test_collections() -> (usize, Option<i64>, i64, Option<i64>, Option<i64>, usize, bool, i64, i64) uses [Alloc] {
+    let mut v: Vec<i64> = Vec.with_capacity(4)
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    let popped = v.pop()
+    let taken = v.take_at(0)
+    v.swap(0, 0)
+    let vcopy = v.copy()
+    v.clear()
+
+    let mut m: Map<String, Node> = Map.new()
+    let _ = m.insert("a".to_string(), Node(val: 1))
+    let _ = m.insert("b".to_string(), Node(val: 2))
+    let prev = match m.insert("a".to_string(), Node(val: 100)) {
+        Some(n) => Some(n.val),
+        None => None,
+    }
+    let _ = m.remove("b".to_string())
+    let has_b = m.contains("b".to_string())
+    let got_a = match m.get("a".to_string()) {
+        Some(r) => r.val,
+        None => 0,
+    }
+
+    let sh = Shared.new(Node(val: 5))
+    let sh2 = Shared.update(sh, |inout x| { x.val = x.val + 37 })
+    let sh_val = sh2.get().val
+
+    let mut st: Store<Node> = Store.new()
+    let h1 = st.insert(Node(val: 111))
+    let h2 = st.insert(Node(val: 222))
+    match st.get_mut(h1) {
+        Some(nr) => { nr.val = 333 },
+        None => {},
+    }
+    let removed = st.remove(h2)
+    let _h3 = st.insert(Node(val: 444))
+    let stale_hit = st.contains(h2)
+    let got_h1 = match st.get(h1) {
+        Some(nr) => nr.val,
+        None => -1,
+    }
+    let _ = removed
+    return (vcopy.len(), popped, taken, prev, if stale_hit { Some(1) } else { None }, st.handles().len(), has_b, got_a, sh_val + got_h1)
+}
+"#;
+        let mut it = interp(src);
+        let res = it.call_fn_by_name("test_collections", vec![]).unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::Usize(1),
+                Value::Option(Some(Box::new(Value::I64(30)))),
+                Value::I64(10),
+                Value::Option(Some(Box::new(Value::I64(1)))),
+                Value::Option(None),
+                Value::Usize(2),
+                Value::Bool(false),
+                Value::I64(100),
+                Value::I64(42 + 333),
+            ]))
+        );
+    }
+
+    #[test]
+    fn string_and_str_builtins() {
+        let src = r#"
+pub fn text_ops(raw: str) -> (String, String, String, u8, bool, bool, Option<u64>, Option<i64>, usize) uses [Alloc] {
+    let trimmed = raw.trim()
+    let sub = trimmed.slice(0, 5)
+    assert(sub.eq("hello"))
+    let b0 = sub.byte_at(0)
+    let sw = trimmed.starts_with("hello")
+    let ew = trimmed.ends_with("world")
+    let num = "42".parse_u64()
+    let snum = "-7".parse_i64()
+    let formatted = String.fmt("say: {} {}", [sub.to_string(), 99.to_string()])
+    let joined = String.concat(["ab", "cd"])
+    return (formatted, joined, sub.to_string(), b0, sw, ew, num, snum, raw.bytes().len())
+}
+pub fn str_byte_oob() -> u8 {
+    return "abc".byte_at(3)
+}
+pub fn str_slice_utf8_bad() -> str {
+    return "é".slice(0, 1)
+}
+"#;
+        let mut it = interp(src);
+        let res = it
+            .call_fn_by_name("text_ops", vec![Value::Str("  hello world  ".into())])
+            .unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::Str("say: hello 99".into()),
+                Value::Str("abcd".into()),
+                Value::Str("hello".into()),
+                Value::U8(b'h'),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Option(Some(Box::new(Value::U64(42)))),
+                Value::Option(Some(Box::new(Value::I64(-7)))),
+                Value::Usize(15),
+            ]))
+        );
+
+        assert_eq!(
+            it.call_fn_by_name("str_byte_oob", vec![]).unwrap_err().kind,
+            TrapKind::OutOfBounds
+        );
+        assert_eq!(
+            it.call_fn_by_name("str_slice_utf8_bad", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::OutOfBounds
+        );
+    }
+
+    #[test]
+    fn closures_and_quantifiers() {
+        let src = r#"
+pub fn run_twice(f: fn()) {
+    f()
+    f()
+}
+pub fn check_quantifiers(xs: Slice<i64>) -> bool
+contract {
+    ensure result == (forall(0..xs.len(), |i| xs[i] % 2 == 0) && exists(0..xs.len(), |i| xs[i] == 6) && !exists(0..xs.len(), |i| xs[i] == 9))
+} {
+    return true
+}
+pub fn test_closures() -> (i64, bool) uses [Alloc] {
+    let mut count: i64 = 0
+    run_twice(|| { count = count + 3 })
+    let mut xs: Vec<i64> = Vec.new()
+    xs.push(2)
+    xs.push(4)
+    xs.push(6)
+    xs.push(8)
+    let ok = check_quantifiers(xs.as_slice())
+    return (count, ok)
+}
+"#;
+        let mut it = interp(src);
+        let res = it.call_fn_by_name("test_closures", vec![]).unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![Value::I64(6), Value::Bool(true)]))
+        );
+    }
+
+    #[test]
+    fn with_capability_dispatch_and_inout_writeback_and_clock() {
+        let src = r#"
+pub cap CounterCap {
+    fn add(inout self, n: u64)
+    fn read(self) -> u64
+}
+pub struct MemCounter {
+    pub val: u64,
+}
+impl CounterCap for MemCounter {
+    fn add(inout self, n: u64) {
+        self.val = self.val + n
+    }
+    fn read(self) -> u64 {
+        return self.val
+    }
+}
+fn add_twice() {
+    CounterCap.add(5)
+    CounterCap.add(7)
+}
+pub fn run_cap() -> (u64, u64, u64) uses [Clock] {
+    let mut c = MemCounter(val: 10)
+    let mut inside: u64 = 0
+    with { CounterCap: inout c } {
+        add_twice()
+        inside = CounterCap.read()
+    }
+    return (inside, c.val, Clock.now())
+}
+pub fn unbound_cap() -> u64 uses [CounterCap] {
+    return CounterCap.read()
+}
+"#;
+        let mut it = interp_with(
+            src,
+            RuntimeConfig {
+                contract_mode: ContractMode::All,
+                max_steps: 100_000,
+                clock_now: 4242,
+            },
+        );
+        let res = it.call_fn_by_name("run_cap", vec![]).unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::U64(22),
+                Value::U64(22),
+                Value::U64(4242),
+            ]))
+        );
+        assert_eq!(
+            it.call_fn_by_name("unbound_cap", vec![]).unwrap_err().kind,
+            TrapKind::UnboundCapability
+        );
+    }
+
+    #[test]
+    fn contracts_and_invariants_respect_contract_modes() {
+        let src = r#"
+pub struct Pos {
+    pub v: i64,
+    invariant v > 0
+}
+fn priv_guarded(x: i64) -> i64
+contract {
+    require x > 0
+} {
+    return x
+}
+pub fn pub_guarded(x: i64) -> i64
+contract {
+    require x > 0
+    ensure result > x
+} {
+    return x
+}
+pub fn test_priv_require() -> i64 {
+    return priv_guarded(-1)
+}
+pub fn test_pub_ensure() -> i64 {
+    return pub_guarded(5)
+}
+pub fn test_bad_struct() -> Pos {
+    return Pos(v: 0)
+}
+"#;
+        // ContractMode::All: private require, pub ensure, and struct invariant all trap.
+        let mut all = interp_with(
+            src,
+            RuntimeConfig {
+                contract_mode: ContractMode::All,
+                ..RuntimeConfig::default()
+            },
+        );
+        assert_eq!(
+            all.call_fn_by_name("test_priv_require", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::ContractViolation
+        );
+        assert_eq!(
+            all.call_fn_by_name("test_pub_ensure", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::ContractViolation
+        );
+        assert_eq!(
+            all.call_fn_by_name("test_bad_struct", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::InvariantViolation
+        );
+
+        // ContractMode::PubOnly: private require & pub ensure are skipped, pub require & struct invariant are checked!
+        let mut pub_only = interp_with(
+            src,
+            RuntimeConfig {
+                contract_mode: ContractMode::PubOnly,
+                ..RuntimeConfig::default()
+            },
+        );
+        assert_eq!(
+            pub_only
+                .call_fn_by_name("test_priv_require", vec![])
+                .unwrap(),
+            EvalOutcome::Return(Value::I64(-1))
+        );
+        assert_eq!(
+            pub_only
+                .call_fn_by_name("pub_guarded", vec![Value::I64(0)])
+                .unwrap_err()
+                .kind,
+            TrapKind::ContractViolation
+        );
+        assert_eq!(
+            pub_only.call_fn_by_name("test_pub_ensure", vec![]).unwrap(),
+            EvalOutcome::Return(Value::I64(5))
+        );
+        assert_eq!(
+            pub_only
+                .call_fn_by_name("test_bad_struct", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::InvariantViolation
+        );
+
+        // ContractMode::None: all skipped.
+        let mut none = interp_with(
+            src,
+            RuntimeConfig {
+                contract_mode: ContractMode::None,
+                ..RuntimeConfig::default()
+            },
+        );
+        assert_eq!(
+            none.call_fn_by_name("pub_guarded", vec![Value::I64(0)])
+                .unwrap(),
+            EvalOutcome::Return(Value::I64(0))
+        );
+        assert!(none.call_fn_by_name("test_bad_struct", vec![]).is_ok());
+    }
+
+    #[test]
+    fn unique_discard_reverse_order_on_fail_and_try() {
+        let src = r#"
+pub enum E { Boom }
+pub cap Log {
+    fn push(inout self, id: u64)
+}
+pub struct LogBuf {
+    pub items: Vec<u64>,
+}
+impl Log for LogBuf uses [Alloc] {
+    fn push(inout self, id: u64) {
+        self.items.push(id)
+    }
+}
+pub unique struct Res {
+    pub id: u64,
+}
+impl Res {
+    pub fn new(id: u64) -> Res { return Res(id: id) }
+    pub fn discard(take self) uses [Log] {
+        Log.push(self.id)
+    }
+}
+pub unique struct PairRes {
+    pub a: Res,
+    pub b: Res,
+}
+fn fail_if(flag: bool) -> () ! E {
+    if flag { fail E.Boom }
+}
+pub fn inner_fail() -> () ! E uses [Log] {
+    let r1 = Res.new(1)
+    let r2 = Res.new(2)
+    fail_if(true)?
+    r1.discard()
+    r2.discard()
+}
+pub fn run_discard_test() -> Vec<u64> uses [Alloc] {
+    let mut log = LogBuf(items: Vec.new())
+    with { Log: inout log } {
+        match inner_fail() {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+    }
+    return log.items
+}
+pub fn nested_helper() -> PairRes ! E uses [Log] {
+    let p = PairRes(a: Res.new(10), b: Res.new(20))
+    fail_if(true)?
+    return p
+}
+pub fn run_nested_with_log(inout log: LogBuf) -> Option<PairRes> uses [Alloc] {
+    with { Log: inout log } {
+        return match nested_helper() {
+            Ok(p) => Some(p),
+            Err(_) => None,
+        }
+    }
+}
+pub fn run_nested_fail() -> (Vec<u64>, Option<PairRes>) uses [Alloc] {
+    let mut log = LogBuf(items: Vec.new())
+    let opt = run_nested_with_log(inout log)
+    return (log.items, opt)
+}
+"#;
+        let mut it = interp(src);
+        let res = it.call_fn_by_name("run_discard_test", vec![]).unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Vec(vec![Value::U64(2), Value::U64(1)]))
+        );
+
+        let res2 = it.call_fn_by_name("run_nested_fail", vec![]).unwrap();
+        assert_eq!(
+            res2,
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::Vec(vec![Value::U64(20), Value::U64(10)]),
+                Value::Option(None),
+            ]))
+        );
+    }
+
+    #[test]
+    fn run_tests_isolation_and_filtering() {
+        let src = r#"
+pub struct Tok {}
+static mut COUNTER: u64 = 0
+
+@test
+fn test_alpha() {
+    let t = Tok()
+    with { Global: t, RawMem: t } {
+        unsafe {
+            COUNTER = COUNTER + 1
+            assert(COUNTER == 1)
+        }
+    }
+}
+
+@test
+fn test_beta() {
+    let t = Tok()
+    with { Global: t, RawMem: t } {
+        unsafe {
+            COUNTER = COUNTER + 10
+            assert(COUNTER == 10)
+        }
+    }
+}
+
+@test
+fn test_fail_assert() {
+    assert(false)
+}
+"#;
+        let prog = compile_program("suite.faro", src);
+        let mut it = Interpreter::new(prog, RuntimeConfig::default());
+
+        let filtered = it.run_tests(Some("test_alpha"));
+        assert!(filtered.ok);
+        assert_eq!(filtered.passed, 1);
+        assert_eq!(filtered.failed, 0);
+        assert_eq!(filtered.tests[0].name, "test_alpha");
+
+        let full = it.run_tests(None);
+        assert!(!full.ok);
+        assert_eq!(full.passed, 2);
+        assert_eq!(full.failed, 1);
+        assert_eq!(full.tests.len(), 3);
+        assert!(full.tests[0].passed);
+        assert!(full.tests[1].passed);
+        assert!(!full.tests[2].passed);
+        assert!(full.tests[2]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("AssertionFailed"));
+    }
+
+    #[test]
+    fn executes_spec_ledger_and_verify_find_and_size_of_and_step_limit() {
+        // 1. 01_ledger_contract.faro
+        let ledger_src = fs::read_to_string(
+            repo_root()
+                .join("spec/examples/valid")
+                .join("01_ledger_contract.faro"),
+        )
+        .unwrap();
+        let ledger_prog = compile_program("01_ledger_contract.faro", &ledger_src);
+        let mut ledger_it = Interpreter::new(
+            ledger_prog,
+            RuntimeConfig {
+                contract_mode: ContractMode::All,
+                max_steps: 100_000,
+                clock_now: 9999,
+            },
+        );
+        let mut acc_fields = BTreeMap::new();
+        acc_fields.insert("id".to_string(), Value::U64(1));
+        acc_fields.insert("balance".to_string(), Value::U64(100));
+        acc_fields.insert("frozen".to_string(), Value::Bool(false));
+        acc_fields.insert("updated_at".to_string(), Value::U64(0));
+        let acc = Value::Struct {
+            type_name: "Account".into(),
+            fields: acc_fields,
+        };
+        let ok_res = ledger_it
+            .call_fn_by_name("debit", vec![acc.clone(), Value::U64(30)])
+            .unwrap();
+        assert_eq!(ok_res, EvalOutcome::Return(Value::U64(70)));
+        let fail_res = ledger_it
+            .call_fn_by_name("debit", vec![acc, Value::U64(200)])
+            .unwrap();
+        assert!(
+            matches!(fail_res, EvalOutcome::Fail(Value::Enum { ref variant, .. }) if variant == "Insufficient")
+        );
+
+        // 2. 09_verify_find.faro
+        let find_src = fs::read_to_string(
+            repo_root()
+                .join("spec/examples/valid")
+                .join("09_verify_find.faro"),
+        )
+        .unwrap();
+        let find_prog = compile_program("09_verify_find.faro", &find_src);
+        let mut find_it = Interpreter::new(find_prog, RuntimeConfig::default());
+        let slice = Value::slice_from_vec(vec![Value::U32(10), Value::U32(20), Value::U32(30)]);
+        assert_eq!(
+            find_it
+                .call_fn_by_name("find", vec![slice.clone(), Value::U32(20)])
+                .unwrap(),
+            EvalOutcome::Return(Value::Option(Some(Box::new(Value::Usize(1)))))
+        );
+        assert_eq!(
+            find_it
+                .call_fn_by_name("find", vec![slice, Value::U32(99)])
+                .unwrap(),
+            EvalOutcome::Return(Value::Option(None))
+        );
+
+        // 3. size_of, Atomic, run_main, StepLimitExceeded
+        let misc_src = r#"
+@repr(C)
+pub struct Regs {
+    a: Volatile<u8>,
+    b: [u8; 4],
+    c: Volatile<u8>,
+}
+pub const MAGIC: u64 = 77
+pub fn main() -> (usize, u64, u64) {
+    let v0: u64 = 10
+    let v1: u64 = 20
+    let d: u64 = 5
+    let at = Atomic.new(v0)
+    at.store(v1, Ordering.SeqCst)
+    let prev = at.fetch_add(d, Ordering.SeqCst)
+    return (size_of(Regs), prev + at.load(Ordering.SeqCst), MAGIC)
+}
+pub fn spin() {
+    while true {}
+}
+"#;
+        let mut misc_it = interp_with(
+            misc_src,
+            RuntimeConfig {
+                contract_mode: ContractMode::All,
+                max_steps: 200,
+                clock_now: 1000,
+            },
+        );
+        assert_eq!(
+            misc_it.run_main().unwrap(),
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::Usize(6),
+                Value::U64(45),
+                Value::U64(77),
+            ]))
+        );
+        assert_eq!(
+            misc_it.call_fn_by_name("spin", vec![]).unwrap_err().kind,
+            TrapKind::StepLimitExceeded
+        );
+
+        // 4. 02_view_lexer.faro
+        let lexer_src = fs::read_to_string(
+            repo_root()
+                .join("spec/examples/valid")
+                .join("02_view_lexer.faro"),
+        )
+        .unwrap();
+        let lexer_prog = compile_program("02_view_lexer.faro", &lexer_src);
+        let mut lexer_it = Interpreter::new(lexer_prog, RuntimeConfig::default());
+        let words = lexer_it
+            .call_fn_by_name(
+                "first_and_last",
+                vec![Value::Str("  alpha beta gamma ".into())],
+            )
+            .unwrap();
+        let mk_word = |w: &str| {
+            let mut fs = BTreeMap::new();
+            fs.insert("text".to_string(), Value::Str(w.to_string()));
+            Value::Option(Some(Box::new(Value::Struct {
+                type_name: "Word".into(),
+                fields: fs,
+            })))
+        };
+        assert_eq!(
+            words,
+            EvalOutcome::Return(Value::Tuple(vec![mk_word("alpha"), mk_word("gamma")]))
+        );
+
+        // 5. loop decreases violation check + g01_directed_weighted_graph.faro
+        let dec_src = r#"
+pub fn bad_decreases(n: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < n
+        decreases n - i
+    {
+        // forgot to increment i, so decreases stays equal and traps!
+    }
+    return i
+}
+"#;
+        let mut dec_it = interp(dec_src);
+        assert_eq!(
+            dec_it
+                .call_fn_by_name("bad_decreases", vec![Value::I64(3)])
+                .unwrap_err()
+                .kind,
+            TrapKind::ContractViolation
+        );
+
+        let g01_src = fs::read_to_string(
+            repo_root()
+                .join("bench/phase0a/references/faro")
+                .join("g01_directed_weighted_graph.faro"),
+        )
+        .unwrap();
+        let g01_prog = compile_program("g01_directed_weighted_graph.faro", &g01_src);
+        let mut g01_it = Interpreter::new(g01_prog, RuntimeConfig::default());
+        let wrapper_src = format!(
+            "{g01_src}\npub fn run_graph() -> (u64, bool) uses [Alloc] {{\n    let mut st: Store<GraphNode> = Store.new()\n    let n1 = add_node(inout st, 1)\n    let n2 = add_node(inout st, 2)\n    let ok = add_edge(inout st, n1, n2, 42)\n    let _ = ok\n    return (total_neighbor_weight(st, n1), has_outgoing(st, n1))\n}}\n"
+        );
+        let mut g01_wrap = interp(&wrapper_src);
+        assert_eq!(
+            g01_wrap.call_fn_by_name("run_graph", vec![]).unwrap(),
+            EvalOutcome::Return(Value::Tuple(vec![Value::U64(42), Value::Bool(true)]))
+        );
+        let _ = &mut g01_it;
+    }
+}

@@ -1,7 +1,10 @@
+pub mod builtins;
+pub mod interp;
 pub mod ir;
 pub mod lower;
 pub mod value;
 
+pub use interp::{Interpreter, RuntimeConfig, TestCaseResult, TestSuiteReport};
 pub use ir::{
     BasicBlock, BlockId, ContractKind, LocalId, MatchTestKind, MirArg, MirCallee, MirConst,
     MirConstInit, MirContractClause, MirFn, MirFnId, MirLocal, MirOldCapture, MirParam, MirProgram,
