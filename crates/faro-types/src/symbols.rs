@@ -28,6 +28,7 @@ pub struct SymbolTable {
     pub fns: HashMap<String, FnInfo>,
     pub private_fns: HashMap<(String, String), FnInfo>,
     pub methods: HashMap<(String, String), FnInfo>,
+    pub trait_impl_methods: HashMap<(String, String, String), FnInfo>,
     pub caps: HashMap<String, CapInfo>,
     pub traits: HashMap<String, TraitInfo>,
     pub type_aliases: HashMap<String, TypeAliasInfo>,
@@ -217,6 +218,7 @@ impl SymbolTable {
             fns: HashMap::new(),
             private_fns: HashMap::new(),
             methods: HashMap::new(),
+            trait_impl_methods: HashMap::new(),
             caps: HashMap::new(),
             traits: HashMap::new(),
             type_aliases: HashMap::new(),
@@ -759,6 +761,11 @@ impl SymbolTable {
                         .as_ref()
                         .map(|_| type_head_name(&self_ty).unwrap_or_else(|| self_ty.display()));
                     let impl_uses = imp.uses.iter().map(|p| p.segments.join(".")).collect();
+                    let trait_name = if imp.for_type.is_some() {
+                        Some(target_or_trait.clone())
+                    } else {
+                        None
+                    };
                     self.impls.push(ImplInfo {
                         module_id: module_id.to_string(),
                         target_or_trait,
@@ -794,6 +801,12 @@ impl SymbolTable {
                             diags,
                         );
                         if let Some(ref rname) = recv_name {
+                            if let Some(ref tname) = trait_name {
+                                self.trait_impl_methods.insert(
+                                    (tname.clone(), rname.clone(), minfo.name.clone()),
+                                    minfo.clone(),
+                                );
+                            }
                             self.methods
                                 .insert((rname.clone(), minfo.name.clone()), minfo);
                         }
@@ -1091,6 +1104,24 @@ impl SymbolTable {
     pub fn lookup_method(&self, receiver_type_name: &str, method: &str) -> Option<&FnInfo> {
         self.methods
             .get(&(receiver_type_name.to_string(), method.to_string()))
+    }
+
+    pub fn lookup_impl_method(
+        &self,
+        trait_or_cap: Option<&str>,
+        receiver_type_name: &str,
+        method: &str,
+    ) -> Option<&FnInfo> {
+        if let Some(tr) = trait_or_cap {
+            if let Some(info) = self.trait_impl_methods.get(&(
+                tr.to_string(),
+                receiver_type_name.to_string(),
+                method.to_string(),
+            )) {
+                return Some(info);
+            }
+        }
+        self.lookup_method(receiver_type_name, method)
     }
 
     pub fn lookup_cap_op(&self, cap_name: &str, op: &str) -> Option<&FnInfo> {

@@ -167,6 +167,10 @@ pub struct FnAudit {
     pub name: String,
     /// Owning type or inline module name for methods and `mod` functions, if any.
     pub owner: Option<String>,
+    /// Trait or capability name for `impl TraitOrCap for Type` methods, if any.
+    pub impl_trait: Option<String>,
+    /// Declared generic and capability parameters, if any.
+    pub generics: Vec<String>,
     /// Whether the function/method is declared `pub`.
     pub is_pub: bool,
     /// Parameter list including any `self` receiver.

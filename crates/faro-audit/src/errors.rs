@@ -3,7 +3,7 @@ use faro_syntax::ast::*;
 use faro_types::symbols::{type_head_name, FnInfo, SymbolTable};
 use faro_types::ty::{PrimTy, Ty};
 use faro_types::TypeCheckOutput;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet};
 
 /// Infer the exact set of error variants (or `<ErrType>.*` for opaque sources)
 /// reachable from each function, `impl` method, and inline `mod` function in the workspace.
@@ -15,6 +15,7 @@ pub fn infer_exact_errors(
         typed,
         targets: Vec::new(),
         lookup_to_canonical: HashMap::new(),
+        inherent_keys: HashSet::new(),
         inferred: HashMap::new(),
     };
 
@@ -118,13 +119,20 @@ impl ErrorScope {
 struct ErrorInferer<'a> {
     typed: &'a TypeCheckOutput,
     targets: Vec<FnTarget<'a>>,
-    lookup_to_canonical: HashMap<(String, String), (String, String)>,
+    lookup_to_canonical: HashMap<(String, String), Option<(String, String)>>,
+    inherent_keys: HashSet<(String, String)>,
     inferred: HashMap<(String, String), BTreeSet<String>>,
 }
 
 impl<'a> ErrorInferer<'a> {
     fn symbols(&self) -> &'a SymbolTable {
         &self.typed.symbols
+    }
+
+    fn lookup_canonical(&self, module_id: &str, key: &str) -> Option<(String, String)> {
+        self.lookup_to_canonical
+            .get(&(module_id.to_string(), key.to_string()))
+            .and_then(Clone::clone)
     }
 
     fn span_key(span: &Span) -> (String, usize, usize) {
@@ -178,7 +186,7 @@ impl<'a> ErrorInferer<'a> {
                     let canonical = (file_module_id.to_string(), fn_key);
                     self.lookup_to_canonical.insert(
                         (lookup_module_id.clone(), f.sig.name.clone()),
-                        canonical.clone(),
+                        Some(canonical.clone()),
                     );
                     self.inferred.entry(canonical.clone()).or_default();
                     self.targets.push(FnTarget {
@@ -188,6 +196,10 @@ impl<'a> ErrorInferer<'a> {
                     });
                 }
                 ItemKind::Impl(imp) => {
+                    let trait_name = imp.for_type.as_ref().map(|_| match &imp.target_or_trait {
+                        TypeExpr::Named { path, .. } => path.segments.join("."),
+                        _ => String::new(),
+                    });
                     let for_name = imp.for_type.as_ref().and_then(|t| match t {
                         TypeExpr::Named { path, .. } => Some(path.segments.join(".")),
                         _ => None,
@@ -197,14 +209,32 @@ impl<'a> ErrorInferer<'a> {
                         _ => String::new(),
                     });
                     for m in &imp.methods {
-                        let raw_key = format!("{recv_name}.{}", m.func.sig.name);
+                        let method_key = format!("{recv_name}.{}", m.func.sig.name);
+                        let canonical_raw = match &trait_name {
+                            Some(tr) => format!("{tr} for {method_key}"),
+                            None => method_key.clone(),
+                        };
                         let fn_key = match mod_prefix {
-                            Some(prefix) => format!("{prefix}::{raw_key}"),
-                            None => raw_key.clone(),
+                            Some(prefix) => format!("{prefix}::{canonical_raw}"),
+                            None => canonical_raw,
                         };
                         let canonical = (file_module_id.to_string(), fn_key);
-                        self.lookup_to_canonical
-                            .insert((lookup_module_id.clone(), raw_key), canonical.clone());
+                        let ukey = (lookup_module_id.clone(), method_key);
+                        if trait_name.is_none() {
+                            self.inherent_keys.insert(ukey.clone());
+                            self.lookup_to_canonical
+                                .insert(ukey, Some(canonical.clone()));
+                        } else if !self.inherent_keys.contains(&ukey) {
+                            match self.lookup_to_canonical.entry(ukey) {
+                                Entry::Vacant(e) => {
+                                    e.insert(Some(canonical.clone()));
+                                }
+                                Entry::Occupied(mut e) => {
+                                    // Ambiguous across multiple trait/cap impls on the same type.
+                                    e.insert(None);
+                                }
+                            }
+                        }
                         self.inferred.entry(canonical.clone()).or_default();
                         self.targets.push(FnTarget {
                             canonical_key: canonical,
@@ -279,7 +309,9 @@ impl<'a> ErrorInferer<'a> {
         match &stmt.kind {
             StmtKind::Let { pattern, value, .. } => {
                 self.walk_expr(lookup_module_id, value, scopes, out);
-                let val_errs = self.expr_value_errors(lookup_module_id, value, scopes);
+                let val_errs = self
+                    .expr_value_errors(lookup_module_id, value, scopes)
+                    .or_else(|| self.non_result_wildcard_enum_errors(value));
                 match &pattern.kind {
                     PatternKind::Ident(name) => scopes.insert(name, val_errs),
                     _ => scopes.bind_non_error_pattern(pattern),
@@ -318,7 +350,10 @@ impl<'a> ErrorInferer<'a> {
                 self.walk_expr(lookup_module_id, target, scopes, out);
                 self.walk_expr(lookup_module_id, value, scopes, out);
                 if let ExprKind::Ident(name) = &Self::unwrap_parens(target).kind {
-                    if let Some(errs) = self.expr_value_errors(lookup_module_id, value, scopes) {
+                    if let Some(errs) = self
+                        .expr_value_errors(lookup_module_id, value, scopes)
+                        .or_else(|| self.non_result_wildcard_enum_errors(value))
+                    {
                         scopes.merge_assign(name, errs);
                     }
                 }
@@ -570,6 +605,26 @@ impl<'a> ErrorInferer<'a> {
         }
     }
 
+    fn non_result_wildcard_enum_errors(&self, expr: &Expr) -> Option<BTreeSet<String>> {
+        let unwrapped = Self::unwrap_parens(expr);
+        if self.expr_errors(&expr.span).is_some() || self.expr_errors(&unwrapped.span).is_some() {
+            return None;
+        }
+        self.wildcard_enum_ty_errors(&expr.span)
+            .or_else(|| self.wildcard_enum_ty_errors(&unwrapped.span))
+    }
+
+    fn block_tail_wildcard_enum_errors(&self, block: &Block) -> Option<BTreeSet<String>> {
+        let Some(Stmt {
+            kind: StmtKind::Expr(tail),
+            ..
+        }) = block.stmts.last()
+        else {
+            return None;
+        };
+        self.non_result_wildcard_enum_errors(tail)
+    }
+
     fn fail_value_errors(
         &self,
         lookup_module_id: &str,
@@ -637,10 +692,26 @@ impl<'a> ErrorInferer<'a> {
                 else_branch,
                 ..
             } => {
-                let then_errs = self.block_value_errors(lookup_module_id, then_block, scopes);
-                let else_errs = else_branch
-                    .as_ref()
-                    .and_then(|eb| self.expr_value_errors(lookup_module_id, eb, scopes));
+                let is_non_result = self.expr_errors(&expr.span).is_none();
+                let then_errs = self
+                    .block_value_errors(lookup_module_id, then_block, scopes)
+                    .or_else(|| {
+                        if is_non_result {
+                            self.block_tail_wildcard_enum_errors(then_block)
+                        } else {
+                            None
+                        }
+                    });
+                let else_errs = else_branch.as_ref().and_then(|eb| {
+                    self.expr_value_errors(lookup_module_id, eb, scopes)
+                        .or_else(|| {
+                            if is_non_result {
+                                self.non_result_wildcard_enum_errors(eb)
+                            } else {
+                                None
+                            }
+                        })
+                });
                 match (then_errs, else_errs) {
                     (Some(mut a), Some(b)) => {
                         a.extend(b);
@@ -652,10 +723,18 @@ impl<'a> ErrorInferer<'a> {
             }
             ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => self
                 .block_value_errors(lookup_module_id, b, scopes)
+                .or_else(|| {
+                    if self.expr_errors(&expr.span).is_none() {
+                        self.non_result_wildcard_enum_errors(expr)
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| self.wildcard_expr_errors(&expr.span)),
             ExprKind::Match { scrutinee, arms } => {
                 let scrut_errs = self.scrutinee_errors(lookup_module_id, scrutinee, scopes);
                 let is_result = self.is_result_scrutinee(scrutinee);
+                let is_non_result = self.expr_errors(&expr.span).is_none();
                 let mut handled_variants = BTreeSet::new();
                 let mut temp_scopes = scopes.clone();
                 let mut merged: Option<BTreeSet<String>> = None;
@@ -670,8 +749,15 @@ impl<'a> ErrorInferer<'a> {
                         &mut temp_scopes,
                     );
                     if let ArmBody::Expr(e) = &arm.body {
-                        if let Some(errs) =
-                            self.expr_value_errors(lookup_module_id, e, &temp_scopes)
+                        if let Some(errs) = self
+                            .expr_value_errors(lookup_module_id, e, &temp_scopes)
+                            .or_else(|| {
+                                if is_non_result {
+                                    self.non_result_wildcard_enum_errors(e)
+                                } else {
+                                    None
+                                }
+                            })
                         {
                             merged.get_or_insert_with(BTreeSet::new).extend(errs);
                         }
@@ -700,10 +786,22 @@ impl<'a> ErrorInferer<'a> {
             let is_last = i + 1 == len;
             match &stmt.kind {
                 StmtKind::Let { pattern, value, .. } => {
-                    let val_errs = self.expr_value_errors(lookup_module_id, value, &temp_scopes);
+                    let val_errs = self
+                        .expr_value_errors(lookup_module_id, value, &temp_scopes)
+                        .or_else(|| self.non_result_wildcard_enum_errors(value));
                     match &pattern.kind {
                         PatternKind::Ident(name) => temp_scopes.insert(name, val_errs),
                         _ => temp_scopes.bind_non_error_pattern(pattern),
+                    }
+                }
+                StmtKind::Assign { target, value } => {
+                    if let ExprKind::Ident(name) = &Self::unwrap_parens(target).kind {
+                        if let Some(errs) = self
+                            .expr_value_errors(lookup_module_id, value, &temp_scopes)
+                            .or_else(|| self.non_result_wildcard_enum_errors(value))
+                        {
+                            temp_scopes.merge_assign(name, errs);
+                        }
                     }
                 }
                 StmtKind::Expr(e) if is_last => {
@@ -733,10 +831,7 @@ impl<'a> ErrorInferer<'a> {
                         .mod_fns
                         .get(&(mod_name.to_string(), name.clone()))
                     {
-                        let canonical = self
-                            .lookup_to_canonical
-                            .get(&(mf.module_id.clone(), mf.name.clone()))
-                            .cloned();
+                        let canonical = self.lookup_canonical(&mf.module_id, &mf.name);
                         return Some(ResolvedCallee::Fn {
                             info: mf,
                             canonical,
@@ -748,20 +843,14 @@ impl<'a> ErrorInferer<'a> {
                     .private_fns
                     .get(&(lookup_module_id.to_string(), name.clone()))
                 {
-                    let canonical = self
-                        .lookup_to_canonical
-                        .get(&(pf.module_id.clone(), pf.name.clone()))
-                        .cloned();
+                    let canonical = self.lookup_canonical(&pf.module_id, &pf.name);
                     return Some(ResolvedCallee::Fn {
                         info: pf,
                         canonical,
                     });
                 }
                 self.symbols().fns.get(name).map(|f| {
-                    let canonical = self
-                        .lookup_to_canonical
-                        .get(&(f.module_id.clone(), f.name.clone()))
-                        .cloned();
+                    let canonical = self.lookup_canonical(&f.module_id, &f.name);
                     ResolvedCallee::Fn { info: f, canonical }
                 })
             }
@@ -782,10 +871,7 @@ impl<'a> ErrorInferer<'a> {
                         }
                         if let Some(mf) = self.symbols().mod_fns.get(&(head.clone(), field.clone()))
                         {
-                            let canonical = self
-                                .lookup_to_canonical
-                                .get(&(mf.module_id.clone(), mf.name.clone()))
-                                .cloned();
+                            let canonical = self.lookup_canonical(&mf.module_id, &mf.name);
                             return Some(ResolvedCallee::Fn {
                                 info: mf,
                                 canonical,
@@ -796,10 +882,8 @@ impl<'a> ErrorInferer<'a> {
                             || PrimTy::from_name(head).is_some()
                         {
                             if let Some(m) = self.symbols().lookup_method(head, field) {
-                                let canonical = self
-                                    .lookup_to_canonical
-                                    .get(&(m.module_id.clone(), format!("{head}.{field}")))
-                                    .cloned();
+                                let canonical =
+                                    self.lookup_canonical(&m.module_id, &format!("{head}.{field}"));
                                 return Some(ResolvedCallee::Fn { info: m, canonical });
                             }
                         }
@@ -822,10 +906,7 @@ impl<'a> ErrorInferer<'a> {
                     other => type_head_name(other),
                 }?;
                 self.symbols().lookup_method(&head, field).map(|m| {
-                    let canonical = self
-                        .lookup_to_canonical
-                        .get(&(m.module_id.clone(), format!("{head}.{field}")))
-                        .cloned();
+                    let canonical = self.lookup_canonical(&m.module_id, &format!("{head}.{field}"));
                     ResolvedCallee::Fn { info: m, canonical }
                 })
             }
@@ -1379,7 +1460,7 @@ pub fn via_capability() -> () ! IoErr uses [Storage] {
 "#;
         let inferred = infer_from_source(src);
         assert_eq!(
-            inferred.get(&("test.faro".into(), "DiskStore.write".into())),
+            inferred.get(&("test.faro".into(), "Storage for DiskStore.write".into())),
             Some(&set(&["IoErr.DiskFull"]))
         );
         assert_eq!(
@@ -1390,5 +1471,175 @@ pub fn via_capability() -> () ! IoErr uses [Storage] {
             inferred.get(&("test.faro".into(), "via_capability".into())),
             Some(&set(&["IoErr.*"]))
         );
+    }
+
+    #[test]
+    fn disambiguates_inferred_errors_across_multiple_cap_impls_on_same_type() {
+        let src = r#"
+pub enum ErrA {
+    One,
+    UnusedA,
+}
+
+pub enum ErrB {
+    Two,
+    UnusedB,
+}
+
+pub cap CapA {
+    fn op(self) -> u64 ! ErrA
+}
+
+pub cap CapB {
+    fn op(self) -> u64 ! ErrB
+}
+
+pub cap CapC {
+    fn op(self) -> u64
+}
+
+pub struct MultiImpl {}
+
+impl CapA for MultiImpl {
+    fn op(self) -> u64 ! ErrA {
+        fail ErrA.One
+    }
+}
+
+impl CapB for MultiImpl {
+    fn op(self) -> u64 ! ErrB {
+        fail ErrB.Two
+    }
+}
+
+impl CapC for MultiImpl {
+    fn op(self) -> u64 {
+        return 42
+    }
+}
+"#;
+        let inferred = infer_from_source(src);
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "CapA for MultiImpl.op".into())),
+            Some(&set(&["ErrA.One"]))
+        );
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "CapB for MultiImpl.op".into())),
+            Some(&set(&["ErrB.Two"]))
+        );
+        assert_eq!(
+            inferred.get(&("test.faro".into(), "CapC for MultiImpl.op".into())),
+            Some(&set(&[]))
+        );
+    }
+
+    #[test]
+    fn preserves_enum_wildcard_when_untracked_values_mix_in_if_match_and_assign() {
+        let src = r#"
+pub enum DbErr {
+    NotFound,
+    Timeout,
+    Denied,
+}
+
+fn make_err() -> DbErr {
+    return DbErr.Timeout
+}
+
+pub fn if_mix_make_err(cond: bool) -> u64 ! DbErr {
+    let e = if cond {
+        DbErr.NotFound
+    } else {
+        make_err()
+    }
+    fail e
+}
+
+pub fn if_mix_param_err(cond: bool, param_err: DbErr) -> u64 ! DbErr {
+    let e = if cond {
+        param_err
+    } else {
+        DbErr.NotFound
+    }
+    fail e
+}
+
+pub fn if_diverging_else_keeps_exact_variant(cond: bool) -> u64 ! DbErr {
+    let e = if cond {
+        DbErr.NotFound
+    } else {
+        return 0
+    }
+    fail e
+}
+
+pub fn match_mix_untracked(flag: bool, param_err: DbErr) -> u64 ! DbErr {
+    let e = match flag {
+        true => DbErr.NotFound,
+        false => make_err(),
+    }
+    let e2 = match flag {
+        true => param_err,
+        false => DbErr.NotFound,
+    }
+    if flag {
+        fail e
+    }
+    fail e2
+}
+
+pub fn assign_mix_untracked(param_err: DbErr) -> u64 ! DbErr {
+    let mut e = DbErr.NotFound
+    e = make_err()
+    if true {
+        fail e
+    }
+    let mut e2 = param_err
+    e2 = DbErr.NotFound
+    fail e2
+}
+
+pub fn block_tail_assign_mix_untracked() -> u64 ! DbErr {
+    let e = {
+        let mut x = DbErr.NotFound
+        x = make_err()
+        x
+    }
+    fail e
+}
+"#;
+        let inferred = infer_from_source(src);
+        let if_make = inferred
+            .get(&("test.faro".into(), "if_mix_make_err".into()))
+            .expect("if_mix_make_err");
+        assert!(if_make.contains("DbErr.*"), "{if_make:?}");
+
+        let if_param = inferred
+            .get(&("test.faro".into(), "if_mix_param_err".into()))
+            .expect("if_mix_param_err");
+        assert!(if_param.contains("DbErr.*"), "{if_param:?}");
+
+        assert_eq!(
+            inferred.get(&(
+                "test.faro".into(),
+                "if_diverging_else_keeps_exact_variant".into()
+            )),
+            Some(&set(&["DbErr.NotFound"]))
+        );
+
+        let match_mix = inferred
+            .get(&("test.faro".into(), "match_mix_untracked".into()))
+            .expect("match_mix_untracked");
+        assert!(match_mix.contains("DbErr.*"), "{match_mix:?}");
+
+        let assign_mix = inferred
+            .get(&("test.faro".into(), "assign_mix_untracked".into()))
+            .expect("assign_mix_untracked");
+        assert!(assign_mix.contains("DbErr.*"), "{assign_mix:?}");
+
+        let block_assign = inferred
+            .get(&("test.faro".into(), "block_tail_assign_mix_untracked".into()))
+            .expect("block_tail_assign_mix_untracked");
+        assert!(block_assign.contains("DbErr.*"), "{block_assign:?}");
     }
 }

@@ -534,6 +534,7 @@ pub fn validate_type_definitions(
         .values()
         .chain(symbols.private_fns.values())
         .chain(symbols.methods.values())
+        .chain(symbols.trait_impl_methods.values())
         .chain(symbols.mod_fns.values())
     {
         if finfo.module_id == "<prelude>" || finfo.module_id.starts_with("<prelude>::") {

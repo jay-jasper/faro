@@ -1210,10 +1210,16 @@ impl<'a> CapAnalyzer<'a> {
                         TypeExpr::Named { path, .. } => path.segments.join("."),
                         _ => String::new(),
                     });
+                    let trait_name = imp.for_type.as_ref().map(|_| match &imp.target_or_trait {
+                        TypeExpr::Named { path, .. } => path.segments.join("."),
+                        _ => String::new(),
+                    });
                     for m in &imp.methods {
-                        let Some(minfo) =
-                            self.symbols().lookup_method(&recv_name, &m.func.sig.name)
-                        else {
+                        let Some(minfo) = self.symbols().lookup_impl_method(
+                            trait_name.as_deref(),
+                            &recv_name,
+                            &m.func.sig.name,
+                        ) else {
                             continue;
                         };
                         let key_name = format!("{recv_name}.{}", m.func.sig.name);

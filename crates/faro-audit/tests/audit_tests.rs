@@ -763,3 +763,117 @@ impl Range {
         Some(false)
     );
 }
+
+#[test]
+fn audits_generic_cap_polymorphic_fn_and_disambiguated_impl_traits_text_and_json() {
+    let src = r#"pub enum ErrA { One, ExtraA }
+pub enum ErrB { Two, ExtraB }
+
+pub cap CapA {
+    fn op(self) -> u64 ! ErrA uses [Async]
+}
+
+pub cap CapB {
+    fn op(self) -> u64 ! ErrB
+}
+
+pub struct MultiImpl {}
+
+impl CapA for MultiImpl uses [Net] {
+    fn op(self) -> u64 ! ErrA uses [Async] {
+        fail ErrA.One
+    }
+}
+
+impl CapB for MultiImpl {
+    fn op(self) -> u64 ! ErrB {
+        fail ErrB.Two
+    }
+}
+
+pub fn map<T, U, cap C>(xs: Slice<T>, f: fn(T) -> U uses [C]) -> Vec<U> uses [Alloc, C] {
+    let mut out: Vec<U> = Vec.new()
+    for x in xs {
+        out.push(f(x))
+    }
+    return out
+}
+
+pub fn run_a(m: MultiImpl) -> u64 ! ErrA uses [Async, Net] {
+    with { CapA: m } {
+        return CapA.op().await?
+    }
+}
+"#;
+    let report = audit_single_source("poly.faro", src);
+    assert!(report.ok, "diagnostics: {:?}", report.diagnostics);
+
+    let text = report.to_text(false);
+    assert!(
+        text.contains("pub fn map<T, U, cap C>(xs: Slice<T>, f: fn(T) -> U uses [C]) -> Vec<U>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("pub fn MultiImpl.op(self) -> u64 ! ErrA   [impl CapA]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("pub fn MultiImpl.op(self) -> u64 ! ErrB   [impl CapB]"),
+        "{text}"
+    );
+    assert!(text.contains("digested: [Net]"), "{text}");
+
+    let raw_json = report.to_json();
+    assert!(
+        raw_json.contains(r#""generics":["T","U","cap C"]"#),
+        "{raw_json}"
+    );
+    let json = assert_valid_json_and_deterministic(&report);
+    let m0 = &json.get("modules").and_then(JsonVal::as_array).unwrap()[0];
+    let pub_fns = m0.get("pub_fns").and_then(JsonVal::as_array).unwrap();
+
+    let op_a = pub_fns
+        .iter()
+        .find(|f| {
+            f.get("name").and_then(JsonVal::as_str) == Some("op")
+                && f.get("impl_trait").and_then(JsonVal::as_str) == Some("CapA")
+        })
+        .expect("CapA impl op in JSON");
+    let errs_a: Vec<&str> = op_a
+        .get("inferred_errors")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(errs_a, vec!["ErrA.One"]);
+
+    let op_b = pub_fns
+        .iter()
+        .find(|f| {
+            f.get("name").and_then(JsonVal::as_str) == Some("op")
+                && f.get("impl_trait").and_then(JsonVal::as_str) == Some("CapB")
+        })
+        .expect("CapB impl op in JSON");
+    let errs_b: Vec<&str> = op_b
+        .get("inferred_errors")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(errs_b, vec!["ErrB.Two"]);
+
+    let map_fn = pub_fns
+        .iter()
+        .find(|f| f.get("name").and_then(JsonVal::as_str) == Some("map"))
+        .expect("map in JSON");
+    let generics: Vec<&str> = map_fn
+        .get("generics")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(generics, vec!["T", "U", "cap C"]);
+}

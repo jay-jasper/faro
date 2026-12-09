@@ -634,12 +634,16 @@ impl<'a> ViewChecker<'a> {
                             TypeExpr::Named { path, .. } => path.segments.join("."),
                             _ => String::new(),
                         });
+                    let trait_name = imp.for_type.as_ref().map(|_| match &imp.target_or_trait {
+                        TypeExpr::Named { path, .. } => path.segments.join("."),
+                        _ => String::new(),
+                    });
                     for m in &imp.methods {
-                        if let Some(minfo) = self
-                            .typed
-                            .symbols
-                            .lookup_method(&recv_name, &m.func.sig.name)
-                        {
+                        if let Some(minfo) = self.typed.symbols.lookup_impl_method(
+                            trait_name.as_deref(),
+                            &recv_name,
+                            &m.func.sig.name,
+                        ) {
                             self.check_fn(module_id, &m.func, minfo);
                         }
                     }

@@ -35,7 +35,7 @@ pub fn extract_audit(checked: &CheckedWorkspace, elapsed_ms: u64) -> AuditReport
         .map(|sf| (sf.name.as_str(), sf.content.as_str()))
         .collect();
     let exact_errors = infer_exact_errors(&checked.parsed, typed);
-    let cap_impl_index = build_cap_impl_digested_index(checked, typed);
+    let cap_impl_index = build_cap_impl_digested_index(typed);
     let custom_discard_spans = build_custom_discard_spans(checked);
 
     let ctx = ExtractCtx {
@@ -171,6 +171,8 @@ impl<'a> ExtractCtx<'a> {
                             &f.sig.name,
                             &fn_key,
                             mod_prefix.map(str::to_string),
+                            None,
+                            &[],
                             true,
                             &[],
                             &item.attrs,
@@ -207,11 +209,20 @@ impl<'a> ExtractCtx<'a> {
                     let recv_name = impl_receiver_name(imp);
                     let impl_uses: Vec<String> =
                         imp.uses.iter().map(|p| p.segments.join(".")).collect();
-                    let is_trait_or_cap_impl = imp.for_type.is_some();
+                    let impl_trait = imp
+                        .for_type
+                        .as_ref()
+                        .map(|_| type_expr_head_name(&imp.target_or_trait));
+                    let is_trait_or_cap_impl = impl_trait.is_some();
 
                     for m in &imp.methods {
                         let raw_key = format!("{recv_name}.{}", m.func.sig.name);
                         let fn_key = qualified_name(mod_prefix, &raw_key);
+                        let error_raw_key = match &impl_trait {
+                            Some(tr) => format!("{tr} for {raw_key}"),
+                            None => raw_key.clone(),
+                        };
+                        let error_fn_key = qualified_name(mod_prefix, &error_raw_key);
                         let has_unsafe = block_has_unsafe(&m.func.body);
                         let mut locals = LocalScopes::from_fn_params(&m.func.sig.params);
                         let scope = ScanScope {
@@ -231,8 +242,10 @@ impl<'a> ExtractCtx<'a> {
                                 file_module_id,
                                 &cap_module_id,
                                 &raw_key,
-                                &fn_key,
+                                &error_fn_key,
                                 Some(recv_name.clone()),
+                                impl_trait.clone(),
+                                &imp.generics,
                                 m.is_pub || is_trait_or_cap_impl,
                                 &impl_uses,
                                 &m.attrs,
@@ -333,7 +346,7 @@ impl<'a> ExtractCtx<'a> {
             doc: extract_doc_comment(self.sources, &item.span, &item.attrs),
             kind,
             name: qualified_name(mod_prefix, &s.name),
-            generics: extract_generic_names(&s.generics),
+            generics: format_generics(self.sources, &s.generics),
             value_form: props.form,
             sendable: props.sendable,
             fields,
@@ -363,7 +376,7 @@ impl<'a> ExtractCtx<'a> {
             doc: extract_doc_comment(self.sources, &item.span, &item.attrs),
             kind: TypeKind::Enum,
             name: qualified_name(mod_prefix, &e.name),
-            generics: extract_generic_names(&e.generics),
+            generics: format_generics(self.sources, &e.generics),
             value_form: props.form,
             sendable: props.sendable,
             fields: Vec::new(),
@@ -395,7 +408,7 @@ impl<'a> ExtractCtx<'a> {
             doc: extract_doc_comment(self.sources, &item.span, &item.attrs),
             kind: TypeKind::TypeAlias,
             name: qualified_name(mod_prefix, &ta.name),
-            generics: extract_generic_names(&ta.generics),
+            generics: format_generics(self.sources, &ta.generics),
             value_form: props.form,
             sendable: props.sendable,
             fields: Vec::new(),
@@ -414,6 +427,8 @@ impl<'a> ExtractCtx<'a> {
         cap_fn_key: &str,
         error_fn_key: &str,
         owner: Option<String>,
+        impl_trait: Option<String>,
+        impl_generics: &[GenericParam],
         is_pub: bool,
         impl_uses: &[String],
         attrs: &[Attr],
@@ -508,6 +523,8 @@ impl<'a> ExtractCtx<'a> {
             doc: extract_doc_comment(self.sources, span, attrs),
             name: f.sig.name.clone(),
             owner,
+            impl_trait,
+            generics: format_fn_generics(self.sources, impl_generics, &f.sig.generics),
             is_pub,
             params,
             ret_ty,
@@ -929,7 +946,6 @@ impl LocalScopes {
 }
 
 fn build_cap_impl_digested_index(
-    checked: &CheckedWorkspace,
     typed: &TypeCheckOutput,
 ) -> HashMap<(String, String), BTreeSet<String>> {
     let mut index: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
@@ -945,49 +961,7 @@ fn build_cap_impl_digested_index(
         }
     }
 
-    for (_, file) in &checked.parsed {
-        collect_impl_method_caps_in_items(&file.items, typed, &mut index);
-    }
-
     index
-}
-
-fn collect_impl_method_caps_in_items(
-    items: &[Item],
-    typed: &TypeCheckOutput,
-    index: &mut HashMap<(String, String), BTreeSet<String>>,
-) {
-    for item in items {
-        match &item.kind {
-            ItemKind::Impl(imp) => {
-                if let Some(ref for_ty) = imp.for_type {
-                    let cap_name = type_expr_head_name(&imp.target_or_trait);
-                    let impl_ty_name = type_expr_head_name(for_ty);
-                    let entry = index.entry((cap_name.clone(), impl_ty_name)).or_default();
-                    let impl_uses: Vec<String> =
-                        imp.uses.iter().map(|p| p.segments.join(".")).collect();
-                    entry.extend(expand_cap_names(&typed.symbols, &impl_uses));
-                    for m in &imp.methods {
-                        let m_uses: Vec<String> = m
-                            .func
-                            .sig
-                            .uses
-                            .iter()
-                            .map(|p| p.segments.join("."))
-                            .collect();
-                        entry.extend(expand_cap_names(&typed.symbols, &m_uses));
-                    }
-                    entry.remove(&cap_name);
-                }
-            }
-            ItemKind::Mod(m) => {
-                if let Some(sub_items) = &m.items {
-                    collect_impl_method_caps_in_items(sub_items, typed, index);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 fn build_custom_discard_spans(checked: &CheckedWorkspace) -> HashMap<String, Span> {
@@ -1123,14 +1097,60 @@ fn qualified_name(mod_prefix: Option<&str>, name: &str) -> String {
     }
 }
 
-fn extract_generic_names(generics: &[GenericParam]) -> Vec<String> {
+fn format_generics(sources: &HashMap<&str, &str>, generics: &[GenericParam]) -> Vec<String> {
     generics
         .iter()
-        .map(|g| match g {
-            GenericParam::Type { name, .. } => name.clone(),
-            GenericParam::Cap { name, .. } => format!("cap {name}"),
-        })
+        .map(|g| format_generic_param(sources, g))
         .collect()
+}
+
+fn format_fn_generics(
+    sources: &HashMap<&str, &str>,
+    impl_generics: &[GenericParam],
+    fn_generics: &[GenericParam],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for g in impl_generics.iter().chain(fn_generics.iter()) {
+        let raw_name = match g {
+            GenericParam::Type { name, .. } | GenericParam::Cap { name, .. } => name.as_str(),
+        };
+        if seen.insert(raw_name) {
+            out.push(format_generic_param(sources, g));
+        }
+    }
+    out
+}
+
+fn format_generic_param(sources: &HashMap<&str, &str>, param: &GenericParam) -> String {
+    match param {
+        GenericParam::Type { name, bounds, .. } => {
+            if bounds.is_empty() {
+                name.clone()
+            } else {
+                let bs: Vec<String> = bounds
+                    .iter()
+                    .map(|b| format_type_bound(sources, b))
+                    .collect();
+                format!("{name}: {}", bs.join(" + "))
+            }
+        }
+        GenericParam::Cap { name, .. } => format!("cap {name}"),
+    }
+}
+
+fn format_type_bound(sources: &HashMap<&str, &str>, bound: &TypeBound) -> String {
+    let name = bound.path.segments.join(".");
+    if bound.args.is_empty() {
+        name
+    } else {
+        let rendered: Vec<String> = bound
+            .args
+            .iter()
+            .map(|a| format_type_expr(sources, a))
+            .collect();
+        format!("{name}<{}>", rendered.join(", "))
+    }
 }
 
 fn extract_type_param_names(generics: &[GenericParam]) -> Vec<String> {
@@ -2030,5 +2050,126 @@ pub fn paren_extern(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32 uses [Ffi] {
             Some("paren_extern")
         );
         assert_eq!(extern_calls[0].detail, "memcmp");
+    }
+
+    #[test]
+    fn with_digested_caps_excludes_structural_method_level_caps() {
+        let src = r#"pub cap Db {
+    fn find_user(self, id: u64) -> u64 uses [Alloc, Async]
+}
+
+pub struct PgPool {}
+
+impl Db for PgPool uses [Net] {
+    fn find_user(self, id: u64) -> u64 uses [Alloc, Async] {
+        let _v: Vec<u64> = Vec.new()
+        return id
+    }
+}
+
+pub fn run(pg: PgPool) -> u64 uses [Alloc, Async, Net] {
+    with { Db: pg } {
+        return Db.find_user(1).await
+    }
+}
+"#;
+        let report = audit_from_sources(&[("digested.faro", src)]);
+        let m = &report.modules[0];
+
+        assert_eq!(m.cap_bindings.len(), 1);
+        assert_eq!(m.cap_bindings[0].cap_name, "Db");
+        assert_eq!(m.cap_bindings[0].impl_ty, "PgPool");
+        assert_eq!(m.cap_bindings[0].digested_caps, set(&["Net"]));
+    }
+
+    #[test]
+    fn extracts_disambiguated_impl_trait_errors_and_fn_generics() {
+        let src = r#"pub enum ErrA { One, UnusedA }
+pub enum ErrB { Two, UnusedB }
+
+pub cap CapA {
+    fn op(self) -> u64 ! ErrA
+}
+
+pub cap CapB {
+    fn op(self) -> u64 ! ErrB
+}
+
+pub struct MultiImpl {}
+
+impl CapA for MultiImpl {
+    fn op(self) -> u64 ! ErrA {
+        fail ErrA.One
+    }
+}
+
+impl CapB for MultiImpl {
+    fn op(self) -> u64 ! ErrB {
+        fail ErrB.Two
+    }
+}
+
+pub trait BoundA {}
+pub trait BoundB {}
+
+pub struct Boxed<T> {
+    pub val: T,
+}
+
+impl<T> Boxed<T> {
+    pub fn get_or<U>(take self, _other: U) -> T {
+        return self.val
+    }
+}
+
+pub fn bounded<T: BoundA + BoundB>(take x: T) -> T {
+    return x
+}
+
+pub fn map<T, U, cap C>(xs: Slice<T>, f: fn(T) -> U uses [C]) -> Vec<U> uses [Alloc, C] {
+    let mut out: Vec<U> = Vec.new()
+    for x in xs {
+        out.push(f(x))
+    }
+    return out
+}
+"#;
+        let report = audit_from_sources(&[("generics_impls.faro", src)]);
+        let m = &report.modules[0];
+
+        let op_a = m
+            .pub_fns
+            .iter()
+            .find(|f| f.name == "op" && f.impl_trait.as_deref() == Some("CapA"))
+            .expect("CapA for MultiImpl.op");
+        assert_eq!(op_a.owner.as_deref(), Some("MultiImpl"));
+        assert_eq!(op_a.inferred_errors, set(&["ErrA.One"]));
+
+        let op_b = m
+            .pub_fns
+            .iter()
+            .find(|f| f.name == "op" && f.impl_trait.as_deref() == Some("CapB"))
+            .expect("CapB for MultiImpl.op");
+        assert_eq!(op_b.owner.as_deref(), Some("MultiImpl"));
+        assert_eq!(op_b.inferred_errors, set(&["ErrB.Two"]));
+
+        let get_or = m
+            .pub_fns
+            .iter()
+            .find(|f| f.name == "get_or")
+            .expect("Boxed.get_or");
+        assert_eq!(get_or.owner.as_deref(), Some("Boxed"));
+        assert_eq!(get_or.impl_trait, None);
+        assert_eq!(get_or.generics, vec!["T", "U"]);
+
+        let bounded = m
+            .pub_fns
+            .iter()
+            .find(|f| f.name == "bounded")
+            .expect("bounded");
+        assert_eq!(bounded.generics, vec!["T: BoundA + BoundB"]);
+
+        let map_fn = m.pub_fns.iter().find(|f| f.name == "map").expect("map");
+        assert_eq!(map_fn.generics, vec!["T", "U", "cap C"]);
     }
 }

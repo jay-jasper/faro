@@ -258,15 +258,24 @@ fn render_pub_fn_text(out: &mut String, func: &FnAudit) {
     render_doc_lines(out, func.doc.as_deref());
     let vis = if func.is_pub { "pub fn " } else { "fn " };
     let full_name = format_fn_name(func.owner.as_deref(), &func.name);
+    let generics = if func.generics.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", func.generics.join(", "))
+    };
     let params: Vec<String> = func.params.iter().map(format_param).collect();
     let err_suffix = if func.declared_errors.is_empty() {
         String::new()
     } else {
         format!(" ! {}", join_set(&func.declared_errors, " | "))
     };
+    let trait_suffix = match &func.impl_trait {
+        Some(tr) => format!("   [impl {tr}]"),
+        None => String::new(),
+    };
     let _ = writeln!(
         out,
-        "{vis}{full_name}({}) -> {}{err_suffix}",
+        "{vis}{full_name}{generics}({}) -> {}{err_suffix}{trait_suffix}",
         params.join(", "),
         func.ret_ty
     );
@@ -519,7 +528,11 @@ fn write_pub_fn_json(out: &mut String, func: &FnAudit) {
     write_opt_str(out, func.doc.as_deref());
     let _ = write!(out, r#","name":{},"owner":"#, escape_json_str(&func.name));
     write_opt_str(out, func.owner.as_deref());
-    let _ = write!(out, r#","is_pub":{},"params":["#, bool_str(func.is_pub));
+    out.push_str(r#","impl_trait":"#);
+    write_opt_str(out, func.impl_trait.as_deref());
+    out.push_str(r#","generics":["#);
+    write_str_iter(out, func.generics.iter().map(String::as_str));
+    let _ = write!(out, r#"],"is_pub":{},"params":["#, bool_str(func.is_pub));
     write_json_array(out, &func.params, write_param_json);
     let _ = write!(
         out,
@@ -743,6 +756,8 @@ mod tests {
                         doc: Some("Checks key.\n\nReturns index.".into()),
                         name: "find_in_impl".into(),
                         owner: Some("Bounds".into()),
+                        impl_trait: None,
+                        generics: vec![],
                         is_pub: true,
                         params: vec![ParamAudit {
                             mode: ParamMode::Borrow,
@@ -778,6 +793,8 @@ mod tests {
                         doc: None,
                         name: "failing_tier2".into(),
                         owner: None,
+                        impl_trait: None,
+                        generics: vec![],
                         is_pub: true,
                         params: vec![],
                         ret_ty: "()".into(),

@@ -315,10 +315,20 @@ impl TypeChecker {
                     .symbols
                     .resolve_type_expr(self_ty_ast, &impl_tps, &mut tmp);
                 let recv_name = type_head_name(&self_ty);
+                let trait_name = imp.for_type.as_ref().map(|_| match &imp.target_or_trait {
+                    TypeExpr::Named { path, .. } => path.segments.join("."),
+                    _ => String::new(),
+                });
                 for m in &imp.methods {
                     let minfo = recv_name
                         .as_deref()
-                        .and_then(|r| self.symbols.lookup_method(r, &m.func.sig.name))
+                        .and_then(|r| {
+                            self.symbols.lookup_impl_method(
+                                trait_name.as_deref(),
+                                r,
+                                &m.func.sig.name,
+                            )
+                        })
                         .cloned();
                     if let Some(info) = minfo {
                         self.check_fn_decl(&m.func, &info);
