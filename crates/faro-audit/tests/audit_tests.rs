@@ -674,3 +674,92 @@ impl CustomHandle {
         Some(true)
     );
 }
+
+#[test]
+fn audits_multiline_doc_invariant_impl_contract_inferred_none_and_populated_verification() {
+    let mut report = audit_workspace(&[
+        SourceFile {
+            name: "clauses.faro".into(),
+            content: r#"pub enum RangeErr { OutOfBounds }
+
+/// Inclusive integer range.
+///
+/// Enforces ordered bounds.
+pub struct Range {
+    pub lo: u64,
+    pub hi: u64,
+    invariant (
+        lo <= hi
+        && hi <= 1000
+    )
+}
+
+impl Range {
+    /// Finds an element or returns None.
+    ///
+    /// Never actually fails despite declared error.
+    @verify
+    pub fn check_bounds(self, xs: Slice<u32>, key: u32) -> Option<usize> ! RangeErr
+    contract {
+        ensure match result {
+            Some(i) => i < xs.len() && xs[i] == key,
+            None    => forall(0..xs.len(), |j| xs[j] != key),
+        }
+    } {
+        let mut i: usize = 0
+        while i < xs.len() {
+            if xs[i] == key { return Some(i) }
+            i = i + 1
+        }
+        return None
+    }
+}
+"#
+            .into(),
+        },
+        SourceFile {
+            name: "priv_only.faro".into(),
+            content: r#"fn helper() -> u64 {
+    return Clock.now()
+}
+"#
+            .into(),
+        },
+    ]);
+    assert!(report.ok, "diagnostics: {:?}", report.diagnostics);
+
+    // Populate Tier 2 verification fields to exercise non-default rendering.
+    report.modules[0].pub_fns[0].verification.tier2_passed = Some(true);
+    report.modules[0].pub_fns[0].verification.kill_rate_pct = Some(88);
+
+    let text = report.to_text(false);
+    assert!(text.contains("/// Inclusive integer range.\n///\n/// Enforces ordered bounds.\n"));
+    assert!(text.contains("/// Finds an element or returns None.\n///\n/// Never actually fails despite declared error.\n"));
+    assert!(!text.contains("/// \n"));
+    assert!(text.contains("  invariant (\n      lo <= hi\n      && hi <= 1000\n  )\n"));
+    assert!(text.contains(
+        "  contract\n    ensure match result {\n        Some(i) => i < xs.len() && xs[i] == key,\n        None    => forall(0..xs.len(), |j| xs[j] != key),\n    }\n"
+    ));
+    assert!(text.contains("  errors (inferred): none\n"));
+    assert!(text
+        .contains("  verification: Tier 2 passed · kill rate 88% · Tier 3: enabled (@verify)\n"));
+    assert!(text.contains(
+        "=== module: priv_only.faro ===\nprivate fns: 1 (use --show-private to expand)\n"
+    ));
+    assert!(!text.contains("=== module: priv_only.faro ===\n\n"));
+
+    report.modules[0].pub_fns[0].verification.tier2_passed = Some(false);
+    let text_failed = report.to_text(false);
+    assert!(text_failed
+        .contains("  verification: Tier 2 failed · kill rate 88% · Tier 3: enabled (@verify)\n"));
+
+    let json = assert_valid_json_and_deterministic(&report);
+    let m0 = &json.get("modules").and_then(JsonVal::as_array).unwrap()[0];
+    let ver = m0.get("pub_fns").and_then(JsonVal::as_array).unwrap()[0]
+        .get("verification")
+        .unwrap();
+    assert_eq!(
+        ver.get("tier2_passed").and_then(JsonVal::as_bool),
+        Some(false)
+    );
+}

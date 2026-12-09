@@ -58,17 +58,20 @@ pub fn render_json(report: &AuditReport) -> String {
 
 fn render_module_text(out: &mut String, module: &ModuleAudit, show_private: bool) {
     let _ = writeln!(out, "=== module: {} ===", module.module);
+    let mut has_emitted_section = false;
 
     if !module.types.is_empty() {
+        has_emitted_section = true;
         for ty in &module.types {
             render_type_text(out, ty);
         }
     }
 
     if !module.pub_fns.is_empty() {
-        if !module.types.is_empty() {
+        if has_emitted_section {
             out.push('\n');
         }
+        has_emitted_section = true;
         for (idx, func) in module.pub_fns.iter().enumerate() {
             if idx > 0 {
                 out.push('\n');
@@ -78,7 +81,10 @@ fn render_module_text(out: &mut String, module: &ModuleAudit, show_private: bool
     }
 
     if !module.private_fns.is_empty() {
-        out.push('\n');
+        if has_emitted_section {
+            out.push('\n');
+        }
+        has_emitted_section = true;
         if !show_private {
             let _ = writeln!(
                 out,
@@ -102,7 +108,10 @@ fn render_module_text(out: &mut String, module: &ModuleAudit, show_private: bool
     }
 
     if !module.cap_bindings.is_empty() {
-        out.push('\n');
+        if has_emitted_section {
+            out.push('\n');
+        }
+        has_emitted_section = true;
         out.push_str("cap bindings (with):\n");
         for binding in &module.cap_bindings {
             let inout = if binding.is_inout { "inout " } else { "" };
@@ -123,7 +132,10 @@ fn render_module_text(out: &mut String, module: &ModuleAudit, show_private: bool
     }
 
     if !module.unsafe_items.is_empty() {
-        out.push('\n');
+        if has_emitted_section {
+            out.push('\n');
+        }
+        has_emitted_section = true;
         out.push_str("unsafe inventory:\n");
         for item in &module.unsafe_items {
             let scope = item.enclosing_fn.as_deref().unwrap_or("<module>");
@@ -141,7 +153,9 @@ fn render_module_text(out: &mut String, module: &ModuleAudit, show_private: bool
     }
 
     if !module.unique_discards.is_empty() {
-        out.push('\n');
+        if has_emitted_section {
+            out.push('\n');
+        }
         out.push_str("unique discard:\n");
         for discard in &module.unique_discards {
             let mode_desc = if discard.custom_discard {
@@ -198,7 +212,7 @@ fn render_type_text(out: &mut String, ty: &TypeAudit) {
                 let _ = writeln!(out, "  {vis}{}: {}{note}", field.name, field.ty);
             }
             for inv in &ty.invariants {
-                let _ = writeln!(out, "  invariant {inv}");
+                write_indented_clause(out, "  ", "invariant ", inv);
             }
         }
         TypeKind::Enum => {
@@ -279,13 +293,13 @@ fn render_pub_fn_text(out: &mut String, func: &FnAudit) {
     if let Some(contract) = &func.contract {
         out.push_str("  contract\n");
         for req in &contract.requires {
-            write_contract_clause(out, "require", req);
+            write_indented_clause(out, "    ", "require ", req);
         }
         for ens in &contract.ensures {
-            write_contract_clause(out, "ensure", ens);
+            write_indented_clause(out, "    ", "ensure ", ens);
         }
         for onf in &contract.onfails {
-            write_contract_clause(out, "onfail", onf);
+            write_indented_clause(out, "    ", "onfail ", onf);
         }
     }
 
@@ -310,18 +324,55 @@ fn render_doc_lines(out: &mut String, doc: Option<&str>) {
         return;
     };
     for line in doc.lines() {
-        let _ = writeln!(out, "/// {line}");
+        if line.is_empty() {
+            out.push_str("///\n");
+        } else {
+            let _ = writeln!(out, "/// {line}");
+        }
     }
 }
 
-fn write_contract_clause(out: &mut String, kind: &str, expr: &str) {
+fn write_indented_clause(out: &mut String, base_indent: &str, prefix: &str, expr: &str) {
     let mut lines = expr.lines();
-    if let Some(first) = lines.next() {
-        let _ = writeln!(out, "    {kind} {first}");
-        for rest in lines {
-            let _ = writeln!(out, "{rest}");
+    let Some(first) = lines.next() else {
+        return;
+    };
+    let _ = writeln!(out, "{base_indent}{prefix}{first}");
+
+    let rest: Vec<&str> = lines.collect();
+    if rest.is_empty() {
+        return;
+    }
+
+    let min_indent = rest
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| leading_ws_bytes(line))
+        .min()
+        .unwrap_or(0);
+
+    let max_rel_indent = rest
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| leading_ws_bytes(line) - min_indent)
+        .max()
+        .unwrap_or(0);
+    let extra_indent = if max_rel_indent == 0 { "  " } else { "" };
+
+    for line in rest {
+        if line.trim().is_empty() {
+            out.push('\n');
+        } else {
+            let stripped = &line[min_indent..];
+            let _ = writeln!(out, "{base_indent}{extra_indent}{stripped}");
         }
     }
+}
+
+fn leading_ws_bytes(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count()
 }
 
 fn format_fn_name(owner: Option<&str>, name: &str) -> String {
@@ -637,5 +688,173 @@ fn write_json_array<T>(out: &mut String, items: &[T], write_item: impl Fn(&mut S
             out.push(',');
         }
         write_item(out, item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(file: &str, start: usize, end: usize) -> Span {
+        Span::new(file, start, end)
+    }
+
+    #[test]
+    fn renders_multiline_doc_without_trailing_space_and_normalized_clauses() {
+        let report = AuditReport {
+            ok: true,
+            elapsed_ms: 1,
+            diagnostics: vec![],
+            modules: vec![ModuleAudit {
+                module: "norm.faro".into(),
+                types: vec![TypeAudit {
+                    doc: Some("Bounds type.\n\nMust remain ordered.".into()),
+                    kind: TypeKind::Struct,
+                    name: "Bounds".into(),
+                    generics: vec![],
+                    value_form: ValueForm::Trivial,
+                    sendable: true,
+                    fields: vec![
+                        FieldAudit {
+                            is_pub: true,
+                            name: "lo".into(),
+                            ty: "u64".into(),
+                            cross_module_readonly: true,
+                            span: span("norm.faro", 0, 10),
+                        },
+                        FieldAudit {
+                            is_pub: true,
+                            name: "hi".into(),
+                            ty: "u64".into(),
+                            cross_module_readonly: true,
+                            span: span("norm.faro", 11, 20),
+                        },
+                    ],
+                    variants: vec![],
+                    invariants: vec![
+                        "(\n        lo <= hi\n        && hi <= 1000\n    )".into(),
+                        "lo >= 0 &&\n        hi >= lo".into(),
+                    ],
+                    alias_target: None,
+                    span: span("norm.faro", 0, 50),
+                }],
+                pub_fns: vec![
+                    FnAudit {
+                        doc: Some("Checks key.\n\nReturns index.".into()),
+                        name: "find_in_impl".into(),
+                        owner: Some("Bounds".into()),
+                        is_pub: true,
+                        params: vec![ParamAudit {
+                            mode: ParamMode::Borrow,
+                            name: "self".into(),
+                            ty: "Self".into(),
+                            is_self: true,
+                        }],
+                        ret_ty: "Option<u64>".into(),
+                        declared_errors: BTreeSet::from(["BoundsErr".into()]),
+                        inferred_errors: BTreeSet::new(),
+                        declared_uses: vec![],
+                        expanded_uses: BTreeSet::new(),
+                        alloc: false,
+                        suspends: false,
+                        has_unsafe: false,
+                        contract: Some(ContractAudit {
+                            requires: vec![],
+                            ensures: vec![
+                                "match result {\n            Some(i) => i >= self.lo,\n            None    => true,\n        }"
+                                    .into(),
+                            ],
+                            onfails: vec![],
+                            span: span("norm.faro", 60, 120),
+                        }),
+                        verification: VerificationStatus {
+                            tier2_passed: Some(true),
+                            kill_rate_pct: Some(88),
+                            tier3_status: "enabled (@verify)".into(),
+                        },
+                        span: span("norm.faro", 51, 130),
+                    },
+                    FnAudit {
+                        doc: None,
+                        name: "failing_tier2".into(),
+                        owner: None,
+                        is_pub: true,
+                        params: vec![],
+                        ret_ty: "()".into(),
+                        declared_errors: BTreeSet::new(),
+                        inferred_errors: BTreeSet::new(),
+                        declared_uses: vec![],
+                        expanded_uses: BTreeSet::new(),
+                        alloc: false,
+                        suspends: false,
+                        has_unsafe: false,
+                        contract: None,
+                        verification: VerificationStatus {
+                            tier2_passed: Some(false),
+                            kill_rate_pct: Some(40),
+                            tier3_status: "not_enabled".into(),
+                        },
+                        span: span("norm.faro", 131, 150),
+                    },
+                ],
+                private_fns: vec![],
+                cap_bindings: vec![],
+                unsafe_items: vec![],
+                unique_discards: vec![],
+            }],
+        };
+
+        let text = report.to_text(false);
+        assert!(text.contains("/// Bounds type.\n///\n/// Must remain ordered.\n"));
+        assert!(text.contains("/// Checks key.\n///\n/// Returns index.\n"));
+        assert!(!text.contains("/// \n"));
+        assert!(text.contains("  invariant (\n      lo <= hi\n      && hi <= 1000\n  )\n"));
+        assert!(text.contains("  invariant lo >= 0 &&\n    hi >= lo\n"));
+        assert!(text.contains(
+            "  contract\n    ensure match result {\n        Some(i) => i >= self.lo,\n        None    => true,\n    }\n"
+        ));
+        assert!(text.contains("  errors (inferred): none\n"));
+        assert!(text
+            .contains("  verification: Tier 2 passed · kill rate 88% · Tier 3: enabled (@verify)"));
+        assert!(
+            text.contains("  verification: Tier 2 failed · kill rate 40% · Tier 3: not_enabled")
+        );
+    }
+
+    #[test]
+    fn avoids_leading_blank_line_when_types_and_pub_fns_are_empty() {
+        let report = AuditReport {
+            ok: true,
+            elapsed_ms: 0,
+            diagnostics: vec![],
+            modules: vec![ModuleAudit {
+                module: "priv_only.faro".into(),
+                types: vec![],
+                pub_fns: vec![],
+                private_fns: vec![PrivateFnAudit {
+                    name: "helper".into(),
+                    owner: None,
+                    inferred_uses: BTreeSet::from(["Clock".into()]),
+                    alloc: false,
+                    suspends: false,
+                    has_unsafe: false,
+                    span: span("priv_only.faro", 0, 20),
+                }],
+                cap_bindings: vec![],
+                unsafe_items: vec![UnsafeItemAudit {
+                    kind: UnsafeKind::StaticMut,
+                    enclosing_fn: None,
+                    detail: "static mut FLAG: bool".into(),
+                    span: span("priv_only.faro", 21, 40),
+                }],
+                unique_discards: vec![],
+            }],
+        };
+
+        let text = report.to_text(false);
+        assert_eq!(
+            text,
+            "=== module: priv_only.faro ===\nprivate fns: 1 (use --show-private to expand)\n\nunsafe inventory:\n  [static_mut] <module>: static mut FLAG: bool   (priv_only.faro:21..40)\n"
+        );
     }
 }
