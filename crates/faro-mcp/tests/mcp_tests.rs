@@ -1,0 +1,642 @@
+use faro_mcp::server::{handle_message, serve_stdio, tool_definitions};
+use faro_mcp::tools::McpWorkspace;
+use faro_mcp::{parse_json, Json};
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "faro_mcp_server_test_{prefix}_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self { path: dir }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&full, content).expect("write test file");
+    }
+
+    fn write_bytes(&self, rel: &str, bytes: &[u8]) {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&full, bytes).expect("write test bytes");
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn frame_content_length(body: &str) -> Vec<u8> {
+    format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
+}
+
+fn parse_content_length_frames(raw: &[u8]) -> Vec<Json> {
+    let mut frames = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let rest = &raw[pos..];
+        let header_end = rest
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("expected CRLFCRLF header terminator in Content-Length response");
+        let header_str = std::str::from_utf8(&rest[..header_end]).expect("valid UTF-8 header");
+        let len_line = header_str
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+            .expect("missing Content-Length header");
+        let len: usize = len_line
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .parse()
+            .expect("valid Content-Length integer");
+        let body_start = pos + header_end + 4;
+        let body_end = body_start + len;
+        assert!(
+            body_end <= raw.len(),
+            "Content-Length {len} exceeds remaining bytes {}",
+            raw.len() - body_start
+        );
+        let body_str = std::str::from_utf8(&raw[body_start..body_end]).expect("valid UTF-8 body");
+        assert_eq!(body_str.len(), len);
+        frames.push(parse_json(body_str).expect("valid JSON body"));
+        pos = body_end;
+    }
+    frames
+}
+
+fn create_sample_workspace(prefix: &str) -> TempDir {
+    let tmp = TempDir::new(prefix);
+    tmp.write(
+        "ledger.faro",
+        r#"pub struct Account {
+    pub balance: u64,
+    invariant balance >= 0
+}
+
+impl Account {
+    pub fn debit(inout self, amount: u64) uses [Clock]
+    contract {
+        require amount > 0
+        ensure self.balance <= old(self.balance)
+    }
+    {
+        let _t = Clock.now()
+        self.balance = self.balance - amount
+    }
+}
+"#,
+    );
+    tmp.write(
+        "service.faro",
+        r#"fn apply_fee(inout acc: Account) {
+    acc.debit(10)
+}
+
+pub fn settle(inout acc: Account) uses [Clock]
+contract {
+    require acc.balance >= 10
+    ensure acc.balance < old(acc.balance)
+}
+{
+    apply_fee(inout acc)
+}
+"#,
+    );
+    tmp
+}
+
+#[test]
+fn tool_definitions_contains_all_six_schemas() {
+    let defs = tool_definitions();
+    let arr = defs
+        .as_array()
+        .expect("tool_definitions returns JSON array");
+    assert_eq!(arr.len(), 6);
+
+    let names: Vec<&str> = arr
+        .iter()
+        .map(|t| t.get("name").and_then(Json::as_str).unwrap())
+        .collect();
+    for expected in [
+        "query_audit",
+        "std_lookup",
+        "speculative_check",
+        "blast_radius",
+        "explain",
+        "run_contracts",
+    ] {
+        assert!(names.contains(&expected), "missing tool schema: {expected}");
+    }
+
+    for tool in arr {
+        let name = tool.get("name").and_then(Json::as_str).unwrap();
+        let desc = tool
+            .get("description")
+            .and_then(Json::as_str)
+            .expect("tool description must be string");
+        assert!(!desc.trim().is_empty(), "empty description for {name}");
+        let schema = tool.get("inputSchema").expect("tool must have inputSchema");
+        assert_eq!(
+            schema.get("type").and_then(Json::as_str),
+            Some("object"),
+            "inputSchema.type must be object for {name}"
+        );
+        assert!(
+            schema.get("properties").and_then(Json::as_obj).is_some(),
+            "inputSchema.properties must be object for {name}"
+        );
+        assert!(
+            schema.get("required").and_then(Json::as_array).is_some(),
+            "inputSchema.required must be array for {name}"
+        );
+    }
+}
+
+#[test]
+fn newline_delimited_session_covers_lifecycle_notifications_and_all_six_tools() {
+    let tmp = create_sample_workspace("ndjson");
+    let ledger_before = fs::read_to_string(tmp.path.join("ledger.faro")).unwrap();
+
+    let requests = [
+        "",
+        "   \t  ",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_audit","arguments":{"module":"ledger.faro","show_private":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"std_lookup","arguments":{"symbol":"Vec"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"speculative_check","arguments":{"edits":[{"file":"service.faro","content":"pub fn broken(acc: Account) {\n    acc.debit(1)\n}\n"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"blast_radius","arguments":{"symbol":"Account.debit"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"explain","arguments":{"code":"E_CAP_MISSING"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"run_contracts","arguments":{"symbol":"Account.debit"}}}"#,
+    ];
+
+    let input = format!("{}\n", requests.join("\n"));
+    let mut output = Vec::new();
+    serve_stdio(Cursor::new(input.as_bytes()), &mut output, tmp.path.clone())
+        .expect("serve_stdio should succeed");
+
+    let out_str = String::from_utf8(output).expect("valid UTF-8 output");
+    let lines: Vec<&str> = out_str.lines().collect();
+    // 2 notifications must emit NO responses -> 11 requests - 2 notifications = 9 responses.
+    assert_eq!(
+        lines.len(),
+        9,
+        "expected 9 responses (notifications suppressed), got {}:\n{out_str}",
+        lines.len()
+    );
+
+    let responses: Vec<Json> = lines
+        .iter()
+        .map(|l| parse_json(l).expect("each line must be valid JSON"))
+        .collect();
+
+    // id 1: initialize
+    let init = &responses[0];
+    assert_eq!(init.get("id").and_then(Json::as_i64), Some(1));
+    let init_res = init.get("result").unwrap();
+    assert_eq!(
+        init_res.get("protocolVersion").and_then(Json::as_str),
+        Some("2025-03-26")
+    );
+    assert!(init_res
+        .get("capabilities")
+        .and_then(|c| c.get("tools"))
+        .is_some());
+    assert_eq!(
+        init_res
+            .get("serverInfo")
+            .and_then(|s| s.get("name"))
+            .and_then(Json::as_str),
+        Some("faro-mcp")
+    );
+    assert_eq!(
+        init_res
+            .get("serverInfo")
+            .and_then(|s| s.get("version"))
+            .and_then(Json::as_str),
+        Some("0.1.0")
+    );
+
+    // id 2: ping (no responses emitted for notifications in between!)
+    assert_eq!(responses[1].get("id").and_then(Json::as_i64), Some(2));
+    assert_eq!(
+        responses[1]
+            .get("result")
+            .and_then(Json::as_obj)
+            .map(|m| m.len()),
+        Some(0)
+    );
+
+    // id 3: tools/list
+    assert_eq!(responses[2].get("id").and_then(Json::as_i64), Some(3));
+    let listed_tools = responses[2]
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(listed_tools.len(), 6);
+
+    // Helper to assert standard MCP tool call envelope
+    let assert_tool_ok = |resp: &Json, expected_id: i64| -> Json {
+        assert_eq!(resp.get("id").and_then(Json::as_i64), Some(expected_id));
+        let res = resp.get("result").expect("expected result");
+        assert_eq!(res.get("isError").and_then(Json::as_bool), Some(false));
+        let content = res.get("content").and_then(Json::as_array).unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0].get("type").and_then(Json::as_str), Some("text"));
+        let text = content[0].get("text").and_then(Json::as_str).unwrap();
+        let parsed_text = parse_json(text).expect("content[0].text is valid JSON");
+        let structured = res.get("structuredContent").expect("structuredContent");
+        assert_eq!(&parsed_text, structured);
+        structured.clone()
+    };
+
+    // id 4: query_audit
+    let audit_sc = assert_tool_ok(&responses[3], 4);
+    assert_eq!(audit_sc.get("ok").and_then(Json::as_bool), Some(true));
+    assert!(audit_sc.get("audit").is_some());
+
+    // id 5: std_lookup
+    let std_sc = assert_tool_ok(&responses[4], 5);
+    assert!(std_sc.get("count").and_then(Json::as_i64).unwrap_or(0) >= 1);
+
+    // id 6: speculative_check (should catch missing inout / missing Clock cap without touching disk!)
+    let spec_sc = assert_tool_ok(&responses[5], 6);
+    assert_eq!(spec_sc.get("ok").and_then(Json::as_bool), Some(false));
+    assert!(!spec_sc
+        .get("diagnostics")
+        .and_then(Json::as_array)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("ledger.faro")).unwrap(),
+        ledger_before
+    );
+    assert!(fs::read_to_string(tmp.path.join("service.faro"))
+        .unwrap()
+        .contains("apply_fee"));
+
+    // id 7: blast_radius
+    let blast_sc = assert_tool_ok(&responses[6], 7);
+    let callers = blast_sc
+        .get("transitive_callers")
+        .and_then(Json::as_array)
+        .unwrap();
+    assert!(callers.contains(&Json::Str("apply_fee".into())));
+    assert!(callers.contains(&Json::Str("settle".into())));
+
+    // id 8: explain
+    let explain_sc = assert_tool_ok(&responses[7], 8);
+    assert_eq!(explain_sc.get("found").and_then(Json::as_bool), Some(true));
+
+    // id 9: run_contracts
+    let contracts_sc = assert_tool_ok(&responses[8], 9);
+    assert_eq!(
+        contracts_sc.get("found").and_then(Json::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        contracts_sc.get("status").and_then(Json::as_str),
+        Some("tier2_pending_mir")
+    );
+}
+
+#[test]
+fn real_spec_examples_valid_workspace_tools_succeed() {
+    let examples_dir = repo_root().join("spec/examples/valid");
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":"q1","method":"tools/call","params":{"name":"query_audit","arguments":{"module":"01_ledger_contract.faro"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":"b1","method":"tools/call","params":{"name":"blast_radius","arguments":{"symbol":"debit","paths":["01_ledger_contract.faro"]}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":"c1","method":"tools/call","params":{"name":"run_contracts","arguments":{"symbol":"debit","paths":["01_ledger_contract.faro"]}}}"#,
+        "\n"
+    );
+
+    let mut output = Vec::new();
+    serve_stdio(Cursor::new(input.as_bytes()), &mut output, examples_dir)
+        .expect("serve_stdio on spec/examples/valid");
+    let out_str = String::from_utf8(output).unwrap();
+    let lines: Vec<&str> = out_str.lines().collect();
+    assert_eq!(lines.len(), 3);
+
+    let r0 = parse_json(lines[0]).unwrap();
+    assert_eq!(r0.get("id").and_then(Json::as_str), Some("q1"));
+    assert_eq!(
+        r0.get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("ok"))
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+
+    let r2 = parse_json(lines[2]).unwrap();
+    assert_eq!(
+        r2.get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("found"))
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn content_length_framed_session_handles_multibyte_utf8_and_lf_headers() {
+    let tmp = create_sample_workspace("cl_utf8");
+
+    // Multi-byte UTF-8 characters (Chinese + emoji) inside JSON payload to verify byte-accurate Content-Length
+    let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let req2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"speculative_check","arguments":{"edits":[{"file":"utf8_虚拟.faro","content":"/// 扣减账户余额 🚀\npub fn ping_utf8() -> u64 { 42 }\n"}]}}}"#;
+    let req3 = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"explain","arguments":{"code":"E_CAP_MISSING"}}}"#;
+
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&frame_content_length(req1));
+    // Also test case-insensitive header + LF-only header separator + blank line between frames
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(format!("content-length: {}\n\n{}", notif.len(), notif).as_bytes());
+    wire.extend_from_slice(&frame_content_length(req2));
+    wire.extend_from_slice(&frame_content_length(req3));
+
+    let mut output = Vec::new();
+    serve_stdio(Cursor::new(wire), &mut output, tmp.path.clone())
+        .expect("serve_stdio Content-Length session");
+
+    let frames = parse_content_length_frames(&output);
+    assert_eq!(frames.len(), 3);
+
+    assert_eq!(frames[0].get("id").and_then(Json::as_i64), Some(1));
+    assert_eq!(
+        frames[0]
+            .get("result")
+            .and_then(|r| r.get("serverInfo"))
+            .and_then(|s| s.get("name"))
+            .and_then(Json::as_str),
+        Some("faro-mcp")
+    );
+
+    assert_eq!(frames[1].get("id").and_then(Json::as_i64), Some(2));
+    assert_eq!(
+        frames[1]
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("ok"))
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+
+    assert_eq!(frames[2].get("id").and_then(Json::as_i64), Some(3));
+    assert_eq!(
+        frames[2]
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("found"))
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn jsonrpc_error_codes_and_tool_execution_errors() {
+    let tmp = create_sample_workspace("errors");
+    tmp.write_bytes("bad_utf8.faro", &[0xFF, 0xFE, 0x00, 0x80]);
+
+    let lines = [
+        // -32700 Parse error (malformed JSON)
+        "{not valid json",
+        // -32600 Invalid Request (non-object)
+        "[1, 2, 3]",
+        // -32600 Invalid Request (missing jsonrpc: "2.0", preserves id)
+        r#"{"id":10,"method":"ping"}"#,
+        // -32600 Invalid Request (wrong jsonrpc version, preserves id)
+        r#"{"jsonrpc":"1.0","id":11,"method":"ping"}"#,
+        // -32600 Invalid Request (missing method)
+        r#"{"jsonrpc":"2.0","id":12}"#,
+        // -32601 Method not found
+        r#"{"jsonrpc":"2.0","id":13,"method":"unknown/method"}"#,
+        // -32602 Invalid params (tools/call missing params)
+        r#"{"jsonrpc":"2.0","id":14,"method":"tools/call"}"#,
+        // -32602 Invalid params (tools/call missing name)
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"arguments":{}}}"#,
+        // -32602 Invalid params (tools/call non-object arguments)
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"ping","arguments":[]}}"#,
+        // -32602 Invalid params (unknown tool name)
+        r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#,
+        // -32602 Invalid params (missing required tool argument)
+        r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"explain","arguments":{}}}"#,
+        // isError: true (ExecutionError from reading invalid UTF-8 .faro file in query_audit)
+        r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"query_audit","arguments":{"module":"bad_utf8.faro"}}}"#,
+        // Valid ping afterwards proves loop survived parse/request errors
+        r#"{"jsonrpc":"2.0","id":20,"method":"ping"}"#,
+    ];
+
+    let input = format!("{}\n", lines.join("\n"));
+    let mut output = Vec::new();
+    serve_stdio(Cursor::new(input.as_bytes()), &mut output, tmp.path.clone())
+        .expect("serve_stdio should continue after errors");
+
+    let out_str = String::from_utf8(output).unwrap();
+    let resps: Vec<Json> = out_str
+        .lines()
+        .map(|l| parse_json(l).expect("response line must be valid JSON"))
+        .collect();
+    assert_eq!(resps.len(), lines.len());
+
+    // -32700 Parse error with id: null
+    assert_eq!(resps[0].get("id"), Some(&Json::Null));
+    assert_eq!(
+        resps[0]
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Json::as_i64),
+        Some(-32700)
+    );
+
+    // -32600 Invalid Request (non-object -> id: null)
+    assert_eq!(resps[1].get("id"), Some(&Json::Null));
+    assert_eq!(
+        resps[1]
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Json::as_i64),
+        Some(-32600)
+    );
+
+    // -32600 preserving id 10, 11, 12
+    for (idx, expected_id) in [(2, 10), (3, 11), (4, 12)] {
+        assert_eq!(
+            resps[idx].get("id").and_then(Json::as_i64),
+            Some(expected_id)
+        );
+        assert_eq!(
+            resps[idx]
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Json::as_i64),
+            Some(-32600)
+        );
+    }
+
+    // -32601 Method not found (id 13)
+    assert_eq!(resps[5].get("id").and_then(Json::as_i64), Some(13));
+    assert_eq!(
+        resps[5]
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Json::as_i64),
+        Some(-32601)
+    );
+
+    // -32602 Invalid params (ids 14..=18)
+    for (idx, expected_id) in [(6, 14), (7, 15), (8, 16), (9, 17), (10, 18)] {
+        assert_eq!(
+            resps[idx].get("id").and_then(Json::as_i64),
+            Some(expected_id)
+        );
+        assert_eq!(
+            resps[idx]
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Json::as_i64),
+            Some(-32602)
+        );
+    }
+
+    // isError: true (id 19)
+    assert_eq!(resps[11].get("id").and_then(Json::as_i64), Some(19));
+    assert!(resps[11].get("error").is_none());
+    let exec_err = resps[11].get("result").unwrap();
+    assert_eq!(exec_err.get("isError").and_then(Json::as_bool), Some(true));
+    assert!(
+        !exec_err.get("content").and_then(Json::as_array).unwrap()[0]
+            .get("text")
+            .and_then(Json::as_str)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Subsequent valid ping succeeds (id 20)
+    assert_eq!(resps[12].get("id").and_then(Json::as_i64), Some(20));
+    assert!(resps[12].get("result").is_some());
+}
+
+#[test]
+fn content_length_parse_error_and_nonexistent_workspace_root_execution_error() {
+    let missing_root = std::env::temp_dir().join("faro_mcp_definitely_missing_root_987654");
+    let bad_json = "{broken";
+    let good_call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"blast_radius","arguments":{"symbol":"Foo"}}}"#;
+
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&frame_content_length(bad_json));
+    wire.extend_from_slice(&frame_content_length(good_call));
+
+    let mut output = Vec::new();
+    serve_stdio(Cursor::new(wire), &mut output, missing_root.clone())
+        .expect("serve_stdio handles Content-Length errors cleanly");
+
+    let frames = parse_content_length_frames(&output);
+    assert_eq!(frames.len(), 2);
+
+    assert_eq!(frames[0].get("id"), Some(&Json::Null));
+    assert_eq!(
+        frames[0]
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Json::as_i64),
+        Some(-32700)
+    );
+
+    assert_eq!(frames[1].get("id").and_then(Json::as_i64), Some(2));
+    assert_eq!(
+        frames[1]
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+
+    // Direct handle_message check for notification returning None
+    let ws = McpWorkspace::new(missing_root);
+    let notif = parse_json(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
+    assert_eq!(handle_message(&ws, &notif), None);
+}
+
+#[test]
+fn rejects_oversized_content_length_and_recovers_from_invalid_utf8_newline() {
+    let tmp = create_sample_workspace("limits");
+
+    // 1. Content-Length exceeding 16 MiB must fail cleanly without allocating
+    let oversized = b"Content-Length: 16777217\r\n\r\n{}";
+    let mut out1 = Vec::new();
+    let err = serve_stdio(Cursor::new(oversized), &mut out1, tmp.path.clone())
+        .expect_err("oversized Content-Length should return io::Error");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 2. Invalid UTF-8 bytes in newline-delimited mode emit -32700 and keep serving
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(b"\xFF\xFE\n");
+    mixed.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+    mixed.push(b'\n');
+    let mut out2 = Vec::new();
+    serve_stdio(Cursor::new(mixed), &mut out2, tmp.path.clone())
+        .expect("serve_stdio should recover from invalid UTF-8 line");
+    let out_str = String::from_utf8(out2).unwrap();
+    let lines: Vec<&str> = out_str.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        parse_json(lines[0])
+            .unwrap()
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Json::as_i64),
+        Some(-32700)
+    );
+    assert_eq!(
+        parse_json(lines[1])
+            .unwrap()
+            .get("id")
+            .and_then(Json::as_i64),
+        Some(1)
+    );
+}
