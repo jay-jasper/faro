@@ -2,6 +2,9 @@ use crate::ir::{LocalId, MirFnId};
 use faro_diag::Span;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A single slot in a generational [`Value::Store`].
 #[derive(Debug, Clone, PartialEq)]
@@ -100,10 +103,12 @@ pub enum Value {
     },
     Shared(Box<Value>),
     Store {
+        store_id: u64,
         next_gen: u64,
         slots: Vec<StoreSlot>,
     },
     Handle {
+        store_id: u64,
         type_name: String,
         index: usize,
         generation: u64,
@@ -136,9 +141,11 @@ pub enum Value {
 }
 
 impl Value {
-    /// Creates an empty generational `Store` starting at generation `1`.
+    /// Creates an empty generational `Store` with a unique `store_id` starting at generation `1`.
     pub fn new_store() -> Self {
+        let store_id = NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed);
         Self::Store {
+            store_id,
             next_gen: 1,
             slots: Vec::new(),
         }
@@ -169,15 +176,28 @@ impl Value {
         self.store_len().map(|len| len == 0)
     }
 
-    /// Inserts `value` into a `Value::Store`, reusing a vacant slot if available, and returns a `Handle`.
+    /// Inserts `value` into a `Value::Store`, reusing a non-retired vacant slot if available,
+    /// and returns a `Handle`. Returns `None` if `self` is not a `Store` or its generation counter
+    /// is exhausted.
     pub fn store_insert(&mut self, type_name: impl Into<String>, value: Value) -> Option<Value> {
-        let Value::Store { next_gen, slots } = self else {
+        let Value::Store {
+            store_id,
+            next_gen,
+            slots,
+        } = self
+        else {
             return None;
         };
+        if *next_gen == 0 {
+            return None;
+        }
         let generation = *next_gen;
-        *next_gen = next_gen.saturating_add(1);
+        *next_gen = next_gen.checked_add(1).unwrap_or(0);
 
-        let index = if let Some(vacant) = slots.iter().position(|s| s.value.is_none()) {
+        let index = if let Some(vacant) = slots
+            .iter()
+            .position(|s| s.value.is_none() && s.generation != u64::MAX)
+        {
             slots[vacant] = StoreSlot {
                 generation,
                 value: Some(value),
@@ -193,44 +213,75 @@ impl Value {
         };
 
         Some(Value::Handle {
+            store_id: *store_id,
             type_name: type_name.into(),
             index,
             generation,
         })
     }
 
-    /// Borrows the value stored at `(index, generation)` if the slot is occupied and generation matches.
-    pub fn store_get(&self, index: usize, generation: u64) -> Option<&Value> {
-        let Value::Store { slots, .. } = self else {
+    /// Borrows the value stored at `(store_id, index, generation)` if owned by this store,
+    /// occupied, and matching the handle's generation.
+    pub fn store_get(&self, handle_store_id: u64, index: usize, generation: u64) -> Option<&Value> {
+        let Value::Store {
+            store_id, slots, ..
+        } = self
+        else {
             return None;
         };
+        if *store_id != handle_store_id {
+            return None;
+        }
         slots
             .get(index)
             .filter(|slot| slot.generation == generation)
             .and_then(|slot| slot.value.as_ref())
     }
 
-    /// Mutably borrows the value stored at `(index, generation)` if occupied and generation matches.
-    pub fn store_get_mut(&mut self, index: usize, generation: u64) -> Option<&mut Value> {
-        let Value::Store { slots, .. } = self else {
+    /// Mutably borrows the value stored at `(store_id, index, generation)` if owned by this store,
+    /// occupied, and matching the handle's generation.
+    pub fn store_get_mut(
+        &mut self,
+        handle_store_id: u64,
+        index: usize,
+        generation: u64,
+    ) -> Option<&mut Value> {
+        let Value::Store {
+            store_id, slots, ..
+        } = self
+        else {
             return None;
         };
+        if *store_id != handle_store_id {
+            return None;
+        }
         slots
             .get_mut(index)
             .filter(|slot| slot.generation == generation)
             .and_then(|slot| slot.value.as_mut())
     }
 
-    /// Returns `true` iff `(index, generation)` refers to a live slot in this `Store`.
-    pub fn store_contains(&self, index: usize, generation: u64) -> bool {
-        self.store_get(index, generation).is_some()
+    /// Returns `true` iff `(handle_store_id, index, generation)` refers to a live slot in this `Store`.
+    pub fn store_contains(&self, handle_store_id: u64, index: usize, generation: u64) -> bool {
+        self.store_get(handle_store_id, index, generation).is_some()
     }
 
-    /// Removes and returns the value at `(index, generation)`, invalidating older handles.
-    pub fn store_remove(&mut self, index: usize, generation: u64) -> Option<Value> {
-        let Value::Store { slots, .. } = self else {
+    /// Removes and returns the value at `(handle_store_id, index, generation)`, invalidating older handles.
+    pub fn store_remove(
+        &mut self,
+        handle_store_id: u64,
+        index: usize,
+        generation: u64,
+    ) -> Option<Value> {
+        let Value::Store {
+            store_id, slots, ..
+        } = self
+        else {
             return None;
         };
+        if *store_id != handle_store_id {
+            return None;
+        }
         let slot = slots.get_mut(index)?;
         if slot.generation != generation {
             return None;
@@ -240,7 +291,10 @@ impl Value {
 
     /// Returns handles to all live slots in deterministic index order.
     pub fn store_handles(&self, type_name: &str) -> Option<Vec<Value>> {
-        let Value::Store { slots, .. } = self else {
+        let Value::Store {
+            store_id, slots, ..
+        } = self
+        else {
             return None;
         };
         let handles = slots
@@ -248,6 +302,7 @@ impl Value {
             .enumerate()
             .filter_map(|(index, slot)| {
                 slot.value.as_ref().map(|_| Value::Handle {
+                    store_id: *store_id,
                     type_name: type_name.to_string(),
                     index,
                     generation: slot.generation,
@@ -335,13 +390,18 @@ impl Value {
                 if a.len() != b.len() {
                     return Some(false);
                 }
+                let mut matched_b = vec![false; b.len()];
                 for (ka, va) in a {
                     let mut matched = false;
-                    for (kb, vb) in b {
+                    for (idx, (kb, vb)) in b.iter().enumerate() {
+                        if matched_b[idx] {
+                            continue;
+                        }
                         if ka.structural_eq(kb)? {
                             if !va.structural_eq(vb)? {
                                 return Some(false);
                             }
+                            matched_b[idx] = true;
                             matched = true;
                             break;
                         }
@@ -357,37 +417,34 @@ impl Value {
                     elems: ea,
                     is_mut: ma,
                     backing: ba,
-                    offset: oa,
-                    len: la,
+                    ..
                 },
                 Value::Slice {
                     elems: eb,
                     is_mut: mb,
                     backing: bb,
-                    offset: ob,
-                    len: lb,
+                    ..
                 },
             ) => {
-                if *ma || *mb {
+                if *ma || *mb || ba.is_some() || bb.is_some() {
                     return None;
-                }
-                if ba.is_some() || bb.is_some() {
-                    return Some(ba == bb && oa == ob && la == lb);
                 }
                 eq_slice(ea, eb)
             }
             (Value::Shared(a), Value::Shared(b)) => a.structural_eq(b),
             (
                 Value::Store {
+                    store_id: ida,
                     next_gen: ga,
                     slots: sa,
                 },
                 Value::Store {
+                    store_id: idb,
                     next_gen: gb,
                     slots: sb,
                 },
             ) => {
-                if ga != gb || sa.len() != sb.len() {
+                if ida != idb || ga != gb || sa.len() != sb.len() {
                     return Some(false);
                 }
                 for (a, b) in sa.iter().zip(sb.iter()) {
@@ -408,16 +465,18 @@ impl Value {
             }
             (
                 Value::Handle {
+                    store_id: sa,
                     type_name: ta,
                     index: ia,
                     generation: ga,
                 },
                 Value::Handle {
+                    store_id: sb,
                     type_name: tb,
                     index: ib,
                     generation: gb,
                 },
-            ) => Some(ta == tb && ia == ib && ga == gb),
+            ) => Some(sa == sb && ta == tb && ia == ib && ga == gb),
             (
                 Value::Signal {
                     id: ia,
@@ -442,17 +501,11 @@ impl Value {
                     ty_name: tb,
                 },
             ) => Some(aa == ab && wa == wb && ta == tb),
-            (Value::PlaceRef(a), Value::PlaceRef(b)) => {
-                if a.is_mut || b.is_mut {
-                    None
-                } else {
-                    Some(a == b)
-                }
-            }
             (Value::Range { start: sa, end: ea }, Value::Range { start: sb, end: eb }) => {
                 Some(sa == sb && ea == eb)
             }
-            (Value::View(_), Value::View(_))
+            (Value::PlaceRef(_), Value::PlaceRef(_))
+            | (Value::View(_), Value::View(_))
             | (Value::Atomic(_), Value::Atomic(_))
             | (Value::Mmio { .. }, Value::Mmio { .. })
             | (Value::Closure { .. }, Value::Closure { .. }) => None,
@@ -561,10 +614,11 @@ impl fmt::Display for Value {
                 write!(f, "Store(len={live})")
             }
             Value::Handle {
+                store_id,
                 type_name,
                 index,
                 generation,
-            } => write!(f, "Handle<{type_name}>({index}@{generation})"),
+            } => write!(f, "Handle<{type_name}>({store_id}:{index}@{generation})"),
             Value::Signal {
                 id,
                 generation,
@@ -709,66 +763,96 @@ pub enum EvalOutcome {
 mod tests {
     use super::*;
 
+    fn extract_handle(v: &Value) -> (u64, usize, u64) {
+        match v {
+            Value::Handle {
+                store_id,
+                index,
+                generation,
+                ..
+            } => (*store_id, *index, *generation),
+            other => panic!("expected Handle, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn store_generational_insert_get_remove_and_reuse() {
-        let mut store = Value::new_store();
-        assert_eq!(store.store_len(), Some(0));
-        assert_eq!(store.store_is_empty(), Some(true));
+    fn store_generational_lifecycle() {
+        let mut store_a = Value::new_store();
+        let mut store_b = Value::new_store();
+        assert_eq!(store_a.store_len(), Some(0));
+        assert_eq!(store_a.store_is_empty(), Some(true));
 
-        let h1 = store
+        let h1 = store_a
             .store_insert("Node", Value::I64(10))
-            .expect("insert into store");
-        let h2 = store
+            .expect("insert into store_a");
+        let h2 = store_a
             .store_insert("Node", Value::I64(20))
-            .expect("insert into store");
+            .expect("insert into store_a");
+        let h_other = store_b
+            .store_insert("Node", Value::I64(10))
+            .expect("insert into store_b");
 
-        let (idx1, gen1) = match &h1 {
-            Value::Handle {
-                index, generation, ..
-            } => (*index, *generation),
-            other => panic!("expected Handle, got {other:?}"),
-        };
-        let (idx2, gen2) = match &h2 {
-            Value::Handle {
-                index, generation, ..
-            } => (*index, *generation),
-            other => panic!("expected Handle, got {other:?}"),
-        };
+        let (sid1, idx1, gen1) = extract_handle(&h1);
+        let (sid2, idx2, gen2) = extract_handle(&h2);
+        let (sid_b, idx_b, gen_b) = extract_handle(&h_other);
+        assert_ne!(sid1, sid_b);
 
-        assert_eq!(store.store_len(), Some(2));
-        assert_eq!(store.store_is_empty(), Some(false));
-        assert_eq!(store.store_get(idx1, gen1), Some(&Value::I64(10)));
-        assert!(store.store_contains(idx2, gen2));
+        assert_eq!(store_a.store_len(), Some(2));
+        assert_eq!(store_a.store_is_empty(), Some(false));
+        assert_eq!(store_a.store_get(sid1, idx1, gen1), Some(&Value::I64(10)));
+        assert!(store_a.store_contains(sid2, idx2, gen2));
 
-        if let Some(slot) = store.store_get_mut(idx1, gen1) {
+        // Cross-store handle must be rejected even with identical index & generation.
+        assert_eq!(idx1, idx_b);
+        assert_eq!(gen1, gen_b);
+        assert_eq!(store_a.store_get(sid_b, idx_b, gen_b), None);
+        assert_eq!(store_a.store_get_mut(sid_b, idx_b, gen_b), None);
+        assert!(!store_a.store_contains(sid_b, idx_b, gen_b));
+        assert_eq!(store_a.store_remove(sid_b, idx_b, gen_b), None);
+
+        if let Some(slot) = store_a.store_get_mut(sid1, idx1, gen1) {
             *slot = Value::I64(99);
         }
-        assert_eq!(store.store_get(idx1, gen1), Some(&Value::I64(99)));
+        assert_eq!(store_a.store_get(sid1, idx1, gen1), Some(&Value::I64(99)));
 
         // Removing h1 invalidates it and frees slot idx1.
-        assert_eq!(store.store_remove(idx1, gen1), Some(Value::I64(99)));
-        assert_eq!(store.store_remove(idx1, gen1), None);
-        assert!(!store.store_contains(idx1, gen1));
-        assert_eq!(store.store_get(idx1, gen1), None);
-        assert_eq!(store.store_len(), Some(1));
+        assert_eq!(store_a.store_remove(sid1, idx1, gen1), Some(Value::I64(99)));
+        assert_eq!(store_a.store_remove(sid1, idx1, gen1), None);
+        assert!(!store_a.store_contains(sid1, idx1, gen1));
+        assert_eq!(store_a.store_get(sid1, idx1, gen1), None);
+        assert_eq!(store_a.store_len(), Some(1));
 
         // Inserting again reuses slot idx1 with a strictly newer generation.
-        let h3 = store
+        let h3 = store_a
             .store_insert("Node", Value::I64(30))
-            .expect("reinsert into store");
-        let (idx3, gen3) = match &h3 {
-            Value::Handle {
-                index, generation, ..
-            } => (*index, *generation),
-            other => panic!("expected Handle, got {other:?}"),
-        };
+            .expect("reinsert into store_a");
+        let (sid3, idx3, gen3) = extract_handle(&h3);
+        assert_eq!(sid3, sid1);
         assert_eq!(idx3, idx1);
         assert_ne!(gen3, gen1);
-        assert_eq!(store.store_get(idx1, gen1), None);
-        assert_eq!(store.store_get(idx3, gen3), Some(&Value::I64(30)));
+        assert_eq!(store_a.store_get(sid1, idx1, gen1), None);
+        assert_eq!(store_a.store_get(sid3, idx3, gen3), Some(&Value::I64(30)));
 
-        let handles = store.store_handles("Node").expect("handles");
+        let handles = store_a.store_handles("Node").expect("handles");
         assert_eq!(handles, vec![h3, h2]);
+
+        // Reaching u64::MAX allocates the final generation once, then refuses further inserts
+        // rather than saturating and repeating generation u64::MAX.
+        let mut max_store = Value::Store {
+            store_id: 999,
+            next_gen: u64::MAX,
+            slots: vec![StoreSlot {
+                generation: u64::MAX,
+                value: None,
+            }],
+        };
+        let last = max_store
+            .store_insert("Node", Value::I64(1))
+            .expect("u64::MAX usable once");
+        let (_, last_idx, last_gen) = extract_handle(&last);
+        assert_eq!(last_idx, 1); // retired u64::MAX vacant slot at index 0 was skipped
+        assert_eq!(last_gen, u64::MAX);
+        assert_eq!(max_store.store_insert("Node", Value::I64(2)), None);
     }
 
     #[test]
@@ -782,6 +866,21 @@ mod tests {
         assert_eq!(
             Value::Tuple(vec![Value::Bool(true), Value::U8(7)])
                 .structural_eq(&Value::Tuple(vec![Value::Bool(true), Value::U8(7)])),
+            Some(true)
+        );
+        assert_eq!(
+            Value::Vec(vec![Value::I32(1), Value::I32(2)])
+                .structural_eq(&Value::Vec(vec![Value::I32(1), Value::I32(2)])),
+            Some(true)
+        );
+        assert_eq!(
+            Value::Vec(vec![Value::I32(1)])
+                .structural_eq(&Value::Vec(vec![Value::I32(1), Value::I32(2)])),
+            Some(false)
+        );
+        assert_eq!(
+            Value::Shared(Box::new(Value::Str("hi".into())))
+                .structural_eq(&Value::Shared(Box::new(Value::Str("hi".into())))),
             Some(true)
         );
         assert_eq!(
@@ -799,6 +898,24 @@ mod tests {
             Some(false)
         );
 
+        let e1 = Value::Enum {
+            enum_name: "Token".into(),
+            variant: "Ident".into(),
+            fields: vec![Value::Str("x".into())],
+        };
+        let e2 = Value::Enum {
+            enum_name: "Token".into(),
+            variant: "Ident".into(),
+            fields: vec![Value::Str("x".into())],
+        };
+        let e3 = Value::Enum {
+            enum_name: "Token".into(),
+            variant: "Eof".into(),
+            fields: vec![],
+        };
+        assert_eq!(e1.structural_eq(&e2), Some(true));
+        assert_eq!(e1.structural_eq(&e3), Some(false));
+
         let mut fields_a = BTreeMap::new();
         fields_a.insert("x".into(), Value::I64(1));
         fields_a.insert("y".into(), Value::I64(2));
@@ -807,28 +924,30 @@ mod tests {
         fields_b.insert("y".into(), Value::I64(2));
         let sa = Value::Struct {
             type_name: "Point".into(),
-            fields: fields_a,
+            fields: fields_a.clone(),
         };
         let sb = Value::Struct {
             type_name: "Point".into(),
             fields: fields_b,
         };
+        let sc = Value::Struct {
+            type_name: "OtherPoint".into(),
+            fields: fields_a,
+        };
         assert_eq!(sa.structural_eq(&sb), Some(true));
+        assert_eq!(sa.structural_eq(&sc), Some(false));
 
-        let ha = Value::Handle {
-            type_name: "Node".into(),
-            index: 0,
-            generation: 1,
-        };
-        let hb = Value::Handle {
-            type_name: "Node".into(),
-            index: 0,
-            generation: 2,
-        };
+        // Store & Handle equality includes store_id.
+        let mut st_a = Value::new_store();
+        let mut st_b = Value::new_store();
+        let ha = st_a.store_insert("Node", Value::I64(1)).unwrap();
+        let hb = st_b.store_insert("Node", Value::I64(1)).unwrap();
         assert_eq!(ha.structural_eq(&ha), Some(true));
         assert_eq!(ha.structural_eq(&hb), Some(false));
+        assert_eq!(st_a.structural_eq(&st_a), Some(true));
+        assert_eq!(st_a.structural_eq(&st_b), Some(false));
 
-        // Maps compare independent of insertion order.
+        // Maps compare independent of insertion order and reject duplicate-key false matches.
         let m1 = Value::Map(vec![
             (Value::Str("a".into()), Value::I64(1)),
             (Value::Str("b".into()), Value::I64(2)),
@@ -837,9 +956,49 @@ mod tests {
             (Value::Str("b".into()), Value::I64(2)),
             (Value::Str("a".into()), Value::I64(1)),
         ]);
+        let m_dup_a = Value::Map(vec![
+            (Value::Str("a".into()), Value::I64(1)),
+            (Value::Str("a".into()), Value::I64(1)),
+        ]);
+        let m_dup_b = Value::Map(vec![
+            (Value::Str("a".into()), Value::I64(1)),
+            (Value::Str("b".into()), Value::I64(2)),
+        ]);
         assert_eq!(m1.structural_eq(&m2), Some(true));
+        assert_eq!(m_dup_a.structural_eq(&m_dup_b), Some(false));
 
-        // Floats, closures, and mutable views disallow structural equality.
+        // Unbacked immutable slices compare element-wise; backed slices and MutSlice return None.
+        let sl_a = Value::slice_from_vec(vec![Value::U8(1), Value::U8(2)]);
+        let sl_b = Value::slice_from_vec(vec![Value::U8(1), Value::U8(2)]);
+        let sl_c = Value::slice_from_vec(vec![Value::U8(1), Value::U8(3)]);
+        assert_eq!(sl_a.structural_eq(&sl_b), Some(true));
+        assert_eq!(sl_a.structural_eq(&sl_c), Some(false));
+
+        let backed_slice = Value::Slice {
+            elems: vec![],
+            is_mut: false,
+            backing: Some(Box::new(PlaceRef {
+                frame_id: 1,
+                local: LocalId(0),
+                projections: vec![],
+                is_mut: false,
+            })),
+            offset: 0,
+            len: 2,
+        };
+        assert_eq!(backed_slice.structural_eq(&backed_slice), None);
+        assert_eq!(backed_slice.structural_eq(&sl_a), None);
+
+        let mut_slice = Value::Slice {
+            elems: vec![Value::U8(1)],
+            is_mut: true,
+            backing: None,
+            offset: 0,
+            len: 1,
+        };
+        assert_eq!(mut_slice.structural_eq(&mut_slice), None);
+
+        // Floats, closures, PlaceRefs (both mutable and immutable), and mismatched variants return None.
         assert_eq!(Value::F64(1.0).structural_eq(&Value::F64(1.0)), None);
         assert_eq!(Value::F32(1.0).structural_eq(&Value::F32(1.0)), None);
         assert_eq!(
@@ -853,19 +1012,23 @@ mod tests {
             }),
             None
         );
+        let immut_ref = Value::PlaceRef(PlaceRef {
+            frame_id: 1,
+            local: LocalId(0),
+            projections: vec![],
+            is_mut: false,
+        });
+        let mut_ref = Value::PlaceRef(PlaceRef {
+            frame_id: 1,
+            local: LocalId(0),
+            projections: vec![],
+            is_mut: true,
+        });
+        assert_eq!(immut_ref.structural_eq(&immut_ref), None);
+        assert_eq!(mut_ref.structural_eq(&mut_ref), None);
+        assert_eq!(Value::I64(1).structural_eq(&Value::U64(1)), None);
         assert_eq!(
-            Value::PlaceRef(PlaceRef {
-                frame_id: 1,
-                local: LocalId(0),
-                projections: vec![],
-                is_mut: true,
-            })
-            .structural_eq(&Value::PlaceRef(PlaceRef {
-                frame_id: 1,
-                local: LocalId(0),
-                projections: vec![],
-                is_mut: true,
-            })),
+            Value::Option(Some(Box::new(Value::I64(1)))).structural_eq(&Value::I64(1)),
             None
         );
     }
