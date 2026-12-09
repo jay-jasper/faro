@@ -1,0 +1,372 @@
+{
+  "version": "phase0a-v1",
+  "gate": {
+    "min_pass_at_3": 0.85,
+    "max_repair_rounds": 3,
+    "min_samples_per_problem": 5,
+    "rust_baseline_categories": ["parsers", "graphs"],
+    "workaround_flag_threshold": 0.20
+  },
+  "problems": [
+    {
+      "id": "p01_kv_lexer",
+      "category": "parsers",
+      "title": "Zero-Alloc Key-Value Lexer",
+      "risk_focus": [
+        "§4.4 content-origin derivation",
+        "§4.4 multi-view retention across inout self"
+      ],
+      "prompt_file": "prompts/p01_kv_lexer.md",
+      "faro_reference": "references/faro/p01_kv_lexer.faro",
+      "rust_reference": "references/rust/p01_kv_lexer.rs",
+      "faro_compliance": {
+        "required_types": ["KvLexer", "KvToken"],
+        "required_fns": ["KvLexer.new", "KvLexer.next", "first_and_last_tokens"],
+        "require_view_struct": true,
+        "forbid_caps": ["Alloc"],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["KvLexer", "KvToken"],
+        "required_fns": ["KvLexer::new", "KvLexer::next", "first_and_last_tokens"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "p02_csv_row_splitter",
+      "category": "parsers",
+      "title": "Zero-Alloc CSV Row Splitter",
+      "risk_focus": [
+        "§4.4 content-origin derivation",
+        "§4.4 multi-view retention across inout self"
+      ],
+      "prompt_file": "prompts/p02_csv_row_splitter.md",
+      "faro_reference": "references/faro/p02_csv_row_splitter.faro",
+      "rust_reference": "references/rust/p02_csv_row_splitter.rs",
+      "faro_compliance": {
+        "required_types": ["CsvCursor", "CsvField"],
+        "required_fns": ["CsvCursor.new", "CsvCursor.next_field", "first_two_fields"],
+        "require_view_struct": true,
+        "forbid_caps": ["Alloc"],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["CsvCursor", "CsvField"],
+        "required_fns": ["CsvCursor::new", "CsvCursor::next_field", "first_two_fields"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "p03_http_header_parser",
+      "category": "parsers",
+      "title": "Zero-Alloc HTTP Header Parser",
+      "risk_focus": [
+        "§4.4 view struct return derivation",
+        "§7 typed error sets (! Err)"
+      ],
+      "prompt_file": "prompts/p03_http_header_parser.md",
+      "faro_reference": "references/faro/p03_http_header_parser.faro",
+      "rust_reference": "references/rust/p03_http_header_parser.rs",
+      "faro_compliance": {
+        "required_types": ["Header", "HeaderErr"],
+        "required_fns": ["parse_header_line", "find_header_value"],
+        "require_view_struct": true,
+        "forbid_caps": ["Alloc"],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["Header", "HeaderErr"],
+        "required_fns": ["parse_header_line", "find_header_value"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "p04_ini_section_scanner",
+      "category": "parsers",
+      "title": "Zero-Alloc INI Section & Key Scanner",
+      "risk_focus": [
+        "§4.4 content-origin derivation",
+        "§4.4 multi-view retention across inout self"
+      ],
+      "prompt_file": "prompts/p04_ini_section_scanner.md",
+      "faro_reference": "references/faro/p04_ini_section_scanner.faro",
+      "rust_reference": "references/rust/p04_ini_section_scanner.rs",
+      "faro_compliance": {
+        "required_types": ["IniScanner", "IniEntry"],
+        "required_fns": ["IniScanner.new", "IniScanner.next_entry", "first_and_last_entry"],
+        "require_view_struct": true,
+        "forbid_caps": ["Alloc"],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["IniScanner", "IniEntry"],
+        "required_fns": ["IniScanner::new", "IniScanner::next_entry", "first_and_last_entry"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "p05_json_token_cursor",
+      "category": "parsers",
+      "title": "Zero-Alloc JSON Token Cursor",
+      "risk_focus": [
+        "§4.4 content-origin derivation",
+        "§7 typed error sets (! Err)"
+      ],
+      "prompt_file": "prompts/p05_json_token_cursor.md",
+      "faro_reference": "references/faro/p05_json_token_cursor.faro",
+      "rust_reference": "references/rust/p05_json_token_cursor.rs",
+      "faro_compliance": {
+        "required_types": ["JsonTokKind", "JsonToken", "JsonErr", "JsonCursor"],
+        "required_fns": ["JsonCursor.new", "JsonCursor.next", "scan_pair"],
+        "require_view_struct": true,
+        "forbid_caps": ["Alloc"],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["JsonTokKind", "JsonToken", "JsonErr", "JsonCursor"],
+        "required_fns": ["JsonCursor::new", "JsonCursor::next", "scan_pair"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "g01_directed_weighted_graph",
+      "category": "graphs",
+      "title": "Directed Weighted Graph",
+      "risk_focus": [
+        "§5 Store<T> + Handle<T> cyclic graphs",
+        "§4.2 inout exclusivity with Store.get_mut"
+      ],
+      "prompt_file": "prompts/g01_directed_weighted_graph.md",
+      "faro_reference": "references/faro/g01_directed_weighted_graph.faro",
+      "rust_reference": "references/rust/g01_directed_weighted_graph.rs",
+      "faro_compliance": {
+        "required_types": ["GraphNode"],
+        "required_fns": ["add_node", "add_edge", "total_neighbor_weight", "has_outgoing"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["GraphNode"],
+        "required_fns": ["add_node", "add_edge", "total_neighbor_weight", "has_outgoing"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "g02_parent_child_tree",
+      "category": "graphs",
+      "title": "Mutable Parent-Child Tree",
+      "risk_focus": [
+        "§5 Store<T> + Handle<T> bidirectional links",
+        "§4.2 inout exclusivity across parent/child updates"
+      ],
+      "prompt_file": "prompts/g02_parent_child_tree.md",
+      "faro_reference": "references/faro/g02_parent_child_tree.faro",
+      "rust_reference": "references/rust/g02_parent_child_tree.rs",
+      "faro_compliance": {
+        "required_types": ["TreeNode"],
+        "required_fns": ["create_root", "add_child", "reparent", "depth_to_root"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["TreeNode"],
+        "required_fns": ["create_root", "add_child", "reparent", "depth_to_root"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "g03_doubly_linked_store_list",
+      "category": "graphs",
+      "title": "Doubly-Linked List in Store",
+      "risk_focus": [
+        "§5 Store<T> + Handle<T> prev/next links",
+        "§4.2 sequential Store.get_mut mutations"
+      ],
+      "prompt_file": "prompts/g03_doubly_linked_store_list.md",
+      "faro_reference": "references/faro/g03_doubly_linked_store_list.faro",
+      "rust_reference": "references/rust/g03_doubly_linked_store_list.rs",
+      "faro_compliance": {
+        "required_types": ["ListNode"],
+        "required_fns": ["push_front", "unlink", "list_len"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["ListNode"],
+        "required_fns": ["push_front", "unlink", "list_len"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "g04_dag_dependency_resolver",
+      "category": "graphs",
+      "title": "DAG Task Dependency Resolver",
+      "risk_focus": [
+        "§5 Store<T> + Handle<T> DAG edges",
+        "§4.2 Store.handles() iteration and Store.get_mut"
+      ],
+      "prompt_file": "prompts/g04_dag_dependency_resolver.md",
+      "faro_reference": "references/faro/g04_dag_dependency_resolver.faro",
+      "rust_reference": "references/rust/g04_dag_dependency_resolver.rs",
+      "faro_compliance": {
+        "required_types": ["TaskNode"],
+        "required_fns": ["add_task", "add_dep", "ready_count", "mark_done"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["TaskNode"],
+        "required_fns": ["add_task", "add_dep", "ready_count", "mark_done"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "g05_entity_scene_graph",
+      "category": "graphs",
+      "title": "Entity-Component Scene Graph",
+      "risk_focus": [
+        "§5 Store<T> + Handle<T> scene hierarchy",
+        "§4.2 Store.get/get_mut without aliasing"
+      ],
+      "prompt_file": "prompts/g05_entity_scene_graph.md",
+      "faro_reference": "references/faro/g05_entity_scene_graph.faro",
+      "rust_reference": "references/rust/g05_entity_scene_graph.rs",
+      "faro_compliance": {
+        "required_types": ["SceneNode"],
+        "required_fns": ["spawn_entity", "attach_child", "translate_node", "world_x"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["SceneNode"],
+        "required_fns": ["spawn_entity", "attach_child", "translate_node", "world_x"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "u01_login_form",
+      "category": "ui",
+      "title": "Reactive Login Form",
+      "risk_focus": [
+        "§5 Signal<T> + Ui capability ergonomics",
+        "§5 escaping closure captures in ui.input/button/checkbox"
+      ],
+      "prompt_file": "prompts/u01_login_form.md",
+      "faro_reference": "references/faro/u01_login_form.faro",
+      "rust_reference": "references/rust/u01_login_form.rs",
+      "faro_compliance": {
+        "required_types": ["LoginState"],
+        "required_fns": ["init_login_state", "is_login_valid", "login_view"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["LoginState"],
+        "required_fns": ["init_login_state", "is_login_valid", "login_view"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "u02_signup_wizard",
+      "category": "ui",
+      "title": "Multi-Step Signup Wizard",
+      "risk_focus": [
+        "§5 Signal<T> + Ui conditional view branching",
+        "§5 escaping closure captures in ui callbacks"
+      ],
+      "prompt_file": "prompts/u02_signup_wizard.md",
+      "faro_reference": "references/faro/u02_signup_wizard.faro",
+      "rust_reference": "references/rust/u02_signup_wizard.rs",
+      "faro_compliance": {
+        "required_types": ["WizardState"],
+        "required_fns": ["init_wizard", "can_advance", "wizard_view"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["WizardState"],
+        "required_fns": ["init_wizard", "can_advance", "wizard_view"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "u03_todo_filter_panel",
+      "category": "ui",
+      "title": "Filterable Todo Panel",
+      "risk_focus": [
+        "§5 Signal<T> inside owned Vec containers",
+        "§5 extracting trivial Signal handles before escaping closures"
+      ],
+      "prompt_file": "prompts/u03_todo_filter_panel.md",
+      "faro_reference": "references/faro/u03_todo_filter_panel.faro",
+      "rust_reference": "references/rust/u03_todo_filter_panel.rs",
+      "faro_compliance": {
+        "required_types": ["TodoFilter", "TodoPanelState"],
+        "required_fns": ["remaining_count", "todo_panel_view"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["TodoFilter", "TodoPanelState"],
+        "required_fns": ["remaining_count", "todo_panel_view"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "u04_settings_editor",
+      "category": "ui",
+      "title": "Validated Settings Editor",
+      "risk_focus": [
+        "§5 Signal<T> + Ui.set reset flows",
+        "§2 String.as_str().parse_u64() validation"
+      ],
+      "prompt_file": "prompts/u04_settings_editor.md",
+      "faro_reference": "references/faro/u04_settings_editor.faro",
+      "rust_reference": "references/rust/u04_settings_editor.rs",
+      "faro_compliance": {
+        "required_types": ["SettingsState"],
+        "required_fns": ["is_port_valid", "reset_settings", "settings_view"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["SettingsState"],
+        "required_fns": ["is_port_valid", "reset_settings", "settings_view"],
+        "forbid_unsafe": true
+      }
+    },
+    {
+      "id": "u05_cart_checkout_form",
+      "category": "ui",
+      "title": "Reactive Cart Checkout Form",
+      "risk_focus": [
+        "§5 Signal<T> + Ui.update derived totals",
+        "§2 explicit integer conversions (u64.from_u32)"
+      ],
+      "prompt_file": "prompts/u05_cart_checkout_form.md",
+      "faro_reference": "references/faro/u05_cart_checkout_form.faro",
+      "rust_reference": "references/rust/u05_cart_checkout_form.rs",
+      "faro_compliance": {
+        "required_types": ["CartState"],
+        "required_fns": ["total_cents", "checkout_view"],
+        "require_view_struct": false,
+        "forbid_caps": [],
+        "forbid_unsafe": true
+      },
+      "rust_compliance": {
+        "required_types": ["CartState"],
+        "required_fns": ["total_cents", "checkout_view"],
+        "forbid_unsafe": true
+      }
+    }
+  ]
+}

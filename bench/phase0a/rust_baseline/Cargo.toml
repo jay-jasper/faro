@@ -1,0 +1,10 @@
+[package]
+name = "faro-rust-baseline"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Zero-dependency Rust baseline runtime matching Faro Phase 0a Store/Handle/Ui/Signal/View semantics."
+
+[workspace]
+
+[dependencies]
