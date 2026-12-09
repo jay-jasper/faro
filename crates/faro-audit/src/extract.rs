@@ -35,7 +35,7 @@ pub fn extract_audit(checked: &CheckedWorkspace, elapsed_ms: u64) -> AuditReport
         .map(|sf| (sf.name.as_str(), sf.content.as_str()))
         .collect();
     let exact_errors = infer_exact_errors(&checked.parsed, typed);
-    let cap_impl_index = build_cap_impl_digested_index(checked, typed, cap_analysis);
+    let cap_impl_index = build_cap_impl_digested_index(checked, typed);
     let custom_discard_spans = build_custom_discard_spans(checked);
 
     let ctx = ExtractCtx {
@@ -138,12 +138,13 @@ impl<'a> ExtractCtx<'a> {
                     }
                 }
                 ItemKind::Extern(ext) => {
+                    let abi = ext.abi.trim_matches('"');
                     let sig_names: Vec<String> =
                         ext.sigs.iter().map(|s| format!("fn {}", s.name)).collect();
                     out.unsafe_items.push(UnsafeItemAudit {
                         kind: UnsafeKind::ExternDecl,
                         enclosing_fn: None,
-                        detail: format!("extern \"{}\" {{ {} }}", ext.abi, sig_names.join(", ")),
+                        detail: format!("extern \"{abi}\" {{ {} }}", sig_names.join(", ")),
                         span: ext.span.clone(),
                     });
                 }
@@ -151,8 +152,12 @@ impl<'a> ExtractCtx<'a> {
                     let fn_key = qualified_name(mod_prefix, &f.sig.name);
                     let has_unsafe = block_has_unsafe(&f.body);
                     let mut locals = LocalScopes::from_fn_params(&f.sig.params);
+                    let scope = ScanScope {
+                        cap_module_id: &cap_module_id,
+                        enclosing_fn: &fn_key,
+                    };
                     self.scan_block(
-                        &fn_key,
+                        scope,
                         &f.body,
                         &mut locals,
                         &mut out.cap_bindings,
@@ -209,8 +214,12 @@ impl<'a> ExtractCtx<'a> {
                         let fn_key = qualified_name(mod_prefix, &raw_key);
                         let has_unsafe = block_has_unsafe(&m.func.body);
                         let mut locals = LocalScopes::from_fn_params(&m.func.sig.params);
+                        let scope = ScanScope {
+                            cap_module_id: &cap_module_id,
+                            enclosing_fn: &fn_key,
+                        };
                         self.scan_block(
-                            &fn_key,
+                            scope,
                             &m.func.body,
                             &mut locals,
                             &mut out.cap_bindings,
@@ -451,12 +460,14 @@ impl<'a> ExtractCtx<'a> {
         let declared_uses: Vec<String> = f.sig.uses.iter().map(|p| p.segments.join(".")).collect();
         let mut expanded_uses = expand_cap_names(&self.typed.symbols, &declared_uses);
         expanded_uses.extend(expand_cap_names(&self.typed.symbols, impl_uses));
-        if let Some(avail) = self
-            .cap_analysis
-            .fn_available_caps
-            .get(&(cap_module_id.to_string(), cap_fn_key.to_string()))
-        {
-            expanded_uses.extend(avail.iter().cloned());
+        if attrs.iter().any(|a| a.name == "test") && !f.sig.has_uses_clause {
+            if let Some(avail) = self
+                .cap_analysis
+                .fn_available_caps
+                .get(&(cap_module_id.to_string(), cap_fn_key.to_string()))
+            {
+                expanded_uses.extend(avail.iter().cloned());
+            }
         }
 
         let alloc = expanded_uses.contains("Alloc");
@@ -591,7 +602,7 @@ impl<'a> ExtractCtx<'a> {
 
     fn scan_block(
         &self,
-        enclosing_fn: &str,
+        scope: ScanScope<'_>,
         block: &Block,
         locals: &mut LocalScopes,
         cap_bindings: &mut Vec<CapBindingAudit>,
@@ -599,14 +610,14 @@ impl<'a> ExtractCtx<'a> {
     ) {
         locals.push();
         for stmt in &block.stmts {
-            self.scan_stmt(enclosing_fn, stmt, locals, cap_bindings, unsafe_items);
+            self.scan_stmt(scope, stmt, locals, cap_bindings, unsafe_items);
         }
         locals.pop();
     }
 
     fn scan_stmt(
         &self,
-        enclosing_fn: &str,
+        scope: ScanScope<'_>,
         stmt: &Stmt,
         locals: &mut LocalScopes,
         cap_bindings: &mut Vec<CapBindingAudit>,
@@ -614,16 +625,16 @@ impl<'a> ExtractCtx<'a> {
     ) {
         match &stmt.kind {
             StmtKind::Let { pattern, value, .. } => {
-                self.scan_expr(enclosing_fn, value, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, value, locals, cap_bindings, unsafe_items);
                 locals.bind_pattern(pattern);
             }
             StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr(e) => {
-                self.scan_expr(enclosing_fn, e, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, e, locals, cap_bindings, unsafe_items);
             }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::While { cond, body, .. } => {
-                self.scan_expr(enclosing_fn, cond, locals, cap_bindings, unsafe_items);
-                self.scan_block(enclosing_fn, body, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, cond, locals, cap_bindings, unsafe_items);
+                self.scan_block(scope, body, locals, cap_bindings, unsafe_items);
             }
             StmtKind::For {
                 pattern,
@@ -631,15 +642,15 @@ impl<'a> ExtractCtx<'a> {
                 body,
                 ..
             } => {
-                self.scan_expr(enclosing_fn, iter, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, iter, locals, cap_bindings, unsafe_items);
                 locals.push();
                 locals.bind_pattern(pattern);
-                self.scan_block(enclosing_fn, body, locals, cap_bindings, unsafe_items);
+                self.scan_block(scope, body, locals, cap_bindings, unsafe_items);
                 locals.pop();
             }
             StmtKind::With { bindings, body } => {
                 for b in bindings {
-                    self.scan_expr(enclosing_fn, &b.value, locals, cap_bindings, unsafe_items);
+                    self.scan_expr(scope, &b.value, locals, cap_bindings, unsafe_items);
                     let val_ty = self
                         .expr_ty(&b.value.span)
                         .or_else(|| self.expr_ty(&unwrap_parens(&b.value).span));
@@ -656,7 +667,7 @@ impl<'a> ExtractCtx<'a> {
                     }
                     digested_caps.remove(&b.cap_name);
                     cap_bindings.push(CapBindingAudit {
-                        enclosing_fn: enclosing_fn.to_string(),
+                        enclosing_fn: scope.enclosing_fn.to_string(),
                         cap_name: b.cap_name.clone(),
                         impl_ty,
                         is_inout: b.is_inout,
@@ -664,18 +675,18 @@ impl<'a> ExtractCtx<'a> {
                         span: b.span.clone(),
                     });
                 }
-                self.scan_block(enclosing_fn, body, locals, cap_bindings, unsafe_items);
+                self.scan_block(scope, body, locals, cap_bindings, unsafe_items);
             }
             StmtKind::Assign { target, value } => {
-                self.scan_expr(enclosing_fn, target, locals, cap_bindings, unsafe_items);
-                self.scan_expr(enclosing_fn, value, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, target, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, value, locals, cap_bindings, unsafe_items);
             }
         }
     }
 
     fn scan_expr(
         &self,
-        enclosing_fn: &str,
+        scope: ScanScope<'_>,
         expr: &Expr,
         locals: &mut LocalScopes,
         cap_bindings: &mut Vec<CapBindingAudit>,
@@ -692,26 +703,26 @@ impl<'a> ExtractCtx<'a> {
             | ExprKind::Error => {}
             ExprKind::Tuple(es) | ExprKind::Array(es) => {
                 for e in es {
-                    self.scan_expr(enclosing_fn, e, locals, cap_bindings, unsafe_items);
+                    self.scan_expr(scope, e, locals, cap_bindings, unsafe_items);
                 }
             }
             ExprKind::ArrayRepeat { elem, count } => {
-                self.scan_expr(enclosing_fn, elem, locals, cap_bindings, unsafe_items);
-                self.scan_expr(enclosing_fn, count, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, elem, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, count, locals, cap_bindings, unsafe_items);
             }
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Field { base: inner, .. }
             | ExprKind::Await(inner)
             | ExprKind::Try(inner) => {
-                self.scan_expr(enclosing_fn, inner, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, inner, locals, cap_bindings, unsafe_items);
             }
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Index {
                 base: lhs,
                 index: rhs,
             } => {
-                self.scan_expr(enclosing_fn, lhs, locals, cap_bindings, unsafe_items);
-                self.scan_expr(enclosing_fn, rhs, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, lhs, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, rhs, locals, cap_bindings, unsafe_items);
             }
             ExprKind::Call { callee, args } => {
                 let callee_unwrapped = unwrap_parens(callee);
@@ -730,14 +741,14 @@ impl<'a> ExtractCtx<'a> {
                                     if field == "map" {
                                         unsafe_items.push(UnsafeItemAudit {
                                             kind: UnsafeKind::HardwareMap,
-                                            enclosing_fn: Some(enclosing_fn.to_string()),
+                                            enclosing_fn: Some(scope.enclosing_fn.to_string()),
                                             detail: format!("Hardware.map({arg_snippet})"),
                                             span: expr.span.clone(),
                                         });
                                     } else if field == "asm" {
                                         unsafe_items.push(UnsafeItemAudit {
                                             kind: UnsafeKind::HardwareAsm,
-                                            enclosing_fn: Some(enclosing_fn.to_string()),
+                                            enclosing_fn: Some(scope.enclosing_fn.to_string()),
                                             detail: format!("Hardware.asm({arg_snippet})"),
                                             span: expr.span.clone(),
                                         });
@@ -746,27 +757,23 @@ impl<'a> ExtractCtx<'a> {
                             }
                         }
                     }
-                    ExprKind::Ident(name)
-                        if self.expr_ty(&callee.span).is_none()
-                            && self.expr_ty(&callee_unwrapped.span).is_none()
-                            && !locals.contains(name) =>
-                    {
-                        if let Some(finfo) = self.typed.symbols.fns.get(name) {
-                            if finfo.is_extern {
-                                unsafe_items.push(UnsafeItemAudit {
-                                    kind: UnsafeKind::ExternCall,
-                                    enclosing_fn: Some(enclosing_fn.to_string()),
-                                    detail: finfo.name.clone(),
-                                    span: expr.span.clone(),
-                                });
-                            }
+                    ExprKind::Ident(name) => {
+                        if let Some(extern_name) =
+                            self.resolve_extern_callee(scope.cap_module_id, name, locals)
+                        {
+                            unsafe_items.push(UnsafeItemAudit {
+                                kind: UnsafeKind::ExternCall,
+                                enclosing_fn: Some(scope.enclosing_fn.to_string()),
+                                detail: extern_name,
+                                span: expr.span.clone(),
+                            });
                         }
                     }
                     _ => {}
                 }
-                self.scan_expr(enclosing_fn, callee, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, callee, locals, cap_bindings, unsafe_items);
                 for a in args {
-                    self.scan_expr(enclosing_fn, &a.value, locals, cap_bindings, unsafe_items);
+                    self.scan_expr(scope, &a.value, locals, cap_bindings, unsafe_items);
                 }
             }
             ExprKind::Closure { params, body } => {
@@ -774,7 +781,7 @@ impl<'a> ExtractCtx<'a> {
                 for p in params {
                     locals.insert(&p.name);
                 }
-                self.scan_expr(enclosing_fn, body, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, body, locals, cap_bindings, unsafe_items);
                 locals.pop();
             }
             ExprKind::If {
@@ -782,20 +789,20 @@ impl<'a> ExtractCtx<'a> {
                 then_block,
                 else_branch,
             } => {
-                self.scan_expr(enclosing_fn, cond, locals, cap_bindings, unsafe_items);
-                self.scan_block(enclosing_fn, then_block, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, cond, locals, cap_bindings, unsafe_items);
+                self.scan_block(scope, then_block, locals, cap_bindings, unsafe_items);
                 if let Some(eb) = else_branch {
-                    self.scan_expr(enclosing_fn, eb, locals, cap_bindings, unsafe_items);
+                    self.scan_expr(scope, eb, locals, cap_bindings, unsafe_items);
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                self.scan_expr(enclosing_fn, scrutinee, locals, cap_bindings, unsafe_items);
+                self.scan_expr(scope, scrutinee, locals, cap_bindings, unsafe_items);
                 for arm in arms {
                     locals.push();
                     locals.bind_pattern(&arm.pattern);
                     match &arm.body {
                         ArmBody::Expr(e) | ArmBody::Fail(e) | ArmBody::Return(Some(e)) => {
-                            self.scan_expr(enclosing_fn, e, locals, cap_bindings, unsafe_items);
+                            self.scan_expr(scope, e, locals, cap_bindings, unsafe_items);
                         }
                         ArmBody::Return(None) | ArmBody::Break | ArmBody::Continue => {}
                     }
@@ -805,15 +812,55 @@ impl<'a> ExtractCtx<'a> {
             ExprKind::Unsafe(b) => {
                 unsafe_items.push(UnsafeItemAudit {
                     kind: UnsafeKind::UnsafeBlock,
-                    enclosing_fn: Some(enclosing_fn.to_string()),
+                    enclosing_fn: Some(scope.enclosing_fn.to_string()),
                     detail: "unsafe { ... }".to_string(),
                     span: expr.span.clone(),
                 });
-                self.scan_block(enclosing_fn, b, locals, cap_bindings, unsafe_items);
+                self.scan_block(scope, b, locals, cap_bindings, unsafe_items);
             }
             ExprKind::Comptime(b) | ExprKind::Block(b) => {
-                self.scan_block(enclosing_fn, b, locals, cap_bindings, unsafe_items);
+                self.scan_block(scope, b, locals, cap_bindings, unsafe_items);
             }
+        }
+    }
+
+    fn resolve_extern_callee(
+        &self,
+        cap_module_id: &str,
+        name: &str,
+        locals: &LocalScopes,
+    ) -> Option<String> {
+        if locals.contains(name) {
+            return None;
+        }
+        if let Some((_, mod_name)) = cap_module_id.rsplit_once("::") {
+            if self
+                .typed
+                .symbols
+                .mod_fns
+                .contains_key(&(mod_name.to_string(), name.to_string()))
+            {
+                return None;
+            }
+        }
+        if self
+            .typed
+            .symbols
+            .private_fns
+            .contains_key(&(cap_module_id.to_string(), name.to_string()))
+        {
+            return None;
+        }
+        if self.typed.symbols.statics.contains_key(name)
+            || self.typed.symbols.consts.contains_key(name)
+        {
+            return None;
+        }
+        let finfo = self.typed.symbols.fns.get(name)?;
+        if finfo.is_extern {
+            Some(finfo.name.clone())
+        } else {
+            None
         }
     }
 
@@ -822,6 +869,12 @@ impl<'a> ExtractCtx<'a> {
             .expr_types
             .get(&(span.file.clone(), span.start, span.end))
     }
+}
+
+#[derive(Clone, Copy)]
+struct ScanScope<'a> {
+    cap_module_id: &'a str,
+    enclosing_fn: &'a str,
 }
 
 #[derive(Clone, Default)]
@@ -878,7 +931,6 @@ impl LocalScopes {
 fn build_cap_impl_digested_index(
     checked: &CheckedWorkspace,
     typed: &TypeCheckOutput,
-    cap_analysis: &CapAnalysis,
 ) -> HashMap<(String, String), BTreeSet<String>> {
     let mut index: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
 
@@ -893,18 +945,16 @@ fn build_cap_impl_digested_index(
         }
     }
 
-    for (module_id, file) in &checked.parsed {
-        collect_impl_method_caps_in_items(module_id, &file.items, typed, cap_analysis, &mut index);
+    for (_, file) in &checked.parsed {
+        collect_impl_method_caps_in_items(&file.items, typed, &mut index);
     }
 
     index
 }
 
 fn collect_impl_method_caps_in_items(
-    cap_module_id: &str,
     items: &[Item],
     typed: &TypeCheckOutput,
-    cap_analysis: &CapAnalysis,
     index: &mut HashMap<(String, String), BTreeSet<String>>,
 ) {
     for item in items {
@@ -913,9 +963,7 @@ fn collect_impl_method_caps_in_items(
                 if let Some(ref for_ty) = imp.for_type {
                     let cap_name = type_expr_head_name(&imp.target_or_trait);
                     let impl_ty_name = type_expr_head_name(for_ty);
-                    let entry = index
-                        .entry((cap_name.clone(), impl_ty_name.clone()))
-                        .or_default();
+                    let entry = index.entry((cap_name.clone(), impl_ty_name)).or_default();
                     let impl_uses: Vec<String> =
                         imp.uses.iter().map(|p| p.segments.join(".")).collect();
                     entry.extend(expand_cap_names(&typed.symbols, &impl_uses));
@@ -928,27 +976,13 @@ fn collect_impl_method_caps_in_items(
                             .map(|p| p.segments.join("."))
                             .collect();
                         entry.extend(expand_cap_names(&typed.symbols, &m_uses));
-                        let key = (
-                            cap_module_id.to_string(),
-                            format!("{impl_ty_name}.{}", m.func.sig.name),
-                        );
-                        if let Some(avail) = cap_analysis.fn_available_caps.get(&key) {
-                            entry.extend(avail.iter().cloned());
-                        }
                     }
                     entry.remove(&cap_name);
                 }
             }
             ItemKind::Mod(m) => {
                 if let Some(sub_items) = &m.items {
-                    let next_mod = format!("{cap_module_id}::{}", m.name);
-                    collect_impl_method_caps_in_items(
-                        &next_mod,
-                        sub_items,
-                        typed,
-                        cap_analysis,
-                        index,
-                    );
+                    collect_impl_method_caps_in_items(sub_items, typed, index);
                 }
             }
             _ => {}
@@ -1781,12 +1815,12 @@ pub fn on_panic(info: PanicInfo) -> Never uses [Hardware] {
         assert_eq!(m.unsafe_items[0].enclosing_fn, None);
         assert!(m.unsafe_items[0].detail.contains("BOOT_STACK"));
         assert_eq!(m.unsafe_items[1].enclosing_fn, None);
-        assert!(m.unsafe_items[1].detail.contains("memcmp"));
+        assert_eq!(m.unsafe_items[1].detail, "extern \"C\" { fn memcmp }");
         assert_eq!(
             m.unsafe_items[3].enclosing_fn.as_deref(),
             Some("call_extern")
         );
-        assert!(m.unsafe_items[3].detail.contains("memcmp"));
+        assert_eq!(m.unsafe_items[3].detail, "memcmp");
         assert_eq!(m.unsafe_items[5].enclosing_fn.as_deref(), Some("on_panic"));
         assert!(m.unsafe_items[5].detail.contains("wfi"));
 
@@ -1882,5 +1916,119 @@ pub fn handle(pg: PgDb, id: u64) -> u64 ! DbErr uses [Net, Alloc] {
         assert_eq!(app.cap_bindings[0].cap_name, "Db");
         assert_eq!(app.cap_bindings[0].impl_ty, "PgDb");
         assert_eq!(app.cap_bindings[0].digested_caps, set(&["Alloc", "Net"]));
+    }
+
+    #[test]
+    fn extracts_paren_extern_calls_private_impl_methods_private_unique_and_nested_with() {
+        let src = r#"extern "C" {
+    fn memcmp(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32
+}
+
+pub cap CapA {
+    fn op(self) -> u64
+}
+
+pub cap CapB {
+    fn op(self) -> u64
+}
+
+pub struct MultiImpl {}
+
+impl CapA for MultiImpl uses [Net] {
+    fn op(self) -> u64 { return 1 }
+}
+
+impl CapB for MultiImpl uses [Clock] {
+    fn op(self) -> u64 { return Clock.now() }
+}
+
+unique struct PrivateRes {
+    first: u64,
+    second: u64,
+}
+
+impl PrivateRes {
+    fn helper_clock(self) -> u64 {
+        return Clock.now()
+    }
+
+    pub fn run_with(self, m: MultiImpl) -> u64 uses [Net] {
+        with { CapA: m } {
+            return CapA.op()
+        }
+    }
+}
+
+pub mod nested {
+    pub fn run_with(m: MultiImpl) -> u64 uses [Clock] {
+        with { CapB: m } {
+            return CapB.op()
+        }
+    }
+
+    fn memcmp(x: u64) -> u64 {
+        return x + 1
+    }
+
+    pub fn calls_mod_shadow() -> u64 {
+        return (memcmp)(10)
+    }
+}
+
+pub fn paren_extern(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32 uses [Ffi] {
+    return unsafe { (memcmp)(a, b, n) }
+}
+"#;
+        let report = audit_from_sources(&[("edge.faro", src)]);
+        let m = &report.modules[0];
+
+        // Private unique struct must appear in unique_discards but not in exported types
+        assert!(!m.types.iter().any(|t| t.name == "PrivateRes"));
+        assert_eq!(m.unique_discards.len(), 1);
+        assert_eq!(m.unique_discards[0].type_name, "PrivateRes");
+        assert!(!m.unique_discards[0].custom_discard);
+        assert_eq!(m.unique_discards[0].drop_order, vec!["second", "first"]);
+
+        // Private inherent impl method appears in private_fns with owner + inferred_uses
+        assert_eq!(m.private_fns.len(), 2);
+        let priv_method = m
+            .private_fns
+            .iter()
+            .find(|f| f.name == "helper_clock")
+            .expect("PrivateRes.helper_clock");
+        assert_eq!(priv_method.owner.as_deref(), Some("PrivateRes"));
+        assert_eq!(priv_method.inferred_uses, set(&["Clock"]));
+
+        // Same-named methods across CapA/CapB impls must not bleed expanded_uses
+        let cap_ops: Vec<&FnAudit> = m.pub_fns.iter().filter(|f| f.name == "op").collect();
+        assert_eq!(cap_ops.len(), 2);
+        assert_eq!(cap_ops[0].expanded_uses, set(&["Net"]));
+        assert_eq!(cap_ops[1].expanded_uses, set(&["Clock"]));
+
+        // `with` bindings inside impl method and inline mod fn
+        assert_eq!(m.cap_bindings.len(), 2);
+        assert_eq!(m.cap_bindings[0].enclosing_fn, "PrivateRes.run_with");
+        assert_eq!(m.cap_bindings[0].cap_name, "CapA");
+        assert_eq!(m.cap_bindings[0].impl_ty, "MultiImpl");
+        assert_eq!(m.cap_bindings[0].digested_caps, set(&["Net"]));
+
+        assert_eq!(m.cap_bindings[1].enclosing_fn, "nested::run_with");
+        assert_eq!(m.cap_bindings[1].cap_name, "CapB");
+        assert_eq!(m.cap_bindings[1].impl_ty, "MultiImpl");
+        assert_eq!(m.cap_bindings[1].digested_caps, set(&["Clock"]));
+
+        // Parenthesized `(memcmp)(a, b, n)` in paren_extern is ExternCall,
+        // while `(memcmp)(10)` in nested::calls_mod_shadow is NOT (shadowed by nested::memcmp)
+        let extern_calls: Vec<&UnsafeItemAudit> = m
+            .unsafe_items
+            .iter()
+            .filter(|u| u.kind == UnsafeKind::ExternCall)
+            .collect();
+        assert_eq!(extern_calls.len(), 1);
+        assert_eq!(
+            extern_calls[0].enclosing_fn.as_deref(),
+            Some("paren_extern")
+        );
+        assert_eq!(extern_calls[0].detail, "memcmp");
     }
 }
