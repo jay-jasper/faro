@@ -1,0 +1,236 @@
+"""Static workaround detector for Phase 0a Faro and Rust solutions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+
+from .checker import strip_comments_and_strings
+
+
+@dataclass
+class WorkaroundFinding:
+    rule_family: str
+    pattern: str
+    count: int
+    detail: str
+
+
+_CONSTRUCTOR_NAME_RE = re.compile(r"^(?:new|init|create|make|empty|default)(?:_|$)")
+
+
+def _skip_balanced(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Given text[start] == open_ch, return index right after its matching close_ch."""
+    depth = 1
+    i = start + 1
+    n = len(text)
+    while i < n and depth > 0:
+        if text[i] == open_ch:
+            depth += 1
+        elif text[i] == close_ch:
+            depth -= 1
+        i += 1
+    return i
+
+
+def _extract_fn_signatures(cleaned: str) -> list[tuple[str, str, str]]:
+    """Return list of (fn_name, params_str, return_type_str) from stripped source."""
+    sigs: list[tuple[str, str, str]] = []
+    n = len(cleaned)
+    for match in re.finditer(r"\bfn\s+([A-Za-z_]\w*)", cleaned):
+        fn_name = match.group(1)
+        pos = match.end()
+        while pos < n and cleaned[pos].isspace():
+            pos += 1
+        if pos < n and cleaned[pos] == "<":
+            pos = _skip_balanced(cleaned, pos, "<", ">")
+            while pos < n and cleaned[pos].isspace():
+                pos += 1
+        if pos >= n or cleaned[pos] != "(":
+            continue
+        params_end = _skip_balanced(cleaned, pos, "(", ")")
+        params_str = cleaned[pos + 1 : params_end - 1]
+
+        tail_start = params_end
+        tail_end = tail_start
+        while tail_end < n and cleaned[tail_end] not in ("{", ";"):
+            tail_end += 1
+        tail = cleaned[tail_start:tail_end]
+
+        ret_str = ""
+        arrow_idx = tail.find("->")
+        if arrow_idx != -1:
+            ret_part = tail[arrow_idx + 2 :]
+            where_match = re.search(r"\bwhere\b", ret_part)
+            if where_match:
+                ret_part = ret_part[: where_match.start()]
+            ret_str = ret_part.strip()
+
+        sigs.append((fn_name, params_str, ret_str))
+    return sigs
+
+
+def _detect_index_bypass_view(
+    cleaned: str,
+    sigs: list[tuple[str, str, str]],
+    category: str,
+    lang: str,
+) -> WorkaroundFinding | None:
+    if category != "parsers":
+        return None
+
+    tuple_returns = [
+        name for name, _, ret in sigs if re.search(r"\(\s*usize\s*,\s*usize\s*\)", ret)
+    ]
+    usize_bypass_returns: list[str] = []
+    if lang == "faro" and not re.search(r"\b(?:pub\s+)?view\s+struct\b", cleaned):
+        usize_bypass_returns = [
+            name for name, _, ret in sigs if re.search(r"\busize\b", ret)
+        ]
+
+    hits = sorted(set(tuple_returns + usize_bypass_returns))
+    if not hits:
+        return None
+
+    count = len(tuple_returns) + len(usize_bypass_returns)
+    detail = f"Parser functions returning span indices instead of views: {', '.join(hits)}"
+    return WorkaroundFinding(
+        rule_family="§4.4 views",
+        pattern="index_bypass_view",
+        count=count,
+        detail=detail,
+    )
+
+
+def _detect_redundant_copy(
+    cleaned: str,
+    category: str,
+    lang: str,
+) -> WorkaroundFinding | None:
+    if category not in ("parsers", "graphs"):
+        return None
+
+    details: list[str] = []
+    total = 0
+
+    copy_hits = len(re.findall(r"\.\s*copy\s*\(", cleaned))
+    if copy_hits:
+        total += copy_hits
+        details.append(f".copy() x{copy_hits}")
+
+    to_string_hits = len(re.findall(r"\.\s*to_string\s*\(", cleaned))
+    if to_string_hits:
+        total += to_string_hits
+        details.append(f".to_string() x{to_string_hits}")
+
+    if category == "parsers":
+        if lang == "rust":
+            clone_hits = len(re.findall(r"\.\s*clone\s*\(", cleaned))
+            if clone_hits:
+                total += clone_hits
+                details.append(f".clone() x{clone_hits}")
+        elif lang == "faro":
+            alloc_hits = sum(
+                1
+                for m in re.finditer(r"\buses\s*\[([^\]]*)\]", cleaned)
+                if "Alloc" in [c.strip() for c in m.group(1).split(",")]
+            )
+            if alloc_hits:
+                total += alloc_hits
+                details.append(f"uses [Alloc] x{alloc_hits}")
+
+    if total == 0:
+        return None
+
+    return WorkaroundFinding(
+        rule_family="§4.2/§4.4 ownership",
+        pattern="redundant_copy",
+        count=total,
+        detail=", ".join(details),
+    )
+
+
+def _detect_unsafe_escape_hatch(cleaned: str) -> WorkaroundFinding | None:
+    hits = len(re.findall(r"\bunsafe\b", cleaned))
+    if hits == 0:
+        return None
+    return WorkaroundFinding(
+        rule_family="§5.7 safety",
+        pattern="unsafe_escape_hatch",
+        count=hits,
+        detail=f"Found {hits} `unsafe` occurrence(s)",
+    )
+
+
+def _detect_whole_store_clone(
+    cleaned: str,
+    sigs: list[tuple[str, str, str]],
+    category: str,
+) -> WorkaroundFinding | None:
+    if category != "graphs":
+        return None
+
+    reasons: list[str] = []
+    total = 0
+
+    returned_store_fns: list[str] = []
+    store_param_names: set[str] = set()
+    for fn_name, params_str, ret_str in sigs:
+        for param_match in re.finditer(
+            r"\b([A-Za-z_]\w*)\s*:\s*(?:&(?:mut\s+)?)?Store\s*<",
+            params_str,
+        ):
+            store_param_names.add(param_match.group(1))
+
+        if re.search(r"\bStore\s*<", ret_str):
+            has_store_param = bool(re.search(r"\bStore\s*<", params_str))
+            is_ctor = (not has_store_param) and bool(_CONSTRUCTOR_NAME_RE.match(fn_name))
+            if not is_ctor:
+                returned_store_fns.append(fn_name)
+
+    if returned_store_fns:
+        total += len(returned_store_fns)
+        reasons.append(f"functions returning Store<...>: {', '.join(returned_store_fns)}")
+
+    store_ident_pattern = (
+        "|".join(sorted({re.escape(name) for name in store_param_names} | {r"\w*store\w*"}))
+    )
+    clone_matches = re.findall(
+        rf"\b(?:{store_ident_pattern})\s*\.\s*(?:copy|clone)\s*\(",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if clone_matches:
+        total += len(clone_matches)
+        reasons.append(f"store copy/clone x{len(clone_matches)}")
+
+    if total == 0:
+        return None
+
+    return WorkaroundFinding(
+        rule_family="§4.6 Store+Handle",
+        pattern="whole_store_clone",
+        count=total,
+        detail="; ".join(reasons),
+    )
+
+
+def detect_workarounds(
+    source: str,
+    category: str,
+    lang: str = "faro",
+) -> list[WorkaroundFinding]:
+    """Detect forbidden Phase 0a workarounds in comment/string-stripped source."""
+    cleaned = strip_comments_and_strings(source)
+    sigs = _extract_fn_signatures(cleaned)
+
+    findings: list[WorkaroundFinding] = []
+    for candidate in (
+        _detect_index_bypass_view(cleaned, sigs, category, lang),
+        _detect_redundant_copy(cleaned, category, lang),
+        _detect_unsafe_escape_hatch(cleaned),
+        _detect_whole_store_clone(cleaned, sigs, category),
+    ):
+        if candidate is not None:
+            findings.append(candidate)
+    return findings
