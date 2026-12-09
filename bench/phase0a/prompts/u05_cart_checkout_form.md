@@ -5,21 +5,21 @@ Implement a reactive shopping cart checkout form that computes order totals dyna
 
 ## Behavior Requirements
 - `total_cents(state)` computes the order total in cents:
-  - Let `qty = Ui.read(state.quantity)` (converted explicitly via `u64.from_u32(qty)` in Faro, `u64::from(qty)` in Rust).
+  - Read `state.quantity` (`qty: u32`) and widen it explicitly to `u64` (`qty_u64`).
   - `subtotal = state.item_price_cents * qty_u64`.
-  - If `Ui.read(state.promo_code).as_str().eq("SAVE500")` (or `== "SAVE500"` in Rust) and `subtotal >= 500`, `discount = 500`, else `0`.
-  - If `qty > 0 && Ui.read(state.express_shipping)`, `shipping = 1500`, else `0`.
+  - If `promo_code` equals `"SAVE500"` and `subtotal >= 500`, `discount = 500`, else `0`.
+  - If `qty > 0` and `express_shipping` is `true`, `shipping = 1500`, else `0`.
   - Return `subtotal - discount + shipping`.
 - `checkout_view(state)` returns a `ui.vstack` containing:
-  - Quantity controls (`ui.hstack`) with `"-"` `ui.button` (decrements `quantity` down to `0` via `Ui.update`), quantity `ui.text`, and `"+"` `ui.button` (increments `quantity` via `Ui.update`).
+  - Quantity controls (`ui.hstack`) with `"-"` `ui.button` (decrements `quantity` down to `0`), quantity `ui.text`, and `"+"` `ui.button` (increments `quantity`).
   - Promo code `ui.input` updating `state.promo_code`.
   - Express shipping `ui.checkbox` updating `state.express_shipping`.
-  - Total summary `ui.text` displaying `total_cents(state)`.
-  - `"Checkout"` `ui.button` setting `state.checked_out` to `true` only when `Ui.read(state.quantity) > 0`.
+  - Total summary `ui.text` displaying `total_cents`.
+  - `"Checkout"` `ui.button` setting `state.checked_out` to `true` only when `quantity > 0`.
 
 ## Constraints
 - **Use `Signal<T>`, `Ui`, and `ui.*`**.
-- **Explicit numeric conversions**: In Faro, convert `u32` to `u64` using `u64.from_u32(...)` (no implicit widening or `as`).
+- **Explicit numeric conversions**: Widen `u32` to `u64` explicitly without implicit conversions or unsafe casts.
 - **No `unsafe`**.
 
 ## Faro API Contract

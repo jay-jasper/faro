@@ -38,7 +38,7 @@ DEFAULT_MANIFEST_PATH = DEFAULT_PHASE0A_DIR / "manifest.json"
 DEFAULT_RUST_BASELINE_DIR = DEFAULT_PHASE0A_DIR / "rust_baseline"
 
 _FENCE_RE = re.compile(
-    r"^[ \t]*```([A-Za-z0-9_-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$",
+    r"^[ \t]*```([^\n]*)\n(.*?)^[ \t]*```[ \t]*$",
     re.MULTILINE | re.DOTALL,
 )
 _SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
@@ -255,6 +255,8 @@ class OpenAICompatProvider(Provider):
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeError(f"Unexpected OpenAI response shape: {data}") from exc
+        if content is None:
+            raise RuntimeError("OpenAI-compatible response contained null content")
         if isinstance(content, list):
             return "".join(
                 part.get("text", "") for part in content if isinstance(part, dict)
@@ -349,13 +351,14 @@ class GeminiProvider(Provider):
 def extract_code_block(response: str, lang: str) -> str:
     """Extract fenced code block matching `lang` (or generic ```), else stripped raw text."""
     normalized = response.replace("\r\n", "\n").replace("\r", "\n")
-    target_tags = {"rust", "rs"} if lang == "rust" else {lang.lower()}
+    target_tags = {"rust", "rs"} if lang.lower() == "rust" else {lang.lower()}
 
     tagged_matches: list[str] = []
     generic_matches: list[str] = []
 
     for match in _FENCE_RE.finditer(normalized):
-        tag = match.group(1).strip().lower()
+        head = match.group(1).strip().split(",", 1)[0].strip()
+        tag = head.split()[0].lower() if head else ""
         body = match.group(2).strip()
         if tag in target_tags:
             tagged_matches.append(body)
@@ -564,6 +567,7 @@ def run_eval(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     out_path: Path | None = None,
     rust_target_dir: Path | None = None,
+    deny_rust_warnings: bool = False,
 ) -> list[dict[str, Any]]:
     """Run Phase 0a evaluation trials across the selected problems, languages, and models."""
     phase0a_dir = manifest_path.parent
@@ -593,8 +597,8 @@ def run_eval(
 
     if "rust" in active_langs:
         baseline_dir = phase0a_dir / "rust_baseline"
-        checkers["rust"] = lambda src, prob, bd=baseline_dir, td=rust_target_dir: check_rust_source(
-            src, prob, bd, target_dir=td, deny_warnings=True
+        checkers["rust"] = lambda src, prob, bd=baseline_dir, td=rust_target_dir, dw=deny_rust_warnings: check_rust_source(
+            src, prob, bd, target_dir=td, deny_warnings=dw
         )
         system_prompts["rust"] = build_system_prompt(repo_root, "rust")
 
@@ -655,6 +659,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-rounds", type=int, default=3)
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument(
+        "--deny-rust-warnings",
+        action="store_true",
+        default=False,
+        help="Treat Rust compiler warnings as errors during evaluation.",
+    )
     args = ap.parse_args(argv)
 
     langs = ["faro", "rust"] if args.lang == "both" else [args.lang]
@@ -677,6 +687,7 @@ def main(argv: list[str] | None = None) -> int:
         max_rounds=args.max_rounds,
         manifest_path=args.manifest,
         out_path=out_path,
+        deny_rust_warnings=args.deny_rust_warnings,
     )
     passed = sum(1 for t in trials if t["passed"])
     print(f"Completed {len(trials)} trial(s) ({passed}/{len(trials)} passed). Output: {out_path}")

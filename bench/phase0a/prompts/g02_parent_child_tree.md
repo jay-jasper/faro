@@ -5,7 +5,7 @@ Implement a mutable tree with bidirectional `parent` and `children` links in `St
 
 ## Behavior Requirements
 - `create_root(store, value)` inserts a `TreeNode` with `parent: None` and empty `children`, returning its `Handle<TreeNode>`.
-- `add_child(store, parent, value)` checks whether `parent` exists in `store`. If not, return `None`. Otherwise inserts a new `TreeNode(value: value, parent: Some(parent), children: Vec.new())`, appends the new handle to `parent`'s `children`, and returns `Some(child_handle)`.
+- `add_child(store, parent, value)` checks whether `parent` exists in `store`. If not, return `None`. Otherwise inserts a new `TreeNode` with `value`, `parent: Some(parent)`, and empty `children`, appends the new handle to `parent`'s `children`, and returns `Some(child_handle)`.
 - `reparent(store, node, new_parent)`:
   - Returns `false` if `node == new_parent`, or if either `node` or `new_parent` does not exist in `store`.
   - Walks `parent` links starting from `new_parent` to verify `node` is NOT an ancestor of `new_parent` (preventing cycles); if `node` is found on that chain, return `false`.

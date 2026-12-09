@@ -97,11 +97,33 @@ def _compute_lang_breakdown(
     return summary
 
 
+_RULE_FAMILY_CATEGORIES: dict[str, tuple[str, ...] | None] = {
+    "§4.4 views": ("parsers",),
+    "§4.6 Store+Handle": ("graphs",),
+    "§4.2/§4.4 ownership": ("parsers", "graphs"),
+    "§5.7 safety": None,
+}
+
+
+def _applicable_trials_for_family(
+    family: str,
+    category_counts: Counter[str],
+    total_faro: int,
+) -> int:
+    cats = _RULE_FAMILY_CATEGORIES.get(family)
+    if cats is None:
+        return total_faro
+    return sum(category_counts.get(cat, 0) for cat in cats)
+
+
 def _compute_workaround_summary(
     faro_trials: list[dict],
     threshold: float,
 ) -> dict[str, Any]:
     total_faro = len(faro_trials)
+    category_counts: Counter[str] = Counter(
+        str(t.get("category", "")) for t in faro_trials if t.get("category")
+    )
     family_trials: dict[str, int] = defaultdict(int)
     family_occ: dict[str, int] = defaultdict(int)
     pattern_trials: dict[str, int] = defaultdict(int)
@@ -130,24 +152,35 @@ def _compute_workaround_summary(
     by_rule_family: dict[str, dict[str, Any]] = {}
     for fam in sorted(family_trials):
         affected = family_trials[fam]
-        freq = affected / total_faro if total_faro > 0 else 0.0
+        applicable = _applicable_trials_for_family(fam, category_counts, total_faro)
+        applicable_freq = affected / applicable if applicable > 0 else 0.0
+        overall_freq = affected / total_faro if total_faro > 0 else 0.0
         by_rule_family[fam] = {
             "affected_trials": affected,
+            "applicable_trials": applicable,
             "total_occurrences": family_occ[fam],
-            "frequency": freq,
-            "flagged": freq >= threshold,
+            "applicable_frequency": applicable_freq,
+            "overall_frequency": overall_freq,
+            "frequency": applicable_freq,
+            "flagged": applicable_freq >= threshold,
         }
 
     by_pattern: dict[str, dict[str, Any]] = {}
     for pat in sorted(pattern_trials):
         affected = pattern_trials[pat]
-        freq = affected / total_faro if total_faro > 0 else 0.0
+        fam = pattern_family[pat]
+        applicable = _applicable_trials_for_family(fam, category_counts, total_faro)
+        applicable_freq = affected / applicable if applicable > 0 else 0.0
+        overall_freq = affected / total_faro if total_faro > 0 else 0.0
         by_pattern[pat] = {
-            "rule_family": pattern_family[pat],
+            "rule_family": fam,
             "affected_trials": affected,
+            "applicable_trials": applicable,
             "total_occurrences": pattern_occ[pat],
-            "frequency": freq,
-            "flagged": freq >= threshold,
+            "applicable_frequency": applicable_freq,
+            "overall_frequency": overall_freq,
+            "frequency": applicable_freq,
+            "flagged": applicable_freq >= threshold,
         }
 
     flagged_families = sorted(
@@ -276,7 +309,16 @@ def compute_gate_report(trials: list[dict], manifest: dict) -> dict[str, Any]:
         r_cat = _summarize_trials(
             [t for t in rust_trials if t.get("category") == cat], max_rounds
         )
-        if f_cat["total_trials"] == 0 or r_cat["total_trials"] == 0:
+        if f_cat["total_trials"] == 0 and r_cat["total_trials"] == 0:
+            status = "INCOMPLETE"
+            any_rust_incomplete = True
+            cat_comparisons[cat] = {
+                "status": status,
+                "faro_penalized_mean": f_cat["mean_repair_rounds_penalized"],
+                "rust_penalized_mean": r_cat["mean_repair_rounds_penalized"],
+            }
+            reasons.append(f"Missing both Faro and Rust baseline trials for category '{cat}'.")
+        elif f_cat["total_trials"] == 0 or r_cat["total_trials"] == 0:
             status = "pending_rust_baseline" if r_cat["total_trials"] == 0 else "INCOMPLETE"
             any_rust_incomplete = True
             cat_comparisons[cat] = {
@@ -496,14 +538,15 @@ def render_markdown(report: dict[str, Any]) -> str:
     if ws["by_rule_family"]:
         lines.extend(
             [
-                "| Rule Family | Affected Trials | Occurrences | Frequency | Flagged |",
-                "|---|---:|---:|---:|---|",
+                "| Rule Family | Affected / Applicable | Occurrences | Applicable Freq | Overall Freq | Flagged |",
+                "|---|---:|---:|---:|---:|---|",
             ]
         )
         for fam, info in ws["by_rule_family"].items():
             lines.append(
-                f"| {fam} | {info['affected_trials']} | {info['total_occurrences']} | "
-                f"{_fmt_pct(info['frequency'])} | {'YES' if info['flagged'] else 'no'} |"
+                f"| {fam} | {info['affected_trials']}/{info['applicable_trials']} | {info['total_occurrences']} | "
+                f"{_fmt_pct(info['applicable_frequency'])} | {_fmt_pct(info['overall_frequency'])} | "
+                f"{'YES' if info['flagged'] else 'no'} |"
             )
     else:
         lines.append("No workaround patterns detected in Faro trials.")

@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PHASE0A_DIR = REPO_ROOT / "bench" / "phase0a"
 MANIFEST_PATH = PHASE0A_DIR / "manifest.json"
 
+from phase0a import eval_runner, gate_report, verify_suite
 from phase0a.checker import CheckOutcome
 from phase0a.eval_runner import (
     AnthropicProvider,
@@ -23,6 +24,7 @@ from phase0a.eval_runner import (
     build_problem_prompt,
     build_system_prompt,
     extract_code_block,
+    run_eval,
     run_trial,
 )
 from phase0a.gate_report import compute_gate_report, render_markdown
@@ -111,6 +113,17 @@ class TestExtractCodeBlock(unittest.TestCase):
             extract_code_block(resp, "faro"),
             "pub fn ok() -> u64 { return 42 }",
         )
+
+    def test_extracts_case_insensitive_rust_and_fence_metadata(self):
+        resp = "```Rust,no_run\npub fn main() {}\n```"
+        self.assertEqual(extract_code_block(resp, "rust"), "pub fn main() {}")
+        self.assertEqual(extract_code_block(resp, "Rust"), "pub fn main() {}")
+
+        spaced = "```rs ignore\npub fn helper() {}\n```"
+        self.assertEqual(extract_code_block(spaced, "rust"), "pub fn helper() {}")
+
+        empty_info = "```   \npub fn generic() {}\n```"
+        self.assertEqual(extract_code_block(empty_info, "rust"), "pub fn generic() {}")
 
 
 class TestPromptsAndProviders(unittest.TestCase):
@@ -212,6 +225,28 @@ class TestPromptsAndProviders(unittest.TestCase):
             )
             self.assertIn("models/gemini-x:generateContent", captured[-1][0])
             self.assertEqual(captured[-1][2]["contents"][1]["role"], "model")
+
+    def test_openai_compat_provider_rejects_null_content(self):
+        class _FakeResponse:
+            def __init__(self, payload: dict):
+                self._body = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        with patch(
+            "phase0a.eval_runner.urllib.request.urlopen",
+            return_value=_FakeResponse({"choices": [{"message": {"content": None}}]}),
+        ):
+            oa = OpenAICompatProvider(api_key="sk-test", base_url="https://example.test/v1")
+            with self.assertRaisesRegex(RuntimeError, "null content"):
+                oa.generate("sys", [{"role": "user", "content": "hi"}], "gpt-x")
 
 
 class TestRunTrialRepairLoop(unittest.TestCase):
@@ -427,10 +462,9 @@ class TestGateReport(unittest.TestCase):
 
     def test_fail_on_high_workaround_frequency(self):
         trials = self._base_passing_trials()
-        # Flag 3 of 15 Faro trials = 20% >= 0.20 threshold in same rule family
-        faro_count = 0
+        # Flag 1 of 5 parser Faro trials = 20% applicable (>= 0.20 threshold) even with 10 clean graph+ui trials
         for t in trials:
-            if t["lang"] == "faro" and faro_count < 3:
+            if t["lang"] == "faro" and t["category"] == "parsers":
                 t["workarounds"] = [
                     {
                         "rule_family": "§4.4 views",
@@ -439,12 +473,58 @@ class TestGateReport(unittest.TestCase):
                         "detail": "synthetic",
                     }
                 ]
-                faro_count += 1
+                break
 
         report = compute_gate_report(trials, self.manifest)
         self.assertEqual(report["verdict"], "FAIL")
         self.assertEqual(report["gates"]["gate_workarounds"]["status"], "FAIL")
         self.assertIn("§4.4 views", report["workaround_summary"]["flagged_families"])
+        fam_info = report["workaround_summary"]["by_rule_family"]["§4.4 views"]
+        self.assertEqual(fam_info["applicable_trials"], 5)
+        self.assertAlmostEqual(fam_info["applicable_frequency"], 0.20)
+        self.assertAlmostEqual(fam_info["frequency"], 0.20)
+        self.assertAlmostEqual(fam_info["overall_frequency"], 1 / 15)
+
+        md = render_markdown(report)
+        self.assertIn("Applicable Freq", md)
+        self.assertIn("Overall Freq", md)
+        self.assertIn("20.0%", md)
+        self.assertIn("6.7%", md)
+
+    def test_applicable_denominators_for_all_workaround_rule_families(self):
+        # 1 of 10 parsers+graphs with ownership = 10% (not flagged), 1 of 5 graphs with Store+Handle = 20% (flagged)
+        trials = self._base_passing_trials()
+        for t in trials:
+            if t["lang"] == "faro" and t["category"] == "parsers":
+                t["workarounds"] = [
+                    {
+                        "rule_family": "§4.2/§4.4 ownership",
+                        "pattern": "redundant_copy",
+                        "count": 1,
+                        "detail": "synthetic",
+                    }
+                ]
+                break
+        for t in trials:
+            if t["lang"] == "faro" and t["category"] == "graphs":
+                t["workarounds"] = [
+                    {
+                        "rule_family": "§4.6 Store+Handle",
+                        "pattern": "whole_store_clone",
+                        "count": 1,
+                        "detail": "synthetic",
+                    }
+                ]
+                break
+
+        report = compute_gate_report(trials, self.manifest)
+        by_fam = report["workaround_summary"]["by_rule_family"]
+        self.assertEqual(by_fam["§4.2/§4.4 ownership"]["applicable_trials"], 10)
+        self.assertAlmostEqual(by_fam["§4.2/§4.4 ownership"]["applicable_frequency"], 0.10)
+        self.assertFalse(by_fam["§4.2/§4.4 ownership"]["flagged"])
+        self.assertEqual(by_fam["§4.6 Store+Handle"]["applicable_trials"], 5)
+        self.assertAlmostEqual(by_fam["§4.6 Store+Handle"]["applicable_frequency"], 0.20)
+        self.assertTrue(by_fam["§4.6 Store+Handle"]["flagged"])
 
     def test_incomplete_when_rust_trials_missing(self):
         trials = [t for t in self._base_passing_trials() if t["lang"] == "faro"]
@@ -458,6 +538,21 @@ class TestGateReport(unittest.TestCase):
         report2 = compute_gate_report(partial, self.manifest)
         self.assertEqual(report2["verdict"], "INCOMPLETE")
         self.assertEqual(report2["gates"]["gate_repair_rounds_vs_rust"]["status"], "INCOMPLETE")
+
+    def test_incomplete_reason_when_both_faro_and_rust_missing_for_category(self):
+        trials = [
+            t
+            for t in self._base_passing_trials()
+            if t["category"] != "graphs"
+        ]
+        report = compute_gate_report(trials, self.manifest)
+        self.assertEqual(report["verdict"], "INCOMPLETE")
+        graphs_cmp = report["gates"]["gate_repair_rounds_vs_rust"]["categories"]["graphs"]
+        self.assertEqual(graphs_cmp["status"], "INCOMPLETE")
+        self.assertTrue(
+            any("Faro" in r and "Rust" in r and "graphs" in r for r in report["reasons"]),
+            report["reasons"],
+        )
 
     def test_histograms_and_verified_patch_stats(self):
         trials = [
@@ -501,6 +596,94 @@ class TestGateReport(unittest.TestCase):
 
         md = render_markdown(report)
         self.assertIn("E_RUSTISM_REF_BORROW", md)
+
+
+class TestCliAndRunnerSmoke(unittest.TestCase):
+    def test_run_eval_defaults_deny_rust_warnings_false(self):
+        manifest = _load_manifest()
+        prob = manifest["problems"][0]
+        rust_ref = (PHASE0A_DIR / prob["rust_reference"]).read_text(encoding="utf-8")
+        warn_src = rust_ref + "\nfn _unused_helper() { let unused_var = 1; }\n"
+        provider = MockProvider([f"```rust\n{warn_src}\n```"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trials = run_eval(
+                provider=provider,
+                models=["mock-model"],
+                langs=["rust"],
+                problem_ids=["p01_kv_lexer"],
+                samples=1,
+                max_rounds=0,
+                rust_target_dir=Path(tmp),
+            )
+            self.assertEqual(len(trials), 1)
+            self.assertTrue(trials[0]["passed"], trials[0])
+
+            provider_strict = MockProvider([f"```rust\n{warn_src}\n```"])
+            strict_trials = run_eval(
+                provider=provider_strict,
+                models=["mock-model"],
+                langs=["rust"],
+                problem_ids=["p01_kv_lexer"],
+                samples=1,
+                max_rounds=0,
+                rust_target_dir=Path(tmp),
+                deny_rust_warnings=True,
+            )
+            self.assertEqual(len(strict_trials), 1)
+            self.assertFalse(strict_trials[0]["passed"], strict_trials[0])
+
+    def test_cli_smoke_eval_runner_gate_report_and_verify_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            trials_path = tmp_dir / "trials.jsonl"
+            md_path = tmp_dir / "report.md"
+            json_path = tmp_dir / "report.json"
+
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc_eval = eval_runner.main(
+                    [
+                        "--provider",
+                        "reference",
+                        "--problems",
+                        "p01_kv_lexer",
+                        "--samples",
+                        "1",
+                        "--out",
+                        str(trials_path),
+                    ]
+                )
+            self.assertEqual(rc_eval, 0)
+            self.assertTrue(trials_path.is_file())
+            lines = [ln for ln in trials_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2)
+            for ln in lines:
+                self.assertTrue(json.loads(ln)["passed"])
+
+            buf_report = io.StringIO()
+            with patch("sys.stdout", buf_report):
+                rc_report = gate_report.main(
+                    [
+                        "--trials",
+                        str(trials_path),
+                        "--out-md",
+                        str(md_path),
+                        "--out-json",
+                        str(json_path),
+                    ]
+                )
+            self.assertEqual(rc_report, 0)
+            self.assertTrue(md_path.is_file())
+            self.assertTrue(json_path.is_file())
+            parsed_report = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_report["verdict"], "INCOMPLETE")
+            self.assertIn("INCOMPLETE", md_path.read_text(encoding="utf-8"))
+
+        ok, errors, summary = verify_suite.verify_suite()
+        self.assertTrue(ok, errors)
+        self.assertEqual(errors, [])
+        self.assertIn("PASSED", summary)
 
 
 if __name__ == "__main__":

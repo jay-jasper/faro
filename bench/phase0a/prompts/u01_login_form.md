@@ -7,14 +7,14 @@ Implement a reactive login form with `Signal<T>` state, validation logic, and a 
 - `init_login_state` initializes `email` to `""`, `password` to `""`, `remember` to `false`, and `submitted` to `false`.
 - `is_login_valid(state)` reads `email` and `password` and returns `true` iff `email` is non-empty and `password.len() >= 6`.
 - `login_view(state)` returns a vertical stack (`ui.vstack`) containing:
-  - An email `ui.input` whose `on_change` updates `state.email` via `Ui.set`.
-  - A password `ui.input` whose `on_change` updates `state.password` via `Ui.set`.
-  - A remember-me `ui.checkbox` whose `on_toggle` updates `state.remember` via `Ui.set`.
+  - An email `ui.input` whose `on_change` updates `state.email`.
+  - A password `ui.input` whose `on_change` updates `state.password`.
+  - A remember-me `ui.checkbox` whose `on_toggle` updates `state.remember`.
   - A `"Sign In"` `ui.button` whose `on_click` sets `state.submitted` to `true` only when `is_login_valid(state)` is `true` (otherwise leaves `submitted` `false`).
   - A status `ui.text` displaying whether the form is submitted, valid, or invalid.
 
 ## Constraints
-- **Use `Signal<T>`, `Ui`, and `ui.*`**: All reactive state reads/writes must go through `Ui` (`Ui.signal`, `Ui.read`, `Ui.set`, `Ui.update`).
+- **Use `Signal<T>`, `Ui`, and `ui.*`**: All reactive state reads/writes must go through the `Ui` signal operations (`signal`, `read`, `set`, `update`).
 - **Valid escaping closures**: Closures passed to `ui.input`, `ui.checkbox`, and `ui.button` must not capture borrowed references.
 - **No `unsafe`**.
 

@@ -4,7 +4,7 @@
 Implement a directed acyclic graph (DAG) of tasks in `Store<TaskNode>` with cycle-checked dependency registration, readiness counting, and dependency-gated completion.
 
 ## Behavior Requirements
-- `add_task(store, id)` inserts `TaskNode(id: id, done: false, deps: Vec.new())` and returns its `Handle<TaskNode>`.
+- `add_task(store, id)` inserts a `TaskNode` with `id`, `done: false`, and empty `deps`, returning its `Handle<TaskNode>`.
 - `add_dep(store, task, dep)` registers that `task` depends on `dep`:
   - Return `false` if `task == dep`, or if either `task` or `dep` does not exist in `store`.
   - Check whether `task` is already reachable from `dep` via existing `deps` chains (if so, adding `task -> dep` would form a cycle — return `false`).

@@ -4,7 +4,7 @@
 Implement a doubly-linked list backed by `Store<ListNode>` and `Handle<ListNode>`, supporting front insertion, O(1) node unlinking/removal, and traversal length.
 
 ## Behavior Requirements
-- `push_front(store, head, value)` inserts a new `ListNode(value: value, prev: None, next: head)`. If `head` is `Some(h)` and `h` exists in `store`, updates `h.prev = Some(new_h)`. Returns `new_h`.
+- `push_front(store, head, value)` inserts a new `ListNode` with `value`, `prev: None`, and `next: head`. If `head` is `Some(h)` and `h` exists in `store`, updates `h.prev = Some(new_h)`. Returns `new_h`.
 - `unlink(store, head, target)`:
   - If `target` is not in `store`, returns `head` unchanged.
   - Otherwise reads `target`'s `prev` and `next` handles, removes `target` from `store` (`store.remove(target)`), updates `prev.next = next` (if `prev` is `Some`) and `next.prev = prev` (if `next` is `Some`).
@@ -12,7 +12,7 @@ Implement a doubly-linked list backed by `Store<ListNode>` and `Handle<ListNode>
 - `list_len(store, head)` walks `next` links starting at `head` (stopping if `None` or if a handle is no longer in `store`) and returns the number of reachable nodes.
 
 ## Constraints
-- **Use `Store<T>` and `Handle<T>`**: Do not use `Rc`/`RefCell` or raw pointers.
+- **Use `Store<T>` and `Handle<T>`**: Do not use reference-counted cells or raw pointers.
 - **No `unsafe`**.
 
 ## Faro API Contract

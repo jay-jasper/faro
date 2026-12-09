@@ -12,8 +12,8 @@ Implement a zero-allocation key-value lexer that scans whitespace-separated `key
 - `first_and_last_tokens(input)` scans `input` from start to finish and returns `(first, last)` simultaneously while retaining both borrowed views across repeated `next` calls. If there is only one valid token, both elements are `Some(tok)`. If there are none, return `(None, None)`.
 
 ## Constraints
-- **Zero allocation**: Do not allocate `String` or `Vec`, and do not declare `uses [Alloc]`.
-- **Borrowed views required**: `KvToken` and `KvLexer` MUST hold borrowed string slices (`str` in Faro `view struct`, `&'a str` in Rust). Returning `(usize, usize)` offset pairs instead of borrowed string slices is forbidden.
+- **Zero allocation**: Do not allocate heap memory (no dynamic `String` or `Vec` allocations or allocator usage).
+- **Borrowed views required**: `KvToken` and `KvLexer` MUST hold borrowed string slices matching the target API contract. Returning `(usize, usize)` offset pairs instead of borrowed string slices is forbidden.
 - **No `unsafe`**.
 
 ## Faro API Contract

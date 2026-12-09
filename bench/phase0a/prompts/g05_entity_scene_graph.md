@@ -4,7 +4,7 @@
 Implement a hierarchical 1D transform scene graph in `Store<SceneNode>` supporting entity spawning, cycle-safe child attachment, local translation, and world-space X coordinate evaluation.
 
 ## Behavior Requirements
-- `spawn_entity(store, id, local_x)` inserts `SceneNode(id: id, local_x: local_x, parent: None, children: Vec.new())` and returns its `Handle<SceneNode>`.
+- `spawn_entity(store, id, local_x)` inserts a `SceneNode` with `id`, `local_x`, `parent: None`, and empty `children`, returning its `Handle<SceneNode>`.
 - `attach_child(store, parent, child)`:
   - Returns `false` if `parent == child`, or if either handle does not exist in `store`, or if `child` is an ancestor of `parent` (preventing hierarchy cycles).
   - If `child` already has an `old_parent`, remove `child` from `old_parent.children`.

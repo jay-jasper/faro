@@ -29,6 +29,7 @@
       "rust_compliance": {
         "required_types": ["KvLexer", "KvToken"],
         "required_fns": ["KvLexer::new", "KvLexer::next", "first_and_last_tokens"],
+        "forbid_alloc": true,
         "forbid_unsafe": true
       }
     },
@@ -53,6 +54,7 @@
       "rust_compliance": {
         "required_types": ["CsvCursor", "CsvField"],
         "required_fns": ["CsvCursor::new", "CsvCursor::next_field", "first_two_fields"],
+        "forbid_alloc": true,
         "forbid_unsafe": true
       }
     },
@@ -77,6 +79,7 @@
       "rust_compliance": {
         "required_types": ["Header", "HeaderErr"],
         "required_fns": ["parse_header_line", "find_header_value"],
+        "forbid_alloc": true,
         "forbid_unsafe": true
       }
     },
@@ -101,6 +104,7 @@
       "rust_compliance": {
         "required_types": ["IniScanner", "IniEntry"],
         "required_fns": ["IniScanner::new", "IniScanner::next_entry", "first_and_last_entry"],
+        "forbid_alloc": true,
         "forbid_unsafe": true
       }
     },
@@ -125,6 +129,7 @@
       "rust_compliance": {
         "required_types": ["JsonTokKind", "JsonToken", "JsonErr", "JsonCursor"],
         "required_fns": ["JsonCursor::new", "JsonCursor::next", "scan_pair"],
+        "forbid_alloc": true,
         "forbid_unsafe": true
       }
     },

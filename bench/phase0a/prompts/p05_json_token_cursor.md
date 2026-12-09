@@ -1,32 +1,32 @@
 # Problem p05: Zero-Alloc JSON Token Cursor
 
 ## Goal
-Implement a zero-allocation streaming JSON lexer that yields borrowed `JsonToken` views with typed errors and retains multiple tokens across `inout self` / `&mut self` calls.
+Implement a zero-allocation streaming JSON lexer that yields borrowed `JsonToken` views with typed errors and retains multiple tokens across repeated mutable cursor calls.
 
 ## Behavior Requirements
 - `JsonCursor.next` skips ASCII whitespace (`0x20`, `0x09`, `0x0a`, `0x0d`). If at end of input, return `None`.
 - Punctuation single-byte tokens:
-  - `'{'` -> `JsonTokKind.LBrace`, `'}'` -> `JsonTokKind.RBrace`
-  - `'['` -> `JsonTokKind.LBracket`, `']'` -> `JsonTokKind.RBracket`
-  - `':'` -> `JsonTokKind.Colon`, `','` -> `JsonTokKind.Comma`
+  - `'{'` -> `LBrace`, `'}'` -> `RBrace`
+  - `'['` -> `LBracket`, `']'` -> `RBracket`
+  - `':'` -> `Colon`, `','` -> `Comma`
   - `lexeme` is the 1-byte slice of the punctuation character.
 - String literal starting with `'"'` (`0x22`):
   - Scan until the closing unescaped `'"'`, skipping escaped pairs (`'\\'` `0x5c` followed by any byte).
-  - If input ends before closing `'"'`, fail with `JsonErr.UnterminatedString`.
-  - Yield `JsonToken(kind: JsonTokKind.Str, lexeme: inner)` where `lexeme` is the slice inside the outer quotes.
+  - If input ends before closing `'"'`, fail with `JsonErr`'s `UnterminatedString` variant.
+  - Yield a `JsonToken` with kind `Str` and `lexeme` set to the slice inside the outer quotes.
 - Number literal starting with `'-'` or ASCII digit `'0'..'9'`:
-  - Consume optional `'-'`, one or more ASCII digits (fail with `JsonErr.InvalidLiteral` if `'-'` is not followed by a digit), and optional `'.'` followed by one or more ASCII digits (fail with `JsonErr.InvalidLiteral` if `'.'` has no trailing digits).
-  - Yield `JsonToken(kind: JsonTokKind.Number, lexeme: slice)`.
+  - Consume optional `'-'`, one or more ASCII digits (fail with `JsonErr`'s `InvalidLiteral` variant if `'-'` is not followed by a digit), and optional `'.'` followed by one or more ASCII digits (fail with `InvalidLiteral` if `'.'` has no trailing digits).
+  - Yield a `JsonToken` with kind `Number` and `lexeme` set to the matched number slice.
 - Keyword literals:
-  - `"true"` or `"false"` -> `JsonTokKind.Bool`; `"null"` -> `JsonTokKind.Null` (provided the slice matches the keyword and is not immediately followed by an ASCII identifier/alphanumeric byte, else fail `JsonErr.InvalidLiteral`).
-- Any other starting byte fails with `JsonErr.UnexpectedChar`.
+  - `"true"` or `"false"` -> `Bool`; `"null"` -> `Null` (provided the slice matches the keyword and is not immediately followed by an ASCII identifier/alphanumeric byte, else fail with `JsonErr`'s `InvalidLiteral` variant).
+- Any other starting byte fails with `JsonErr`'s `UnexpectedChar` variant.
 - `scan_pair(input)` creates a `JsonCursor`, reads the first token `first = cur.next()?`, reads the separator `sep = cur.next()?`:
   - If `first` is `None` or `sep` is `None`, return `(first, None)`.
   - Otherwise read `second = cur.next()?` and return `(first, second)` while keeping both borrowed `JsonToken` views alive.
 
 ## Constraints
-- **Zero allocation**: Do not allocate `String` or `Vec`, and do not declare `uses [Alloc]`.
-- **Borrowed views required**: `JsonToken` and `JsonCursor` MUST be `view struct`s (`str` in Faro, `&'a str` in Rust). Note that in Faro, `JsonTokKind` must be a fieldless `enum` (user-defined enums cannot store `view` payloads).
+- **Zero allocation**: Do not allocate heap memory (no dynamic `String` or `Vec` allocations or allocator usage).
+- **Borrowed views required**: `JsonToken` and `JsonCursor` MUST hold borrowed string slices matching the target API contract, and `JsonTokKind` must remain a fieldless enum as declared in the contract.
 - **No `unsafe`**.
 
 ## Faro API Contract

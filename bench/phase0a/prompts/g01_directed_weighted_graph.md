@@ -5,7 +5,7 @@ Implement a directed weighted graph stored in `Store<GraphNode>` using generatio
 
 ## Behavior Requirements
 - `add_node(store, label)` inserts a new `GraphNode` with `label` and an empty `edges` vector, returning its `Handle<GraphNode>`.
-- `add_edge(store, from, to, weight)` verifies both `from` and `to` exist in `store` (`store.contains(from) && store.contains(to)`). If both exist (even if `from == to`, allowing self-loops), appends `Edge(to: to, weight: weight)` to `from`'s `edges` and returns `true`; otherwise returns `false`.
+- `add_edge(store, from, to, weight)` verifies both `from` and `to` exist in `store` (`store.contains(from) && store.contains(to)`). If both exist (even if `from == to`, allowing self-loops), appends an `Edge` with `to` and `weight` to `from`'s `edges` and returns `true`; otherwise returns `false`.
 - `total_neighbor_weight(store, h)` looks up `h` in `store`; if missing returns `0`, otherwise returns the sum of `edge.weight` across all outgoing edges of `h`.
 - `has_outgoing(store, h)` returns `true` if `h` exists in `store` and has at least one outgoing edge, `false` otherwise.
 

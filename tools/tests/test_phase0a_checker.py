@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -150,6 +151,62 @@ class TestCheckCompliance(unittest.TestCase):
             ["Forbidden capability `Alloc` used in `uses [...]` clause"],
         )
 
+    def test_forbid_alloc_on_rust_parsers(self):
+        manifest = _load_manifest()
+        parser_probs = [p for p in manifest["problems"] if p["category"] == "parsers"]
+        self.assertEqual(len(parser_probs), 5)
+        for prob in parser_probs:
+            self.assertTrue(
+                prob["rust_compliance"].get("forbid_alloc"),
+                f"{prob['id']} missing forbid_alloc",
+            )
+
+        bad_snippets = [
+            "pub fn f() -> Vec<u8> { Vec::new() }",
+            "pub fn f() -> String { String::new() }",
+            "pub fn f() -> Box<u8> { Box::new(1) }",
+            "pub fn f() -> Rc<u8> { Rc::new(1) }",
+            "pub fn f() -> Arc<u8> { Arc::new(1) }",
+            "pub fn f() { let _ = vec![1, 2]; }",
+            "pub fn f() { let _ = format!(\"x\"); }",
+            "pub fn f(s: &str) { let _ = s.to_string(); }",
+            "pub fn f(s: &str) { let _ = s.to_owned(); }",
+            "pub fn f(s: &str) { let _ = s.clone(); }",
+        ]
+        for snippet in bad_snippets:
+            errs = check_compliance(snippet, "rust", {"forbid_alloc": True})
+            self.assertTrue(errs, f"Expected forbid_alloc error for: {snippet}")
+
+    def test_impl_with_where_clause_and_fn_arrow_in_generics(self):
+        rust_src = (
+            "pub struct Wrapper<F> { f: F }\n"
+            "impl<F: Fn(u8) -> u8> Wrapper<F>\n"
+            "where\n"
+            "    F: Copy,\n"
+            "{\n"
+            "    pub fn call(&self, x: u8) -> u8 { (self.f)(x) }\n"
+            "}\n"
+        )
+        errs = check_compliance(
+            rust_src,
+            "rust",
+            {"required_types": ["Wrapper"], "required_fns": ["Wrapper::call"]},
+        )
+        self.assertEqual(errs, [])
+
+        faro_src = (
+            "pub struct Wrapper<F> { f: F }\n"
+            "impl<F: Fn(u8) -> u8> Wrapper<F> uses [Alloc] where F: Copy {\n"
+            "    pub fn call(self, x: u8) -> u8 { return x }\n"
+            "}\n"
+        )
+        errs_faro = check_compliance(
+            faro_src,
+            "faro",
+            {"required_types": ["Wrapper"], "required_fns": ["Wrapper.call"]},
+        )
+        self.assertEqual(errs_faro, [])
+
 
 class TestDetectWorkarounds(unittest.TestCase):
     def test_all_15_faro_and_15_rust_references_have_zero_workarounds(self):
@@ -259,6 +316,23 @@ class TestDetectWorkarounds(unittest.TestCase):
         findings_rs = detect_workarounds(bad_rust, "parsers", lang="rust")
         self.assertTrue(any(f.pattern == "redundant_copy" for f in findings_rs))
 
+        for rust_alloc_snippet in (
+            "pub fn f(s: &str) { let _ = s.copy(); }",
+            "pub fn f(s: &str) { let _ = s.to_string(); }",
+            "pub fn f(s: &str) { let _ = s.to_owned(); }",
+            "pub fn f(s: &str) { let _ = s.clone(); }",
+            "pub fn f() -> Vec<u8> { vec![1] }",
+            "pub fn f() -> String { format!(\"a\") }",
+            "pub fn f() -> Box<u8> { Box::new(1) }",
+            "pub fn f() -> Rc<u8> { Rc::new(1) }",
+            "pub fn f() -> Arc<u8> { Arc::new(1) }",
+        ):
+            alloc_findings = detect_workarounds(rust_alloc_snippet, "parsers", lang="rust")
+            self.assertTrue(
+                any(f.pattern == "redundant_copy" for f in alloc_findings),
+                f"Expected redundant_copy for: {rust_alloc_snippet}",
+            )
+
         # UI problems legitimately use Alloc / to_string / clone
         ok_ui = (
             "pub fn view_count(n: usize) -> String uses [Alloc] {\n"
@@ -266,6 +340,22 @@ class TestDetectWorkarounds(unittest.TestCase):
             "}\n"
         )
         self.assertEqual(detect_workarounds(ok_ui, "ui", lang="faro"), [])
+
+    def test_fn_signature_with_generic_fn_arrow_and_where_clause(self):
+        bad_fn = (
+            "pub fn map_span<F: Fn(u8) -> u8>(f: F) -> (usize, usize) where F: Copy {\n"
+            "    return (0, 1)\n"
+            "}\n"
+        )
+        findings = detect_workarounds(bad_fn, "parsers", lang="rust")
+        self.assertTrue(any(f.pattern == "index_bypass_view" for f in findings))
+
+        ok_where_only = (
+            "pub struct ViewTok<'a, F: Fn(u8) -> u8> where F: Copy { pub s: &'a str, pub f: F }\n"
+            "pub fn run_cb<F>(f: F) where F: Fn(u8) -> (usize, usize) {\n"
+            "}\n"
+        )
+        self.assertEqual(detect_workarounds(ok_where_only, "parsers", lang="rust"), [])
 
     def test_detects_unsafe_escape_hatch(self):
         bad_src = (
@@ -416,13 +506,21 @@ class TestLiveCheckers(unittest.TestCase):
         ok_src = (PHASE0A_DIR / prob["rust_reference"]).read_text(encoding="utf-8")
         warn_src = ok_src + "\nfn _unused_helper() { let unused_var = 1; }\n"
 
-        allow_outcome = check_rust_source(warn_src, prob, RUST_BASELINE_DIR, deny_warnings=False)
-        self.assertTrue(allow_outcome.ok, allow_outcome.raw_feedback)
+        with patch.dict(
+            os.environ,
+            {"RUSTFLAGS": "-D warnings", "CARGO_ENCODED_RUSTFLAGS": "-D\x1fwarnings"},
+        ):
+            allow_outcome = check_rust_source(
+                warn_src, prob, RUST_BASELINE_DIR, deny_warnings=False
+            )
+            self.assertTrue(allow_outcome.ok, allow_outcome.raw_feedback)
 
-        deny_outcome = check_rust_source(warn_src, prob, RUST_BASELINE_DIR, deny_warnings=True)
-        self.assertFalse(deny_outcome.ok)
-        self.assertFalse(deny_outcome.compiler_ok)
-        self.assertTrue(len(deny_outcome.diagnostics) >= 1)
+            deny_outcome = check_rust_source(
+                warn_src, prob, RUST_BASELINE_DIR, deny_warnings=True
+            )
+            self.assertFalse(deny_outcome.ok)
+            self.assertFalse(deny_outcome.compiler_ok)
+            self.assertTrue(len(deny_outcome.diagnostics) >= 1)
 
 
 if __name__ == "__main__":

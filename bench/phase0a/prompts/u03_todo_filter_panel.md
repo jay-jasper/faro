@@ -1,13 +1,13 @@
 # Problem u03: Filterable Todo Panel
 
 ## Goal
-Implement a reactive todo filter panel where `TodoPanelState` owns a `Vec<TodoItem>` and each item holds a `Signal<bool>`, exercising extracting `trivial` `Signal` handles before capturing them inside escaping UI callbacks.
+Implement a reactive todo filter panel where `TodoPanelState` owns a `Vec<TodoItem>` and each item holds a `Signal<bool>`, with interactive filter buttons and per-item completion checkboxes.
 
 ## Behavior Requirements
 - `TodoFilter` has three variants: `All`, `Active`, `Done`.
 - `TodoItem` has `pub title: String` and `pub done: Signal<bool>`.
 - `TodoPanelState` has `pub filter: Signal<TodoFilter>` and `pub items: Vec<TodoItem>`.
-- `remaining_count(state)` counts how many items in `state.items` have `Ui.read(item.done) == false`.
+- `remaining_count(state)` counts how many items in `state.items` have their `done` signal equal to `false`.
 - `todo_panel_view(state)` renders a `ui.vstack` containing:
   - A filter bar (`ui.hstack`) with three `ui.button` controls (`"All"`, `"Active"`, `"Done"`) that set `state.filter` to the respective `TodoFilter` variant.
   - A remaining counter `ui.text` showing the count from `remaining_count(state)`.
@@ -15,7 +15,7 @@ Implement a reactive todo filter panel where `TodoPanelState` owns a `Vec<TodoIt
 
 ## Constraints
 - **Use `Signal<T>`, `Ui`, and `ui.*`**.
-- **Valid escaping closures**: In Faro, `TodoPanelState` is `owned` (because it contains `Vec`), so escaping callbacks inside `todo_panel_view` MUST NOT capture `state` directly; bind `let filter_sig = state.filter` and `let done_sig = item.done` (`Signal` is `trivial`) before creating the closures.
+- **Valid escaping closures**: Callbacks registered on UI controls must be self-contained and must not borrow or move non-Copy/owned composite state.
 - **No `unsafe`**.
 
 ## Faro API Contract

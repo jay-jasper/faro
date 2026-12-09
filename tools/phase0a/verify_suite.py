@@ -151,6 +151,11 @@ def verify_references(
             errors.append(
                 f"Rust reference {pid} failed check (deny_warnings=True): {rust_out.raw_feedback or rust_out.diagnostics}"
             )
+        rust_workarounds = detect_workarounds(rust_src, cat, lang="rust")
+        if rust_workarounds:
+            errors.append(
+                f"Rust reference {pid} triggered workarounds: {rust_workarounds}"
+            )
 
     return max_faro_ms, errors
 

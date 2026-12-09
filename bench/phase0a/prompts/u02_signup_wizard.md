@@ -10,7 +10,7 @@ Implement a multi-step signup wizard (`step` 0, 1, 2) using reactive `Signal<T>`
   - Step `1`: returns `true` iff `accepted_terms` is `true`.
   - Any other step (`>= 2`): returns `false`.
 - `wizard_view(state)` returns a `ui.vstack`:
-  - Always shows a header `ui.text` indicating the current step (`String.fmt("Step {}", ...)`).
+  - Always shows a header `ui.text` indicating the current step (e.g., `"Step <n>"`).
   - When `step == 0`: renders username `ui.input` and `"Next"` `ui.button` (advances `step` to `1` if `can_advance(state)`).
   - When `step == 1`: renders terms `ui.checkbox`, `"Back"` `ui.button` (sets `step` to `0`), and `"Next"` `ui.button` (advances `step` to `2` if `can_advance(state)`).
   - When `step >= 2`: renders summary `ui.text` with username, `"Back"` `ui.button` (sets `step` to `1`), and `"Finish"` `ui.button` (sets `completed` to `true`).

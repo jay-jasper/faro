@@ -173,16 +173,101 @@ def _top_level_code(cleaned: str) -> str:
     return "".join(out)
 
 
+def skip_balanced(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Given text[start] == open_ch, return index right after its matching close_ch."""
+    depth = 1
+    i = start + 1
+    n = len(text)
+    while i < n and depth > 0:
+        if text[i] == open_ch:
+            depth += 1
+        elif text[i] == close_ch:
+            depth -= 1
+        i += 1
+    return i
+
+
+def skip_generic_angles(text: str, start: int) -> int:
+    """Given text[start] == '<', return index right after its matching '>' (ignoring -> / =>)."""
+    depth = 1
+    i = start + 1
+    n = len(text)
+    while i < n and depth > 0:
+        two = text[i : i + 2]
+        if two in ("->", "=>"):
+            i += 2
+            continue
+        ch = text[i]
+        if ch == "(":
+            i = skip_balanced(text, i, "(", ")")
+            continue
+        if ch == "[":
+            i = skip_balanced(text, i, "[", "]")
+            continue
+        if ch == "{":
+            i = find_matching_brace(text, i) + 1
+            continue
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        i += 1
+    return i
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    return pos
+
+
 def _impl_bodies_for_type(cleaned: str, type_name: str) -> list[str]:
     """Extract bodies of inherent impl blocks targeting `type_name`."""
-    pattern = re.compile(
-        rf"\bimpl\b(?:\s*<[^>]*>)?\s+{re.escape(type_name)}\b(?:\s*<[^>]*>)?(?:\s+uses\s*\[[^\]]*\])?\s*\{{"
-    )
     bodies: list[str] = []
-    for match in pattern.finditer(cleaned):
-        open_idx = match.end() - 1
-        close_idx = find_matching_brace(cleaned, open_idx)
-        bodies.append(cleaned[open_idx + 1 : close_idx])
+    n = len(cleaned)
+    type_pat = re.compile(rf"{re.escape(type_name)}\b")
+
+    for match in re.finditer(r"\bimpl\b", cleaned):
+        pos = _skip_ws(cleaned, match.end())
+        if pos < n and cleaned[pos] == "<":
+            pos = skip_generic_angles(cleaned, pos)
+            pos = _skip_ws(cleaned, pos)
+
+        type_match = type_pat.match(cleaned, pos)
+        if type_match is None:
+            continue
+        pos = _skip_ws(cleaned, type_match.end())
+
+        if pos < n and cleaned[pos] == "<":
+            pos = skip_generic_angles(cleaned, pos)
+            pos = _skip_ws(cleaned, pos)
+
+        if re.match(r"uses\b", cleaned[pos:]):
+            pos = _skip_ws(cleaned, pos + 4)
+            if pos < n and cleaned[pos] == "[":
+                pos = skip_balanced(cleaned, pos, "[", "]")
+                pos = _skip_ws(cleaned, pos)
+
+        if re.match(r"where\b", cleaned[pos:]):
+            pos += 5
+            while pos < n and cleaned[pos] not in ("{", ";"):
+                ch = cleaned[pos]
+                if ch == "<":
+                    pos = skip_generic_angles(cleaned, pos)
+                elif ch == "(":
+                    pos = skip_balanced(cleaned, pos, "(", ")")
+                elif ch == "[":
+                    pos = skip_balanced(cleaned, pos, "[", "]")
+                else:
+                    pos += 1
+            if pos >= n or cleaned[pos] != "{":
+                continue
+
+        if pos < n and cleaned[pos] == "{":
+            close_idx = find_matching_brace(cleaned, pos)
+            bodies.append(cleaned[pos + 1 : close_idx])
+
     return bodies
 
 
@@ -279,6 +364,24 @@ def check_compliance(source: str, lang: str, compliance: dict) -> list[str]:
 
     if compliance.get("forbid_unsafe") and re.search(r"\bunsafe\b", cleaned):
         errors.append("Forbidden `unsafe` keyword found")
+
+    if lang == "rust" and compliance.get("forbid_alloc"):
+        alloc_checks = [
+            (
+                r"\b(?:Vec|String|Box|Rc|Arc)\b",
+                "heap-allocated type (`Vec`/`String`/`Box`/`Rc`/`Arc`)",
+            ),
+            (r"\b(?:vec|format)\s*!", "allocating macro (`vec!`/`format!`)"),
+            (
+                r"\.\s*(?:to_string|to_owned|clone)\s*\(",
+                "allocating method (`.to_string()`/`.to_owned()`/`.clone()`)",
+            ),
+        ]
+        for pat, desc in alloc_checks:
+            if re.search(pat, cleaned):
+                errors.append(
+                    f"Forbidden allocation construct in zero-alloc Rust solution: {desc}"
+                )
 
     return errors
 
@@ -409,6 +512,8 @@ def check_rust_source(
         (src_dir / "solution.rs").write_text(source, encoding="utf-8")
 
         env = os.environ.copy()
+        env.pop("RUSTFLAGS", None)
+        env.pop("CARGO_ENCODED_RUSTFLAGS", None)
         env["CARGO_TARGET_DIR"] = str(resolved_target)
         if deny_warnings:
             env["RUSTFLAGS"] = "-D warnings"

@@ -102,4 +102,4 @@ For UI problems (`u01`–`u05`), use `Ui`, `Signal<T>`, `View`, and `ui::*`:
   let ui_btn = ui.clone();
   ui::button("Increment", move || ui_btn.update(count, |v| v + 1))
   ```
-- **Clean compilation**: Generated code must compile with zero warnings (`RUSTFLAGS="-D warnings"`) and zero `unsafe`.
+- **Clean compilation**: Generated code must compile cleanly with zero errors and zero `unsafe`.

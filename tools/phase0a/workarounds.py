@@ -9,6 +9,8 @@ from .checker import (
     expand_cap_names,
     find_matching_brace,
     parse_cap_aliases,
+    skip_balanced,
+    skip_generic_angles,
     strip_comments_and_strings,
 )
 
@@ -27,20 +29,6 @@ _OFFSET_FIELD_RE = re.compile(
 )
 
 
-def _skip_balanced(text: str, start: int, open_ch: str, close_ch: str) -> int:
-    """Given text[start] == open_ch, return index right after its matching close_ch."""
-    depth = 1
-    i = start + 1
-    n = len(text)
-    while i < n and depth > 0:
-        if text[i] == open_ch:
-            depth += 1
-        elif text[i] == close_ch:
-            depth -= 1
-        i += 1
-    return i
-
-
 def _extract_fn_signatures(cleaned: str) -> list[tuple[str, str, str]]:
     """Return list of (fn_name, params_str, return_type_str) from stripped source."""
     sigs: list[tuple[str, str, str]] = []
@@ -51,12 +39,12 @@ def _extract_fn_signatures(cleaned: str) -> list[tuple[str, str, str]]:
         while pos < n and cleaned[pos].isspace():
             pos += 1
         if pos < n and cleaned[pos] == "<":
-            pos = _skip_balanced(cleaned, pos, "<", ">")
+            pos = skip_generic_angles(cleaned, pos)
             while pos < n and cleaned[pos].isspace():
                 pos += 1
         if pos >= n or cleaned[pos] != "(":
             continue
-        params_end = _skip_balanced(cleaned, pos, "(", ")")
+        params_end = skip_balanced(cleaned, pos, "(", ")")
         params_str = cleaned[pos + 1 : params_end - 1]
 
         tail_start = params_end
@@ -65,14 +53,13 @@ def _extract_fn_signatures(cleaned: str) -> list[tuple[str, str, str]]:
             tail_end += 1
         tail = cleaned[tail_start:tail_end]
 
+        where_match = re.search(r"\bwhere\b", tail)
+        before_where = tail[: where_match.start()] if where_match else tail
+
         ret_str = ""
-        arrow_idx = tail.find("->")
+        arrow_idx = before_where.find("->")
         if arrow_idx != -1:
-            ret_part = tail[arrow_idx + 2 :]
-            where_match = re.search(r"\bwhere\b", ret_part)
-            if where_match:
-                ret_part = ret_part[: where_match.start()]
-            ret_str = ret_part.strip()
+            ret_str = before_where[arrow_idx + 2 :].strip()
 
         sigs.append((fn_name, params_str, ret_str))
     return sigs
@@ -81,15 +68,32 @@ def _extract_fn_signatures(cleaned: str) -> list[tuple[str, str, str]]:
 def _extract_structs(cleaned: str) -> list[tuple[str | None, str, str]]:
     """Return list of (qualifier, struct_name, body_str) from stripped source."""
     structs: list[tuple[str | None, str, str]] = []
-    pattern = re.compile(
-        r"\b(?:pub\s+)?(?:(view|unique)\s+)?struct\s+([A-Za-z_]\w*)(?:\s*<[^>]*>)?\s*\{"
-    )
+    pattern = re.compile(r"\b(?:pub\s+)?(?:(view|unique)\s+)?struct\s+([A-Za-z_]\w*)")
+    n = len(cleaned)
     for match in pattern.finditer(cleaned):
         qualifier = match.group(1)
         struct_name = match.group(2)
-        open_idx = match.end() - 1
-        close_idx = find_matching_brace(cleaned, open_idx)
-        structs.append((qualifier, struct_name, cleaned[open_idx + 1 : close_idx]))
+        pos = match.end()
+        while pos < n and cleaned[pos].isspace():
+            pos += 1
+        if pos < n and cleaned[pos] == "<":
+            pos = skip_generic_angles(cleaned, pos)
+            while pos < n and cleaned[pos].isspace():
+                pos += 1
+        if re.match(r"where\b", cleaned[pos:]):
+            pos += 5
+            while pos < n and cleaned[pos] not in ("{", ";"):
+                if cleaned[pos] == "<":
+                    pos = skip_generic_angles(cleaned, pos)
+                elif cleaned[pos] == "(":
+                    pos = skip_balanced(cleaned, pos, "(", ")")
+                elif cleaned[pos] == "[":
+                    pos = skip_balanced(cleaned, pos, "[", "]")
+                else:
+                    pos += 1
+        if pos < n and cleaned[pos] == "{":
+            close_idx = find_matching_brace(cleaned, pos)
+            structs.append((qualifier, struct_name, cleaned[pos + 1 : close_idx]))
     return structs
 
 
@@ -185,10 +189,17 @@ def _detect_redundant_copy(
 
     if category == "parsers":
         if lang == "rust":
-            clone_hits = len(re.findall(r"\.\s*clone\s*\(", cleaned))
-            if clone_hits:
-                total += clone_hits
-                details.append(f".clone() x{clone_hits}")
+            rust_alloc_patterns = [
+                (r"\.\s*to_owned\s*\(", ".to_owned()"),
+                (r"\.\s*clone\s*\(", ".clone()"),
+                (r"\b(?:Vec|String|Box|Rc|Arc)\b", "alloc type"),
+                (r"\b(?:vec|format)\s*!", "alloc macro"),
+            ]
+            for pat, label in rust_alloc_patterns:
+                hits = len(re.findall(pat, cleaned))
+                if hits:
+                    total += hits
+                    details.append(f"{label} x{hits}")
         elif lang == "faro":
             aliases = parse_cap_aliases(cleaned)
             alloc_hits = 0

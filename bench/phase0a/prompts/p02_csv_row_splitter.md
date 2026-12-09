@@ -8,12 +8,12 @@ Implement a zero-allocation cursor that splits a single CSV row into borrowed fi
 - Each call to `next_field` reads one field starting at the current cursor position:
   - **Quoted field**: If the field begins with `'"'` (`0x22`), advance past the opening quote and scan until the closing `'"'` (or end of input if unclosed). Set `raw` to the borrowed slice between the quotes and `quoted` to `true`. If the closing quote is followed by `','` (`0x2c`), consume the comma and advance to the next field; otherwise advance to end of input.
   - **Unquoted field**: Scan until the next `','` (`0x2c`) or end of input. Set `raw` to the slice before the comma (or end) and `quoted` to `false`. If stopped at `','`, consume the comma.
-- If a row ends with a trailing `','` (e.g., `"a,"`), track state cleanly so the trailing empty field is yielded once as `CsvField(raw: "", quoted: false)` before returning `None` on subsequent calls.
-- `first_two_fields(line)` calls `next_field` twice and returns `(first, second)` simultaneously while keeping the first borrowed `CsvField` alive across the second `inout self` / `&mut self` call.
+- If a row ends with a trailing `','` (e.g., `"a,"`), track state cleanly so the trailing empty field is yielded once as a `CsvField` with `raw = ""` and `quoted = false` before returning `None` on subsequent calls.
+- `first_two_fields(line)` calls `next_field` twice and returns `(first, second)` simultaneously while keeping the first borrowed `CsvField` alive across the second mutable `next_field` call.
 
 ## Constraints
-- **Zero allocation**: Do not allocate `String` or `Vec`, and do not declare `uses [Alloc]`.
-- **Borrowed views required**: `CsvField` and `CsvCursor` MUST use `view struct` (`str` in Faro, `&'a str` in Rust). Do not return index offsets in place of borrowed string slices.
+- **Zero allocation**: Do not allocate heap memory (no dynamic `String` or `Vec` allocations or allocator usage).
+- **Borrowed views required**: `CsvField` and `CsvCursor` MUST hold borrowed string slices matching the target API contract. Do not return index offsets in place of borrowed string slices.
 - **No `unsafe`**.
 
 ## Faro API Contract
