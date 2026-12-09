@@ -1470,7 +1470,16 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
 
                 let lhs_ty = self.expr_ty(target);
-                let val_op = self.lower_expr_moved_if_unique(value, Some(&lhs_ty))?;
+                let mut pending_consume = Vec::new();
+                let val_op = match self.eval_pending_unique_arg(
+                    value,
+                    Some(&lhs_ty),
+                    true,
+                    &mut pending_consume,
+                )? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
                 if self.cur_bb.is_none() {
                     return Ok(None);
                 }
@@ -1478,6 +1487,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 if self.cur_bb.is_none() {
                     return Ok(None);
                 }
+                self.flush_pending_consume(&pending_consume);
                 if place.projections.is_empty() {
                     self.mark_live(place.local);
                 }
@@ -1664,6 +1674,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         let mut static_wb: Option<(String, LocalId)> = None;
         let iter_place = if is_inout && self.is_place_expr(iter) {
             let (p, wb) = self.lower_place_with_static(iter)?;
+            if self.cur_bb.is_none() {
+                return Ok(());
+            }
             static_wb = wb;
             p
         } else {
@@ -1677,6 +1690,16 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(iter_op)));
             tmp
         };
+
+        let has_static_wb = static_wb.is_some();
+        if let Some(wb) = static_wb {
+            // Keep `for inout STATIC_MUT` write-back on a loop-level scope so `return` / `fail` / `?`
+            // flush `WriteStatic`, while `break` / `continue` skip flushing until `exit_bb`.
+            self.push_scope();
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.cap_static_writebacks.push(wb);
+            }
+        }
 
         let usize_ty = Ty::Prim(PrimTy::Usize);
         let len_local = self.func.alloc_local(None, usize_ty.clone(), false, false);
@@ -1777,11 +1800,10 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         exits.extend(loop_target.break_live_uniques);
         self.intersect_live_uniques(self.scopes.len(), &exits);
         self.cur_bb = Some(exit_bb);
-        if let Some((sname, tmp_local)) = static_wb {
-            self.push_stmt(MirStmt::WriteStatic {
-                name: sname,
-                value: Operand::Copy(Place::local(tmp_local)),
-            });
+        if has_static_wb {
+            let wrapper_depth = self.scopes.len() - 1;
+            self.emit_pop_caps_to(wrapper_depth);
+            self.pop_scope();
         }
         Ok(())
     }
@@ -1895,6 +1917,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(op)));
                     (tmp, None)
                 };
+                if self.cur_bb.is_none() {
+                    return Ok((place, None));
+                }
                 if is_ref_ty(&base_ty) {
                     place = place.with_projection(Projection::Deref);
                 }
@@ -1912,9 +1937,15 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     self.push_stmt(MirStmt::Assign(tmp.clone(), Rvalue::Use(op)));
                     (tmp, None)
                 };
+                if self.cur_bb.is_none() {
+                    return Ok((place, None));
+                }
                 let idx_op = self
                     .lower_expr(index, Some(&Ty::Prim(PrimTy::Usize)))?
                     .unwrap_or(Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::Usize))));
+                if self.cur_bb.is_none() {
+                    return Ok((place, None));
+                }
                 if is_ref_ty(&base_ty) {
                     place = place.with_projection(Projection::Deref);
                 }
@@ -2068,7 +2099,16 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             ExprKind::ArrayRepeat { elem, count } => {
                 let exp_elem = expected.and_then(collection_elem_ty);
-                let elem_op = self.lower_expr_moved_if_unique(elem, exp_elem.as_ref())?;
+                let mut pending_consume = Vec::new();
+                let elem_op = match self.eval_pending_unique_arg(
+                    elem,
+                    exp_elem.as_ref(),
+                    true,
+                    &mut pending_consume,
+                )? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
                 if self.cur_bb.is_none() {
                     return Ok(None);
                 }
@@ -2078,6 +2118,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 if self.cur_bb.is_none() {
                     return Ok(None);
                 }
+                self.flush_pending_consume(&pending_consume);
                 let ty = expected.cloned().unwrap_or_else(|| self.expr_ty(cur));
                 Ok(Some(self.materialize_rvalue(
                     Rvalue::ArrayRepeat {
@@ -2128,10 +2169,16 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     }
                 }
                 let place = self.lower_place(cur)?;
+                if self.cur_bb.is_none() {
+                    return Ok(None);
+                }
                 Ok(Some(Operand::Copy(place)))
             }
             ExprKind::Index { .. } => {
                 let place = self.lower_place(cur)?;
+                if self.cur_bb.is_none() {
+                    return Ok(None);
+                }
                 Ok(Some(Operand::Copy(place)))
             }
             ExprKind::Await(inner) => self.lower_expr(inner, expected),
@@ -3651,7 +3698,10 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                let binds_any = arms.iter().any(|a| pattern_has_binding(&a.pattern));
+                let scrut_ty = self.expr_ty(scrutinee);
+                let scrut_errs = self.raw_expr_errors(scrutinee);
+                let binds_any =
+                    self.match_arms_consume_unique(arms, &scrut_ty, scrut_errs.as_ref());
                 self.collect_closure_capture_usage(scrutinee, bound, binds_any, mutated, consumed);
                 for arm in arms {
                     let mut pat_names = HashSet::new();
@@ -4048,10 +4098,8 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
     ) -> Result<Option<Operand>, String> {
         let scrut_ty = self.expr_ty(scrutinee);
         let scrut_errs = self.raw_expr_errors(scrutinee);
-        let scrut_is_unique = self.lowerer.is_unique_ty(&scrut_ty);
-        let consumes_scrutinee = scrut_is_unique
-            && !self.is_borrowed_place(scrutinee)
-            && arms.iter().any(|arm| pattern_has_binding(&arm.pattern));
+        let consumes_scrutinee = !self.is_borrowed_place(scrutinee)
+            && self.match_arms_consume_unique(arms, &scrut_ty, scrut_errs.as_ref());
 
         let scrut_op = if consumes_scrutinee || !self.is_place_expr(scrutinee) {
             self.lower_expr_moved_if_unique(scrutinee, None)?
@@ -4527,6 +4575,96 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             .map(|t| default_ty(&t.subst(&map)))
             .collect()
     }
+
+    fn pattern_binds_unique(
+        &self,
+        pat: &Pattern,
+        scrut_ty: &Ty,
+        scrut_errs: Option<&BTreeSet<String>>,
+    ) -> bool {
+        let errs_empty = scrut_errs.is_none_or(|e| e.is_empty());
+        match &pat.kind {
+            PatternKind::Ident(name) => {
+                name != "None"
+                    && name != "_"
+                    && errs_empty
+                    && self.lowerer.is_unique_ty(&default_ty(scrut_ty))
+            }
+            PatternKind::Tuple(elems) => match elems.len() {
+                0 => false,
+                1 => self.pattern_binds_unique(&elems[0], scrut_ty, scrut_errs),
+                _ => match scrut_ty {
+                    Ty::Tuple(tys) => elems
+                        .iter()
+                        .zip(tys.iter())
+                        .any(|(p, t)| self.pattern_binds_unique(p, &default_ty(t), scrut_errs)),
+                    _ => false,
+                },
+            },
+            PatternKind::Call { path, args } => {
+                if path.as_slice() == ["Some"] || path.as_slice() == ["Option", "Some"] {
+                    let inner = match scrut_ty {
+                        Ty::Named { name, args: targs } if name == "Option" => {
+                            targs.first().map(default_ty).unwrap_or(Ty::Error)
+                        }
+                        _ => Ty::Error,
+                    };
+                    args.first()
+                        .is_some_and(|p| self.pattern_binds_unique(p, &inner, None))
+                } else if path.as_slice() == ["Ok"] {
+                    args.first()
+                        .is_some_and(|p| self.pattern_binds_unique(p, scrut_ty, None))
+                } else if path.as_slice() == ["Err"] {
+                    false
+                } else {
+                    let (enum_name, variant) = if path.len() == 2 {
+                        (Some(path[0].as_str()), path[1].as_str())
+                    } else {
+                        (None, path.first().map(String::as_str).unwrap_or(""))
+                    };
+                    let head_name = enum_name
+                        .map(str::to_string)
+                        .or_else(|| type_head_name(scrut_ty));
+                    let payload_tys =
+                        self.resolve_enum_payload_tys(head_name.as_deref(), variant, scrut_ty);
+                    args.iter()
+                        .zip(payload_tys.iter())
+                        .any(|(p, pt)| self.pattern_binds_unique(p, pt, None))
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn pattern_binds_ok_unique(&self, pat: &Pattern, scrut_ty: &Ty) -> bool {
+        match &pat.kind {
+            PatternKind::Call { path, args } if path.as_slice() == ["Ok"] => args
+                .first()
+                .is_some_and(|p| self.pattern_binds_unique(p, scrut_ty, None)),
+            PatternKind::Tuple(elems) if elems.len() == 1 => {
+                self.pattern_binds_ok_unique(&elems[0], scrut_ty)
+            }
+            _ => false,
+        }
+    }
+
+    fn match_arms_consume_unique(
+        &self,
+        arms: &[MatchArm],
+        scrut_ty: &Ty,
+        scrut_errs: Option<&BTreeSet<String>>,
+    ) -> bool {
+        if !self.lowerer.is_unique_ty(scrut_ty) {
+            return false;
+        }
+        if scrut_errs.is_none_or(|e| e.is_empty()) {
+            arms.iter()
+                .any(|arm| self.pattern_binds_unique(&arm.pattern, scrut_ty, scrut_errs))
+        } else {
+            arms.iter()
+                .any(|arm| self.pattern_binds_ok_unique(&arm.pattern, scrut_ty))
+        }
+    }
 }
 
 fn is_prelude(module_id: &str) -> bool {
@@ -4656,16 +4794,6 @@ fn expr_place_root(expr: &Expr) -> Option<String> {
             }
             _ => return None,
         }
-    }
-}
-
-fn pattern_has_binding(pat: &Pattern) -> bool {
-    match &pat.kind {
-        PatternKind::Ident(n) => n != "_" && n != "None",
-        PatternKind::Tuple(ps) | PatternKind::Call { args: ps, .. } => {
-            ps.iter().any(pattern_has_binding)
-        }
-        _ => false,
     }
 }
 
@@ -6067,5 +6195,149 @@ pub fn test_if_u8_and_option(c: bool, x: u8, opt: Option<u8>) -> bool {
             })
         });
         assert!(has_wrap_some && has_wrap_none && has_is_some && has_is_none);
+    }
+
+    #[test]
+    fn unique_nonconsuming_enum_match_and_assign_target_try_unwind() {
+        let src = r#"
+pub enum MyErr { Fail }
+
+pub unique struct UTok {
+    pub id: i64,
+}
+impl UTok {
+    pub fn new(id: i64) -> UTok { return UTok(id: id) }
+    pub fn discard(take self) { let _ = self.id }
+}
+
+pub enum UChoice {
+    Int(i64),
+    Tok(UTok),
+}
+impl UChoice {
+    pub fn consume(take self) {
+        match self {
+            UChoice.Int(n) => { let _ = n },
+            UChoice.Tok(t) => t.discard(),
+        }
+    }
+}
+
+pub fn step_idx(ok: bool) -> usize ! MyErr {
+    if !ok { fail MyErr.Fail }
+    return 0
+}
+
+pub fn test_match_non_unique_arm_then_try(ok: bool) -> i64 ! MyErr {
+    let x = UChoice.Tok(UTok.new(1))
+    match x {
+        UChoice.Int(n) => { let _ = n },
+        UChoice.Tok(_) => {},
+    }
+    let _ = step_idx(ok)?
+    x.consume()
+    return 1
+}
+
+pub fn test_assign_rhs_before_target_try(ok: bool) -> [UTok; 2] ! MyErr {
+    let mut arr = [UTok.new(10), UTok.new(20)]
+    let t = UTok.new(30)
+    arr[step_idx(ok)?] = t
+    return arr
+}
+
+static mut LOOP_ARR: [i64; 2] = [1, 2]
+
+pub fn test_for_inout_static_mut_early_return(flag: bool) -> i64 uses [Global, RawMem] {
+    unsafe {
+        for inout x in LOOP_ARR {
+            x = x + 1
+            if flag {
+                return x
+            }
+        }
+    }
+    return 0
+}
+"#;
+        let prog = lower_single("rereview_reg.faro", src);
+
+        // 1. Matching `UChoice` on non-unique payload (`Int(n)`) and `_` (`Tok(_)`) does not
+        //    falsely consume `x`, so `x` gets `DiscardUnique` on `step_fail(ok)?`.
+        let match_fn = prog
+            .get_fn(
+                prog.lookup_fn("rereview_reg.faro", "test_match_non_unique_arm_then_try")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_valid_cfg(match_fn);
+        let x_local = match_fn
+            .locals
+            .iter()
+            .find(|l| l.name.as_deref() == Some("x"))
+            .expect("local x")
+            .id;
+        let x_discarded_on_fail = match_fn.blocks.iter().any(|bb| {
+            matches!(bb.terminator, Terminator::Fail(_))
+                && bb
+                    .stmts
+                    .iter()
+                    .any(|s| matches!(s, MirStmt::DiscardUnique { local, .. } if *local == x_local))
+        });
+        assert!(
+            x_discarded_on_fail,
+            "expected `x` to remain live across non-consuming match and get DiscardUnique on `?`"
+        );
+
+        // 2. `arr[step_fail(ok)? as usize] = t` evaluates `t` before `step_fail(ok)?`, so `t` stays
+        //    live during target index evaluation and gets `DiscardUnique` on unwind.
+        let assign_fn = prog
+            .get_fn(
+                prog.lookup_fn("rereview_reg.faro", "test_assign_rhs_before_target_try")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_valid_cfg(assign_fn);
+        let t_local = assign_fn
+            .locals
+            .iter()
+            .find(|l| l.name.as_deref() == Some("t"))
+            .expect("local t")
+            .id;
+        let t_discarded_on_fail = assign_fn.blocks.iter().any(|bb| {
+            matches!(bb.terminator, Terminator::Fail(_))
+                && bb
+                    .stmts
+                    .iter()
+                    .any(|s| matches!(s, MirStmt::DiscardUnique { local, .. } if *local == t_local))
+        });
+        assert!(
+            t_discarded_on_fail,
+            "expected RHS `t` to receive DiscardUnique when target index `?` unwinds"
+        );
+
+        // 3. `for inout x in LOOP_ARR` with early `return` flushes `WriteStatic { name: "LOOP_ARR" }`
+        //    on the return block as well as on normal exit.
+        let for_fn = prog
+            .get_fn(
+                prog.lookup_fn(
+                    "rereview_reg.faro",
+                    "test_for_inout_static_mut_early_return",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_valid_cfg(for_fn);
+        let return_writes_static = for_fn.blocks.iter().any(|bb| {
+            matches!(bb.terminator, Terminator::Return(_))
+                && bb
+                    .stmts
+                    .iter()
+                    .any(|s| matches!(s, MirStmt::WriteStatic { name, .. } if name == "LOOP_ARR"))
+        });
+        assert!(
+            return_writes_static,
+            "expected early return inside `for inout LOOP_ARR` to emit WriteStatic"
+        );
     }
 }
