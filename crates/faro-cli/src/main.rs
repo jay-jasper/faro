@@ -6,13 +6,14 @@ use faro_types::{check_files, CheckUnit};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--json] [--show-private] <file_or_dir>...\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--json] [--show-private] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -227,6 +228,86 @@ fn run_audit(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_mcp(args: &[String]) -> ExitCode {
+    let mut root_arg: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--root" {
+            if root_arg.is_some() {
+                eprintln!("Duplicate `--root` option for `faro mcp`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("Missing directory after `--root` for `faro mcp`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            };
+            if val.is_empty() {
+                eprintln!("Empty directory for `--root` in `faro mcp`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            root_arg = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--root=") {
+            if root_arg.is_some() {
+                eprintln!("Duplicate `--root` option for `faro mcp`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            if val.is_empty() {
+                eprintln!("Empty directory for `--root` in `faro mcp`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            root_arg = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro mcp`: {arg}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        } else {
+            eprintln!("Unexpected positional argument for `faro mcp`: {arg}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
+    }
+
+    let root = match root_arg {
+        Some(path) => path,
+        None => match env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(e) => {
+                eprintln!("error: failed to determine current directory: {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+
+    if !root.exists() {
+        eprintln!("error: --root path does not exist: {}", root.display());
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+    if !root.is_dir() {
+        eprintln!("error: --root path is not a directory: {}", root.display());
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+
+    let stdin = io::stdin().lock();
+    let stdout = io::stdout().lock();
+    match faro_mcp::server::serve_stdio(stdin, stdout, root) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: mcp server failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -237,6 +318,7 @@ fn main() -> ExitCode {
     match cmd {
         "check" => run_check(&args[1..]),
         "audit" => run_audit(&args[1..]),
+        "mcp" => run_mcp(&args[1..]),
         "spec" => {
             if args.get(1).map(String::as_str) == Some("--ai") && args.len() == 2 {
                 print!("{AI_PRIMER}");

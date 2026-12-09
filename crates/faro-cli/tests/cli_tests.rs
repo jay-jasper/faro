@@ -1,6 +1,10 @@
+use faro_mcp::{parse_json, Json};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -659,4 +663,304 @@ fn audit_returns_exit_2_and_usage_on_bad_flags_missing_paths_or_no_paths() {
     assert!(missing.stdout.is_empty());
     let missing_err = String::from_utf8(missing.stderr).unwrap();
     assert!(missing_err.contains("Usage:"), "{missing_err}");
+}
+
+static MCP_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct McpTempDir {
+    path: PathBuf,
+}
+
+impl McpTempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = MCP_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "faro_cli_mcp_{prefix}_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&full, content).expect("write test file");
+        full
+    }
+}
+
+impl Drop for McpTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_mcp_sample_workspace(prefix: &str) -> McpTempDir {
+    let tmp = McpTempDir::new(prefix);
+    tmp.write(
+        "ledger.faro",
+        r#"pub struct Account {
+    pub balance: u64,
+    invariant balance >= 0
+}
+
+impl Account {
+    pub fn debit(inout self, amount: u64) uses [Clock]
+    contract {
+        require amount > 0
+        ensure self.balance <= old(self.balance)
+    }
+    {
+        let _t = Clock.now()
+        self.balance = self.balance - amount
+    }
+}
+"#,
+    );
+    tmp.write(
+        "service.faro",
+        r#"fn apply_fee(inout acc: Account) {
+    acc.debit(10)
+}
+
+pub fn settle(inout acc: Account) uses [Clock]
+contract {
+    require acc.balance >= 10
+    ensure acc.balance < old(acc.balance)
+}
+{
+    apply_fee(inout acc)
+}
+"#,
+    );
+    tmp.write(
+        "broken.faro",
+        "pub fn broken_tick() -> u64 {\n    return Clock.now()\n}\n",
+    );
+    tmp
+}
+
+fn run_mcp_subprocess(
+    args: &[&str],
+    cwd: Option<&Path>,
+    requests: &[&str],
+) -> (Option<i32>, Vec<Json>, String) {
+    let mut cmd = faro_bin();
+    cmd.arg("mcp")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().expect("spawn faro mcp");
+    let payload = format!("{}\n", requests.join("\n"));
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let output = std::thread::scope(|s| {
+        s.spawn(move || {
+            stdin.write_all(payload.as_bytes()).expect("write stdin");
+            stdin.flush().expect("flush stdin");
+            drop(stdin);
+        });
+        child.wait_with_output().expect("wait for faro mcp")
+    });
+    let stdout = String::from_utf8(output.stdout).expect("valid UTF-8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("valid UTF-8 stderr");
+    let responses = stdout
+        .lines()
+        .map(|line| parse_json(line).expect("response line must be valid JSON"))
+        .collect();
+    (output.status.code(), responses, stderr)
+}
+
+fn assert_mcp_tool_ok(resp: &Json, expected_id: i64) -> Json {
+    assert_eq!(resp.get("jsonrpc").and_then(Json::as_str), Some("2.0"));
+    assert_eq!(resp.get("id").and_then(Json::as_i64), Some(expected_id));
+    let res = resp.get("result").expect("expected tool result");
+    assert_eq!(res.get("isError").and_then(Json::as_bool), Some(false));
+    let content = res.get("content").and_then(Json::as_array).unwrap();
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0].get("type").and_then(Json::as_str), Some("text"));
+    let text = content[0].get("text").and_then(Json::as_str).unwrap();
+    let parsed_text = parse_json(text).expect("content[0].text is valid JSON");
+    let structured = res
+        .get("structuredContent")
+        .expect("expected structuredContent");
+    assert_eq!(&parsed_text, structured);
+    structured.clone()
+}
+
+#[test]
+fn mcp_stdio_subprocess_runs_full_session_and_all_six_tools_without_modifying_disk() {
+    let tmp = create_mcp_sample_workspace("e2e");
+    let broken_path = tmp.path.join("broken.faro");
+    let ledger_path = tmp.path.join("ledger.faro");
+    let service_path = tmp.path.join("service.faro");
+    let broken_before = fs::read(&broken_path).unwrap();
+    let ledger_before = fs::read(&ledger_path).unwrap();
+    let service_before = fs::read(&service_path).unwrap();
+
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"cli-e2e","version":"1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query_audit","arguments":{"module":"ledger.faro","show_private":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"std_lookup","arguments":{"symbol":"Vec"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"speculative_check","arguments":{"edits":[{"file":"broken.faro","content":"pub fn broken_tick() -> u64 uses [Clock] {\n    return Clock.now()\n}\n"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"blast_radius","arguments":{"symbol":"Account.debit"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"explain","arguments":{"code":"E_CAP_MISSING"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"run_contracts","arguments":{"symbol":"Account.debit","paths":["ledger.faro"]}}}"#,
+    ];
+
+    let root_str = tmp.path.to_str().unwrap();
+    let (code, responses, stderr) = run_mcp_subprocess(&["--root", root_str], None, &requests);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(stderr.is_empty(), "expected empty stderr, got: {stderr}");
+    assert_eq!(
+        responses.len(),
+        8,
+        "expected 8 JSON-RPC responses (notification suppressed)"
+    );
+
+    // 1. initialize
+    assert_eq!(responses[0].get("id").and_then(Json::as_i64), Some(1));
+    let init_res = responses[0].get("result").unwrap();
+    assert_eq!(
+        init_res.get("protocolVersion").and_then(Json::as_str),
+        Some("2025-03-26")
+    );
+    assert_eq!(
+        init_res
+            .get("serverInfo")
+            .and_then(|s| s.get("name"))
+            .and_then(Json::as_str),
+        Some("faro-mcp")
+    );
+
+    // 2. tools/list
+    assert_eq!(responses[1].get("id").and_then(Json::as_i64), Some(2));
+    let tools = responses[1]
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(tools.len(), 6);
+
+    // 3. query_audit
+    let audit_sc = assert_mcp_tool_ok(&responses[2], 3);
+    assert_eq!(audit_sc.get("ok").and_then(Json::as_bool), Some(true));
+    assert!(audit_sc.get("audit").is_some());
+
+    // 4. std_lookup
+    let std_sc = assert_mcp_tool_ok(&responses[3], 4);
+    assert!(std_sc.get("count").and_then(Json::as_i64).unwrap_or(0) >= 1);
+
+    // 5. speculative_check fixes broken.faro in-memory and leaves disk byte-for-byte unchanged
+    let spec_sc = assert_mcp_tool_ok(&responses[4], 5);
+    assert_eq!(
+        spec_sc.get("ok").and_then(Json::as_bool),
+        Some(true),
+        "speculative_check output: {spec_sc:?}"
+    );
+    assert_eq!(
+        spec_sc
+            .get("diagnostics")
+            .and_then(Json::as_array)
+            .map(|d| d.len()),
+        Some(0),
+        "speculative_check output: {spec_sc:?}"
+    );
+    assert_eq!(fs::read(&broken_path).unwrap(), broken_before);
+    assert_eq!(fs::read(&ledger_path).unwrap(), ledger_before);
+    assert_eq!(fs::read(&service_path).unwrap(), service_before);
+
+    // 6. blast_radius
+    let blast_sc = assert_mcp_tool_ok(&responses[5], 6);
+    let callers = blast_sc
+        .get("transitive_callers")
+        .and_then(Json::as_array)
+        .unwrap();
+    assert!(callers.contains(&Json::Str("apply_fee".into())));
+    assert!(callers.contains(&Json::Str("settle".into())));
+
+    // 7. explain
+    let explain_sc = assert_mcp_tool_ok(&responses[6], 7);
+    assert_eq!(explain_sc.get("found").and_then(Json::as_bool), Some(true));
+
+    // 8. run_contracts
+    let contracts_sc = assert_mcp_tool_ok(&responses[7], 8);
+    assert_eq!(
+        contracts_sc.get("found").and_then(Json::as_bool),
+        Some(true),
+        "run_contracts output: {contracts_sc:?}"
+    );
+    assert_eq!(
+        contracts_sc.get("status").and_then(Json::as_str),
+        Some("tier2_pending_mir")
+    );
+}
+
+#[test]
+fn mcp_defaults_root_to_current_dir_and_supports_root_equals_syntax() {
+    let tmp = create_mcp_sample_workspace("cwd_and_eq");
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query_audit","arguments":{"module":"ledger.faro"}}}"#,
+    ];
+
+    let (code_cwd, resp_cwd, err_cwd) = run_mcp_subprocess(&[], Some(&tmp.path), &requests);
+    assert_eq!(code_cwd, Some(0), "stderr: {err_cwd}");
+    assert!(err_cwd.is_empty());
+    assert_eq!(resp_cwd.len(), 2);
+    let audit_cwd = assert_mcp_tool_ok(&resp_cwd[1], 2);
+    assert_eq!(audit_cwd.get("ok").and_then(Json::as_bool), Some(true));
+
+    let eq_flag = format!("--root={}", tmp.path.display());
+    let (code_eq, resp_eq, err_eq) = run_mcp_subprocess(&[eq_flag.as_str()], None, &requests);
+    assert_eq!(code_eq, Some(0), "stderr: {err_eq}");
+    assert!(err_eq.is_empty());
+    assert_eq!(resp_eq.len(), 2);
+    let audit_eq = assert_mcp_tool_ok(&resp_eq[1], 2);
+    assert_eq!(audit_eq.get("ok").and_then(Json::as_bool), Some(true));
+}
+
+#[test]
+fn mcp_returns_exit_2_and_usage_on_invalid_flags_or_bad_root() {
+    let tmp = McpTempDir::new("bad_args");
+    let file_path = tmp.write("not_a_dir.faro", "pub fn ok() -> u64 { return 1 }\n");
+    let missing_dir = tmp.path.join("does_not_exist");
+
+    let cases: &[&[&str]] = &[
+        &["mcp", "--bogus"],
+        &["mcp", "--root"],
+        &["mcp", "--root="],
+        &["mcp", "extra_positional"],
+        &["mcp", "--root", missing_dir.to_str().unwrap()],
+        &["mcp", "--root", file_path.to_str().unwrap()],
+    ];
+
+    for args in cases {
+        let out = faro_bin().args(*args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        assert!(out.stdout.is_empty(), "args: {args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("Usage:"),
+            "expected Usage on stderr for {args:?}, got: {stderr}"
+        );
+        assert!(
+            stderr.contains("faro mcp"),
+            "expected `faro mcp` in usage for {args:?}, got: {stderr}"
+        );
+    }
 }

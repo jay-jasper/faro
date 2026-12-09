@@ -28,6 +28,7 @@ dependencies = [
  "faro-audit",
  "faro-check",
  "faro-diag",
+ "faro-mcp",
  "faro-syntax",
  "faro-types",
 ]
