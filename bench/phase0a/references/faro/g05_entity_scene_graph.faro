@@ -1,0 +1,116 @@
+pub struct SceneNode {
+    pub id: u64,
+    pub local_x: i64,
+    pub parent: Option<Handle<SceneNode>>,
+    pub children: Vec<Handle<SceneNode>>,
+}
+
+fn remove_child_handle(inout xs: Vec<Handle<SceneNode>>, target: Handle<SceneNode>) {
+    let mut i: usize = 0
+    let mut found: Option<usize> = None
+    for item in xs {
+        if item == target && found == None {
+            found = Some(i)
+        }
+        i = i + 1
+    }
+    match found {
+        Some(idx) => {
+            let _ = xs.take_at(idx)
+        }
+        None => {}
+    }
+}
+
+pub fn spawn_entity(inout store: Store<SceneNode>, id: u64, local_x: i64) -> Handle<SceneNode> uses [Alloc] {
+    let empty: Vec<Handle<SceneNode>> = Vec.new()
+    return store.insert(SceneNode(id: id, local_x: local_x, parent: None, children: empty))
+}
+
+pub fn attach_child(inout store: Store<SceneNode>, parent: Handle<SceneNode>, child: Handle<SceneNode>) -> bool uses [Alloc] {
+    if parent == child || !store.contains(parent) || !store.contains(child) {
+        return false
+    }
+
+    let mut cur: Option<Handle<SceneNode>> = Some(parent)
+    while cur != None {
+        let h = match cur {
+            Some(x) => x,
+            None => break,
+        }
+        if h == child {
+            return false
+        }
+        cur = match store.get(h) {
+            Some(n) => n.parent,
+            None => None,
+        }
+    }
+
+    let old_parent: Option<Handle<SceneNode>> = match store.get(child) {
+        Some(c) => c.parent,
+        None => return false,
+    }
+
+    match old_parent {
+        Some(op) => {
+            match store.get_mut(op) {
+                Some(p) => {
+                    remove_child_handle(inout p.children, child)
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    match store.get_mut(child) {
+        Some(c) => {
+            c.parent = Some(parent)
+        }
+        None => return false,
+    }
+
+    match store.get_mut(parent) {
+        Some(p) => {
+            p.children.push(child)
+        }
+        None => return false,
+    }
+
+    return true
+}
+
+pub fn translate_node(inout store: Store<SceneNode>, node: Handle<SceneNode>, dx: i64) -> bool {
+    match store.get_mut(node) {
+        Some(n) => {
+            n.local_x = n.local_x + dx
+            return true
+        }
+        None => return false,
+    }
+}
+
+pub fn world_x(store: Store<SceneNode>, node: Handle<SceneNode>) -> Option<i64> {
+    if !store.contains(node) {
+        return None
+    }
+    let mut total: i64 = 0
+    let mut cur: Option<Handle<SceneNode>> = Some(node)
+    while cur != None {
+        let h = match cur {
+            Some(x) => x,
+            None => break,
+        }
+        match store.get(h) {
+            Some(n) => {
+                total = total + n.local_x
+                cur = n.parent
+            }
+            None => {
+                cur = None
+            }
+        }
+    }
+    return Some(total)
+}

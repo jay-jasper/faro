@@ -1,0 +1,62 @@
+pub enum TodoFilter {
+    All,
+    Active,
+    Done,
+}
+
+pub struct TodoItem {
+    pub title: String,
+    pub done: Signal<bool>,
+}
+
+pub struct TodoPanelState {
+    pub filter: Signal<TodoFilter>,
+    pub items: Vec<TodoItem>,
+}
+
+pub fn remaining_count(state: TodoPanelState) -> usize uses [Ui] {
+    let mut count: usize = 0
+    for item in state.items {
+        if !Ui.read(item.done) {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+pub fn todo_panel_view(state: TodoPanelState) -> View uses [Alloc, Ui] {
+    let filter_sig = state.filter
+    let filter_bar = ui.hstack(gap: 8, children: [
+        ui.button(label: "All", on_click: || Ui.set(filter_sig, TodoFilter.All)),
+        ui.button(label: "Active", on_click: || Ui.set(filter_sig, TodoFilter.Active)),
+        ui.button(label: "Done", on_click: || Ui.set(filter_sig, TodoFilter.Done)),
+    ])
+
+    let rem = remaining_count(state)
+    let counter = ui.text(String.fmt("Remaining: {}", [rem.to_string()]))
+
+    let mut children: Vec<View> = Vec.new()
+    children.push(filter_bar)
+    children.push(counter)
+
+    let active_filter = Ui.read(filter_sig)
+    for item in state.items {
+        let is_done = Ui.read(item.done)
+        let show = match active_filter {
+            TodoFilter.All => true,
+            TodoFilter.Active => !is_done,
+            TodoFilter.Done => is_done,
+        }
+        if show {
+            let done_sig = item.done
+            let title = item.title
+            let row = ui.hstack(gap: 8, children: [
+                ui.checkbox(checked: is_done, on_toggle: |b| Ui.set(done_sig, b)),
+                ui.text(title),
+            ])
+            children.push(row)
+        }
+    }
+
+    return ui.vstack(gap: 8, children: children)
+}

@@ -1,0 +1,84 @@
+pub enum HeaderErr {
+    EmptyLine,
+    MissingColon,
+    EmptyName,
+}
+
+pub view struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
+}
+
+fn trim_ws(s: str) -> str {
+    let mut start: usize = 0
+    let mut end = s.len()
+    while start < end && is_ascii_ws(s.byte_at(start)) {
+        start = start + 1
+    }
+    while end > start && is_ascii_ws(s.byte_at(end - 1)) {
+        end = end - 1
+    }
+    return s.slice(start, end)
+}
+
+pub fn parse_header_line(line: str) -> Header ! HeaderErr {
+    let trimmed = trim_ws(line)
+    if trimmed.is_empty() {
+        fail HeaderErr.EmptyLine
+    }
+    let n = trimmed.len()
+    let mut i: usize = 0
+    let mut colon_pos: usize = 0
+    let mut found = false
+    while i < n && !found {
+        if trimmed.byte_at(i) == 0x3a {
+            found = true
+            colon_pos = i
+        } else {
+            i = i + 1
+        }
+    }
+    if !found {
+        fail HeaderErr.MissingColon
+    }
+    let name = trim_ws(trimmed.slice(0, colon_pos))
+    if name.is_empty() {
+        fail HeaderErr.EmptyName
+    }
+    let value = trim_ws(trimmed.slice(colon_pos + 1, n))
+    return Header(name: name, value: value)
+}
+
+pub fn find_header_value(block: str, target_name: str) -> Option<str> {
+    let n = block.len()
+    let mut pos: usize = 0
+    while pos < n {
+        let start = pos
+        while pos < n && block.byte_at(pos) != 0x0a {
+            pos = pos + 1
+        }
+        let line = block.slice(start, pos)
+        if pos < n && block.byte_at(pos) == 0x0a {
+            pos = pos + 1
+        }
+        let matched = match parse_header_line(line) {
+            Ok(h) => {
+                if h.name.eq(target_name) {
+                    Some(h.value)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
+        match matched {
+            Some(v) => { return Some(v) }
+            None => {}
+        }
+    }
+    return None
+}

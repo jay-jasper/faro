@@ -1,0 +1,47 @@
+pub struct Edge {
+    pub to: Handle<GraphNode>,
+    pub weight: u64,
+}
+
+pub struct GraphNode {
+    pub label: u64,
+    pub edges: Vec<Edge>,
+}
+
+pub fn add_node(inout store: Store<GraphNode>, label: u64) -> Handle<GraphNode> uses [Alloc] {
+    let empty: Vec<Edge> = Vec.new()
+    return store.insert(GraphNode(label: label, edges: empty))
+}
+
+pub fn add_edge(inout store: Store<GraphNode>, from: Handle<GraphNode>, to: Handle<GraphNode>, weight: u64) -> bool uses [Alloc] {
+    if !store.contains(from) || !store.contains(to) {
+        return false
+    }
+    match store.get_mut(from) {
+        Some(node) => {
+            node.edges.push(Edge(to: to, weight: weight))
+            return true
+        }
+        None => return false,
+    }
+}
+
+pub fn total_neighbor_weight(store: Store<GraphNode>, h: Handle<GraphNode>) -> u64 {
+    return match store.get(h) {
+        None => 0,
+        Some(node) => {
+            let mut sum: u64 = 0
+            for e in node.edges {
+                sum = sum + e.weight
+            }
+            sum
+        }
+    }
+}
+
+pub fn has_outgoing(store: Store<GraphNode>, h: Handle<GraphNode>) -> bool {
+    return match store.get(h) {
+        None => false,
+        Some(node) => !node.edges.is_empty(),
+    }
+}

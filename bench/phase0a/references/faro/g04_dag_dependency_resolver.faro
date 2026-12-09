@@ -1,0 +1,105 @@
+pub struct TaskNode {
+    pub id: u64,
+    pub done: bool,
+    pub deps: Vec<Handle<TaskNode>>,
+}
+
+fn contains_handle(xs: Vec<Handle<TaskNode>>, target: Handle<TaskNode>) -> bool {
+    for h in xs {
+        if h == target {
+            return true
+        }
+    }
+    return false
+}
+
+fn all_deps_done(store: Store<TaskNode>, deps: Vec<Handle<TaskNode>>) -> bool {
+    for d in deps {
+        let ok = match store.get(d) {
+            Some(dn) => dn.done,
+            None => false,
+        }
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn add_task(inout store: Store<TaskNode>, id: u64) -> Handle<TaskNode> uses [Alloc] {
+    let empty: Vec<Handle<TaskNode>> = Vec.new()
+    return store.insert(TaskNode(id: id, done: false, deps: empty))
+}
+
+pub fn add_dep(inout store: Store<TaskNode>, task: Handle<TaskNode>, dep: Handle<TaskNode>) -> bool uses [Alloc] {
+    if task == dep || !store.contains(task) || !store.contains(dep) {
+        return false
+    }
+
+    let mut stack: Vec<Handle<TaskNode>> = Vec.new()
+    let mut visited: Vec<Handle<TaskNode>> = Vec.new()
+    stack.push(dep)
+
+    while !stack.is_empty() {
+        let cur = match stack.pop() {
+            Some(h) => h,
+            None => break,
+        }
+        if cur == task {
+            return false
+        }
+        if !contains_handle(visited, cur) {
+            visited.push(cur)
+            match store.get(cur) {
+                Some(n) => {
+                    for d in n.deps {
+                        stack.push(d)
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    match store.get_mut(task) {
+        Some(t) => {
+            if !contains_handle(t.deps, dep) {
+                t.deps.push(dep)
+            }
+            return true
+        }
+        None => return false,
+    }
+}
+
+pub fn ready_count(store: Store<TaskNode>) -> usize uses [Alloc] {
+    let mut count: usize = 0
+    for h in store.handles() {
+        match store.get(h) {
+            Some(node) => {
+                if !node.done && all_deps_done(store, node.deps) {
+                    count = count + 1
+                }
+            }
+            None => {}
+        }
+    }
+    return count
+}
+
+pub fn mark_done(inout store: Store<TaskNode>, task: Handle<TaskNode>) -> bool {
+    let ready = match store.get(task) {
+        Some(node) => all_deps_done(store, node.deps),
+        None => return false,
+    }
+    if !ready {
+        return false
+    }
+    match store.get_mut(task) {
+        Some(node) => {
+            node.done = true
+            return true
+        }
+        None => return false,
+    }
+}

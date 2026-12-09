@@ -1,0 +1,174 @@
+pub enum JsonTokKind {
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Colon,
+    Comma,
+    Str,
+    Number,
+    Bool,
+    Null,
+}
+
+pub enum JsonErr {
+    UnexpectedChar,
+    UnterminatedString,
+    InvalidLiteral,
+}
+
+pub view struct JsonToken {
+    pub kind: JsonTokKind,
+    pub lexeme: str,
+}
+
+pub view struct JsonCursor {
+    src: str,
+    pos: usize,
+}
+
+fn is_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= 0x30 && b <= 0x39
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    let is_lower = b >= 0x61 && b <= 0x7a
+    let is_upper = b >= 0x41 && b <= 0x5a
+    return is_lower || is_upper || is_digit(b) || b == 0x5f
+}
+
+impl JsonCursor {
+    pub fn new(src: str) -> JsonCursor {
+        return JsonCursor(src: src, pos: 0)
+    }
+
+    pub fn next(inout self) -> Option<JsonToken> ! JsonErr {
+        let n = self.src.len()
+        while self.pos < n && is_ws(self.src.byte_at(self.pos)) {
+            self.pos = self.pos + 1
+        }
+        if self.pos >= n {
+            return None
+        }
+
+        let start = self.pos
+        let b = self.src.byte_at(self.pos)
+
+        if b == 0x7b {
+            self.pos = self.pos + 1
+            return Some(JsonToken(kind: JsonTokKind.LBrace, lexeme: self.src.slice(start, self.pos)))
+        }
+        if b == 0x7d {
+            self.pos = self.pos + 1
+            return Some(JsonToken(kind: JsonTokKind.RBrace, lexeme: self.src.slice(start, self.pos)))
+        }
+        if b == 0x5b {
+            self.pos = self.pos + 1
+            return Some(JsonToken(kind: JsonTokKind.LBracket, lexeme: self.src.slice(start, self.pos)))
+        }
+        if b == 0x5d {
+            self.pos = self.pos + 1
+            return Some(JsonToken(kind: JsonTokKind.RBracket, lexeme: self.src.slice(start, self.pos)))
+        }
+        if b == 0x3a {
+            self.pos = self.pos + 1
+            return Some(JsonToken(kind: JsonTokKind.Colon, lexeme: self.src.slice(start, self.pos)))
+        }
+        if b == 0x2c {
+            self.pos = self.pos + 1
+            return Some(JsonToken(kind: JsonTokKind.Comma, lexeme: self.src.slice(start, self.pos)))
+        }
+
+        if b == 0x22 {
+            self.pos = self.pos + 1
+            let inner_start = self.pos
+            while self.pos < n {
+                let c = self.src.byte_at(self.pos)
+                if c == 0x22 {
+                    let inner = self.src.slice(inner_start, self.pos)
+                    self.pos = self.pos + 1
+                    return Some(JsonToken(kind: JsonTokKind.Str, lexeme: inner))
+                }
+                if c == 0x5c {
+                    self.pos = self.pos + 1
+                    if self.pos >= n {
+                        fail JsonErr.UnterminatedString
+                    }
+                    self.pos = self.pos + 1
+                } else {
+                    self.pos = self.pos + 1
+                }
+            }
+            fail JsonErr.UnterminatedString
+        }
+
+        if b == 0x2d || is_digit(b) {
+            if b == 0x2d {
+                self.pos = self.pos + 1
+                if self.pos >= n || !is_digit(self.src.byte_at(self.pos)) {
+                    fail JsonErr.InvalidLiteral
+                }
+            }
+            while self.pos < n && is_digit(self.src.byte_at(self.pos)) {
+                self.pos = self.pos + 1
+            }
+            if self.pos < n && self.src.byte_at(self.pos) == 0x2e {
+                self.pos = self.pos + 1
+                if self.pos >= n || !is_digit(self.src.byte_at(self.pos)) {
+                    fail JsonErr.InvalidLiteral
+                }
+                while self.pos < n && is_digit(self.src.byte_at(self.pos)) {
+                    self.pos = self.pos + 1
+                }
+            }
+            return Some(JsonToken(kind: JsonTokKind.Number, lexeme: self.src.slice(start, self.pos)))
+        }
+
+        if b == 0x74 {
+            if start + 4 <= n && self.src.slice(start, start + 4).eq("true") {
+                if start + 4 == n || !is_ident_cont(self.src.byte_at(start + 4)) {
+                    self.pos = start + 4
+                    return Some(JsonToken(kind: JsonTokKind.Bool, lexeme: self.src.slice(start, self.pos)))
+                }
+            }
+            fail JsonErr.InvalidLiteral
+        }
+
+        if b == 0x66 {
+            if start + 5 <= n && self.src.slice(start, start + 5).eq("false") {
+                if start + 5 == n || !is_ident_cont(self.src.byte_at(start + 5)) {
+                    self.pos = start + 5
+                    return Some(JsonToken(kind: JsonTokKind.Bool, lexeme: self.src.slice(start, self.pos)))
+                }
+            }
+            fail JsonErr.InvalidLiteral
+        }
+
+        if b == 0x6e {
+            if start + 4 <= n && self.src.slice(start, start + 4).eq("null") {
+                if start + 4 == n || !is_ident_cont(self.src.byte_at(start + 4)) {
+                    self.pos = start + 4
+                    return Some(JsonToken(kind: JsonTokKind.Null, lexeme: self.src.slice(start, self.pos)))
+                }
+            }
+            fail JsonErr.InvalidLiteral
+        }
+
+        fail JsonErr.UnexpectedChar
+    }
+}
+
+pub fn scan_pair(input: str) -> (Option<JsonToken>, Option<JsonToken>) ! JsonErr {
+    let mut cur = JsonCursor.new(input)
+    let first = cur.next()?
+    let sep = cur.next()?
+    if first == None || sep == None {
+        return (first, None)
+    }
+    let second = cur.next()?
+    return (first, second)
+}

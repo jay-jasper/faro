@@ -1,0 +1,118 @@
+pub struct TreeNode {
+    pub value: u64,
+    pub parent: Option<Handle<TreeNode>>,
+    pub children: Vec<Handle<TreeNode>>,
+}
+
+fn remove_child_handle(inout xs: Vec<Handle<TreeNode>>, target: Handle<TreeNode>) {
+    let mut i: usize = 0
+    let mut found: Option<usize> = None
+    for item in xs {
+        if item == target && found == None {
+            found = Some(i)
+        }
+        i = i + 1
+    }
+    match found {
+        Some(idx) => {
+            let _ = xs.take_at(idx)
+        }
+        None => {}
+    }
+}
+
+pub fn create_root(inout store: Store<TreeNode>, value: u64) -> Handle<TreeNode> uses [Alloc] {
+    let empty: Vec<Handle<TreeNode>> = Vec.new()
+    return store.insert(TreeNode(value: value, parent: None, children: empty))
+}
+
+pub fn add_child(inout store: Store<TreeNode>, parent: Handle<TreeNode>, value: u64) -> Option<Handle<TreeNode>> uses [Alloc] {
+    if !store.contains(parent) {
+        return None
+    }
+    let empty: Vec<Handle<TreeNode>> = Vec.new()
+    let child = store.insert(TreeNode(value: value, parent: Some(parent), children: empty))
+    match store.get_mut(parent) {
+        Some(p) => {
+            p.children.push(child)
+        }
+        None => {}
+    }
+    return Some(child)
+}
+
+pub fn reparent(inout store: Store<TreeNode>, node: Handle<TreeNode>, new_parent: Handle<TreeNode>) -> bool uses [Alloc] {
+    if node == new_parent || !store.contains(node) || !store.contains(new_parent) {
+        return false
+    }
+
+    let mut cur: Option<Handle<TreeNode>> = Some(new_parent)
+    while cur != None {
+        let h = match cur {
+            Some(x) => x,
+            None => break,
+        }
+        if h == node {
+            return false
+        }
+        cur = match store.get(h) {
+            Some(n) => n.parent,
+            None => None,
+        }
+    }
+
+    let old_parent: Option<Handle<TreeNode>> = match store.get(node) {
+        Some(n) => n.parent,
+        None => return false,
+    }
+
+    match old_parent {
+        Some(op) => {
+            match store.get_mut(op) {
+                Some(p) => {
+                    remove_child_handle(inout p.children, node)
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    match store.get_mut(node) {
+        Some(n) => {
+            n.parent = Some(new_parent)
+        }
+        None => return false,
+    }
+
+    match store.get_mut(new_parent) {
+        Some(np) => {
+            np.children.push(node)
+        }
+        None => return false,
+    }
+
+    return true
+}
+
+pub fn depth_to_root(store: Store<TreeNode>, node: Handle<TreeNode>) -> Option<usize> {
+    if !store.contains(node) {
+        return None
+    }
+    let mut depth: usize = 0
+    let mut cur = node
+    while true {
+        let p_opt = match store.get(cur) {
+            Some(n) => n.parent,
+            None => return None,
+        }
+        match p_opt {
+            Some(p) => {
+                depth = depth + 1
+                cur = p
+            }
+            None => return Some(depth),
+        }
+    }
+    return Some(depth)
+}

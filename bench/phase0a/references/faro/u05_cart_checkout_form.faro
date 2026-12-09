@@ -1,0 +1,49 @@
+pub struct CartState {
+    pub item_price_cents: u64,
+    pub quantity: Signal<u32>,
+    pub express_shipping: Signal<bool>,
+    pub promo_code: Signal<String>,
+    pub checked_out: Signal<bool>,
+}
+
+pub fn total_cents(state: CartState) -> u64 uses [Ui] {
+    let qty = Ui.read(state.quantity)
+    let qty_u64 = u64.from_u32(qty)
+    let subtotal = state.item_price_cents * qty_u64
+    let discount: u64 = if Ui.read(state.promo_code).as_str().eq("SAVE500") && subtotal >= 500 {
+        500
+    } else {
+        0
+    }
+    let shipping: u64 = if qty > 0 && Ui.read(state.express_shipping) {
+        1500
+    } else {
+        0
+    }
+    return subtotal - discount + shipping
+}
+
+pub fn checkout_view(state: CartState) -> View uses [Alloc, Ui] {
+    let qty = Ui.read(state.quantity)
+    let express = Ui.read(state.express_shipping)
+    let promo = Ui.read(state.promo_code)
+    let total = total_cents(state)
+
+    let qty_controls = ui.hstack(gap: 8, children: [
+        ui.button(label: "-", on_click: || Ui.update(state.quantity, |q| if q > 0 { q - 1 } else { 0 })),
+        ui.text(qty.to_string()),
+        ui.button(label: "+", on_click: || Ui.update(state.quantity, |q| q + 1)),
+    ])
+
+    return ui.vstack(gap: 8, children: [
+        qty_controls,
+        ui.input(value: promo, on_change: |v| Ui.set(state.promo_code, v)),
+        ui.checkbox(checked: express, on_toggle: |b| Ui.set(state.express_shipping, b)),
+        ui.text(String.fmt("Total: {} cents", [total.to_string()])),
+        ui.button(label: "Checkout", on_click: || {
+            if Ui.read(state.quantity) > 0 {
+                Ui.set(state.checked_out, true)
+            }
+        }),
+    ])
+}

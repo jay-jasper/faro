@@ -1,0 +1,95 @@
+pub view struct IniEntry {
+    pub section: str,
+    pub key: str,
+    pub value: str,
+}
+
+pub view struct IniScanner {
+    src: str,
+    pos: usize,
+    section: str,
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
+}
+
+fn trim_ws(s: str) -> str {
+    let mut start: usize = 0
+    let mut end = s.len()
+    while start < end && is_ascii_ws(s.byte_at(start)) {
+        start = start + 1
+    }
+    while end > start && is_ascii_ws(s.byte_at(end - 1)) {
+        end = end - 1
+    }
+    return s.slice(start, end)
+}
+
+impl IniScanner {
+    pub fn new(src: str) -> IniScanner {
+        return IniScanner(src: src, pos: 0, section: src.slice(0, 0))
+    }
+
+    pub fn next_entry(inout self) -> Option<IniEntry> {
+        let n = self.src.len()
+        while self.pos < n {
+            let line_start = self.pos
+            while self.pos < n && self.src.byte_at(self.pos) != 0x0a {
+                self.pos = self.pos + 1
+            }
+            let line_end = self.pos
+            if self.pos < n && self.src.byte_at(self.pos) == 0x0a {
+                self.pos = self.pos + 1
+            }
+
+            let trimmed = trim_ws(self.src.slice(line_start, line_end))
+            if trimmed.is_empty() {
+                continue
+            }
+
+            let first_b = trimmed.byte_at(0)
+            if first_b == 0x23 || first_b == 0x3b {
+                continue
+            }
+
+            let tlen = trimmed.len()
+            if tlen >= 2 && first_b == 0x5b && trimmed.byte_at(tlen - 1) == 0x5d {
+                self.section = trim_ws(trimmed.slice(1, tlen - 1))
+                continue
+            }
+
+            let mut i: usize = 0
+            let mut found_eq = false
+            let mut eq_pos: usize = 0
+            while i < tlen && !found_eq {
+                if trimmed.byte_at(i) == 0x3d {
+                    found_eq = true
+                    eq_pos = i
+                } else {
+                    i = i + 1
+                }
+            }
+            if found_eq {
+                let key = trim_ws(trimmed.slice(0, eq_pos))
+                if !key.is_empty() {
+                    let value = trim_ws(trimmed.slice(eq_pos + 1, tlen))
+                    return Some(IniEntry(section: self.section, key: key, value: value))
+                }
+            }
+        }
+        return None
+    }
+}
+
+pub fn first_and_last_entry(src: str) -> (Option<IniEntry>, Option<IniEntry>) {
+    let mut sc = IniScanner.new(src)
+    let first = sc.next_entry()
+    let mut last = first
+    let mut cur = sc.next_entry()
+    while cur != None {
+        last = cur
+        cur = sc.next_entry()
+    }
+    return (first, last)
+}

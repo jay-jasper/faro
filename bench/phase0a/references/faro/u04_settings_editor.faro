@@ -1,0 +1,62 @@
+pub struct SettingsState {
+    pub host: Signal<String>,
+    pub port_text: Signal<String>,
+    pub tls_enabled: Signal<bool>,
+    pub saved: Signal<bool>,
+}
+
+pub fn is_port_valid(state: SettingsState) -> bool uses [Ui] {
+    return match Ui.read(state.port_text).as_str().parse_u64() {
+        Some(port) => port >= 1 && port <= 65535,
+        None => false,
+    }
+}
+
+pub fn reset_settings(state: SettingsState) uses [Ui] {
+    Ui.set(state.host, "localhost")
+    Ui.set(state.port_text, "8080")
+    Ui.set(state.tls_enabled, false)
+    Ui.set(state.saved, false)
+}
+
+pub fn settings_view(state: SettingsState) -> View uses [Alloc, Ui] {
+    let host_val = Ui.read(state.host)
+    let port_val = Ui.read(state.port_text)
+    let tls_val = Ui.read(state.tls_enabled)
+    let saved_val = Ui.read(state.saved)
+    let port_ok = is_port_valid(state)
+
+    let status: String = if !port_ok {
+        "Invalid port"
+    } else if saved_val {
+        "Saved"
+    } else {
+        "Unsaved changes"
+    }
+
+    let actions = ui.hstack(gap: 8, children: [
+        ui.button(label: "Reset", on_click: || reset_settings(state)),
+        ui.button(label: "Save", on_click: || {
+            if Ui.read(state.host).len() > 0 && is_port_valid(state) {
+                Ui.set(state.saved, true)
+            }
+        }),
+    ])
+
+    return ui.vstack(gap: 8, children: [
+        ui.input(value: host_val, on_change: |v| {
+            Ui.set(state.host, v)
+            Ui.set(state.saved, false)
+        }),
+        ui.input(value: port_val, on_change: |v| {
+            Ui.set(state.port_text, v)
+            Ui.set(state.saved, false)
+        }),
+        ui.checkbox(checked: tls_val, on_toggle: |b| {
+            Ui.set(state.tls_enabled, b)
+            Ui.set(state.saved, false)
+        }),
+        actions,
+        ui.text(status),
+    ])
+}

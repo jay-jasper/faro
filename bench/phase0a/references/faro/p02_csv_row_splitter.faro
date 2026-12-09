@@ -1,0 +1,68 @@
+pub view struct CsvField {
+    pub raw: str,
+    pub quoted: bool,
+}
+
+pub view struct CsvCursor {
+    line: str,
+    pos: usize,
+    trailing_empty: bool,
+}
+
+impl CsvCursor {
+    pub fn new(line: str) -> CsvCursor {
+        return CsvCursor(line: line, pos: 0, trailing_empty: false)
+    }
+
+    pub fn next_field(inout self) -> Option<CsvField> {
+        let n = self.line.len()
+        if self.pos >= n {
+            if self.trailing_empty {
+                self.trailing_empty = false
+                return Some(CsvField(raw: self.line.slice(self.pos, self.pos), quoted: false))
+            }
+            return None
+        }
+
+        if self.line.byte_at(self.pos) == 0x22 {
+            self.pos = self.pos + 1
+            let start = self.pos
+            while self.pos < n && self.line.byte_at(self.pos) != 0x22 {
+                self.pos = self.pos + 1
+            }
+            let raw = self.line.slice(start, self.pos)
+            if self.pos < n && self.line.byte_at(self.pos) == 0x22 {
+                self.pos = self.pos + 1
+            }
+            if self.pos < n && self.line.byte_at(self.pos) == 0x2c {
+                self.pos = self.pos + 1
+                if self.pos == n {
+                    self.trailing_empty = true
+                }
+            } else {
+                self.pos = n
+            }
+            return Some(CsvField(raw: raw, quoted: true))
+        }
+
+        let start = self.pos
+        while self.pos < n && self.line.byte_at(self.pos) != 0x2c {
+            self.pos = self.pos + 1
+        }
+        let raw = self.line.slice(start, self.pos)
+        if self.pos < n && self.line.byte_at(self.pos) == 0x2c {
+            self.pos = self.pos + 1
+            if self.pos == n {
+                self.trailing_empty = true
+            }
+        }
+        return Some(CsvField(raw: raw, quoted: false))
+    }
+}
+
+pub fn first_two_fields(line: str) -> (Option<CsvField>, Option<CsvField>) {
+    let mut cur = CsvCursor.new(line)
+    let first = cur.next_field()
+    let second = cur.next_field()
+    return (first, second)
+}

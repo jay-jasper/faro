@@ -1,0 +1,83 @@
+pub struct ListNode {
+    pub value: i64,
+    pub prev: Option<Handle<ListNode>>,
+    pub next: Option<Handle<ListNode>>,
+}
+
+pub fn push_front(inout store: Store<ListNode>, head: Option<Handle<ListNode>>, value: i64) -> Handle<ListNode> uses [Alloc] {
+    let new_h = store.insert(ListNode(value: value, prev: None, next: head))
+    match head {
+        Some(h) => {
+            match store.get_mut(h) {
+                Some(node) => {
+                    node.prev = Some(new_h)
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return new_h
+}
+
+pub fn unlink(inout store: Store<ListNode>, head: Option<Handle<ListNode>>, target: Handle<ListNode>) -> Option<Handle<ListNode>> {
+    if !store.contains(target) {
+        return head
+    }
+    let node = match store.remove(target) {
+        Some(n) => n,
+        None => return head,
+    }
+    let prev_h = node.prev
+    let next_h = node.next
+
+    match prev_h {
+        Some(p) => {
+            match store.get_mut(p) {
+                Some(pn) => {
+                    pn.next = next_h
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    match next_h {
+        Some(nx) => {
+            match store.get_mut(nx) {
+                Some(nn) => {
+                    nn.prev = prev_h
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    if head == Some(target) {
+        return next_h
+    }
+    return head
+}
+
+pub fn list_len(store: Store<ListNode>, head: Option<Handle<ListNode>>) -> usize {
+    let mut count: usize = 0
+    let mut cur = head
+    while cur != None {
+        let h = match cur {
+            Some(x) => x,
+            None => break,
+        }
+        match store.get(h) {
+            Some(node) => {
+                count = count + 1
+                cur = node.next
+            }
+            None => {
+                cur = None
+            }
+        }
+    }
+    return count
+}

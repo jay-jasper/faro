@@ -1,0 +1,60 @@
+pub view struct KvToken {
+    pub key: str,
+    pub value: str,
+}
+
+pub view struct KvLexer {
+    src: str,
+    pos: usize,
+}
+
+fn is_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
+}
+
+impl KvLexer {
+    pub fn new(src: str) -> KvLexer {
+        return KvLexer(src: src, pos: 0)
+    }
+
+    pub fn next(inout self) -> Option<KvToken> {
+        let n = self.src.len()
+        while self.pos < n {
+            while self.pos < n && is_ws(self.src.byte_at(self.pos)) {
+                self.pos = self.pos + 1
+            }
+            if self.pos >= n {
+                return None
+            }
+            let seg_start = self.pos
+            let mut found_eq = false
+            let mut eq_pos: usize = 0
+            while self.pos < n && !is_ws(self.src.byte_at(self.pos)) {
+                if !found_eq && self.src.byte_at(self.pos) == 0x3d {
+                    found_eq = true
+                    eq_pos = self.pos
+                }
+                self.pos = self.pos + 1
+            }
+            let seg_end = self.pos
+            if found_eq && eq_pos > seg_start {
+                let key = self.src.slice(seg_start, eq_pos)
+                let value = self.src.slice(eq_pos + 1, seg_end)
+                return Some(KvToken(key: key, value: value))
+            }
+        }
+        return None
+    }
+}
+
+pub fn first_and_last_tokens(input: str) -> (Option<KvToken>, Option<KvToken>) {
+    let mut lx = KvLexer.new(input)
+    let first = lx.next()
+    let mut last = first
+    let mut cur = lx.next()
+    while cur != None {
+        last = cur
+        cur = lx.next()
+    }
+    return (first, last)
+}

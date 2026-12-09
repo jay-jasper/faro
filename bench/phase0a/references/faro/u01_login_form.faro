@@ -1,0 +1,49 @@
+pub struct LoginState {
+    pub email: Signal<String>,
+    pub password: Signal<String>,
+    pub remember: Signal<bool>,
+    pub submitted: Signal<bool>,
+}
+
+pub fn init_login_state() -> LoginState uses [Alloc, Ui] {
+    return LoginState(
+        email: Ui.signal(""),
+        password: Ui.signal(""),
+        remember: Ui.signal(false),
+        submitted: Ui.signal(false),
+    )
+}
+
+pub fn is_login_valid(state: LoginState) -> bool uses [Ui] {
+    let email_empty = Ui.read(state.email).is_empty()
+    let pass_len = Ui.read(state.password).len()
+    return !email_empty && pass_len >= 6
+}
+
+pub fn login_view(state: LoginState) -> View uses [Alloc, Ui] {
+    let email_val = Ui.read(state.email)
+    let pass_val = Ui.read(state.password)
+    let rem_val = Ui.read(state.remember)
+    let sub_val = Ui.read(state.submitted)
+    let valid = is_login_valid(state)
+
+    let status: String = if sub_val {
+        "Submitted"
+    } else if valid {
+        "Valid"
+    } else {
+        "Invalid"
+    }
+
+    return ui.vstack(gap: 8, children: [
+        ui.input(value: email_val, on_change: |v| Ui.set(state.email, v)),
+        ui.input(value: pass_val, on_change: |v| Ui.set(state.password, v)),
+        ui.checkbox(checked: rem_val, on_toggle: |b| Ui.set(state.remember, b)),
+        ui.button(label: "Sign In", on_click: || {
+            if is_login_valid(state) {
+                Ui.set(state.submitted, true)
+            }
+        }),
+        ui.text(status),
+    ])
+}

@@ -1,0 +1,64 @@
+pub struct WizardState {
+    pub step: Signal<u32>,
+    pub username: Signal<String>,
+    pub accepted_terms: Signal<bool>,
+    pub completed: Signal<bool>,
+}
+
+pub fn init_wizard() -> WizardState uses [Alloc, Ui] {
+    return WizardState(
+        step: Ui.signal(0),
+        username: Ui.signal(""),
+        accepted_terms: Ui.signal(false),
+        completed: Ui.signal(false),
+    )
+}
+
+pub fn can_advance(state: WizardState) -> bool uses [Ui] {
+    let step = Ui.read(state.step)
+    if step == 0 {
+        return Ui.read(state.username).len() >= 3
+    }
+    if step == 1 {
+        return Ui.read(state.accepted_terms)
+    }
+    return false
+}
+
+pub fn wizard_view(state: WizardState) -> View uses [Alloc, Ui] {
+    let step = Ui.read(state.step)
+    let header = ui.text(String.fmt("Step {}", [step.to_string()]))
+
+    if step == 0 {
+        return ui.vstack(gap: 8, children: [
+            header,
+            ui.input(value: Ui.read(state.username), on_change: |v| Ui.set(state.username, v)),
+            ui.button(label: "Next", on_click: || {
+                if can_advance(state) {
+                    Ui.set(state.step, 1)
+                }
+            }),
+        ])
+    }
+
+    if step == 1 {
+        return ui.vstack(gap: 8, children: [
+            header,
+            ui.checkbox(checked: Ui.read(state.accepted_terms), on_toggle: |b| Ui.set(state.accepted_terms, b)),
+            ui.button(label: "Back", on_click: || Ui.set(state.step, 0)),
+            ui.button(label: "Next", on_click: || {
+                if can_advance(state) {
+                    Ui.set(state.step, 2)
+                }
+            }),
+        ])
+    }
+
+    let summary = String.fmt("Summary: {}", [Ui.read(state.username)])
+    return ui.vstack(gap: 8, children: [
+        header,
+        ui.text(summary),
+        ui.button(label: "Back", on_click: || Ui.set(state.step, 1)),
+        ui.button(label: "Finish", on_click: || Ui.set(state.completed, true)),
+    ])
+}
