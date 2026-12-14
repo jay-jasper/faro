@@ -8,6 +8,7 @@ members = [
     "crates/faro-audit",
     "crates/faro-mir",
     "crates/faro-verify",
+    "crates/faro-c11",
     "crates/faro-cli",
     "crates/faro-mcp",
 ]
