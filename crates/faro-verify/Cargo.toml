@@ -1,0 +1,10 @@
+[package]
+name = "faro-verify"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+faro-check = { path = "../faro-check" }
+faro-diag = { path = "../faro-diag" }
+faro-mir = { path = "../faro-mir" }
+faro-types = { path = "../faro-types" }

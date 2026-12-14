@@ -73,3 +73,13 @@ dependencies = [
  "faro-diag",
  "faro-syntax",
 ]
+
+[[package]]
+name = "faro-verify"
+version = "0.1.0"
+dependencies = [
+ "faro-check",
+ "faro-diag",
+ "faro-mir",
+ "faro-types",
+]
