@@ -1,4 +1,4 @@
-use crate::gen::{generate_args, Rng};
+use crate::gen::{generate_args, is_generatable_ty, Rng};
 use faro_mir::{
     ContractMode, EvalOutcome, Interpreter, MirFn, MirFnId, MirProgram, RuntimeConfig, Trap,
     TrapKind, Value,
@@ -142,6 +142,29 @@ pub fn run_property_tests(
     let owner = func.owner.clone();
     let module = func.module_id.clone();
 
+    if !func
+        .params
+        .iter()
+        .all(|p| is_generatable_ty(&p.ty, program))
+    {
+        return (
+            PropertyTestResult {
+                fn_name,
+                owner,
+                module,
+                passed: true,
+                skipped_reason: Some("function has non-generatable parameter type".to_string()),
+                cases_run: 0,
+                passed_cases: 0,
+                fail_cases: 0,
+                discarded_inputs: 0,
+                counterexample: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            },
+            Vec::new(),
+        );
+    }
+
     let mut rng = Rng::new(config.seed);
     let mut witnesses = Vec::new();
     let mut cases_run = 0usize;
@@ -149,13 +172,21 @@ pub fn run_property_tests(
     let mut fail_cases = 0usize;
     let mut discarded_inputs = 0usize;
 
-    let max_attempts = config
-        .cases_per_fn
-        .saturating_mul(config.max_attempts_factor)
-        .max(config.cases_per_fn);
+    let target_cases = if func.params.is_empty() {
+        config.cases_per_fn.min(1)
+    } else {
+        config.cases_per_fn
+    };
+    let max_attempts = if func.params.is_empty() {
+        target_cases
+    } else {
+        target_cases
+            .saturating_mul(config.max_attempts_factor)
+            .max(target_cases)
+    };
 
     for attempt in 0..max_attempts {
-        if cases_run >= config.cases_per_fn {
+        if cases_run >= target_cases {
             break;
         }
         let boundary_bias = attempt % 2 == 0;
@@ -434,6 +465,25 @@ contract {
     }
 
     #[test]
+    fn catches_div_by_zero_trap_with_counterexample() {
+        let prog = compile_src(
+            "div_zero.faro",
+            r#"
+pub fn unchecked_div(a: u32, b: u32) -> u32 {
+    return a / b
+}
+"#,
+        );
+        let fn_id = prog.lookup_fn("div_zero.faro", "unchecked_div").unwrap();
+        let (res, _) = run_property_tests(&prog, fn_id, &VerifyConfig::default());
+        assert!(!res.passed, "expected DivByZero failure, got {res:#?}");
+        let ce = res.counterexample.expect("counterexample");
+        assert_eq!(ce.trap_kind, "DivByZero");
+        assert_eq!(ce.args.len(), 2);
+        assert_eq!(ce.args[1], "0");
+    }
+
+    #[test]
     fn skips_unbound_user_capability_cleanly() {
         let prog = compile_src(
             "unbound_cap.faro",
@@ -515,5 +565,83 @@ pub fn read_ptr(p: Ptr<u8>) -> Ptr<u8> {
         assert!(res.skipped_reason.is_some());
         assert_eq!(res.cases_run, 0);
         assert!(witnesses.is_empty());
+    }
+
+    #[test]
+    fn zero_param_function_runs_single_case() {
+        let prog = compile_src(
+            "zero_param.faro",
+            r#"
+pub fn answer() -> u32
+contract {
+    ensure result == 42
+} {
+    return 42
+}
+"#,
+        );
+        let fn_id = prog.lookup_fn("zero_param.faro", "answer").unwrap();
+        let (res, witnesses) = run_property_tests(&prog, fn_id, &VerifyConfig::default());
+        assert!(res.passed);
+        assert_eq!(res.cases_run, 1);
+        assert_eq!(res.passed_cases, 1);
+        assert_eq!(res.fail_cases, 0);
+        assert_eq!(witnesses.len(), 1);
+        assert!(witnesses[0].is_empty());
+    }
+
+    #[test]
+    fn verifies_recursive_node_struct_and_payloaded_enum_match() {
+        let prog = compile_src(
+            "rec_and_enum.faro",
+            r#"
+pub struct Node {
+    pub val: u32,
+    pub children: Vec<Node>,
+}
+
+pub enum Expr {
+    Lit(u32),
+    Pair(u32, u32),
+}
+
+pub fn node_val_nonneg(n: Node) -> u32
+contract {
+    ensure result >= n.val
+} {
+    if n.children.len() > 0 {
+        return n.val + 1
+    }
+    return n.val
+}
+
+pub fn eval_expr(e: Expr) -> u32
+contract {
+    ensure match e {
+        Expr.Lit(x) => result == x,
+        Expr.Pair(a, b) => result == a + b,
+    }
+} {
+    match e {
+        Expr.Lit(x) => return x,
+        Expr.Pair(a, b) => return a + b,
+    }
+}
+"#,
+        );
+
+        let node_fn = prog
+            .lookup_fn("rec_and_enum.faro", "node_val_nonneg")
+            .unwrap();
+        let (node_res, node_w) = run_property_tests(&prog, node_fn, &VerifyConfig::default());
+        assert!(node_res.passed, "Node property test failed: {node_res:#?}");
+        assert_eq!(node_res.cases_run, 48);
+        assert_eq!(node_w.len(), 48);
+
+        let expr_fn = prog.lookup_fn("rec_and_enum.faro", "eval_expr").unwrap();
+        let (expr_res, expr_w) = run_property_tests(&prog, expr_fn, &VerifyConfig::default());
+        assert!(expr_res.passed, "Expr property test failed: {expr_res:#?}");
+        assert_eq!(expr_res.cases_run, 48);
+        assert_eq!(expr_w.len(), 48);
     }
 }

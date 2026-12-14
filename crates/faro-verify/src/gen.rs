@@ -3,7 +3,7 @@ use faro_types::ty::{PrimTy, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 
 const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-const MAX_DEPTH: usize = 4;
+const MAX_DEPTH: usize = 6;
 const MAX_SEQ_LEN: usize = 5;
 
 const UNSIGNED_BOUNDARIES: &[u64] = &[0, 1, 2, 5, 10, 20, 50, 100];
@@ -126,7 +126,18 @@ fn is_non_generatable_named(name: &str) -> bool {
     )
 }
 
-fn is_generatable_ty(
+fn ty_mentions_named(ty: &Ty, target: &str) -> bool {
+    match ty {
+        Ty::Named { name, args } => {
+            name == target || args.iter().any(|a| ty_mentions_named(a, target))
+        }
+        Ty::Tuple(elems) => elems.iter().any(|e| ty_mentions_named(e, target)),
+        Ty::Array(elem, _) | Ty::Range(elem) => ty_mentions_named(elem, target),
+        _ => false,
+    }
+}
+
+fn is_generatable_ty_inner(
     ty: &Ty,
     program: &MirProgram,
     visiting: &mut BTreeSet<String>,
@@ -137,8 +148,8 @@ fn is_generatable_ty(
         Ty::Prim(_) => true,
         Ty::Tuple(elems) => elems
             .iter()
-            .all(|e| is_generatable_ty(e, program, visiting, via_container)),
-        Ty::Array(elem, _) => is_generatable_ty(elem, program, visiting, via_container),
+            .all(|e| is_generatable_ty_inner(e, program, visiting, via_container)),
+        Ty::Array(elem, _) => is_generatable_ty_inner(elem, program, visiting, via_container),
         Ty::Named { name, args } => {
             if is_non_generatable_named(name) {
                 return false;
@@ -146,11 +157,11 @@ fn is_generatable_ty(
             match name.as_str() {
                 "Slice" | "StaticSlice" | "Vec" | "Option" | "Shared" => args
                     .first()
-                    .is_some_and(|inner| is_generatable_ty(inner, program, visiting, true)),
+                    .is_some_and(|inner| is_generatable_ty_inner(inner, program, visiting, true)),
                 "Result" | "Map" => {
                     args.len() == 2
-                        && is_generatable_ty(&args[0], program, visiting, true)
-                        && is_generatable_ty(&args[1], program, visiting, true)
+                        && is_generatable_ty_inner(&args[0], program, visiting, true)
+                        && is_generatable_ty_inner(&args[1], program, visiting, true)
                 }
                 _ => {
                     if let Some(sdef) = program.structs.get(name) {
@@ -159,12 +170,33 @@ fn is_generatable_ty(
                         }
                         visiting.insert(name.clone());
                         let ok = sdef.fields.iter().all(|(_, fty)| {
-                            is_generatable_ty(fty, program, visiting, via_container)
+                            is_generatable_ty_inner(fty, program, visiting, via_container)
                         });
                         visiting.remove(name);
                         ok
                     } else if let Some(variants) = program.enums.get(name) {
-                        !variants.is_empty()
+                        if variants.is_empty() {
+                            return false;
+                        }
+                        if visiting.contains(name) {
+                            return via_container;
+                        }
+                        let Some(payloads) = program.enum_payloads.get(name) else {
+                            return true;
+                        };
+                        visiting.insert(name.clone());
+                        let ok = variants.iter().all(|v| {
+                            payloads
+                                .get(v)
+                                .map(|tys| {
+                                    tys.iter().all(|t| {
+                                        is_generatable_ty_inner(t, program, visiting, via_container)
+                                    })
+                                })
+                                .unwrap_or(true)
+                        });
+                        visiting.remove(name);
+                        ok
                     } else {
                         false
                     }
@@ -182,7 +214,109 @@ fn is_generatable_ty(
     }
 }
 
-/// Deterministically generates a MIR [`Value`] of type `ty`, or `None` if `ty` is non-generatable.
+/// Returns `true` if `ty` can be synthesized by [`generate_value`] within `program`.
+pub fn is_generatable_ty(ty: &Ty, program: &MirProgram) -> bool {
+    let mut visiting = BTreeSet::new();
+    is_generatable_ty_inner(ty, program, &mut visiting, false)
+}
+
+fn generate_enum_value(
+    enum_name: &str,
+    variants: &[String],
+    program: &MirProgram,
+    rng: &mut Rng,
+    depth: usize,
+    boundary_bias: bool,
+) -> Option<Value> {
+    if variants.is_empty() {
+        return None;
+    }
+    let payloads = program.enum_payloads.get(enum_name);
+    let payload_for = |v: &str| -> &[Ty] {
+        payloads
+            .and_then(|m| m.get(v))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    };
+
+    if depth >= MAX_DEPTH {
+        let unit_variants: Vec<&String> = variants
+            .iter()
+            .filter(|v| payload_for(v).is_empty())
+            .collect();
+        if let Some(chosen) = rng.choose(&unit_variants) {
+            return Some(Value::Enum {
+                enum_name: enum_name.to_string(),
+                variant: (*chosen).clone(),
+                fields: Vec::new(),
+            });
+        }
+        return None;
+    }
+
+    let (mut candidates, tier_len) = if depth + 1 >= MAX_DEPTH {
+        let mut unit: Vec<&String> = Vec::new();
+        let mut base: Vec<&String> = Vec::new();
+        let mut rest: Vec<&String> = Vec::new();
+        for v in variants {
+            let tys = payload_for(v);
+            if tys.is_empty() {
+                unit.push(v);
+            } else if !tys.iter().any(|t| ty_mentions_named(t, enum_name)) {
+                base.push(v);
+            } else {
+                rest.push(v);
+            }
+        }
+        let tier_len = if !unit.is_empty() {
+            unit.len()
+        } else if !base.is_empty() {
+            base.len()
+        } else {
+            rest.len()
+        };
+        let mut ordered = Vec::with_capacity(variants.len());
+        ordered.extend(unit);
+        ordered.extend(base);
+        ordered.extend(rest);
+        (ordered, tier_len)
+    } else {
+        let all: Vec<&String> = variants.iter().collect();
+        let len = all.len();
+        (all, len)
+    };
+
+    if candidates.is_empty() || tier_len == 0 {
+        return None;
+    }
+
+    let start_idx = rng.gen_range(tier_len);
+    candidates.rotate_left(start_idx);
+
+    for variant in candidates {
+        let tys = payload_for(variant);
+        let mut fields = Vec::with_capacity(tys.len());
+        let mut ok = true;
+        for fty in tys {
+            if let Some(val) = generate_value(fty, program, rng, depth + 1, boundary_bias) {
+                fields.push(val);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(Value::Enum {
+                enum_name: enum_name.to_string(),
+                variant: variant.clone(),
+                fields,
+            });
+        }
+    }
+    None
+}
+
+/// Deterministically generates a MIR [`Value`] of type `ty`, or `None` if `ty` is non-generatable or hits the depth limit.
 pub fn generate_value(
     ty: &Ty,
     program: &MirProgram,
@@ -233,8 +367,7 @@ pub fn generate_value(
         }
         Ty::Array(elem, len) => {
             if *len == 0 {
-                let mut visiting = BTreeSet::new();
-                if is_generatable_ty(elem, program, &mut visiting, false) {
+                if is_generatable_ty(elem, program) {
                     return Some(Value::Array(Vec::new()));
                 }
                 return None;
@@ -261,23 +394,21 @@ pub fn generate_value(
             match name.as_str() {
                 "Slice" | "StaticSlice" | "Vec" => {
                     let elem_ty = args.first()?;
-                    let mut visiting = BTreeSet::new();
-                    if !is_generatable_ty(elem_ty, program, &mut visiting, true) {
+                    if !is_generatable_ty(elem_ty, program) {
                         return None;
                     }
-                    let elems = if depth >= MAX_DEPTH {
+                    let elems = if depth + 1 >= MAX_DEPTH {
                         Vec::new()
                     } else {
                         let len = rng.gen_range(MAX_SEQ_LEN + 1);
                         let mut out = Vec::with_capacity(len);
                         for _ in 0..len {
-                            out.push(generate_value(
-                                elem_ty,
-                                program,
-                                rng,
-                                depth + 1,
-                                boundary_bias,
-                            )?);
+                            let Some(val) =
+                                generate_value(elem_ty, program, rng, depth + 1, boundary_bias)
+                            else {
+                                break;
+                            };
+                            out.push(val);
                         }
                         out
                     };
@@ -289,11 +420,10 @@ pub fn generate_value(
                 }
                 "Option" => {
                     let inner_ty = args.first()?;
-                    let mut visiting = BTreeSet::new();
-                    if !is_generatable_ty(inner_ty, program, &mut visiting, true) {
+                    if !is_generatable_ty(inner_ty, program) {
                         return None;
                     }
-                    let pick_none = depth >= MAX_DEPTH
+                    let pick_none = depth + 1 >= MAX_DEPTH
                         || if boundary_bias {
                             rng.gen_bool()
                         } else {
@@ -302,27 +432,37 @@ pub fn generate_value(
                     if pick_none {
                         Some(Value::Option(None))
                     } else {
-                        let inner =
-                            generate_value(inner_ty, program, rng, depth + 1, boundary_bias)?;
-                        Some(Value::Option(Some(Box::new(inner))))
+                        match generate_value(inner_ty, program, rng, depth + 1, boundary_bias) {
+                            Some(inner) => Some(Value::Option(Some(Box::new(inner)))),
+                            None => Some(Value::Option(None)),
+                        }
                     }
                 }
                 "Result" => {
                     if args.len() != 2 || depth >= MAX_DEPTH {
                         return None;
                     }
-                    let mut visiting = BTreeSet::new();
-                    if !is_generatable_ty(&args[0], program, &mut visiting, true)
-                        || !is_generatable_ty(&args[1], program, &mut visiting, true)
+                    if !is_generatable_ty(&args[0], program)
+                        || !is_generatable_ty(&args[1], program)
                     {
                         return None;
                     }
                     if rng.gen_bool() {
-                        let ok = generate_value(&args[0], program, rng, depth + 1, boundary_bias)?;
-                        Some(Value::Result(Ok(Box::new(ok))))
-                    } else {
+                        if let Some(ok) =
+                            generate_value(&args[0], program, rng, depth + 1, boundary_bias)
+                        {
+                            return Some(Value::Result(Ok(Box::new(ok))));
+                        }
                         let err = generate_value(&args[1], program, rng, depth + 1, boundary_bias)?;
                         Some(Value::Result(Err(Box::new(err))))
+                    } else {
+                        if let Some(err) =
+                            generate_value(&args[1], program, rng, depth + 1, boundary_bias)
+                        {
+                            return Some(Value::Result(Err(Box::new(err))));
+                        }
+                        let ok = generate_value(&args[0], program, rng, depth + 1, boundary_bias)?;
+                        Some(Value::Result(Ok(Box::new(ok))))
                     }
                 }
                 "Shared" => {
@@ -337,20 +477,27 @@ pub fn generate_value(
                     if args.len() != 2 {
                         return None;
                     }
-                    let mut visiting = BTreeSet::new();
-                    if !is_generatable_ty(&args[0], program, &mut visiting, true)
-                        || !is_generatable_ty(&args[1], program, &mut visiting, true)
+                    if !is_generatable_ty(&args[0], program)
+                        || !is_generatable_ty(&args[1], program)
                     {
                         return None;
                     }
-                    if depth >= MAX_DEPTH {
+                    if depth + 1 >= MAX_DEPTH {
                         return Some(Value::Map(Vec::new()));
                     }
                     let len = rng.gen_range(4);
                     let mut entries = Vec::with_capacity(len);
                     for _ in 0..len {
-                        let k = generate_value(&args[0], program, rng, depth + 1, boundary_bias)?;
-                        let v = generate_value(&args[1], program, rng, depth + 1, boundary_bias)?;
+                        let Some(k) =
+                            generate_value(&args[0], program, rng, depth + 1, boundary_bias)
+                        else {
+                            break;
+                        };
+                        let Some(v) =
+                            generate_value(&args[1], program, rng, depth + 1, boundary_bias)
+                        else {
+                            break;
+                        };
                         entries.push((k, v));
                     }
                     Some(Value::Map(entries))
@@ -370,12 +517,10 @@ pub fn generate_value(
                             fields,
                         })
                     } else if let Some(variants) = program.enums.get(name) {
-                        let variant = rng.choose(variants)?;
-                        Some(Value::Enum {
-                            enum_name: name.clone(),
-                            variant: variant.clone(),
-                            fields: Vec::new(),
-                        })
+                        if !is_generatable_ty(ty, program) {
+                            return None;
+                        }
+                        generate_enum_value(name, variants, program, rng, depth, boundary_bias)
                     } else {
                         None
                     }
@@ -571,7 +716,12 @@ mod tests {
 
     #[test]
     fn non_generatable_types_return_none() {
-        let prog = MirProgram::new();
+        let mut prog = MirProgram::new();
+        prog.enums.insert("BadEnum".into(), vec!["Raw".into()]);
+        let mut bad_payload = BTreeMap::new();
+        bad_payload.insert("Raw".into(), vec![named("Ptr", vec![Ty::Prim(PrimTy::U8)])]);
+        prog.enum_payloads.insert("BadEnum".into(), bad_payload);
+
         let mut rng = Rng::new(7);
         let non_gen = [
             named("Mmio", vec![named("Reg", vec![])]),
@@ -587,6 +737,7 @@ mod tests {
             named("MutSlice", vec![Ty::Prim(PrimTy::U32)]),
             named("Slice", vec![named("Ptr", vec![Ty::Prim(PrimTy::U8)])]),
             named("Option", vec![named("Mmio", vec![named("Reg", vec![])])]),
+            named("BadEnum", vec![]),
             Ty::Fn {
                 params: vec![],
                 ret: Box::new(faro_types::ty::RetTy::unit()),
@@ -597,6 +748,7 @@ mod tests {
             Ty::Error,
         ];
         for ty in &non_gen {
+            assert!(!is_generatable_ty(ty, &prog), "{}", ty.display());
             assert_eq!(
                 generate_value(ty, &prog, &mut rng, 0, true),
                 None,
@@ -607,7 +759,120 @@ mod tests {
     }
 
     #[test]
-    fn generate_args_matches_function_params_and_skips_unbounded_depth() {
+    fn generates_recursive_vec_and_option_shared_structs_without_depth_failure() {
+        let checked = check_workspace_detailed(&[SourceFile {
+            name: "rec.faro".into(),
+            content: r#"
+pub struct Node {
+    pub val: u32,
+    pub children: Vec<Node>,
+}
+pub struct Chain {
+    pub head: u32,
+    pub next: Option<Shared<Chain>>,
+}
+pub fn sum_node(n: Node) -> u32 {
+    return n.val
+}
+pub fn head_chain(c: Chain) -> u32 {
+    return c.head
+}
+"#
+            .into(),
+        }]);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "diagnostics: {:#?}",
+            checked.diagnostics
+        );
+        let prog = lower_workspace(&checked).expect("lower");
+        assert!(is_generatable_ty(&named("Node", vec![]), &prog));
+        assert!(is_generatable_ty(&named("Chain", vec![]), &prog));
+
+        let mut rng = Rng::new(0x5EED_FA40);
+        for i in 0..64 {
+            let bias = i % 2 == 0;
+            let node = generate_value(&named("Node", vec![]), &prog, &mut rng, 0, bias)
+                .expect("recursive Node must terminate cleanly");
+            assert!(matches!(node, Value::Struct { .. }));
+            let chain = generate_value(&named("Chain", vec![]), &prog, &mut rng, 0, bias)
+                .expect("recursive Option<Shared<Chain>> must terminate cleanly");
+            assert!(matches!(chain, Value::Struct { .. }));
+        }
+    }
+
+    #[test]
+    fn generates_payloaded_and_recursive_enums() {
+        let checked = check_workspace_detailed(&[SourceFile {
+            name: "enums.faro".into(),
+            content: r#"
+pub enum Expr {
+    Lit(u32),
+    Pair(u32, u32),
+}
+pub enum Tree {
+    Leaf(u32),
+    Branch(Shared<Tree>, Shared<Tree>),
+}
+pub fn eval_expr(e: Expr) -> u32 {
+    match e {
+        Expr.Lit(x) => return x,
+        Expr.Pair(a, b) => return a + b,
+    }
+}
+pub fn tree_val(t: Tree) -> u32 {
+    match t {
+        Tree.Leaf(x) => return x,
+        Tree.Branch(_, _) => return 1,
+    }
+}
+"#
+            .into(),
+        }]);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "diagnostics: {:#?}",
+            checked.diagnostics
+        );
+        let prog = lower_workspace(&checked).expect("lower");
+        assert!(is_generatable_ty(&named("Expr", vec![]), &prog));
+        assert!(is_generatable_ty(&named("Tree", vec![]), &prog));
+
+        let mut rng = Rng::new(77);
+        let (mut saw_lit, mut saw_pair) = (false, false);
+        for i in 0..32 {
+            let val = generate_value(&named("Expr", vec![]), &prog, &mut rng, 0, i % 2 == 0)
+                .expect("Expr");
+            match val {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    fields,
+                } => {
+                    assert_eq!(enum_name, "Expr");
+                    match variant.as_str() {
+                        "Lit" => {
+                            assert_eq!(fields.len(), 1);
+                            saw_lit = true;
+                        }
+                        "Pair" => {
+                            assert_eq!(fields.len(), 2);
+                            saw_pair = true;
+                        }
+                        other => panic!("unexpected variant {other}"),
+                    }
+                }
+                other => panic!("expected Enum, got {other:?}"),
+            }
+            let tree = generate_value(&named("Tree", vec![]), &prog, &mut rng, 0, i % 2 == 0)
+                .expect("recursive Tree");
+            assert!(matches!(tree, Value::Enum { .. }));
+        }
+        assert!(saw_lit && saw_pair, "expected both Lit and Pair variants");
+    }
+
+    #[test]
+    fn generate_args_matches_function_params() {
         let checked = check_workspace_detailed(&[SourceFile {
             name: "m.faro".into(),
             content: r#"

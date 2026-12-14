@@ -189,6 +189,14 @@ impl<'a> Lowerer<'a> {
             ItemKind::Enum(e) => {
                 let variants = e.variants.iter().map(|v| v.name.clone()).collect();
                 self.program.enums.insert(e.name.clone(), variants);
+                if let Some(einfo) = self.symbols().enums.get(&e.name) {
+                    let payloads = einfo
+                        .variants
+                        .iter()
+                        .map(|(vname, tys)| (vname.clone(), tys.iter().map(default_ty).collect()))
+                        .collect();
+                    self.program.enum_payloads.insert(e.name.clone(), payloads);
+                }
             }
             ItemKind::Const(c) => {
                 let ty = self
