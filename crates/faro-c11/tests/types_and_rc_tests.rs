@@ -82,9 +82,9 @@ fn compiles_emitted_decls_for_ledger_and_view_lexer_examples() {
 int main(void) {{
     faro_rt_reset_stats();
     FaroT_Account acc = {{ .id = 1u, .balance = 500u, .frozen = false, .updated_at = 10u }};
-    FaroT_LedgerErr err = FaroT_LedgerErr_Insufficient;
+    FaroT_LedgerErr err = FaroT_LedgerErr_V_Insufficient;
     assert(acc.balance == 500u);
-    assert(err == FaroT_LedgerErr_Insufficient);
+    assert(err == FaroT_LedgerErr_V_Insufficient);
     assert(faro_rt_live_allocs() == 0);
     return 0;
 }}
@@ -328,4 +328,47 @@ int main(void) {{
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn compiles_nested_ref_const_pointers_with_pedantic_c11() {
+    let mut reg = CTypeRegistry::new();
+    let nested_ref = Ty::Named {
+        name: "Ref".into(),
+        args: vec![Ty::Named {
+            name: "Ref".into(),
+            args: vec![Ty::Prim(PrimTy::I64)],
+        }],
+    };
+    let c_ty = reg.c_type(&nested_ref);
+    assert_eq!(c_ty, "int64_t const * const *");
+
+    let c_code = format!(
+        r#"
+#include "faro_rt.h"
+#include <assert.h>
+
+int main(void) {{
+    int64_t val = 123;
+    int64_t const *p1 = &val;
+    {c_ty} p2 = &p1;
+    assert(**p2 == 123);
+    return 0;
+}}
+"#
+    );
+
+    let dir = TempTestDir::new("nested_ref_pedantic");
+    write_runtime_files(&dir.path).expect("write runtime files");
+    let c_path = dir.path.join("driver.c");
+    let exe_path = dir.path.join("driver_exe");
+    fs::write(&c_path, &c_code).expect("write C test driver");
+
+    let mut cfg = CcConfig::default();
+    cfg.flags.push("-Wpedantic".to_string());
+    compile_c11_exe(&c_path, &exe_path, &cfg)
+        .unwrap_or_else(|err| panic!("compile_c11_exe (-Wpedantic) failed: {err}"));
+
+    let out = Command::new(&exe_path).output().expect("run driver");
+    assert!(out.status.success());
 }

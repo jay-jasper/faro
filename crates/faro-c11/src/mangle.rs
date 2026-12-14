@@ -66,6 +66,15 @@ const C11_RESERVED_WORDS: &[&str] = &[
     "uint64_t",
     "intptr_t",
     "uintptr_t",
+    "ptrdiff_t",
+    "max_align_t",
+    "wchar_t",
+    "offsetof",
+    "intmax_t",
+    "uintmax_t",
+    "memory_order",
+    "atomic_flag",
+    "atomic_bool",
 ];
 
 /// Returns `true` if `ident` is an ISO C11 keyword or reserved standard C11 macro/typedef name.
@@ -281,6 +290,15 @@ mod tests {
             "uint64_t",
             "intptr_t",
             "uintptr_t",
+            "ptrdiff_t",
+            "max_align_t",
+            "wchar_t",
+            "offsetof",
+            "intmax_t",
+            "uintmax_t",
+            "memory_order",
+            "atomic_flag",
+            "atomic_bool",
         ];
         for kw in keywords {
             assert!(is_c11_keyword(kw), "expected keyword: {kw}");

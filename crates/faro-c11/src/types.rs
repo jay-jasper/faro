@@ -3,7 +3,7 @@
 use crate::mangle::{mangle_c_export_name, mangle_field_name, mangle_ident, mangle_type_name};
 use faro_mir::{MirConst, MirProgram, MirStructDef, Rvalue};
 use faro_types::ty::{PrimTy, Ty};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// Perceus reference-counting classification for a Faro type lowered to C11.
@@ -192,6 +192,11 @@ impl CTypeRegistry {
         }
 
         for (name, variants) in &program.enums {
+            if reg.user_structs.contains_key(name) {
+                return Err(format!(
+                    "C11 type name collision between struct and enum `{name}`"
+                ));
+            }
             let payloads = program.enum_payloads.get(name).cloned().unwrap_or_default();
             reg.user_enums
                 .insert(name.clone(), (variants.clone(), payloads));
@@ -238,9 +243,117 @@ impl CTypeRegistry {
             }
         }
 
-        // Validate topological order eagerly to reject by-value layout cycles.
+        // Validate collision freedom and topological order eagerly.
+        reg.validate_no_collisions()?;
         let _ = reg.topo_order()?;
         Ok(reg)
+    }
+
+    fn validate_no_collisions(&self) -> Result<(), String> {
+        const RESERVED_RT_NAMES: &[&str] = &[
+            "FaroUnit",
+            "FaroStr",
+            "FaroSlice",
+            "FaroVec",
+            "FaroMap",
+            "FaroStore",
+            "FaroHandle",
+            "FaroClosure",
+            "FaroView",
+            "FaroTaskScope",
+            "FaroRcHeader",
+            "FaroDropFn",
+            "FaroElemOps",
+            "FaroVecInner",
+            "FaroMapInner",
+            "FaroStoreInner",
+            "FaroStoreStats",
+        ];
+
+        for name in &self.repr_c_structs {
+            let export_name = mangle_c_export_name(name);
+            if RESERVED_RT_NAMES.contains(&export_name.as_str())
+                || export_name.starts_with("FaroT_")
+            {
+                return Err(format!(
+                    "@repr(C) export name `{name}` (`{export_name}`) collides with reserved runtime/compiler type name"
+                ));
+            }
+        }
+
+        let mut seen_c_names: HashMap<String, String> = HashMap::new();
+        for (key, decl) in &self.decls {
+            let c_name = decl.c_name().to_string();
+            if let Some(prev_key) = seen_c_names.insert(c_name.clone(), key.clone()) {
+                return Err(format!(
+                    "C11 type name collision on `{c_name}` between `{prev_key}` and `{key}`"
+                ));
+            }
+            match decl {
+                TypeDeclKind::Struct { c_name, fields, .. } => {
+                    let mut seen_fields = HashSet::new();
+                    for (fname, _) in fields {
+                        let c_field = mangle_field_name(fname);
+                        if !seen_fields.insert(c_field.clone()) {
+                            return Err(format!(
+                                "C11 field name collision in struct `{c_name}` on `{c_field}` (field `{fname}`)"
+                            ));
+                        }
+                    }
+                }
+                TypeDeclKind::UnitEnum { c_name, variants } => {
+                    let mut seen_vars = HashSet::new();
+                    for var in variants {
+                        let v_ident = mangle_ident(var);
+                        if !seen_vars.insert(v_ident.clone()) {
+                            return Err(format!(
+                                "C11 enum variant collision in `{c_name}` on `{v_ident}` (variant `{var}`)"
+                            ));
+                        }
+                    }
+                }
+                TypeDeclKind::TaggedEnum {
+                    c_name, variants, ..
+                } => {
+                    let mut seen_tags = HashSet::new();
+                    let mut seen_union_fields = HashSet::new();
+                    let has_unit = variants.iter().any(|(_, tys)| tys.is_empty());
+                    if has_unit || variants.is_empty() {
+                        seen_union_fields.insert("faro_unit_empty".to_string());
+                    }
+                    for (var, tys) in variants {
+                        let v_tag = mangle_ident(var);
+                        if !seen_tags.insert(v_tag.clone()) {
+                            return Err(format!(
+                                "C11 enum tag collision in `{c_name}` on `{v_tag}` (variant `{var}`)"
+                            ));
+                        }
+                        if !tys.is_empty() {
+                            let v_field = mangle_field_name(var);
+                            if !seen_union_fields.insert(v_field.clone()) {
+                                return Err(format!(
+                                    "C11 enum union member collision in `{c_name}` on `{v_field}` (variant `{var}`)"
+                                ));
+                            }
+                        }
+                    }
+                }
+                TypeDeclKind::ErrorUnion { c_name, errs, .. } => {
+                    let mut seen_fields = HashSet::new();
+                    for ename in errs {
+                        let e_field = mangle_field_name(ename);
+                        if !seen_fields.insert(e_field.clone()) {
+                            return Err(format!(
+                                "C11 error union member collision in `{c_name}` on `{e_field}` (error `{ename}`)"
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
     }
 
     fn compute_named_rc_kinds(&mut self) {
@@ -379,7 +492,10 @@ impl CTypeRegistry {
             Ty::Fn { .. } => RcKind::Composite,
             Ty::ErrorUnion(errs) => {
                 let all_copy = errs.iter().all(|e| {
-                    self.named_rc_kinds.get(e).copied().unwrap_or(RcKind::Copy) == RcKind::Copy
+                    self.rc_kind(&Ty::Named {
+                        name: e.clone(),
+                        args: Vec::new(),
+                    }) == RcKind::Copy
                 });
                 if all_copy {
                     RcKind::Copy
@@ -720,8 +836,8 @@ impl CTypeRegistry {
                 "Handle" => "FaroHandle".to_string(),
                 "Slice" | "MutSlice" | "StaticSlice" => "FaroSlice".to_string(),
                 "Ref" | "Ptr" => match args.first() {
-                    Some(inner) => format!("const {} *", self.c_type_name(inner)),
-                    None => "const void *".to_string(),
+                    Some(inner) => format!("{} const *", self.c_type_name(inner)),
+                    None => "void const *".to_string(),
                 },
                 "MutRef" | "MutPtr" => match args.first() {
                     Some(inner) => format!("{} *", self.c_type_name(inner)),
@@ -758,6 +874,19 @@ impl CTypeRegistry {
     }
 
     fn register_ty(&mut self, ty: &Ty) {
+        if let Ty::Fn { params, ret, .. } = ty {
+            self.decls
+                .entry("decl:closure".to_string())
+                .or_insert_with(|| TypeDeclKind::Closure {
+                    c_name: "FaroClosure".to_string(),
+                });
+            for (_, p) in params {
+                self.register_ty(p);
+            }
+            self.register_ty(&ret.ty);
+            return;
+        }
+
         let key = self.canonical_key(ty);
         if self.decls.contains_key(&key) {
             return;
@@ -799,16 +928,7 @@ impl CTypeRegistry {
                 };
                 self.decls.insert(key, decl);
             }
-            Ty::Fn { params, ret, .. } => {
-                let decl = TypeDeclKind::Closure {
-                    c_name: "FaroClosure".to_string(),
-                };
-                self.decls.insert(key, decl);
-                for (_, p) in params {
-                    self.register_ty(p);
-                }
-                self.register_ty(&ret.ty);
-            }
+            Ty::Fn { .. } => {}
             Ty::ErrorUnion(errs) => {
                 if errs.is_empty() {
                     return;
@@ -1229,12 +1349,12 @@ impl CTypeRegistry {
     fn emit_unit_enum(&self, out: &mut String, c_name: &str, variants: &[String]) {
         let _ = writeln!(out, "typedef enum {c_name} {{");
         if variants.is_empty() {
-            let _ = writeln!(out, "    {c_name}__empty = 0");
+            let _ = writeln!(out, "    {c_name}_V__empty = 0");
         } else {
             for (idx, var) in variants.iter().enumerate() {
                 let comma = if idx + 1 < variants.len() { "," } else { "" };
                 let v_ident = mangle_ident(var);
-                let _ = writeln!(out, "    {c_name}_{v_ident} = {idx}{comma}");
+                let _ = writeln!(out, "    {c_name}_V_{v_ident} = {idx}{comma}");
             }
         }
         let _ = writeln!(out, "}} {c_name};\n");
@@ -1271,7 +1391,7 @@ impl CTypeRegistry {
                 let _ = writeln!(out, "    union {{");
                 let has_unit = variants.iter().any(|(_, tys)| tys.is_empty());
                 if has_unit || variants.is_empty() {
-                    let _ = writeln!(out, "        uint8_t _empty;");
+                    let _ = writeln!(out, "        uint8_t faro_unit_empty;");
                 }
                 for (var, tys) in variants {
                     if tys.is_empty() {
@@ -1917,7 +2037,16 @@ mod tests {
         assert_eq!(reg.rc_kind(&fn_ty), RcKind::Composite);
         assert_eq!(reg.rc_kind(&eu_ty), RcKind::Composite);
 
-        assert_eq!(reg.c_type(&ref_u64), "const uint64_t *");
+        let nested_ref_i64 = Ty::Named {
+            name: "Ref".into(),
+            args: vec![Ty::Named {
+                name: "Ref".into(),
+                args: vec![Ty::Prim(PrimTy::I64)],
+            }],
+        };
+
+        assert_eq!(reg.c_type(&ref_u64), "uint64_t const *");
+        assert_eq!(reg.c_type(&nested_ref_i64), "int64_t const * const *");
         assert_eq!(reg.c_type(&mutref_u64), "uint64_t *");
         assert_eq!(reg.c_type(&fn_ty), "FaroClosure");
         let _ = reg.c_type(&empty_arr);
@@ -1935,5 +2064,128 @@ mod tests {
         assert!(decls.contains("(void)v;"));
         assert!(decls.contains("FaroClosure"));
         assert!(decls.contains("faro_dup_FaroClosure"));
+    }
+
+    #[test]
+    fn registers_composite_types_from_subsequent_fn_types() {
+        use faro_diag::Span;
+        use faro_mir::MirFn;
+        use faro_syntax::ast::ParamMode;
+        use faro_types::ty::RetTy;
+
+        let sp = Span::new("fn_rec.faro", 0, 1);
+        let mut prog = MirProgram::new();
+
+        // First Ty::Fn introduces only primitives.
+        let mut f1 = MirFn::new("f1", "fn_rec.faro", Ty::Prim(PrimTy::Unit), sp.clone());
+        f1.alloc_local(
+            Some("cb1".into()),
+            Ty::Fn {
+                params: vec![(ParamMode::Borrow, Ty::Prim(PrimTy::I64))],
+                ret: Box::new(RetTy::pure(Ty::Prim(PrimTy::I64))),
+                uses: vec![],
+            },
+            false,
+            false,
+        );
+        prog.alloc_fn(f1);
+
+        // Second Ty::Fn introduces Option<String> and (i64, String) that appear nowhere else.
+        let opt_str = Ty::Named {
+            name: "Option".into(),
+            args: vec![Ty::Prim(PrimTy::String)],
+        };
+        let tup_ty = Ty::Tuple(vec![Ty::Prim(PrimTy::I64), Ty::Prim(PrimTy::String)]);
+        let mut f2 = MirFn::new("f2", "fn_rec.faro", Ty::Prim(PrimTy::Unit), sp);
+        f2.alloc_local(
+            Some("cb2".into()),
+            Ty::Fn {
+                params: vec![(ParamMode::Borrow, opt_str.clone())],
+                ret: Box::new(RetTy::pure(tup_ty.clone())),
+                uses: vec![],
+            },
+            false,
+            false,
+        );
+        prog.alloc_fn(f2);
+
+        let reg = CTypeRegistry::from_program(&prog).expect("valid");
+        let decls = reg.emit_decls();
+        assert!(
+            decls.contains(&reg.c_type_of(&opt_str).expect("Option<String> registered")),
+            "Option<String> missing from decls:\n{decls}"
+        );
+        assert!(
+            decls.contains(&reg.c_type_of(&tup_ty).expect("Tuple registered")),
+            "Tuple missing from decls:\n{decls}"
+        );
+    }
+
+    #[test]
+    fn unit_enum_uses_v_separator_and_rejects_type_and_field_collisions() {
+        let mut prog = MirProgram::new();
+        prog.enums
+            .insert("Color".into(), vec!["Red".into(), "Blue".into()]);
+        let reg = CTypeRegistry::from_program(&prog).expect("valid");
+        let decls = reg.emit_decls();
+        assert!(decls.contains("FaroT_Color_V_Red = 0"));
+        assert!(decls.contains("FaroT_Color_V_Blue = 1"));
+
+        // 1. @repr(C) colliding with runtime type name.
+        let mut rt_clash = MirProgram::new();
+        rt_clash
+            .structs
+            .insert("FaroStr".into(), mk_struct("FaroStr", true, vec![]));
+        let err = CTypeRegistry::from_program(&rt_clash).unwrap_err();
+        assert!(err.contains("reserved"), "unexpected err: {err}");
+
+        // 2. @repr(C) colliding with FaroT_* generated type name.
+        let mut type_clash = MirProgram::new();
+        type_clash
+            .structs
+            .insert("Foo".into(), mk_struct("Foo", false, vec![]));
+        type_clash
+            .structs
+            .insert("FaroT_Foo".into(), mk_struct("FaroT_Foo", true, vec![]));
+        let err = CTypeRegistry::from_program(&type_clash).unwrap_err();
+        assert!(
+            err.contains("collides") || err.contains("collision"),
+            "unexpected err: {err}"
+        );
+
+        // 3. Two fields in the same struct resolving to the same C field name.
+        let mut field_clash = MirProgram::new();
+        field_clash.structs.insert(
+            "BadFields".into(),
+            mk_struct(
+                "BadFields",
+                false,
+                vec![
+                    ("int", Ty::Prim(PrimTy::I64)),
+                    ("faro_kw_int", Ty::Prim(PrimTy::I64)),
+                ],
+            ),
+        );
+        let err = CTypeRegistry::from_program(&field_clash).unwrap_err();
+        assert!(
+            err.contains("field name collision"),
+            "unexpected err: {err}"
+        );
+
+        // 4. TaggedEnum payload variant colliding with faro_unit_empty.
+        let mut enum_clash = MirProgram::new();
+        enum_clash.enums.insert(
+            "BadEnum".into(),
+            vec!["None".into(), "faro_unit_empty".into()],
+        );
+        enum_clash.enum_payloads.insert(
+            "BadEnum".into(),
+            BTreeMap::from([("faro_unit_empty".into(), vec![Ty::Prim(PrimTy::I64)])]),
+        );
+        let err = CTypeRegistry::from_program(&enum_clash).unwrap_err();
+        assert!(
+            err.contains("union member collision"),
+            "unexpected err: {err}"
+        );
     }
 }
