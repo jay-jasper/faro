@@ -716,7 +716,7 @@ fn create_mcp_sample_workspace(prefix: &str) -> McpTempDir {
 impl Account {
     pub fn debit(inout self, amount: u64) uses [Clock]
     contract {
-        require amount > 0
+        require amount > 0 && self.balance >= amount
         ensure self.balance <= old(self.balance)
     }
     {
@@ -906,7 +906,30 @@ fn mcp_stdio_subprocess_runs_full_session_and_all_six_tools_without_modifying_di
     );
     assert_eq!(
         contracts_sc.get("status").and_then(Json::as_str),
-        Some("tier2_pending_mir")
+        Some("tier2_passed"),
+        "run_contracts output: {contracts_sc:?}"
+    );
+    let ver = contracts_sc.get("verification").unwrap();
+    assert_eq!(ver.get("tier2_passed").and_then(Json::as_bool), Some(true));
+    let kill_rate = ver
+        .get("kill_rate_pct")
+        .and_then(Json::as_i64)
+        .expect("kill_rate_pct");
+    let props = contracts_sc
+        .get("property")
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(props.len(), 1);
+    assert_eq!(props[0].get("passed").and_then(Json::as_bool), Some(true));
+    assert_eq!(props[0].get("cases_run").and_then(Json::as_i64), Some(48));
+    let muts = contracts_sc
+        .get("mutation")
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(muts.len(), 1);
+    assert_eq!(
+        muts[0].get("kill_rate_pct").and_then(Json::as_i64),
+        Some(kill_rate)
     );
 }
 

@@ -1,7 +1,7 @@
 use crate::explain::{explain_code, suggest_codes};
 use crate::json::{parse_json, Json};
 use crate::std_lookup::lookup_std_symbol;
-use faro_audit::audit_workspace;
+use faro_audit::{audit_workspace, FnAudit};
 use faro_check::{check_workspace, check_workspace_detailed, CheckedWorkspace, SourceFile};
 use faro_diag::{CheckReport, PatchEdit, Span};
 use faro_syntax::ast::{
@@ -12,6 +12,7 @@ use faro_syntax::ast::{
 use faro_syntax::rustisms::apply_edits;
 use faro_types::symbols::{type_head_name, SymbolTable};
 use faro_types::ty::{PrimTy, Ty};
+use faro_verify::{verify_workspace, FnVerifyReport, VerifyConfig, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -19,8 +20,6 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 const SKIPPED_DIRS: &[&str] = &[".git", "target", "results", ".superpowers"];
-const TIER2_PENDING_NOTE: &str =
-    "Tier 2 MIR property/mutation execution will be enabled in SP2 Plan 4.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolError {
@@ -792,6 +791,84 @@ fn handle_speculative_check(ws: &McpWorkspace, args: &Json) -> Result<Json, Tool
         .map_err(|e| ToolError::ExecutionError(format!("failed to parse CheckReport JSON: {e}")))
 }
 
+fn fn_matches_symbol(f: &FnAudit, module_name: &str, symbol: &str) -> bool {
+    if f.name == symbol {
+        return true;
+    }
+    if let Some(owner) = f.owner.as_deref() {
+        let owner_norm = owner.replace("::", ".");
+        if format!("{owner}.{}", f.name) == symbol
+            || format!("{owner_norm}.{}", f.name) == symbol
+            || format!("{module_name}.{owner}.{}", f.name) == symbol
+            || format!("{module_name}.{owner_norm}.{}", f.name) == symbol
+        {
+            return true;
+        }
+    }
+    format!("{module_name}.{}", f.name) == symbol
+}
+
+fn property_result_to_json(r: &FnVerifyReport) -> Json {
+    let p = &r.property;
+    let ce_json = p.counterexample.as_ref().map_or(Json::Null, |ce| {
+        Json::obj([
+            (
+                "args",
+                Json::Array(ce.args.iter().cloned().map(Json::Str).collect()),
+            ),
+            ("trap_kind", Json::Str(ce.trap_kind.clone())),
+            ("message", Json::Str(ce.message.clone())),
+        ])
+    });
+    Json::obj([
+        ("fn_name", Json::Str(p.fn_name.clone())),
+        ("module", Json::Str(p.module.clone())),
+        ("passed", Json::Bool(p.passed)),
+        (
+            "skipped_reason",
+            p.skipped_reason
+                .as_ref()
+                .map_or(Json::Null, |s| Json::Str(s.clone())),
+        ),
+        ("cases_run", Json::Int(p.cases_run as i64)),
+        ("passed_cases", Json::Int(p.passed_cases as i64)),
+        ("fail_cases", Json::Int(p.fail_cases as i64)),
+        ("discarded_inputs", Json::Int(p.discarded_inputs as i64)),
+        ("counterexample", ce_json),
+    ])
+}
+
+fn mutation_result_to_json(r: &FnVerifyReport) -> Option<Json> {
+    let m = r.mutation.as_ref()?;
+    let survivors: Vec<Json> = m
+        .survivors
+        .iter()
+        .map(|s| {
+            Json::obj([
+                ("id", Json::Int(s.id as i64)),
+                ("kind", Json::Str(s.kind.to_string())),
+                ("block", Json::Int(s.block as i64)),
+                ("description", Json::Str(s.description.clone())),
+                ("killed", Json::Bool(s.killed)),
+                (
+                    "killed_by",
+                    s.killed_by
+                        .as_ref()
+                        .map_or(Json::Null, |k| Json::Str(k.clone())),
+                ),
+            ])
+        })
+        .collect();
+    Some(Json::obj([
+        ("fn_name", Json::Str(r.fn_name.clone())),
+        ("total_mutants", Json::Int(m.total_mutants as i64)),
+        ("killed_mutants", Json::Int(m.killed_mutants as i64)),
+        ("survived_mutants", Json::Int(m.survived_mutants as i64)),
+        ("kill_rate_pct", Json::Int(i64::from(m.kill_rate_pct))),
+        ("survivors", Json::Array(survivors)),
+    ]))
+}
+
 fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
     if let Some(obj) = args.as_obj() {
         reject_unknown_keys(obj, &["symbol", "paths"], "run_contracts arguments")?;
@@ -807,7 +884,47 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         ));
     }
 
-    let report = audit_workspace(&files);
+    let mut report = audit_workspace(&files);
+    let has_matching_fn = report.modules.iter().any(|module| {
+        module
+            .pub_fns
+            .iter()
+            .any(|f| fn_matches_symbol(f, &module.module, symbol))
+    });
+
+    let verify_results = if report.ok && has_matching_fn {
+        let verify_report = verify_workspace(&files, Some(symbol), &VerifyConfig::default());
+        let applied: Vec<_> = verify_report
+            .results
+            .iter()
+            .filter_map(|r| {
+                let (passed, kill_rate) = match r.status {
+                    VerifyStatus::Passed => (true, r.mutation.as_ref().map(|m| m.kill_rate_pct)),
+                    VerifyStatus::Failed => (false, None),
+                    VerifyStatus::Skipped => return None,
+                };
+                let (audit_module, audit_owner) = match r.module.split_once("::") {
+                    Some((file_mod, inline_mod)) => (
+                        file_mod.to_string(),
+                        r.owner.clone().or_else(|| Some(inline_mod.to_string())),
+                    ),
+                    None => (r.module.clone(), r.owner.clone()),
+                };
+                Some((
+                    audit_module,
+                    r.fn_name.clone(),
+                    audit_owner,
+                    passed,
+                    kill_rate,
+                ))
+            })
+            .collect();
+        report.apply_verification_results(&applied);
+        verify_report.results
+    } else {
+        Vec::new()
+    };
+
     let mut contracts = Vec::new();
     let mut invariants = Vec::new();
     let mut matched = false;
@@ -817,22 +934,20 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
 
     for module in &report.modules {
         for f in &module.pub_fns {
-            let fn_matches = f.name == symbol
-                || f.owner
-                    .as_deref()
-                    .is_some_and(|owner| format!("{owner}.{}", f.name) == symbol);
-            if !fn_matches {
+            if !fn_matches_symbol(f, &module.module, symbol) {
                 continue;
             }
             matched = true;
             if f.verification.tier3_status != "not_enabled" {
                 tier3_enabled = true;
             }
-            if tier2_passed.is_none() {
-                tier2_passed = f.verification.tier2_passed;
+            match f.verification.tier2_passed {
+                Some(false) => tier2_passed = Some(false),
+                Some(true) if tier2_passed.is_none() => tier2_passed = Some(true),
+                _ => {}
             }
-            if kill_rate_pct.is_none() {
-                kill_rate_pct = f.verification.kill_rate_pct;
+            if let Some(pct) = f.verification.kill_rate_pct {
+                kill_rate_pct = Some(kill_rate_pct.map_or(pct, |prev| prev.min(pct)));
             }
             if let Some(c) = &f.contract {
                 contracts.push(Json::obj([
@@ -856,7 +971,8 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         }
 
         for ty in &module.types {
-            if ty.name != symbol {
+            let ty_norm = ty.name.replace("::", ".");
+            if ty.name != symbol && ty_norm != symbol {
                 continue;
             }
             matched = true;
@@ -874,6 +990,24 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         }
     }
 
+    let status = if !matched {
+        "not_found"
+    } else if verify_results.is_empty() {
+        "no_contracts"
+    } else if verify_results
+        .iter()
+        .any(|r| r.status == VerifyStatus::Failed)
+    {
+        "tier2_failed"
+    } else if verify_results
+        .iter()
+        .all(|r| r.status == VerifyStatus::Skipped)
+    {
+        "tier2_skipped"
+    } else {
+        "tier2_passed"
+    };
+
     let tier3_status = if tier3_enabled {
         "enabled (@verify)"
     } else {
@@ -888,15 +1022,22 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         ("tier3_status", Json::Str(tier3_status.to_string())),
     ]);
 
+    let property_json: Vec<Json> = verify_results.iter().map(property_result_to_json).collect();
+    let mutation_json: Vec<Json> = verify_results
+        .iter()
+        .filter_map(mutation_result_to_json)
+        .collect();
+
     let mut entries = vec![
         ("found", Json::Bool(matched)),
         ("symbol", Json::Str(symbol.to_string())),
-        ("status", Json::Str("tier2_pending_mir".to_string())),
+        ("status", Json::Str(status.to_string())),
         ("ok", Json::Bool(report.ok)),
         ("contracts", Json::Array(contracts)),
         ("invariants", Json::Array(invariants)),
         ("verification", verification),
-        ("note", Json::Str(TIER2_PENDING_NOTE.to_string())),
+        ("property", Json::Array(property_json)),
+        ("mutation", Json::Array(mutation_json)),
     ];
     if !report.ok {
         if let Ok(parsed_audit) = parse_json(&report.to_json()) {
@@ -3206,20 +3347,47 @@ impl Vault {
         assert_eq!(fn_res.get("found").and_then(Json::as_bool), Some(true));
         assert_eq!(
             fn_res.get("status").and_then(Json::as_str),
-            Some("tier2_pending_mir")
+            Some("tier2_passed")
         );
-        assert_eq!(
-            fn_res.get("note").and_then(Json::as_str),
-            Some("Tier 2 MIR property/mutation execution will be enabled in SP2 Plan 4.")
-        );
+        assert!(fn_res.get("note").is_none());
         let contracts = fn_res.get("contracts").and_then(Json::as_array).unwrap();
         assert_eq!(contracts.len(), 1);
+        let verification = fn_res.get("verification").unwrap();
         assert_eq!(
-            fn_res
-                .get("verification")
-                .and_then(|v| v.get("tier3_status"))
-                .and_then(Json::as_str),
+            verification.get("tier2_passed").and_then(Json::as_bool),
+            Some(true)
+        );
+        let kill_rate = verification
+            .get("kill_rate_pct")
+            .and_then(Json::as_i64)
+            .expect("kill_rate_pct must be present");
+        assert!(
+            kill_rate > 0,
+            "expected positive kill rate, got {kill_rate}"
+        );
+        assert_eq!(
+            verification.get("tier3_status").and_then(Json::as_str),
             Some("enabled (@verify)")
+        );
+        let props = fn_res.get("property").and_then(Json::as_array).unwrap();
+        assert_eq!(props.len(), 1);
+        assert_eq!(
+            props[0].get("fn_name").and_then(Json::as_str),
+            Some("deposit")
+        );
+        assert_eq!(props[0].get("passed").and_then(Json::as_bool), Some(true));
+        assert!(props[0].get("cases_run").and_then(Json::as_i64).unwrap() > 0);
+        assert_eq!(props[0].get("counterexample"), Some(&Json::Null));
+        let muts = fn_res.get("mutation").and_then(Json::as_array).unwrap();
+        assert_eq!(muts.len(), 1);
+        assert_eq!(
+            muts[0].get("fn_name").and_then(Json::as_str),
+            Some("deposit")
+        );
+        assert!(muts[0].get("total_mutants").and_then(Json::as_i64).unwrap() > 0);
+        assert_eq!(
+            muts[0].get("kill_rate_pct").and_then(Json::as_i64),
+            Some(kill_rate)
         );
 
         let type_res = call_tool(
@@ -3229,8 +3397,22 @@ impl Vault {
         )
         .expect("run_contracts Vault");
         assert_eq!(type_res.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            type_res.get("status").and_then(Json::as_str),
+            Some("no_contracts")
+        );
         let invariants = type_res.get("invariants").and_then(Json::as_array).unwrap();
         assert_eq!(invariants.len(), 1);
+        assert!(type_res
+            .get("property")
+            .and_then(Json::as_array)
+            .unwrap()
+            .is_empty());
+        assert!(type_res
+            .get("mutation")
+            .and_then(Json::as_array)
+            .unwrap()
+            .is_empty());
 
         let missing_res = call_tool(
             &ws,
@@ -3242,6 +3424,83 @@ impl Vault {
             missing_res.get("found").and_then(Json::as_bool),
             Some(false)
         );
+        assert_eq!(
+            missing_res.get("status").and_then(Json::as_str),
+            Some("not_found")
+        );
+    }
+
+    #[test]
+    fn run_contracts_reports_tier2_failed_with_counterexample_and_tier2_skipped() {
+        let tmp = TempDir::new("contracts_fail_skip");
+        tmp.write(
+            "bad.faro",
+            r#"pub fn buggy_abs(x: i32) -> i32
+contract {
+    ensure result >= 0
+} {
+    return x
+}
+
+pub fn read_ptr(p: Ptr<u8>) -> Ptr<u8>
+contract {
+    require true
+} {
+    return p
+}
+"#,
+        );
+        let ws = McpWorkspace::new(tmp.path.clone());
+
+        let fail_res = call_tool(
+            &ws,
+            "run_contracts",
+            &Json::obj([("symbol", Json::Str("buggy_abs".into()))]),
+        )
+        .expect("run_contracts buggy_abs");
+        assert_eq!(fail_res.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            fail_res.get("status").and_then(Json::as_str),
+            Some("tier2_failed")
+        );
+        let ver = fail_res.get("verification").unwrap();
+        assert_eq!(ver.get("tier2_passed").and_then(Json::as_bool), Some(false));
+        assert_eq!(ver.get("kill_rate_pct"), Some(&Json::Null));
+
+        let props = fail_res.get("property").and_then(Json::as_array).unwrap();
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].get("passed").and_then(Json::as_bool), Some(false));
+        let ce = props[0]
+            .get("counterexample")
+            .expect("counterexample expected");
+        assert_eq!(
+            ce.get("trap_kind").and_then(Json::as_str),
+            Some("ContractViolation")
+        );
+        assert!(!ce.get("args").and_then(Json::as_array).unwrap().is_empty());
+        assert!(fail_res
+            .get("mutation")
+            .and_then(Json::as_array)
+            .unwrap()
+            .is_empty());
+
+        let skip_res = call_tool(
+            &ws,
+            "run_contracts",
+            &Json::obj([("symbol", Json::Str("read_ptr".into()))]),
+        )
+        .expect("run_contracts read_ptr");
+        assert_eq!(skip_res.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            skip_res.get("status").and_then(Json::as_str),
+            Some("tier2_skipped")
+        );
+        let skip_props = skip_res.get("property").and_then(Json::as_array).unwrap();
+        assert_eq!(skip_props.len(), 1);
+        assert!(skip_props[0]
+            .get("skipped_reason")
+            .and_then(Json::as_str)
+            .is_some());
     }
 
     #[test]

@@ -628,7 +628,7 @@ pub fn tool_definitions() -> Json {
         ),
         tool_def(
             "run_contracts",
-            "Inspect function contracts (`require`/`ensure`/`onfail`), type invariants, and verification status for a Faro symbol.",
+            "Execute Tier 2 property and mutation verification against function contracts (`require`/`ensure`/`onfail`) and inspect type invariants and verification status for a Faro symbol.",
             [
                 (
                     "symbol",

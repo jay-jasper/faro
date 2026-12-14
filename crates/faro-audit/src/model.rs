@@ -287,3 +287,116 @@ pub struct UniqueDiscardAudit {
     /// Source span of the `discard` method (if custom) or `unique struct` declaration.
     pub span: Span,
 }
+
+impl AuditReport {
+    /// Apply Tier 2 verification results `(module, fn_name, owner, passed, kill_rate_pct)`
+    /// onto matching public function entries in `self.modules`.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_verification_results(
+        &mut self,
+        results: &[(String, String, Option<String>, bool, Option<u8>)],
+    ) {
+        for (module, fn_name, owner, passed, kill_rate_pct) in results {
+            for mod_audit in &mut self.modules {
+                if mod_audit.module != *module {
+                    continue;
+                }
+                for fn_audit in &mut mod_audit.pub_fns {
+                    if fn_audit.name == *fn_name && fn_audit.owner == *owner {
+                        fn_audit.verification.tier2_passed = Some(*passed);
+                        fn_audit.verification.kill_rate_pct = *kill_rate_pct;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::audit_single_source;
+
+    #[test]
+    fn apply_verification_results_updates_top_level_and_impl_methods() {
+        let src = r#"pub struct Vault {
+    pub total: u64,
+}
+
+impl Vault {
+    @verify
+    pub fn deposit(inout self, amount: u64)
+    contract {
+        require amount > 0
+        ensure self.total == old(self.total) + amount
+    } {
+        self.total = self.total + amount
+    }
+}
+
+pub fn ping(x: u64) -> u64 {
+    return x + 1
+}
+"#;
+        let mut report = audit_single_source("vault.faro", src);
+        assert!(report.ok, "diagnostics: {:?}", report.diagnostics);
+
+        report.apply_verification_results(&[
+            (
+                "vault.faro".to_string(),
+                "deposit".to_string(),
+                Some("Vault".to_string()),
+                true,
+                Some(88),
+            ),
+            (
+                "vault.faro".to_string(),
+                "ping".to_string(),
+                None,
+                false,
+                None,
+            ),
+            (
+                "other.faro".to_string(),
+                "deposit".to_string(),
+                Some("Vault".to_string()),
+                false,
+                Some(0),
+            ),
+        ]);
+
+        let pub_fns = &report.modules[0].pub_fns;
+        let ping = pub_fns.iter().find(|f| f.name == "ping").unwrap();
+        assert_eq!(ping.verification.tier2_passed, Some(false));
+        assert_eq!(ping.verification.kill_rate_pct, None);
+
+        let deposit = pub_fns.iter().find(|f| f.name == "deposit").unwrap();
+        assert_eq!(deposit.verification.tier2_passed, Some(true));
+        assert_eq!(deposit.verification.kill_rate_pct, Some(88));
+
+        let text = report.to_text(false);
+        assert!(
+            text.contains(
+                "  verification: Tier 2 passed · kill rate 88% · Tier 3: enabled (@verify)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  verification: Tier 2 failed · kill rate n/a · Tier 3: not_enabled"),
+            "{text}"
+        );
+
+        let json = report.to_json();
+        assert!(
+            json.contains(
+                r#""tier2_passed":true,"kill_rate_pct":88,"tier3_status":"enabled (@verify)""#
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                r#""tier2_passed":false,"kill_rate_pct":null,"tier3_status":"not_enabled""#
+            ),
+            "{json}"
+        );
+    }
+}

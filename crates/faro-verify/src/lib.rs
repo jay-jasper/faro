@@ -62,11 +62,28 @@ fn matches_symbol_filter(func: &MirFn, sym: &str) -> bool {
         if format!("{owner}.{}", func.name) == norm {
             return true;
         }
-        if format!("{}.{owner}.{}", func.module_id, func.name) == norm {
+        if format!("{}.{owner}.{}", func.module_id, func.name) == norm
+            || format!(
+                "{}.{owner}.{}",
+                func.module_id.replace("::", "."),
+                func.name
+            ) == norm
+        {
+            return true;
+        }
+    }
+    if let Some((_, inline_mod)) = func.module_id.split_once("::") {
+        let mod_norm = inline_mod.replace("::", ".");
+        if let Some(ref owner) = func.owner {
+            if format!("{mod_norm}.{owner}.{}", func.name) == norm {
+                return true;
+            }
+        } else if format!("{mod_norm}.{}", func.name) == norm {
             return true;
         }
     }
     format!("{}.{}", func.module_id, func.name) == norm
+        || format!("{}.{}", func.module_id.replace("::", "."), func.name) == norm
 }
 
 /// Checks, lowers, and runs property + mutation verification across `files`.

@@ -114,7 +114,7 @@ fn create_sample_workspace(prefix: &str) -> TempDir {
 impl Account {
     pub fn debit(inout self, amount: u64) uses [Clock]
     contract {
-        require amount > 0
+        require amount > 0 && self.balance >= amount
         ensure self.balance <= old(self.balance)
     }
     {
@@ -362,7 +362,35 @@ fn newline_delimited_session_covers_lifecycle_notifications_and_all_six_tools() 
     );
     assert_eq!(
         contracts_sc.get("status").and_then(Json::as_str),
-        Some("tier2_pending_mir")
+        Some("tier2_passed")
+    );
+    let ver = contracts_sc.get("verification").unwrap();
+    assert_eq!(ver.get("tier2_passed").and_then(Json::as_bool), Some(true));
+    let kill_rate = ver
+        .get("kill_rate_pct")
+        .and_then(Json::as_i64)
+        .expect("kill_rate_pct must be integer");
+    let prop_arr = contracts_sc
+        .get("property")
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(prop_arr.len(), 1);
+    assert_eq!(
+        prop_arr[0].get("passed").and_then(Json::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        prop_arr[0].get("cases_run").and_then(Json::as_i64),
+        Some(48)
+    );
+    let mut_arr = contracts_sc
+        .get("mutation")
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(mut_arr.len(), 1);
+    assert_eq!(
+        mut_arr[0].get("kill_rate_pct").and_then(Json::as_i64),
+        Some(kill_rate)
     );
 }
 
@@ -396,13 +424,74 @@ fn real_spec_examples_valid_workspace_tools_succeed() {
     );
 
     let r2 = parse_json(lines[2]).unwrap();
+    let r2_sc = r2
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .unwrap();
+    assert_eq!(r2_sc.get("found").and_then(Json::as_bool), Some(true));
     assert_eq!(
-        r2.get("result")
-            .and_then(|r| r.get("structuredContent"))
-            .and_then(|s| s.get("found"))
-            .and_then(Json::as_bool),
+        r2_sc.get("status").and_then(Json::as_str),
+        Some("tier2_passed")
+    );
+    let r2_ver = r2_sc.get("verification").unwrap();
+    assert_eq!(
+        r2_ver.get("tier2_passed").and_then(Json::as_bool),
         Some(true)
     );
+    assert_eq!(r2_ver.get("kill_rate_pct").and_then(Json::as_i64), Some(50));
+    let r2_mut = r2_sc.get("mutation").and_then(Json::as_array).unwrap();
+    assert_eq!(r2_mut.len(), 1);
+    assert_eq!(
+        r2_mut[0].get("kill_rate_pct").and_then(Json::as_i64),
+        Some(50)
+    );
+}
+
+#[test]
+fn run_contracts_over_stdio_reports_tier2_failed_with_counterexample() {
+    let tmp = TempDir::new("buggy_contract_stdio");
+    tmp.write(
+        "buggy.faro",
+        r#"pub fn unchecked_sub(a: u64, b: u64) -> u64
+contract {
+    require b > 0
+    ensure result <= a
+} {
+    return a - b
+}
+"#,
+    );
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_contracts","arguments":{"symbol":"unchecked_sub"}}}"#;
+    let mut output = Vec::new();
+    serve_stdio(
+        Cursor::new(format!("{req}\n").as_bytes()),
+        &mut output,
+        tmp.path.clone(),
+    )
+    .expect("serve_stdio");
+    let out_str = String::from_utf8(output).unwrap();
+    let resp = parse_json(out_str.trim()).unwrap();
+    let sc = resp
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .unwrap();
+    assert_eq!(sc.get("found").and_then(Json::as_bool), Some(true));
+    assert_eq!(
+        sc.get("status").and_then(Json::as_str),
+        Some("tier2_failed")
+    );
+    assert_eq!(
+        sc.get("verification")
+            .and_then(|v| v.get("tier2_passed"))
+            .and_then(Json::as_bool),
+        Some(false)
+    );
+    let props = sc.get("property").and_then(Json::as_array).unwrap();
+    assert_eq!(props.len(), 1);
+    assert_eq!(props[0].get("passed").and_then(Json::as_bool), Some(false));
+    let ce = props[0].get("counterexample").unwrap();
+    assert_eq!(ce.get("trap_kind").and_then(Json::as_str), Some("Overflow"));
+    assert_eq!(ce.get("args").and_then(Json::as_array).unwrap().len(), 2);
 }
 
 #[test]

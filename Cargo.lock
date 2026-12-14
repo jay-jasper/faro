@@ -47,6 +47,7 @@ dependencies = [
  "faro-diag",
  "faro-syntax",
  "faro-types",
+ "faro-verify",
 ]
 
 [[package]]
