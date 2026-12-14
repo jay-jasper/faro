@@ -15,3 +15,4 @@ faro-mcp = { path = "../faro-mcp" }
 faro-mir = { path = "../faro-mir" }
 faro-syntax = { path = "../faro-syntax" }
 faro-types = { path = "../faro-types" }
+faro-verify = { path = "../faro-verify" }

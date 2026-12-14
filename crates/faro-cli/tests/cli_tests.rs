@@ -1546,3 +1546,233 @@ fn test_command_reports_check_errors_and_bad_flags() {
         );
     }
 }
+
+#[test]
+fn test_verify_json_passes_on_ledger_contract_and_verify_find() {
+    let ledger = repo_root().join("spec/examples/valid/01_ledger_contract.faro");
+    let ledger_out = faro_bin()
+        .args(["test", "--verify", "--json", ledger.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ledger_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ledger_out.stderr)
+    );
+    assert!(ledger_out.stderr.is_empty());
+    let ledger_json =
+        parse_json(String::from_utf8(ledger_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(ledger_json.get("ok").and_then(Json::as_bool), Some(true));
+    let ledger_ver = ledger_json
+        .get("verification")
+        .and_then(Json::as_array)
+        .expect("verification array");
+    assert_eq!(ledger_ver.len(), 1);
+    assert_eq!(
+        ledger_ver[0].get("fn_name").and_then(Json::as_str),
+        Some("debit")
+    );
+    assert_eq!(
+        ledger_ver[0].get("status").and_then(Json::as_str),
+        Some("passed")
+    );
+    assert_eq!(
+        ledger_ver[0].get("kill_rate_pct").and_then(Json::as_i64),
+        Some(50)
+    );
+
+    let find = repo_root().join("spec/examples/valid/09_verify_find.faro");
+    let find_out = faro_bin()
+        .args(["test", "--verify", "--json", find.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        find_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&find_out.stderr)
+    );
+    assert!(find_out.stderr.is_empty());
+    let find_json =
+        parse_json(String::from_utf8(find_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(find_json.get("ok").and_then(Json::as_bool), Some(true));
+    let find_ver = find_json
+        .get("verification")
+        .and_then(Json::as_array)
+        .expect("verification array");
+    assert_eq!(find_ver.len(), 1);
+    assert_eq!(
+        find_ver[0].get("fn_name").and_then(Json::as_str),
+        Some("find")
+    );
+    assert_eq!(
+        find_ver[0].get("status").and_then(Json::as_str),
+        Some("passed")
+    );
+    let find_kill = find_ver[0]
+        .get("kill_rate_pct")
+        .and_then(Json::as_i64)
+        .expect("kill_rate_pct");
+    assert!(
+        find_kill >= 80,
+        "expected >= 80% kill rate on find, got {find_kill}"
+    );
+}
+
+#[test]
+fn test_verify_reports_counterexample_and_exits_1_on_contract_violation() {
+    let tmp = McpTempDir::new("test_verify_fail");
+    let buggy = tmp.write(
+        "buggy.faro",
+        r#"pub fn add_buggy(a: u64, b: u64) -> u64
+contract {
+    ensure result == a + b
+}
+{
+    return a
+}
+
+@test
+fn smoke_unit_passes() {
+    assert(add_buggy(5, 0) == 5)
+}
+"#,
+    );
+
+    let json_out = faro_bin()
+        .args(["test", "--verify", "--json", buggy.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(1));
+    assert!(json_out.stderr.is_empty());
+    let parsed =
+        parse_json(String::from_utf8(json_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(false));
+    assert_eq!(parsed.get("passed").and_then(Json::as_i64), Some(1));
+    assert_eq!(parsed.get("failed").and_then(Json::as_i64), Some(0));
+    let ver = parsed
+        .get("verification")
+        .and_then(Json::as_array)
+        .expect("verification array");
+    assert_eq!(ver.len(), 1);
+    assert_eq!(
+        ver[0].get("fn_name").and_then(Json::as_str),
+        Some("add_buggy")
+    );
+    assert_eq!(ver[0].get("status").and_then(Json::as_str), Some("failed"));
+    let ce = ver[0]
+        .get("counterexample")
+        .expect("concrete counterexample expected");
+    assert!(ce
+        .get("args")
+        .and_then(Json::as_array)
+        .is_some_and(|a| a.len() == 2));
+    assert!(ce
+        .get("message")
+        .and_then(Json::as_str)
+        .is_some_and(|m| !m.is_empty()));
+
+    let text_out = faro_bin()
+        .args(["test", "--verify", buggy.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(1));
+    let text_stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text_stdout.contains("PASS "), "{text_stdout}");
+    assert!(text_stdout.contains("VERIFY FAIL "), "{text_stdout}");
+    assert!(text_stdout.contains("add_buggy"), "{text_stdout}");
+}
+
+#[test]
+fn audit_verify_populates_tier2_status_and_kill_rate_in_text_and_json() {
+    let ledger = repo_root().join("spec/examples/valid/01_ledger_contract.faro");
+    let ledger_out = faro_bin()
+        .args(["audit", "--verify", ledger.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ledger_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ledger_out.stderr)
+    );
+    assert!(ledger_out.stderr.is_empty());
+    let ledger_text = String::from_utf8(ledger_out.stdout).unwrap();
+    assert!(ledger_text.contains("Tier 2 passed"), "{ledger_text}");
+    assert!(ledger_text.contains("kill rate 50%"), "{ledger_text}");
+
+    let find = repo_root().join("spec/examples/valid/09_verify_find.faro");
+    let find_out = faro_bin()
+        .args(["audit", "--verify", "--json", find.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        find_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&find_out.stderr)
+    );
+    assert!(find_out.stderr.is_empty());
+    let find_json =
+        parse_json(String::from_utf8(find_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(find_json.get("ok").and_then(Json::as_bool), Some(true));
+    let modules = find_json
+        .get("modules")
+        .and_then(Json::as_array)
+        .expect("modules array");
+    let pub_fns = modules[0]
+        .get("pub_fns")
+        .and_then(Json::as_array)
+        .expect("pub_fns array");
+    let ver = pub_fns[0].get("verification").expect("verification object");
+    assert_eq!(ver.get("tier2_passed").and_then(Json::as_bool), Some(true));
+    let kill_rate = ver
+        .get("kill_rate_pct")
+        .and_then(Json::as_i64)
+        .expect("kill_rate_pct");
+    assert!(
+        kill_rate >= 80,
+        "expected >= 80% kill rate on find, got {kill_rate}"
+    );
+}
+
+#[test]
+fn audit_verify_handles_inline_mod_functions() {
+    let tmp = McpTempDir::new("audit_verify_mod");
+    let mod_file = tmp.write(
+        "inline_mod.faro",
+        r#"mod math {
+    pub fn add_one(x: u64) -> u64
+    contract {
+        require x < 100
+        ensure result == x + 1
+    }
+    {
+        return x + 1
+    }
+}
+"#,
+    );
+
+    let out = faro_bin()
+        .args(["audit", "--verify", "--json", mod_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed = parse_json(String::from_utf8(out.stdout).unwrap().trim()).expect("valid JSON");
+    let modules = parsed.get("modules").and_then(Json::as_array).unwrap();
+    let pub_fns = modules[0].get("pub_fns").and_then(Json::as_array).unwrap();
+    assert_eq!(
+        pub_fns[0].get("name").and_then(Json::as_str),
+        Some("add_one")
+    );
+    let ver = pub_fns[0].get("verification").unwrap();
+    assert_eq!(ver.get("tier2_passed").and_then(Json::as_bool), Some(true));
+    assert!(ver.get("kill_rate_pct").and_then(Json::as_i64).is_some());
+}

@@ -6,6 +6,7 @@ use faro_mir::{
 };
 use faro_syntax::{ast, parse_file_with_verified_patches};
 use faro_types::{check_files, CheckUnit};
+use faro_verify::{verify_workspace, VerifyConfig, VerifyStatus, WorkspaceVerifyReport};
 use std::collections::HashSet;
 use std::env;
 use std::fmt::Write as _;
@@ -17,7 +18,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro test [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro test [--verify] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -262,11 +263,14 @@ fn run_check(args: &[String]) -> ExitCode {
 }
 
 fn run_audit(args: &[String]) -> ExitCode {
+    let mut verify = false;
     let mut json_mode = false;
     let mut show_private = false;
     let mut inputs: Vec<String> = Vec::new();
     for arg in args {
-        if arg == "--json" {
+        if arg == "--verify" {
+            verify = true;
+        } else if arg == "--json" {
             json_mode = true;
         } else if arg == "--show-private" {
             show_private = true;
@@ -293,7 +297,36 @@ fn run_audit(args: &[String]) -> ExitCode {
         }
     };
 
-    let report = audit_workspace(&source_files);
+    let mut report = audit_workspace(&source_files);
+    if verify && report.ok {
+        let verify_report = verify_workspace(&source_files, None, &VerifyConfig::default());
+        let updates: Vec<_> = verify_report
+            .results
+            .iter()
+            .filter_map(|r| {
+                let (passed, kill_rate) = match r.status {
+                    VerifyStatus::Passed => (true, r.mutation.as_ref().map(|m| m.kill_rate_pct)),
+                    VerifyStatus::Failed => (false, None),
+                    VerifyStatus::Skipped => return None,
+                };
+                let (audit_module, audit_owner) = match r.module.split_once("::") {
+                    Some((file_mod, inline_mod)) => (
+                        file_mod.to_string(),
+                        r.owner.clone().or_else(|| Some(inline_mod.to_string())),
+                    ),
+                    None => (r.module.clone(), r.owner.clone()),
+                };
+                Some((
+                    audit_module,
+                    r.fn_name.clone(),
+                    audit_owner,
+                    passed,
+                    kill_rate,
+                ))
+            })
+            .collect();
+        report.apply_verification_results(&updates);
+    }
     if json_mode {
         println!("{}", report.to_json());
     } else {
@@ -397,13 +430,18 @@ fn format_test_diagnostics_json(elapsed_ms: u64, diagnostics: &[Diagnostic]) -> 
     out
 }
 
-fn format_test_suite_json(report: &TestSuiteReport) -> String {
+fn format_test_suite_json(
+    report: &TestSuiteReport,
+    verify_report: Option<&WorkspaceVerifyReport>,
+) -> String {
+    let overall_ok = report.ok && verify_report.is_none_or(|vr| vr.ok);
+    let elapsed_ms = report.elapsed_ms + verify_report.map_or(0, |vr| vr.elapsed_ms);
     let mut out = String::new();
     let _ = write!(
         out,
         r#"{{"ok":{},"elapsed_ms":{},"passed":{},"failed":{},"tests":["#,
-        if report.ok { "true" } else { "false" },
-        report.elapsed_ms,
+        if overall_ok { "true" } else { "false" },
+        elapsed_ms,
         report.passed,
         report.failed,
     );
@@ -424,11 +462,77 @@ fn format_test_suite_json(report: &TestSuiteReport) -> String {
         }
         out.push('}');
     }
-    out.push_str("]}");
+    out.push(']');
+    if let Some(vr) = verify_report {
+        out.push_str(r#","verification":["#);
+        for (idx, r) in vr.results.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let owner_json = match &r.owner {
+                Some(owner) => escape_json_str(owner),
+                None => "null".to_string(),
+            };
+            let status_str = match r.status {
+                VerifyStatus::Passed => "passed",
+                VerifyStatus::Failed => "failed",
+                VerifyStatus::Skipped => "skipped",
+            };
+            let (kill_rate_json, total_mut_json, killed_mut_json, survived_mut_json) =
+                match &r.mutation {
+                    Some(m) => (
+                        m.kill_rate_pct.to_string(),
+                        m.total_mutants.to_string(),
+                        m.killed_mutants.to_string(),
+                        m.survived_mutants.to_string(),
+                    ),
+                    None => (
+                        "null".to_string(),
+                        "null".to_string(),
+                        "null".to_string(),
+                        "null".to_string(),
+                    ),
+                };
+            let _ = write!(
+                out,
+                r#"{{"fn_name":{},"owner":{},"module":{},"status":{},"cases_run":{},"passed_cases":{},"fail_cases":{},"kill_rate_pct":{},"total_mutants":{},"killed_mutants":{},"survived_mutants":{}"#,
+                escape_json_str(&r.fn_name),
+                owner_json,
+                escape_json_str(&r.module),
+                escape_json_str(status_str),
+                r.property.cases_run,
+                r.property.passed_cases,
+                r.property.fail_cases,
+                kill_rate_json,
+                total_mut_json,
+                killed_mut_json,
+                survived_mut_json,
+            );
+            if let Some(ref ce) = r.property.counterexample {
+                out.push_str(r#","counterexample":{"args":["#);
+                for (arg_idx, arg) in ce.args.iter().enumerate() {
+                    if arg_idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&escape_json_str(arg));
+                }
+                let _ = write!(
+                    out,
+                    r#"],"trap_kind":{},"message":{}}}"#,
+                    escape_json_str(&ce.trap_kind),
+                    escape_json_str(&ce.message),
+                );
+            }
+            out.push('}');
+        }
+        out.push(']');
+    }
+    out.push('}');
     out
 }
 
 fn run_test(args: &[String]) -> ExitCode {
+    let mut verify = false;
     let mut json_mode = false;
     let mut filter: Option<String> = None;
     let mut contract_mode: Option<ContractMode> = None;
@@ -453,7 +557,10 @@ fn run_test(args: &[String]) -> ExitCode {
             Err(code) => return code,
         }
         let arg = &args[i];
-        if arg == "--json" {
+        if arg == "--verify" {
+            verify = true;
+            i += 1;
+        } else if arg == "--json" {
             json_mode = true;
             i += 1;
         } else if arg.starts_with('-') {
@@ -474,10 +581,15 @@ fn run_test(args: &[String]) -> ExitCode {
     }
 
     let start = Instant::now();
-    let mut checked = match collect_and_check(&inputs) {
-        Ok(c) => c,
-        Err(code) => return code,
+    let source_files = match collect_workspace_sources(&inputs) {
+        Ok(files) => files,
+        Err(err) => {
+            eprintln!("error: {err}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
     };
+    let mut checked = check_workspace_detailed(&source_files);
     if !checked.diagnostics.is_empty() {
         if json_mode {
             faro_check::patches::verify_workspace_patches(&checked.files, &mut checked.diagnostics);
@@ -514,8 +626,22 @@ fn run_test(args: &[String]) -> ExitCode {
         },
     );
     let report = interp.run_tests(filter.as_deref());
+    let verify_report = if verify {
+        Some(verify_workspace(
+            &source_files,
+            filter.as_deref(),
+            &VerifyConfig::default(),
+        ))
+    } else {
+        None
+    };
+    let overall_ok = report.ok && verify_report.as_ref().is_none_or(|vr| vr.ok);
+
     if json_mode {
-        println!("{}", format_test_suite_json(&report));
+        println!(
+            "{}",
+            format_test_suite_json(&report, verify_report.as_ref())
+        );
     } else {
         for case in &report.tests {
             if case.passed {
@@ -536,9 +662,65 @@ fn run_test(args: &[String]) -> ExitCode {
             "test result: {status}. {} passed; {} failed ({}ms)",
             report.passed, report.failed, report.elapsed_ms
         );
+        if let Some(ref vr) = verify_report {
+            for r in &vr.results {
+                let fn_label = match &r.owner {
+                    Some(owner) => format!("{}::{owner}.{}", r.module, r.fn_name),
+                    None => format!("{}::{}", r.module, r.fn_name),
+                };
+                match r.status {
+                    VerifyStatus::Passed => {
+                        let kill_str = match &r.mutation {
+                            Some(m) => format!("kill_rate={}%", m.kill_rate_pct),
+                            None => "kill_rate=n/a".to_string(),
+                        };
+                        println!(
+                            "VERIFY PASS {fn_label} (cases={}, {kill_str}, {}ms)",
+                            r.property.cases_run, r.elapsed_ms
+                        );
+                    }
+                    VerifyStatus::Failed => {
+                        let ce_str = match &r.property.counterexample {
+                            Some(ce) => format!(
+                                "args=[{}], {}: {}",
+                                ce.args.join(", "),
+                                ce.trap_kind,
+                                ce.message
+                            ),
+                            None => "property check failed".to_string(),
+                        };
+                        println!("VERIFY FAIL {fn_label}: {ce_str} ({}ms)", r.elapsed_ms);
+                    }
+                    VerifyStatus::Skipped => {
+                        let reason = r.property.skipped_reason.as_deref().unwrap_or("skipped");
+                        println!("VERIFY SKIP {fn_label}: {reason}");
+                    }
+                }
+            }
+            let v_passed = vr
+                .results
+                .iter()
+                .filter(|r| r.status == VerifyStatus::Passed)
+                .count();
+            let v_failed = vr
+                .results
+                .iter()
+                .filter(|r| r.status == VerifyStatus::Failed)
+                .count();
+            let v_skipped = vr
+                .results
+                .iter()
+                .filter(|r| r.status == VerifyStatus::Skipped)
+                .count();
+            let v_status = if vr.ok { "ok" } else { "FAILED" };
+            println!(
+                "verify result: {v_status}. {v_passed} passed; {v_failed} failed; {v_skipped} skipped ({}ms)",
+                vr.elapsed_ms
+            );
+        }
     }
 
-    if report.ok {
+    if overall_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
