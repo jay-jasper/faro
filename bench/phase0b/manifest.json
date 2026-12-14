@@ -134,7 +134,8 @@
         "Watchdog",
         "Watchdog.enable",
         "Watchdog.kick",
-        "Watchdog.disable"
+        "Watchdog.disable",
+        "Watchdog.discard"
       ]
     },
     {

@@ -565,10 +565,10 @@ fn build_std_index() -> Vec<StdSymbolDoc> {
         StdSymbolDoc {
             symbol: "TaskScope.spawn".into(),
             kind: "method".into(),
-            signature: "pub fn spawn<T>(self, task: fn() -> T uses [Async]) uses [Async]".into(),
+            signature: "pub fn spawn<T>(self, task: fn() -> T uses [Async])".into(),
             value_form: None,
             sendable: None,
-            uses: vec!["Async".into()],
+            uses: vec![],
             notes: "Spawns an async child task inside `task.scope`.".into(),
         },
         StdSymbolDoc {

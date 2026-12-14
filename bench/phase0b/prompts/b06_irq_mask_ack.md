@@ -11,7 +11,7 @@ Implement a memory-mapped 32-line interrupt controller driver that unmasks/masks
 - `IrqCtrl` holds exclusive (`unique`) ownership of `Mmio<IrqRegs>`.
 - `IrqCtrl.map_at(base_addr)` maps `IrqRegs` at `base_addr` using `Hardware.map`.
 - `unmask(inout self, irq: u8)`: if `irq < 32`, reads `enable` and writes `cur | (1 << u32.from_u8(irq))`. (No-op if `irq >= 32`.)
-- `mask(inout self, irq: u8)`: if `irq < 32`, reads `enable` and writes `cur & (!(1 << u32.from_u8(irq)))`. (No-op if `irq >= 32`.)
+- `mask(inout self, irq: u8)`: if `irq < 32`, reads `enable` and clears bit `irq` (e.g., `cur & ((1 << u32.from_u8(irq)) ^ 0xffff_ffff)` in Faro). (No-op if `irq >= 32`.)
 - `ack_highest_pending(inout self) -> Option<u8>`:
   - Reads `pend = self.regs.pending.read()` and `en = self.regs.enable.read()`.
   - Computes `active = pend & en`. If `active == 0`, returns `None`.

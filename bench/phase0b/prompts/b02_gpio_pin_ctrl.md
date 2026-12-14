@@ -11,7 +11,7 @@ Implement a memory-mapped GPIO port driver supporting direction configuration, a
 - `GpioPort` holds exclusive (`unique`) ownership of `Mmio<GpioRegs>`.
 - `GpioPort.map_at(base_addr)` maps `GpioRegs` at `base_addr` inside `unsafe { Hardware.map(base_addr) }`.
 - `set_output_mask(inout self, mask)` reads the current `dir` register and writes `cur | mask`.
-- `write_pins(inout self, mask, high)` reads the current `out` register; if `high` is `true`, writes `cur | mask`, otherwise writes `cur & (!mask)`.
+- `write_pins(inout self, mask, high)` reads the current `out` register; if `high` is `true`, sets the bits in `mask` (`cur | mask`), otherwise clears the bits in `mask` (e.g., `cur & (mask ^ 0xffff_ffff)` in Faro).
 - `read_pins(self)` reads and returns `self.regs.input.read()`.
 - `discard(take self)` consumes the unique `GpioPort`.
 

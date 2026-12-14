@@ -17,7 +17,8 @@ Implement a lock-protected hardware watchdog timer driver that unlocks the regis
 - `kick(inout self)`:
   - Write `0x1ACC_E551` to `lock`, write `0xCAFE_BABE` to `feed`, then write `0` to `lock`.
 - `disable(take self)`:
-  - Write `0x1ACC_E551` to `lock`, write `0` to `ctrl`, then write `0` to `lock`, consuming `self`.
+  - Write `0x1ACC_E551` to `lock`, write `0` to `ctrl`, then write `0` to `lock`, and call `self.discard()`.
+- `discard(take self)` consumes the unique `Watchdog` handle cleanly.
 
 ## Faro API Contract
 ```faro
@@ -43,6 +44,7 @@ impl Watchdog {
     pub fn enable(base_addr: usize, timeout_ticks: u32) -> Watchdog ! WdtErr uses [Hardware]
     pub fn kick(inout self) uses [Hardware]
     pub fn disable(take self) uses [Hardware]
+    pub fn discard(take self)
 }
 ```
 
