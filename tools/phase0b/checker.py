@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -59,6 +60,7 @@ def check_faro_phase0b(
     repo_root: Path,
     faro_bin: Path,
     verify_contracts: bool | None = None,
+    timeout_seconds: int = 30,
 ) -> Phase0bCheckOutcome:
     """Run `faro test --json [--verify]` on candidate `solution.faro` and its hidden test."""
     hidden_test_rel = problem.get("faro_hidden_test")
@@ -105,7 +107,16 @@ def check_faro_phase0b(
         cmd.extend([str(tmp_file), str(hidden_test_path)])
 
         t0 = time.monotonic()
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            wall_ms = int((time.monotonic() - t0) * 1000)
+            return _timeout_outcome("faro test", timeout_seconds, wall_ms)
         wall_ms = int((time.monotonic() - t0) * 1000)
 
     stdout = proc.stdout.strip()
@@ -193,6 +204,20 @@ def check_faro_phase0b(
     )
 
 
+def _timeout_outcome(label: str, timeout_seconds: int, elapsed_ms: int) -> Phase0bCheckOutcome:
+    msg = f"{label} timed out after {timeout_seconds}s."
+    return Phase0bCheckOutcome(
+        ok=False,
+        elapsed_ms=elapsed_ms,
+        tests_passed=0,
+        tests_failed=0,
+        diagnostics=[{"code": "E_TIMEOUT", "severity": "error", "message": msg}],
+        verification=[],
+        kill_rate_pct=None,
+        raw_feedback=msg,
+    )
+
+
 def _toolchain_missing_outcome(tool_label: str) -> Phase0bCheckOutcome:
     msg = f"{tool_label} toolchain not found on PATH."
     return Phase0bCheckOutcome(
@@ -225,6 +250,7 @@ def check_rust_phase0b(
     candidate_source: str,
     problem: dict,
     repo_root: Path,
+    timeout_seconds: int = 30,
 ) -> Phase0bCheckOutcome:
     """Baseline hook for Rust Phase 0b evaluation using `cargo`/`rustc` if available."""
     cargo_bin = shutil.which("cargo")
@@ -240,6 +266,10 @@ def check_rust_phase0b(
     if not rust_test_path.is_file():
         return _missing_baseline_test_outcome("Rust", problem)
 
+    env = os.environ.copy()
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         sol_path = tmp_dir / "solution.rs"
@@ -253,21 +283,28 @@ def check_rust_phase0b(
         exe_path = tmp_dir / "rust_test_runner"
 
         t0 = time.monotonic()
-        comp = subprocess.run(
-            [
-                rustc_bin,
-                "--edition",
-                "2021",
-                "--test",
-                "--error-format=json",
-                str(harness_path),
-                "-o",
-                str(exe_path),
-            ],
-            cwd=tmp_dir,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            comp = subprocess.run(
+                [
+                    rustc_bin,
+                    "--edition",
+                    "2021",
+                    "--test",
+                    "--error-format=json",
+                    str(harness_path),
+                    "-o",
+                    str(exe_path),
+                ],
+                cwd=tmp_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return _timeout_outcome("rustc --test", timeout_seconds, elapsed_ms)
+
         if comp.returncode != 0:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             diagnostics: list[dict] = []
@@ -311,7 +348,18 @@ def check_rust_phase0b(
                 raw_feedback="\n".join(rendered) or comp.stderr.strip(),
             )
 
-        run = subprocess.run([str(exe_path)], cwd=tmp_dir, capture_output=True, text=True)
+        try:
+            run = subprocess.run(
+                [str(exe_path)],
+                cwd=tmp_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return _timeout_outcome("rust test", timeout_seconds, elapsed_ms)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     combined = f"{run.stdout}\n{run.stderr}".strip()
@@ -319,12 +367,23 @@ def check_rust_phase0b(
     tests_passed = int(m.group(1)) if m else (1 if run.returncode == 0 else 0)
     tests_failed = int(m.group(2)) if m else (0 if run.returncode == 0 else 1)
     ok = run.returncode == 0 and tests_passed >= 1 and tests_failed == 0
+    diagnostics = (
+        []
+        if ok
+        else [
+            {
+                "code": "E_RUST_TEST",
+                "severity": "error",
+                "message": combined or f"rust test failed with status {run.returncode}",
+            }
+        ]
+    )
     return Phase0bCheckOutcome(
         ok=ok,
         elapsed_ms=elapsed_ms,
         tests_passed=tests_passed,
         tests_failed=tests_failed,
-        diagnostics=[],
+        diagnostics=diagnostics,
         verification=[],
         kill_rate_pct=None,
         raw_feedback=combined,
@@ -335,6 +394,7 @@ def check_zig_phase0b(
     candidate_source: str,
     problem: dict,
     repo_root: Path,
+    timeout_seconds: int = 30,
 ) -> Phase0bCheckOutcome:
     """Baseline hook for Zig Phase 0b evaluation using `zig test` if available."""
     zig_bin = shutil.which("zig")
@@ -356,12 +416,17 @@ def check_zig_phase0b(
         test_file.write_text(zig_test_path.read_text(encoding="utf-8"), encoding="utf-8")
 
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [zig_bin, "test", str(test_file)],
-            cwd=tmp_dir,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            proc = subprocess.run(
+                [zig_bin, "test", str(test_file)],
+                cwd=tmp_dir,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return _timeout_outcome("zig test", timeout_seconds, elapsed_ms)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     combined = f"{proc.stdout}\n{proc.stderr}".strip()

@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -196,6 +197,97 @@ class TestPhase0bChecker(unittest.TestCase):
             )
             self.assertTrue(bool(out.raw_feedback))
 
+    def test_timeout_handling_returns_e_timeout(self):
+        prob = _problem_by_id("a01_binary_search_verified")
+        with patch.object(
+            checker.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["faro"], timeout=2),
+        ) as mock_run:
+            faro_out = check_faro_phase0b(
+                "code", prob, REPO_ROOT, Path("faro"), timeout_seconds=2
+            )
+        self.assertFalse(faro_out.ok)
+        self.assertEqual(faro_out.diagnostics[0]["code"], "E_TIMEOUT")
+        self.assertIn("2s", faro_out.raw_feedback)
+        self.assertEqual(mock_run.call_args.kwargs["timeout"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            rust_test = tmp_dir / "rust_test.rs"
+            rust_test.write_text("#[test] fn t() {}\n", encoding="utf-8")
+            zig_test = tmp_dir / "zig_test.zig"
+            zig_test.write_text("test \"t\" {}\n", encoding="utf-8")
+
+            rust_prob = {"id": "r01", "rust_hidden_test": str(rust_test)}
+            zig_prob = {"id": "z01", "zig_hidden_test": str(zig_test)}
+
+            with (
+                patch.object(checker.shutil, "which", return_value="/usr/bin/fake"),
+                patch.object(
+                    checker.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["rustc"], timeout=4),
+                ) as mock_rust_run,
+            ):
+                rust_out = check_rust_phase0b(
+                    "pub fn f() {}", rust_prob, REPO_ROOT, timeout_seconds=4
+                )
+            self.assertFalse(rust_out.ok)
+            self.assertEqual(rust_out.diagnostics[0]["code"], "E_TIMEOUT")
+            self.assertEqual(mock_rust_run.call_args.kwargs["timeout"], 4)
+
+            with (
+                patch.object(checker.shutil, "which", return_value="/usr/bin/fake"),
+                patch.object(
+                    checker.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["zig"], timeout=5),
+                ) as mock_zig_run,
+            ):
+                zig_out = check_zig_phase0b(
+                    "pub fn f() void {}", zig_prob, REPO_ROOT, timeout_seconds=5
+                )
+            self.assertFalse(zig_out.ok)
+            self.assertEqual(zig_out.diagnostics[0]["code"], "E_TIMEOUT")
+            self.assertEqual(mock_zig_run.call_args.kwargs["timeout"], 5)
+
+    def test_rust_hook_strips_rustflags_and_emits_e_rust_test_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rust_test = Path(tmp) / "rust_test.rs"
+            rust_test.write_text("#[test] fn t() {}\n", encoding="utf-8")
+            rust_prob = {"id": "r01", "rust_hidden_test": str(rust_test)}
+
+            comp_ok = subprocess.CompletedProcess(args=["rustc"], returncode=0, stdout="", stderr="")
+            run_fail = subprocess.CompletedProcess(
+                args=["runner"],
+                returncode=101,
+                stdout="test result: FAILED. 0 passed; 1 failed;",
+                stderr="",
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {"RUSTFLAGS": "-D warnings", "CARGO_ENCODED_RUSTFLAGS": "-D\x1fwarnings"},
+                ),
+                patch.object(checker.shutil, "which", return_value="/usr/bin/fake"),
+                patch.object(
+                    checker.subprocess,
+                    "run",
+                    side_effect=[comp_ok, run_fail],
+                ) as mock_run,
+            ):
+                out = check_rust_phase0b("pub fn f() {}", rust_prob, REPO_ROOT, timeout_seconds=7)
+
+        self.assertFalse(out.ok)
+        self.assertEqual(out.tests_passed, 0)
+        self.assertEqual(out.tests_failed, 1)
+        self.assertEqual(out.diagnostics[0]["code"], "E_RUST_TEST")
+        for call in mock_run.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], 7)
+            self.assertNotIn("RUSTFLAGS", call.kwargs["env"])
+            self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", call.kwargs["env"])
+
 
 class TestPhase0bEvalRunner(unittest.TestCase):
     def test_reuses_phase0a_provider_helpers_and_reference_provider(self):
@@ -216,6 +308,15 @@ class TestPhase0bEvalRunner(unittest.TestCase):
         resp = provider.generate(sys_prompt, [{"role": "user", "content": prompt}], "reference")
         expected = (PHASE0B_DIR / prob["faro_reference"]).read_text(encoding="utf-8").strip()
         self.assertEqual(eval_runner.extract_code_block(resp, "faro"), expected)
+
+    def test_phase0b_rust_system_prompt_is_standalone_and_neutral(self):
+        rust_sys_prompt = eval_runner._build_system_prompt_for_lang(REPO_ROOT, "rust")
+        self.assertIn("Rust 2021", rust_sys_prompt)
+        self.assertIn("standard library", rust_sys_prompt)
+        self.assertIn("MMIO", rust_sys_prompt)
+        self.assertNotIn("Phase 0a", rust_sys_prompt)
+        self.assertNotIn("faro_rust_baseline", rust_sys_prompt)
+        self.assertIn("```rust", rust_sys_prompt)
 
     def test_multi_round_repair_loop_with_mock_provider_and_token_estimation(self):
         prob = _problem_by_id("a01_binary_search_verified")

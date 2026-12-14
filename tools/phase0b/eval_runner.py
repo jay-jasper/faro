@@ -86,7 +86,7 @@ class Phase0bReferenceProvider(Provider):
             return "rust"
         if "Target language: faro" in first_user_msg or "## Faro API Contract" in first_user_msg:
             return "faro"
-        if "Rust Phase 0a Baseline Primer" in system_prompt:
+        if "Rust Phase 0a Baseline Primer" in system_prompt or "standalone Rust 2021" in system_prompt:
             return "rust"
         return "faro"
 
@@ -125,8 +125,15 @@ class Phase0bReferenceProvider(Provider):
 
 
 def _build_system_prompt_for_lang(repo_root: Path, lang: str) -> str:
-    if lang in ("faro", "rust"):
-        return build_system_prompt(repo_root, lang)
+    if lang == "faro":
+        return build_system_prompt(repo_root, "faro")
+    if lang == "rust":
+        return (
+            "You are implementing a standalone Rust 2021 baseline solution using only the Rust standard library (no external crates).\n"
+            "Use `unsafe` only where bare-metal MMIO requires it.\n\n"
+            "## Output Format\n"
+            "Return the complete solution inside a single ```rust code block matching the baseline contract."
+        )
     if lang == "zig":
         return (
             "You are implementing a Zig baseline solution.\n\n"
