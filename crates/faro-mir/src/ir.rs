@@ -171,6 +171,7 @@ impl MirProgram {
 pub struct MirStructDef {
     pub name: String,
     pub module_id: String,
+    pub is_pub: bool,
     pub fields: Vec<(String, Ty)>,
     pub is_unique: bool,
     pub is_repr_c: bool,
@@ -503,11 +504,13 @@ pub enum MirStmt {
         index: usize,
         label: String,
         cond: Operand,
+        loop_header: Option<BlockId>,
         span: Span,
     },
     InvariantCheck {
         type_name: String,
         value: Operand,
+        is_ctor: bool,
         span: Span,
     },
     DiscardUnique {

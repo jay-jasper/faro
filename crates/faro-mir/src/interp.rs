@@ -72,6 +72,7 @@ pub(crate) struct CapBinding {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FnLoopInfo {
+    loops_by_hdr: BTreeMap<BlockId, BTreeSet<BlockId>>,
     decreases_loop: BTreeMap<BlockId, BTreeSet<BlockId>>,
 }
 
@@ -776,16 +777,15 @@ impl Interpreter {
 
         let mut decreases_loop = BTreeMap::new();
         for bb in &func.blocks {
-            let has_decreases = bb.stmts.iter().any(|s| {
-                matches!(
-                    s,
-                    MirStmt::ContractCheck {
-                        kind: ContractKind::LoopDecreases,
-                        ..
-                    }
-                )
+            let dec_hdr = bb.stmts.iter().find_map(|s| match s {
+                MirStmt::ContractCheck {
+                    kind: ContractKind::LoopDecreases,
+                    loop_header,
+                    ..
+                } => Some(*loop_header),
+                _ => None,
             });
-            if has_decreases {
+            if let Some(None) = dec_hdr {
                 if let Some((_, best_blocks)) = loops_by_hdr
                     .iter()
                     .filter(|(_, blocks)| blocks.contains(&bb.id))
@@ -795,8 +795,13 @@ impl Interpreter {
                 }
             }
         }
-        self.loop_info_cache
-            .insert(fn_id, FnLoopInfo { decreases_loop });
+        self.loop_info_cache.insert(
+            fn_id,
+            FnLoopInfo {
+                loops_by_hdr,
+                decreases_loop,
+            },
+        );
     }
 
     fn on_edge(&mut self, frame_idx: usize, fn_id: MirFnId, to_bb: BlockId) {
@@ -805,9 +810,10 @@ impl Interpreter {
         };
         self.frames[frame_idx]
             .active_decreases
-            .retain(|(dec_bb, _), _| {
-                info.decreases_loop
-                    .get(dec_bb)
+            .retain(|(key_bb, _), _| {
+                info.loops_by_hdr
+                    .get(key_bb)
+                    .or_else(|| info.decreases_loop.get(key_bb))
                     .is_some_and(|blocks| blocks.contains(&to_bb))
             });
     }
@@ -942,11 +948,13 @@ impl Interpreter {
                 index,
                 label,
                 cond,
+                loop_header,
                 span,
             } => {
                 if self.should_check_all_contracts() {
                     let val = self.eval_operand(frame_idx, cond)?;
                     if *kind == ContractKind::LoopDecreases {
+                        let key_bb = loop_header.unwrap_or(cur_bb);
                         let measure = value_to_i128(&val, Some(span))?;
                         if measure < 0 {
                             return Err(Trap::with_span(
@@ -957,7 +965,7 @@ impl Interpreter {
                         }
                         if let Some(&prev) = self.frames[frame_idx]
                             .active_decreases
-                            .get(&(cur_bb, *index))
+                            .get(&(key_bb, *index))
                         {
                             if measure >= prev {
                                 return Err(Trap::with_span(
@@ -971,7 +979,7 @@ impl Interpreter {
                         }
                         self.frames[frame_idx]
                             .active_decreases
-                            .insert((cur_bb, *index), measure);
+                            .insert((key_bb, *index), measure);
                     } else {
                         match val {
                             Value::Bool(true) => {}
@@ -999,9 +1007,22 @@ impl Interpreter {
             MirStmt::InvariantCheck {
                 type_name,
                 value,
+                is_ctor,
                 span,
             } => {
-                if self.config.contract_mode != ContractMode::None {
+                let should_check = match self.config.contract_mode {
+                    ContractMode::All => true,
+                    ContractMode::PubOnly => {
+                        *is_ctor
+                            && self
+                                .program
+                                .structs
+                                .get(type_name)
+                                .is_some_and(|s| s.is_pub)
+                    }
+                    ContractMode::None => false,
+                };
+                if should_check {
                     let val = self.eval_operand(frame_idx, value)?;
                     let invariants = self
                         .program
@@ -1487,7 +1508,7 @@ impl Interpreter {
             }
         };
 
-        if let Some(err) = extract_fail_outcome(body_outcome) {
+        if let Some(err) = extract_fail_outcome(&body_outcome) {
             self.cancel_remaining_tasks(queued_tasks.into_iter(), span)?;
             return Ok(EvalOutcome::Fail(err));
         }
@@ -1496,7 +1517,7 @@ impl Interpreter {
         while let Some(task) = iter.next() {
             match self.invoke_closure(task, Vec::new(), Vec::new()) {
                 Ok((outcome, _)) => {
-                    if let Some(err) = extract_fail_outcome(outcome) {
+                    if let Some(err) = extract_fail_outcome(&outcome) {
                         self.cancel_remaining_tasks(iter, span)?;
                         return Ok(EvalOutcome::Fail(err));
                     }
@@ -1510,7 +1531,7 @@ impl Interpreter {
             }
         }
 
-        Ok(EvalOutcome::Return(Value::Unit))
+        Ok(body_outcome)
     }
 
     fn cancel_remaining_tasks(
@@ -1597,6 +1618,16 @@ impl Interpreter {
                 let elem_val = self.eval_operand(frame_idx, elem)?;
                 let count_val = self.eval_operand(frame_idx, count)?;
                 let n = value_to_usize(&count_val, Some(span))?;
+                if n > self.config.max_steps {
+                    return Err(Trap::with_span(
+                        TrapKind::StepLimitExceeded,
+                        format!(
+                            "array repeat length {n} exceeds step limit {}",
+                            self.config.max_steps
+                        ),
+                        span.clone(),
+                    ));
+                }
                 Ok(wrap_array_for_ty(vec![elem_val; n], dst_ty))
             }
             Rvalue::Struct { type_name, fields } => {
@@ -2442,10 +2473,10 @@ fn extract_signal_id(val: Option<&Value>, op: &str, span: &Span) -> Result<(usiz
     }
 }
 
-fn extract_fail_outcome(outcome: EvalOutcome) -> Option<Value> {
+fn extract_fail_outcome(outcome: &EvalOutcome) -> Option<Value> {
     match outcome {
-        EvalOutcome::Fail(err) => Some(err),
-        EvalOutcome::Return(Value::Result(Err(err))) => Some(*err),
+        EvalOutcome::Fail(err) => Some(err.clone()),
+        EvalOutcome::Return(Value::Result(Err(err))) => Some((**err).clone()),
         EvalOutcome::Return(_) => None,
     }
 }
@@ -4336,6 +4367,306 @@ pub fn test_borrowed_atomic() -> u64 {
         assert_eq!(
             it.call_fn_by_name("test_borrowed_atomic", vec![]).unwrap(),
             EvalOutcome::Return(Value::U64(5))
+        );
+    }
+
+    #[test]
+    fn regression_sp2_plan3_whole_branch_review_runtime_fixes() {
+        let src = r#"
+pub enum RegErr {
+    Boom,
+}
+pub cap Log {
+    fn record(id: u64)
+}
+pub struct LogBuf {
+    pub items: Vec<u64>,
+}
+impl Log for LogBuf {
+    pub fn record(inout self, id: u64) uses [Alloc] {
+        self.items.push(id)
+    }
+}
+
+pub unique struct Token {
+    pub id: u64,
+}
+impl Token {
+    pub fn discard(take self) uses [Log] {
+        Log.record(self.id)
+    }
+}
+
+pub struct PubPos {
+    pub v: i64,
+    invariant v > 0
+}
+struct PrivPos {
+    v: i64,
+    invariant v > 0
+}
+
+fn open_tok() -> Token ! RegErr {
+    return Token(id: 22)
+}
+
+fn step_fail() -> u64 ! RegErr {
+    fail RegErr.Boom
+}
+
+// Critical #1a: `_` match arm on `unique` exiting via `fail` still runs `discard` once.
+fn wildcard_match_fail_inner(take pair: (bool, Token)) -> u64 ! RegErr {
+    return match pair {
+        (true, t) => {
+            t.discard()
+            1
+        },
+        _ => fail RegErr.Boom,
+    }
+}
+pub fn run_wildcard_match_fail(inout log: LogBuf) -> Option<u64> {
+    with { Log: inout log } {
+        return match wildcard_match_fail_inner((false, Token(id: 11))) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+// Critical #1b: `let r = open_tok(); let u = r?;` runs `discard` ONCE (no double-discard).
+fn try_result_inner() -> u64 ! RegErr {
+    let r = open_tok()
+    let u = r?
+    let _x = step_fail()?
+    u.discard()
+    return 1
+}
+pub fn run_try_result_single_discard(inout log: LogBuf) -> Option<u64> {
+    with { Log: inout log } {
+        return match try_result_inner() {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+// Critical #2 + Important #1: Invariant check on `inout` before `fail` and `?`, plus PubOnly filtering.
+pub fn break_inout_before_fail(inout p: PubPos) -> u64 ! RegErr {
+    p.v = 0
+    fail RegErr.Boom
+}
+pub fn break_inout_before_try(inout p: PubPos) -> u64 ! RegErr {
+    p.v = 0
+    return step_fail()?
+}
+pub fn test_pub_ctor_bad() -> PubPos {
+    return PubPos(v: 0)
+}
+pub fn test_priv_ctor_bad() -> i64 {
+    let p = PrivPos(v: 0)
+    return p.v
+}
+
+// Critical #3: Generic `let` annotation & generic higher-order closure with `unique`.
+pub fn make_vec<T>(take a: T) -> Vec<T> uses [Alloc] {
+    let v: Vec<T> = Vec.new()
+    let mut out = v
+    out.push(a)
+    return out
+}
+pub fn make_via<T>(f: fn() -> T) -> T {
+    return f()
+}
+pub fn test_generic_let_and_closure(inout log: LogBuf) -> (usize, u64) uses [Alloc] {
+    let a: i64 = 10
+    let xs = make_vec(a)
+    with { Log: inout log } {
+        let tok = make_via(|| Token(id: 33))
+        let id = tok.id
+        tok.discard()
+        return (xs.len(), id)
+    }
+}
+
+// Important #3: Nested diverging `while ... decreases` inside outer `while` does NOT falsely trap.
+pub fn nested_diverging_decreases() -> i64 {
+    let mut outer: i64 = 3
+    let mut total: i64 = 0
+    while outer > 0 decreases outer {
+        let mut inner: i64 = 5
+        while inner > 0 decreases inner {
+            if inner > 2 {
+                total = total + 1
+                break
+            } else {
+                break
+            }
+        }
+        outer = outer - 1
+    }
+    return total
+}
+
+// Important #4: Oversized `ArrayRepeat` and `Vec.with_capacity` trap `StepLimitExceeded`.
+pub fn test_huge_array_repeat() -> i64 {
+    let a = [0; 10_000_000]
+    return a[0]
+}
+pub fn test_huge_vec_with_capacity() -> usize uses [Alloc] {
+    let v: Vec<i64> = Vec.with_capacity(10_000_000)
+    return v.len()
+}
+"#;
+        // ContractMode::All checks
+        let mut all = interp_with(
+            src,
+            RuntimeConfig {
+                contract_mode: ContractMode::All,
+                ..RuntimeConfig::default()
+            },
+        );
+        let log = Value::Struct {
+            type_name: "LogBuf".into(),
+            fields: BTreeMap::from([("items".into(), Value::Vec(vec![]))]),
+        };
+        let res1 = all
+            .call_fn_by_name("run_wildcard_match_fail", vec![log])
+            .unwrap();
+        assert_eq!(res1, EvalOutcome::Return(Value::Option(None)));
+
+        assert_eq!(
+            all.call_fn_by_name(
+                "break_inout_before_fail",
+                vec![Value::Struct {
+                    type_name: "PubPos".into(),
+                    fields: BTreeMap::from([("v".into(), Value::I64(1))]),
+                }],
+            )
+            .unwrap_err()
+            .kind,
+            TrapKind::InvariantViolation
+        );
+        assert_eq!(
+            all.call_fn_by_name(
+                "break_inout_before_try",
+                vec![Value::Struct {
+                    type_name: "PubPos".into(),
+                    fields: BTreeMap::from([("v".into(), Value::I64(1))]),
+                }],
+            )
+            .unwrap_err()
+            .kind,
+            TrapKind::InvariantViolation
+        );
+        assert_eq!(
+            all.call_fn_by_name("test_pub_ctor_bad", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::InvariantViolation
+        );
+        assert_eq!(
+            all.call_fn_by_name("test_priv_ctor_bad", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::InvariantViolation
+        );
+        assert_eq!(
+            all.call_fn_by_name("nested_diverging_decreases", vec![])
+                .unwrap(),
+            EvalOutcome::Return(Value::I64(3))
+        );
+        assert_eq!(
+            all.call_fn_by_name("test_huge_array_repeat", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::StepLimitExceeded
+        );
+        assert_eq!(
+            all.call_fn_by_name("test_huge_vec_with_capacity", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::StepLimitExceeded
+        );
+
+        // ContractMode::PubOnly: checks `pub struct` ctor, skips private struct ctor & exit invariants!
+        let mut pub_only = interp_with(
+            src,
+            RuntimeConfig {
+                contract_mode: ContractMode::PubOnly,
+                ..RuntimeConfig::default()
+            },
+        );
+        assert_eq!(
+            pub_only
+                .call_fn_by_name("test_pub_ctor_bad", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::InvariantViolation
+        );
+        assert_eq!(
+            pub_only
+                .call_fn_by_name("test_priv_ctor_bad", vec![])
+                .unwrap(),
+            EvalOutcome::Return(Value::I64(0))
+        );
+        assert_eq!(
+            pub_only
+                .call_fn_by_name(
+                    "break_inout_before_fail",
+                    vec![Value::Struct {
+                        type_name: "PubPos".into(),
+                        fields: BTreeMap::from([("v".into(), Value::I64(1))]),
+                    }],
+                )
+                .unwrap(),
+            EvalOutcome::Fail(Value::Enum {
+                enum_name: "RegErr".into(),
+                variant: "Boom".into(),
+                fields: vec![],
+            })
+        );
+        assert_eq!(
+            pub_only
+                .call_fn_by_name(
+                    "break_inout_before_try",
+                    vec![Value::Struct {
+                        type_name: "PubPos".into(),
+                        fields: BTreeMap::from([("v".into(), Value::I64(1))]),
+                    }],
+                )
+                .unwrap(),
+            EvalOutcome::Fail(Value::Enum {
+                enum_name: "RegErr".into(),
+                variant: "Boom".into(),
+                fields: vec![],
+            })
+        );
+
+        // Verify exact discard counts & generic closure execution via return values.
+        let log_src = format!(
+            "{src}\n{}",
+            r#"
+pub fn verify_discards() -> (Vec<u64>, Vec<u64>, Vec<u64>, usize, u64) uses [Alloc] {
+    let mut l1 = LogBuf(items: Vec.new())
+    let _ = run_wildcard_match_fail(inout l1)
+    let mut l2 = LogBuf(items: Vec.new())
+    let _ = run_try_result_single_discard(inout l2)
+    let mut l3 = LogBuf(items: Vec.new())
+    let (len_xs, tok_id) = test_generic_let_and_closure(inout l3)
+    return (l1.items, l2.items, l3.items, len_xs, tok_id)
+}
+"#
+        );
+        let mut it = interp(&log_src);
+        assert_eq!(
+            it.call_fn_by_name("verify_discards", vec![]).unwrap(),
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::Vec(vec![Value::U64(11)]),
+                Value::Vec(vec![Value::U64(22)]),
+                Value::Vec(vec![Value::U64(33)]),
+                Value::Usize(1),
+                Value::U64(33),
+            ]))
         );
     }
 }

@@ -782,6 +782,7 @@ mod tests {
             MirStructDef {
                 name: "MixedRegs".into(),
                 module_id: "test".into(),
+                is_pub: true,
                 fields: vec![
                     (
                         "ctrl".into(),
@@ -2255,6 +2256,135 @@ fn test_second() {
         assert_eq!(
             interp.ui().read(id, generation).unwrap_err().kind,
             TrapKind::InvalidSignal
+        );
+    }
+
+    #[test]
+    fn task_scope_preserves_non_unit_body_outcome() {
+        let sp = Span::new("task_ret.faro", 0, 0);
+        let mut prog = compile_program("task_ret.faro", "pub static mut RAN: bool = false");
+
+        let mut task_fn = MirFn::new(
+            "spawned_ok",
+            "task_ret.faro",
+            Ty::Prim(PrimTy::Unit),
+            sp.clone(),
+        );
+        task_fn.is_closure = true;
+        task_fn.set_terminator(
+            task_fn.entry_block(),
+            Terminator::Return(Operand::Const(MirConst::Unit)),
+        );
+        let task_fn_id = prog.alloc_fn(task_fn);
+
+        let mut body_fn = MirFn::new(
+            "body_non_unit",
+            "task_ret.faro",
+            Ty::Prim(PrimTy::I64),
+            sp.clone(),
+        );
+        body_fn.is_closure = true;
+        let scope_param = body_fn.alloc_local(
+            Some("scope".into()),
+            Ty::Named {
+                name: "TaskScope".into(),
+                args: vec![],
+            },
+            false,
+            false,
+        );
+        body_fn.params.push(MirParam {
+            local: scope_param,
+            name: "scope".into(),
+            mode: ParamMode::Borrow,
+            ty: Ty::Named {
+                name: "TaskScope".into(),
+                args: vec![],
+            },
+        });
+        let clos_local = body_fn.alloc_local(None, Ty::Error, false, false);
+        let spawn_dst = body_fn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+        body_fn.push_stmt(
+            body_fn.entry_block(),
+            MirStmt::Assign(
+                Place::local(clos_local),
+                Rvalue::Closure {
+                    fn_id: task_fn_id,
+                    captures: vec![],
+                },
+            ),
+        );
+        let ret_bb = body_fn.alloc_block();
+        body_fn.set_terminator(
+            body_fn.entry_block(),
+            Terminator::Call {
+                callee: MirCallee::Builtin {
+                    target: "TaskScope".into(),
+                    method: "spawn".into(),
+                },
+                args: vec![
+                    MirArg {
+                        operand: Operand::Copy(Place::local(scope_param)),
+                        inout_place: None,
+                    },
+                    MirArg {
+                        operand: Operand::Move(Place::local(clos_local)),
+                        inout_place: None,
+                    },
+                ],
+                dst: Place::local(spawn_dst),
+                next_bb: ret_bb,
+                unwind_fail_bb: None,
+                span: sp.clone(),
+            },
+        );
+        body_fn.set_terminator(
+            ret_bb,
+            Terminator::Return(Operand::Const(MirConst::Int(42, Ty::Prim(PrimTy::I64)))),
+        );
+        let body_fn_id = prog.alloc_fn(body_fn);
+
+        let mut runner = MirFn::new("run", "task_ret.faro", Ty::Prim(PrimTy::I64), sp.clone());
+        let body_clos = runner.alloc_local(None, Ty::Error, false, false);
+        let res_local = runner.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+        runner.push_stmt(
+            runner.entry_block(),
+            MirStmt::Assign(
+                Place::local(body_clos),
+                Rvalue::Closure {
+                    fn_id: body_fn_id,
+                    captures: vec![],
+                },
+            ),
+        );
+        let exit_bb = runner.alloc_block();
+        runner.set_terminator(
+            runner.entry_block(),
+            Terminator::Call {
+                callee: MirCallee::Builtin {
+                    target: "task".into(),
+                    method: "scope".into(),
+                },
+                args: vec![MirArg {
+                    operand: Operand::Move(Place::local(body_clos)),
+                    inout_place: None,
+                }],
+                dst: Place::local(res_local),
+                next_bb: exit_bb,
+                unwind_fail_bb: None,
+                span: sp,
+            },
+        );
+        runner.set_terminator(
+            exit_bb,
+            Terminator::Return(Operand::Move(Place::local(res_local))),
+        );
+        prog.alloc_fn(runner);
+
+        let mut interp = Interpreter::new(prog, RuntimeConfig::default());
+        assert_eq!(
+            interp.call_fn_by_name("run", vec![]).unwrap(),
+            EvalOutcome::Return(Value::I64(42))
         );
     }
 }

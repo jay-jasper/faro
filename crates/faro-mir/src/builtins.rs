@@ -803,6 +803,16 @@ fn eval_vec_builtin(
                 })?,
                 Some(span),
             )?;
+            if cap > interp.config.max_steps {
+                return Err(Trap::with_span(
+                    TrapKind::StepLimitExceeded,
+                    format!(
+                        "Vec.with_capacity({cap}) exceeds step limit {}",
+                        interp.config.max_steps
+                    ),
+                    span.clone(),
+                ));
+            }
             Ok(EvalOutcome::Return(Value::Vec(Vec::with_capacity(cap))))
         }
         "len" => match args.first() {

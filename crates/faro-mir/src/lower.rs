@@ -39,6 +39,7 @@ struct PendingFn {
     fn_id: MirFnId,
     module_id: String,
     inline_mod: Option<String>,
+    type_params: Vec<String>,
     decl: FnDecl,
 }
 
@@ -46,6 +47,7 @@ struct PendingFn {
 struct PendingStructInvariant {
     struct_name: String,
     module_id: String,
+    type_params: Vec<String>,
     expr: Expr,
     index: usize,
     span: Span,
@@ -155,11 +157,13 @@ impl<'a> Lowerer<'a> {
                     .iter()
                     .map(|f| (f.name.clone(), default_ty(&f.ty)))
                     .collect();
+                let struct_tps = sinfo.type_params.clone();
                 self.program.structs.insert(
                     s.name.clone(),
                     MirStructDef {
                         name: s.name.clone(),
                         module_id: module_id.to_string(),
+                        is_pub: item.is_pub,
                         fields,
                         is_unique: s.modifier == StructMod::Unique,
                         is_repr_c: sinfo.is_repr_c,
@@ -173,6 +177,7 @@ impl<'a> Lowerer<'a> {
                         self.pending_invariants.push(PendingStructInvariant {
                             struct_name: s.name.clone(),
                             module_id: module_id.to_string(),
+                            type_params: struct_tps.clone(),
                             expr: expr.clone(),
                             index: inv_idx,
                             span: span.clone(),
@@ -276,15 +281,16 @@ impl<'a> Lowerer<'a> {
                         self.program
                             .pub_fn_by_name
                             .insert(f.sig.name.clone(), fn_id);
-                    }
-                    if f.sig.name == "main" {
-                        self.program.entry_main = Some(fn_id);
+                        if f.sig.name == "main" {
+                            self.program.entry_main = Some(fn_id);
+                        }
                     }
                 }
                 self.pending_fns.push(PendingFn {
                     fn_id,
                     module_id: module_id.to_string(),
                     inline_mod: inline_mod.map(str::to_string),
+                    type_params: finfo.type_params.clone(),
                     decl: f.clone(),
                 });
             }
@@ -368,6 +374,7 @@ impl<'a> Lowerer<'a> {
                         fn_id,
                         module_id: module_id.to_string(),
                         inline_mod: inline_mod.map(str::to_string),
+                        type_params: minfo.type_params.clone(),
                         decl: m.func.clone(),
                     });
                 }
@@ -478,7 +485,7 @@ impl<'a> Lowerer<'a> {
 
         let field_names: HashSet<String> = sdef.fields.iter().map(|(n, _)| n.clone()).collect();
         let fn_name = func.name.clone();
-        let mut fl = FnLowerer::new(self, func, inv.module_id, None, fn_name);
+        let mut fl = FnLowerer::new(self, func, inv.module_id, None, fn_name, inv.type_params);
         fl.struct_invariant_fields = Some((self_local, field_names));
         fl.seed_params_scope();
         let val = fl.lower_expr(&inv.expr, Some(&Ty::Prim(PrimTy::Bool)))?;
@@ -503,7 +510,7 @@ impl<'a> Lowerer<'a> {
     fn lower_init_expr(&mut self, init: PendingInit) -> Result<(), String> {
         let func = self.program.fns[init.fn_id.0].clone();
         let fn_name = func.name.clone();
-        let mut fl = FnLowerer::new(self, func, init.module_id, None, fn_name);
+        let mut fl = FnLowerer::new(self, func, init.module_id, None, fn_name, Vec::new());
         fl.scopes.push(LexScope::default());
         let val = fl.lower_expr(&init.expr, Some(&init.expected_ty))?;
         if let Some(bb) = fl.cur_bb {
@@ -529,6 +536,7 @@ impl<'a> Lowerer<'a> {
                 &base_name,
                 &pfn.module_id,
                 pfn.inline_mod.as_deref(),
+                &pfn.type_params,
                 &func.params,
                 &func.ret_ty,
                 &pfn.decl.sig.ret,
@@ -545,6 +553,7 @@ impl<'a> Lowerer<'a> {
             pfn.module_id.clone(),
             pfn.inline_mod.clone(),
             base_name,
+            pfn.type_params,
         );
         fl.compute_exit_invariant_checks();
         fl.seed_params_scope();
@@ -566,7 +575,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     body_val.unwrap_or(Operand::Const(MirConst::Unit))
                 };
-                fl.emit_exit_invariant_checks(&ret_op, &pfn.decl.body.span);
+                fl.emit_exit_invariant_checks(Some(&ret_op), &pfn.decl.body.span);
                 if let Some(bb_after) = fl.cur_bb {
                     fl.func.set_terminator(bb_after, Terminator::Return(ret_op));
                 }
@@ -584,6 +593,7 @@ impl<'a> Lowerer<'a> {
         base_name: &str,
         module_id: &str,
         inline_mod: Option<&str>,
+        type_params: &[String],
         enclosing_params: &[MirParam],
         enclosing_ret_ty: &Ty,
         ast_ret: &Option<RetType>,
@@ -596,6 +606,7 @@ impl<'a> Lowerer<'a> {
             base_name: base_name.to_string(),
             module_id: module_id.to_string(),
             inline_mod: inline_mod.map(str::to_string),
+            type_params: type_params.to_vec(),
             captures: Vec::new(),
             map: HashMap::new(),
         };
@@ -612,6 +623,7 @@ impl<'a> Lowerer<'a> {
                         base_name,
                         module_id,
                         inline_mod,
+                        type_params,
                         enclosing_params,
                         None,
                         expr,
@@ -634,6 +646,7 @@ impl<'a> Lowerer<'a> {
                         base_name,
                         module_id,
                         inline_mod,
+                        type_params,
                         enclosing_params,
                         Some(("result", enclosing_ret_ty.clone())),
                         expr,
@@ -657,6 +670,7 @@ impl<'a> Lowerer<'a> {
                         base_name,
                         module_id,
                         inline_mod,
+                        type_params,
                         enclosing_params,
                         Some(("err", err_ty.clone())),
                         expr,
@@ -691,6 +705,7 @@ impl<'a> Lowerer<'a> {
         base_name: &str,
         module_id: &str,
         inline_mod: Option<&str>,
+        type_params: &[String],
         enclosing_params: &[MirParam],
         extra_param: Option<(&str, Ty)>,
         expr: &Expr,
@@ -729,6 +744,7 @@ impl<'a> Lowerer<'a> {
             module_id.to_string(),
             inline_mod.map(str::to_string),
             fn_name,
+            type_params.to_vec(),
         );
         fl.old_bag = old_bag;
         fl.seed_params_scope();
@@ -778,6 +794,7 @@ struct OldCaptureBag {
     base_name: String,
     module_id: String,
     inline_mod: Option<String>,
+    type_params: Vec<String>,
     captures: Vec<MirOldCapture>,
     map: HashMap<String, String>,
 }
@@ -789,12 +806,13 @@ struct FnLowerer<'a, 'b> {
     current_module: String,
     inline_mod: Option<String>,
     fn_label: String,
+    type_params: Vec<String>,
     scopes: Vec<LexScope>,
     auto_deref_locals: HashSet<LocalId>,
     loop_stack: Vec<LoopTarget>,
     struct_invariant_fields: Option<(LocalId, HashSet<String>)>,
     old_bag: Option<OldCaptureBag>,
-    inout_invariant_params: Vec<(LocalId, String)>,
+    exit_invariant_params: Vec<(LocalId, ParamMode, String)>,
     ret_invariant_struct: Option<String>,
 }
 
@@ -805,6 +823,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         current_module: String,
         inline_mod: Option<String>,
         fn_label: String,
+        type_params: Vec<String>,
     ) -> Self {
         let entry = func.entry_block();
         Self {
@@ -814,24 +833,28 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             current_module,
             inline_mod,
             fn_label,
+            type_params,
             scopes: Vec::new(),
             auto_deref_locals: HashSet::new(),
             loop_stack: Vec::new(),
             struct_invariant_fields: None,
             old_bag: None,
-            inout_invariant_params: Vec::new(),
+            exit_invariant_params: Vec::new(),
             ret_invariant_struct: None,
         }
     }
 
     fn compute_exit_invariant_checks(&mut self) {
         let cur_mod = self.current_module.clone();
+        let is_discard_fn = self.func.owner.is_some() && self.func.name == "discard";
         for p in &self.func.params {
-            if p.mode == ParamMode::Inout {
+            if matches!(p.mode, ParamMode::Inout | ParamMode::Take)
+                && !(is_discard_fn && p.mode == ParamMode::Take && p.name == "self")
+            {
                 if let Some(sname) = type_head_name(&p.ty) {
                     if let Some(sd) = self.lowerer.program.structs.get(&sname) {
                         if sd.module_id == cur_mod && !sd.invariants.is_empty() {
-                            self.inout_invariant_params.push((p.local, sname));
+                            self.exit_invariant_params.push((p.local, p.mode, sname));
                         }
                     }
                 }
@@ -846,24 +869,38 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
     }
 
-    fn emit_exit_invariant_checks(&mut self, ret_op: &Operand, span: &Span) {
-        let checks = self.inout_invariant_params.clone();
-        for (local, sname) in checks {
+    fn is_live_unique(&self, local: LocalId) -> bool {
+        self.scopes
+            .iter()
+            .any(|scope| scope.live_uniques.contains(&local))
+    }
+
+    fn emit_exit_invariant_checks(&mut self, ret_op: Option<&Operand>, span: &Span) {
+        let checks = self.exit_invariant_params.clone();
+        for (local, mode, sname) in checks {
+            if mode == ParamMode::Take
+                && self.func.locals[local.0].is_unique
+                && !self.is_live_unique(local)
+            {
+                continue;
+            }
             self.push_stmt(MirStmt::InvariantCheck {
                 type_name: sname,
                 value: Operand::Copy(Place::local(local)),
+                is_ctor: false,
                 span: span.clone(),
             });
         }
-        if let Some(ref sname) = self.ret_invariant_struct.clone() {
+        if let (Some(ret_op), Some(sname)) = (ret_op, self.ret_invariant_struct.clone()) {
             if matches!(ret_op, Operand::Copy(_) | Operand::Move(_)) {
                 let copy_op = match ret_op {
                     Operand::Copy(p) | Operand::Move(p) => Operand::Copy(p.clone()),
                     Operand::Const(c) => Operand::Const(c.clone()),
                 };
                 self.push_stmt(MirStmt::InvariantCheck {
-                    type_name: sname.clone(),
+                    type_name: sname,
                     value: copy_op,
+                    is_ctor: false,
                     span: span.clone(),
                 });
             }
@@ -1037,7 +1074,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
         };
         self.emit_pop_caps_to(0);
-        self.emit_exit_invariant_checks(&ret_op, span);
+        self.emit_exit_invariant_checks(Some(&ret_op), span);
         self.set_terminator(Terminator::Return(ret_op));
     }
 
@@ -1050,6 +1087,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Operand::Move(tmp)
             }
         };
+        self.emit_exit_invariant_checks(None, span);
         self.emit_fail_cleanup(span);
         self.set_terminator(Terminator::Fail(err_op));
     }
@@ -1253,7 +1291,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             } => {
                 let annot_ty = ty.as_ref().map(|te| {
                     let mut tmp = Vec::new();
-                    default_ty(&self.lowerer.symbols().resolve_type_expr(te, &[], &mut tmp))
+                    default_ty(&self.lowerer.symbols().resolve_type_expr(
+                        te,
+                        &self.type_params,
+                        &mut tmp,
+                    ))
                 });
                 let val_ty = annot_ty.clone().unwrap_or_else(|| self.expr_ty(value));
                 let val_op = self.lower_expr_moved_if_unique(value, annot_ty.as_ref())?;
@@ -1320,6 +1362,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             index: inv_idx,
                             label: expr_label(inv_expr),
                             cond: inv_op,
+                            loop_header: None,
                             span: sp.clone(),
                         });
                         inv_idx += 1;
@@ -1350,6 +1393,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             index: dec_idx,
                             label: expr_label(dec_expr),
                             cond: dec_op,
+                            loop_header: Some(header_bb),
                             span: sp.clone(),
                         });
                         dec_idx += 1;
@@ -2381,13 +2425,15 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
         // General path: evaluate inner (produces Value::Result), test IsOk, unwind Fail on Err.
         let res_ty = self.expr_ty(inner);
-        let res_op = match self.lower_expr(inner, expected)? {
-            Some(v) => v,
-            None => return Ok(None),
-        };
+        let res_op = self.lower_expr_moved_if_unique(inner, expected)?;
+        if self.cur_bb.is_none() {
+            return Ok(None);
+        }
+        let res_place = self.alloc_temp_untracked(res_ty.clone());
+        self.push_stmt(MirStmt::Assign(res_place.clone(), Rvalue::Use(res_op)));
         let is_ok = self.materialize_rvalue(
             Rvalue::MatchTest {
-                scrutinee: res_op.clone(),
+                scrutinee: Operand::Copy(res_place.clone()),
                 test: MatchTestKind::IsOk,
             },
             Ty::Prim(PrimTy::Bool),
@@ -2405,10 +2451,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         self.push_stmt(MirStmt::Assign(
             err_tmp.clone(),
             Rvalue::ExtractField {
-                base: res_op.clone(),
+                base: Operand::Copy(res_place.clone()),
                 index: 0,
             },
         ));
+        self.emit_exit_invariant_checks(None, span);
         self.emit_fail_cleanup(span);
         self.set_terminator(Terminator::Fail(Operand::Move(err_tmp)));
 
@@ -2417,7 +2464,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         self.push_stmt(MirStmt::Assign(
             ok_tmp.clone(),
             Rvalue::ExtractField {
-                base: res_op,
+                base: Operand::Move(res_place),
                 index: 0,
             },
         ));
@@ -2610,6 +2657,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         self.push_stmt(MirStmt::InvariantCheck {
                             type_name: name.clone(),
                             value: Operand::Copy(dst.clone()),
+                            is_ctor: true,
                             span: full_expr.span.clone(),
                         });
                     }
@@ -2779,6 +2827,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
         self.cur_bb = Some(fail_bb);
         self.emit_static_writebacks(&static_wbs);
+        self.emit_exit_invariant_checks(None, try_span);
         self.emit_fail_cleanup(try_span);
         self.set_terminator(Terminator::Fail(Operand::Move(dst.clone())));
 
@@ -3133,7 +3182,16 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 None
             };
             let (mode, pty) = idx
-                .map(|ix| (non_self[ix].mode, Some(default_ty(&non_self[ix].ty))))
+                .map(|ix| {
+                    let raw_ty = default_ty(&non_self[ix].ty);
+                    let exp_ty = if matches!(raw_ty, Ty::Fn { .. }) || !contains_type_param(&raw_ty)
+                    {
+                        Some(raw_ty)
+                    } else {
+                        None
+                    };
+                    (non_self[ix].mode, exp_ty)
+                })
                 .unwrap_or((
                     if arg.is_inout {
                         ParamMode::Inout
@@ -3275,6 +3333,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             bag.module_id.clone(),
             bag.inline_mod.clone(),
             eval_fn_name,
+            bag.type_params.clone(),
         );
         fl.seed_params_scope();
         let val = fl.lower_expr(inner, Some(&inner_ty))?;
@@ -3333,16 +3392,26 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         expected: Option<&Ty>,
         full_expr: &Expr,
     ) -> Result<Option<Operand>, String> {
-        let fn_ty = match expected {
-            Some(t @ Ty::Fn { .. }) => default_ty(t),
+        let typed_fn = self.raw_expr_ty(full_expr).map(|t| default_ty(&t));
+        let fn_ty = match (&typed_fn, expected) {
+            (Some(t @ Ty::Fn { .. }), _) => t.clone(),
+            (_, Some(t @ Ty::Fn { .. })) => default_ty(t),
             _ => self.expr_ty(full_expr),
+        };
+        let exp_modes: Vec<ParamMode> = match expected {
+            Some(Ty::Fn { params: eps, .. }) => eps.iter().map(|(m, _)| *m).collect(),
+            _ => Vec::new(),
         };
         let (param_tys, ret_ty, is_fallible) = match &fn_ty {
             Ty::Fn {
                 params: ps, ret, ..
             } => (
                 ps.iter()
-                    .map(|(m, t)| (*m, default_ty(t)))
+                    .enumerate()
+                    .map(|(i, (m, t))| {
+                        let mode = exp_modes.get(i).copied().unwrap_or(*m);
+                        (mode, default_ty(t))
+                    })
                     .collect::<Vec<_>>(),
                 default_ty(&ret.ty),
                 !ret.errors.is_empty(),
@@ -3496,6 +3565,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             self.current_module.clone(),
             self.inline_mod.clone(),
             closure_name,
+            self.type_params.clone(),
         );
         fl.old_bag = carried_old_bag;
         fl.struct_invariant_fields = carried_inv_fields;
@@ -3584,18 +3654,44 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     consumed,
                 );
 
-                let mut param_modes: Vec<ParamMode> = Vec::new();
+                let mut param_specs: Vec<(Option<String>, ParamMode)> = Vec::new();
                 if let ExprKind::Ident(name) = &callee_unwrapped.kind {
-                    if !is_bound(name, bound) && self.lookup_local(name).is_none() {
-                        if matches!(name.as_str(), "Some" | "Ok" | "Err")
-                            || self.lowerer.symbols().structs.contains_key(name)
-                        {
-                            param_modes = vec![ParamMode::Take; args.len()];
-                        } else if let Some(finfo) =
-                            self.lowerer.symbols().lookup_fn(&self.current_module, name)
-                        {
-                            param_modes = finfo.params.iter().map(|p| p.mode).collect();
+                    if is_bound(name, bound) || self.lookup_local(name).is_some() {
+                        let cty = if !is_bound(name, bound) {
+                            self.lookup_local(name)
+                                .map(|id| unwrap_ref_ty(&self.func.locals[id.0].ty))
+                                .unwrap_or_else(|| self.expr_ty(callee_unwrapped))
+                        } else {
+                            self.expr_ty(callee_unwrapped)
+                        };
+                        if let Ty::Fn { params, .. } = cty {
+                            param_specs = params.iter().map(|(m, _)| (None, *m)).collect();
                         }
+                    } else if matches!(name.as_str(), "Some" | "Ok" | "Err") {
+                        param_specs = vec![(None, ParamMode::Take); args.len()];
+                    } else if let Some(sinfo) = self.lowerer.symbols().structs.get(name) {
+                        param_specs = sinfo
+                            .fields
+                            .iter()
+                            .map(|f| (Some(f.name.clone()), ParamMode::Take))
+                            .collect();
+                    } else if let Some(finfo) = self
+                        .inline_mod
+                        .as_ref()
+                        .and_then(|mname| {
+                            self.lowerer
+                                .symbols()
+                                .mod_fns
+                                .get(&(mname.clone(), name.clone()))
+                        })
+                        .or_else(|| self.lowerer.symbols().lookup_fn(&self.current_module, name))
+                    {
+                        param_specs = finfo
+                            .params
+                            .iter()
+                            .filter(|p| !p.is_self)
+                            .map(|p| (p.name.clone(), p.mode))
+                            .collect();
                     }
                 } else if let ExprKind::Field { base, field } = &callee_unwrapped.kind {
                     let base_unwrapped = unwrap_parens(base);
@@ -3603,7 +3699,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     if let ExprKind::Ident(head) = &base_unwrapped.kind {
                         if !is_bound(head, bound) && self.lookup_local(head).is_none() {
                             if self.lowerer.symbols().enums.contains_key(head) {
-                                param_modes = vec![ParamMode::Take; args.len()];
+                                param_specs = vec![(None, ParamMode::Take); args.len()];
                                 resolved_assoc = true;
                             } else if let Some(finfo) = self
                                 .lowerer
@@ -3613,11 +3709,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                                 .or_else(|| self.lowerer.symbols().lookup_cap_op(head, field))
                                 .or_else(|| self.lowerer.symbols().lookup_method(head, field))
                             {
-                                param_modes = finfo
+                                param_specs = finfo
                                     .params
                                     .iter()
                                     .filter(|p| !p.is_self)
-                                    .map(|p| p.mode)
+                                    .map(|p| (p.name.clone(), p.mode))
                                     .collect();
                                 resolved_assoc = true;
                             }
@@ -3626,9 +3722,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     if !resolved_assoc {
                         let recv_ty = self.expr_ty(base);
                         let unwrapped = unwrap_ref_ty(&recv_ty);
+                        let mut found_method = false;
                         if let Some(rname) = type_head_name(&unwrapped) {
                             if let Some(minfo) = self.lowerer.symbols().lookup_method(&rname, field)
                             {
+                                found_method = true;
                                 if let Some(first) = minfo.params.first().filter(|p| p.is_self) {
                                     if first.mode == ParamMode::Inout {
                                         if let Some(root) = expr_place_root(base) {
@@ -3648,19 +3746,37 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                                         }
                                     }
                                 }
-                                param_modes = minfo
+                                param_specs = minfo
                                     .params
                                     .iter()
                                     .filter(|p| !p.is_self)
-                                    .map(|p| p.mode)
+                                    .map(|p| (p.name.clone(), p.mode))
                                     .collect();
                             }
                         }
+                        if !found_method {
+                            if let Ty::Fn { params, .. } = self.expr_ty(callee_unwrapped) {
+                                param_specs = params.iter().map(|(m, _)| (None, *m)).collect();
+                            }
+                        }
                     }
+                } else if let Ty::Fn { params, .. } = self.expr_ty(callee_unwrapped) {
+                    param_specs = params.iter().map(|(m, _)| (None, *m)).collect();
                 }
 
                 for (i, a) in args.iter().enumerate() {
-                    let mode = param_modes.get(i).copied().unwrap_or(ParamMode::Borrow);
+                    let mode = if let Some(ref aname) = a.name {
+                        param_specs
+                            .iter()
+                            .find(|(pname, _)| pname.as_deref() == Some(aname.as_str()))
+                            .map(|(_, m)| *m)
+                            .unwrap_or(ParamMode::Borrow)
+                    } else {
+                        param_specs
+                            .get(i)
+                            .map(|(_, m)| *m)
+                            .unwrap_or(ParamMode::Borrow)
+                    };
                     if a.is_inout || mode == ParamMode::Inout {
                         if let Some(root) = expr_place_root(&a.value) {
                             if !is_bound(&root, bound) && self.lookup_local(&root).is_some() {
@@ -4262,9 +4378,6 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             PatternKind::Ident(name) => {
                 if name == "_" {
-                    if scrut_owned {
-                        self.mark_consumed(scrut_place.local);
-                    }
                     return Ok(true);
                 }
                 if name == "None" {
@@ -4668,6 +4781,21 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         } else {
             arms.iter()
                 .any(|arm| self.pattern_binds_ok_unique(&arm.pattern, scrut_ty))
+        }
+    }
+}
+
+fn contains_type_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::TypeParam(_) => true,
+        Ty::Named { args, .. } => args.iter().any(contains_type_param),
+        Ty::Tuple(elems) => elems.iter().any(contains_type_param),
+        Ty::Array(elem, _) | Ty::Range(elem) => contains_type_param(elem),
+        Ty::Fn { params, ret, .. } => {
+            params.iter().any(|(_, t)| contains_type_param(t)) || contains_type_param(&ret.ty)
+        }
+        Ty::Prim(_) | Ty::IntVar | Ty::FloatVar | Ty::StrLit | Ty::ErrorUnion(_) | Ty::Error => {
+            false
         }
     }
 }
@@ -6344,5 +6472,399 @@ pub fn test_for_inout_static_mut_early_return(flag: bool) -> i64 uses [Global, R
             return_writes_static,
             "expected early return inside `for inout LOOP_ARR` to emit WriteStatic"
         );
+    }
+
+    #[test]
+    fn regression_sp2_plan3_whole_branch_review_lowering_fixes() {
+        // 1. Private `fn main()` must NOT set `program.entry_main`.
+        let priv_main_prog = lower_single(
+            "priv_main.faro",
+            r#"
+fn main() -> u64 { return 0 }
+"#,
+        );
+        assert_eq!(priv_main_prog.entry_main, None);
+
+        // `pub fn main()` sets `entry_main`, and a private `mod` `fn main()` does not overwrite it.
+        let pub_main_prog = lower_single(
+            "pub_main.faro",
+            r#"
+pub fn main() -> u64 { return 1 }
+mod helper {
+    fn main() -> u64 { return 2 }
+}
+"#,
+        );
+        assert_eq!(
+            pub_main_prog.entry_main,
+            pub_main_prog.lookup_fn("pub_main.faro", "main")
+        );
+
+        let src = r#"
+pub enum RegErr {
+    Boom,
+}
+pub cap Log {
+    fn record(id: u64)
+}
+pub unique struct Token {
+    pub id: u64,
+}
+impl Token {
+    pub fn discard(take self) uses [Log] {
+        Log.record(self.id)
+    }
+}
+pub struct PubPos {
+    pub v: i64,
+    invariant v > 0
+}
+struct PrivPos {
+    v: i64,
+    invariant v > 0
+}
+pub unique struct UniquePos {
+    pub v: i64,
+    invariant v > 0
+}
+impl UniquePos {
+    pub fn discard(take self) {}
+}
+
+mod inline_helpers {
+    pub fn bump(inout x: u64) {
+        x = x + 1
+    }
+}
+
+fn open_tok() -> Token ! RegErr {
+    return Token(id: 1)
+}
+
+fn step_fail() -> u64 ! RegErr {
+    fail RegErr.Boom
+}
+
+pub fn take_named(keep: u64, inout acc: u64) -> u64 {
+    acc = acc + keep
+    return acc
+}
+
+pub fn bump_fn(inout x: u64) -> u64 {
+    x = x + 1
+    return x
+}
+
+// Critical #1a: `_` arm keeps `scrut_place` live across `fail` so `DiscardUnique` is emitted.
+pub fn match_wildcard_fail(take pair: (bool, Token)) -> u64 ! RegErr uses [Log] {
+    return match pair {
+        (true, t) => {
+            t.discard()
+            1
+        },
+        _ => fail RegErr.Boom,
+    }
+}
+
+// Critical #1b: `let r = open_tok(); let u = r?;` moves `r` so only `u` gets `DiscardUnique` on `fail`.
+pub fn try_result_moves_r() -> u64 ! RegErr uses [Log] {
+    let r = open_tok()
+    let u = r?
+    let _x = step_fail()?
+    u.discard()
+    return 0
+}
+
+// Critical #2: Exit invariant checks on `fail` / `?` for `inout` and live `take` params (and skipped if moved).
+pub fn fail_checks_inout_and_live_take(inout p: PubPos, take up: UniquePos) -> u64 ! RegErr {
+    fail RegErr.Boom
+}
+
+pub fn try_checks_inout_and_skips_moved_take(inout p: PubPos, take up: UniquePos) -> u64 ! RegErr {
+    up.discard()
+    return step_fail()?
+}
+
+pub fn make_structs() -> (PubPos, PrivPos) {
+    return (PubPos(v: 1), PrivPos(v: 1))
+}
+
+// Critical #3: Generic `let` annotation & generic higher-order closure with `unique` return.
+pub fn make_vec<T>() -> Vec<T> uses [Alloc] {
+    let v: Vec<T> = Vec.new()
+    return v
+}
+
+pub fn make_via<T>(f: fn() -> T) -> T {
+    return f()
+}
+
+pub fn call_generic_closure() -> Token {
+    return make_via(|| Token(id: 99))
+}
+
+// Important #2: Named arg matching, inline mod fn, and local `Ty::Fn` inside closure capture analysis.
+pub fn closure_capture_cases() -> u64 {
+    let mut c1: u64 = 10
+    let mut c2: u64 = 20
+    let mut c3: u64 = 30
+    let cb = bump_fn
+    let f = || {
+        let a = take_named(acc: inout c1, keep: 7)
+        inline_helpers.bump(inout c2)
+        return a + cb(inout c3)
+    }
+    return f() + c1 + c2 + c3
+}
+
+// Important #3: LoopDecreases has explicit `loop_header: Some(header_bb)`.
+pub fn loop_with_decreases(n_in: i64) -> i64 {
+    let mut n: i64 = n_in
+    while n > 0
+        invariant n >= 0
+        decreases n
+    {
+        n = n - 1
+    }
+    return n
+}
+"#;
+        let prog = lower_single("sp2_plan3_reg.faro", src);
+
+        // Important #1: `MirStructDef.is_pub` populated accurately and `is_ctor` set cleanly.
+        assert!(prog.structs.get("PubPos").unwrap().is_pub);
+        assert!(!prog.structs.get("PrivPos").unwrap().is_pub);
+        let mk_fn = prog
+            .get_fn(
+                prog.lookup_fn("sp2_plan3_reg.faro", "make_structs")
+                    .unwrap(),
+            )
+            .unwrap();
+        let ctor_checks: Vec<_> = mk_fn
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .filter_map(|s| match s {
+                MirStmt::InvariantCheck {
+                    type_name, is_ctor, ..
+                } => Some((type_name.as_str(), *is_ctor)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ctor_checks, vec![("PubPos", true), ("PrivPos", true)]);
+
+        // Critical #1a: `match_wildcard_fail` emits `DiscardUnique` in `Terminator::Fail` block.
+        let mwf = prog
+            .get_fn(
+                prog.lookup_fn("sp2_plan3_reg.faro", "match_wildcard_fail")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_valid_cfg(mwf);
+        assert!(
+            mwf.blocks.iter().any(|bb| {
+                matches!(bb.terminator, Terminator::Fail(_))
+                    && bb
+                        .stmts
+                        .iter()
+                        .any(|s| matches!(s, MirStmt::DiscardUnique { .. }))
+            }),
+            "wildcard `_` arm exiting via `fail` must emit DiscardUnique on unique scrutinee"
+        );
+
+        // Critical #1b: `try_result_moves_r` moves `r` so unwind only discards `u` (not `r`).
+        let trm = prog
+            .get_fn(
+                prog.lookup_fn("sp2_plan3_reg.faro", "try_result_moves_r")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_valid_cfg(trm);
+        let r_local = trm
+            .locals
+            .iter()
+            .find(|l| l.name.as_deref() == Some("r"))
+            .expect("local r")
+            .id;
+        let discards_r = trm.blocks.iter().any(|bb| {
+            bb.stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::DiscardUnique { local, .. } if *local == r_local))
+        });
+        assert!(
+            !discards_r,
+            "`let u = r?` must move `r` out of live_uniques without emitting DiscardUnique on `r`"
+        );
+
+        // Critical #2: `fail` emits exit `InvariantCheck` (`is_ctor: false`) before `DiscardUnique`.
+        let f_inv = prog
+            .get_fn(
+                prog.lookup_fn("sp2_plan3_reg.faro", "fail_checks_inout_and_live_take")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_valid_cfg(f_inv);
+        let fail_bb = f_inv
+            .blocks
+            .iter()
+            .find(|bb| matches!(bb.terminator, Terminator::Fail(_)))
+            .expect("fail bb");
+        let inv_pos: Vec<(&str, bool)> = fail_bb
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                MirStmt::InvariantCheck {
+                    type_name, is_ctor, ..
+                } => Some((type_name.as_str(), *is_ctor)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inv_pos, vec![("PubPos", false), ("UniquePos", false)]);
+        let last_inv_idx = fail_bb
+            .stmts
+            .iter()
+            .rposition(|s| matches!(s, MirStmt::InvariantCheck { .. }))
+            .unwrap();
+        let first_discard_idx = fail_bb
+            .stmts
+            .iter()
+            .position(|s| matches!(s, MirStmt::DiscardUnique { .. }))
+            .unwrap();
+        assert!(
+            last_inv_idx < first_discard_idx,
+            "exit InvariantCheck must run before DiscardUnique zeroes live take params"
+        );
+
+        // When `up` was moved out via `up.discard()`, `?` fail block checks only `PubPos`, not `UniquePos`.
+        let t_inv = prog
+            .get_fn(
+                prog.lookup_fn(
+                    "sp2_plan3_reg.faro",
+                    "try_checks_inout_and_skips_moved_take",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_valid_cfg(t_inv);
+        let try_fail_inv: Vec<&str> = t_inv
+            .blocks
+            .iter()
+            .filter(|bb| matches!(bb.terminator, Terminator::Fail(_)))
+            .flat_map(|bb| &bb.stmts)
+            .filter_map(|s| match s {
+                MirStmt::InvariantCheck {
+                    type_name,
+                    is_ctor: false,
+                    ..
+                } => Some(type_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(try_fail_inv, vec!["PubPos"]);
+
+        // Critical #3a: `make_vec<T>` resolves `let v: Vec<T>` with `TypeParam("T")`, not `Ty::Error`.
+        let mv = prog
+            .get_fn(prog.lookup_fn("sp2_plan3_reg.faro", "make_vec").unwrap())
+            .unwrap();
+        let v_local = mv
+            .locals
+            .iter()
+            .find(|l| l.name.as_deref() == Some("v"))
+            .expect("local v");
+        assert_eq!(
+            v_local.ty,
+            Ty::Named {
+                name: "Vec".into(),
+                args: vec![Ty::TypeParam("T".into())],
+            }
+        );
+
+        // Critical #3b: Closure passed to `make_via(|| Token(id: 99))` gets concrete `ret_ty = Token`.
+        let cgc = prog
+            .get_fn(
+                prog.lookup_fn("sp2_plan3_reg.faro", "call_generic_closure")
+                    .unwrap(),
+            )
+            .unwrap();
+        let closure_id = cgc
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.stmts)
+            .find_map(|s| match s {
+                MirStmt::Assign(_, Rvalue::Closure { fn_id, .. }) => Some(*fn_id),
+                _ => None,
+            })
+            .expect("closure fn_id");
+        let closure_fn = prog.get_fn(closure_id).unwrap();
+        assert_eq!(
+            closure_fn.ret_ty,
+            Ty::Named {
+                name: "Token".into(),
+                args: vec![]
+            }
+        );
+
+        // Important #2: Closure captures `c1` (named arg), `c2` (inline mod fn), `c3` (local Ty::Fn) as `MutRef`.
+        let ccc = prog
+            .get_fn(
+                prog.lookup_fn("sp2_plan3_reg.faro", "closure_capture_cases")
+                    .unwrap(),
+            )
+            .unwrap();
+        let cap_closure_id = ccc
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.stmts)
+            .filter_map(|s| match s {
+                MirStmt::Assign(_, Rvalue::Closure { fn_id, .. }) => Some(*fn_id),
+                _ => None,
+            })
+            .next_back()
+            .expect("inner closure fn_id");
+        let cap_closure_fn = prog.get_fn(cap_closure_id).unwrap();
+        let cap_names: Vec<(&str, &Ty)> = cap_closure_fn
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), &p.ty))
+            .collect();
+        for expected_cap in ["c1", "c2", "c3"] {
+            assert!(
+                cap_names.iter().any(|(n, ty)| {
+                    *n == expected_cap && matches!(ty, Ty::Named { name, .. } if name == "MutRef")
+                }),
+                "expected `{expected_cap}` to be captured as MutRef, got {cap_names:?}"
+            );
+        }
+
+        // Important #3: LoopDecreases carries explicit `loop_header: Some(header_bb)`.
+        let lwd = prog
+            .get_fn(
+                prog.lookup_fn("sp2_plan3_reg.faro", "loop_with_decreases")
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut saw_inv = false;
+        let mut saw_dec = false;
+        for bb in &lwd.blocks {
+            for s in &bb.stmts {
+                if let MirStmt::ContractCheck {
+                    kind, loop_header, ..
+                } = s
+                {
+                    match kind {
+                        ContractKind::LoopInvariant => {
+                            saw_inv = true;
+                            assert_eq!(*loop_header, None);
+                        }
+                        ContractKind::LoopDecreases => {
+                            saw_dec = true;
+                            assert!(loop_header.is_some());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(saw_inv && saw_dec);
     }
 }
