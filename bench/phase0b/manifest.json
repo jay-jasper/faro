@@ -1,0 +1,510 @@
+{
+  "version": "phase0b-v1",
+  "gate": {
+    "min_pass_at_3": 0.85,
+    "min_repair_round_reduction_vs_rust": 0.30,
+    "max_repeated_error_code_problems": 3,
+    "min_core_contract_kill_rate": 0.80,
+    "min_third_party_holdout_ratio": 0.30,
+    "max_repair_rounds": 3,
+    "min_samples_per_problem": 5
+  },
+  "problems": [
+    {
+      "id": "b01_uart_tx_driver",
+      "category": "bare_metal",
+      "title": "NS16550 UART TX Driver",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/b01_uart_tx_driver.md",
+      "faro_reference": "references/faro/b01_uart_tx_driver.faro",
+      "faro_hidden_test": "tests/b01_uart_tx_driver_test.faro",
+      "required_symbols": [
+        "UartRegs",
+        "Uart",
+        "UartTx",
+        "UartTx.map_at",
+        "UartTx.discard",
+        "uart_send_str"
+      ]
+    },
+    {
+      "id": "b02_gpio_pin_ctrl",
+      "category": "bare_metal",
+      "title": "Memory-Mapped GPIO Pin Controller",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/b02_gpio_pin_ctrl.md",
+      "faro_reference": "references/faro/b02_gpio_pin_ctrl.faro",
+      "faro_hidden_test": "tests/b02_gpio_pin_ctrl_test.faro",
+      "required_symbols": [
+        "GpioRegs",
+        "GpioPort",
+        "GpioPort.map_at",
+        "GpioPort.set_output_mask",
+        "GpioPort.write_pins",
+        "GpioPort.read_pins",
+        "GpioPort.discard"
+      ]
+    },
+    {
+      "id": "b03_timer_compare",
+      "category": "bare_metal",
+      "title": "Hardware Timer Compare and Oneshot Polling",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/b03_timer_compare.md",
+      "faro_reference": "references/faro/b03_timer_compare.faro",
+      "faro_hidden_test": "tests/b03_timer_compare_test.faro",
+      "required_symbols": [
+        "TimerRegs",
+        "TimerDev",
+        "TimerDev.map_at",
+        "TimerDev.arm_oneshot",
+        "TimerDev.poll_expired",
+        "TimerDev.discard"
+      ]
+    },
+    {
+      "id": "b04_spi_shift_reg",
+      "category": "bare_metal",
+      "title": "SPI Master Shift-Register Transfer",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/b04_spi_shift_reg.md",
+      "faro_reference": "references/faro/b04_spi_shift_reg.faro",
+      "faro_hidden_test": "tests/b04_spi_shift_reg_test.faro",
+      "required_symbols": [
+        "SpiRegs",
+        "SpiMaster",
+        "SpiMaster.map_at",
+        "SpiMaster.transfer_byte",
+        "SpiMaster.discard"
+      ]
+    },
+    {
+      "id": "b05_dma_ring_desc",
+      "category": "bare_metal",
+      "title": "DMA Descriptor Ring Doorbell",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/b05_dma_ring_desc.md",
+      "faro_reference": "references/faro/b05_dma_ring_desc.faro",
+      "faro_hidden_test": "tests/b05_dma_ring_desc_test.faro",
+      "required_symbols": [
+        "DmaRingRegs",
+        "DmaErr",
+        "DmaTxRing",
+        "DmaTxRing.init",
+        "DmaTxRing.submit_one",
+        "DmaTxRing.discard"
+      ]
+    },
+    {
+      "id": "b06_irq_mask_ack",
+      "category": "bare_metal",
+      "title": "Interrupt Controller Mask and Acknowledge",
+      "third_party_holdout": true,
+      "core_contract": false,
+      "prompt_file": "prompts/b06_irq_mask_ack.md",
+      "faro_reference": "references/faro/b06_irq_mask_ack.faro",
+      "faro_hidden_test": "tests/b06_irq_mask_ack_test.faro",
+      "required_symbols": [
+        "IrqRegs",
+        "IrqCtrl",
+        "IrqCtrl.map_at",
+        "IrqCtrl.unmask",
+        "IrqCtrl.mask",
+        "IrqCtrl.ack_highest_pending",
+        "IrqCtrl.discard"
+      ]
+    },
+    {
+      "id": "b07_watchdog_feeder",
+      "category": "bare_metal",
+      "title": "Watchdog Timer Lock, Arm, and Feed",
+      "third_party_holdout": true,
+      "core_contract": false,
+      "prompt_file": "prompts/b07_watchdog_feeder.md",
+      "faro_reference": "references/faro/b07_watchdog_feeder.faro",
+      "faro_hidden_test": "tests/b07_watchdog_feeder_test.faro",
+      "required_symbols": [
+        "WdtRegs",
+        "WdtErr",
+        "Watchdog",
+        "Watchdog.enable",
+        "Watchdog.kick",
+        "Watchdog.disable"
+      ]
+    },
+    {
+      "id": "a01_binary_search_verified",
+      "category": "algorithms",
+      "title": "Verified Binary Search",
+      "third_party_holdout": false,
+      "core_contract": true,
+      "prompt_file": "prompts/a01_binary_search_verified.md",
+      "faro_reference": "references/faro/a01_binary_search_verified.faro",
+      "faro_hidden_test": "tests/a01_binary_search_verified_test.faro",
+      "required_symbols": [
+        "binary_search"
+      ]
+    },
+    {
+      "id": "a02_rle_codec",
+      "category": "algorithms",
+      "title": "Run-Length Encoding Codec",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/a02_rle_codec.md",
+      "faro_reference": "references/faro/a02_rle_codec.faro",
+      "faro_hidden_test": "tests/a02_rle_codec_test.faro",
+      "required_symbols": [
+        "RleRun",
+        "RleErr",
+        "rle_encode",
+        "rle_decode"
+      ]
+    },
+    {
+      "id": "a03_csv_field_count",
+      "category": "algorithms",
+      "title": "Zero-Alloc CSV Field Counter and Extractor",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/a03_csv_field_count.md",
+      "faro_reference": "references/faro/a03_csv_field_count.faro",
+      "faro_hidden_test": "tests/a03_csv_field_count_test.faro",
+      "required_symbols": [
+        "CsvErr",
+        "csv_count_fields",
+        "csv_nth_field"
+      ]
+    },
+    {
+      "id": "a04_http_status_line",
+      "category": "algorithms",
+      "title": "Zero-Alloc HTTP Status Line Parser",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/a04_http_status_line.md",
+      "faro_reference": "references/faro/a04_http_status_line.faro",
+      "faro_hidden_test": "tests/a04_http_status_line_test.faro",
+      "required_symbols": [
+        "HttpLineErr",
+        "StatusLine",
+        "parse_status_line"
+      ]
+    },
+    {
+      "id": "a05_bounded_ring_buf",
+      "category": "algorithms",
+      "title": "Verified Bounded Ring Buffer",
+      "third_party_holdout": false,
+      "core_contract": true,
+      "prompt_file": "prompts/a05_bounded_ring_buf.md",
+      "faro_reference": "references/faro/a05_bounded_ring_buf.faro",
+      "faro_hidden_test": "tests/a05_bounded_ring_buf_test.faro",
+      "required_symbols": [
+        "RingErr",
+        "RingBuf",
+        "RingBuf.new",
+        "RingBuf.len",
+        "RingBuf.capacity",
+        "RingBuf.push",
+        "RingBuf.pop"
+      ]
+    },
+    {
+      "id": "a06_topo_ready_count",
+      "category": "algorithms",
+      "title": "Deterministic DAG Topological Sort",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/a06_topo_ready_count.md",
+      "faro_reference": "references/faro/a06_topo_ready_count.faro",
+      "faro_hidden_test": "tests/a06_topo_ready_count_test.faro",
+      "required_symbols": [
+        "DagErr",
+        "Edge",
+        "topo_sort"
+      ]
+    },
+    {
+      "id": "a07_interval_overlap",
+      "category": "algorithms",
+      "title": "Verified Interval Overlap and Sorted Merge",
+      "third_party_holdout": true,
+      "core_contract": true,
+      "prompt_file": "prompts/a07_interval_overlap.md",
+      "faro_reference": "references/faro/a07_interval_overlap.faro",
+      "faro_hidden_test": "tests/a07_interval_overlap_test.faro",
+      "required_symbols": [
+        "Interval",
+        "intervals_overlap",
+        "merge_sorted_intervals"
+      ]
+    },
+    {
+      "id": "a08_bracket_balance",
+      "category": "algorithms",
+      "title": "Bracket Balance and Nesting Depth Validator",
+      "third_party_holdout": true,
+      "core_contract": false,
+      "prompt_file": "prompts/a08_bracket_balance.md",
+      "faro_reference": "references/faro/a08_bracket_balance.faro",
+      "faro_hidden_test": "tests/a08_bracket_balance_test.faro",
+      "required_symbols": [
+        "BalanceReport",
+        "check_brackets"
+      ]
+    },
+    {
+      "id": "s01_order_service_db",
+      "category": "services",
+      "title": "Order Service with Capability DB",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/s01_order_service_db.md",
+      "faro_reference": "references/faro/s01_order_service_db.faro",
+      "faro_hidden_test": "tests/s01_order_service_db_test.faro",
+      "required_symbols": [
+        "DbErr",
+        "OrderErr",
+        "User",
+        "OrderReq",
+        "OrderId",
+        "Db",
+        "OrderBackend",
+        "place_order"
+      ]
+    },
+    {
+      "id": "s02_ledger_transfer_atomic",
+      "category": "services",
+      "title": "Atomic Ledger Transfer with Rollback Contracts",
+      "third_party_holdout": false,
+      "core_contract": true,
+      "prompt_file": "prompts/s02_ledger_transfer_atomic.md",
+      "faro_reference": "references/faro/s02_ledger_transfer_atomic.faro",
+      "faro_hidden_test": "tests/s02_ledger_transfer_atomic_test.faro",
+      "required_symbols": [
+        "TransferErr",
+        "Account",
+        "transfer"
+      ]
+    },
+    {
+      "id": "s03_rate_limiter_clock",
+      "category": "services",
+      "title": "Fixed-Window Rate Limiter with Clock Capability",
+      "third_party_holdout": false,
+      "core_contract": true,
+      "prompt_file": "prompts/s03_rate_limiter_clock.md",
+      "faro_reference": "references/faro/s03_rate_limiter_clock.faro",
+      "faro_hidden_test": "tests/s03_rate_limiter_clock_test.faro",
+      "required_symbols": [
+        "RateErr",
+        "RateWindow",
+        "RateWindow.new",
+        "RateWindow.allow"
+      ]
+    },
+    {
+      "id": "s04_cache_aside_service",
+      "category": "services",
+      "title": "Cache-Aside Profile Lookup Service",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/s04_cache_aside_service.md",
+      "faro_reference": "references/faro/s04_cache_aside_service.faro",
+      "faro_hidden_test": "tests/s04_cache_aside_service_test.faro",
+      "required_symbols": [
+        "StoreErr",
+        "Profile",
+        "Cache",
+        "ProfileRepo",
+        "load_profile"
+      ]
+    },
+    {
+      "id": "s05_retry_backoff_rpc",
+      "category": "services",
+      "title": "Bounded Exponential-Backoff Retry RPC Client",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/s05_retry_backoff_rpc.md",
+      "faro_reference": "references/faro/s05_retry_backoff_rpc.faro",
+      "faro_hidden_test": "tests/s05_retry_backoff_rpc_test.faro",
+      "required_symbols": [
+        "RpcErr",
+        "RpcClient",
+        "Sleeper",
+        "call_with_retry"
+      ]
+    },
+    {
+      "id": "s06_task_scope_fanout",
+      "category": "services",
+      "title": "Structured Concurrency Fan-Out Aggregator",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/s06_task_scope_fanout.md",
+      "faro_reference": "references/faro/s06_task_scope_fanout.faro",
+      "faro_hidden_test": "tests/s06_task_scope_fanout_test.faro",
+      "required_symbols": [
+        "FanoutErr",
+        "WorkerApi",
+        "fanout_sum"
+      ]
+    },
+    {
+      "id": "s07_circuit_breaker",
+      "category": "services",
+      "title": "Stateful Circuit Breaker with Clock Cooldown",
+      "third_party_holdout": true,
+      "core_contract": true,
+      "prompt_file": "prompts/s07_circuit_breaker.md",
+      "faro_reference": "references/faro/s07_circuit_breaker.faro",
+      "faro_hidden_test": "tests/s07_circuit_breaker_test.faro",
+      "required_symbols": [
+        "BreakerState",
+        "BreakerErr",
+        "CircuitBreaker",
+        "Downstream",
+        "CircuitBreaker.new",
+        "CircuitBreaker.call"
+      ]
+    },
+    {
+      "id": "s08_unique_lease_guard",
+      "category": "services",
+      "title": "Unique Lease Guard with Deterministic LIFO Unwind",
+      "third_party_holdout": true,
+      "core_contract": false,
+      "prompt_file": "prompts/s08_unique_lease_guard.md",
+      "faro_reference": "references/faro/s08_unique_lease_guard.faro",
+      "faro_hidden_test": "tests/s08_unique_lease_guard_test.faro",
+      "required_symbols": [
+        "LeaseErr",
+        "LeaseLog",
+        "ResourceLease",
+        "ResourceLease.acquire",
+        "ResourceLease.discard",
+        "with_two_leases"
+      ]
+    },
+    {
+      "id": "v01_counter_panel",
+      "category": "ui",
+      "title": "Reactive Step Counter Panel",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/v01_counter_panel.md",
+      "faro_reference": "references/faro/v01_counter_panel.faro",
+      "faro_hidden_test": "tests/v01_counter_panel_test.faro",
+      "required_symbols": [
+        "CounterState",
+        "init_counter_state",
+        "counter_panel_view"
+      ]
+    },
+    {
+      "id": "v02_login_validation",
+      "category": "ui",
+      "title": "Reactive Login Form with Terms Validation",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/v02_login_validation.md",
+      "faro_reference": "references/faro/v02_login_validation.faro",
+      "faro_hidden_test": "tests/v02_login_validation_test.faro",
+      "required_symbols": [
+        "LoginFormState",
+        "init_login_form",
+        "is_login_form_valid",
+        "login_form_view"
+      ]
+    },
+    {
+      "id": "v03_todo_filter_view",
+      "category": "ui",
+      "title": "Filterable Todo List View",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/v03_todo_filter_view.md",
+      "faro_reference": "references/faro/v03_todo_filter_view.faro",
+      "faro_hidden_test": "tests/v03_todo_filter_view_test.faro",
+      "required_symbols": [
+        "FilterMode",
+        "TodoEntry",
+        "TodoViewState",
+        "remaining_todos",
+        "todo_filter_view"
+      ]
+    },
+    {
+      "id": "v04_step_wizard",
+      "category": "ui",
+      "title": "Multi-Step Onboarding Wizard",
+      "third_party_holdout": false,
+      "core_contract": false,
+      "prompt_file": "prompts/v04_step_wizard.md",
+      "faro_reference": "references/faro/v04_step_wizard.faro",
+      "faro_hidden_test": "tests/v04_step_wizard_test.faro",
+      "required_symbols": [
+        "WizardState",
+        "init_wizard",
+        "can_advance",
+        "wizard_view"
+      ]
+    },
+    {
+      "id": "v05_cart_totals",
+      "category": "ui",
+      "title": "Shopping Cart Line Items and Promo Totals",
+      "third_party_holdout": true,
+      "core_contract": false,
+      "prompt_file": "prompts/v05_cart_totals.md",
+      "faro_reference": "references/faro/v05_cart_totals.faro",
+      "faro_hidden_test": "tests/v05_cart_totals_test.faro",
+      "required_symbols": [
+        "CartLine",
+        "CartState",
+        "compute_cart_total_cents",
+        "cart_view"
+      ]
+    },
+    {
+      "id": "v06_settings_dirty_reset",
+      "category": "ui",
+      "title": "Settings Editor with Dirty Tracking and Reset",
+      "third_party_holdout": true,
+      "core_contract": false,
+      "prompt_file": "prompts/v06_settings_dirty_reset.md",
+      "faro_reference": "references/faro/v06_settings_dirty_reset.faro",
+      "faro_hidden_test": "tests/v06_settings_dirty_reset_test.faro",
+      "required_symbols": [
+        "SettingsState",
+        "init_settings",
+        "is_settings_dirty",
+        "settings_view"
+      ]
+    },
+    {
+      "id": "v07_tab_banner_view",
+      "category": "ui",
+      "title": "Tabbed Notification Banner View",
+      "third_party_holdout": true,
+      "core_contract": false,
+      "prompt_file": "prompts/v07_tab_banner_view.md",
+      "faro_reference": "references/faro/v07_tab_banner_view.faro",
+      "faro_hidden_test": "tests/v07_tab_banner_view_test.faro",
+      "required_symbols": [
+        "TabKind",
+        "BannerViewState",
+        "init_banner_state",
+        "tab_banner_view"
+      ]
+    }
+  ]
+}

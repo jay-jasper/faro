@@ -1595,3 +1595,34 @@ fn domain6_verified_find_quantifier_loop_invariants_and_decreases() {
         EvalOutcome::Return(Value::Option(Some(Box::new(Value::Usize(0)))))
     );
 }
+
+#[test]
+fn domain4_source_level_task_scope_and_spawn() {
+    let src = r#"
+pub fn async_bump(x: u64) -> u64 uses [Async] {
+    return x + 1
+}
+
+pub fn add_pair(a: u64, b: u64) -> u64 uses [Async] {
+    let mut sum: u64 = 0
+    let done: u64 = task.scope(|s| {
+        s.spawn(|| {
+            sum = sum + async_bump(a).await
+        })
+        s.spawn_parallel(|| {
+            sum = sum + b
+        })
+        return 1
+    }).await
+    return sum + done
+}
+"#;
+    let prog = compile_single("task_scope_source.faro", src);
+    let mut interp = Interpreter::new(prog, RuntimeConfig::default());
+    assert_eq!(
+        interp
+            .call_fn_by_name("add_pair", vec![Value::U64(17), Value::U64(25)])
+            .unwrap(),
+        EvalOutcome::Return(Value::U64(44))
+    );
+}

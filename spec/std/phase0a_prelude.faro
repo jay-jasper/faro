@@ -207,3 +207,20 @@ mod ui {
     pub fn input(value: String, take on_change: fn(String) uses [Ui]) -> View uses [Alloc] { return ui.text("") }
     pub fn checkbox(checked: bool, take on_toggle: fn(bool) uses [Ui]) -> View uses [Alloc] { return ui.text("") }
 }
+
+// ---------------------------------------------------------------------------
+// 8. Structured Concurrency: TaskScope and task.scope
+// ---------------------------------------------------------------------------
+
+pub view struct TaskScope {}
+
+impl TaskScope {
+    pub fn spawn<T>(self, task: fn() -> T uses [Async]) {}
+    pub fn spawn_parallel<T>(self, task: fn() -> T) {}
+}
+
+mod task {
+    pub fn scope<T>(body: fn(TaskScope) -> T uses [Async]) -> T uses [Async] {
+        return task.scope(body)
+    }
+}
