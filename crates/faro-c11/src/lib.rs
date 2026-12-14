@@ -1,5 +1,8 @@
 //! Hosted Perceus C11 runtime and C11 backend foundation for Faro.
 
+pub mod mangle;
+pub mod types;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
