@@ -1037,8 +1037,12 @@ pub fn main() -> u64 {
     assert!(default_out.stdout.is_empty());
     let default_err = String::from_utf8(default_out.stderr).unwrap();
     assert!(
-        default_err.contains("error: runtime trap (ContractViolation):"),
+        default_err.contains("error: trap[ContractViolation]"),
         "{default_err}"
+    );
+    assert!(
+        default_err.contains("pub_contract.faro:"),
+        "expected source span in trap stderr: {default_err}"
     );
 
     let all_out = faro_bin()
@@ -1113,7 +1117,7 @@ fn run_reports_exit_1_on_missing_main_fail_outcome_and_check_errors() {
     assert!(no_main_out.stdout.is_empty());
     let no_main_err = String::from_utf8(no_main_out.stderr).unwrap();
     assert!(
-        no_main_err.contains("error: runtime trap (Custom):"),
+        no_main_err.contains("error: trap[Custom]:"),
         "{no_main_err}"
     );
     assert!(no_main_err.contains("main"), "{no_main_err}");
@@ -1156,6 +1160,15 @@ fn run_returns_exit_2_and_usage_on_bad_flags_or_missing_paths() {
         &["run", "--contracts"],
         &["run", "--contracts="],
         &["run", "--contracts=invalid", "unused.faro"],
+        &["run", "--contracts=all", "--contracts=none", "unused.faro"],
+        &[
+            "run",
+            "--contracts",
+            "all",
+            "--contracts",
+            "pub",
+            "unused.faro",
+        ],
         &["run", "/nonexistent/does_not_exist.faro"],
     ];
 
@@ -1276,6 +1289,11 @@ impl Db for FakeDb {
         tests[0].get("name").and_then(Json::as_str),
         Some("missing_user_maps_to_api_err")
     );
+    assert_eq!(
+        tests[0].get("module").and_then(Json::as_str),
+        Some(spec_test.to_str().unwrap())
+    );
+    assert!(tests[0].get("elapsed_ms").and_then(Json::as_i64).is_some());
     assert_eq!(tests[0].get("passed").and_then(Json::as_bool), Some(true));
     assert!(tests[0].get("error").is_none());
 }
@@ -1457,15 +1475,37 @@ fn test_command_reports_check_errors_and_bad_flags() {
         diags[0].get("code").and_then(Json::as_str),
         Some("E_CAP_MISSING")
     );
+    let patches = diags[0]
+        .get("verified_patches")
+        .and_then(Json::as_array)
+        .unwrap();
+    assert!(!patches.is_empty());
+    assert_eq!(
+        patches[0].get("verified").and_then(Json::as_bool),
+        Some(true)
+    );
 
     let bad_cases: &[&[&str]] = &[
         &["test"],
         &["test", "--bogus", "unused.faro"],
         &["test", "--filter"],
+        &["test", "--filter", ""],
         &["test", "--filter="],
+        &["test", "--filter", "a", "--filter", "b", "unused.faro"],
+        &["test", "--filter=a", "--filter=b", "unused.faro"],
         &["test", "--contracts"],
+        &["test", "--contracts", ""],
         &["test", "--contracts="],
         &["test", "--contracts=invalid", "unused.faro"],
+        &["test", "--contracts=all", "--contracts=none", "unused.faro"],
+        &[
+            "test",
+            "--contracts",
+            "all",
+            "--contracts",
+            "pub",
+            "unused.faro",
+        ],
         &["test", "/nonexistent/does_not_exist.faro"],
     ];
     for args in bad_cases {

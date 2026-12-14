@@ -83,6 +83,24 @@ fn parse_contract_mode(val: &str, cmd: &str) -> Result<ContractMode, ExitCode> {
     })
 }
 
+fn parse_contract_option(
+    args: &[String],
+    idx: &mut usize,
+    slot: &mut Option<ContractMode>,
+    cmd: &str,
+) -> Result<bool, ExitCode> {
+    let Some(val) = parse_value_option(args, idx, "--contracts", cmd)? else {
+        return Ok(false);
+    };
+    if slot.is_some() {
+        eprintln!("Duplicate `--contracts` option for `faro {cmd}`.");
+        print_usage_stderr();
+        return Err(ExitCode::from(2));
+    }
+    *slot = Some(parse_contract_mode(val, cmd)?);
+    Ok(true)
+}
+
 fn collect_and_check(inputs: &[String]) -> Result<CheckedWorkspace, ExitCode> {
     let source_files = match collect_workspace_sources(inputs) {
         Ok(files) => files,
@@ -295,19 +313,14 @@ fn run_audit(args: &[String]) -> ExitCode {
 }
 
 fn run_run(args: &[String]) -> ExitCode {
-    let mut contract_mode = ContractMode::All;
+    let mut contract_mode: Option<ContractMode> = None;
     let mut inputs: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if let Some(val) = match parse_value_option(args, &mut i, "--contracts", "run") {
-            Ok(v) => v,
+        match parse_contract_option(args, &mut i, &mut contract_mode, "run") {
+            Ok(true) => continue,
+            Ok(false) => {}
             Err(code) => return code,
-        } {
-            contract_mode = match parse_contract_mode(val, "run") {
-                Ok(mode) => mode,
-                Err(code) => return code,
-            };
-            continue;
         }
         let arg = &args[i];
         if arg.starts_with('-') {
@@ -318,6 +331,7 @@ fn run_run(args: &[String]) -> ExitCode {
         inputs.push(arg.clone());
         i += 1;
     }
+    let contract_mode = contract_mode.unwrap_or(ContractMode::All);
 
     if inputs.is_empty() {
         eprintln!("`faro run` requires at least one file or directory.");
@@ -361,7 +375,7 @@ fn run_run(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
         Err(trap) => {
-            eprintln!("error: runtime trap ({:?}): {}", trap.kind, trap.message);
+            eprintln!("error: {trap}");
             ExitCode::from(1)
         }
     }
@@ -417,7 +431,7 @@ fn format_test_suite_json(report: &TestSuiteReport) -> String {
 fn run_test(args: &[String]) -> ExitCode {
     let mut json_mode = false;
     let mut filter: Option<String> = None;
-    let mut contract_mode = ContractMode::All;
+    let mut contract_mode: Option<ContractMode> = None;
     let mut inputs: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -425,18 +439,18 @@ fn run_test(args: &[String]) -> ExitCode {
             Ok(v) => v,
             Err(code) => return code,
         } {
+            if filter.is_some() {
+                eprintln!("Duplicate `--filter` option for `faro test`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
             filter = Some(val.to_string());
             continue;
         }
-        if let Some(val) = match parse_value_option(args, &mut i, "--contracts", "test") {
-            Ok(v) => v,
+        match parse_contract_option(args, &mut i, &mut contract_mode, "test") {
+            Ok(true) => continue,
+            Ok(false) => {}
             Err(code) => return code,
-        } {
-            contract_mode = match parse_contract_mode(val, "test") {
-                Ok(mode) => mode,
-                Err(code) => return code,
-            };
-            continue;
         }
         let arg = &args[i];
         if arg == "--json" {
@@ -451,6 +465,7 @@ fn run_test(args: &[String]) -> ExitCode {
             i += 1;
         }
     }
+    let contract_mode = contract_mode.unwrap_or(ContractMode::All);
 
     if inputs.is_empty() {
         eprintln!("`faro test` requires at least one file or directory.");
@@ -459,13 +474,14 @@ fn run_test(args: &[String]) -> ExitCode {
     }
 
     let start = Instant::now();
-    let checked = match collect_and_check(&inputs) {
+    let mut checked = match collect_and_check(&inputs) {
         Ok(c) => c,
         Err(code) => return code,
     };
     if !checked.diagnostics.is_empty() {
-        let elapsed_ms = start.elapsed().as_millis() as u64;
         if json_mode {
+            faro_check::patches::verify_workspace_patches(&checked.files, &mut checked.diagnostics);
+            let elapsed_ms = start.elapsed().as_millis() as u64;
             println!(
                 "{}",
                 format_test_diagnostics_json(elapsed_ms, &checked.diagnostics)
