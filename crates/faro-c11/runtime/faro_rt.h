@@ -35,6 +35,7 @@ void faro_rc_inc(void *payload);
 void faro_rc_dec(void *payload);
 bool faro_rc_is_unique(const void *payload);
 void *faro_rc_reset_reuse(void *payload, size_t new_size, uint32_t tag, FaroDropFn drop_fn);
+/* Must be called while payload is still thread-confined before cross-thread handoff. */
 void faro_rc_mark_mt(void *payload);
 
 int64_t faro_rt_live_allocs(void);

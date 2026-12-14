@@ -132,11 +132,20 @@ int main(void) {
     assert(g_drop2_count == 1);
     assert(faro_rt_live_allocs() == 0);
 
-    /* NULL safety */
+    /* NULL safety & reset_reuse(NULL, 0, ...) */
     faro_rc_inc(NULL);
     faro_rc_dec(NULL);
     assert(!faro_rc_is_unique(NULL));
     faro_rc_mark_mt(NULL);
+
+    void *p_from_null = faro_rc_reset_reuse(NULL, 0, 99, test_drop);
+    assert(p_from_null != NULL);
+    assert(((uintptr_t)p_from_null % 16u) == 0u);
+    assert(faro_rt_live_allocs() == 1);
+    assert(faro_rc_is_unique(p_from_null));
+    faro_rc_dec(p_from_null);
+    assert(g_drop_count == 3);
+    assert(faro_rt_live_allocs() == 0);
 
     return 0;
 }
@@ -209,6 +218,15 @@ int main(void) {
     assert(faro_rt_live_allocs() == 4);
     faro_str_drop(joined_dup);
     assert(faro_rt_live_allocs() == 3);
+
+    /* Zero-initialized {NULL, 0, false} & faro_str_static(NULL, 0) */
+    FaroStr zero_init = { NULL, 0, false };
+    FaroStr null_empty = faro_str_static(NULL, 0);
+    assert(faro_str_eq(zero_init, s_empty));
+    assert(faro_str_eq(null_empty, s_empty));
+    FaroStr zero_slice = faro_str_slice(zero_init, 0, 0, __FILE__, (uint32_t)__LINE__);
+    assert(faro_str_is_empty(zero_slice));
+    faro_str_drop(zero_slice);
 
     /* from_i64 */
     FaroStr num0 = faro_str_from_i64(0);
@@ -342,6 +360,24 @@ int main(int argc, char **argv) {
     } else if (strcmp(mode, "str_slice_oob") == 0) {
         FaroStr s = faro_str_static("abc", 3);
         (void)faro_str_slice(s, 1, 4, "trap.faro", 60);
+    } else if (strcmp(mode, "str_concat_ovf_max") == 0) {
+        FaroStr a = { "", 0, false };
+        FaroStr b = { "", SIZE_MAX, false };
+        (void)faro_str_concat(a, b);
+    } else if (strcmp(mode, "str_concat_ovf_sum") == 0) {
+        FaroStr a = { "a", 1, false };
+        FaroStr b = { "", SIZE_MAX - 1u, false };
+        (void)faro_str_concat(a, b);
+    } else if (strcmp(mode, "str_static_null") == 0) {
+        (void)faro_str_static(NULL, 1);
+    } else if (strcmp(mode, "i8_rem_ovf") == 0) {
+        (void)faro_rem_i8(INT8_MIN, -1, "trap.faro", 70);
+    } else if (strcmp(mode, "i8_neg_ovf") == 0) {
+        (void)faro_neg_i8(INT8_MIN, "trap.faro", 71);
+    } else if (strcmp(mode, "i32_rem_ovf") == 0) {
+        (void)faro_rem_i32(INT32_MIN, -1, "trap.faro", 72);
+    } else if (strcmp(mode, "i32_neg_ovf") == 0) {
+        (void)faro_neg_i32(INT32_MIN, "trap.faro", 73);
     }
     return 1;
 }
@@ -370,6 +406,13 @@ int main(int argc, char **argv) {
         ("div_zero", "faro trap [div_by_zero]:", "at trap.faro:40"),
         ("slice_oob", "faro trap [bounds]:", "at trap.faro:50"),
         ("str_slice_oob", "faro trap [bounds]:", "at trap.faro:60"),
+        ("str_concat_ovf_max", "faro trap [overflow]:", "faro_rt.c:"),
+        ("str_concat_ovf_sum", "faro trap [overflow]:", "faro_rt.c:"),
+        ("str_static_null", "faro trap [null]:", "faro_rt.c:"),
+        ("i8_rem_ovf", "faro trap [overflow]:", "at trap.faro:70"),
+        ("i8_neg_ovf", "faro trap [overflow]:", "at trap.faro:71"),
+        ("i32_rem_ovf", "faro trap [overflow]:", "at trap.faro:72"),
+        ("i32_neg_ovf", "faro trap [overflow]:", "at trap.faro:73"),
     ];
 
     for (mode, expected_kind, expected_loc) in trap_cases {

@@ -88,7 +88,10 @@ pub fn compile_c11_exe(
         }
     }
 
-    let source_parent = c_source.parent().unwrap_or_else(|| Path::new("."));
+    let source_parent = c_source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let local_h = source_parent.join("faro_rt.h");
     let local_c = source_parent.join("faro_rt.c");
 

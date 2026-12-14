@@ -249,6 +249,9 @@ FARO_IMPL_UNSIGNED_ARITH(usize, size_t, SIZE_MAX, size_t)
 
 /* Strings */
 FaroStr faro_str_static(const char *lit, size_t len) {
+    if (lit == NULL && len > 0u) {
+        faro_trap("null", "null pointer with non-zero string length", __FILE__, (uint32_t)__LINE__);
+    }
     FaroStr s;
     s.data = lit ? lit : "";
     s.len = len;
@@ -296,7 +299,7 @@ bool faro_str_eq(FaroStr a, FaroStr b) {
 }
 
 FaroStr faro_str_concat(FaroStr a, FaroStr b) {
-    if (a.len > SIZE_MAX - b.len - 1u) {
+    if (b.len >= SIZE_MAX || a.len > SIZE_MAX - 1u - b.len) {
         faro_trap("overflow", "string concat length overflow", __FILE__, (uint32_t)__LINE__);
     }
     size_t total = a.len + b.len;
@@ -320,7 +323,8 @@ FaroStr faro_str_slice(FaroStr s, size_t start, size_t end, const char *file, ui
         faro_trap("bounds", "string slice out of bounds", file, offset);
     }
     size_t slice_len = end - start;
-    return faro_str_from_bytes(s.data + start, slice_len);
+    const char *src = slice_len == 0u ? "" : (s.data + start);
+    return faro_str_from_bytes(src, slice_len);
 }
 
 size_t faro_str_len(FaroStr s) {
