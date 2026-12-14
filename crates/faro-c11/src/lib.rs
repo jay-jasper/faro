@@ -1,6 +1,7 @@
 //! Hosted Perceus C11 runtime and C11 backend foundation for Faro.
 
 pub mod mangle;
+pub mod rc;
 pub mod types;
 
 use std::fs;

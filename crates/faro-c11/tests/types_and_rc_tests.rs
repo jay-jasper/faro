@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use faro_c11::rc::{analyze_program_rc, RcOp};
 use faro_c11::types::{CTypeRegistry, RcKind};
 use faro_c11::{compile_c11_exe, write_runtime_files, CcConfig};
 use faro_check::{check_workspace_detailed, SourceFile};
@@ -371,4 +372,189 @@ int main(void) {{
 
     let out = Command::new(&exe_path).output().expect("run driver");
     assert!(out.status.success());
+}
+
+#[test]
+fn pure_non_alloc_examples_have_zero_rc_ops() {
+    let ledger_mir = lower_faro(
+        "01_ledger_contract.faro",
+        include_str!("../../../spec/examples/valid/01_ledger_contract.faro"),
+    );
+    let ledger_reg = CTypeRegistry::from_program(&ledger_mir).expect("CTypeRegistry");
+    let ledger_plans = analyze_program_rc(&ledger_mir, &ledger_reg);
+    assert_eq!(ledger_plans.len(), ledger_mir.fns.len());
+    for func in &ledger_mir.fns {
+        let plan = &ledger_plans[&func.id];
+        assert!(
+            plan.managed_locals.is_empty(),
+            "01_ledger_contract fn `{}` unexpectedly had managed locals: {:?}",
+            func.name,
+            plan.managed_locals
+        );
+        assert!(plan.blocks.is_empty());
+        assert_eq!(plan.total_rc_ops, 0);
+    }
+
+    let find_mir = lower_faro(
+        "09_verify_find.faro",
+        include_str!("../../../spec/examples/valid/09_verify_find.faro"),
+    );
+    let find_reg = CTypeRegistry::from_program(&find_mir).expect("CTypeRegistry");
+    let find_plans = analyze_program_rc(&find_mir, &find_reg);
+    assert_eq!(find_plans.len(), find_mir.fns.len());
+    for func in &find_mir.fns {
+        let plan = &find_plans[&func.id];
+        // Any non-closure function (like the lowered closure body itself) has 0 managed locals;
+        // `find` / ensure helpers only create single-use `FaroClosure` temps passed to `forall`,
+        // which transfer ownership with 0 Dups and 0 Drops.
+        assert_eq!(
+            plan.total_rc_ops, 0,
+            "09_verify_find fn `{}` expected 0 RC ops, got {plan:#?}\nMIR:\n{func}",
+            func.name
+        );
+    }
+}
+
+#[test]
+fn perceus_rc_plans_for_real_faro_string_and_vec_functions() {
+    let src = r#"
+pub fn single_return(cond: bool) -> String uses [Alloc] {
+    let s: String = "hello"
+    if cond {
+        return s
+    }
+    return "fallback"
+}
+
+pub fn multi_use_pair() -> (String, String) uses [Alloc] {
+    let s: String = "shared"
+    return (s, s)
+}
+
+pub fn param_modes(take t: String, b: String, inout io: Vec<i64>) -> i64 uses [Alloc] {
+    return 42
+}
+
+pub fn vec_single_use(flag: bool) -> Vec<i64> uses [Alloc] {
+    let mut v: Vec<i64> = Vec.new()
+    if flag {
+        return v
+    }
+    return Vec.new()
+}
+"#;
+
+    let mir = lower_faro("rc_real.faro", src);
+    let reg = CTypeRegistry::from_program(&mir).expect("CTypeRegistry");
+    let plans = analyze_program_rc(&mir, &reg);
+
+    // 1. single_return: `s` is returned in then-branch (0 Dup, 0 Drop) and edge-dropped on else-branch.
+    let single_id = mir.pub_fn_by_name["single_return"];
+    let single_fn = &mir.fns[single_id.0];
+    let single_plan = &plans[&single_id];
+    let s_local = single_fn
+        .locals
+        .iter()
+        .find(|l| l.name.as_deref() == Some("s"))
+        .expect("s local")
+        .id;
+    assert!(single_plan.managed_locals.contains(&s_local));
+    assert!(
+        !single_plan.blocks.values().any(|b| b
+            .before_stmt
+            .values()
+            .flatten()
+            .any(|op| matches!(op, RcOp::Dup(_)))
+            || b.before_term.iter().any(|op| matches!(op, RcOp::Dup(_)))),
+        "single_return should emit 0 Dups, got: {single_plan:#?}"
+    );
+    let has_edge_drop_of_s = single_plan
+        .blocks
+        .values()
+        .any(|b| b.edge_drops.values().any(|ds| ds.contains(&s_local)));
+    assert!(
+        has_edge_drop_of_s,
+        "single_return should edge-drop `s` on the else branch, got: {single_plan:#?}\nMIR:\n{single_fn}"
+    );
+
+    // 2. multi_use_pair: `(s, s)` emits exactly 1 Dup(s) before first use and moves last use.
+    let pair_id = mir.pub_fn_by_name["multi_use_pair"];
+    let pair_fn = &mir.fns[pair_id.0];
+    let pair_plan = &plans[&pair_id];
+    let pair_s = pair_fn
+        .locals
+        .iter()
+        .find(|l| l.name.as_deref() == Some("s"))
+        .expect("s local")
+        .id;
+    let dup_s_count: usize = pair_plan
+        .blocks
+        .values()
+        .map(|b| {
+            b.before_stmt
+                .values()
+                .flatten()
+                .chain(b.before_term.iter())
+                .filter(|op| **op == RcOp::Dup(pair_s))
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        dup_s_count, 1,
+        "multi_use_pair should emit exactly 1 Dup(s), got: {pair_plan:#?}\nMIR:\n{pair_fn}"
+    );
+    let drop_count: usize = pair_plan
+        .blocks
+        .values()
+        .map(|b| {
+            b.before_stmt
+                .values()
+                .flatten()
+                .chain(b.after_stmt.values().flatten())
+                .chain(b.before_term.iter())
+                .filter(|op| matches!(op, RcOp::Drop(_)))
+                .count()
+                + b.edge_drops.values().map(Vec::len).sum::<usize>()
+        })
+        .sum();
+    assert_eq!(
+        drop_count, 0,
+        "multi_use_pair transfers tuple to return with 0 drops, got: {pair_plan:#?}\nMIR:\n{pair_fn}"
+    );
+
+    // 3. param_modes: `take t` is in managed_locals and dropped; `borrow b` and `inout io` are NOT.
+    let pm_id = mir.pub_fn_by_name["param_modes"];
+    let pm_fn = &mir.fns[pm_id.0];
+    let pm_plan = &plans[&pm_id];
+    let t_local = pm_fn.params[0].local;
+    let b_local = pm_fn.params[1].local;
+    let io_local = pm_fn.params[2].local;
+    assert!(pm_plan.managed_locals.contains(&t_local));
+    assert!(!pm_plan.managed_locals.contains(&b_local));
+    assert!(!pm_plan.managed_locals.contains(&io_local));
+    assert_eq!(pm_plan.total_rc_ops, 1);
+    assert_eq!(
+        pm_plan.blocks[&pm_fn.entry_block()].before_term,
+        vec![RcOp::Drop(t_local)]
+    );
+
+    // 4. vec_single_use: `v: Vec<i64>` is managed, 0 Dups, and edge-dropped on else branch.
+    let vec_id = mir.pub_fn_by_name["vec_single_use"];
+    let vec_fn = &mir.fns[vec_id.0];
+    let vec_plan = &plans[&vec_id];
+    let v_local = vec_fn
+        .locals
+        .iter()
+        .find(|l| l.name.as_deref() == Some("v"))
+        .expect("v local")
+        .id;
+    assert!(vec_plan.managed_locals.contains(&v_local));
+    let vec_has_edge_drop = vec_plan
+        .blocks
+        .values()
+        .any(|b| b.edge_drops.values().any(|ds| ds.contains(&v_local)));
+    assert!(
+        vec_has_edge_drop,
+        "vec_single_use should edge-drop `v` on the else branch, got: {vec_plan:#?}\nMIR:\n{vec_fn}"
+    );
 }
