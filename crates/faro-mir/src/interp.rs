@@ -7,7 +7,7 @@ use crate::value::{ContractMode, EvalOutcome, PlaceRef, RuntimeProj, Trap, TrapK
 use faro_diag::Span;
 use faro_syntax::ast::{BinaryOp, ParamMode, UnaryOp};
 use faro_types::ty::{PrimTy, Ty};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 /// Runtime configuration controlling contract checks, execution step budget, and root clock.
@@ -64,6 +64,11 @@ pub(crate) struct CapBinding {
     pub(crate) inout_place: Option<PlaceRef>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FnLoopInfo {
+    decreases_loop: BTreeMap<BlockId, BTreeSet<BlockId>>,
+}
+
 /// Step-budgeted MIR CFG interpreter.
 #[derive(Debug)]
 pub struct Interpreter {
@@ -74,7 +79,9 @@ pub struct Interpreter {
     pub(crate) cap_stack: Vec<CapBinding>,
     pub(crate) consts: BTreeMap<String, Value>,
     pub(crate) statics: BTreeMap<String, Value>,
+    pub(crate) atomics: Vec<Value>,
     pub(crate) snapshots: Vec<Value>,
+    pub(crate) loop_info_cache: BTreeMap<MirFnId, FnLoopInfo>,
     pub(crate) steps: usize,
     pub(crate) initialized: bool,
 }
@@ -90,7 +97,9 @@ impl Interpreter {
             cap_stack: Vec::new(),
             consts: BTreeMap::new(),
             statics: BTreeMap::new(),
+            atomics: Vec::new(),
             snapshots: Vec::new(),
+            loop_info_cache: BTreeMap::new(),
             steps: 0,
             initialized: false,
         }
@@ -102,6 +111,7 @@ impl Interpreter {
         self.cap_stack.clear();
         self.consts.clear();
         self.statics.clear();
+        self.atomics.clear();
         self.snapshots.clear();
         self.steps = 0;
         self.initialized = false;
@@ -350,15 +360,18 @@ impl Interpreter {
         }
 
         let param_vals = args.clone();
+        let entry_cap_depth = self.cap_stack.len();
 
         if self.should_check_requires(&func) {
             for req in &func.requires {
-                let (outcome, _) = self.call_fn_id_raw(
-                    req.eval_fn,
-                    param_vals.clone(),
-                    vec![None; param_vals.len()],
-                    BTreeMap::new(),
-                )?;
+                let (outcome, _) = self
+                    .call_fn_id_raw(
+                        req.eval_fn,
+                        param_vals.clone(),
+                        vec![None; param_vals.len()],
+                        BTreeMap::new(),
+                    )
+                    .map_err(|t| wrap_clause_trap(t, TrapKind::ContractViolation))?;
                 match outcome {
                     EvalOutcome::Return(Value::Bool(true)) => {}
                     EvalOutcome::Return(Value::Bool(false)) => {
@@ -389,12 +402,14 @@ impl Interpreter {
         let mut old_values = inherited_old;
         if self.should_check_all_contracts() {
             for cap in &func.old_captures {
-                let (outcome, _) = self.call_fn_id_raw(
-                    cap.eval_fn,
-                    param_vals.clone(),
-                    vec![None; param_vals.len()],
-                    BTreeMap::new(),
-                )?;
+                let (outcome, _) = self
+                    .call_fn_id_raw(
+                        cap.eval_fn,
+                        param_vals.clone(),
+                        vec![None; param_vals.len()],
+                        BTreeMap::new(),
+                    )
+                    .map_err(|t| wrap_clause_trap(t, TrapKind::ContractViolation))?;
                 let captured = match outcome {
                     EvalOutcome::Return(v) => v,
                     EvalOutcome::Fail(err) => {
@@ -408,6 +423,8 @@ impl Interpreter {
                 old_values.insert(cap.slot_name.clone(), captured);
             }
         }
+
+        self.ensure_loop_info(fn_id, &func);
 
         let mut locals = vec![Value::Unit; func.locals.len()];
         for (p, val) in func.params.iter().zip(args) {
@@ -439,7 +456,10 @@ impl Interpreter {
                 };
                 Ok((outcome, final_params))
             }
-            Err(trap) => Err(trap),
+            Err(trap) => {
+                self.cap_stack.truncate(entry_cap_depth);
+                Err(trap)
+            }
         }
     }
 
@@ -467,7 +487,7 @@ impl Interpreter {
             self.bump_step(&func.span)?;
             match &block.terminator {
                 Terminator::Goto(target) => {
-                    self.on_edge(frame_idx, cur_bb, *target);
+                    self.on_edge(frame_idx, func.id, *target);
                     cur_bb = *target;
                 }
                 Terminator::Branch {
@@ -487,7 +507,7 @@ impl Interpreter {
                         }
                     };
                     let target = if b { *then_bb } else { *else_bb };
-                    self.on_edge(frame_idx, cur_bb, target);
+                    self.on_edge(frame_idx, func.id, target);
                     cur_bb = target;
                 }
                 Terminator::Return(op) => {
@@ -496,7 +516,10 @@ impl Interpreter {
                         self.check_postconditions(frame_idx, func, &func.ensures, &ret_val)?;
                     }
                     self.perform_inout_writebacks(frame_idx, func, inout_targets)?;
-                    return Ok(EvalOutcome::Return(ret_val));
+                    let cur_frame_id = self.frames[frame_idx].frame_id;
+                    let rebased =
+                        rebase_return_place_refs(ret_val, cur_frame_id, func, inout_targets);
+                    return Ok(EvalOutcome::Return(rebased));
                 }
                 Terminator::Fail(op) => {
                     let err_val = self.eval_operand(frame_idx, op)?;
@@ -516,22 +539,10 @@ impl Interpreter {
                 } => {
                     let mut arg_vals = Vec::with_capacity(args.len());
                     let mut inout_refs = Vec::with_capacity(args.len());
-                    let is_atomic_mut = matches!(
-                        callee,
-                        MirCallee::Builtin { target, method }
-                        if target == "Atomic" && (method == "store" || method == "fetch_add")
-                    );
-                    for (idx, arg) in args.iter().enumerate() {
+                    for arg in args {
                         arg_vals.push(self.eval_operand(frame_idx, &arg.operand)?);
                         let iref = if let Some(ref p) = arg.inout_place {
                             Some(self.eval_place_to_ref(frame_idx, p, true)?)
-                        } else if is_atomic_mut && idx == 0 {
-                            match &arg.operand {
-                                Operand::Copy(p) | Operand::Move(p) => {
-                                    Some(self.eval_place_to_ref(frame_idx, p, true)?)
-                                }
-                                Operand::Const(_) => None,
-                            }
                         } else {
                             None
                         };
@@ -547,7 +558,8 @@ impl Interpreter {
                             self.invoke_closure(callee_val, arg_vals, inout_refs)?
                         }
                         MirCallee::CapOp { cap_name, op_name } => {
-                            let out = self.dispatch_cap_op(cap_name, op_name, arg_vals, span)?;
+                            let out = self
+                                .dispatch_cap_op(cap_name, op_name, arg_vals, inout_refs, span)?;
                             (out, Vec::new())
                         }
                         MirCallee::Builtin { target, method } => {
@@ -562,16 +574,24 @@ impl Interpreter {
                         EvalOutcome::Return(val) => {
                             let dst_ref = self.eval_place_to_ref(frame_idx, dst, true)?;
                             self.write_place_ref(&dst_ref, val)?;
-                            self.on_edge(frame_idx, cur_bb, *next_bb);
+                            self.on_edge(frame_idx, func.id, *next_bb);
                             cur_bb = *next_bb;
                         }
                         EvalOutcome::Fail(err) => {
                             if let Some(fail_bb) = unwind_fail_bb {
                                 let dst_ref = self.eval_place_to_ref(frame_idx, dst, true)?;
                                 self.write_place_ref(&dst_ref, err)?;
-                                self.on_edge(frame_idx, cur_bb, *fail_bb);
+                                self.on_edge(frame_idx, func.id, *fail_bb);
                                 cur_bb = *fail_bb;
                             } else {
+                                if self.should_check_all_contracts() && !func.onfails.is_empty() {
+                                    self.check_postconditions(
+                                        frame_idx,
+                                        func,
+                                        &func.onfails,
+                                        &err,
+                                    )?;
+                                }
                                 self.perform_inout_writebacks(frame_idx, func, inout_targets)?;
                                 return Ok(EvalOutcome::Fail(err));
                             }
@@ -600,12 +620,101 @@ impl Interpreter {
         }
     }
 
-    fn on_edge(&mut self, frame_idx: usize, from_bb: BlockId, to_bb: BlockId) {
-        if from_bb.0 < to_bb.0 {
-            self.frames[frame_idx]
-                .active_decreases
-                .retain(|(bb, _), _| bb.0 <= to_bb.0);
+    fn ensure_loop_info(&mut self, fn_id: MirFnId, func: &MirFn) {
+        if self.loop_info_cache.contains_key(&fn_id) {
+            return;
         }
+        let n = func.blocks.len();
+        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        let mut back_edges: Vec<(BlockId, BlockId)> = Vec::new();
+        for bb in &func.blocks {
+            let mut succs = Vec::new();
+            match &bb.terminator {
+                Terminator::Goto(t) => succs.push(*t),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    succs.push(*then_bb);
+                    succs.push(*else_bb);
+                }
+                Terminator::Call {
+                    next_bb,
+                    unwind_fail_bb,
+                    ..
+                } => {
+                    succs.push(*next_bb);
+                    if let Some(u) = unwind_fail_bb {
+                        succs.push(*u);
+                    }
+                }
+                Terminator::Return(_)
+                | Terminator::Fail(_)
+                | Terminator::Trap { .. }
+                | Terminator::Unreachable => {}
+            }
+            for succ in succs {
+                if succ.0 < n {
+                    preds[succ.0].push(bb.id);
+                }
+                if succ.0 <= bb.id.0 {
+                    back_edges.push((bb.id, succ));
+                }
+            }
+        }
+
+        let mut loops_by_hdr: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
+        for (tail, hdr) in back_edges {
+            let blocks = loops_by_hdr.entry(hdr).or_default();
+            blocks.insert(hdr);
+            let mut queue = VecDeque::new();
+            if tail != hdr && blocks.insert(tail) {
+                queue.push_back(tail);
+            }
+            while let Some(b) = queue.pop_front() {
+                for &p in &preds[b.0] {
+                    if blocks.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+
+        let mut decreases_loop = BTreeMap::new();
+        for bb in &func.blocks {
+            let has_decreases = bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::ContractCheck {
+                        kind: ContractKind::LoopDecreases,
+                        ..
+                    }
+                )
+            });
+            if has_decreases {
+                if let Some((_, best_blocks)) = loops_by_hdr
+                    .iter()
+                    .filter(|(_, blocks)| blocks.contains(&bb.id))
+                    .min_by_key(|(hdr, blocks)| (blocks.len(), std::cmp::Reverse(hdr.0)))
+                {
+                    decreases_loop.insert(bb.id, best_blocks.clone());
+                }
+            }
+        }
+        self.loop_info_cache
+            .insert(fn_id, FnLoopInfo { decreases_loop });
+    }
+
+    fn on_edge(&mut self, frame_idx: usize, fn_id: MirFnId, to_bb: BlockId) {
+        let Some(info) = self.loop_info_cache.get(&fn_id) else {
+            return;
+        };
+        self.frames[frame_idx]
+            .active_decreases
+            .retain(|(dec_bb, _), _| {
+                info.decreases_loop
+                    .get(dec_bb)
+                    .is_some_and(|blocks| blocks.contains(&to_bb))
+            });
     }
 
     fn check_postconditions(
@@ -623,12 +732,14 @@ impl Interpreter {
         args.push(extra_val.clone());
         let old_vals = self.frames[frame_idx].old_values.clone();
         for clause in clauses {
-            let (outcome, _) = self.call_fn_id_raw(
-                clause.eval_fn,
-                args.clone(),
-                vec![None; args.len()],
-                old_vals.clone(),
-            )?;
+            let (outcome, _) = self
+                .call_fn_id_raw(
+                    clause.eval_fn,
+                    args.clone(),
+                    vec![None; args.len()],
+                    old_vals.clone(),
+                )
+                .map_err(|t| wrap_clause_trap(t, TrapKind::ContractViolation))?;
             match outcome {
                 EvalOutcome::Return(Value::Bool(true)) => {}
                 EvalOutcome::Return(Value::Bool(false)) => {
@@ -804,12 +915,14 @@ impl Interpreter {
                         .map(|s| s.invariants.clone())
                         .unwrap_or_default();
                     for inv in invariants {
-                        let (outcome, _) = self.call_fn_id_raw(
-                            inv.eval_fn,
-                            vec![val.clone()],
-                            vec![None],
-                            BTreeMap::new(),
-                        )?;
+                        let (outcome, _) = self
+                            .call_fn_id_raw(
+                                inv.eval_fn,
+                                vec![val.clone()],
+                                vec![None],
+                                BTreeMap::new(),
+                            )
+                            .map_err(|t| wrap_clause_trap(t, TrapKind::InvariantViolation))?;
                         match outcome {
                             EvalOutcome::Return(Value::Bool(true)) => {}
                             EvalOutcome::Return(Value::Bool(false)) => {
@@ -899,6 +1012,19 @@ impl Interpreter {
                     self.discard_unique_value(f, span)?;
                 }
             }
+            Value::Map(entries) => {
+                for (k, v) in entries.into_iter().rev() {
+                    self.discard_unique_value(v, span)?;
+                    self.discard_unique_value(k, span)?;
+                }
+            }
+            Value::Store { slots, .. } => {
+                for slot in slots.into_iter().rev() {
+                    if let Some(v) = slot.value {
+                        self.discard_unique_value(v, span)?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -909,19 +1035,22 @@ impl Interpreter {
         cap_name: &str,
         op_name: &str,
         args: Vec<Value>,
+        inout_refs: Vec<Option<PlaceRef>>,
         span: &Span,
     ) -> Result<EvalOutcome, Trap> {
         if let Some(cap_idx) = self.cap_stack.iter().rposition(|b| b.cap_name == cap_name) {
             let bound_val = self.cap_stack[cap_idx].value.clone();
-            let impl_type = match &bound_val {
-                Value::Struct { type_name, .. } => type_name.clone(),
-                Value::Enum { enum_name, .. } => enum_name.clone(),
-                Value::Str(_) => "String".into(),
-                other => other.to_string(),
-            };
+            let impl_type = value_type_head_name(&bound_val);
             let op_fn_id = self
                 .program
                 .lookup_cap_op(cap_name, &impl_type, op_name)
+                .or_else(|| {
+                    if impl_type == "String" {
+                        self.program.lookup_cap_op(cap_name, "str", op_name)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or_else(|| {
                     Trap::with_span(
                         TrapKind::UnboundCapability,
@@ -940,13 +1069,15 @@ impl Interpreter {
             let self_is_inout = has_self && op_fn.params[0].mode == ParamMode::Inout;
 
             let mut full_args = Vec::with_capacity(args.len() + usize::from(has_self));
+            let mut full_inout = Vec::with_capacity(inout_refs.len() + usize::from(has_self));
             if has_self {
                 full_args.push(bound_val);
+                full_inout.push(None);
             }
             full_args.extend(args);
-            let inout_targets = vec![None; full_args.len()];
+            full_inout.extend(inout_refs);
             let (outcome, final_params) =
-                self.call_fn_id_raw(op_fn_id, full_args, inout_targets, BTreeMap::new())?;
+                self.call_fn_id_raw(op_fn_id, full_args, full_inout, BTreeMap::new())?;
             if self_is_inout {
                 if let Some(updated_self) = final_params.into_iter().next() {
                     self.cap_stack[cap_idx].value = updated_self;
@@ -1076,13 +1207,13 @@ impl Interpreter {
                 for op in ops {
                     vals.push(self.eval_operand(frame_idx, op)?);
                 }
-                Ok(Value::Array(vals))
+                Ok(wrap_array_for_ty(vals, dst_ty))
             }
             Rvalue::ArrayRepeat { elem, count } => {
                 let elem_val = self.eval_operand(frame_idx, elem)?;
                 let count_val = self.eval_operand(frame_idx, count)?;
                 let n = value_to_usize(&count_val, Some(span))?;
-                Ok(Value::Array(vec![elem_val; n]))
+                Ok(wrap_array_for_ty(vec![elem_val; n], dst_ty))
             }
             Rvalue::Struct { type_name, fields } => {
                 let mut map = BTreeMap::new();
@@ -1879,7 +2010,7 @@ impl Interpreter {
             BinaryOp::Eq | BinaryOp::Ne => {
                 let l = self.prepare_for_structural_eq(&lhs)?;
                 let r = self.prepare_for_structural_eq(&rhs)?;
-                let eq = l.structural_eq(&r).ok_or_else(|| {
+                let eq = interp_structural_eq(&l, &r).ok_or_else(|| {
                     Trap::with_span(
                         TrapKind::Custom,
                         format!("structural equality undefined for `{l}` and `{r}`"),
@@ -1897,6 +2028,320 @@ impl Interpreter {
                 Ok(Value::Range { start, end })
             }
         }
+    }
+}
+
+fn wrap_clause_trap(mut trap: Trap, target_kind: TrapKind) -> Trap {
+    if matches!(
+        trap.kind,
+        TrapKind::Overflow | TrapKind::DivByZero | TrapKind::ShiftOverflow | TrapKind::OutOfBounds
+    ) {
+        trap.kind = target_kind;
+    }
+    trap
+}
+
+fn wrap_array_for_ty(vals: Vec<Value>, dst_ty: Option<&Ty>) -> Value {
+    match dst_ty {
+        Some(Ty::Named { name, .. }) if name == "Vec" => Value::Vec(vals),
+        Some(Ty::Named { name, .. }) if name == "Slice" || name == "StaticSlice" => {
+            Value::slice_from_vec(vals)
+        }
+        Some(Ty::Named { name, .. }) if name == "MutSlice" => Value::Slice {
+            len: vals.len(),
+            elems: vals,
+            is_mut: true,
+            backing: None,
+            offset: 0,
+        },
+        _ => Value::Array(vals),
+    }
+}
+
+fn value_type_head_name(v: &Value) -> String {
+    match v {
+        Value::Unit => "()".into(),
+        Value::Bool(_) => "bool".into(),
+        Value::Char(_) => "char".into(),
+        Value::I8(_) => "i8".into(),
+        Value::I16(_) => "i16".into(),
+        Value::I32(_) => "i32".into(),
+        Value::I64(_) => "i64".into(),
+        Value::Isize(_) => "isize".into(),
+        Value::U8(_) => "u8".into(),
+        Value::U16(_) => "u16".into(),
+        Value::U32(_) => "u32".into(),
+        Value::U64(_) => "u64".into(),
+        Value::Usize(_) => "usize".into(),
+        Value::F32(_) => "f32".into(),
+        Value::F64(_) => "f64".into(),
+        Value::Str(_) => "String".into(),
+        Value::Tuple(_) => "Tuple".into(),
+        Value::Array(_) => "Array".into(),
+        Value::Struct { type_name, .. } => type_name.clone(),
+        Value::Enum { enum_name, .. } => enum_name.clone(),
+        Value::Option(_) => "Option".into(),
+        Value::Result(_) => "Result".into(),
+        Value::Vec(_) => "Vec".into(),
+        Value::Map(_) => "Map".into(),
+        Value::Slice { is_mut, .. } => {
+            if *is_mut {
+                "MutSlice".into()
+            } else {
+                "Slice".into()
+            }
+        }
+        Value::Shared(_) => "Shared".into(),
+        Value::Store { .. } => "Store".into(),
+        Value::Handle { .. } => "Handle".into(),
+        Value::Signal { .. } => "Signal".into(),
+        Value::View(_) => "View".into(),
+        Value::Atomic(_) => "Atomic".into(),
+        Value::Mmio { .. } => "Mmio".into(),
+        Value::Volatile { .. } => "Volatile".into(),
+        Value::Closure { .. } => "fn".into(),
+        Value::PlaceRef(p) => {
+            if p.is_mut {
+                "MutRef".into()
+            } else {
+                "Ref".into()
+            }
+        }
+        Value::Range { .. } => "Range".into(),
+    }
+}
+
+fn rebase_place_ref(
+    pref: PlaceRef,
+    cur_frame_id: usize,
+    func: &MirFn,
+    inout_targets: &[Option<PlaceRef>],
+) -> PlaceRef {
+    if pref.frame_id != cur_frame_id {
+        return pref;
+    }
+    for (param, target_opt) in func.params.iter().zip(inout_targets.iter()) {
+        if param.local == pref.local {
+            if let Some(caller_pref) = target_opt {
+                let mut projections = caller_pref.projections.clone();
+                projections.extend(pref.projections);
+                return PlaceRef {
+                    frame_id: caller_pref.frame_id,
+                    local: caller_pref.local,
+                    projections,
+                    is_mut: pref.is_mut && caller_pref.is_mut,
+                };
+            }
+        }
+    }
+    pref
+}
+
+fn rebase_return_place_refs(
+    val: Value,
+    cur_frame_id: usize,
+    func: &MirFn,
+    inout_targets: &[Option<PlaceRef>],
+) -> Value {
+    match val {
+        Value::PlaceRef(pref) => {
+            Value::PlaceRef(rebase_place_ref(pref, cur_frame_id, func, inout_targets))
+        }
+        Value::Slice {
+            elems,
+            is_mut,
+            backing,
+            offset,
+            len,
+        } => Value::Slice {
+            elems: elems
+                .into_iter()
+                .map(|e| rebase_return_place_refs(e, cur_frame_id, func, inout_targets))
+                .collect(),
+            is_mut,
+            backing: backing
+                .map(|b| Box::new(rebase_place_ref(*b, cur_frame_id, func, inout_targets))),
+            offset,
+            len,
+        },
+        Value::Option(Some(inner)) => Value::Option(Some(Box::new(rebase_return_place_refs(
+            *inner,
+            cur_frame_id,
+            func,
+            inout_targets,
+        )))),
+        Value::Result(Ok(inner)) => Value::Result(Ok(Box::new(rebase_return_place_refs(
+            *inner,
+            cur_frame_id,
+            func,
+            inout_targets,
+        )))),
+        Value::Result(Err(inner)) => Value::Result(Err(Box::new(rebase_return_place_refs(
+            *inner,
+            cur_frame_id,
+            func,
+            inout_targets,
+        )))),
+        Value::Tuple(vs) => Value::Tuple(
+            vs.into_iter()
+                .map(|v| rebase_return_place_refs(v, cur_frame_id, func, inout_targets))
+                .collect(),
+        ),
+        Value::Array(vs) => Value::Array(
+            vs.into_iter()
+                .map(|v| rebase_return_place_refs(v, cur_frame_id, func, inout_targets))
+                .collect(),
+        ),
+        Value::Vec(vs) => Value::Vec(
+            vs.into_iter()
+                .map(|v| rebase_return_place_refs(v, cur_frame_id, func, inout_targets))
+                .collect(),
+        ),
+        Value::Struct { type_name, fields } => Value::Struct {
+            type_name,
+            fields: fields
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        rebase_return_place_refs(v, cur_frame_id, func, inout_targets),
+                    )
+                })
+                .collect(),
+        },
+        Value::Enum {
+            enum_name,
+            variant,
+            fields,
+        } => Value::Enum {
+            enum_name,
+            variant,
+            fields: fields
+                .into_iter()
+                .map(|v| rebase_return_place_refs(v, cur_frame_id, func, inout_targets))
+                .collect(),
+        },
+        Value::Map(entries) => Value::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        rebase_return_place_refs(k, cur_frame_id, func, inout_targets),
+                        rebase_return_place_refs(v, cur_frame_id, func, inout_targets),
+                    )
+                })
+                .collect(),
+        ),
+        Value::Shared(inner) => Value::Shared(Box::new(rebase_return_place_refs(
+            *inner,
+            cur_frame_id,
+            func,
+            inout_targets,
+        ))),
+        other => other,
+    }
+}
+
+fn interp_eq_slice(a: &[Value], b: &[Value]) -> Option<bool> {
+    if a.len() != b.len() {
+        return Some(false);
+    }
+    for (va, vb) in a.iter().zip(b.iter()) {
+        if !interp_structural_eq(va, vb)? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn interp_structural_eq(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (
+            Value::Array(ea),
+            Value::Slice {
+                elems: eb,
+                is_mut: false,
+                backing: None,
+                ..
+            },
+        )
+        | (
+            Value::Slice {
+                elems: ea,
+                is_mut: false,
+                backing: None,
+                ..
+            },
+            Value::Array(eb),
+        ) => interp_eq_slice(ea, eb),
+        (Value::Tuple(ea), Value::Tuple(eb))
+        | (Value::Array(ea), Value::Array(eb))
+        | (Value::Vec(ea), Value::Vec(eb)) => interp_eq_slice(ea, eb),
+        (
+            Value::Slice {
+                elems: ea,
+                is_mut: false,
+                backing: None,
+                ..
+            },
+            Value::Slice {
+                elems: eb,
+                is_mut: false,
+                backing: None,
+                ..
+            },
+        ) => interp_eq_slice(ea, eb),
+        (
+            Value::Struct {
+                type_name: ta,
+                fields: fa,
+            },
+            Value::Struct {
+                type_name: tb,
+                fields: fb,
+            },
+        ) => {
+            if ta != tb || fa.len() != fb.len() {
+                return Some(false);
+            }
+            for (k, va) in fa {
+                let Some(vb) = fb.get(k) else {
+                    return Some(false);
+                };
+                if !interp_structural_eq(va, vb)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        (
+            Value::Enum {
+                enum_name: ea,
+                variant: va,
+                fields: fa,
+            },
+            Value::Enum {
+                enum_name: eb,
+                variant: vb,
+                fields: fb,
+            },
+        ) => {
+            if ea != eb || va != vb {
+                return Some(false);
+            }
+            interp_eq_slice(fa, fb)
+        }
+        (Value::Option(oa), Value::Option(ob)) => match (oa, ob) {
+            (None, None) => Some(true),
+            (Some(va), Some(vb)) => interp_structural_eq(va, vb),
+            _ => Some(false),
+        },
+        (Value::Result(ra), Value::Result(rb)) => match (ra, rb) {
+            (Ok(va), Ok(vb)) | (Err(va), Err(vb)) => interp_structural_eq(va, vb),
+            _ => Some(false),
+        },
+        (Value::Shared(sa), Value::Shared(sb)) => interp_structural_eq(sa, sb),
+        _ => a.structural_eq(b),
     }
 }
 
@@ -3176,5 +3621,302 @@ pub fn bad_decreases(n: i64) -> i64 {
             EvalOutcome::Return(Value::Tuple(vec![Value::U64(42), Value::Bool(true)]))
         );
         let _ = &mut g01_it;
+    }
+
+    #[test]
+    fn regression_array_literals_for_vec_slice_mut_slice_and_array_slice_eq() {
+        let valid_src = r#"
+pub struct Cell {
+    pub x: u8,
+}
+pub fn test_array_inits() -> (Vec<u32>, u8, bool, usize, Vec<i64>) uses [Alloc] {
+    let mut v: Vec<u32> = [1, 2]
+    v.push(3)
+    let sl: Slice<i64> = [1, 2, 3]
+    let eq_sl = [1, 2, 3] == sl
+    let mut ms: MutSlice<Cell> = [Cell(x: 10), Cell(x: 20)]
+    ms.at_mut(0).x = 77
+    let ms2: MutSlice<u8> = [7; 3]
+    let rep_vec: Vec<i64> = [9; 2]
+    return (v, ms.at(0).x, eq_sl, ms2.len(), rep_vec)
+}
+"#;
+        let mut it = interp(valid_src);
+        let res = it.call_fn_by_name("test_array_inits", vec![]).unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::Vec(vec![Value::U32(1), Value::U32(2), Value::U32(3)]),
+                Value::U8(77),
+                Value::Bool(true),
+                Value::Usize(3),
+                Value::Vec(vec![Value::I64(9), Value::I64(9)]),
+            ]))
+        );
+    }
+
+    #[test]
+    fn regression_multi_block_while_decreases_and_clause_trap_wrapping() {
+        let src = r#"
+pub fn multi_block_find(xs: Slice<u32>, key: u32) -> Option<usize> {
+    let mut i: usize = 0
+    while i < xs.len()
+        invariant i <= xs.len()
+        invariant forall(0..i, |j| xs[j] != key)
+        decreases xs.len() - i
+    {
+        if xs[i] == key {
+            return Some(i)
+        } else {
+            i = i + 1
+        }
+    }
+    return None
+}
+pub fn non_decreasing_multi_block(n: i64, flag: bool) -> i64 {
+    let mut i: i64 = 0
+    while i < n
+        decreases n - i
+    {
+        if flag {
+            let _ = 1
+        } else {
+            let _ = 2
+        }
+    }
+    return i
+}
+pub fn oob_in_require(xs: Slice<i64>) -> i64
+contract {
+    require xs[10] == 0
+} {
+    return 1
+}
+pub struct BadInv {
+    pub a: [i64; 1],
+    invariant a[5] == 0
+}
+pub fn mk_bad_inv() -> BadInv {
+    return BadInv(a: [1])
+}
+"#;
+        let mut it = interp(src);
+        let sl = Value::slice_from_vec(vec![Value::U32(4), Value::U32(8), Value::U32(12)]);
+        assert_eq!(
+            it.call_fn_by_name("multi_block_find", vec![sl, Value::U32(12)])
+                .unwrap(),
+            EvalOutcome::Return(Value::Option(Some(Box::new(Value::Usize(2)))))
+        );
+        assert_eq!(
+            it.call_fn_by_name(
+                "non_decreasing_multi_block",
+                vec![Value::I64(3), Value::Bool(true)],
+            )
+            .unwrap_err()
+            .kind,
+            TrapKind::ContractViolation
+        );
+        assert_eq!(
+            it.call_fn_by_name(
+                "oob_in_require",
+                vec![Value::slice_from_vec(vec![Value::I64(1)])]
+            )
+            .unwrap_err()
+            .kind,
+            TrapKind::ContractViolation
+        );
+        assert_eq!(
+            it.call_fn_by_name("mk_bad_inv", vec![]).unwrap_err().kind,
+            TrapKind::InvariantViolation
+        );
+    }
+
+    #[test]
+    fn regression_cap_op_inout_and_prim_impl_and_cap_stack_cleanup_on_trap() {
+        let src = r#"
+pub cap Accum {
+    fn step(self, inout acc: u64, mul: u64)
+    fn tag(self) -> u64
+}
+impl Accum for u64 {
+    fn step(self, inout acc: u64, mul: u64) {
+        acc = acc + self * mul
+    }
+    fn tag(self) -> u64 {
+        return self
+    }
+}
+pub fn run_prim_cap() -> (u64, u64) {
+    let mut total: u64 = 10
+    let base: u64 = 3
+    let mut tagged: u64 = 0
+    with { Accum: base } {
+        Accum.step(inout total, 4)
+        tagged = Accum.tag()
+    }
+    return (total, tagged)
+}
+pub fn trap_inside_with() {
+    let base: u64 = 5
+    with { Accum: base } {
+        assert(false)
+    }
+}
+"#;
+        let mut it = interp(src);
+        assert_eq!(
+            it.call_fn_by_name("run_prim_cap", vec![]).unwrap(),
+            EvalOutcome::Return(Value::Tuple(vec![Value::U64(22), Value::U64(3)]))
+        );
+        assert_eq!(
+            it.call_fn_by_name("trap_inside_with", vec![])
+                .unwrap_err()
+                .kind,
+            TrapKind::AssertionFailed
+        );
+        assert!(
+            it.cap_stack.is_empty(),
+            "cap_stack must be truncated on trap"
+        );
+    }
+
+    #[test]
+    fn regression_return_mut_ref_and_mut_slice_from_inout_param() {
+        let src = r#"
+pub struct Acc {
+    pub balance: u64,
+}
+pub struct Ledger {
+    pub items: Vec<Acc>,
+}
+impl Ledger {
+    pub fn first_mut(inout self) -> MutRef<Acc> {
+        return self.items.at_mut(0)
+    }
+    pub fn slice_mut(inout self) -> MutSlice<Acc> {
+        return self.items.as_mut_slice()
+    }
+}
+pub fn test_returned_mut_views() -> (u64, u64) uses [Alloc] {
+    let mut items: Vec<Acc> = Vec.new()
+    items.push(Acc(balance: 10))
+    items.push(Acc(balance: 20))
+    let mut led = Ledger(items: items)
+    let r = led.first_mut()
+    r.balance = 55
+    let mut ms = led.slice_mut()
+    ms.swap(0, 1)
+    return (led.items.at(0).balance, led.items.at(1).balance)
+}
+"#;
+        let mut it = interp(src);
+        let res = it
+            .call_fn_by_name("test_returned_mut_views", vec![])
+            .unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![Value::U64(20), Value::U64(55)]))
+        );
+    }
+
+    #[test]
+    fn regression_store_and_map_unique_auto_discard_on_fail() {
+        let src = r#"
+pub enum E { Boom }
+pub cap Log {
+    fn push(inout self, id: u64)
+}
+pub struct LogBuf {
+    pub items: Vec<u64>,
+}
+impl Log for LogBuf uses [Alloc] {
+    fn push(inout self, id: u64) {
+        self.items.push(id)
+    }
+}
+pub unique struct UniqueRes {
+    pub id: u64,
+}
+impl UniqueRes {
+    pub fn discard(take self) uses [Log] {
+        Log.push(self.id)
+    }
+}
+fn fail_now() -> () ! E {
+    fail E.Boom
+}
+pub fn helper_store_and_map() -> (Store<UniqueRes>, Map<u64, UniqueRes>) ! E uses [Alloc, Log] {
+    let mut st: Store<UniqueRes> = Store.new()
+    let _h1 = st.insert(UniqueRes(id: 1))
+    let _h2 = st.insert(UniqueRes(id: 2))
+    let mut mp: Map<u64, UniqueRes> = Map.new()
+    let prev = mp.insert(10, UniqueRes(id: 3))
+    match prev {
+        Some(old) => old.discard(),
+        None => {},
+    }
+    fail_now()?
+    return (st, mp)
+}
+pub fn run_store_map_with_log(inout log: LogBuf) -> Option<(Store<UniqueRes>, Map<u64, UniqueRes>)> uses [Alloc] {
+    with { Log: inout log } {
+        return match helper_store_and_map() {
+            Ok(pair) => Some(pair),
+            Err(_) => None,
+        }
+    }
+}
+pub fn run_store_map_discard() -> (Vec<u64>, Option<(Store<UniqueRes>, Map<u64, UniqueRes>)>) uses [Alloc] {
+    let mut log = LogBuf(items: Vec.new())
+    let opt = run_store_map_with_log(inout log)
+    return (log.items, opt)
+}
+"#;
+        let mut it = interp(src);
+        let res = it.call_fn_by_name("run_store_map_discard", vec![]).unwrap();
+        assert_eq!(
+            res,
+            EvalOutcome::Return(Value::Tuple(vec![
+                Value::Vec(vec![Value::U64(3), Value::U64(2), Value::U64(1)]),
+                Value::Option(None),
+            ]))
+        );
+    }
+
+    #[test]
+    fn regression_static_and_borrowed_atomic_persists_across_calls() {
+        let src = r#"
+static TICKS: Atomic<u64> = Atomic.new(0)
+
+pub fn tick_twice() -> u64 uses [Global] {
+    let a = TICKS.fetch_add(1, Ordering.Relaxed)
+    let b = TICKS.fetch_add(2, Ordering.Relaxed)
+    return a + b + TICKS.load(Ordering.Relaxed)
+}
+pub fn read_ticks() -> u64 uses [Global] {
+    return TICKS.load(Ordering.Relaxed)
+}
+fn set_to_five(a: Atomic<u64>) {
+    a.store(5, Ordering.SeqCst)
+}
+pub fn test_borrowed_atomic() -> u64 {
+    let a: Atomic<u64> = Atomic.new(1)
+    set_to_five(a)
+    return a.load(Ordering.SeqCst)
+}
+"#;
+        let mut it = interp(src);
+        assert_eq!(
+            it.call_fn_by_name("tick_twice", vec![]).unwrap(),
+            EvalOutcome::Return(Value::U64(4))
+        );
+        assert_eq!(
+            it.call_fn_by_name("read_ticks", vec![]).unwrap(),
+            EvalOutcome::Return(Value::U64(3))
+        );
+        assert_eq!(
+            it.call_fn_by_name("test_borrowed_atomic", vec![]).unwrap(),
+            EvalOutcome::Return(Value::U64(5))
+        );
     }
 }

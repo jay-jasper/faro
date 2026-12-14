@@ -119,7 +119,7 @@ pub enum Value {
         type_name: String,
     },
     View(ViewNode),
-    Atomic(Box<Value>),
+    Atomic(usize),
     Mmio {
         type_name: String,
         base_addr: usize,
@@ -625,7 +625,7 @@ impl fmt::Display for Value {
                 type_name,
             } => write!(f, "Signal<{type_name}>({id}@{generation})"),
             Value::View(node) => write!(f, "{node}"),
-            Value::Atomic(v) => write!(f, "Atomic({v})"),
+            Value::Atomic(cell_id) => write!(f, "Atomic(#{cell_id})"),
             Value::Mmio {
                 type_name,
                 base_addr,

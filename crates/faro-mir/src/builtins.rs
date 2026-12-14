@@ -24,7 +24,7 @@ pub fn eval_builtin(
         "Map" => eval_map_builtin(interp, method, args, inout_places, span),
         "Shared" => eval_shared_builtin(interp, method, args, span),
         "Store" => eval_store_builtin(interp, method, args, inout_places, span),
-        "Atomic" => eval_atomic_builtin(interp, method, args, inout_places, span),
+        "Atomic" => eval_atomic_builtin(interp, method, args, span),
         "ui" => eval_ui_builtin(method, args, span),
         "Volatile" => interp.eval_volatile_op(method, args, span),
         "extern" => interp.eval_extern_fn(method, args, span),
@@ -571,7 +571,7 @@ fn eval_slice_builtin(
             )?;
             let Value::Slice {
                 is_mut: true,
-                backing: Some(backing_pref),
+                backing,
                 offset,
                 len,
                 ..
@@ -579,7 +579,7 @@ fn eval_slice_builtin(
             else {
                 return Err(Trap::with_span(
                     TrapKind::Custom,
-                    "MutSlice.at_mut requires mutable backed slice",
+                    "MutSlice.at_mut requires mutable slice",
                     span.clone(),
                 ));
             };
@@ -590,11 +590,15 @@ fn eval_slice_builtin(
                     span.clone(),
                 ));
             }
-            let mut projs = backing_pref.projections.clone();
+            let base_pref = match backing {
+                Some(backing_pref) => (**backing_pref).clone(),
+                None => expect_inout_place(&inout_places, 0, "MutSlice.at_mut", span)?.clone(),
+            };
+            let mut projs = base_pref.projections;
             projs.push(RuntimeProj::Index(*offset + idx));
             Ok(EvalOutcome::Return(Value::PlaceRef(PlaceRef {
-                frame_id: backing_pref.frame_id,
-                local: backing_pref.local,
+                frame_id: base_pref.frame_id,
+                local: base_pref.local,
                 projections: projs,
                 is_mut: true,
             })))
@@ -1434,7 +1438,6 @@ fn eval_atomic_builtin(
     interp: &mut Interpreter,
     method: &str,
     mut args: Vec<Value>,
-    inout_places: Vec<Option<PlaceRef>>,
     span: &Span,
 ) -> Result<EvalOutcome, Trap> {
     match method {
@@ -1442,10 +1445,21 @@ fn eval_atomic_builtin(
             let v = args.pop().ok_or_else(|| {
                 Trap::with_span(TrapKind::Custom, "Atomic.new missing value", span.clone())
             })?;
-            Ok(EvalOutcome::Return(Value::Atomic(Box::new(v))))
+            let cell_id = interp.atomics.len();
+            interp.atomics.push(v);
+            Ok(EvalOutcome::Return(Value::Atomic(cell_id)))
         }
-        "load" => match args.into_iter().next() {
-            Some(Value::Atomic(inner)) => Ok(EvalOutcome::Return(*inner)),
+        "load" => match args.first() {
+            Some(Value::Atomic(cell_id)) => {
+                let v = interp.atomics.get(*cell_id).cloned().ok_or_else(|| {
+                    Trap::with_span(
+                        TrapKind::Custom,
+                        format!("invalid Atomic cell #{cell_id}"),
+                        span.clone(),
+                    )
+                })?;
+                Ok(EvalOutcome::Return(v))
+            }
             other => Err(Trap::with_span(
                 TrapKind::Custom,
                 format!("Atomic.load expected Atomic, got {other:?}"),
@@ -1456,19 +1470,21 @@ fn eval_atomic_builtin(
             let new_val = args.get(1).cloned().ok_or_else(|| {
                 Trap::with_span(TrapKind::Custom, "Atomic.store missing value", span.clone())
             })?;
-            if let Some(Some(pref)) = inout_places.first() {
-                interp.mutate_place_ref(pref, |v| match v {
-                    Value::Atomic(inner) => {
-                        **inner = new_val;
-                        Ok(())
-                    }
-                    other => Err(Trap::with_span(
-                        TrapKind::Custom,
-                        format!("Atomic.store expected Atomic, got `{other}`"),
-                        span.clone(),
-                    )),
-                })?;
-            }
+            let Some(Value::Atomic(cell_id)) = args.first() else {
+                return Err(Trap::with_span(
+                    TrapKind::Custom,
+                    "Atomic.store expected Atomic",
+                    span.clone(),
+                ));
+            };
+            let slot = interp.atomics.get_mut(*cell_id).ok_or_else(|| {
+                Trap::with_span(
+                    TrapKind::Custom,
+                    format!("invalid Atomic cell #{cell_id}"),
+                    span.clone(),
+                )
+            })?;
+            *slot = new_val;
             Ok(EvalOutcome::Return(Value::Unit))
         }
         "fetch_add" => {
@@ -1479,30 +1495,23 @@ fn eval_atomic_builtin(
                     span.clone(),
                 )
             })?;
-            if let Some(Some(pref)) = inout_places.first() {
-                let prev = interp.mutate_place_ref(pref, |v| match v {
-                    Value::Atomic(inner) => {
-                        let old = (**inner).clone();
-                        let next = eval_checked_add(&old, &delta, span)?;
-                        **inner = next;
-                        Ok(old)
-                    }
-                    other => Err(Trap::with_span(
-                        TrapKind::Custom,
-                        format!("Atomic.fetch_add expected Atomic, got `{other}`"),
-                        span.clone(),
-                    )),
-                })?;
-                Ok(EvalOutcome::Return(prev))
-            } else if let Some(Value::Atomic(inner)) = args.first() {
-                Ok(EvalOutcome::Return((**inner).clone()))
-            } else {
-                Err(Trap::with_span(
+            let Some(Value::Atomic(cell_id)) = args.first() else {
+                return Err(Trap::with_span(
                     TrapKind::Custom,
                     "Atomic.fetch_add expected Atomic",
                     span.clone(),
-                ))
-            }
+                ));
+            };
+            let old = interp.atomics.get(*cell_id).cloned().ok_or_else(|| {
+                Trap::with_span(
+                    TrapKind::Custom,
+                    format!("invalid Atomic cell #{cell_id}"),
+                    span.clone(),
+                )
+            })?;
+            let next = eval_checked_add(&old, &delta, span)?;
+            interp.atomics[*cell_id] = next;
+            Ok(EvalOutcome::Return(old))
         }
         _ => Err(Trap::with_span(
             TrapKind::Custom,
