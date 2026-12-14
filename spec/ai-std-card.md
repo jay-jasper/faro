@@ -27,3 +27,6 @@ Built-in types, capabilities, and methods in Phase 0a (`spec/std/phase0a_prelude
 - `Atomic<T>`: `Atomic.new(v), .load(Ordering), .store(v, Ordering), .fetch_add(delta, Ordering) -> T`
 - `Hardware.map(addr: usize) -> Mmio<T>, Hardware.asm(instr: static str)` (both require `unsafe` + `uses [Hardware]`)
 - `Volatile<T>`: `.read() -> T uses [Hardware], .write(v) uses [Hardware]`
+
+## Async
+- `task.scope<T>(fn(TaskScope) -> T uses [Async]) -> T uses [Async]`; `TaskScope`: `.spawn<T>(fn() -> T uses [Async]), .spawn_parallel<T>(fn() -> T)`

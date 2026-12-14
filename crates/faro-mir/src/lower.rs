@@ -2970,7 +2970,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         return Ok((mir_callee, mir_args, wbs));
                     }
 
-                    // Fallback for `task.scope(...)` if not yet in prelude symbols
+                    // Fallback for `task.scope(...)` in prelude-less unit tests (prelude defines `mod task { pub fn scope(...) }`)
                     if head == "task" && field == "scope" {
                         let (mir_args, wbs) = self.lower_raw_args(args)?;
                         return Ok((

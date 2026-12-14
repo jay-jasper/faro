@@ -92,7 +92,7 @@ impl Lexer {
 - `pub fn` without `uses` is **pure** (no external effects).
 - Capability polymorphism: `pub fn map<T, U, cap C>(xs: Slice<T>, f: fn(T) -> U uses [C]) -> Vec<U> uses [Alloc, C]`.
 - Capability alias: `pub cap Backend = [Alloc, Async, Db]`.
-- Entry roots: `main` gets `[Alloc, Async, Clock, Fs, Net, Global, RawMem, Ffi]`; `@test` gets `[Alloc, Async, Global]` (bind fakes with `with`); bare-metal `@export`/`@interrupt`/`@panic_handler` get `[Hardware, Global, RawMem, Ffi]`.
+- Entry roots: `main` gets `[Alloc, Async, Clock, Fs, Net, Ui, Global, RawMem, Ffi]`; `@test` gets `[Alloc, Async, Global, Hardware, Ui]` (simulated `Hardware`/`Ui` test roots; bind other fakes with `with`); bare-metal `@export`/`@interrupt`/`@panic_handler` get `[Hardware, Global, RawMem, Ffi]`.
 
 ## 7. Errors, Contracts & Async
 

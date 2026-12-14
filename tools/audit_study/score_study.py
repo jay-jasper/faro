@@ -389,7 +389,11 @@ def _score_four_questions(
     # Q2: external_caps + with_bindings
     gt_caps = set(ground_truth.get("external_caps", []))
     raw_caps = response.get("external_caps")
-    ans_caps = set(raw_caps) if isinstance(raw_caps, list) else None
+    ans_caps = (
+        set(raw_caps)
+        if isinstance(raw_caps, list) and all(isinstance(x, str) for x in raw_caps)
+        else None
+    )
     gt_with = {_normalize_binding_str(x) for x in ground_truth.get("with_bindings", [])}
     if "with_bindings" in response:
         raw_with = response.get("with_bindings")
@@ -405,7 +409,11 @@ def _score_four_questions(
     # Q3: error_variants
     gt_errs = set(ground_truth.get("error_variants", []))
     raw_errs = response.get("error_variants")
-    ans_errs = set(raw_errs) if isinstance(raw_errs, list) else None
+    ans_errs = (
+        set(raw_errs)
+        if isinstance(raw_errs, list) and all(isinstance(x, str) for x in raw_errs)
+        else None
+    )
     q3_ok = ans_errs is not None and ans_errs == gt_errs
 
     # Q4: has_unsafe
@@ -660,30 +668,54 @@ def score_study(submissions: list[dict[str, Any]], defects_spec: dict[str, Any])
     ctrl_det = control_summary["mean_defect_detection_rate"]
     faro_4q = faro_summary["four_question_accuracy"]
 
-    detection_passed = (
-        faro_det is not None
-        and ctrl_det is not None
-        and faro_det + 1e-12 >= ctrl_det
+    detection_passed: bool | None = (
+        (faro_det + 1e-12 >= ctrl_det)
+        if faro_det is not None and ctrl_det is not None
+        else None
     )
-    time_passed = time_ratio is not None and time_ratio <= max_time_ratio + 1e-12
-    four_q_passed = faro_4q is not None and faro_4q + 1e-12 >= min_4q_acc
+    time_passed: bool | None = (
+        (time_ratio <= max_time_ratio + 1e-12)
+        if time_ratio is not None
+        else None
+    )
+    four_q_passed: bool | None = (
+        (faro_4q + 1e-12 >= min_4q_acc)
+        if faro_4q is not None
+        else None
+    )
 
     if not complete:
         verdict = "INCOMPLETE"
     else:
-        if not detection_passed:
+        missing_metrics = False
+        if detection_passed is None:
+            missing_metrics = True
+            reasons.append("Missing defect detection measurements for faro_audit or control")
+        elif not detection_passed:
             reasons.append(
                 f"faro_audit detection rate ({faro_det}) < control detection rate ({ctrl_det})"
             )
-        if not time_passed:
+        if time_passed is None:
+            missing_metrics = True
+            reasons.append("Missing review_seconds timing measurements for time_ratio_vs_control")
+        elif not time_passed:
             reasons.append(
                 f"time_ratio_vs_control ({time_ratio}) exceeds max {max_time_ratio:.2f}"
             )
-        if not four_q_passed:
+        if four_q_passed is None:
+            missing_metrics = True
+            reasons.append("Missing four_questions responses for faro_audit")
+        elif not four_q_passed:
             reasons.append(
                 f"four_question_accuracy ({faro_4q}) is below min {min_4q_acc:.2f}"
             )
-        verdict = "PASS" if not reasons else "FAIL"
+
+        if missing_metrics:
+            verdict = "INCOMPLETE"
+        elif reasons:
+            verdict = "FAIL"
+        else:
+            verdict = "PASS"
 
     return {
         "version": defects_spec.get("version", "audit-study-v1"),

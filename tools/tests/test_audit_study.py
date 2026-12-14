@@ -342,12 +342,53 @@ class TestAuditStudyKit(unittest.TestCase):
                     "error_variants": 123,
                     "has_unsafe": True,
                 },
-            }
+            },
+            {
+                "reviewer_id": "faro_2",
+                "group": "faro_audit",
+                "module_id": uart_mod["id"],
+                "detected_defects": [],
+                "review_seconds": 30.0,
+                "four_questions": {
+                    "alloc": True,
+                    "suspends": False,
+                    "external_caps": [["Alloc"], {"cap": "Hardware"}],
+                    "with_bindings": None,
+                    "error_variants": [{"err": "Bad"}],
+                    "has_unsafe": True,
+                },
+            },
         ]
         report = score_study(subs, spec)
-        # Q1 (alloc+suspends) and Q4 (has_unsafe) pass; Q2 and Q3 fail without crashing
-        self.assertEqual(report["faro_audit"]["four_question_correct"], 2)
-        self.assertEqual(report["faro_audit"]["four_question_total"], 4)
+        # Q1 (alloc+suspends) and Q4 (has_unsafe) pass per reviewer (2+2=4); Q2 and Q3 fail without crashing
+        self.assertEqual(report["faro_audit"]["four_question_correct"], 4)
+        self.assertEqual(report["faro_audit"]["four_question_total"], 8)
+
+    def test_complete_study_missing_timing_or_4q_is_incomplete(self) -> None:
+        spec = _load_defects()
+        subs_no_timing = _build_complete_submissions(spec)
+        for sub in subs_no_timing:
+            sub["review_seconds"] = None
+        rep_no_timing = score_study(subs_no_timing, spec)
+        self.assertEqual(rep_no_timing["verdict"], "INCOMPLETE")
+        self.assertIsNone(rep_no_timing["time_ratio_vs_control"])
+        self.assertIsNone(rep_no_timing["gates"]["time_ratio_vs_control"]["passed"])
+        self.assertTrue(
+            any("review_seconds" in r for r in rep_no_timing["reasons"]),
+            rep_no_timing["reasons"],
+        )
+
+        subs_no_4q = _build_complete_submissions(spec)
+        for sub in subs_no_4q:
+            sub.pop("four_questions", None)
+        rep_no_4q = score_study(subs_no_4q, spec)
+        self.assertEqual(rep_no_4q["verdict"], "INCOMPLETE")
+        self.assertIsNone(rep_no_4q["faro_audit"]["four_question_accuracy"])
+        self.assertIsNone(rep_no_4q["gates"]["four_question_accuracy"]["passed"])
+        self.assertTrue(
+            any("four_questions" in r for r in rep_no_4q["reasons"]),
+            rep_no_4q["reasons"],
+        )
 
     def test_ensure_faro_binary_strips_rustflags_on_build(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

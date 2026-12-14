@@ -120,6 +120,15 @@ pub fn run_property_tests(
     fn_id: MirFnId,
     config: &VerifyConfig,
 ) -> (PropertyTestResult, Vec<Vec<Value>>) {
+    let (res, witnesses, _) = run_property_tests_detailed(program, fn_id, config);
+    (res, witnesses)
+}
+
+pub(crate) fn run_property_tests_detailed(
+    program: &MirProgram,
+    fn_id: MirFnId,
+    config: &VerifyConfig,
+) -> (PropertyTestResult, Vec<Vec<Value>>, bool) {
     let start = Instant::now();
     let Some(func) = program.get_fn(fn_id) else {
         return (
@@ -137,6 +146,7 @@ pub fn run_property_tests(
                 elapsed_ms: start.elapsed().as_millis() as u64,
             },
             Vec::new(),
+            false,
         );
     };
 
@@ -164,6 +174,7 @@ pub fn run_property_tests(
                 elapsed_ms: start.elapsed().as_millis() as u64,
             },
             Vec::new(),
+            false,
         );
     }
 
@@ -226,6 +237,7 @@ pub fn run_property_tests(
                 continue;
             }
             Err(trap) => {
+                let is_unbound = trap.kind == TrapKind::UnboundCapability;
                 return (
                     PropertyTestResult {
                         fn_name,
@@ -241,6 +253,7 @@ pub fn run_property_tests(
                         elapsed_ms: start.elapsed().as_millis() as u64,
                     },
                     witnesses,
+                    is_unbound,
                 );
             }
         }
@@ -273,6 +286,7 @@ pub fn run_property_tests(
                         elapsed_ms: start.elapsed().as_millis() as u64,
                     },
                     witnesses,
+                    true,
                 );
             }
             Err(trap) => {
@@ -296,6 +310,7 @@ pub fn run_property_tests(
                         elapsed_ms: start.elapsed().as_millis() as u64,
                     },
                     witnesses,
+                    false,
                 );
             }
         }
@@ -322,6 +337,7 @@ pub fn run_property_tests(
             elapsed_ms: start.elapsed().as_millis() as u64,
         },
         witnesses,
+        false,
     )
 }
 
@@ -506,6 +522,12 @@ pub fn fetch(k: u32) -> u32 uses [Db] {
         assert_eq!(res.cases_run, 0);
         assert!(witnesses.is_empty());
         assert_eq!(res.counterexample, None);
+
+        let (det_res, det_witnesses, hit_unbound_cap) =
+            run_property_tests_detailed(&prog, fn_id, &VerifyConfig::default());
+        assert!(hit_unbound_cap);
+        assert_eq!(det_res.skipped_reason, res.skipped_reason);
+        assert!(det_witnesses.is_empty());
     }
 
     #[test]

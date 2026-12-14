@@ -236,14 +236,23 @@ def verify_suite(
 
     assert report is not None
     problems = manifest["problems"]
+    cat_counts = Counter(p.get("category") for p in problems if isinstance(p, dict))
+    cat_order = list(EXPECTED_CATEGORY_COUNTS) + [
+        c for c in sorted(cat_counts) if c is not None and c not in EXPECTED_CATEGORY_COUNTS
+    ]
+    cat_summary = ", ".join(f"{cat_counts.get(cat, 0)} {cat}" for cat in cat_order)
     holdout_count = sum(1 for p in problems if p.get("third_party_holdout"))
     kill_str = f"{mean_core_kill:.1f}%" if mean_core_kill is not None else "n/a"
+    faro_stats = report["by_lang"]["faro"]
+    mean_rr = faro_stats["mean_repair_rounds_passed"]
+    rr_str = f"{mean_rr:.2f}" if mean_rr is not None else "n/a"
     summary = (
         "Phase 0b suite verification PASSED: "
-        f"{len(problems)} problems (7 bare_metal, 8 algorithms, 8 services, 7 ui), "
+        f"{len(problems)} problems ({cat_summary}), "
         f"holdout={holdout_count}/{len(problems)} ({holdout_count / len(problems):.1%}), "
         f"{len(problems)} Faro refs ok (core_contract mean kill_rate={kill_str}), "
-        f"dry-run verdict={report['verdict']} (pass@1=100.0%, pass@3=100.0%, repair_rounds=0.00)."
+        f"dry-run verdict={report['verdict']} "
+        f"(pass@1={faro_stats['pass_at_1']:.1%}, pass@3={faro_stats['pass_at_3']:.1%}, repair_rounds={rr_str})."
     )
     return True, [], summary
 

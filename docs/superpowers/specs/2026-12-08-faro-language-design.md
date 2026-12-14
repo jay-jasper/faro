@@ -491,7 +491,7 @@ with { Db: pg_pool } {
 | 入口 | 根能力 |
 | :--- | :--- |
 | 托管 `pub fn main()` | `Alloc`、`Async`、`Clock`、`Fs`、`Net`、`Global`、`RawMem`、`Ffi`（GUI 应用另有 `Ui`） |
-| `@test` 函数 | `Alloc`、`Async`、`Global`（其余能力必须用 `with` 绑定替身，测试天然隔离） |
+| `@test` 函数 | `Alloc`、`Async`、`Global`、`Hardware`、`Ui`（内置模拟 `Hardware`/`Ui` 测试根能力；其余能力必须用 `with` 绑定替身，测试天然隔离） |
 | 裸机 `@export` 入口、`@interrupt`、`@panic_handler` | `Hardware`、`Global`、`RawMem`、`Ffi`（`Alloc` 须由内核用 `with` 绑定） |
 
 ### 5.5 能力多态与能力集别名

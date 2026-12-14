@@ -202,6 +202,20 @@ def compute_phase0b_gate_report(trials: list[dict], manifest: dict) -> dict[str,
                 ],
                 max_rounds,
             ),
+            **(
+                {
+                    "zig": _summarize_trials(
+                        [
+                            t
+                            for t in zig_trials
+                            if (_is_holdout(t, holdout_ids) if bucket == "holdout" else not _is_holdout(t, holdout_ids))
+                        ],
+                        max_rounds,
+                    )
+                }
+                if zig_trials
+                else {}
+            ),
         }
         for bucket in ("holdout", "non_holdout")
     }
@@ -213,6 +227,15 @@ def compute_phase0b_gate_report(trials: list[dict], manifest: dict) -> dict[str,
             ),
             "rust": _summarize_trials(
                 [t for t in rust_trials if t.get("model") == model], max_rounds
+            ),
+            **(
+                {
+                    "zig": _summarize_trials(
+                        [t for t in zig_trials if t.get("model") == model], max_rounds
+                    )
+                }
+                if zig_trials
+                else {}
             ),
         }
         for model in models
@@ -379,9 +402,8 @@ def compute_phase0b_gate_report(trials: list[dict], manifest: dict) -> dict[str,
     # Gate 4: Core contract mutation kill rate >= 80.0% across passing Faro core_contract trials
     core_faro_trials = [t for t in faro_trials if _is_core_contract(t, core_contract_ids)]
     core_passing = [t for t in core_faro_trials if t.get("passed")]
-    core_kill_rates = [
-        rate for t in core_passing if (rate := _trial_kill_rate(t)) is not None
-    ]
+    raw_core_rates = [_trial_kill_rate(t) for t in core_passing]
+    measured_core_rates = [rate for rate in raw_core_rates if rate is not None]
 
     if not core_faro_trials:
         gate_core_contract_kill_rate = {
@@ -393,8 +415,11 @@ def compute_phase0b_gate_report(trials: list[dict], manifest: dict) -> dict[str,
             "measured_trials": 0,
         }
         reasons.append("No core_contract Faro trials present to evaluate kill rate.")
-    elif core_kill_rates:
-        mean_kill_rate = sum(core_kill_rates) / len(core_kill_rates)
+    elif measured_core_rates:
+        # When verification ran (at least one measured kill rate), missing rates on passing
+        # core_contract trials indicate omitted contracts and count as 0.0% rather than being skipped.
+        effective_rates = [0.0 if rate is None else rate for rate in raw_core_rates]
+        mean_kill_rate = sum(effective_rates) / len(core_passing)
         g4_ok = mean_kill_rate >= min_kill_rate_pct - 1e-9
         if not g4_ok:
             reasons.append(
@@ -406,7 +431,7 @@ def compute_phase0b_gate_report(trials: list[dict], manifest: dict) -> dict[str,
             "threshold_pct": min_kill_rate_pct,
             "core_trials": len(core_faro_trials),
             "core_passed": len(core_passing),
-            "measured_trials": len(core_kill_rates),
+            "measured_trials": len(measured_core_rates),
         }
     elif core_passing:
         gate_core_contract_kill_rate = {

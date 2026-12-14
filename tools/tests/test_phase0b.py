@@ -656,6 +656,119 @@ class TestPhase0bGateReport(unittest.TestCase):
         self.assertEqual(report["gates"]["gate_core_contract_kill_rate"]["status"], "FAIL")
         self.assertAlmostEqual(report["gates"]["gate_core_contract_kill_rate"]["actual"], 75.0)
 
+    def test_gate4_omitted_contract_counts_as_zero_and_all_none_is_incomplete(self):
+        # 2 core_contract passing trials: one 90.0%, one None (omitted contract) -> mean 45.0% -> FAIL
+        trials = [
+            _make_trial(
+                "a01_binary_search_verified",
+                "algorithms",
+                "faro",
+                True,
+                0,
+                core_contract=True,
+                contract_kill_rate_pct=90.0,
+            ),
+            _make_trial(
+                "a02_merge_intervals",
+                "algorithms",
+                "faro",
+                True,
+                0,
+                core_contract=True,
+                contract_kill_rate_pct=None,
+            ),
+            _make_trial(
+                "a01_binary_search_verified",
+                "algorithms",
+                "rust",
+                True,
+                1,
+                core_contract=True,
+            ),
+            _make_trial(
+                "a02_merge_intervals",
+                "algorithms",
+                "rust",
+                True,
+                1,
+                core_contract=True,
+            ),
+        ]
+        report = compute_phase0b_gate_report(trials, self.manifest)
+        g4 = report["gates"]["gate_core_contract_kill_rate"]
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(g4["status"], "FAIL")
+        self.assertAlmostEqual(g4["actual"], 45.0)
+        self.assertEqual(g4["core_passed"], 2)
+        self.assertEqual(g4["measured_trials"], 1)
+
+        # If ALL passing core trials have None kill rate (--verify not run), Gate 4 is INCOMPLETE
+        all_none_trials = [
+            _make_trial(
+                "a01_binary_search_verified",
+                "algorithms",
+                "faro",
+                True,
+                0,
+                core_contract=True,
+                contract_kill_rate_pct=None,
+            ),
+            _make_trial(
+                "a02_merge_intervals",
+                "algorithms",
+                "faro",
+                True,
+                0,
+                core_contract=True,
+                contract_kill_rate_pct=None,
+            ),
+            _make_trial(
+                "a01_binary_search_verified",
+                "algorithms",
+                "rust",
+                True,
+                1,
+                core_contract=True,
+            ),
+            _make_trial(
+                "a02_merge_intervals",
+                "algorithms",
+                "rust",
+                True,
+                1,
+                core_contract=True,
+            ),
+        ]
+        inc_report = compute_phase0b_gate_report(all_none_trials, self.manifest)
+        inc_g4 = inc_report["gates"]["gate_core_contract_kill_rate"]
+        self.assertEqual(inc_report["verdict"], "INCOMPLETE")
+        self.assertEqual(inc_g4["status"], "INCOMPLETE")
+        self.assertIsNone(inc_g4["actual"])
+        self.assertEqual(inc_g4["measured_trials"], 0)
+
+    def test_zig_trials_included_in_holdout_and_model_breakdowns(self):
+        trials = self._base_passing_trials(faro_rounds=0, rust_rounds=1)
+        for prob in self.manifest["problems"][:2]:
+            trials.append(
+                _make_trial(
+                    prob["id"],
+                    prob["category"],
+                    "zig",
+                    True,
+                    0,
+                    core_contract=bool(prob.get("core_contract", False)),
+                    third_party_holdout=bool(prob.get("third_party_holdout", False)),
+                    model="zig-model",
+                )
+            )
+        report = compute_phase0b_gate_report(trials, self.manifest)
+        self.assertIn("zig", report["by_lang"])
+        self.assertIn("zig", report["by_holdout"]["holdout"])
+        self.assertIn("zig", report["by_holdout"]["non_holdout"])
+        self.assertIn("zig", report["by_model"]["zig-model"])
+        self.assertIn("zig", report["by_model"]["test-model"])
+        self.assertEqual(report["by_model"]["zig-model"]["zig"]["total_trials"], 2)
+
     def test_incomplete_without_rust_baseline(self):
         trials = [t for t in self._base_passing_trials(faro_rounds=0, rust_rounds=1) if t["lang"] == "faro"]
         report = compute_phase0b_gate_report(trials, self.manifest)
