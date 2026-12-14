@@ -1,10 +1,14 @@
 use faro_audit::audit_workspace;
-use faro_check::{check_workspace, SourceFile};
-use faro_diag::{CheckReport, Diagnostic};
+use faro_check::{check_workspace, check_workspace_detailed, CheckedWorkspace, SourceFile};
+use faro_diag::{escape_json_str, write_diagnostic, CheckReport, Diagnostic, Span};
+use faro_mir::{
+    lower_workspace, ContractMode, EvalOutcome, Interpreter, RuntimeConfig, TestSuiteReport, Value,
+};
 use faro_syntax::{ast, parse_file_with_verified_patches};
 use faro_types::{check_files, CheckUnit};
 use std::collections::HashSet;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,10 +17,82 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--json] [--show-private] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro test [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
+}
+
+fn print_diagnostics_stderr(diagnostics: &[Diagnostic]) {
+    for d in diagnostics {
+        eprintln!(
+            "{} [{}] {}:{}-{}: {}",
+            d.severity.as_str(),
+            d.code,
+            d.span.file,
+            d.span.start,
+            d.span.end,
+            d.message
+        );
+    }
+}
+
+fn parse_value_option<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    name: &str,
+    cmd: &str,
+) -> Result<Option<&'a str>, ExitCode> {
+    let arg = &args[*idx];
+    if arg == name {
+        let Some(val) = args.get(*idx + 1) else {
+            eprintln!("Missing value after `{name}` for `faro {cmd}`.");
+            print_usage_stderr();
+            return Err(ExitCode::from(2));
+        };
+        if val.is_empty() {
+            eprintln!("Empty value for `{name}` in `faro {cmd}`.");
+            print_usage_stderr();
+            return Err(ExitCode::from(2));
+        }
+        *idx += 2;
+        return Ok(Some(val.as_str()));
+    }
+    if let Some(val) = arg
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('='))
+    {
+        if val.is_empty() {
+            eprintln!("Empty value for `{name}` in `faro {cmd}`.");
+            print_usage_stderr();
+            return Err(ExitCode::from(2));
+        }
+        *idx += 1;
+        return Ok(Some(val));
+    }
+    Ok(None)
+}
+
+fn parse_contract_mode(val: &str, cmd: &str) -> Result<ContractMode, ExitCode> {
+    ContractMode::parse(val).ok_or_else(|| {
+        eprintln!(
+            "Invalid `--contracts` mode `{val}` for `faro {cmd}` (expected all, pub, or none)."
+        );
+        print_usage_stderr();
+        ExitCode::from(2)
+    })
+}
+
+fn collect_and_check(inputs: &[String]) -> Result<CheckedWorkspace, ExitCode> {
+    let source_files = match collect_workspace_sources(inputs) {
+        Ok(files) => files,
+        Err(err) => {
+            eprintln!("error: {err}");
+            print_usage_stderr();
+            return Err(ExitCode::from(2));
+        }
+    };
+    Ok(check_workspace_detailed(&source_files))
 }
 
 fn collect_faro_paths(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -157,17 +233,7 @@ fn run_check(args: &[String]) -> ExitCode {
             source_files.len()
         );
     } else {
-        for d in &all_diags {
-            eprintln!(
-                "{} [{}] {}:{}-{}: {}",
-                d.severity.as_str(),
-                d.code,
-                d.span.file,
-                d.span.start,
-                d.span.end,
-                d.message
-            );
-        }
+        print_diagnostics_stderr(&all_diags);
     }
 
     if ok {
@@ -219,6 +285,241 @@ fn run_audit(args: &[String]) -> ExitCode {
         } else {
             eprint!("{rendered}");
         }
+    }
+
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn run_run(args: &[String]) -> ExitCode {
+    let mut contract_mode = ContractMode::All;
+    let mut inputs: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(val) = match parse_value_option(args, &mut i, "--contracts", "run") {
+            Ok(v) => v,
+            Err(code) => return code,
+        } {
+            contract_mode = match parse_contract_mode(val, "run") {
+                Ok(mode) => mode,
+                Err(code) => return code,
+            };
+            continue;
+        }
+        let arg = &args[i];
+        if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro run`: {arg}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
+        inputs.push(arg.clone());
+        i += 1;
+    }
+
+    if inputs.is_empty() {
+        eprintln!("`faro run` requires at least one file or directory.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+
+    let checked = match collect_and_check(&inputs) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    if !checked.diagnostics.is_empty() {
+        print_diagnostics_stderr(&checked.diagnostics);
+        return ExitCode::from(1);
+    }
+
+    let program = match lower_workspace(&checked) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut interp = Interpreter::new(
+        program,
+        RuntimeConfig {
+            contract_mode,
+            ..RuntimeConfig::default()
+        },
+    );
+    match interp.run_main() {
+        Ok(EvalOutcome::Return(val)) => {
+            if val != Value::Unit {
+                println!("{val}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(EvalOutcome::Fail(err)) => {
+            eprintln!("error: main failed with: {err}");
+            ExitCode::from(1)
+        }
+        Err(trap) => {
+            eprintln!("error: runtime trap ({:?}): {}", trap.kind, trap.message);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn format_test_diagnostics_json(elapsed_ms: u64, diagnostics: &[Diagnostic]) -> String {
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        r#"{{"ok":false,"elapsed_ms":{elapsed_ms},"passed":0,"failed":0,"diagnostics":["#
+    );
+    for (idx, diag) in diagnostics.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_diagnostic(&mut out, diag);
+    }
+    out.push_str(r#"],"tests":[]}"#);
+    out
+}
+
+fn format_test_suite_json(report: &TestSuiteReport) -> String {
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        r#"{{"ok":{},"elapsed_ms":{},"passed":{},"failed":{},"tests":["#,
+        if report.ok { "true" } else { "false" },
+        report.elapsed_ms,
+        report.passed,
+        report.failed,
+    );
+    for (idx, case) in report.tests.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            r#"{{"name":{},"module":{},"passed":{},"elapsed_ms":{}"#,
+            escape_json_str(&case.name),
+            escape_json_str(&case.module),
+            if case.passed { "true" } else { "false" },
+            case.elapsed_ms,
+        );
+        if let Some(ref err) = case.error {
+            let _ = write!(out, r#","error":{}"#, escape_json_str(err));
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+fn run_test(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    let mut filter: Option<String> = None;
+    let mut contract_mode = ContractMode::All;
+    let mut inputs: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(val) = match parse_value_option(args, &mut i, "--filter", "test") {
+            Ok(v) => v,
+            Err(code) => return code,
+        } {
+            filter = Some(val.to_string());
+            continue;
+        }
+        if let Some(val) = match parse_value_option(args, &mut i, "--contracts", "test") {
+            Ok(v) => v,
+            Err(code) => return code,
+        } {
+            contract_mode = match parse_contract_mode(val, "test") {
+                Ok(mode) => mode,
+                Err(code) => return code,
+            };
+            continue;
+        }
+        let arg = &args[i];
+        if arg == "--json" {
+            json_mode = true;
+            i += 1;
+        } else if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro test`: {arg}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        } else {
+            inputs.push(arg.clone());
+            i += 1;
+        }
+    }
+
+    if inputs.is_empty() {
+        eprintln!("`faro test` requires at least one file or directory.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+
+    let start = Instant::now();
+    let checked = match collect_and_check(&inputs) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    if !checked.diagnostics.is_empty() {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        if json_mode {
+            println!(
+                "{}",
+                format_test_diagnostics_json(elapsed_ms, &checked.diagnostics)
+            );
+        } else {
+            print_diagnostics_stderr(&checked.diagnostics);
+        }
+        return ExitCode::from(1);
+    }
+
+    let program = match lower_workspace(&checked) {
+        Ok(p) => p,
+        Err(err) => {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            if json_mode {
+                let diag = Diagnostic::error("E_LOWER", Span::new("", 0, 0), err);
+                println!("{}", format_test_diagnostics_json(elapsed_ms, &[diag]));
+            } else {
+                eprintln!("error: {err}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut interp = Interpreter::new(
+        program,
+        RuntimeConfig {
+            contract_mode,
+            ..RuntimeConfig::default()
+        },
+    );
+    let report = interp.run_tests(filter.as_deref());
+    if json_mode {
+        println!("{}", format_test_suite_json(&report));
+    } else {
+        for case in &report.tests {
+            if case.passed {
+                println!(
+                    "PASS {}::{} ({}ms)",
+                    case.module, case.name, case.elapsed_ms
+                );
+            } else {
+                let err = case.error.as_deref().unwrap_or("unknown error");
+                println!(
+                    "FAIL {}::{} ({}ms): {err}",
+                    case.module, case.name, case.elapsed_ms
+                );
+            }
+        }
+        let status = if report.ok { "ok" } else { "FAILED" };
+        println!(
+            "test result: {status}. {} passed; {} failed ({}ms)",
+            report.passed, report.failed, report.elapsed_ms
+        );
     }
 
     if report.ok {
@@ -318,6 +619,8 @@ fn main() -> ExitCode {
     match cmd {
         "check" => run_check(&args[1..]),
         "audit" => run_audit(&args[1..]),
+        "run" => run_run(&args[1..]),
+        "test" => run_test(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
         "spec" => {
             if args.get(1).map(String::as_str) == Some("--ai") && args.len() == 2 {

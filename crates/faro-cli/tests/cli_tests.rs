@@ -967,3 +967,519 @@ fn mcp_returns_exit_2_and_usage_on_invalid_flags_or_bad_root() {
         );
     }
 }
+
+#[test]
+fn run_executes_main_returning_value_or_unit() {
+    let tmp = McpTempDir::new("run_ok");
+    let ret_val = tmp.write(
+        "ret_val.faro",
+        "pub fn main() -> u64 {\n    return 40 + 2\n}\n",
+    );
+    let out_val = faro_bin()
+        .args(["run", ret_val.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_val.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_val.stderr)
+    );
+    assert!(out_val.stderr.is_empty());
+    assert_eq!(String::from_utf8(out_val.stdout).unwrap(), "42\n");
+
+    let ret_unit = tmp.write(
+        "ret_unit.faro",
+        "pub fn main() {\n    let x: u64 = 7\n    let _ = x\n}\n",
+    );
+    let out_unit = faro_bin()
+        .args(["run", ret_unit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_unit.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_unit.stderr)
+    );
+    assert!(out_unit.stderr.is_empty());
+    assert!(
+        out_unit.stdout.is_empty(),
+        "expected empty stdout for Unit return, got: {}",
+        String::from_utf8_lossy(&out_unit.stdout)
+    );
+}
+
+#[test]
+fn run_respects_contract_modes_all_pub_and_none() {
+    let tmp = McpTempDir::new("run_contracts");
+    let pub_contract = tmp.write(
+        "pub_contract.faro",
+        r#"pub fn guarded(x: u64) -> u64
+contract {
+    require x > 0
+}
+{
+    return x + 1
+}
+
+pub fn main() -> u64 {
+    return guarded(0)
+}
+"#,
+    );
+
+    let default_out = faro_bin()
+        .args(["run", pub_contract.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(default_out.status.code(), Some(1));
+    assert!(default_out.stdout.is_empty());
+    let default_err = String::from_utf8(default_out.stderr).unwrap();
+    assert!(
+        default_err.contains("error: runtime trap (ContractViolation):"),
+        "{default_err}"
+    );
+
+    let all_out = faro_bin()
+        .args(["run", "--contracts=all", pub_contract.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(all_out.status.code(), Some(1));
+
+    let none_eq_out = faro_bin()
+        .args(["run", "--contracts=none", pub_contract.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        none_eq_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&none_eq_out.stderr)
+    );
+    assert_eq!(String::from_utf8(none_eq_out.stdout).unwrap(), "1\n");
+
+    let none_sp_out = faro_bin()
+        .args(["run", "--contracts", "none", pub_contract.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(none_sp_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(none_sp_out.stdout).unwrap(), "1\n");
+
+    let priv_contract = tmp.write(
+        "priv_contract.faro",
+        r#"fn inner_guarded(x: u64) -> u64
+contract {
+    require x > 0
+}
+{
+    return x + 10
+}
+
+pub fn main() -> u64 {
+    return inner_guarded(0)
+}
+"#,
+    );
+    let priv_all = faro_bin()
+        .args(["run", priv_contract.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(priv_all.status.code(), Some(1));
+
+    let priv_pub = faro_bin()
+        .args(["run", "--contracts=pub", priv_contract.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        priv_pub.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&priv_pub.stderr)
+    );
+    assert_eq!(String::from_utf8(priv_pub.stdout).unwrap(), "10\n");
+}
+
+#[test]
+fn run_reports_exit_1_on_missing_main_fail_outcome_and_check_errors() {
+    let tmp = McpTempDir::new("run_errors");
+
+    let no_main = tmp.write("no_main.faro", "pub fn helper() -> u64 { return 1 }\n");
+    let no_main_out = faro_bin()
+        .args(["run", no_main.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(no_main_out.status.code(), Some(1));
+    assert!(no_main_out.stdout.is_empty());
+    let no_main_err = String::from_utf8(no_main_out.stderr).unwrap();
+    assert!(
+        no_main_err.contains("error: runtime trap (Custom):"),
+        "{no_main_err}"
+    );
+    assert!(no_main_err.contains("main"), "{no_main_err}");
+
+    let fail_main = tmp.write(
+        "fail_main.faro",
+        "pub enum AppErr { Boom }\npub fn main() -> u64 ! AppErr {\n    fail AppErr.Boom\n}\n",
+    );
+    let fail_out = faro_bin()
+        .args(["run", fail_main.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(1));
+    assert!(fail_out.stdout.is_empty());
+    let fail_err = String::from_utf8(fail_out.stderr).unwrap();
+    assert!(
+        fail_err.contains("error: main failed with: AppErr.Boom"),
+        "{fail_err}"
+    );
+
+    let check_err = tmp.write(
+        "check_err.faro",
+        "pub fn main() -> u64 {\n    return Clock.now()\n}\n",
+    );
+    let check_out = faro_bin()
+        .args(["run", check_err.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(check_out.status.code(), Some(1));
+    assert!(check_out.stdout.is_empty());
+    let check_stderr = String::from_utf8(check_out.stderr).unwrap();
+    assert!(check_stderr.contains("E_CAP_MISSING"), "{check_stderr}");
+}
+
+#[test]
+fn run_returns_exit_2_and_usage_on_bad_flags_or_missing_paths() {
+    let cases: &[&[&str]] = &[
+        &["run"],
+        &["run", "--bogus", "unused.faro"],
+        &["run", "--contracts"],
+        &["run", "--contracts="],
+        &["run", "--contracts=invalid", "unused.faro"],
+        &["run", "/nonexistent/does_not_exist.faro"],
+    ];
+
+    for args in cases {
+        let out = faro_bin().args(*args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        assert!(out.stdout.is_empty(), "args: {args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("Usage:"),
+            "args: {args:?}, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("faro run"),
+            "args: {args:?}, stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_command_runs_service_order_test_in_text_and_json_modes() {
+    let tmp = McpTempDir::new("test_order");
+    let caps = tmp.write(
+        "caps.faro",
+        r#"pub cap Db {
+    fn find_user(self, id: u64) -> User ! DbErr uses [Alloc, Async]
+    fn insert_order(self, user_id: u64, amount_cents: u64) -> OrderId ! DbErr uses [Alloc, Async]
+}
+
+pub cap Backend = [Alloc, Async, Db]
+"#,
+    );
+    let fake_db = tmp.write(
+        "fake_db.faro",
+        r#"pub struct FakeDb {
+    pub has_user: bool,
+    pub seeded_user: User,
+}
+
+impl FakeDb {
+    pub fn empty() -> FakeDb {
+        return FakeDb(
+            has_user: false,
+            seeded_user: User(id: 0, name: ""),
+        )
+    }
+}
+
+impl Db for FakeDb {
+    fn find_user(self, id: u64) -> User ! DbErr uses [Alloc, Async] {
+        let _ = id
+        fail DbErr.NotFound
+    }
+
+    fn insert_order(self, user_id: u64, amount_cents: u64) -> OrderId ! DbErr uses [Alloc, Async] {
+        let _ = user_id
+        let _ = amount_cents
+        return OrderId(raw: 1)
+    }
+}
+"#,
+    );
+    let spec_test = repo_root().join("spec/examples/valid/07_service_order_test.faro");
+
+    let text_out = faro_bin()
+        .args([
+            "test",
+            caps.to_str().unwrap(),
+            fake_db.to_str().unwrap(),
+            spec_test.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    assert!(text_out.stderr.is_empty());
+    let text_stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text_stdout.contains("PASS "), "{text_stdout}");
+    assert!(
+        text_stdout.contains("missing_user_maps_to_api_err"),
+        "{text_stdout}"
+    );
+    assert!(
+        text_stdout.contains("test result: ok. 1 passed; 0 failed"),
+        "{text_stdout}"
+    );
+
+    let json_out = faro_bin()
+        .args([
+            "test",
+            "--json",
+            caps.to_str().unwrap(),
+            fake_db.to_str().unwrap(),
+            spec_test.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    assert!(json_out.stderr.is_empty());
+    let json_stdout = String::from_utf8(json_out.stdout).unwrap();
+    let parsed = parse_json(json_stdout.trim()).expect("valid test JSON output");
+    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(true));
+    assert!(parsed.get("elapsed_ms").and_then(Json::as_i64).is_some());
+    assert_eq!(parsed.get("passed").and_then(Json::as_i64), Some(1));
+    assert_eq!(parsed.get("failed").and_then(Json::as_i64), Some(0));
+    let tests = parsed.get("tests").and_then(Json::as_array).unwrap();
+    assert_eq!(tests.len(), 1);
+    assert_eq!(
+        tests[0].get("name").and_then(Json::as_str),
+        Some("missing_user_maps_to_api_err")
+    );
+    assert_eq!(tests[0].get("passed").and_then(Json::as_bool), Some(true));
+    assert!(tests[0].get("error").is_none());
+}
+
+#[test]
+fn test_command_supports_filter_and_reports_failing_test_and_contracts() {
+    let tmp = McpTempDir::new("test_filter_fail");
+    let multi = tmp.write(
+        "multi.faro",
+        r#"@test
+fn alpha_one() {
+    assert(1 + 1 == 2)
+}
+
+@test
+fn alpha_two() {
+    assert(2 + 2 == 4)
+}
+
+@test
+fn beta_three() {
+    assert(3 + 3 == 6)
+}
+"#,
+    );
+
+    let filtered_sp = faro_bin()
+        .args([
+            "test",
+            "--json",
+            "--filter",
+            "alpha",
+            multi.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(filtered_sp.status.code(), Some(0));
+    let sp_json = parse_json(String::from_utf8(filtered_sp.stdout).unwrap().trim()).unwrap();
+    assert_eq!(sp_json.get("ok").and_then(Json::as_bool), Some(true));
+    assert_eq!(sp_json.get("passed").and_then(Json::as_i64), Some(2));
+    assert_eq!(sp_json.get("failed").and_then(Json::as_i64), Some(0));
+    let sp_tests = sp_json.get("tests").and_then(Json::as_array).unwrap();
+    assert_eq!(sp_tests.len(), 2);
+    assert_eq!(
+        sp_tests[0].get("name").and_then(Json::as_str),
+        Some("alpha_one")
+    );
+    assert_eq!(
+        sp_tests[1].get("name").and_then(Json::as_str),
+        Some("alpha_two")
+    );
+
+    let filtered_eq = faro_bin()
+        .args(["test", "--json", "--filter=beta", multi.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(filtered_eq.status.code(), Some(0));
+    let eq_json = parse_json(String::from_utf8(filtered_eq.stdout).unwrap().trim()).unwrap();
+    assert_eq!(eq_json.get("passed").and_then(Json::as_i64), Some(1));
+    assert_eq!(eq_json.get("failed").and_then(Json::as_i64), Some(0));
+
+    let failing = tmp.write(
+        "failing.faro",
+        r#"@test
+fn passes() {
+    assert(true)
+}
+
+@test
+fn fails_assert() {
+    assert(false)
+}
+"#,
+    );
+    let fail_text = faro_bin()
+        .args(["test", failing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(fail_text.status.code(), Some(1));
+    let fail_text_stdout = String::from_utf8(fail_text.stdout).unwrap();
+    assert!(fail_text_stdout.contains("PASS "), "{fail_text_stdout}");
+    assert!(fail_text_stdout.contains("FAIL "), "{fail_text_stdout}");
+    assert!(
+        fail_text_stdout.contains("test result: FAILED. 1 passed; 1 failed"),
+        "{fail_text_stdout}"
+    );
+
+    let fail_json = faro_bin()
+        .args(["test", "--json", failing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(fail_json.status.code(), Some(1));
+    assert!(fail_json.stderr.is_empty());
+    let fail_parsed = parse_json(String::from_utf8(fail_json.stdout).unwrap().trim()).unwrap();
+    assert_eq!(fail_parsed.get("ok").and_then(Json::as_bool), Some(false));
+    assert_eq!(fail_parsed.get("passed").and_then(Json::as_i64), Some(1));
+    assert_eq!(fail_parsed.get("failed").and_then(Json::as_i64), Some(1));
+    let fail_cases = fail_parsed.get("tests").and_then(Json::as_array).unwrap();
+    assert_eq!(fail_cases.len(), 2);
+    assert_eq!(
+        fail_cases[0].get("passed").and_then(Json::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        fail_cases[1].get("passed").and_then(Json::as_bool),
+        Some(false)
+    );
+    assert!(fail_cases[1]
+        .get("error")
+        .and_then(Json::as_str)
+        .is_some_and(|e| !e.is_empty()));
+
+    let contract_test = tmp.write(
+        "contract_test.faro",
+        r#"pub fn need_pos(x: u64) -> u64
+contract {
+    require x > 0
+}
+{
+    return x
+}
+
+@test
+fn calls_with_zero() {
+    let _ = need_pos(0)
+}
+"#,
+    );
+    let contract_fail = faro_bin()
+        .args(["test", contract_test.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(contract_fail.status.code(), Some(1));
+
+    let contract_none = faro_bin()
+        .args(["test", "--contracts=none", contract_test.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(contract_none.status.code(), Some(0));
+}
+
+#[test]
+fn test_command_reports_check_errors_and_bad_flags() {
+    let tmp = McpTempDir::new("test_diag_and_flags");
+    let broken = tmp.write(
+        "broken.faro",
+        "pub fn bad() -> u64 { return Clock.now() }\n",
+    );
+
+    let text_err = faro_bin()
+        .args(["test", broken.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(text_err.status.code(), Some(1));
+    assert!(text_err.stdout.is_empty());
+    let text_stderr = String::from_utf8(text_err.stderr).unwrap();
+    assert!(text_stderr.contains("E_CAP_MISSING"), "{text_stderr}");
+
+    let json_err = faro_bin()
+        .args(["test", "--json", broken.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(json_err.status.code(), Some(1));
+    assert!(json_err.stderr.is_empty());
+    let parsed = parse_json(String::from_utf8(json_err.stdout).unwrap().trim()).unwrap();
+    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(false));
+    assert_eq!(parsed.get("passed").and_then(Json::as_i64), Some(0));
+    assert_eq!(parsed.get("failed").and_then(Json::as_i64), Some(0));
+    assert_eq!(
+        parsed
+            .get("tests")
+            .and_then(Json::as_array)
+            .map(<[Json]>::len),
+        Some(0)
+    );
+    let diags = parsed.get("diagnostics").and_then(Json::as_array).unwrap();
+    assert!(!diags.is_empty());
+    assert_eq!(
+        diags[0].get("code").and_then(Json::as_str),
+        Some("E_CAP_MISSING")
+    );
+
+    let bad_cases: &[&[&str]] = &[
+        &["test"],
+        &["test", "--bogus", "unused.faro"],
+        &["test", "--filter"],
+        &["test", "--filter="],
+        &["test", "--contracts"],
+        &["test", "--contracts="],
+        &["test", "--contracts=invalid", "unused.faro"],
+        &["test", "/nonexistent/does_not_exist.faro"],
+    ];
+    for args in bad_cases {
+        let out = faro_bin().args(*args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        assert!(out.stdout.is_empty(), "args: {args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("Usage:"),
+            "args: {args:?}, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("faro test"),
+            "args: {args:?}, stderr: {stderr}"
+        );
+    }
+}

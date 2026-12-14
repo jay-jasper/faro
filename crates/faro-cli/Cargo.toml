@@ -12,5 +12,6 @@ faro-audit = { path = "../faro-audit" }
 faro-check = { path = "../faro-check" }
 faro-diag = { path = "../faro-diag" }
 faro-mcp = { path = "../faro-mcp" }
+faro-mir = { path = "../faro-mir" }
 faro-syntax = { path = "../faro-syntax" }
 faro-types = { path = "../faro-types" }
