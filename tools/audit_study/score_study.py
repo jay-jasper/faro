@@ -50,9 +50,14 @@ def ensure_faro_binary(repo_root: Path) -> Path:
     bin_path = repo_root / "target" / "debug" / "faro"
     if bin_path.is_file() and os.access(bin_path, os.X_OK):
         return bin_path
+    env = os.environ.copy()
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     subprocess.run(
         ["cargo", "build", "--locked", "-p", "faro-cli"],
         cwd=repo_root,
+        env=env,
+        timeout=60,
         check=True,
     )
     if not bin_path.is_file():
@@ -220,68 +225,82 @@ def verify_kit(repo_root: Path) -> list[str]:
                 if not faro_path.is_file():
                     errors.append(f"Module '{mod_id}' missing faro_file: {faro_path}")
                 else:
-                    check_proc = subprocess.run(
-                        [str(faro_bin), "check", "--json", str(faro_path)],
-                        capture_output=True,
-                        text=True,
-                    )
-                    if check_proc.returncode != 0:
-                        errors.append(
-                            f"faro check failed for {mod_id} (exit {check_proc.returncode}): "
-                            f"{check_proc.stdout.strip() or check_proc.stderr.strip()}"
+                    try:
+                        check_proc = subprocess.run(
+                            [str(faro_bin), "check", "--json", str(faro_path)],
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
                         )
-                    else:
-                        try:
-                            check_json = json.loads(check_proc.stdout)
-                            if not check_json.get("ok") or check_json.get("diagnostics"):
-                                errors.append(
-                                    f"faro check reported diagnostics for {mod_id}: {check_json}"
-                                )
-                        except json.JSONDecodeError as exc:
-                            errors.append(
-                                f"Invalid faro check --json output for {mod_id}: {exc}"
-                            )
+                    except subprocess.TimeoutExpired:
+                        errors.append(f"faro check timed out for {mod_id}")
+                        check_proc = None
 
-                    audit_proc = subprocess.run(
-                        [str(faro_bin), "audit", "--json", str(faro_path)],
-                        capture_output=True,
-                        text=True,
-                    )
-                    if audit_proc.returncode != 0:
-                        errors.append(
-                            f"faro audit failed for {mod_id} (exit {audit_proc.returncode}): "
-                            f"{audit_proc.stdout.strip() or audit_proc.stderr.strip()}"
-                        )
-                    else:
-                        try:
-                            audit_json = json.loads(audit_proc.stdout)
-                            if not audit_json.get("ok") or not audit_json.get("modules"):
-                                errors.append(
-                                    f"faro audit returned ok=false or empty modules for {mod_id}"
-                                )
-                            else:
-                                actual = _extract_audit_facts(audit_json["modules"][0])
-                                gt = mod.get("factual_four_questions", {})
-                                for bool_key in ("alloc", "suspends", "has_unsafe"):
-                                    if bool_key in gt and bool(gt[bool_key]) != actual[bool_key]:
-                                        errors.append(
-                                            f"{mod_id}: defects.json {bool_key}={gt[bool_key]} "
-                                            f"does not match faro audit {actual[bool_key]}"
-                                        )
-                                for list_key in (
-                                    "external_caps",
-                                    "with_bindings",
-                                    "error_variants",
-                                ):
-                                    if list_key in gt and set(gt[list_key]) != set(actual[list_key]):
-                                        errors.append(
-                                            f"{mod_id}: defects.json {list_key}={gt[list_key]} "
-                                            f"does not match faro audit {actual[list_key]}"
-                                        )
-                        except json.JSONDecodeError as exc:
+                    if check_proc is not None:
+                        if check_proc.returncode != 0:
                             errors.append(
-                                f"Invalid faro audit --json output for {mod_id}: {exc}"
+                                f"faro check failed for {mod_id} (exit {check_proc.returncode}): "
+                                f"{check_proc.stdout.strip() or check_proc.stderr.strip()}"
                             )
+                        else:
+                            try:
+                                check_json = json.loads(check_proc.stdout)
+                                if not check_json.get("ok") or check_json.get("diagnostics"):
+                                    errors.append(
+                                        f"faro check reported diagnostics for {mod_id}: {check_json}"
+                                    )
+                            except json.JSONDecodeError as exc:
+                                errors.append(
+                                    f"Invalid faro check --json output for {mod_id}: {exc}"
+                                )
+
+                    try:
+                        audit_proc = subprocess.run(
+                            [str(faro_bin), "audit", "--json", str(faro_path)],
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                        )
+                    except subprocess.TimeoutExpired:
+                        errors.append(f"faro audit timed out for {mod_id}")
+                        audit_proc = None
+
+                    if audit_proc is not None:
+                        if audit_proc.returncode != 0:
+                            errors.append(
+                                f"faro audit failed for {mod_id} (exit {audit_proc.returncode}): "
+                                f"{audit_proc.stdout.strip() or audit_proc.stderr.strip()}"
+                            )
+                        else:
+                            try:
+                                audit_json = json.loads(audit_proc.stdout)
+                                if not audit_json.get("ok") or not audit_json.get("modules"):
+                                    errors.append(
+                                        f"faro audit returned ok=false or empty modules for {mod_id}"
+                                    )
+                                else:
+                                    actual = _extract_audit_facts(audit_json["modules"][0])
+                                    gt = mod.get("factual_four_questions", {})
+                                    for bool_key in ("alloc", "suspends", "has_unsafe"):
+                                        if bool_key in gt and bool(gt[bool_key]) != actual[bool_key]:
+                                            errors.append(
+                                                f"{mod_id}: defects.json {bool_key}={gt[bool_key]} "
+                                                f"does not match faro audit {actual[bool_key]}"
+                                            )
+                                    for list_key in (
+                                        "external_caps",
+                                        "with_bindings",
+                                        "error_variants",
+                                    ):
+                                        if list_key in gt and set(gt[list_key]) != set(actual[list_key]):
+                                            errors.append(
+                                                f"{mod_id}: defects.json {list_key}={gt[list_key]} "
+                                                f"does not match faro audit {actual[list_key]}"
+                                            )
+                            except json.JSONDecodeError as exc:
+                                errors.append(
+                                    f"Invalid faro audit --json output for {mod_id}: {exc}"
+                                )
 
             if isinstance(rust_rel, str):
                 rust_path = study_dir / rust_rel
@@ -305,6 +324,7 @@ def verify_kit(repo_root: Path) -> list[str]:
                             ],
                             capture_output=True,
                             text=True,
+                            timeout=60,
                         )
                         if rust_proc.returncode != 0:
                             errors.append(
@@ -313,6 +333,8 @@ def verify_kit(repo_root: Path) -> list[str]:
                             )
                     except FileNotFoundError:
                         errors.append("rustc compiler not found on PATH")
+                    except subprocess.TimeoutExpired:
+                        errors.append(f"rustc timed out for {mod_id}")
 
     return errors
 
@@ -366,17 +388,24 @@ def _score_four_questions(
 
     # Q2: external_caps + with_bindings
     gt_caps = set(ground_truth.get("external_caps", []))
-    ans_caps = set(response.get("external_caps", [])) if "external_caps" in response else None
+    raw_caps = response.get("external_caps")
+    ans_caps = set(raw_caps) if isinstance(raw_caps, list) else None
     gt_with = {_normalize_binding_str(x) for x in ground_truth.get("with_bindings", [])}
     if "with_bindings" in response:
-        ans_with = {_normalize_binding_str(x) for x in response.get("with_bindings", [])}
+        raw_with = response.get("with_bindings")
+        ans_with = (
+            {_normalize_binding_str(x) for x in raw_with}
+            if isinstance(raw_with, list)
+            else None
+        )
     else:
         ans_with = set() if not gt_with else None
     q2_ok = ans_caps is not None and ans_caps == gt_caps and ans_with == gt_with
 
     # Q3: error_variants
     gt_errs = set(ground_truth.get("error_variants", []))
-    ans_errs = set(response.get("error_variants", [])) if "error_variants" in response else None
+    raw_errs = response.get("error_variants")
+    ans_errs = set(raw_errs) if isinstance(raw_errs, list) else None
     q3_ok = ans_errs is not None and ans_errs == gt_errs
 
     # Q4: has_unsafe
@@ -404,7 +433,7 @@ def _expand_submission(
         items: list[dict[str, Any]] = []
         per_mod_secs = (
             float(sub["review_seconds"]) / len(nested_modules)
-            if "review_seconds" in sub and nested_modules
+            if sub.get("review_seconds") is not None and nested_modules
             else None
         )
         for mod_id, mod_entry in nested_modules.items():
@@ -427,7 +456,7 @@ def _expand_submission(
         items = []
         per_mod_secs = (
             float(sub["review_seconds"]) / len(nested_modules)
-            if "review_seconds" in sub and nested_modules
+            if sub.get("review_seconds") is not None and nested_modules
             else None
         )
         for mod_entry in nested_modules:
@@ -450,10 +479,10 @@ def _expand_submission(
     fq = sub.get("four_questions")
     if not sub.get("module_id") and isinstance(fq, dict) and any(k in modules_map for k in fq):
         detected_set = set(sub.get("detected_defects", sub.get("found_defects", [])))
-        mod_ids = [m for m in modules_map if m in fq]
+        mod_ids = list(modules_map.keys())
         per_mod_secs = (
             float(sub["review_seconds"]) / len(mod_ids)
-            if "review_seconds" in sub and mod_ids
+            if sub.get("review_seconds") is not None and mod_ids
             else None
         )
         items = []
@@ -466,7 +495,7 @@ def _expand_submission(
                     "module_id": mod_id,
                     "detected_defects": sorted(detected_set & mod_def_ids),
                     "review_seconds": per_mod_secs,
-                    "four_questions": fq[mod_id],
+                    "four_questions": fq.get(mod_id),
                     "four_question_seconds": sub.get("four_question_seconds"),
                 }
             )
@@ -517,14 +546,19 @@ def _summarize_group(
     for rev_entries in by_reviewer.values():
         detected_total = 0
         possible_total = 0
-        # Deduplicate module_id per reviewer if repeated, else aggregate across entries.
+        seen_module_ids: set[str] = set()
         seen_whole_study = False
         rev_seconds: list[float] = []
 
         for entry in rev_entries:
             mod_id = entry.get("module_id")
             detected = set(entry.get("detected_defects") or [])
-            if mod_id is not None and mod_id in modules_map:
+            if mod_id is not None:
+                if mod_id not in modules_map:
+                    raise ValueError(f"Unknown module_id: {mod_id!r}")
+                if mod_id in seen_module_ids:
+                    continue
+                seen_module_ids.add(mod_id)
                 mod_defects = {d["id"] for d in modules_map[mod_id].get("defects", [])}
                 detected_total += len(detected & mod_defects)
                 possible_total += len(mod_defects)
@@ -540,7 +574,9 @@ def _summarize_group(
                     )
                     fq_correct_total += c
                     fq_count_total += t
-            elif not seen_whole_study:
+            else:
+                if seen_whole_study:
+                    continue
                 seen_whole_study = True
                 detected_total += len(detected & all_defect_ids)
                 possible_total += len(all_defect_ids)

@@ -1,17 +1,25 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFECTS_PATH = REPO_ROOT / "bench" / "audit_study" / "defects.json"
 
-from audit_study.score_study import main, render_markdown, score_study, verify_kit  # noqa: E402
+from audit_study.score_study import (  # noqa: E402
+    ensure_faro_binary,
+    main,
+    render_markdown,
+    score_study,
+    verify_kit,
+)
 
 
 def _load_defects() -> dict:
@@ -215,6 +223,152 @@ class TestAuditStudyKit(unittest.TestCase):
             self.assertTrue(out_json.is_file())
             loaded = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(loaded["verdict"], "FAIL")
+
+    def test_duplicate_reviewer_module_deduplicated(self) -> None:
+        spec = _load_defects()
+        uart_mod = spec["modules"][0]
+        subs = [
+            {
+                "reviewer_id": "faro_1",
+                "group": "faro_audit",
+                "module_id": uart_mod["id"],
+                "detected_defects": [uart_mod["defects"][0]["id"]],
+                "review_seconds": 30.0,
+                "four_questions": uart_mod["factual_four_questions"],
+            },
+            {
+                "reviewer_id": "faro_1",
+                "group": "faro_audit",
+                "module_id": uart_mod["id"],
+                "detected_defects": [d["id"] for d in uart_mod["defects"]],
+                "review_seconds": 90.0,
+                "four_questions": uart_mod["factual_four_questions"],
+            },
+            {
+                "reviewer_id": "ctrl_1",
+                "group": "control",
+                "module_id": uart_mod["id"],
+                "detected_defects": [uart_mod["defects"][0]["id"]],
+                "review_seconds": 100.0,
+            },
+        ]
+        report = score_study(subs, spec)
+        self.assertAlmostEqual(
+            report["faro_audit"]["mean_defect_detection_rate"],
+            1.0 / len(uart_mod["defects"]),
+        )
+        self.assertAlmostEqual(report["faro_audit"]["mean_review_seconds"], 30.0)
+        self.assertEqual(report["faro_audit"]["four_question_total"], 4)
+
+    def test_unknown_module_id_rejected(self) -> None:
+        spec = _load_defects()
+        subs = [
+            {
+                "reviewer_id": "faro_1",
+                "group": "faro_audit",
+                "module_id": "99_nonexistent_module",
+                "detected_defects": [],
+                "review_seconds": 25.0,
+            }
+        ]
+        with self.assertRaises(ValueError):
+            score_study(subs, spec)
+
+    def test_null_review_seconds_and_partial_four_questions(self) -> None:
+        spec = _load_defects()
+        all_defect_ids = [
+            d["id"] for mod in spec["modules"] for d in mod["defects"]
+        ]
+        subs = [
+            {
+                "reviewer_id": "faro_1",
+                "group": "faro_audit",
+                "review_seconds": None,
+                "detected_defects": all_defect_ids,
+                "four_questions": {
+                    "01_uart_driver": spec["modules"][0]["factual_four_questions"],
+                },
+            },
+            {
+                "reviewer_id": "faro_2",
+                "group": "faro_audit",
+                "review_seconds": None,
+                "modules": {
+                    "01_uart_driver": {
+                        "detected_defects": [spec["modules"][0]["defects"][0]["id"]],
+                        "four_questions": spec["modules"][0]["factual_four_questions"],
+                    }
+                },
+            },
+            {
+                "reviewer_id": "ctrl_1",
+                "group": "control",
+                "review_seconds": None,
+                "modules": [
+                    {
+                        "module_id": "01_uart_driver",
+                        "detected_defects": [],
+                    }
+                ],
+            },
+        ]
+        report = score_study(subs, spec)
+        # faro_1 detected all 11 defects across all 4 modules even though four_questions only had 01_uart_driver;
+        # faro_2 detected 1 of 3 defects in 01_uart_driver => mean = (1.0 + 1/3) / 2 = 2/3.
+        self.assertAlmostEqual(
+            report["faro_audit"]["mean_defect_detection_rate"],
+            (1.0 + 1.0 / 3.0) / 2.0,
+        )
+        self.assertIsNone(report["faro_audit"]["mean_review_seconds"])
+        self.assertEqual(report["faro_audit"]["four_question_correct"], 8)
+        self.assertEqual(report["faro_audit"]["four_question_total"], 8)
+
+    def test_non_list_four_questions_values_treated_as_wrong(self) -> None:
+        spec = _load_defects()
+        # Use 01_uart_driver where error_variants is [] and external_caps is ["Alloc", "Hardware"]
+        uart_mod = spec["modules"][0]
+        subs = [
+            {
+                "reviewer_id": "faro_1",
+                "group": "faro_audit",
+                "module_id": uart_mod["id"],
+                "detected_defects": [],
+                "review_seconds": 30.0,
+                "four_questions": {
+                    "alloc": True,
+                    "suspends": False,
+                    "external_caps": "Alloc",
+                    "with_bindings": None,
+                    "error_variants": 123,
+                    "has_unsafe": True,
+                },
+            }
+        ]
+        report = score_study(subs, spec)
+        # Q1 (alloc+suspends) and Q4 (has_unsafe) pass; Q2 and Q3 fail without crashing
+        self.assertEqual(report["faro_audit"]["four_question_correct"], 2)
+        self.assertEqual(report["faro_audit"]["four_question_total"], 4)
+
+    def test_ensure_faro_binary_strips_rustflags_on_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            bin_path = tmp_root / "target" / "debug" / "faro"
+
+            def fake_run(cmd, cwd=None, env=None, timeout=None, check=None):
+                self.assertEqual(cmd, ["cargo", "build", "--locked", "-p", "faro-cli"])
+                self.assertNotIn("RUSTFLAGS", env)
+                self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
+                self.assertEqual(timeout, 60)
+                bin_path.parent.mkdir(parents=True, exist_ok=True)
+                bin_path.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with patch.dict(
+                os.environ,
+                {"RUSTFLAGS": "-D warnings", "CARGO_ENCODED_RUSTFLAGS": "-D\x1fwarnings"},
+            ):
+                with patch("audit_study.score_study.subprocess.run", side_effect=fake_run):
+                    resolved = ensure_faro_binary(tmp_root)
+            self.assertEqual(resolved, bin_path)
 
 
 if __name__ == "__main__":
