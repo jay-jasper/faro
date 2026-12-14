@@ -3,7 +3,13 @@ use crate::ir::{
     BlockId, ContractKind, LocalId, MatchTestKind, MirCallee, MirConst, MirFn, MirFnId, MirProgram,
     MirStmt, Operand, Place, Projection, Rvalue, Terminator,
 };
-use crate::value::{ContractMode, EvalOutcome, PlaceRef, RuntimeProj, Trap, TrapKind, Value};
+use crate::runtime::{
+    find_button_handler, find_checkbox_handler, find_input_handler, project_mmio_field,
+    value_to_volatile_raw, volatile_raw_to_value, MmioBus, RuntimeState, TaskScheduler, UiRuntime,
+};
+use crate::value::{
+    ContractMode, EvalOutcome, PlaceRef, RuntimeProj, Trap, TrapKind, Value, ViewNode,
+};
 use faro_diag::Span;
 use faro_syntax::ast::{BinaryOp, ParamMode, UnaryOp};
 use faro_types::ty::{PrimTy, Ty};
@@ -84,11 +90,13 @@ pub struct Interpreter {
     pub(crate) loop_info_cache: BTreeMap<MirFnId, FnLoopInfo>,
     pub(crate) steps: usize,
     pub(crate) initialized: bool,
+    pub(crate) runtime: RuntimeState,
 }
 
 impl Interpreter {
     /// Creates a new interpreter for `program` using `config`.
     pub fn new(program: MirProgram, config: RuntimeConfig) -> Self {
+        let clock = config.clock_now;
         Self {
             program,
             config,
@@ -102,6 +110,86 @@ impl Interpreter {
             loop_info_cache: BTreeMap::new(),
             steps: 0,
             initialized: false,
+            runtime: RuntimeState::new(clock),
+        }
+    }
+
+    /// Returns an immutable reference to the simulated MMIO bus.
+    pub fn mmio(&self) -> &MmioBus {
+        &self.runtime.mmio
+    }
+
+    /// Returns a mutable reference to the simulated MMIO bus.
+    pub fn mmio_mut(&mut self) -> &mut MmioBus {
+        &mut self.runtime.mmio
+    }
+
+    /// Returns an immutable reference to the simulated UI signal runtime.
+    pub fn ui(&self) -> &UiRuntime {
+        &self.runtime.ui
+    }
+
+    /// Returns a mutable reference to the simulated UI signal runtime.
+    pub fn ui_mut(&mut self) -> &mut UiRuntime {
+        &mut self.runtime.ui
+    }
+
+    /// Fires the `on_click` handler of the first button matching `label` in `view`.
+    pub fn fire_button_click(&mut self, view: &ViewNode, label: &str) -> Result<bool, Trap> {
+        let Some(handler) = find_button_handler(view, label).cloned() else {
+            return Ok(false);
+        };
+        self.invoke_ui_handler(handler, Vec::new(), &format!("button `{label}`"))
+    }
+
+    /// Fires the `on_change` handler of the `index`-th input in `view` with `new_value`.
+    pub fn fire_input_change(
+        &mut self,
+        view: &ViewNode,
+        index: usize,
+        new_value: String,
+    ) -> Result<bool, Trap> {
+        let Some(handler) = find_input_handler(view, index).cloned() else {
+            return Ok(false);
+        };
+        self.invoke_ui_handler(
+            handler,
+            vec![Value::Str(new_value)],
+            &format!("input #{index}"),
+        )
+    }
+
+    /// Fires the `on_toggle` handler of the `index`-th checkbox in `view` with `checked`.
+    pub fn fire_checkbox_toggle(
+        &mut self,
+        view: &ViewNode,
+        index: usize,
+        checked: bool,
+    ) -> Result<bool, Trap> {
+        let Some(handler) = find_checkbox_handler(view, index).cloned() else {
+            return Ok(false);
+        };
+        self.invoke_ui_handler(
+            handler,
+            vec![Value::Bool(checked)],
+            &format!("checkbox #{index}"),
+        )
+    }
+
+    fn invoke_ui_handler(
+        &mut self,
+        handler: Value,
+        args: Vec<Value>,
+        desc: &str,
+    ) -> Result<bool, Trap> {
+        let inout = vec![None; args.len()];
+        let (outcome, _) = self.invoke_closure(handler, args, inout)?;
+        match outcome {
+            EvalOutcome::Return(_) => Ok(true),
+            EvalOutcome::Fail(err) => Err(Trap::new(
+                TrapKind::Custom,
+                format!("UI handler for {desc} failed with `{err}`"),
+            )),
         }
     }
 
@@ -115,6 +203,7 @@ impl Interpreter {
         self.snapshots.clear();
         self.steps = 0;
         self.initialized = false;
+        self.runtime.reset(self.config.clock_now);
     }
 
     fn ensure_initialized(&mut self) -> Result<(), Trap> {
@@ -549,6 +638,11 @@ impl Interpreter {
                         inout_refs.push(iref);
                     }
 
+                    let dst_ty = if dst.projections.is_empty() {
+                        Some(&func.locals[dst.local.0].ty)
+                    } else {
+                        None
+                    };
                     let (outcome, _) = match callee {
                         MirCallee::Fn(fid) => {
                             self.call_fn_id_raw(*fid, arg_vals, inout_refs, BTreeMap::new())?
@@ -558,8 +652,9 @@ impl Interpreter {
                             self.invoke_closure(callee_val, arg_vals, inout_refs)?
                         }
                         MirCallee::CapOp { cap_name, op_name } => {
-                            let out = self
-                                .dispatch_cap_op(cap_name, op_name, arg_vals, inout_refs, span)?;
+                            let out = self.dispatch_cap_op(
+                                cap_name, op_name, arg_vals, inout_refs, dst_ty, span,
+                            )?;
                             (out, Vec::new())
                         }
                         MirCallee::Builtin { target, method } => {
@@ -1025,6 +1120,11 @@ impl Interpreter {
                     }
                 }
             }
+            Value::Closure { captures, .. } => {
+                for (_, cap_val) in captures.into_iter().rev() {
+                    self.discard_unique_value(cap_val, span)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1036,6 +1136,7 @@ impl Interpreter {
         op_name: &str,
         args: Vec<Value>,
         inout_refs: Vec<Option<PlaceRef>>,
+        dst_ty: Option<&Ty>,
         span: &Span,
     ) -> Result<EvalOutcome, Trap> {
         if let Some(cap_idx) = self.cap_stack.iter().rposition(|b| b.cap_name == cap_name) {
@@ -1087,9 +1188,9 @@ impl Interpreter {
         }
 
         match (cap_name, op_name) {
-            ("Clock", "now") => Ok(EvalOutcome::Return(Value::U64(self.config.clock_now))),
-            ("Hardware", _) => self.eval_hardware_cap_op(op_name, args, span),
-            ("Ui", _) => self.eval_ui_cap_op(op_name, args, span),
+            ("Clock", "now") => Ok(EvalOutcome::Return(Value::U64(self.runtime.clock))),
+            ("Hardware", _) => self.eval_hardware_cap_op(op_name, args, dst_ty, span),
+            ("Ui", _) => self.eval_ui_cap_op(op_name, args, dst_ty, span),
             _ => Err(Trap::with_span(
                 TrapKind::UnboundCapability,
                 format!("unbound capability `{cap_name}.{op_name}`"),
@@ -1098,46 +1199,329 @@ impl Interpreter {
         }
     }
 
-    /// Hook for Task 4's `Hardware.*` capability operations.
+    /// Evaluates `Hardware.map` and `Hardware.asm` capability operations.
     pub(crate) fn eval_hardware_cap_op(
         &mut self,
         op_name: &str,
-        _args: Vec<Value>,
+        args: Vec<Value>,
+        dst_ty: Option<&Ty>,
         span: &Span,
     ) -> Result<EvalOutcome, Trap> {
-        Err(Trap::with_span(
-            TrapKind::UnboundCapability,
-            format!("unbound capability `Hardware.{op_name}`"),
-            span.clone(),
-        ))
+        match op_name {
+            "map" => {
+                let addr_val = args.first().ok_or_else(|| {
+                    Trap::with_span(TrapKind::Custom, "Hardware.map missing addr", span.clone())
+                })?;
+                let base_addr = value_to_usize(addr_val, Some(span))?;
+                let type_name = match dst_ty {
+                    Some(Ty::Named { name, args: targs }) if name == "Mmio" => {
+                        match targs.first() {
+                            Some(Ty::Named { name: inner, .. }) => inner.clone(),
+                            Some(other) => other.display(),
+                            None => String::new(),
+                        }
+                    }
+                    _ => match args.get(1) {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => String::new(),
+                    },
+                };
+                if let Some(sdef) = self.program.structs.get(&type_name) {
+                    if !sdef.is_repr_c {
+                        return Err(Trap::with_span(
+                            TrapKind::Custom,
+                            format!("`Mmio<{type_name}>` requires `@repr(C)`"),
+                            span.clone(),
+                        ));
+                    }
+                }
+                Ok(EvalOutcome::Return(Value::Mmio {
+                    type_name,
+                    base_addr,
+                }))
+            }
+            "asm" => {
+                let instr = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    other => {
+                        return Err(Trap::with_span(
+                            TrapKind::Custom,
+                            format!("Hardware.asm expects static str, got {other:?}"),
+                            span.clone(),
+                        ))
+                    }
+                };
+                self.runtime.mmio.record_asm(instr);
+                Ok(EvalOutcome::Return(Value::Unit))
+            }
+            _ => Err(Trap::with_span(
+                TrapKind::UnboundCapability,
+                format!("unbound capability `Hardware.{op_name}`"),
+                span.clone(),
+            )),
+        }
     }
 
-    /// Hook for Task 4's `Ui.*` capability operations.
+    /// Evaluates `Ui.signal`, `Ui.read`, `Ui.try_read`, `Ui.set`, `Ui.update`, and `Ui.dispose`.
     pub(crate) fn eval_ui_cap_op(
         &mut self,
         op_name: &str,
-        _args: Vec<Value>,
+        args: Vec<Value>,
+        dst_ty: Option<&Ty>,
         span: &Span,
     ) -> Result<EvalOutcome, Trap> {
-        Err(Trap::with_span(
-            TrapKind::UnboundCapability,
-            format!("unbound capability `Ui.{op_name}`"),
-            span.clone(),
-        ))
+        let with_span = |mut trap: Trap| -> Trap {
+            if trap.span.is_none() {
+                trap.span = Some(span.clone());
+            }
+            trap
+        };
+        match op_name {
+            "signal" => {
+                let initial = args.into_iter().next().ok_or_else(|| {
+                    Trap::with_span(
+                        TrapKind::Custom,
+                        "Ui.signal missing initial value",
+                        span.clone(),
+                    )
+                })?;
+                let type_name = match dst_ty {
+                    Some(Ty::Named { name, args: targs }) if name == "Signal" => {
+                        targs.first().map(Ty::display).unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                let type_name = if type_name.is_empty() {
+                    builtins::value_type_name(&initial)
+                } else {
+                    type_name
+                };
+                Ok(EvalOutcome::Return(
+                    self.runtime.ui.create(initial, type_name),
+                ))
+            }
+            "read" => {
+                let (id, gen) = extract_signal_id(args.first(), "Ui.read", span)?;
+                let val = self.runtime.ui.read(id, gen).map_err(with_span)?;
+                Ok(EvalOutcome::Return(val))
+            }
+            "try_read" => {
+                let (id, gen) = extract_signal_id(args.first(), "Ui.try_read", span)?;
+                let opt = self.runtime.ui.try_read(id, gen);
+                Ok(EvalOutcome::Return(Value::Option(opt.map(Box::new))))
+            }
+            "set" => {
+                let (id, gen) = extract_signal_id(args.first(), "Ui.set", span)?;
+                let val = args.get(1).cloned().ok_or_else(|| {
+                    Trap::with_span(TrapKind::Custom, "Ui.set missing value", span.clone())
+                })?;
+                self.runtime.ui.set(id, gen, val).map_err(with_span)?;
+                Ok(EvalOutcome::Return(Value::Unit))
+            }
+            "update" => {
+                let (id, gen) = extract_signal_id(args.first(), "Ui.update", span)?;
+                let closure = args.get(1).cloned().ok_or_else(|| {
+                    Trap::with_span(TrapKind::Custom, "Ui.update missing closure", span.clone())
+                })?;
+                let cur = self.runtime.ui.read(id, gen).map_err(with_span)?;
+                let (outcome, _) = self.invoke_closure(closure, vec![cur], vec![None])?;
+                match outcome {
+                    EvalOutcome::Return(next_val) => {
+                        self.runtime.ui.set(id, gen, next_val).map_err(with_span)?;
+                        Ok(EvalOutcome::Return(Value::Unit))
+                    }
+                    EvalOutcome::Fail(err) => Ok(EvalOutcome::Fail(err)),
+                }
+            }
+            "dispose" => {
+                let (id, gen) = extract_signal_id(args.first(), "Ui.dispose", span)?;
+                self.runtime.ui.dispose(id, gen).map_err(with_span)?;
+                Ok(EvalOutcome::Return(Value::Unit))
+            }
+            _ => Err(Trap::with_span(
+                TrapKind::UnboundCapability,
+                format!("unbound capability `Ui.{op_name}`"),
+                span.clone(),
+            )),
+        }
     }
 
-    /// Hook for Task 4's `Volatile.*` operations.
+    /// Evaluates `Volatile.read` and `Volatile.write` on simulated MMIO registers.
     pub(crate) fn eval_volatile_op(
         &mut self,
         method: &str,
-        _args: Vec<Value>,
+        args: Vec<Value>,
         span: &Span,
     ) -> Result<EvalOutcome, Trap> {
-        Err(Trap::with_span(
-            TrapKind::Custom,
-            format!("`Volatile.{method}` requires hardware simulation"),
-            span.clone(),
-        ))
+        let Some(Value::Volatile {
+            addr,
+            width,
+            ty_name,
+        }) = args.first()
+        else {
+            return Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("Volatile.{method} expected Volatile receiver"),
+                span.clone(),
+            ));
+        };
+        match method {
+            "read" => {
+                let raw = self.runtime.mmio.read(*addr, *width);
+                let val = volatile_raw_to_value(raw, ty_name, *width, span)?;
+                Ok(EvalOutcome::Return(val))
+            }
+            "write" => {
+                let val = args.get(1).ok_or_else(|| {
+                    Trap::with_span(
+                        TrapKind::Custom,
+                        "Volatile.write missing value",
+                        span.clone(),
+                    )
+                })?;
+                let raw = value_to_volatile_raw(val, span)?;
+                self.runtime.mmio.write(*addr, *width, raw);
+                Ok(EvalOutcome::Return(Value::Unit))
+            }
+            _ => Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("unknown Volatile method `{method}`"),
+                span.clone(),
+            )),
+        }
+    }
+
+    /// Evaluates `task.*` builtins (`task.scope`).
+    pub(crate) fn eval_task_builtin(
+        &mut self,
+        method: &str,
+        args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        match method {
+            "scope" => self.eval_task_scope(args, span),
+            _ => Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("unknown task builtin `task.{method}`"),
+                span.clone(),
+            )),
+        }
+    }
+
+    /// Evaluates `TaskScope.spawn` and `TaskScope.spawn_parallel`.
+    pub(crate) fn eval_task_scope_method(
+        &mut self,
+        method: &str,
+        args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        match method {
+            "spawn" | "spawn_parallel" => {
+                let (scope_id, task_closure) = match args.len() {
+                    2 => {
+                        let sid = TaskScheduler::extract_scope_id(&args[0]).ok_or_else(|| {
+                            Trap::with_span(
+                                TrapKind::Custom,
+                                format!("TaskScope.{method} expected TaskScope receiver"),
+                                span.clone(),
+                            )
+                        })?;
+                        (Some(sid), args[1].clone())
+                    }
+                    1 => (None, args[0].clone()),
+                    _ => {
+                        return Err(Trap::with_span(
+                            TrapKind::Custom,
+                            format!("TaskScope.{method} expected task closure"),
+                            span.clone(),
+                        ))
+                    }
+                };
+                if !matches!(task_closure, Value::Closure { .. }) {
+                    return Err(Trap::with_span(
+                        TrapKind::Custom,
+                        format!("TaskScope.{method} expected closure, got `{task_closure}`"),
+                        span.clone(),
+                    ));
+                }
+                self.runtime
+                    .scheduler
+                    .enqueue(scope_id, task_closure)
+                    .map_err(|mut t| {
+                        t.span = Some(span.clone());
+                        t
+                    })?;
+                Ok(EvalOutcome::Return(Value::Unit))
+            }
+            _ => Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("unknown TaskScope method `{method}`"),
+                span.clone(),
+            )),
+        }
+    }
+
+    fn eval_task_scope(&mut self, args: Vec<Value>, span: &Span) -> Result<EvalOutcome, Trap> {
+        let body_closure = args.into_iter().next().ok_or_else(|| {
+            Trap::with_span(
+                TrapKind::Custom,
+                "task.scope missing body closure",
+                span.clone(),
+            )
+        })?;
+        let scope_handle = self.runtime.scheduler.push_scope();
+        let scope_id = TaskScheduler::extract_scope_id(&scope_handle).ok_or_else(|| {
+            Trap::with_span(TrapKind::Custom, "invalid TaskScope handle", span.clone())
+        })?;
+
+        let body_res = self.invoke_closure(body_closure, vec![scope_handle], vec![None]);
+        let queued_tasks = self.runtime.scheduler.pop_scope(scope_id);
+
+        let body_outcome = match body_res {
+            Ok((outcome, _)) => outcome,
+            Err(trap) => {
+                for task in queued_tasks.into_iter().rev() {
+                    let _ = self.discard_unique_value(task, span);
+                }
+                return Err(trap);
+            }
+        };
+
+        if let Some(err) = extract_fail_outcome(body_outcome) {
+            self.cancel_remaining_tasks(queued_tasks.into_iter(), span)?;
+            return Ok(EvalOutcome::Fail(err));
+        }
+
+        let mut iter = queued_tasks.into_iter();
+        while let Some(task) = iter.next() {
+            match self.invoke_closure(task, Vec::new(), Vec::new()) {
+                Ok((outcome, _)) => {
+                    if let Some(err) = extract_fail_outcome(outcome) {
+                        self.cancel_remaining_tasks(iter, span)?;
+                        return Ok(EvalOutcome::Fail(err));
+                    }
+                }
+                Err(trap) => {
+                    for rem in iter.rev() {
+                        let _ = self.discard_unique_value(rem, span);
+                    }
+                    return Err(trap);
+                }
+            }
+        }
+
+        Ok(EvalOutcome::Return(Value::Unit))
+    }
+
+    fn cancel_remaining_tasks(
+        &mut self,
+        remaining: impl DoubleEndedIterator<Item = Value>,
+        span: &Span,
+    ) -> Result<(), Trap> {
+        for task in remaining.rev() {
+            self.discard_unique_value(task, span)?;
+        }
+        Ok(())
     }
 
     /// Hook for Task 4's `extern` FFI operations.
@@ -1557,20 +1941,36 @@ impl Interpreter {
 
         for (step, proj) in projs.iter().enumerate() {
             match proj {
-                RuntimeProj::Field(name) => {
-                    let Value::Struct { fields, type_name } = cur else {
+                RuntimeProj::Field(name) => match cur {
+                    Value::Struct { fields, type_name } => {
+                        cur = fields.get(name).ok_or_else(|| {
+                            Trap::new(
+                                TrapKind::Custom,
+                                format!("missing field `{name}` on `{type_name}`"),
+                            )
+                        })?;
+                    }
+                    Value::Mmio {
+                        type_name,
+                        base_addr,
+                    } => {
+                        let volatile =
+                            project_mmio_field(&self.program, type_name, *base_addr, name)?;
+                        if step + 1 < projs.len() {
+                            return Err(Trap::new(
+                                TrapKind::Custom,
+                                format!("unexpected projection after MMIO field `{name}`"),
+                            ));
+                        }
+                        return Ok(volatile);
+                    }
+                    other => {
                         return Err(Trap::new(
                             TrapKind::Custom,
-                            format!("expected struct for field `{name}`, got `{cur}`"),
+                            format!("expected struct or Mmio for field `{name}`, got `{other}`"),
                         ));
-                    };
-                    cur = fields.get(name).ok_or_else(|| {
-                        Trap::new(
-                            TrapKind::Custom,
-                            format!("missing field `{name}` on `{type_name}`"),
-                        )
-                    })?;
-                }
+                    }
+                },
                 RuntimeProj::TupleIndex(idx) => {
                     let Value::Tuple(elems) = cur else {
                         return Err(Trap::new(
@@ -2028,6 +2428,25 @@ impl Interpreter {
                 Ok(Value::Range { start, end })
             }
         }
+    }
+}
+
+fn extract_signal_id(val: Option<&Value>, op: &str, span: &Span) -> Result<(usize, u64), Trap> {
+    match val {
+        Some(Value::Signal { id, generation, .. }) => Ok((*id, *generation)),
+        other => Err(Trap::with_span(
+            TrapKind::Custom,
+            format!("{op} expected Signal, got {other:?}"),
+            span.clone(),
+        )),
+    }
+}
+
+fn extract_fail_outcome(outcome: EvalOutcome) -> Option<Value> {
+    match outcome {
+        EvalOutcome::Fail(err) => Some(err),
+        EvalOutcome::Return(Value::Result(Err(err))) => Some(*err),
+        EvalOutcome::Return(_) => None,
     }
 }
 

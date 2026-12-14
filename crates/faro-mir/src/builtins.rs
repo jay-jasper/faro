@@ -1,9 +1,9 @@
 use crate::interp::Interpreter;
 use crate::ir::MirProgram;
+use crate::runtime::type_name_size_and_align;
 use crate::value::{EvalOutcome, PlaceRef, RuntimeProj, Trap, TrapKind, Value, ViewNode};
 use faro_diag::Span;
 use faro_types::ty::{PrimTy, Ty};
-use std::collections::HashSet;
 
 pub fn eval_builtin(
     interp: &mut Interpreter,
@@ -26,6 +26,8 @@ pub fn eval_builtin(
         "Store" => eval_store_builtin(interp, method, args, inout_places, span),
         "Atomic" => eval_atomic_builtin(interp, method, args, span),
         "ui" => eval_ui_builtin(method, args, span),
+        "task" => interp.eval_task_builtin(method, args, span),
+        "TaskScope" => interp.eval_task_scope_method(method, args, span),
         "Volatile" => interp.eval_volatile_op(method, args, span),
         "extern" => interp.eval_extern_fn(method, args, span),
         prim if is_prim_target(prim) => eval_prim_builtin(prim, method, args, span),
@@ -1256,7 +1258,7 @@ fn eval_shared_builtin(
     }
 }
 
-fn value_type_name(v: &Value) -> String {
+pub(crate) fn value_type_name(v: &Value) -> String {
     match v {
         Value::Unit => "()".into(),
         Value::Bool(_) => "bool".into(),
@@ -1572,7 +1574,7 @@ fn eval_ui_builtin(method: &str, mut args: Vec<Value>, span: &Span) -> Result<Ev
                 }
             };
             let children = match children_val {
-                Value::Vec(vs) => vs
+                Value::Vec(vs) | Value::Array(vs) => vs
                     .into_iter()
                     .map(|v| match v {
                         Value::View(n) => Ok(n),
@@ -1675,121 +1677,5 @@ fn expect_str(v: Option<&Value>, span: &Span) -> Result<String, Trap> {
             format!("expected str/String, got {other:?}"),
             span.clone(),
         )),
-    }
-}
-
-fn align_up(offset: usize, align: usize) -> usize {
-    let a = align.max(1);
-    let rem = offset % a;
-    if rem == 0 {
-        offset
-    } else {
-        offset + (a - rem)
-    }
-}
-
-fn type_name_size_and_align(program: &MirProgram, type_name: &str) -> (usize, usize) {
-    let ptr = std::mem::size_of::<usize>();
-    match type_name.trim() {
-        "()" | "Never" => (0, 1),
-        "u8" | "i8" | "bool" => (1, 1),
-        "u16" | "i16" => (2, 2),
-        "u32" | "i32" | "f32" | "char" => (4, 4),
-        "u64" | "i64" | "f64" => (8, 8),
-        "usize" | "isize" => (ptr, ptr),
-        "str" | "Slice" | "MutSlice" | "StaticSlice" => (2 * ptr, ptr),
-        "String" | "Vec" | "Map" | "Shared" | "Store" | "Handle" | "Signal" | "View" | "Ref"
-        | "MutRef" | "Ptr" | "MutPtr" | "Mmio" => (ptr, ptr),
-        other => {
-            let mut visiting = HashSet::new();
-            struct_or_enum_size_and_align(program, other, &mut visiting)
-        }
-    }
-}
-
-fn struct_or_enum_size_and_align(
-    program: &MirProgram,
-    name: &str,
-    visiting: &mut HashSet<String>,
-) -> (usize, usize) {
-    if !visiting.insert(name.to_string()) {
-        return (std::mem::size_of::<usize>(), std::mem::align_of::<usize>());
-    }
-    let res = if let Some(sdef) = program.structs.get(name) {
-        let mut offset = 0usize;
-        let mut max_align = 1usize;
-        for (_, fty) in &sdef.fields {
-            let (fs, fa) = ty_size_and_align(program, fty, visiting);
-            let fa = fa.max(1);
-            offset = align_up(offset, fa) + fs;
-            max_align = max_align.max(fa);
-        }
-        (align_up(offset, max_align), max_align)
-    } else if let Some(variants) = program.enums.get(name) {
-        if variants.len() <= 256 {
-            (1, 1)
-        } else {
-            (4, 4)
-        }
-    } else {
-        (std::mem::size_of::<usize>(), std::mem::align_of::<usize>())
-    };
-    visiting.remove(name);
-    res
-}
-
-fn ty_size_and_align(
-    program: &MirProgram,
-    ty: &Ty,
-    visiting: &mut HashSet<String>,
-) -> (usize, usize) {
-    let ptr = std::mem::size_of::<usize>();
-    match ty {
-        Ty::Prim(PrimTy::Unit) | Ty::Prim(PrimTy::Never) => (0, 1),
-        Ty::Prim(PrimTy::U8 | PrimTy::I8 | PrimTy::Bool) => (1, 1),
-        Ty::Prim(PrimTy::U16 | PrimTy::I16) => (2, 2),
-        Ty::Prim(PrimTy::U32 | PrimTy::I32 | PrimTy::F32 | PrimTy::Char) => (4, 4),
-        Ty::Prim(PrimTy::U64 | PrimTy::I64 | PrimTy::F64) => (8, 8),
-        Ty::Prim(PrimTy::Usize | PrimTy::Isize) => (ptr, ptr),
-        Ty::Prim(PrimTy::Str | PrimTy::StaticStr) | Ty::StrLit => (2 * ptr, ptr),
-        Ty::Prim(PrimTy::String) => (ptr, ptr),
-        Ty::IntVar => (8, 8),
-        Ty::FloatVar => (8, 8),
-        Ty::Array(elem, len) => {
-            let (s, a) = ty_size_and_align(program, elem, visiting);
-            (align_up(s, a.max(1)) * len, a.max(1))
-        }
-        Ty::Tuple(elems) => {
-            let mut offset = 0usize;
-            let mut max_align = 1usize;
-            for et in elems {
-                let (es, ea) = ty_size_and_align(program, et, visiting);
-                let ea = ea.max(1);
-                offset = align_up(offset, ea) + es;
-                max_align = max_align.max(ea);
-            }
-            (align_up(offset, max_align), max_align)
-        }
-        Ty::Named { name, args } => match name.as_str() {
-            "Volatile" | "Atomic" if args.len() == 1 => {
-                ty_size_and_align(program, &args[0], visiting)
-            }
-            "Slice" | "MutSlice" | "StaticSlice" => (2 * ptr, ptr),
-            "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio" | "Shared" | "Vec" | "Map" | "Store"
-            | "Handle" | "Signal" | "View" => (ptr, ptr),
-            "Option" if args.len() == 1 => {
-                let (ps, pa) = ty_size_and_align(program, &args[0], visiting);
-                let align = pa.max(1);
-                (align_up(1, align) + ps, align)
-            }
-            other => struct_or_enum_size_and_align(program, other, visiting),
-        },
-        Ty::Range(inner) => {
-            let (es, ea) = ty_size_and_align(program, inner, visiting);
-            let ea = ea.max(1);
-            (align_up(es, ea) * 2, ea)
-        }
-        Ty::Fn { .. } => (ptr, ptr),
-        Ty::TypeParam(_) | Ty::ErrorUnion(_) | Ty::Error => (ptr, ptr),
     }
 }

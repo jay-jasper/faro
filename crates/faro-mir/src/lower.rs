@@ -3613,7 +3613,12 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                                 .or_else(|| self.lowerer.symbols().lookup_cap_op(head, field))
                                 .or_else(|| self.lowerer.symbols().lookup_method(head, field))
                             {
-                                param_modes = finfo.params.iter().map(|p| p.mode).collect();
+                                param_modes = finfo
+                                    .params
+                                    .iter()
+                                    .filter(|p| !p.is_self)
+                                    .map(|p| p.mode)
+                                    .collect();
                                 resolved_assoc = true;
                             }
                         }
