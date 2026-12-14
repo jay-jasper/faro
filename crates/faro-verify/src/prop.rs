@@ -193,22 +193,8 @@ pub fn run_property_tests(
         }
         let boundary_bias = attempt % 2 == 0;
         let Some(args) = generate_args(func, program, &mut rng, boundary_bias) else {
-            return (
-                PropertyTestResult {
-                    fn_name,
-                    owner,
-                    module,
-                    passed: true,
-                    skipped_reason: Some("function has non-generatable parameter type".to_string()),
-                    cases_run,
-                    passed_cases,
-                    fail_cases,
-                    discarded_inputs,
-                    counterexample: None,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                },
-                witnesses,
-            );
+            discarded_inputs += 1;
+            continue;
         };
 
         if !args
@@ -645,5 +631,144 @@ contract {
         assert!(expr_res.passed, "Expr property test failed: {expr_res:#?}");
         assert_eq!(expr_res.cases_run, 48);
         assert_eq!(expr_w.len(), 48);
+    }
+
+    #[test]
+    fn filters_nested_struct_and_vec_struct_invariants_cleanly() {
+        let prog = compile_src(
+            "nested_inv.faro",
+            r#"
+pub struct Pos {
+    pub x: u32,
+    invariant x > 0
+}
+
+pub struct Wrapper {
+    pub inner: Pos,
+    pub items: Vec<Pos>,
+}
+
+pub fn check_wrapper(w: Wrapper) -> u32
+contract {
+    ensure result == w.inner.x
+    ensure forall(0..w.items.len(), |i| w.items[i].x > 0)
+} {
+    return w.inner.x
+}
+"#,
+        );
+        let cfg = VerifyConfig::default();
+        let fn_id = prog
+            .lookup_fn("nested_inv.faro", "check_wrapper")
+            .expect("check_wrapper");
+
+        // Direct unit check on `check_value_invariants` for nested struct and Vec<Struct>.
+        let mut valid_pos_fields = std::collections::BTreeMap::new();
+        valid_pos_fields.insert("x".to_string(), Value::U32(5));
+        let valid_pos = Value::Struct {
+            type_name: "Pos".to_string(),
+            fields: valid_pos_fields,
+        };
+        let mut invalid_pos_fields = std::collections::BTreeMap::new();
+        invalid_pos_fields.insert("x".to_string(), Value::U32(0));
+        let invalid_pos = Value::Struct {
+            type_name: "Pos".to_string(),
+            fields: invalid_pos_fields,
+        };
+
+        let mut valid_wrapper_fields = std::collections::BTreeMap::new();
+        valid_wrapper_fields.insert("inner".to_string(), valid_pos.clone());
+        valid_wrapper_fields.insert("items".to_string(), Value::Vec(vec![valid_pos.clone()]));
+        let valid_wrapper = Value::Struct {
+            type_name: "Wrapper".to_string(),
+            fields: valid_wrapper_fields,
+        };
+        assert!(check_value_invariants(&valid_wrapper, &prog, &cfg));
+
+        let mut bad_nested_fields = std::collections::BTreeMap::new();
+        bad_nested_fields.insert("inner".to_string(), invalid_pos.clone());
+        bad_nested_fields.insert("items".to_string(), Value::Vec(vec![valid_pos.clone()]));
+        let bad_nested = Value::Struct {
+            type_name: "Wrapper".to_string(),
+            fields: bad_nested_fields,
+        };
+        assert!(!check_value_invariants(&bad_nested, &prog, &cfg));
+
+        let mut bad_vec_fields = std::collections::BTreeMap::new();
+        bad_vec_fields.insert("inner".to_string(), valid_pos);
+        bad_vec_fields.insert("items".to_string(), Value::Vec(vec![invalid_pos]));
+        let bad_vec = Value::Struct {
+            type_name: "Wrapper".to_string(),
+            fields: bad_vec_fields,
+        };
+        assert!(!check_value_invariants(&bad_vec, &prog, &cfg));
+
+        let (res, witnesses) = run_property_tests(&prog, fn_id, &cfg);
+        assert!(res.passed, "Wrapper property test failed: {res:#?}");
+        assert_eq!(res.cases_run, 48);
+        assert_eq!(witnesses.len(), 48);
+        assert!(
+            res.discarded_inputs > 0,
+            "expected invalid nested Pos inputs to be discarded: {res:#?}"
+        );
+    }
+
+    #[test]
+    fn max_depth_generation_failure_retries_instead_of_aborting() {
+        let prog = compile_src(
+            "depth_retry.faro",
+            r#"
+pub enum Deep {
+    Step(Option<Shared<Deep>>),
+}
+
+pub struct S6 { pub x: u32 }
+pub struct S5 { pub f: S6 }
+pub struct S4 { pub f: S5 }
+pub struct S3 { pub f: S4 }
+pub struct S2 { pub f: S3 }
+pub struct S1 { pub f: S2 }
+pub struct S0 { pub f: S1 }
+
+pub fn accept_deep(d: Deep) -> u32
+contract {
+    ensure result == 1
+} {
+    return 1
+}
+
+pub fn too_deep(s: S0) -> u32
+contract {
+    ensure result == s.f.f.f.f.f.f.x
+} {
+    return s.f.f.f.f.f.f.x
+}
+"#,
+        );
+        let cfg = VerifyConfig {
+            cases_per_fn: 12,
+            max_attempts_factor: 8,
+            ..VerifyConfig::default()
+        };
+        let fn_id = prog.lookup_fn("depth_retry.faro", "accept_deep").unwrap();
+        let (res, _) = run_property_tests(&prog, fn_id, &cfg);
+        assert!(res.passed);
+        assert_ne!(
+            res.skipped_reason.as_deref(),
+            Some("function has non-generatable parameter type")
+        );
+        assert_eq!(res.cases_run, 12);
+
+        // `S0` is generatable upfront, hits `MAX_DEPTH` in `generate_args`, retries all attempts,
+        // and does NOT misreport `"function has non-generatable parameter type"`.
+        let deep_id = prog.lookup_fn("depth_retry.faro", "too_deep").unwrap();
+        let (deep_res, _) = run_property_tests(&prog, deep_id, &cfg);
+        assert!(deep_res.passed);
+        assert_eq!(deep_res.cases_run, 0);
+        assert_eq!(deep_res.discarded_inputs, 12 * 8);
+        assert_eq!(
+            deep_res.skipped_reason.as_deref(),
+            Some("could not generate inputs satisfying preconditions")
+        );
     }
 }

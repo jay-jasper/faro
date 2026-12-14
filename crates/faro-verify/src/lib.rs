@@ -59,12 +59,14 @@ fn matches_symbol_filter(func: &MirFn, sym: &str) -> bool {
         return true;
     }
     if let Some(ref owner) = func.owner {
-        if format!("{owner}.{}", func.name) == norm {
+        let owner_norm = owner.replace("::", ".");
+        if format!("{owner}.{}", func.name) == norm || format!("{owner_norm}.{}", func.name) == norm
+        {
             return true;
         }
         if format!("{}.{owner}.{}", func.module_id, func.name) == norm
             || format!(
-                "{}.{owner}.{}",
+                "{}.{owner_norm}.{}",
                 func.module_id.replace("::", "."),
                 func.name
             ) == norm
@@ -75,7 +77,8 @@ fn matches_symbol_filter(func: &MirFn, sym: &str) -> bool {
     if let Some((_, inline_mod)) = func.module_id.split_once("::") {
         let mod_norm = inline_mod.replace("::", ".");
         if let Some(ref owner) = func.owner {
-            if format!("{mod_norm}.{owner}.{}", func.name) == norm {
+            let owner_norm = owner.replace("::", ".");
+            if format!("{mod_norm}.{owner_norm}.{}", func.name) == norm {
                 return true;
             }
         } else if format!("{mod_norm}.{}", func.name) == norm {

@@ -486,7 +486,7 @@ pub fn generate_value(
                         return Some(Value::Map(Vec::new()));
                     }
                     let len = rng.gen_range(4);
-                    let mut entries = Vec::with_capacity(len);
+                    let mut entries: Vec<(Value, Value)> = Vec::with_capacity(len);
                     for _ in 0..len {
                         let Some(k) =
                             generate_value(&args[0], program, rng, depth + 1, boundary_bias)
@@ -498,7 +498,12 @@ pub fn generate_value(
                         else {
                             break;
                         };
-                        entries.push((k, v));
+                        if !entries
+                            .iter()
+                            .any(|(ek, _)| ek.structural_eq(&k) == Some(true))
+                        {
+                            entries.push((k, v));
+                        }
                     }
                     Some(Value::Map(entries))
                 }
@@ -898,5 +903,28 @@ pub fn step(o: Outer, k: u32) -> u32 {
         assert_eq!(args.len(), 2);
         assert!(matches!(args[0], Value::Struct { .. }));
         assert!(matches!(args[1], Value::U32(_)));
+    }
+
+    #[test]
+    fn generates_maps_without_duplicate_keys() {
+        let prog = MirProgram::new();
+        let map_ty = named("Map", vec![Ty::Prim(PrimTy::Bool), Ty::Prim(PrimTy::U32)]);
+        let mut rng = Rng::new(0xDEAD_BEEF);
+        for i in 0..128 {
+            let val = generate_value(&map_ty, &prog, &mut rng, 0, i % 2 == 0).expect("Map");
+            let Value::Map(entries) = val else {
+                panic!("expected Value::Map, got {val:?}");
+            };
+            for a in 0..entries.len() {
+                for b in (a + 1)..entries.len() {
+                    assert_ne!(
+                        entries[a].0.structural_eq(&entries[b].0),
+                        Some(true),
+                        "duplicate map key generated: {:?}",
+                        entries
+                    );
+                }
+            }
+        }
     }
 }

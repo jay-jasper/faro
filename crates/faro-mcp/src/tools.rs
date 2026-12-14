@@ -869,6 +869,19 @@ fn mutation_result_to_json(r: &FnVerifyReport) -> Option<Json> {
     ]))
 }
 
+fn diagnostics_to_json(diags: &[faro_diag::Diagnostic]) -> Result<Json, ToolError> {
+    let mut diags_json = String::from("[");
+    for (idx, diag) in diags.iter().enumerate() {
+        if idx > 0 {
+            diags_json.push(',');
+        }
+        faro_diag::write_diagnostic(&mut diags_json, diag);
+    }
+    diags_json.push(']');
+    parse_json(&diags_json)
+        .map_err(|e| ToolError::ExecutionError(format!("failed to parse diagnostics JSON: {e}")))
+}
+
 fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolError> {
     if let Some(obj) = args.as_obj() {
         reject_unknown_keys(obj, &["symbol", "paths"], "run_contracts arguments")?;
@@ -892,7 +905,7 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
             .any(|f| fn_matches_symbol(f, &module.module, symbol))
     });
 
-    let verify_results = if report.ok && has_matching_fn {
+    let (verify_results, verify_diagnostics) = if report.ok && has_matching_fn {
         let verify_report = verify_workspace(&files, Some(symbol), &VerifyConfig::default());
         let applied: Vec<_> = verify_report
             .results
@@ -906,7 +919,9 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
                 let (audit_module, audit_owner) = match r.module.split_once("::") {
                     Some((file_mod, inline_mod)) => (
                         file_mod.to_string(),
-                        r.owner.clone().or_else(|| Some(inline_mod.to_string())),
+                        r.owner
+                            .clone()
+                            .or_else(|| Some(inline_mod.replace("::", "."))),
                     ),
                     None => (r.module.clone(), r.owner.clone()),
                 };
@@ -920,9 +935,9 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
             })
             .collect();
         report.apply_verification_results(&applied);
-        verify_report.results
+        (verify_report.results, verify_report.diagnostics)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let mut contracts = Vec::new();
@@ -990,7 +1005,10 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         }
     }
 
-    let status = if !matched {
+    let overall_ok = report.ok && verify_diagnostics.is_empty();
+    let status = if !verify_diagnostics.is_empty() {
+        "tier2_failed"
+    } else if !matched {
         "not_found"
     } else if verify_results.is_empty() {
         "no_contracts"
@@ -1032,7 +1050,7 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         ("found", Json::Bool(matched)),
         ("symbol", Json::Str(symbol.to_string())),
         ("status", Json::Str(status.to_string())),
-        ("ok", Json::Bool(report.ok)),
+        ("ok", Json::Bool(overall_ok)),
         ("contracts", Json::Array(contracts)),
         ("invariants", Json::Array(invariants)),
         ("verification", verification),
@@ -1045,6 +1063,8 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
                 entries.push(("diagnostics", diags.clone()));
             }
         }
+    } else if !verify_diagnostics.is_empty() {
+        entries.push(("diagnostics", diagnostics_to_json(&verify_diagnostics)?));
     }
 
     Ok(Json::obj(entries))
@@ -2651,17 +2671,7 @@ impl<'a> BlastWalker<'a> {
         affected_contracts.sort();
         affected_contracts.dedup();
 
-        let mut diags_json = String::from("[");
-        for (idx, diag) in self.checked.diagnostics.iter().enumerate() {
-            if idx > 0 {
-                diags_json.push(',');
-            }
-            faro_diag::write_diagnostic(&mut diags_json, diag);
-        }
-        diags_json.push(']');
-        let diagnostics = parse_json(&diags_json).map_err(|e| {
-            ToolError::ExecutionError(format!("failed to parse diagnostics JSON: {e}"))
-        })?;
+        let diagnostics = diagnostics_to_json(&self.checked.diagnostics)?;
 
         Ok(Json::obj([
             ("ok", Json::Bool(self.checked.diagnostics.is_empty())),
@@ -3501,6 +3511,73 @@ contract {
             .get("skipped_reason")
             .and_then(Json::as_str)
             .is_some());
+    }
+
+    #[test]
+    fn run_contracts_forwards_diagnostics_on_invalid_code_and_handles_inline_mod() {
+        let tmp = TempDir::new("contracts_diag_mod");
+        tmp.write(
+            "inline_mod.faro",
+            r#"pub mod inner {
+    pub fn inc(x: u64) -> u64
+    contract {
+        require x < 100
+        ensure result == x + 1
+    } {
+        return x + 1
+    }
+}
+"#,
+        );
+        let ws = McpWorkspace::new(tmp.path.clone());
+        let mod_res = call_tool(
+            &ws,
+            "run_contracts",
+            &Json::obj([("symbol", Json::Str("inner::inc".into()))]),
+        )
+        .expect("run_contracts inline mod");
+        assert_eq!(mod_res.get("ok").and_then(Json::as_bool), Some(true));
+        assert_eq!(mod_res.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            mod_res.get("status").and_then(Json::as_str),
+            Some("tier2_passed")
+        );
+        assert_eq!(
+            mod_res
+                .get("verification")
+                .and_then(|v| v.get("tier2_passed"))
+                .and_then(Json::as_bool),
+            Some(true)
+        );
+        assert!(mod_res
+            .get("verification")
+            .and_then(|v| v.get("kill_rate_pct"))
+            .and_then(Json::as_i64)
+            .is_some());
+
+        tmp.write(
+            "broken.faro",
+            r#"pub fn broken() -> u64 {
+    return Clock.now()
+}
+"#,
+        );
+        let diag_res = call_tool(
+            &ws,
+            "run_contracts",
+            &Json::obj([("symbol", Json::Str("broken".into()))]),
+        )
+        .expect("run_contracts invalid code");
+        assert_eq!(diag_res.get("ok").and_then(Json::as_bool), Some(false));
+        let diags = diag_res
+            .get("diagnostics")
+            .and_then(Json::as_array)
+            .expect("diagnostics array must be forwarded on invalid code");
+        assert!(!diags.is_empty());
+        assert_eq!(
+            diags[0].get("code").and_then(Json::as_str),
+            Some("E_CAP_MISSING")
+        );
     }
 
     #[test]

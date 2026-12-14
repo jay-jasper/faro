@@ -445,6 +445,28 @@ fn real_spec_examples_valid_workspace_tools_succeed() {
         r2_mut[0].get("kill_rate_pct").and_then(Json::as_i64),
         Some(50)
     );
+    let survivors = r2_mut[0]
+        .get("survivors")
+        .and_then(Json::as_array)
+        .expect("survivors array");
+    assert!(
+        !survivors.is_empty(),
+        "50% kill rate on 01_ledger_contract.faro must produce surviving mutants"
+    );
+    for s in survivors {
+        assert!(s.get("id").and_then(Json::as_i64).is_some());
+        assert!(s
+            .get("kind")
+            .and_then(Json::as_str)
+            .is_some_and(|k| !k.is_empty()));
+        assert!(s.get("block").and_then(Json::as_i64).is_some());
+        assert!(s
+            .get("description")
+            .and_then(Json::as_str)
+            .is_some_and(|d| !d.is_empty()));
+        assert_eq!(s.get("killed").and_then(Json::as_bool), Some(false));
+        assert_eq!(s.get("killed_by"), Some(&Json::Null));
+    }
 }
 
 #[test]

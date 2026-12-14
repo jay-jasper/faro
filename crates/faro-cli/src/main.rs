@@ -312,7 +312,9 @@ fn run_audit(args: &[String]) -> ExitCode {
                 let (audit_module, audit_owner) = match r.module.split_once("::") {
                     Some((file_mod, inline_mod)) => (
                         file_mod.to_string(),
-                        r.owner.clone().or_else(|| Some(inline_mod.to_string())),
+                        r.owner
+                            .clone()
+                            .or_else(|| Some(inline_mod.replace("::", "."))),
                     ),
                     None => (r.module.clone(), r.owner.clone()),
                 };
@@ -627,11 +629,22 @@ fn run_test(args: &[String]) -> ExitCode {
     );
     let report = interp.run_tests(filter.as_deref());
     let verify_report = if verify {
-        Some(verify_workspace(
-            &source_files,
-            filter.as_deref(),
-            &VerifyConfig::default(),
-        ))
+        let mut vr = verify_workspace(&source_files, None, &VerifyConfig::default());
+        if let Some(pat) = filter.as_deref() {
+            vr.results.retain(|r| {
+                let owner_qualified = match &r.owner {
+                    Some(owner) => format!("{owner}.{}", r.fn_name),
+                    None => r.fn_name.clone(),
+                };
+                let full_qualified = format!("{}::{owner_qualified}", r.module);
+                r.fn_name.contains(pat)
+                    || owner_qualified.contains(pat)
+                    || full_qualified.contains(pat)
+            });
+            vr.ok = vr.diagnostics.is_empty()
+                && vr.results.iter().all(|r| r.status != VerifyStatus::Failed);
+        }
+        Some(vr)
     } else {
         None
     };

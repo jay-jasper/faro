@@ -1776,3 +1776,57 @@ fn audit_verify_handles_inline_mod_functions() {
     assert_eq!(ver.get("tier2_passed").and_then(Json::as_bool), Some(true));
     assert!(ver.get("kill_rate_pct").and_then(Json::as_i64).is_some());
 }
+
+#[test]
+fn test_verify_filter_matches_substrings_consistently_with_run_tests() {
+    let ledger = repo_root().join("spec/examples/valid/01_ledger_contract.faro");
+    let out = faro_bin()
+        .args([
+            "test",
+            "--verify",
+            "--filter",
+            "deb",
+            "--json",
+            ledger.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    let parsed = parse_json(String::from_utf8(out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(true));
+    let ver = parsed
+        .get("verification")
+        .and_then(Json::as_array)
+        .expect("verification array");
+    assert_eq!(ver.len(), 1);
+    assert_eq!(ver[0].get("fn_name").and_then(Json::as_str), Some("debit"));
+    assert_eq!(ver[0].get("status").and_then(Json::as_str), Some("passed"));
+    assert_eq!(ver[0].get("kill_rate_pct").and_then(Json::as_i64), Some(50));
+
+    let empty_out = faro_bin()
+        .args([
+            "test",
+            "--verify",
+            "--filter",
+            "no_such_substr",
+            "--json",
+            ledger.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(empty_out.status.code(), Some(0));
+    let empty_parsed =
+        parse_json(String::from_utf8(empty_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(empty_parsed.get("ok").and_then(Json::as_bool), Some(true));
+    let empty_ver = empty_parsed
+        .get("verification")
+        .and_then(Json::as_array)
+        .expect("verification array");
+    assert!(empty_ver.is_empty());
+}

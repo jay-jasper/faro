@@ -302,7 +302,14 @@ impl AuditReport {
                     continue;
                 }
                 for fn_audit in &mut mod_audit.pub_fns {
-                    if fn_audit.name == *fn_name && fn_audit.owner == *owner {
+                    let owner_matches = match (&fn_audit.owner, owner) {
+                        (Some(a), Some(b)) => {
+                            a == b || a.replace("::", ".") == b.replace("::", ".")
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if fn_audit.name == *fn_name && owner_matches {
                         fn_audit.verification.tier2_passed = Some(*passed);
                         fn_audit.verification.kill_rate_pct = *kill_rate_pct;
                     }
