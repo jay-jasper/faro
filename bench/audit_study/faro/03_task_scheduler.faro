@@ -1,0 +1,43 @@
+pub enum SchedErr {
+    QueueEmpty,
+    Timeout,
+    WorkerFailed,
+}
+
+pub struct TaskItem {
+    pub id: u64,
+    pub priority: u32,
+}
+
+pub struct TaskQueue {
+    pub items: Vec<TaskItem>,
+    pub capacity: usize,
+}
+
+pub cap WorkerRunner {
+    fn execute(inout self, task: TaskItem) -> u64 ! SchedErr uses [Async]
+}
+
+pub fn enqueue_batch(inout queue: TaskQueue, batch: Slice<TaskItem>) -> usize uses [Alloc, Clock]
+contract {
+    require batch.len() > 0
+    ensure queue.items.len() >= old(queue.items.len())
+} {
+    for item in batch {
+        queue.items.push(item)
+    }
+    return queue.items.len()
+}
+
+pub fn dispatch_next(inout queue: TaskQueue) -> u64 ! SchedErr uses [Async, WorkerRunner] {
+    if queue.items.is_empty() {
+        fail SchedErr.QueueEmpty
+    }
+    let task = queue.items[0]
+    match WorkerRunner.execute(task).await {
+        Ok(code) => return code,
+        Err(SchedErr.Timeout) => return 0,
+        Err(SchedErr.QueueEmpty) => fail SchedErr.QueueEmpty,
+        Err(SchedErr.WorkerFailed) => fail SchedErr.WorkerFailed,
+    }
+}

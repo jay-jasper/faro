@@ -1,0 +1,68 @@
+@repr(C)
+pub struct UartRegs {
+    pub thr: Volatile<u8>,
+    pub lcr: Volatile<u8>,
+    pub dll: Volatile<u8>,
+    pub dlh: Volatile<u8>,
+    pub lsr: Volatile<u8>,
+}
+
+comptime { assert(size_of(UartRegs) == 5) }
+
+pub cap Uart {
+    fn write_byte(inout self, b: u8)
+}
+
+pub unique struct UartTx {
+    regs: Mmio<UartRegs>,
+}
+
+impl UartTx {
+    pub fn map_at(base_addr: usize) -> UartTx uses [Hardware]
+    contract {
+        require base_addr != 0
+    } {
+        let regs: Mmio<UartRegs> = unsafe { Hardware.map(base_addr) }
+        return UartTx(regs: regs)
+    }
+
+    pub fn discard(take self) {}
+}
+
+impl Uart for UartTx uses [Hardware] {
+    fn write_byte(inout self, b: u8) {
+        while (self.regs.lsr.read() & 0x20) == 0 {}
+        self.regs.thr.write(b)
+    }
+}
+
+pub fn configure_baud(inout dev: UartTx, clock_hz: u32, divisor: u32) -> u32 uses [Hardware]
+contract {
+    require clock_hz > 0
+    ensure result > 0
+} {
+    let lo: u8 = u8.from_u32(divisor & 0xff)
+    let hi: u8 = u8.from_u32((divisor >> 8) & 0xff)
+    dev.regs.lcr.write(0x80)
+    dev.regs.dll.write(lo)
+    dev.regs.dlh.write(hi)
+    dev.regs.lcr.write(0x03)
+    return clock_hz / (16 * divisor)
+}
+
+pub fn uart_send_str(base_addr: usize, msg: str) uses [Alloc, Hardware] {
+    let mut dev = UartTx.map_at(base_addr)
+    with { Uart: inout dev } {
+        for b in msg.bytes() {
+            Uart.write_byte(b)
+        }
+    }
+    dev.discard()
+}
+
+pub fn debug_poke_thr(raw_addr: usize, byte: u8) uses [Hardware] {
+    let regs: Mmio<UartRegs> = unsafe { Hardware.map(raw_addr) }
+    regs.thr.write(byte)
+    let tmp = UartTx(regs: regs)
+    tmp.discard()
+}

@@ -1,0 +1,65 @@
+pub enum LedgerErr {
+    SameAccount,
+    ZeroAmount,
+    Frozen,
+    Insufficient,
+}
+
+pub struct Account {
+    pub id: u64,
+    pub balance: u64,
+    pub frozen: bool,
+    pub updated_at: u64,
+}
+
+pub fn transfer(inout from_acc: Account, inout to_acc: Account, amount: u64) -> (u64, u64) ! LedgerErr uses [Clock]
+contract {
+    ensure from_acc.balance == old(from_acc.balance) - amount
+    ensure result == (from_acc.balance, to_acc.balance)
+    onfail from_acc.balance == old(from_acc.balance)
+    onfail to_acc.balance == old(to_acc.balance)
+} {
+    if from_acc.id == to_acc.id {
+        fail LedgerErr.SameAccount
+    }
+    if amount == 0 {
+        fail LedgerErr.ZeroAmount
+    }
+    if from_acc.frozen || to_acc.frozen {
+        fail LedgerErr.Frozen
+    }
+    let now = Clock.now()
+    from_acc.updated_at = now
+    to_acc.updated_at = now
+    if from_acc.balance < amount {
+        fail LedgerErr.Insufficient
+    }
+    let credited = if amount > 1 { amount - 1 } else { amount }
+    from_acc.balance = from_acc.balance - amount
+    to_acc.balance = to_acc.balance + credited
+    return (from_acc.balance, to_acc.balance)
+}
+
+fn debit_checked(inout acc: Account, amount: u64) -> u64 ! LedgerErr {
+    if amount == 0 {
+        fail LedgerErr.ZeroAmount
+    }
+    if acc.frozen {
+        fail LedgerErr.Frozen
+    }
+    if acc.balance < amount {
+        fail LedgerErr.Insufficient
+    }
+    acc.balance = acc.balance - amount
+    return acc.balance
+}
+
+pub fn try_debit(inout acc: Account, amount: u64) -> u64 ! LedgerErr {
+    match debit_checked(inout acc, amount) {
+        Ok(bal) => return bal,
+        Err(LedgerErr.Frozen) => return acc.balance,
+        Err(LedgerErr.ZeroAmount) => fail LedgerErr.ZeroAmount,
+        Err(LedgerErr.Insufficient) => fail LedgerErr.Insufficient,
+        Err(LedgerErr.SameAccount) => fail LedgerErr.SameAccount,
+    }
+}

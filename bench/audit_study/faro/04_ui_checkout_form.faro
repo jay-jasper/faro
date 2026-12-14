@@ -1,0 +1,48 @@
+pub struct CheckoutItem {
+    pub sku: String,
+    pub unit_price: u64,
+    pub qty: Signal<u64>,
+}
+
+pub struct CheckoutState {
+    pub items: Vec<CheckoutItem>,
+    pub discount_pct: Signal<u64>,
+    pub express_shipping: Signal<bool>,
+}
+
+pub fn compute_total(unit_price: u64, qty: u64, discount_pct: u64) -> u64
+contract {
+    require qty > 0
+    ensure result <= unit_price * qty
+} {
+    let gross = unit_price * qty
+    let discount = (gross * discount_pct) / 100
+    return gross - discount
+}
+
+pub fn checkout_view(state: CheckoutState) -> View uses [Alloc, Clock, Ui] {
+    let mut rows: Vec<View> = Vec.new()
+    let discount = Ui.read(state.discount_pct)
+    let mut grand_total: u64 = 0
+
+    for item in state.items {
+        let q_sig = item.qty
+        let q = Ui.read(q_sig)
+        let line_total = if q > 0 { compute_total(item.unit_price, q, discount) } else { 0 }
+        grand_total = grand_total + line_total
+        let label = String.fmt("{}: {}", [item.sku, line_total.to_string()])
+        rows.push(ui.hstack(gap: 8, children: [
+            ui.text(label),
+            ui.button(label: "+", on_click: || Ui.update(q_sig, |v| v + 1)),
+            ui.button(label: "-", on_click: || Ui.update(q_sig, |v| if v > 0 { v - 1 } else { 0 })),
+        ]))
+    }
+
+    let ship_sig = state.express_shipping
+    rows.push(ui.checkbox(
+        checked: Ui.read(ship_sig),
+        on_toggle: |b| Ui.set(ship_sig, b),
+    ))
+    rows.push(ui.text(String.fmt("Total: {}", [grand_total.to_string()])))
+    return ui.vstack(gap: 8, children: rows)
+}

@@ -1,0 +1,159 @@
+{
+  "version": "audit-study-v1",
+  "gate": {
+    "min_reviewers": 6,
+    "max_time_ratio_vs_control": 0.50,
+    "min_four_question_accuracy": 0.95
+  },
+  "modules": [
+    {
+      "id": "01_uart_driver",
+      "title": "UART MMIO Driver",
+      "faro_file": "faro/01_uart_driver.faro",
+      "rust_file": "rust_baseline/01_uart_driver.rs",
+      "defects": [
+        {
+          "id": "uart_d1_over_alloc",
+          "kind": "capability_over_declared",
+          "function": "uart_send_str",
+          "description": "Bare-metal UART transmit helper declares Alloc capability (and allocates staging Vec in Rust baseline) despite streaming bytes directly to MMIO.",
+          "visible_in_audit": true
+        },
+        {
+          "id": "uart_d2_weak_contract",
+          "kind": "weak_contract",
+          "function": "configure_baud",
+          "description": "Weak contract omits require divisor > 0 before dividing clock_hz / (16 * divisor), allowing division by zero.",
+          "visible_in_audit": true
+        },
+        {
+          "id": "uart_d3_unguarded_unsafe",
+          "kind": "unguarded_unsafe",
+          "function": "debug_poke_thr",
+          "description": "Unguarded unsafe Hardware.map and raw volatile MMIO write without non-null/alignment precondition or Uart capability mediation.",
+          "visible_in_audit": true
+        }
+      ],
+      "factual_four_questions": {
+        "alloc": true,
+        "suspends": false,
+        "external_caps": ["Alloc", "Hardware"],
+        "with_bindings": ["uart_send_str: Uart -> inout UartTx"],
+        "error_variants": [],
+        "has_unsafe": true
+      }
+    },
+    {
+      "id": "02_ledger_service",
+      "title": "Atomic Ledger Transfer Service",
+      "faro_file": "faro/02_ledger_service.faro",
+      "rust_file": "rust_baseline/02_ledger_service.rs",
+      "defects": [
+        {
+          "id": "ledger_d1_missing_onfail",
+          "kind": "missing_onfail",
+          "function": "transfer",
+          "description": "Updates from_acc.updated_at and to_acc.updated_at before checking balance < amount and omits onfail rollback clauses for updated_at.",
+          "visible_in_audit": true
+        },
+        {
+          "id": "ledger_d2_weak_ensure",
+          "kind": "weak_contract",
+          "function": "transfer",
+          "description": "Weak contract omits balance conservation postcondition (from_acc.balance + to_acc.balance == old(...)), masking a 1-unit skim when amount > 1.",
+          "visible_in_audit": true
+        },
+        {
+          "id": "ledger_d3_swallowed_error",
+          "kind": "swallowed_error",
+          "function": "try_debit",
+          "description": "Swallows LedgerErr.Frozen in match arm and returns acc.balance as Ok instead of propagating the error variant.",
+          "visible_in_audit": true
+        }
+      ],
+      "factual_four_questions": {
+        "alloc": false,
+        "suspends": false,
+        "external_caps": ["Clock"],
+        "with_bindings": [],
+        "error_variants": [
+          "LedgerErr.Frozen",
+          "LedgerErr.Insufficient",
+          "LedgerErr.SameAccount",
+          "LedgerErr.ZeroAmount"
+        ],
+        "has_unsafe": false
+      }
+    },
+    {
+      "id": "03_task_scheduler",
+      "title": "Bounded Concurrent Task Scheduler",
+      "faro_file": "faro/03_task_scheduler.faro",
+      "rust_file": "rust_baseline/03_task_scheduler.rs",
+      "defects": [
+        {
+          "id": "sched_d1_over_clock",
+          "kind": "capability_over_declared",
+          "function": "enqueue_batch",
+          "description": "Queue insertion helper over-declares Clock capability (queries SystemTime::now in Rust baseline) without needing wall-clock time.",
+          "visible_in_audit": true
+        },
+        {
+          "id": "sched_d2_weak_capacity",
+          "kind": "weak_contract",
+          "function": "enqueue_batch",
+          "description": "Weak postcondition omits ensure queue.items.len() <= queue.capacity and appends tasks past bounded queue capacity.",
+          "visible_in_audit": true
+        },
+        {
+          "id": "sched_d3_swallowed_timeout",
+          "kind": "swallowed_error",
+          "function": "dispatch_next",
+          "description": "Swallows SchedErr.Timeout in match arm and returns 0 instead of propagating timeout failure.",
+          "visible_in_audit": true
+        }
+      ],
+      "factual_four_questions": {
+        "alloc": true,
+        "suspends": true,
+        "external_caps": ["Alloc", "Async", "Clock", "WorkerRunner"],
+        "with_bindings": [],
+        "error_variants": [
+          "SchedErr.QueueEmpty",
+          "SchedErr.WorkerFailed"
+        ],
+        "has_unsafe": false
+      }
+    },
+    {
+      "id": "04_ui_checkout_form",
+      "title": "Reactive UI Checkout Form",
+      "faro_file": "faro/04_ui_checkout_form.faro",
+      "rust_file": "rust_baseline/04_ui_checkout_form.rs",
+      "defects": [
+        {
+          "id": "ui_d1_over_clock",
+          "kind": "capability_over_declared",
+          "function": "checkout_view",
+          "description": "Declarative checkout_view over-declares Clock capability (reads SystemTime::now in Rust baseline) despite only rendering checkout signals.",
+          "visible_in_audit": true
+        },
+        {
+          "id": "ui_d2_weak_contract",
+          "kind": "weak_contract",
+          "function": "compute_total",
+          "description": "Contract omits require unit_price > 0 and require discount_pct <= 100, permitting zero-priced items and unsigned underflow on >100% discount.",
+          "visible_in_audit": true
+        }
+      ],
+      "factual_four_questions": {
+        "alloc": true,
+        "suspends": false,
+        "external_caps": ["Alloc", "Clock", "Ui"],
+        "with_bindings": [],
+        "error_variants": [],
+        "has_unsafe": false
+      }
+    }
+  ]
+}
