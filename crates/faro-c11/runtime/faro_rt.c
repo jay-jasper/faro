@@ -623,9 +623,18 @@ void faro_vec_push(FaroVec *v, const void *elem) {
         }
         if (vec->ops.elem_size > 0u) {
             size_t new_bytes = faro_rt_mul_size(new_cap, vec->ops.elem_size);
-            vec->data = (char *)faro_rt_realloc(vec->data, new_bytes);
+            char *new_data = (char *)faro_rt_malloc(new_bytes);
+            if (vec->len > 0u && vec->data != NULL) {
+                memcpy(new_data, vec->data, vec->len * vec->ops.elem_size);
+            }
+            /* Copy *elem before freeing old vec->data in case elem aliases into vec->data. */
+            faro_elem_move(vec->ops.elem_size, new_data + vec->len * vec->ops.elem_size, elem);
+            faro_rt_free(vec->data);
+            vec->data = new_data;
         }
         vec->cap = new_cap;
+        vec->len += 1u;
+        return;
     }
     if (vec->ops.elem_size > 0u) {
         faro_elem_move(vec->ops.elem_size, vec->data + vec->len * vec->ops.elem_size, elem);
@@ -674,6 +683,9 @@ void faro_vec_set(FaroVec *v, size_t idx, const void *elem, const char *file, ui
     void *slot = vec->ops.elem_size > 0u
         ? (void *)(vec->data + idx * vec->ops.elem_size)
         : (void *)&vec->zero_dummy;
+    if (slot == elem) {
+        return;
+    }
     faro_elem_drop(&vec->ops, slot);
     faro_elem_move(vec->ops.elem_size, slot, elem);
 }

@@ -561,7 +561,37 @@ int main(int argc, char **argv) {
     faro_vec_drop(v_shared2);
     assert(faro_rt_live_allocs() == 0);
 
+    /* 2b. Self-aliasing push across growth boundary and self-aliasing set */
+    FaroVec v_alias = faro_vec_new(i64_ops);
+    for (int64_t i = 0; i < 8; i += 1) {
+        int64_t val = 100 + i;
+        faro_vec_push(&v_alias, &val);
+    }
+    /* len == 8 == cap: pushing element 0 triggers reallocation 8 -> 16 */
+    faro_vec_push(&v_alias, faro_vec_get(v_alias, 0, "test.faro", 90));
+    assert(faro_vec_len(v_alias) == 9);
+    assert(*(const int64_t *)faro_vec_get(v_alias, 8, "test.faro", 91) == 100);
+
+    /* Self-aliasing set on slot 0 must be a safe no-op */
+    faro_vec_set(&v_alias, 0, faro_vec_get(v_alias, 0, "test.faro", 92), "test.faro", 93);
+    assert(*(const int64_t *)faro_vec_get(v_alias, 0, "test.faro", 94) == 100);
+    faro_vec_drop(v_alias);
+    assert(faro_rt_live_allocs() == 0);
+
     /* 3. FaroStr elements (FARO_ELEM_OPS_STR): move, dup on CoW, drop on set/pop/clear/drop */
+    FaroVec sv_clear = faro_vec_new(FARO_ELEM_OPS_STR);
+    for (int i = 0; i < 3; i += 1) {
+        FaroStr s = faro_str_from_i64(1000 + i);
+        faro_vec_push(&sv_clear, &s);
+    }
+    int64_t allocs_before_clear = faro_rt_live_allocs();
+    assert(allocs_before_clear == 5); /* FaroVecInner + data buffer + 3 heap strings */
+    faro_vec_clear(&sv_clear);
+    assert(faro_vec_is_empty(sv_clear));
+    assert(faro_rt_live_allocs() == 2); /* FaroVecInner + retained data buffer */
+    faro_vec_drop(sv_clear);
+    assert(faro_rt_live_allocs() == 0);
+
     FaroVec sv = faro_vec_new(FARO_ELEM_OPS_STR);
     for (int i = 0; i < 10; i += 1) {
         FaroStr s = faro_str_from_i64(i * 10);
@@ -651,6 +681,11 @@ fn faro_map_operations_rehash_cow_and_zero_leak() {
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
+
+static uint64_t const_hash_i64(const void *elem) {
+    (void)elem;
+    return UINT64_C(42);
+}
 
 int main(void) {
     faro_rt_reset_stats();
@@ -752,11 +787,60 @@ int main(void) {
     const FaroStr *got_42 = (const FaroStr *)faro_map_get(sm, &lookup_42);
     assert(got_42 != NULL && faro_str_eq(*got_42, faro_str_static("updated_42", 10)));
 
+    /* Direct faro_map_copy produces an independent deep copy */
+    FaroMap sm_copied = faro_map_copy(sm);
+    assert(faro_map_len(sm_copied) == faro_map_len(sm));
+    FaroStr copy_rm = faro_str_static("key_42", 6);
+    assert(faro_map_remove(&sm_copied, &copy_rm, NULL) == true);
+    assert(faro_map_contains(sm, &lookup_42));
+    assert(!faro_map_contains(sm_copied, &copy_rm));
+
     faro_map_drop(sm);
     faro_map_drop(sm_cow);
+    faro_map_drop(sm_copied);
     assert(faro_rt_live_allocs() == 0);
 
-    /* 3. Zero-sized key & value */
+    /* 3. Constant-hash probe chain [K1, TOMBSTONE(K2), K3] & same-capacity tombstone rehash */
+    FaroElemOps const_key_ops = { sizeof(int64_t), NULL, NULL, NULL, const_hash_i64 };
+    FaroMap cm = faro_map_new(const_key_ops, i64_ops);
+    int64_t ck1 = 1, cv1 = 10;
+    int64_t ck2 = 2, cv2 = 20;
+    int64_t ck3 = 3, cv3 = 30;
+    assert(faro_map_insert(&cm, &ck1, &cv1) == true);
+    assert(faro_map_insert(&cm, &ck2, &cv2) == true);
+    assert(faro_map_insert(&cm, &ck3, &cv3) == true);
+
+    /* Removing K2 leaves [K1, TOMBSTONE(K2), K3]; updating K3 must not insert a duplicate */
+    assert(faro_map_remove(&cm, &ck2, NULL) == true);
+    int64_t cv3_new = 300;
+    assert(faro_map_insert(&cm, &ck3, &cv3_new) == false);
+    assert(faro_map_len(cm) == 2);
+    assert(*(const int64_t *)faro_map_get(cm, &ck1) == 10);
+    assert(*(const int64_t *)faro_map_get(cm, &ck3) == 300);
+
+    /* Fill up to 11 live slots (cap=16), then remove 9 so len=2 and tombstones=9 -> triggers same-cap rehash */
+    for (int64_t i = 10; i < 19; i += 1) {
+        int64_t v = i * 100;
+        assert(faro_map_insert(&cm, &i, &v) == true);
+    }
+    assert(faro_map_len(cm) == 11);
+    for (int64_t i = 10; i < 19; i += 1) {
+        assert(faro_map_remove(&cm, &i, NULL) == true);
+    }
+    assert(faro_map_len(cm) == 2);
+
+    /* Insert K4 when len=2, tombstones=9 (used_next=12 >= 16*0.7, len+1 <= 16/2): purges tombstones */
+    int64_t ck4 = 4, cv4 = 40;
+    assert(faro_map_insert(&cm, &ck4, &cv4) == true);
+    assert(faro_map_len(cm) == 3);
+    assert(*(const int64_t *)faro_map_get(cm, &ck1) == 10);
+    assert(*(const int64_t *)faro_map_get(cm, &ck3) == 300);
+    assert(*(const int64_t *)faro_map_get(cm, &ck4) == 40);
+    assert(!faro_map_contains(cm, &ck2));
+    faro_map_drop(cm);
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 4. Zero-sized key & value */
     FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL };
     FaroMap zm = faro_map_new(z_ops, z_ops);
     assert(faro_map_insert(&zm, NULL, NULL) == true);
@@ -869,17 +953,24 @@ int main(void) {
 
     FaroStr a = faro_str_from_bytes("alpha", 5);
     FaroStr b = faro_str_from_bytes("beta", 4);
+    FaroStr c = faro_str_from_bytes("gamma", 5);
     FaroHandle ha = faro_store_insert(&s_str, &a);
     FaroHandle hb = faro_store_insert(&s_str_alias, &b);
+    FaroHandle hc = faro_store_insert(&s_str, &c);
 
     const FaroStr *got_a = (const FaroStr *)faro_store_get(s_str_alias, ha);
     const FaroStr *got_b = (const FaroStr *)faro_store_get(s_str, hb);
     assert(got_a != NULL && faro_str_eq(*got_a, faro_str_static("alpha", 5)));
     assert(got_b != NULL && faro_str_eq(*got_b, faro_str_static("beta", 4)));
 
-    /* Remove ha with NULL drops "alpha" immediately */
+    /* Remove ha with NULL drops "alpha" immediately; remove hc with out_elem moves "gamma" out */
     assert(faro_store_remove(&s_str, ha, NULL));
     assert(faro_store_get(s_str_alias, ha) == NULL);
+    FaroStr removed_c;
+    assert(faro_store_remove(&s_str, hc, &removed_c));
+    assert(faro_str_eq(removed_c, faro_str_static("gamma", 5)));
+    faro_str_drop(removed_c);
+    assert(faro_store_get(s_str_alias, hc) == NULL);
 
     /* Drop first alias: "beta" must remain alive in s_str_alias */
     faro_store_drop(s_str);
