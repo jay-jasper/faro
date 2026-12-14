@@ -5,13 +5,14 @@ use faro_mir::{
 };
 use std::time::Instant;
 
-/// Configuration for property-based contract verification in [`run_property_tests`].
+/// Configuration for property-based contract and mutation verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyConfig {
     pub seed: u64,
     pub cases_per_fn: usize,
     pub max_attempts_factor: usize,
     pub max_steps_per_call: usize,
+    pub max_mutants: usize,
 }
 
 impl Default for VerifyConfig {
@@ -21,6 +22,7 @@ impl Default for VerifyConfig {
             cases_per_fn: 48,
             max_attempts_factor: 12,
             max_steps_per_call: 50_000,
+            max_mutants: 64,
         }
     }
 }

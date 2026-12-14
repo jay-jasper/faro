@@ -7,4 +7,5 @@ edition = "2021"
 faro-check = { path = "../faro-check" }
 faro-diag = { path = "../faro-diag" }
 faro-mir = { path = "../faro-mir" }
+faro-syntax = { path = "../faro-syntax" }
 faro-types = { path = "../faro-types" }
