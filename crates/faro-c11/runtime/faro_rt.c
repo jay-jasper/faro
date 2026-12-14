@@ -350,3 +350,935 @@ void faro_slice_bounds_check(size_t idx, size_t len, const char *file, uint32_t 
         faro_trap("bounds", "slice index out of bounds", file, offset);
     }
 }
+
+/* Internal overflow-checked tracked heap allocation helpers */
+static size_t faro_rt_mul_size(size_t a, size_t b) {
+    if (b != 0u && a > SIZE_MAX / b) {
+        faro_trap("overflow", "allocation size overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    return a * b;
+}
+
+static void *faro_rt_malloc(size_t size) {
+    if (size == 0u) {
+        return NULL;
+    }
+    void *p = malloc(size);
+    if (p == NULL) {
+        faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
+    }
+    atomic_fetch_add_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
+    return p;
+}
+
+static void *faro_rt_calloc(size_t count, size_t elem_size) {
+    size_t total = faro_rt_mul_size(count, elem_size);
+    if (total == 0u) {
+        return NULL;
+    }
+    void *p = calloc(count, elem_size);
+    if (p == NULL) {
+        faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
+    }
+    atomic_fetch_add_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
+    return p;
+}
+
+static void faro_rt_free(void *ptr) {
+    if (ptr != NULL) {
+        atomic_fetch_sub_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
+        free(ptr);
+    }
+}
+
+static void *faro_rt_realloc(void *ptr, size_t new_size) {
+    if (new_size == 0u) {
+        faro_rt_free(ptr);
+        return NULL;
+    }
+    if (ptr == NULL) {
+        return faro_rt_malloc(new_size);
+    }
+    void *p = realloc(ptr, new_size);
+    if (p == NULL) {
+        faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
+    }
+    return p;
+}
+
+/* FNV-1a 64-bit hash & FaroElemOps helpers */
+static uint64_t faro_fnv1a64(const void *data, size_t len) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    const uint8_t *bytes = (const uint8_t *)data;
+    for (size_t i = 0u; i < len; i += 1u) {
+        h ^= (uint64_t)bytes[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static inline void faro_elem_move(size_t elem_size, void *dst, const void *src) {
+    if (elem_size > 0u) {
+        memcpy(dst, src, elem_size);
+    }
+}
+
+static inline void faro_elem_dup(const FaroElemOps *ops, void *dst, const void *src) {
+    if (ops->dup_elem != NULL) {
+        ops->dup_elem(dst, src);
+    } else if (ops->elem_size > 0u) {
+        memcpy(dst, src, ops->elem_size);
+    }
+}
+
+static inline void faro_elem_drop(const FaroElemOps *ops, void *elem) {
+    if (ops->drop_elem != NULL) {
+        ops->drop_elem(elem);
+    }
+}
+
+static inline bool faro_elem_eq(const FaroElemOps *ops, const void *a, const void *b) {
+    if (ops->eq_elem != NULL) {
+        return ops->eq_elem(a, b);
+    }
+    if (ops->elem_size == 0u) {
+        return true;
+    }
+    return memcmp(a, b, ops->elem_size) == 0;
+}
+
+static inline uint64_t faro_elem_hash(const FaroElemOps *ops, const void *elem) {
+    if (ops->hash_elem != NULL) {
+        return ops->hash_elem(elem);
+    }
+    if (ops->elem_size == 0u) {
+        return faro_fnv1a64(NULL, 0u);
+    }
+    return faro_fnv1a64(elem, ops->elem_size);
+}
+
+void faro_str_elem_dup(void *dst, const void *src) {
+    if (dst == NULL || src == NULL) {
+        faro_trap("null", "null pointer in faro_str_elem_dup", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroStr s;
+    memcpy(&s, src, sizeof(FaroStr));
+    FaroStr dup = faro_str_dup(s);
+    memcpy(dst, &dup, sizeof(FaroStr));
+}
+
+void faro_str_elem_drop(void *elem) {
+    if (elem == NULL) {
+        return;
+    }
+    FaroStr s;
+    memcpy(&s, elem, sizeof(FaroStr));
+    faro_str_drop(s);
+}
+
+bool faro_str_elem_eq(const void *a, const void *b) {
+    if (a == NULL || b == NULL) {
+        return a == b;
+    }
+    FaroStr sa;
+    FaroStr sb;
+    memcpy(&sa, a, sizeof(FaroStr));
+    memcpy(&sb, b, sizeof(FaroStr));
+    return faro_str_eq(sa, sb);
+}
+
+uint64_t faro_str_elem_hash(const void *elem) {
+    if (elem == NULL) {
+        return faro_fnv1a64(NULL, 0u);
+    }
+    FaroStr s;
+    memcpy(&s, elem, sizeof(FaroStr));
+    return faro_fnv1a64(s.data, s.len);
+}
+
+const FaroElemOps FARO_ELEM_OPS_STR = {
+    sizeof(FaroStr),
+    faro_str_elem_dup,
+    faro_str_elem_drop,
+    faro_str_elem_eq,
+    faro_str_elem_hash
+};
+
+/* FaroVec: RC-managed dynamic array with FBIP unique-in-place / CoW mutation */
+struct FaroVecInner {
+    FaroElemOps ops;
+    size_t len;
+    size_t cap;
+    char *data;
+    uint8_t zero_dummy;
+};
+
+static void faro_vec_inner_drop(void *payload) {
+    FaroVecInner *vec = (FaroVecInner *)payload;
+    if (vec->ops.drop_elem != NULL) {
+        for (size_t i = 0u; i < vec->len; i += 1u) {
+            void *slot = vec->ops.elem_size > 0u
+                ? (void *)(vec->data + i * vec->ops.elem_size)
+                : (void *)&vec->zero_dummy;
+            vec->ops.drop_elem(slot);
+        }
+    }
+    faro_rt_free(vec->data);
+    vec->data = NULL;
+    vec->len = 0u;
+    vec->cap = 0u;
+}
+
+static FaroVecInner *faro_vec_alloc_inner(FaroElemOps ops) {
+    FaroVecInner *inner = (FaroVecInner *)faro_rc_alloc(
+        sizeof(FaroVecInner), FARO_TAG_VEC, faro_vec_inner_drop);
+    inner->ops = ops;
+    inner->len = 0u;
+    inner->cap = 0u;
+    inner->data = NULL;
+    inner->zero_dummy = 0u;
+    return inner;
+}
+
+static FaroVecInner *faro_vec_ensure_unique(FaroVec *v) {
+    if (v == NULL || v->inner == NULL) {
+        faro_trap("null", "null FaroVec", __FILE__, (uint32_t)__LINE__);
+    }
+    if (!faro_rc_is_unique(v->inner)) {
+        FaroVec cloned = faro_vec_copy(*v);
+        faro_vec_drop(*v);
+        *v = cloned;
+    }
+    return v->inner;
+}
+
+FaroVec faro_vec_new(FaroElemOps ops) {
+    FaroVec v;
+    v.inner = faro_vec_alloc_inner(ops);
+    return v;
+}
+
+FaroVec faro_vec_dup(FaroVec v) {
+    faro_rc_inc(v.inner);
+    return v;
+}
+
+void faro_vec_drop(FaroVec v) {
+    faro_rc_dec(v.inner);
+}
+
+FaroVec faro_vec_copy(FaroVec v) {
+    if (v.inner == NULL) {
+        FaroVec empty = { NULL };
+        return empty;
+    }
+    const FaroVecInner *src = v.inner;
+    FaroVecInner *dst = faro_vec_alloc_inner(src->ops);
+    if (src->len > 0u) {
+        if (src->ops.elem_size > 0u) {
+            size_t bytes = faro_rt_mul_size(src->len, src->ops.elem_size);
+            dst->data = (char *)faro_rt_malloc(bytes);
+            if (src->ops.dup_elem == NULL) {
+                memcpy(dst->data, src->data, bytes);
+            } else {
+                for (size_t i = 0u; i < src->len; i += 1u) {
+                    size_t off = i * src->ops.elem_size;
+                    src->ops.dup_elem(dst->data + off, src->data + off);
+                }
+            }
+        } else if (src->ops.dup_elem != NULL) {
+            for (size_t i = 0u; i < src->len; i += 1u) {
+                src->ops.dup_elem(&dst->zero_dummy, &src->zero_dummy);
+            }
+        }
+        dst->len = src->len;
+        dst->cap = src->len;
+    }
+    FaroVec out;
+    out.inner = dst;
+    return out;
+}
+
+size_t faro_vec_len(FaroVec v) {
+    return v.inner != NULL ? v.inner->len : 0u;
+}
+
+bool faro_vec_is_empty(FaroVec v) {
+    return v.inner == NULL || v.inner->len == 0u;
+}
+
+void faro_vec_push(FaroVec *v, const void *elem) {
+    FaroVecInner *vec = faro_vec_ensure_unique(v);
+    if (vec->ops.elem_size > 0u && elem == NULL) {
+        faro_trap("null", "null element pointer in faro_vec_push", __FILE__, (uint32_t)__LINE__);
+    }
+    if (vec->len == vec->cap) {
+        size_t new_cap;
+        if (vec->cap == 0u) {
+            new_cap = 8u;
+        } else if (vec->cap > SIZE_MAX / 2u) {
+            faro_trap("overflow", "vec capacity overflow", __FILE__, (uint32_t)__LINE__);
+        } else {
+            new_cap = vec->cap * 2u;
+        }
+        if (vec->ops.elem_size > 0u) {
+            size_t new_bytes = faro_rt_mul_size(new_cap, vec->ops.elem_size);
+            vec->data = (char *)faro_rt_realloc(vec->data, new_bytes);
+        }
+        vec->cap = new_cap;
+    }
+    if (vec->ops.elem_size > 0u) {
+        faro_elem_move(vec->ops.elem_size, vec->data + vec->len * vec->ops.elem_size, elem);
+    }
+    vec->len += 1u;
+}
+
+bool faro_vec_pop(FaroVec *v, void *out_elem) {
+    if (v == NULL) {
+        faro_trap("null", "null FaroVec pointer", __FILE__, (uint32_t)__LINE__);
+    }
+    if (v->inner == NULL || v->inner->len == 0u) {
+        return false;
+    }
+    FaroVecInner *vec = faro_vec_ensure_unique(v);
+    vec->len -= 1u;
+    void *slot = vec->ops.elem_size > 0u
+        ? (void *)(vec->data + vec->len * vec->ops.elem_size)
+        : (void *)&vec->zero_dummy;
+    if (out_elem != NULL) {
+        faro_elem_move(vec->ops.elem_size, out_elem, slot);
+    } else {
+        faro_elem_drop(&vec->ops, slot);
+    }
+    return true;
+}
+
+const void *faro_vec_get(FaroVec v, size_t idx, const char *file, uint32_t offset) {
+    size_t len = faro_vec_len(v);
+    faro_slice_bounds_check(idx, len, file, offset);
+    if (v.inner->ops.elem_size == 0u) {
+        return &v.inner->zero_dummy;
+    }
+    return (const void *)(v.inner->data + idx * v.inner->ops.elem_size);
+}
+
+void faro_vec_set(FaroVec *v, size_t idx, const void *elem, const char *file, uint32_t offset) {
+    if (v == NULL || v->inner == NULL) {
+        faro_trap("null", "null FaroVec", file, offset);
+    }
+    faro_slice_bounds_check(idx, v->inner->len, file, offset);
+    FaroVecInner *vec = faro_vec_ensure_unique(v);
+    if (vec->ops.elem_size > 0u && elem == NULL) {
+        faro_trap("null", "null element pointer in faro_vec_set", file, offset);
+    }
+    void *slot = vec->ops.elem_size > 0u
+        ? (void *)(vec->data + idx * vec->ops.elem_size)
+        : (void *)&vec->zero_dummy;
+    faro_elem_drop(&vec->ops, slot);
+    faro_elem_move(vec->ops.elem_size, slot, elem);
+}
+
+void faro_vec_clear(FaroVec *v) {
+    if (v == NULL) {
+        faro_trap("null", "null FaroVec pointer", __FILE__, (uint32_t)__LINE__);
+    }
+    if (v->inner == NULL || v->inner->len == 0u) {
+        return;
+    }
+    if (!faro_rc_is_unique(v->inner)) {
+        FaroVec fresh = faro_vec_new(v->inner->ops);
+        faro_vec_drop(*v);
+        *v = fresh;
+        return;
+    }
+    FaroVecInner *vec = v->inner;
+    if (vec->ops.drop_elem != NULL) {
+        for (size_t i = 0u; i < vec->len; i += 1u) {
+            void *slot = vec->ops.elem_size > 0u
+                ? (void *)(vec->data + i * vec->ops.elem_size)
+                : (void *)&vec->zero_dummy;
+            vec->ops.drop_elem(slot);
+        }
+    }
+    vec->len = 0u;
+}
+
+FaroSlice faro_vec_as_slice(FaroVec v) {
+    FaroSlice s;
+    if (v.inner == NULL || v.inner->len == 0u) {
+        s.ptr = NULL;
+        s.len = 0u;
+        return s;
+    }
+    s.ptr = v.inner->ops.elem_size == 0u
+        ? (const void *)&v.inner->zero_dummy
+        : (const void *)v.inner->data;
+    s.len = v.inner->len;
+    return s;
+}
+
+/* FaroMap: RC-managed open-addressed hash table with linear probing and tombstones */
+enum {
+    FARO_MAP_EMPTY = 0,
+    FARO_MAP_OCCUPIED = 1,
+    FARO_MAP_TOMBSTONE = 2
+};
+
+struct FaroMapInner {
+    FaroElemOps key_ops;
+    FaroElemOps val_ops;
+    size_t len;
+    size_t tombstones;
+    size_t cap;
+    uint8_t *states;
+    char *keys;
+    char *vals;
+    uint8_t zero_dummy;
+};
+
+static inline void *faro_map_key_slot(FaroMapInner *map, size_t idx) {
+    return map->key_ops.elem_size > 0u
+        ? (void *)(map->keys + idx * map->key_ops.elem_size)
+        : (void *)&map->zero_dummy;
+}
+
+static inline const void *faro_map_key_slot_const(const FaroMapInner *map, size_t idx) {
+    return map->key_ops.elem_size > 0u
+        ? (const void *)(map->keys + idx * map->key_ops.elem_size)
+        : (const void *)&map->zero_dummy;
+}
+
+static inline void *faro_map_val_slot(FaroMapInner *map, size_t idx) {
+    return map->val_ops.elem_size > 0u
+        ? (void *)(map->vals + idx * map->val_ops.elem_size)
+        : (void *)&map->zero_dummy;
+}
+
+static inline const void *faro_map_val_slot_const(const FaroMapInner *map, size_t idx) {
+    return map->val_ops.elem_size > 0u
+        ? (const void *)(map->vals + idx * map->val_ops.elem_size)
+        : (const void *)&map->zero_dummy;
+}
+
+static void faro_map_inner_drop(void *payload) {
+    FaroMapInner *map = (FaroMapInner *)payload;
+    if (map->states != NULL) {
+        for (size_t i = 0u; i < map->cap; i += 1u) {
+            if (map->states[i] == FARO_MAP_OCCUPIED) {
+                faro_elem_drop(&map->key_ops, faro_map_key_slot(map, i));
+                faro_elem_drop(&map->val_ops, faro_map_val_slot(map, i));
+            }
+        }
+    }
+    faro_rt_free(map->states);
+    faro_rt_free(map->keys);
+    faro_rt_free(map->vals);
+    map->states = NULL;
+    map->keys = NULL;
+    map->vals = NULL;
+    map->len = 0u;
+    map->tombstones = 0u;
+    map->cap = 0u;
+}
+
+static FaroMapInner *faro_map_alloc_inner(FaroElemOps key_ops, FaroElemOps val_ops) {
+    FaroMapInner *inner = (FaroMapInner *)faro_rc_alloc(
+        sizeof(FaroMapInner), FARO_TAG_MAP, faro_map_inner_drop);
+    inner->key_ops = key_ops;
+    inner->val_ops = val_ops;
+    inner->len = 0u;
+    inner->tombstones = 0u;
+    inner->cap = 0u;
+    inner->states = NULL;
+    inner->keys = NULL;
+    inner->vals = NULL;
+    inner->zero_dummy = 0u;
+    return inner;
+}
+
+static bool faro_map_needs_rehash(size_t len, size_t tombstones, size_t cap) {
+    if (cap == 0u) {
+        return true;
+    }
+    size_t used_next = len + tombstones + 1u;
+    size_t num = (cap / 10u) * 7u + ((cap % 10u) * 7u) / 10u;
+    size_t rem = ((cap % 10u) * 7u) % 10u;
+    return rem == 0u ? (used_next >= num) : (used_next > num);
+}
+
+static void faro_map_rehash(FaroMapInner *map, size_t new_cap) {
+    uint8_t *new_states = (uint8_t *)faro_rt_calloc(new_cap, sizeof(uint8_t));
+    char *new_keys = map->key_ops.elem_size > 0u
+        ? (char *)faro_rt_malloc(faro_rt_mul_size(new_cap, map->key_ops.elem_size))
+        : NULL;
+    char *new_vals = map->val_ops.elem_size > 0u
+        ? (char *)faro_rt_malloc(faro_rt_mul_size(new_cap, map->val_ops.elem_size))
+        : NULL;
+
+    size_t mask = new_cap - 1u;
+    if (map->states != NULL) {
+        for (size_t i = 0u; i < map->cap; i += 1u) {
+            if (map->states[i] == FARO_MAP_OCCUPIED) {
+                const void *k = faro_map_key_slot_const(map, i);
+                const void *v = faro_map_val_slot_const(map, i);
+                uint64_t h = faro_elem_hash(&map->key_ops, k);
+                size_t idx = (size_t)(h & (uint64_t)mask);
+                while (new_states[idx] == FARO_MAP_OCCUPIED) {
+                    idx = (idx + 1u) & mask;
+                }
+                new_states[idx] = FARO_MAP_OCCUPIED;
+                if (map->key_ops.elem_size > 0u) {
+                    faro_elem_move(map->key_ops.elem_size, new_keys + idx * map->key_ops.elem_size, k);
+                }
+                if (map->val_ops.elem_size > 0u) {
+                    faro_elem_move(map->val_ops.elem_size, new_vals + idx * map->val_ops.elem_size, v);
+                }
+            }
+        }
+    }
+
+    faro_rt_free(map->states);
+    faro_rt_free(map->keys);
+    faro_rt_free(map->vals);
+    map->states = new_states;
+    map->keys = new_keys;
+    map->vals = new_vals;
+    map->cap = new_cap;
+    map->tombstones = 0u;
+}
+
+static bool faro_map_find_slot(const FaroMapInner *map, const void *key, size_t *out_idx) {
+    if (map == NULL || map->len == 0u || map->cap == 0u) {
+        return false;
+    }
+    uint64_t h = faro_elem_hash(&map->key_ops, key);
+    size_t mask = map->cap - 1u;
+    size_t idx = (size_t)(h & (uint64_t)mask);
+    for (size_t step = 0u; step < map->cap; step += 1u) {
+        uint8_t st = map->states[idx];
+        if (st == FARO_MAP_EMPTY) {
+            return false;
+        }
+        if (st == FARO_MAP_OCCUPIED &&
+            faro_elem_eq(&map->key_ops, faro_map_key_slot_const(map, idx), key)) {
+            *out_idx = idx;
+            return true;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return false;
+}
+
+static FaroMapInner *faro_map_ensure_unique(FaroMap *m) {
+    if (m == NULL || m->inner == NULL) {
+        faro_trap("null", "null FaroMap", __FILE__, (uint32_t)__LINE__);
+    }
+    if (!faro_rc_is_unique(m->inner)) {
+        FaroMap cloned = faro_map_copy(*m);
+        faro_map_drop(*m);
+        *m = cloned;
+    }
+    return m->inner;
+}
+
+FaroMap faro_map_new(FaroElemOps key_ops, FaroElemOps val_ops) {
+    FaroMap m;
+    m.inner = faro_map_alloc_inner(key_ops, val_ops);
+    return m;
+}
+
+FaroMap faro_map_dup(FaroMap m) {
+    faro_rc_inc(m.inner);
+    return m;
+}
+
+void faro_map_drop(FaroMap m) {
+    faro_rc_dec(m.inner);
+}
+
+FaroMap faro_map_copy(FaroMap m) {
+    if (m.inner == NULL) {
+        FaroMap empty = { NULL };
+        return empty;
+    }
+    const FaroMapInner *src = m.inner;
+    FaroMapInner *dst = faro_map_alloc_inner(src->key_ops, src->val_ops);
+    if (src->len > 0u) {
+        size_t new_cap = 16u;
+        while (faro_map_needs_rehash(src->len, 0u, new_cap)) {
+            if (new_cap > SIZE_MAX / 2u) {
+                faro_trap("overflow", "map capacity overflow", __FILE__, (uint32_t)__LINE__);
+            }
+            new_cap *= 2u;
+        }
+        dst->states = (uint8_t *)faro_rt_calloc(new_cap, sizeof(uint8_t));
+        dst->keys = src->key_ops.elem_size > 0u
+            ? (char *)faro_rt_malloc(faro_rt_mul_size(new_cap, src->key_ops.elem_size))
+            : NULL;
+        dst->vals = src->val_ops.elem_size > 0u
+            ? (char *)faro_rt_malloc(faro_rt_mul_size(new_cap, src->val_ops.elem_size))
+            : NULL;
+        dst->cap = new_cap;
+
+        size_t mask = new_cap - 1u;
+        for (size_t i = 0u; i < src->cap; i += 1u) {
+            if (src->states[i] == FARO_MAP_OCCUPIED) {
+                const void *k = faro_map_key_slot_const(src, i);
+                const void *v = faro_map_val_slot_const(src, i);
+                uint64_t h = faro_elem_hash(&src->key_ops, k);
+                size_t idx = (size_t)(h & (uint64_t)mask);
+                while (dst->states[idx] == FARO_MAP_OCCUPIED) {
+                    idx = (idx + 1u) & mask;
+                }
+                dst->states[idx] = FARO_MAP_OCCUPIED;
+                faro_elem_dup(&dst->key_ops, faro_map_key_slot(dst, idx), k);
+                faro_elem_dup(&dst->val_ops, faro_map_val_slot(dst, idx), v);
+                dst->len += 1u;
+            }
+        }
+    }
+    FaroMap out;
+    out.inner = dst;
+    return out;
+}
+
+size_t faro_map_len(FaroMap m) {
+    return m.inner != NULL ? m.inner->len : 0u;
+}
+
+bool faro_map_contains(FaroMap m, const void *key) {
+    if (m.inner == NULL || m.inner->len == 0u) {
+        return false;
+    }
+    if (m.inner->key_ops.elem_size > 0u && key == NULL) {
+        faro_trap("null", "null key pointer in faro_map_contains", __FILE__, (uint32_t)__LINE__);
+    }
+    size_t idx = 0u;
+    return faro_map_find_slot(m.inner, key, &idx);
+}
+
+const void *faro_map_get(FaroMap m, const void *key) {
+    if (m.inner == NULL || m.inner->len == 0u) {
+        return NULL;
+    }
+    if (m.inner->key_ops.elem_size > 0u && key == NULL) {
+        faro_trap("null", "null key pointer in faro_map_get", __FILE__, (uint32_t)__LINE__);
+    }
+    size_t idx = 0u;
+    if (!faro_map_find_slot(m.inner, key, &idx)) {
+        return NULL;
+    }
+    return faro_map_val_slot_const(m.inner, idx);
+}
+
+bool faro_map_insert(FaroMap *m, const void *key, const void *val) {
+    FaroMapInner *map = faro_map_ensure_unique(m);
+    if ((map->key_ops.elem_size > 0u && key == NULL) ||
+        (map->val_ops.elem_size > 0u && val == NULL)) {
+        faro_trap("null", "null key/value pointer in faro_map_insert", __FILE__, (uint32_t)__LINE__);
+    }
+    if (faro_map_needs_rehash(map->len, map->tombstones, map->cap)) {
+        size_t new_cap;
+        if (map->cap == 0u) {
+            new_cap = 16u;
+        } else if ((map->len + 1u) > (map->cap / 2u)) {
+            if (map->cap > SIZE_MAX / 2u) {
+                faro_trap("overflow", "map capacity overflow", __FILE__, (uint32_t)__LINE__);
+            }
+            new_cap = map->cap * 2u;
+        } else {
+            new_cap = map->cap;
+        }
+        faro_map_rehash(map, new_cap);
+    }
+
+    uint64_t h = faro_elem_hash(&map->key_ops, key);
+    size_t mask = map->cap - 1u;
+    size_t idx = (size_t)(h & (uint64_t)mask);
+    size_t first_tombstone = SIZE_MAX;
+
+    for (size_t step = 0u; step < map->cap; step += 1u) {
+        uint8_t st = map->states[idx];
+        if (st == FARO_MAP_EMPTY) {
+            size_t target = (first_tombstone != SIZE_MAX) ? first_tombstone : idx;
+            if (target == first_tombstone) {
+                map->tombstones -= 1u;
+            }
+            map->states[target] = FARO_MAP_OCCUPIED;
+            faro_elem_move(map->key_ops.elem_size, faro_map_key_slot(map, target), key);
+            faro_elem_move(map->val_ops.elem_size, faro_map_val_slot(map, target), val);
+            map->len += 1u;
+            return true;
+        }
+        if (st == FARO_MAP_TOMBSTONE) {
+            if (first_tombstone == SIZE_MAX) {
+                first_tombstone = idx;
+            }
+        } else if (faro_elem_eq(&map->key_ops, faro_map_key_slot_const(map, idx), key)) {
+            faro_elem_drop(&map->val_ops, faro_map_val_slot(map, idx));
+            faro_elem_drop(&map->key_ops, (void *)key);
+            faro_elem_move(map->val_ops.elem_size, faro_map_val_slot(map, idx), val);
+            return false;
+        }
+        idx = (idx + 1u) & mask;
+    }
+
+    if (first_tombstone != SIZE_MAX) {
+        map->tombstones -= 1u;
+        map->states[first_tombstone] = FARO_MAP_OCCUPIED;
+        faro_elem_move(map->key_ops.elem_size, faro_map_key_slot(map, first_tombstone), key);
+        faro_elem_move(map->val_ops.elem_size, faro_map_val_slot(map, first_tombstone), val);
+        map->len += 1u;
+        return true;
+    }
+    faro_trap("internal", "unreachable full FaroMap", __FILE__, (uint32_t)__LINE__);
+}
+
+bool faro_map_remove(FaroMap *m, const void *key, void *out_val) {
+    if (m == NULL) {
+        faro_trap("null", "null FaroMap pointer", __FILE__, (uint32_t)__LINE__);
+    }
+    if (m->inner == NULL || m->inner->len == 0u) {
+        return false;
+    }
+    if (m->inner->key_ops.elem_size > 0u && key == NULL) {
+        faro_trap("null", "null key pointer in faro_map_remove", __FILE__, (uint32_t)__LINE__);
+    }
+    if (!faro_map_contains(*m, key)) {
+        return false;
+    }
+    FaroMapInner *map = faro_map_ensure_unique(m);
+    size_t idx = 0u;
+    if (!faro_map_find_slot(map, key, &idx)) {
+        return false;
+    }
+    faro_elem_drop(&map->key_ops, faro_map_key_slot(map, idx));
+    void *val_slot = faro_map_val_slot(map, idx);
+    if (out_val != NULL) {
+        faro_elem_move(map->val_ops.elem_size, out_val, val_slot);
+    } else {
+        faro_elem_drop(&map->val_ops, val_slot);
+    }
+    map->states[idx] = FARO_MAP_TOMBSTONE;
+    map->len -= 1u;
+    map->tombstones += 1u;
+    return true;
+}
+
+/* FaroStore: RC-managed generational arena */
+struct FaroStoreInner {
+    FaroElemOps ops;
+    size_t live_len;
+    size_t total_slots;
+    size_t slot_cap;
+    uint32_t *gens;
+    uint8_t *occupied;
+    char *elems;
+    uint32_t *freelist;
+    size_t free_len;
+    size_t free_cap;
+    uint64_t total_inserts;
+    uint64_t total_removes;
+    uint8_t zero_dummy;
+};
+
+static void faro_store_inner_drop(void *payload) {
+    FaroStoreInner *store = (FaroStoreInner *)payload;
+    if (store->ops.drop_elem != NULL) {
+        for (size_t i = 0u; i < store->total_slots; i += 1u) {
+            if (store->occupied[i] != 0u) {
+                void *slot = store->ops.elem_size > 0u
+                    ? (void *)(store->elems + i * store->ops.elem_size)
+                    : (void *)&store->zero_dummy;
+                store->ops.drop_elem(slot);
+            }
+        }
+    }
+    faro_rt_free(store->gens);
+    faro_rt_free(store->occupied);
+    faro_rt_free(store->elems);
+    faro_rt_free(store->freelist);
+    store->gens = NULL;
+    store->occupied = NULL;
+    store->elems = NULL;
+    store->freelist = NULL;
+    store->live_len = 0u;
+    store->total_slots = 0u;
+    store->slot_cap = 0u;
+    store->free_len = 0u;
+    store->free_cap = 0u;
+}
+
+static bool faro_store_handle_valid(const FaroStoreInner *store, FaroHandle h) {
+    if (store == NULL || h.gen == 0u || (size_t)h.index >= store->total_slots) {
+        return false;
+    }
+    return store->occupied[h.index] != 0u && store->gens[h.index] == h.gen;
+}
+
+FaroStore faro_store_new(FaroElemOps ops) {
+    FaroStoreInner *inner = (FaroStoreInner *)faro_rc_alloc(
+        sizeof(FaroStoreInner), FARO_TAG_STORE, faro_store_inner_drop);
+    inner->ops = ops;
+    inner->live_len = 0u;
+    inner->total_slots = 0u;
+    inner->slot_cap = 0u;
+    inner->gens = NULL;
+    inner->occupied = NULL;
+    inner->elems = NULL;
+    inner->freelist = NULL;
+    inner->free_len = 0u;
+    inner->free_cap = 0u;
+    inner->total_inserts = 0u;
+    inner->total_removes = 0u;
+    inner->zero_dummy = 0u;
+    FaroStore s;
+    s.inner = inner;
+    return s;
+}
+
+FaroStore faro_store_dup(FaroStore s) {
+    faro_rc_inc(s.inner);
+    return s;
+}
+
+void faro_store_drop(FaroStore s) {
+    faro_rc_dec(s.inner);
+}
+
+FaroHandle faro_store_insert(FaroStore *s, const void *elem) {
+    if (s == NULL || s->inner == NULL) {
+        faro_trap("null", "null FaroStore", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroStoreInner *store = s->inner;
+    if (store->ops.elem_size > 0u && elem == NULL) {
+        faro_trap("null", "null element pointer in faro_store_insert", __FILE__, (uint32_t)__LINE__);
+    }
+
+    uint32_t idx;
+    uint32_t gen;
+    if (store->free_len > 0u) {
+        store->free_len -= 1u;
+        idx = store->freelist[store->free_len];
+        gen = store->gens[idx];
+    } else {
+        if (store->total_slots >= (size_t)UINT32_MAX) {
+            faro_trap("overflow", "store slot index overflow", __FILE__, (uint32_t)__LINE__);
+        }
+        if (store->total_slots == store->slot_cap) {
+            size_t new_cap;
+            if (store->slot_cap == 0u) {
+                new_cap = 16u;
+            } else if (store->slot_cap > (size_t)UINT32_MAX / 2u) {
+                new_cap = (size_t)UINT32_MAX;
+            } else {
+                new_cap = store->slot_cap * 2u;
+            }
+            store->gens = (uint32_t *)faro_rt_realloc(
+                store->gens, faro_rt_mul_size(new_cap, sizeof(uint32_t)));
+            store->occupied = (uint8_t *)faro_rt_realloc(
+                store->occupied, faro_rt_mul_size(new_cap, sizeof(uint8_t)));
+            if (store->ops.elem_size > 0u) {
+                store->elems = (char *)faro_rt_realloc(
+                    store->elems, faro_rt_mul_size(new_cap, store->ops.elem_size));
+            }
+            store->slot_cap = new_cap;
+        }
+        idx = (uint32_t)store->total_slots;
+        store->total_slots += 1u;
+        gen = 1u;
+        store->gens[idx] = gen;
+    }
+
+    store->occupied[idx] = 1u;
+    if (store->ops.elem_size > 0u) {
+        faro_elem_move(store->ops.elem_size, store->elems + (size_t)idx * store->ops.elem_size, elem);
+    }
+    store->live_len += 1u;
+    store->total_inserts += 1u;
+
+    FaroHandle h;
+    h.index = idx;
+    h.gen = gen;
+    return h;
+}
+
+const void *faro_store_get(FaroStore s, FaroHandle h) {
+    if (!faro_store_handle_valid(s.inner, h)) {
+        return NULL;
+    }
+    if (s.inner->ops.elem_size == 0u) {
+        return &s.inner->zero_dummy;
+    }
+    return (const void *)(s.inner->elems + (size_t)h.index * s.inner->ops.elem_size);
+}
+
+void *faro_store_get_mut(FaroStore *s, FaroHandle h) {
+    if (s == NULL || !faro_store_handle_valid(s->inner, h)) {
+        return NULL;
+    }
+    if (s->inner->ops.elem_size == 0u) {
+        return &s->inner->zero_dummy;
+    }
+    return (void *)(s->inner->elems + (size_t)h.index * s->inner->ops.elem_size);
+}
+
+bool faro_store_remove(FaroStore *s, FaroHandle h, void *out_elem) {
+    if (s == NULL) {
+        faro_trap("null", "null FaroStore pointer", __FILE__, (uint32_t)__LINE__);
+    }
+    if (!faro_store_handle_valid(s->inner, h)) {
+        return false;
+    }
+    FaroStoreInner *store = s->inner;
+    void *slot = store->ops.elem_size > 0u
+        ? (void *)(store->elems + (size_t)h.index * store->ops.elem_size)
+        : (void *)&store->zero_dummy;
+    if (out_elem != NULL) {
+        faro_elem_move(store->ops.elem_size, out_elem, slot);
+    } else {
+        faro_elem_drop(&store->ops, slot);
+    }
+
+    store->occupied[h.index] = 0u;
+    uint32_t next_gen = store->gens[h.index] + 1u;
+    if (next_gen == 0u) {
+        next_gen = 1u;
+    }
+    store->gens[h.index] = next_gen;
+
+    if (store->free_len == store->free_cap) {
+        size_t new_cap;
+        if (store->free_cap == 0u) {
+            new_cap = 16u;
+        } else if (store->free_cap > SIZE_MAX / 2u) {
+            faro_trap("overflow", "store freelist capacity overflow", __FILE__, (uint32_t)__LINE__);
+        } else {
+            new_cap = store->free_cap * 2u;
+        }
+        store->freelist = (uint32_t *)faro_rt_realloc(
+            store->freelist, faro_rt_mul_size(new_cap, sizeof(uint32_t)));
+        store->free_cap = new_cap;
+    }
+    store->freelist[store->free_len] = h.index;
+    store->free_len += 1u;
+    store->live_len -= 1u;
+    store->total_removes += 1u;
+    return true;
+}
+
+size_t faro_store_len(FaroStore s) {
+    return s.inner != NULL ? s.inner->live_len : 0u;
+}
+
+FaroStoreStats faro_store_stats(FaroStore s) {
+    FaroStoreStats stats = { 0u, 0u, 0u, 0u, 0u };
+    if (s.inner != NULL) {
+        stats.live_len = s.inner->live_len;
+        stats.total_slots = s.inner->total_slots;
+        stats.free_slots = s.inner->free_len;
+        stats.total_inserts = s.inner->total_inserts;
+        stats.total_removes = s.inner->total_removes;
+    }
+    return stats;
+}

@@ -18,6 +18,9 @@ typedef void (*FaroDropFn)(void *payload);
 
 #define FARO_TAG_RAW 0u
 #define FARO_TAG_STR 1u
+#define FARO_TAG_VEC 2u
+#define FARO_TAG_MAP 3u
+#define FARO_TAG_STORE 4u
 
 typedef struct FaroRcHeader {
     _Alignas(16) _Alignas(max_align_t) union {
@@ -100,5 +103,109 @@ typedef struct FaroSlice {
 } FaroSlice;
 
 void faro_slice_bounds_check(size_t idx, size_t len, const char *file, uint32_t offset);
+
+/* Element operations descriptor for hosted collections.
+ * - dup_elem == NULL: bitwise memcpy(dst, src, elem_size)
+ * - drop_elem == NULL: no-op
+ * - eq_elem == NULL: memcmp(a, b, elem_size) == 0
+ * - hash_elem == NULL: FNV-1a 64-bit hash over elem_size bytes
+ */
+typedef struct FaroElemOps {
+    size_t elem_size;
+    void (*dup_elem)(void *dst, const void *src);
+    void (*drop_elem)(void *elem);
+    bool (*eq_elem)(const void *a, const void *b);
+    uint64_t (*hash_elem)(const void *elem);
+} FaroElemOps;
+
+void faro_str_elem_dup(void *dst, const void *src);
+void faro_str_elem_drop(void *elem);
+bool faro_str_elem_eq(const void *a, const void *b);
+uint64_t faro_str_elem_hash(const void *elem);
+extern const FaroElemOps FARO_ELEM_OPS_STR;
+
+/* Dynamic array with Perceus RC and FBIP unique-in-place / CoW mutation */
+typedef struct FaroVecInner FaroVecInner;
+
+typedef struct FaroVec {
+    FaroVecInner *inner;
+} FaroVec;
+
+FaroVec faro_vec_new(FaroElemOps ops);
+FaroVec faro_vec_dup(FaroVec v);
+void faro_vec_drop(FaroVec v);
+/* Deep-copies every element via ops.dup_elem into a fresh unique FaroVec. */
+FaroVec faro_vec_copy(FaroVec v);
+size_t faro_vec_len(FaroVec v);
+bool faro_vec_is_empty(FaroVec v);
+/* Moves *elem into v (transfers ownership from caller to v). */
+void faro_vec_push(FaroVec *v, const void *elem);
+/* Pops last element: moves it into *out_elem if out_elem != NULL, else drops it. */
+bool faro_vec_pop(FaroVec *v, void *out_elem);
+/* Returns a borrowed pointer to element at idx (traps on out-of-bounds). */
+const void *faro_vec_get(FaroVec v, size_t idx, const char *file, uint32_t offset);
+/* Drops old element at idx and moves *elem into idx (traps on out-of-bounds). */
+void faro_vec_set(FaroVec *v, size_t idx, const void *elem, const char *file, uint32_t offset);
+/* Drops all elements in v (mutates in-place if unique, detaches if shared). */
+void faro_vec_clear(FaroVec *v);
+FaroSlice faro_vec_as_slice(FaroVec v);
+
+/* Open-addressed hash map with linear probing, tombstones, RC, and FBIP/CoW mutation */
+typedef struct FaroMapInner FaroMapInner;
+
+typedef struct FaroMap {
+    FaroMapInner *inner;
+} FaroMap;
+
+FaroMap faro_map_new(FaroElemOps key_ops, FaroElemOps val_ops);
+FaroMap faro_map_dup(FaroMap m);
+void faro_map_drop(FaroMap m);
+/* Deep-copies all live key/value pairs into a fresh unique FaroMap. */
+FaroMap faro_map_copy(FaroMap m);
+size_t faro_map_len(FaroMap m);
+bool faro_map_contains(FaroMap m, const void *key);
+/* Returns a borrowed pointer to the value for key, or NULL if absent. */
+const void *faro_map_get(FaroMap m, const void *key);
+/* Moves *key and *val into m (FBIP/CoW).
+ * If key is new: inserts entry and returns true.
+ * If key exists: drops old value and caller's duplicate *key, moves *val in, returns false.
+ */
+bool faro_map_insert(FaroMap *m, const void *key, const void *val);
+/* Removes key (FBIP/CoW): drops stored key, moves value into *out_val (or drops if NULL). */
+bool faro_map_remove(FaroMap *m, const void *key, void *out_val);
+
+/* Generational arena / Store with RC-managed handle */
+typedef struct FaroHandle {
+    uint32_t index;
+    uint32_t gen;
+} FaroHandle;
+
+typedef struct FaroStoreInner FaroStoreInner;
+
+typedef struct FaroStore {
+    FaroStoreInner *inner;
+} FaroStore;
+
+typedef struct FaroStoreStats {
+    size_t live_len;
+    size_t total_slots;
+    size_t free_slots;
+    uint64_t total_inserts;
+    uint64_t total_removes;
+} FaroStoreStats;
+
+FaroStore faro_store_new(FaroElemOps ops);
+FaroStore faro_store_dup(FaroStore s);
+void faro_store_drop(FaroStore s);
+/* Moves *elem into a fresh or recycled slot and returns its generational handle. */
+FaroHandle faro_store_insert(FaroStore *s, const void *elem);
+/* Returns a borrowed pointer to the element for h, or NULL if invalid/stale. */
+const void *faro_store_get(FaroStore s, FaroHandle h);
+/* Returns a mutable borrowed pointer to the element for h, or NULL if invalid/stale. */
+void *faro_store_get_mut(FaroStore *s, FaroHandle h);
+/* Removes h if valid: moves element into *out_elem (or drops if NULL), increments gen. */
+bool faro_store_remove(FaroStore *s, FaroHandle h, void *out_elem);
+size_t faro_store_len(FaroStore s);
+FaroStoreStats faro_store_stats(FaroStore s);
 
 #endif /* FARO_RT_H */

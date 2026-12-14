@@ -460,3 +460,456 @@ int main(void) {
         .expect("run standalone_exe");
     assert!(out.status.success());
 }
+
+#[test]
+fn faro_vec_operations_fbip_cow_and_zero_leak() {
+    let c_code = r#"
+#include "faro_rt.h"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL };
+        FaroVec v = faro_vec_new(i64_ops);
+        int64_t x = 42;
+        faro_vec_push(&v, &x);
+        if (strcmp(argv[1], "get_oob") == 0) {
+            (void)faro_vec_get(v, 1, "vec_trap.faro", 11);
+        } else if (strcmp(argv[1], "set_oob") == 0) {
+            faro_vec_set(&v, 1, &x, "vec_trap.faro", 22);
+        }
+        faro_vec_drop(v);
+        return 1;
+    }
+
+    faro_rt_reset_stats();
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 1. Primitive int64_t vec: push, grow, FBIP pointer stability, get, set, pop, clear */
+    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL };
+    FaroVec v = faro_vec_new(i64_ops);
+    assert(faro_vec_is_empty(v));
+    assert(faro_vec_len(v) == 0);
+    assert(faro_vec_as_slice(v).ptr == NULL);
+    assert(faro_vec_as_slice(v).len == 0);
+
+    for (int64_t i = 0; i < 4; i += 1) {
+        faro_vec_push(&v, &i);
+    }
+    assert(faro_vec_len(v) == 4);
+    assert(!faro_vec_is_empty(v));
+
+    /* FBIP: when unique and capacity >= len + 1, push/set/pop mutate in-place */
+    const void *stable_ptr = faro_vec_as_slice(v).ptr;
+    assert(stable_ptr != NULL);
+    int64_t val4 = 40;
+    faro_vec_push(&v, &val4);
+    assert(faro_vec_as_slice(v).ptr == stable_ptr);
+    assert(faro_vec_len(v) == 5);
+
+    int64_t replacement = 99;
+    faro_vec_set(&v, 2, &replacement, "test.faro", 1);
+    assert(faro_vec_as_slice(v).ptr == stable_ptr);
+    assert(*(const int64_t *)faro_vec_get(v, 2, "test.faro", 2) == 99);
+
+    int64_t popped = 0;
+    assert(faro_vec_pop(&v, &popped));
+    assert(popped == 40);
+    assert(faro_vec_as_slice(v).ptr == stable_ptr);
+    assert(faro_vec_len(v) == 4);
+
+    /* Grow past initial capacity (8 -> 16 -> 32) */
+    for (int64_t i = 4; i < 20; i += 1) {
+        faro_vec_push(&v, &i);
+    }
+    assert(faro_vec_len(v) == 20);
+    assert(*(const int64_t *)faro_vec_get(v, 0, "test.faro", 3) == 0);
+    assert(*(const int64_t *)faro_vec_get(v, 2, "test.faro", 4) == 99);
+    assert(*(const int64_t *)faro_vec_get(v, 19, "test.faro", 5) == 19);
+
+    /* 2. CoW isolation when shared */
+    FaroVec v_shared = faro_vec_dup(v);
+    const void *orig_ptr = faro_vec_as_slice(v).ptr;
+    assert(faro_vec_as_slice(v_shared).ptr == orig_ptr);
+
+    int64_t extra = 777;
+    faro_vec_push(&v_shared, &extra);
+    assert(faro_vec_as_slice(v_shared).ptr != orig_ptr);
+    assert(faro_vec_len(v_shared) == 21);
+    assert(faro_vec_len(v) == 20);
+    assert(*(const int64_t *)faro_vec_get(v_shared, 20, "test.faro", 6) == 777);
+
+    int64_t new_zero = -5;
+    faro_vec_set(&v, 0, &new_zero, "test.faro", 7);
+    assert(*(const int64_t *)faro_vec_get(v, 0, "test.faro", 8) == -5);
+    assert(*(const int64_t *)faro_vec_get(v_shared, 0, "test.faro", 9) == 0);
+
+    /* Clear on shared vs unique */
+    FaroVec v_shared2 = faro_vec_dup(v_shared);
+    faro_vec_clear(&v_shared2);
+    assert(faro_vec_is_empty(v_shared2));
+    assert(faro_vec_len(v_shared) == 21);
+
+    faro_vec_clear(&v);
+    assert(faro_vec_is_empty(v));
+    assert(!faro_vec_pop(&v, &popped));
+
+    faro_vec_drop(v);
+    faro_vec_drop(v_shared);
+    faro_vec_drop(v_shared2);
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 3. FaroStr elements (FARO_ELEM_OPS_STR): move, dup on CoW, drop on set/pop/clear/drop */
+    FaroVec sv = faro_vec_new(FARO_ELEM_OPS_STR);
+    for (int i = 0; i < 10; i += 1) {
+        FaroStr s = faro_str_from_i64(i * 10);
+        faro_vec_push(&sv, &s);
+    }
+    FaroVec sv_cow = faro_vec_dup(sv);
+    FaroStr rep = faro_str_from_bytes("replaced", 8);
+    faro_vec_set(&sv_cow, 3, &rep, "test.faro", 10);
+
+    const FaroStr *orig3 = (const FaroStr *)faro_vec_get(sv, 3, "test.faro", 11);
+    const FaroStr *cow3 = (const FaroStr *)faro_vec_get(sv_cow, 3, "test.faro", 12);
+    assert(faro_str_eq(*orig3, faro_str_static("30", 2)));
+    assert(faro_str_eq(*cow3, faro_str_static("replaced", 8)));
+
+    /* Pop with NULL out_elem drops popped string, pop with out_elem moves it */
+    assert(faro_vec_pop(&sv_cow, NULL));
+    FaroStr popped_str;
+    assert(faro_vec_pop(&sv_cow, &popped_str));
+    assert(faro_str_eq(popped_str, faro_str_static("80", 2)));
+    faro_str_drop(popped_str);
+
+    faro_vec_drop(sv);
+    faro_vec_drop(sv_cow);
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 4. Zero-sized elements & zero-initialized handle safety */
+    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL };
+    FaroVec zv = faro_vec_new(z_ops);
+    faro_vec_push(&zv, NULL);
+    faro_vec_push(&zv, NULL);
+    assert(faro_vec_len(zv) == 2);
+    assert(faro_vec_get(zv, 1, "test.faro", 13) != NULL);
+    assert(faro_vec_as_slice(zv).ptr != NULL);
+    assert(faro_vec_as_slice(zv).len == 2);
+    FaroVec zv2 = faro_vec_copy(zv);
+    assert(faro_vec_pop(&zv2, NULL));
+    assert(faro_vec_len(zv2) == 1);
+    assert(faro_vec_len(zv) == 2);
+    faro_vec_drop(zv);
+    faro_vec_drop(zv2);
+
+    FaroVec null_vec = { NULL };
+    assert(faro_vec_len(null_vec) == 0);
+    assert(faro_vec_is_empty(null_vec));
+    faro_vec_drop(null_vec);
+    assert(faro_rt_live_allocs() == 0);
+
+    return 0;
+}
+"#;
+
+    let dir = TempTestDir::new("faro_vec");
+    write_runtime_files(&dir.path).expect("write runtime files");
+    let c_path = dir.path.join("driver.c");
+    let exe_path = dir.path.join("driver_exe");
+    fs::write(&c_path, c_code).expect("write C driver");
+    compile_c11_exe(&c_path, &exe_path, &CcConfig::default()).expect("compile C driver");
+
+    let normal = Command::new(&exe_path).output().expect("run faro_vec");
+    assert!(
+        normal.status.success(),
+        "faro_vec failed: {}",
+        String::from_utf8_lossy(&normal.stderr)
+    );
+
+    for (mode, expected_loc) in [
+        ("get_oob", "at vec_trap.faro:11"),
+        ("set_oob", "at vec_trap.faro:22"),
+    ] {
+        let out = Command::new(&exe_path)
+            .arg(mode)
+            .output()
+            .expect("run faro_vec trap");
+        assert_eq!(out.status.code(), Some(101));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("faro trap [bounds]:") && stderr.contains(expected_loc),
+            "unexpected stderr for {mode}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn faro_map_operations_rehash_cow_and_zero_leak() {
+    let c_code = r#"
+#include "faro_rt.h"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+int main(void) {
+    faro_rt_reset_stats();
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 1. Primitive int64_t -> int64_t: insert >80 keys (multiple rehashes), overwrite, remove, tombstones */
+    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL };
+    FaroMap m = faro_map_new(i64_ops, i64_ops);
+    assert(faro_map_len(m) == 0);
+
+    for (int64_t i = 0; i < 100; i += 1) {
+        int64_t k = i;
+        int64_t v = i * 3 + 1;
+        assert(faro_map_insert(&m, &k, &v) == true);
+    }
+    assert(faro_map_len(m) == 100);
+
+    for (int64_t i = 0; i < 100; i += 1) {
+        assert(faro_map_contains(m, &i));
+        const int64_t *got = (const int64_t *)faro_map_get(m, &i);
+        assert(got != NULL && *got == i * 3 + 1);
+    }
+    int64_t missing = 9999;
+    assert(!faro_map_contains(m, &missing));
+    assert(faro_map_get(m, &missing) == NULL);
+
+    /* Overwrite existing key returns false */
+    int64_t k50 = 50;
+    int64_t v50_new = 5050;
+    assert(faro_map_insert(&m, &k50, &v50_new) == false);
+    assert(faro_map_len(m) == 100);
+    assert(*(const int64_t *)faro_map_get(m, &k50) == 5050);
+
+    /* Remove odd keys (creating tombstones) and verify even keys remain reachable */
+    for (int64_t i = 1; i < 100; i += 2) {
+        int64_t out = 0;
+        assert(faro_map_remove(&m, &i, &out) == true);
+        assert(out == i * 3 + 1);
+        assert(!faro_map_contains(m, &i));
+        assert(faro_map_get(m, &i) == NULL);
+    }
+    assert(faro_map_len(m) == 50);
+    for (int64_t i = 0; i < 100; i += 2) {
+        const int64_t *got = (const int64_t *)faro_map_get(m, &i);
+        int64_t expected = (i == 50) ? 5050 : (i * 3 + 1);
+        assert(got != NULL && *got == expected);
+    }
+
+    /* Re-insert over tombstones & remove absent key */
+    assert(faro_map_remove(&m, &missing, NULL) == false);
+    for (int64_t i = 1; i < 100; i += 2) {
+        int64_t v = i * 10;
+        assert(faro_map_insert(&m, &i, &v) == true);
+    }
+    assert(faro_map_len(m) == 100);
+    for (int64_t i = 1; i < 100; i += 2) {
+        const int64_t *got = (const int64_t *)faro_map_get(m, &i);
+        assert(got != NULL && *got == i * 10);
+    }
+    faro_map_drop(m);
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 2. FaroStr keys and FaroStr values + shared CoW isolation */
+    FaroMap sm = faro_map_new(FARO_ELEM_OPS_STR, FARO_ELEM_OPS_STR);
+    for (int64_t i = 0; i < 85; i += 1) {
+        FaroStr num = faro_str_from_i64(i);
+        FaroStr k = faro_str_concat(faro_str_static("key_", 4), num);
+        FaroStr v = faro_str_concat(faro_str_static("val_", 4), num);
+        faro_str_drop(num);
+        assert(faro_map_insert(&sm, &k, &v) == true);
+    }
+    assert(faro_map_len(sm) == 85);
+
+    /* Overwrite an existing FaroStr key: old value and duplicate key must be dropped */
+    FaroStr dup_k = faro_str_from_bytes("key_42", 6);
+    FaroStr new_v = faro_str_from_bytes("updated_42", 10);
+    assert(faro_map_insert(&sm, &dup_k, &new_v) == false);
+    assert(faro_map_len(sm) == 85);
+
+    /* CoW detach on insert and remove */
+    FaroMap sm_cow = faro_map_dup(sm);
+    FaroStr extra_k = faro_str_from_bytes("extra", 5);
+    FaroStr extra_v = faro_str_from_bytes("hello", 5);
+    assert(faro_map_insert(&sm_cow, &extra_k, &extra_v) == true);
+
+    FaroStr rm_key = faro_str_static("key_10", 6);
+    assert(faro_map_remove(&sm_cow, &rm_key, NULL) == true);
+    /* Removing absent key on shared map does not corrupt original */
+    FaroStr absent_k = faro_str_static("nope", 4);
+    assert(faro_map_remove(&sm, &absent_k, NULL) == false);
+
+    assert(faro_map_len(sm) == 85);
+    assert(faro_map_len(sm_cow) == 85);
+    assert(!faro_map_contains(sm, &extra_k));
+    assert(faro_map_contains(sm, &rm_key));
+    assert(!faro_map_contains(sm_cow, &rm_key));
+
+    FaroStr lookup_42 = faro_str_static("key_42", 6);
+    const FaroStr *got_42 = (const FaroStr *)faro_map_get(sm, &lookup_42);
+    assert(got_42 != NULL && faro_str_eq(*got_42, faro_str_static("updated_42", 10)));
+
+    faro_map_drop(sm);
+    faro_map_drop(sm_cow);
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 3. Zero-sized key & value */
+    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL };
+    FaroMap zm = faro_map_new(z_ops, z_ops);
+    assert(faro_map_insert(&zm, NULL, NULL) == true);
+    assert(faro_map_insert(&zm, NULL, NULL) == false);
+    assert(faro_map_contains(zm, NULL));
+    assert(faro_map_get(zm, NULL) != NULL);
+    assert(faro_map_remove(&zm, NULL, NULL) == true);
+    assert(faro_map_get(zm, NULL) == NULL);
+    faro_map_drop(zm);
+    assert(faro_rt_live_allocs() == 0);
+
+    return 0;
+}
+"#;
+
+    let out = compile_and_run("faro_map", c_code, &[]);
+    assert!(
+        out.status.success(),
+        "faro_map failed (status={}): stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn faro_store_generational_handles_and_zero_leak() {
+    let c_code = r#"
+#include "faro_rt.h"
+#include <assert.h>
+#include <stdint.h>
+
+int main(void) {
+    faro_rt_reset_stats();
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 1. Generational handles, get, get_mut, remove, slot reuse, stats */
+    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL };
+    FaroStore store = faro_store_new(i64_ops);
+    assert(faro_store_len(store) == 0);
+
+    /* Zero handle is always invalid */
+    FaroHandle zero_h = { 0u, 0u };
+    assert(faro_store_get(store, zero_h) == NULL);
+    assert(faro_store_get_mut(&store, zero_h) == NULL);
+    assert(!faro_store_remove(&store, zero_h, NULL));
+
+    int64_t v0 = 100;
+    int64_t v1 = 200;
+    int64_t v2 = 300;
+    FaroHandle h0 = faro_store_insert(&store, &v0);
+    FaroHandle h1 = faro_store_insert(&store, &v1);
+    FaroHandle h2 = faro_store_insert(&store, &v2);
+    assert(h0.index == 0u && h0.gen == 1u);
+    assert(h1.index == 1u && h1.gen == 1u);
+    assert(h2.index == 2u && h2.gen == 1u);
+    assert(faro_store_len(store) == 3);
+
+    int64_t *p1 = (int64_t *)faro_store_get_mut(&store, h1);
+    assert(p1 != NULL && *p1 == 200);
+    *p1 = 250;
+    assert(*(const int64_t *)faro_store_get(store, h1) == 250);
+
+    /* Remove h1 and verify stale handle returns NULL */
+    int64_t removed_val = 0;
+    assert(faro_store_remove(&store, h1, &removed_val));
+    assert(removed_val == 250);
+    assert(!faro_store_remove(&store, h1, NULL));
+    assert(faro_store_get(store, h1) == NULL);
+    assert(faro_store_get_mut(&store, h1) == NULL);
+    assert(faro_store_len(store) == 2);
+
+    /* Re-insert reuses slot 1 with incremented generation (2); old h1 stays stale! */
+    int64_t v_reused = 999;
+    FaroHandle h1_new = faro_store_insert(&store, &v_reused);
+    assert(h1_new.index == h1.index);
+    assert(h1_new.gen == 2u);
+    assert(faro_store_get(store, h1) == NULL);
+    assert(*(const int64_t *)faro_store_get(store, h1_new) == 999);
+
+    FaroStoreStats stats = faro_store_stats(store);
+    assert(stats.live_len == 3);
+    assert(stats.total_slots == 3);
+    assert(stats.free_slots == 0);
+    assert(stats.total_inserts == 4);
+    assert(stats.total_removes == 1);
+
+    /* Grow past initial slot_cap (16) and freelist cap (16) */
+    FaroHandle extra[24];
+    for (int i = 0; i < 24; i += 1) {
+        int64_t val = 1000 + i;
+        extra[i] = faro_store_insert(&store, &val);
+    }
+    for (int i = 0; i < 20; i += 1) {
+        assert(faro_store_remove(&store, extra[i], NULL));
+        assert(faro_store_get(store, extra[i]) == NULL);
+    }
+    stats = faro_store_stats(store);
+    assert(stats.live_len == 7);
+    assert(stats.total_slots == 27);
+    assert(stats.free_slots == 20);
+    assert(stats.total_inserts == 28);
+    assert(stats.total_removes == 21);
+
+    faro_store_drop(store);
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 2. FaroStore with FaroStr elements, dup/shared RC, and zero-leak drop */
+    FaroStore s_str = faro_store_new(FARO_ELEM_OPS_STR);
+    FaroStore s_str_alias = faro_store_dup(s_str);
+
+    FaroStr a = faro_str_from_bytes("alpha", 5);
+    FaroStr b = faro_str_from_bytes("beta", 4);
+    FaroHandle ha = faro_store_insert(&s_str, &a);
+    FaroHandle hb = faro_store_insert(&s_str_alias, &b);
+
+    const FaroStr *got_a = (const FaroStr *)faro_store_get(s_str_alias, ha);
+    const FaroStr *got_b = (const FaroStr *)faro_store_get(s_str, hb);
+    assert(got_a != NULL && faro_str_eq(*got_a, faro_str_static("alpha", 5)));
+    assert(got_b != NULL && faro_str_eq(*got_b, faro_str_static("beta", 4)));
+
+    /* Remove ha with NULL drops "alpha" immediately */
+    assert(faro_store_remove(&s_str, ha, NULL));
+    assert(faro_store_get(s_str_alias, ha) == NULL);
+
+    /* Drop first alias: "beta" must remain alive in s_str_alias */
+    faro_store_drop(s_str);
+    got_b = (const FaroStr *)faro_store_get(s_str_alias, hb);
+    assert(got_b != NULL && faro_str_eq(*got_b, faro_str_static("beta", 4)));
+
+    /* Drop final alias: "beta" is dropped and all allocs reach 0 */
+    faro_store_drop(s_str_alias);
+    assert(faro_rt_live_allocs() == 0);
+
+    /* 3. Zero-sized elements in FaroStore */
+    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL };
+    FaroStore zs = faro_store_new(z_ops);
+    FaroHandle zh = faro_store_insert(&zs, NULL);
+    assert(faro_store_get(zs, zh) != NULL);
+    assert(faro_store_get_mut(&zs, zh) != NULL);
+    assert(faro_store_remove(&zs, zh, NULL));
+    assert(faro_store_get(zs, zh) == NULL);
+    faro_store_drop(zs);
+    assert(faro_rt_live_allocs() == 0);
+
+    return 0;
+}
+"#;
+
+    let out = compile_and_run("faro_store", c_code, &[]);
+    assert!(
+        out.status.success(),
+        "faro_store failed (status={}): stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
