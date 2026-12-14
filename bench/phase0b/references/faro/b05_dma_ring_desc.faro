@@ -1,0 +1,46 @@
+@repr(C)
+pub struct DmaRingRegs {
+    pub ring_base: Volatile<u32>,
+    pub ring_len: Volatile<u32>,
+    pub tail: Volatile<u32>,
+    pub head: Volatile<u32>,
+}
+
+comptime { assert(size_of(DmaRingRegs) == 16) }
+
+pub enum DmaErr {
+    RingFull,
+    InvalidCap,
+}
+
+pub unique struct DmaTxRing {
+    regs: Mmio<DmaRingRegs>,
+    limit: u32,
+    next_tail: u32,
+}
+
+impl DmaTxRing {
+    pub fn init(base_addr: usize, ring_addr: u32, limit: u32) -> DmaTxRing ! DmaErr uses [Hardware] {
+        if limit < 2 {
+            fail DmaErr.InvalidCap
+        }
+        let regs: Mmio<DmaRingRegs> = unsafe { Hardware.map(base_addr) }
+        regs.ring_base.write(ring_addr)
+        regs.ring_len.write(limit)
+        regs.tail.write(0)
+        return DmaTxRing(regs: regs, limit: limit, next_tail: 0)
+    }
+
+    pub fn submit_one(inout self) -> u32 ! DmaErr uses [Hardware] {
+        let hw_head = self.regs.head.read()
+        let candidate = (self.next_tail + 1) % self.limit
+        if candidate == hw_head {
+            fail DmaErr.RingFull
+        }
+        self.regs.tail.write(candidate)
+        self.next_tail = candidate
+        return candidate
+    }
+
+    pub fn discard(take self) {}
+}

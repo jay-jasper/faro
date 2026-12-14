@@ -1,0 +1,66 @@
+pub enum RingErr {
+    Full,
+    Empty,
+}
+
+pub struct RingBuf {
+    data: Vec<i64>,
+    head: usize,
+    len: usize,
+    limit: usize,
+    invariant limit > 0
+    invariant data.len() == limit
+    invariant head < limit
+    invariant len <= limit
+}
+
+impl RingBuf {
+    pub fn new(limit: usize) -> RingBuf uses [Alloc]
+    contract {
+        require limit > 0
+        ensure result.len() == 0 && result.capacity() == limit
+    } {
+        let mut data: Vec<i64> = Vec.with_capacity(limit)
+        let mut i: usize = 0
+        while i < limit {
+            data.push(0)
+            i = i + 1
+        }
+        return RingBuf(data: data, head: 0, len: 0, limit: limit)
+    }
+
+    pub fn len(self) -> usize {
+        return self.len
+    }
+
+    pub fn capacity(self) -> usize {
+        return self.limit
+    }
+
+    pub fn push(inout self, val: i64) -> () ! RingErr
+    contract {
+        ensure self.len() == old(self.len()) + 1
+        onfail self.len() == old(self.len())
+    } {
+        if self.len == self.limit {
+            fail RingErr.Full
+        }
+        let idx = (self.head + self.len) % self.limit
+        self.data[idx] = val
+        self.len = self.len + 1
+    }
+
+    pub fn pop(inout self) -> i64 ! RingErr
+    contract {
+        ensure self.len() == old(self.len()) - 1
+        onfail self.len() == old(self.len())
+    } {
+        if self.len == 0 {
+            fail RingErr.Empty
+        }
+        let val = self.data[self.head]
+        self.head = (self.head + 1) % self.limit
+        self.len = self.len - 1
+        return val
+    }
+}

@@ -1,0 +1,38 @@
+pub struct CounterState {
+    pub count: Signal<i32>,
+    pub step: Signal<i32>,
+}
+
+pub fn init_counter_state() -> CounterState uses [Alloc, Ui] {
+    return CounterState(
+        count: Ui.signal(0),
+        step: Ui.signal(1),
+    )
+}
+
+pub fn counter_panel_view(state: CounterState) -> View uses [Alloc, Ui] {
+    let count_sig = state.count
+    let step_sig = state.step
+    let count_val = Ui.read(count_sig)
+    let step_val = Ui.read(step_sig)
+    let header = ui.text(String.fmt("Count: {} (step {})", [count_val.to_string(), step_val.to_string()]))
+
+    let controls = ui.hstack(gap: 8, children: [
+        ui.button(label: "+Step", on_click: || {
+            let s = Ui.read(step_sig)
+            Ui.update(count_sig, |c| c + s)
+        }),
+        ui.button(label: "-Step", on_click: || {
+            let s = Ui.read(step_sig)
+            Ui.update(count_sig, |c| c - s)
+        }),
+        ui.button(label: "Reset", on_click: || {
+            Ui.set(count_sig, 0)
+        }),
+    ])
+
+    return ui.vstack(gap: 8, children: [
+        header,
+        controls,
+    ])
+}

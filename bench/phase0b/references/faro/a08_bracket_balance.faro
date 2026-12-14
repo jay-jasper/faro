@@ -1,0 +1,40 @@
+pub struct BalanceReport {
+    pub balanced: bool,
+    pub max_depth: usize,
+}
+
+fn matching_opener(closer: u8) -> u8 {
+    if closer == 0x29 {
+        return 0x28
+    }
+    if closer == 0x5d {
+        return 0x5b
+    }
+    return 0x7b
+}
+
+pub fn check_brackets(input: str) -> BalanceReport uses [Alloc] {
+    let mut stack: Vec<u8> = Vec.new()
+    let mut max_depth: usize = 0
+
+    for b in input.bytes() {
+        if b == 0x28 || b == 0x5b || b == 0x7b {
+            stack.push(b)
+            if stack.len() > max_depth {
+                max_depth = stack.len()
+            }
+        } else if b == 0x29 || b == 0x5d || b == 0x7d {
+            let expected = matching_opener(b)
+            match stack.pop() {
+                Some(top) => {
+                    if top != expected {
+                        return BalanceReport(balanced: false, max_depth: max_depth)
+                    }
+                }
+                None => return BalanceReport(balanced: false, max_depth: max_depth),
+            }
+        }
+    }
+
+    return BalanceReport(balanced: stack.is_empty(), max_depth: max_depth)
+}

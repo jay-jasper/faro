@@ -1,0 +1,32 @@
+@test
+fn test_settings_dirty_tracking_on_name_and_alerts() {
+    let state = init_settings("prod", true)
+    assert(!is_settings_dirty(state))
+    let _v_clean = settings_view(state)
+
+    Ui.set(state.draft_name, "staging")
+    assert(is_settings_dirty(state))
+    let _v_dirty_name = settings_view(state)
+
+    Ui.set(state.draft_name, "prod")
+    assert(!is_settings_dirty(state))
+
+    Ui.set(state.draft_alerts, false)
+    assert(is_settings_dirty(state))
+    let _v_dirty_alerts = settings_view(state)
+}
+
+@test
+fn test_settings_reset_restores_clean_state() {
+    let state = init_settings("alpha", false)
+    Ui.set(state.draft_name, "beta")
+    Ui.set(state.draft_alerts, true)
+    assert(is_settings_dirty(state))
+
+    Ui.set(state.draft_name, state.saved_name)
+    Ui.set(state.draft_alerts, state.saved_alerts)
+    assert(!is_settings_dirty(state))
+    assert(Ui.read(state.draft_name).as_str().eq("alpha"))
+    assert(!Ui.read(state.draft_alerts))
+    let _v = settings_view(state)
+}

@@ -1,0 +1,38 @@
+@test
+fn test_ring_buf_fifo_wraparound_and_len() {
+    let mut rb = RingBuf.new(3)
+    assert(rb.capacity() == 3)
+    assert(rb.len() == 0)
+
+    assert(rb.push(10) == Ok(()))
+    assert(rb.push(20) == Ok(()))
+    assert(rb.len() == 2)
+    assert(rb.pop() == Ok(10))
+    assert(rb.len() == 1)
+
+    assert(rb.push(30) == Ok(()))
+    assert(rb.push(40) == Ok(()))
+    assert(rb.len() == 3)
+
+    assert(rb.pop() == Ok(20))
+    assert(rb.pop() == Ok(30))
+    assert(rb.pop() == Ok(40))
+    assert(rb.len() == 0)
+}
+
+@test
+fn test_ring_buf_full_and_empty_errors_preserve_state() {
+    let mut rb = RingBuf.new(2)
+    assert(rb.pop() == Err(RingErr.Empty))
+    assert(rb.len() == 0)
+
+    assert(rb.push(1) == Ok(()))
+    assert(rb.push(2) == Ok(()))
+    assert(rb.push(3) == Err(RingErr.Full))
+    assert(rb.len() == 2)
+
+    assert(rb.pop() == Ok(1))
+    assert(rb.pop() == Ok(2))
+    assert(rb.pop() == Err(RingErr.Empty))
+    assert(rb.len() == 0)
+}

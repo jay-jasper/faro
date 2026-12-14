@@ -1,0 +1,44 @@
+struct FakeLeaseLog {
+    pub released: Vec<u64>,
+}
+
+impl LeaseLog for FakeLeaseLog uses [Alloc] {
+    fn record_release(inout self, id: u64) {
+        self.released.push(id)
+    }
+}
+
+@test
+fn test_with_two_leases_normal_exit_releases_lifo() {
+    let mut log = FakeLeaseLog(released: Vec.new())
+    with { LeaseLog: inout log } {
+        assert(with_two_leases(10, 20, false) == Ok(30))
+    }
+    assert(log.released.len() == 2)
+    assert(log.released[0] == 20)
+    assert(log.released[1] == 10)
+}
+
+@test
+fn test_with_two_leases_unwind_on_step_and_second_acquire_failure() {
+    let mut log_step = FakeLeaseLog(released: Vec.new())
+    with { LeaseLog: inout log_step } {
+        assert(with_two_leases(11, 22, true) == Err(LeaseErr.StepFailed))
+    }
+    assert(log_step.released.len() == 2)
+    assert(log_step.released[0] == 22)
+    assert(log_step.released[1] == 11)
+
+    let mut log_acq2 = FakeLeaseLog(released: Vec.new())
+    with { LeaseLog: inout log_acq2 } {
+        assert(with_two_leases(11, 0, false) == Err(LeaseErr.AcquireFailed))
+    }
+    assert(log_acq2.released.len() == 1)
+    assert(log_acq2.released[0] == 11)
+
+    let mut log_acq1 = FakeLeaseLog(released: Vec.new())
+    with { LeaseLog: inout log_acq1 } {
+        assert(with_two_leases(0, 22, false) == Err(LeaseErr.AcquireFailed))
+    }
+    assert(log_acq1.released.is_empty())
+}

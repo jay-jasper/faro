@@ -1,0 +1,46 @@
+@repr(C)
+pub struct WdtRegs {
+    pub lock: Volatile<u32>,
+    pub load: Volatile<u32>,
+    pub ctrl: Volatile<u32>,
+    pub feed: Volatile<u32>,
+}
+
+comptime { assert(size_of(WdtRegs) == 16) }
+
+pub enum WdtErr {
+    ZeroTimeout,
+}
+
+pub unique struct Watchdog {
+    regs: Mmio<WdtRegs>,
+}
+
+impl Watchdog {
+    pub fn enable(base_addr: usize, timeout_ticks: u32) -> Watchdog ! WdtErr uses [Hardware] {
+        if timeout_ticks == 0 {
+            fail WdtErr.ZeroTimeout
+        }
+        let regs: Mmio<WdtRegs> = unsafe { Hardware.map(base_addr) }
+        regs.lock.write(0x1ACC_E551)
+        regs.load.write(timeout_ticks)
+        regs.ctrl.write(1)
+        regs.lock.write(0)
+        return Watchdog(regs: regs)
+    }
+
+    pub fn kick(inout self) uses [Hardware] {
+        self.regs.lock.write(0x1ACC_E551)
+        self.regs.feed.write(0xCAFE_BABE)
+        self.regs.lock.write(0)
+    }
+
+    pub fn disable(take self) uses [Hardware] {
+        self.regs.lock.write(0x1ACC_E551)
+        self.regs.ctrl.write(0)
+        self.regs.lock.write(0)
+        self.discard()
+    }
+
+    pub fn discard(take self) {}
+}

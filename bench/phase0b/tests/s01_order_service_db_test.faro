@@ -1,0 +1,111 @@
+struct FakeDb {
+    pub has_user: bool,
+    pub user_id: u64,
+    pub user_active: bool,
+    pub fail_find: Option<DbErr>,
+    pub fail_insert: Option<DbErr>,
+    pub next_order_id: u64,
+}
+
+impl Db for FakeDb {
+    fn find_user(self, id: u64) -> User ! DbErr uses [Alloc, Async] {
+        match self.fail_find {
+            Some(e) => fail e,
+            None => {}
+        }
+        if self.has_user && self.user_id == id {
+            return User(id: self.user_id, active: self.user_active)
+        }
+        fail DbErr.NotFound
+    }
+
+    fn insert_order(self, user_id: u64, amount_cents: u64) -> OrderId ! DbErr uses [Alloc, Async] {
+        let _ = user_id
+        let _ = amount_cents
+        match self.fail_insert {
+            Some(e) => fail e,
+            None => {}
+        }
+        return OrderId(raw: self.next_order_id)
+    }
+}
+
+@test
+fn test_place_order_succeeds_for_active_user_and_rejects_zero_amount() {
+    let db = FakeDb(
+        has_user: true,
+        user_id: 7,
+        user_active: true,
+        fail_find: None,
+        fail_insert: None,
+        next_order_id: 501,
+    )
+    with { Db: db } {
+        let ok_res = place_order(OrderReq(user_id: 7, amount_cents: 1500)).await
+        assert(ok_res == Ok(OrderId(raw: 501)))
+    }
+
+    let db_err = FakeDb(
+        has_user: false,
+        user_id: 0,
+        user_active: false,
+        fail_find: Some(DbErr.Timeout),
+        fail_insert: None,
+        next_order_id: 0,
+    )
+    with { Db: db_err } {
+        let bad_amt = place_order(OrderReq(user_id: 7, amount_cents: 0)).await
+        assert(bad_amt == Err(OrderErr.InvalidAmount))
+    }
+}
+
+@test
+fn test_place_order_maps_not_found_checks_active_and_propagates_db_errors() {
+    let missing = FakeDb(
+        has_user: false,
+        user_id: 0,
+        user_active: false,
+        fail_find: None,
+        fail_insert: None,
+        next_order_id: 1,
+    )
+    with { Db: missing } {
+        assert(place_order(OrderReq(user_id: 7, amount_cents: 100)).await == Err(OrderErr.UserNotFound))
+    }
+
+    let inactive = FakeDb(
+        has_user: true,
+        user_id: 7,
+        user_active: false,
+        fail_find: None,
+        fail_insert: None,
+        next_order_id: 1,
+    )
+    with { Db: inactive } {
+        assert(place_order(OrderReq(user_id: 7, amount_cents: 100)).await == Err(OrderErr.InactiveUser))
+    }
+
+    let timeout_db = FakeDb(
+        has_user: false,
+        user_id: 0,
+        user_active: false,
+        fail_find: Some(DbErr.Timeout),
+        fail_insert: None,
+        next_order_id: 1,
+    )
+    with { Db: timeout_db } {
+        assert(place_order(OrderReq(user_id: 7, amount_cents: 100)).await == Err(DbErr.Timeout))
+    }
+
+    let conflict_db = FakeDb(
+        has_user: true,
+        user_id: 7,
+        user_active: true,
+        fail_find: None,
+        fail_insert: Some(DbErr.Conflict),
+        next_order_id: 1,
+    )
+    with { Db: conflict_db } {
+        assert(place_order(OrderReq(user_id: 7, amount_cents: 100)).await == Err(DbErr.Conflict))
+    }
+}

@@ -1,0 +1,66 @@
+struct FakeClock {
+    pub t: u64,
+}
+
+impl Clock for FakeClock {
+    fn now(self) -> u64 {
+        return self.t
+    }
+}
+
+@test
+fn test_rate_window_invalid_config_and_quota_enforcement() {
+    with { Clock: FakeClock(t: 1000) } {
+        assert(RateWindow.new(0, 100) == Err(RateErr.InvalidConfig))
+        assert(RateWindow.new(10, 0) == Err(RateErr.InvalidConfig))
+
+        let mut rw = match RateWindow.new(10, 500) {
+            Ok(w) => w,
+            Err(_) => {
+                assert(false)
+                return ()
+            }
+        }
+        assert(rw.window_start == 1000)
+        assert(rw.allow(6) == Ok(4))
+        assert(rw.used == 6)
+
+        assert(rw.allow(5) == Err(RateErr.Exceeded))
+        assert(rw.used == 6)
+        assert(rw.window_start == 1000)
+
+        assert(rw.allow(4) == Ok(0))
+        assert(rw.used == 10)
+    }
+}
+
+@test
+fn test_rate_window_resets_at_boundary_and_rejects_oversized_cost() {
+    let mut rw = RateWindow(limit: 5, window_ms: 100, window_start: 0, used: 0)
+    with { Clock: FakeClock(t: 1000) } {
+        rw = match RateWindow.new(5, 100) {
+            Ok(w) => w,
+            Err(_) => {
+                assert(false)
+                return ()
+            }
+        }
+    }
+
+    with { Clock: FakeClock(t: 1099) } {
+        assert(rw.allow(5) == Ok(0))
+        assert(rw.allow(1) == Err(RateErr.Exceeded))
+        assert(rw.used == 5)
+        assert(rw.window_start == 1000)
+    }
+
+    with { Clock: FakeClock(t: 1100) } {
+        assert(rw.allow(6) == Err(RateErr.Exceeded))
+        assert(rw.used == 5)
+        assert(rw.window_start == 1000)
+
+        assert(rw.allow(2) == Ok(3))
+        assert(rw.used == 2)
+        assert(rw.window_start == 1100)
+    }
+}

@@ -1,0 +1,50 @@
+pub struct LoginFormState {
+    pub username: Signal<String>,
+    pub password: Signal<String>,
+    pub accept_terms: Signal<bool>,
+    pub submitted: Signal<bool>,
+}
+
+pub fn init_login_form() -> LoginFormState uses [Alloc, Ui] {
+    return LoginFormState(
+        username: Ui.signal(""),
+        password: Ui.signal(""),
+        accept_terms: Ui.signal(false),
+        submitted: Ui.signal(false),
+    )
+}
+
+pub fn is_login_form_valid(state: LoginFormState) -> bool uses [Ui] {
+    let user_ok = !Ui.read(state.username).is_empty()
+    let pass_ok = Ui.read(state.password).len() >= 8
+    let terms_ok = Ui.read(state.accept_terms)
+    return user_ok && pass_ok && terms_ok
+}
+
+pub fn login_form_view(state: LoginFormState) -> View uses [Alloc, Ui] {
+    let user_val = Ui.read(state.username)
+    let pass_val = Ui.read(state.password)
+    let terms_val = Ui.read(state.accept_terms)
+    let sub_val = Ui.read(state.submitted)
+    let valid = is_login_form_valid(state)
+
+    let status: String = if sub_val {
+        "Submitted"
+    } else if valid {
+        "Ready"
+    } else {
+        "Incomplete"
+    }
+
+    return ui.vstack(gap: 8, children: [
+        ui.input(value: user_val, on_change: |v| Ui.set(state.username, v)),
+        ui.input(value: pass_val, on_change: |v| Ui.set(state.password, v)),
+        ui.checkbox(checked: terms_val, on_toggle: |b| Ui.set(state.accept_terms, b)),
+        ui.button(label: "Submit", on_click: || {
+            if is_login_form_valid(state) {
+                Ui.set(state.submitted, true)
+            }
+        }),
+        ui.text(status),
+    ])
+}

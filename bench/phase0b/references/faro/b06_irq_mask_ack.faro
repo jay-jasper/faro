@@ -1,0 +1,54 @@
+@repr(C)
+pub struct IrqRegs {
+    pub pending: Volatile<u32>,
+    pub enable: Volatile<u32>,
+    pub ack: Volatile<u32>,
+}
+
+comptime { assert(size_of(IrqRegs) == 12) }
+
+pub unique struct IrqCtrl {
+    regs: Mmio<IrqRegs>,
+}
+
+impl IrqCtrl {
+    pub fn map_at(base_addr: usize) -> IrqCtrl uses [Hardware] {
+        let regs: Mmio<IrqRegs> = unsafe { Hardware.map(base_addr) }
+        return IrqCtrl(regs: regs)
+    }
+
+    pub fn unmask(inout self, irq: u8) uses [Hardware] {
+        if irq < 32 {
+            let cur = self.regs.enable.read()
+            self.regs.enable.write(cur | (1 << u32.from_u8(irq)))
+        }
+    }
+
+    pub fn mask(inout self, irq: u8) uses [Hardware] {
+        if irq < 32 {
+            let cur = self.regs.enable.read()
+            let clear_mask = (1 << u32.from_u8(irq)) ^ 0xffff_ffff
+            self.regs.enable.write(cur & clear_mask)
+        }
+    }
+
+    pub fn ack_highest_pending(inout self) -> Option<u8> uses [Hardware] {
+        let pend = self.regs.pending.read()
+        let en = self.regs.enable.read()
+        let active = pend & en
+        if active == 0 {
+            return None
+        }
+        let mut bit: u32 = 0
+        while bit < 32 {
+            if (active & (1 << bit)) != 0 {
+                self.regs.ack.write(1 << bit)
+                return Some(u8.from_u32(bit))
+            }
+            bit = bit + 1
+        }
+        return None
+    }
+
+    pub fn discard(take self) {}
+}

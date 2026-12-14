@@ -1,0 +1,51 @@
+pub enum TabKind {
+    Overview,
+    Alerts,
+    Audit,
+}
+
+pub struct BannerViewState {
+    pub active_tab: Signal<TabKind>,
+    pub unread_alerts: Signal<u32>,
+    pub banner_dismissed: Signal<bool>,
+}
+
+pub fn init_banner_state(unread: u32) -> BannerViewState uses [Alloc, Ui] {
+    return BannerViewState(
+        active_tab: Ui.signal(TabKind.Overview),
+        unread_alerts: Ui.signal(unread),
+        banner_dismissed: Ui.signal(false),
+    )
+}
+
+pub fn tab_banner_view(state: BannerViewState) -> View uses [Alloc, Ui] {
+    let tab_sig = state.active_tab
+    let dismissed_sig = state.banner_dismissed
+
+    let tab_bar = ui.hstack(gap: 8, children: [
+        ui.button(label: "Overview", on_click: || Ui.set(tab_sig, TabKind.Overview)),
+        ui.button(label: "Alerts", on_click: || Ui.set(tab_sig, TabKind.Alerts)),
+        ui.button(label: "Audit", on_click: || Ui.set(tab_sig, TabKind.Audit)),
+    ])
+
+    let mut children: Vec<View> = Vec.new()
+    children.push(tab_bar)
+
+    let unread = Ui.read(state.unread_alerts)
+    if !Ui.read(dismissed_sig) && unread > 0 {
+        let banner = ui.hstack(gap: 8, children: [
+            ui.text(String.fmt("Unread alerts: {}", [unread.to_string()])),
+            ui.button(label: "Dismiss", on_click: || Ui.set(dismissed_sig, true)),
+        ])
+        children.push(banner)
+    }
+
+    let tab_text: String = match Ui.read(tab_sig) {
+        TabKind.Overview => "Tab: Overview",
+        TabKind.Alerts => "Tab: Alerts",
+        TabKind.Audit => "Tab: Audit",
+    }
+    children.push(ui.text(tab_text))
+
+    return ui.vstack(gap: 8, children: children)
+}

@@ -1,0 +1,45 @@
+unique struct IrqProbe {
+    regs: Mmio<IrqRegs>,
+}
+
+impl IrqProbe {
+    fn discard(take self) {}
+}
+
+@test
+fn test_irq_unmask_mask_and_bounds() {
+    let base: usize = 0x6000_0000
+    let probe = IrqProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.enable.write(0)
+
+    let mut ctrl = IrqCtrl.map_at(base)
+    ctrl.unmask(3)
+    ctrl.unmask(31)
+    ctrl.unmask(32)
+    assert(probe.regs.enable.read() == 0x8000_0008)
+
+    ctrl.mask(3)
+    ctrl.mask(40)
+    assert(probe.regs.enable.read() == 0x8000_0000)
+
+    ctrl.discard()
+    probe.discard()
+}
+
+@test
+fn test_irq_ack_highest_pending_selects_lowest_enabled_bit() {
+    let base: usize = 0x6000_1000
+    let probe = IrqProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.pending.write(0x0000_0016)
+    probe.regs.enable.write(0x0000_0014)
+
+    let mut ctrl = IrqCtrl.map_at(base)
+    assert(ctrl.ack_highest_pending() == Some(2))
+    assert(probe.regs.ack.read() == 0x04)
+
+    probe.regs.pending.write(0x0000_0001)
+    assert(ctrl.ack_highest_pending() == None)
+
+    ctrl.discard()
+    probe.discard()
+}

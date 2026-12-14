@@ -1,0 +1,44 @@
+pub enum TransferErr {
+    SameAccount,
+    ZeroAmount,
+    Frozen,
+    Insufficient,
+}
+
+pub struct Account {
+    pub id: u64,
+    pub balance: u64,
+    pub frozen: bool,
+    pub updated_at: u64,
+}
+
+pub fn transfer(inout from_acc: Account, inout to_acc: Account, amount: u64) -> (u64, u64) ! TransferErr uses [Clock]
+contract {
+    ensure from_acc.balance == old(from_acc.balance) - amount
+    ensure to_acc.balance == old(to_acc.balance) + amount
+    ensure from_acc.balance + to_acc.balance == old(from_acc.balance) + old(to_acc.balance)
+    ensure result == (from_acc.balance, to_acc.balance)
+    onfail from_acc.balance == old(from_acc.balance)
+    onfail to_acc.balance == old(to_acc.balance)
+    onfail from_acc.updated_at == old(from_acc.updated_at)
+    onfail to_acc.updated_at == old(to_acc.updated_at)
+} {
+    if from_acc.id == to_acc.id {
+        fail TransferErr.SameAccount
+    }
+    if amount == 0 {
+        fail TransferErr.ZeroAmount
+    }
+    if from_acc.frozen || to_acc.frozen {
+        fail TransferErr.Frozen
+    }
+    if from_acc.balance < amount {
+        fail TransferErr.Insufficient
+    }
+    let now = Clock.now()
+    from_acc.balance = from_acc.balance - amount
+    to_acc.balance = to_acc.balance + amount
+    from_acc.updated_at = now
+    to_acc.updated_at = now
+    return (from_acc.balance, to_acc.balance)
+}

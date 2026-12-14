@@ -1,0 +1,44 @@
+unique struct TimerProbe {
+    regs: Mmio<TimerRegs>,
+}
+
+impl TimerProbe {
+    fn discard(take self) {}
+}
+
+@test
+fn test_timer_arm_oneshot_wrapping_and_registers() {
+    let base: usize = 0x3000_0000
+    let probe = TimerProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.count.write(0xffff_fff0)
+    probe.regs.status.write(0)
+    probe.regs.ctrl.write(0)
+
+    let mut timer = TimerDev.map_at(base)
+    timer.arm_oneshot(32)
+
+    assert(probe.regs.compare.read() == 16)
+    assert(probe.regs.status.read() == 1)
+    assert(probe.regs.ctrl.read() == 1)
+
+    timer.discard()
+    probe.discard()
+}
+
+@test
+fn test_timer_poll_expired_handles_set_and_clear_status() {
+    let base: usize = 0x3000_1000
+    let probe = TimerProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.status.write(0)
+
+    let mut timer = TimerDev.map_at(base)
+    assert(!timer.poll_expired())
+    assert(probe.regs.status.read() == 0)
+
+    probe.regs.status.write(1)
+    assert(timer.poll_expired())
+    assert(probe.regs.status.read() == 1)
+
+    timer.discard()
+    probe.discard()
+}

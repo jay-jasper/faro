@@ -1,0 +1,83 @@
+struct FakeRpc {
+    pub script: Vec<Option<RpcErr>>,
+    pub idx: usize,
+}
+
+impl RpcClient for FakeRpc {
+    fn send(inout self, payload: u64) -> u64 ! RpcErr uses [Async] {
+        let cur = self.idx
+        self.idx = self.idx + 1
+        match self.script[cur] {
+            Some(e) => fail e,
+            None => return payload + 100,
+        }
+    }
+}
+
+struct FakeSleeper {
+    pub delays: Vec<u64>,
+}
+
+impl Sleeper for FakeSleeper uses [Alloc] {
+    fn sleep_ms(inout self, ms: u64) uses [Async] {
+        self.delays.push(ms)
+    }
+}
+
+@test
+fn test_retry_exponential_backoff_and_zero_max_attempts() {
+    let mut rpc0 = FakeRpc(script: Vec.new(), idx: 0)
+    let mut slp0 = FakeSleeper(delays: Vec.new())
+    with { RpcClient: inout rpc0, Sleeper: inout slp0 } {
+        assert(call_with_retry(42, 0, 10).await == Err(RpcErr.InvalidConfig))
+    }
+    assert(rpc0.idx == 0)
+    assert(slp0.delays.is_empty())
+
+    let mut script: Vec<Option<RpcErr>> = Vec.new()
+    script.push(Some(RpcErr.Transient))
+    script.push(Some(RpcErr.Transient))
+    script.push(None)
+    let mut rpc = FakeRpc(script: script, idx: 0)
+    let mut slp = FakeSleeper(delays: Vec.new())
+
+    with { RpcClient: inout rpc, Sleeper: inout slp } {
+        assert(call_with_retry(42, 4, 25).await == Ok(142))
+    }
+    assert(rpc.idx == 3)
+    assert(slp.delays.len() == 2)
+    assert(slp.delays[0] == 25)
+    assert(slp.delays[1] == 50)
+}
+
+@test
+fn test_retry_aborts_fatal_and_does_not_sleep_after_final_transient() {
+    let mut script_fatal: Vec<Option<RpcErr>> = Vec.new()
+    script_fatal.push(Some(RpcErr.Transient))
+    script_fatal.push(Some(RpcErr.Fatal))
+    script_fatal.push(None)
+    let mut rpc_f = FakeRpc(script: script_fatal, idx: 0)
+    let mut slp_f = FakeSleeper(delays: Vec.new())
+
+    with { RpcClient: inout rpc_f, Sleeper: inout slp_f } {
+        assert(call_with_retry(7, 3, 15).await == Err(RpcErr.Fatal))
+    }
+    assert(rpc_f.idx == 2)
+    assert(slp_f.delays.len() == 1)
+    assert(slp_f.delays[0] == 15)
+
+    let mut script_tr: Vec<Option<RpcErr>> = Vec.new()
+    script_tr.push(Some(RpcErr.Transient))
+    script_tr.push(Some(RpcErr.Transient))
+    script_tr.push(Some(RpcErr.Transient))
+    let mut rpc_t = FakeRpc(script: script_tr, idx: 0)
+    let mut slp_t = FakeSleeper(delays: Vec.new())
+
+    with { RpcClient: inout rpc_t, Sleeper: inout slp_t } {
+        assert(call_with_retry(7, 3, 10).await == Err(RpcErr.Transient))
+    }
+    assert(rpc_t.idx == 3)
+    assert(slp_t.delays.len() == 2)
+    assert(slp_t.delays[0] == 10)
+    assert(slp_t.delays[1] == 20)
+}

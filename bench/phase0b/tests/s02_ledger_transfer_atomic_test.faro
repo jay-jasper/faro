@@ -1,0 +1,51 @@
+struct FakeClock {
+    pub t: u64,
+}
+
+impl Clock for FakeClock {
+    fn now(self) -> u64 {
+        return self.t
+    }
+}
+
+@test
+fn test_transfer_conserves_balance_updates_timestamps_and_allows_exact_drain() {
+    let clk = FakeClock(t: 5555)
+    with { Clock: clk } {
+        let mut a = Account(id: 1, balance: 100, frozen: false, updated_at: 10)
+        let mut b = Account(id: 2, balance: 25, frozen: false, updated_at: 20)
+        assert(transfer(inout a, inout b, 100) == Ok((0, 125)))
+        assert(a.balance == 0)
+        assert(b.balance == 125)
+        assert(a.updated_at == 5555)
+        assert(b.updated_at == 5555)
+    }
+}
+
+@test
+fn test_transfer_validation_errors_preserve_balances_and_timestamps() {
+    let clk = FakeClock(t: 9999)
+    with { Clock: clk } {
+        let mut a1 = Account(id: 1, balance: 100, frozen: false, updated_at: 11)
+        let mut a1_dup = Account(id: 1, balance: 100, frozen: false, updated_at: 12)
+        assert(transfer(inout a1, inout a1_dup, 10) == Err(TransferErr.SameAccount))
+        assert(a1.balance == 100 && a1.updated_at == 11)
+
+        let mut b = Account(id: 2, balance: 50, frozen: false, updated_at: 22)
+        assert(transfer(inout a1, inout b, 0) == Err(TransferErr.ZeroAmount))
+        assert(a1.balance == 100 && a1.updated_at == 11)
+        assert(b.balance == 50 && b.updated_at == 22)
+
+        let mut frozen_from = Account(id: 3, balance: 100, frozen: true, updated_at: 33)
+        assert(transfer(inout frozen_from, inout b, 10) == Err(TransferErr.Frozen))
+        assert(frozen_from.balance == 100 && frozen_from.updated_at == 33)
+
+        let mut frozen_to = Account(id: 4, balance: 50, frozen: true, updated_at: 44)
+        assert(transfer(inout a1, inout frozen_to, 10) == Err(TransferErr.Frozen))
+        assert(frozen_to.balance == 50 && frozen_to.updated_at == 44)
+
+        assert(transfer(inout a1, inout b, 101) == Err(TransferErr.Insufficient))
+        assert(a1.balance == 100 && a1.updated_at == 11)
+        assert(b.balance == 50 && b.updated_at == 22)
+    }
+}

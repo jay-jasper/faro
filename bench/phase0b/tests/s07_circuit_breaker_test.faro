@@ -1,0 +1,105 @@
+struct FakeClock {
+    pub t: u64,
+}
+
+impl Clock for FakeClock {
+    fn now(self) -> u64 {
+        return self.t
+    }
+}
+
+struct FakeDownstream {
+    pub should_fail: bool,
+    pub calls: u32,
+}
+
+impl Downstream for FakeDownstream {
+    fn invoke(inout self, req: u64) -> u64 ! BreakerErr {
+        self.calls = self.calls + 1
+        if self.should_fail {
+            fail BreakerErr.CallFailed
+        }
+        return req * 2
+    }
+}
+
+@test
+fn test_circuit_breaker_opens_blocks_during_cooldown_and_reopens_on_halfopen_fail() {
+    assert(CircuitBreaker.new(0, 100) == Err(BreakerErr.InvalidConfig))
+    assert(CircuitBreaker.new(2, 0) == Err(BreakerErr.InvalidConfig))
+
+    let mut cb = match CircuitBreaker.new(2, 50) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return ()
+        }
+    }
+    let mut ds_fail = FakeDownstream(should_fail: true, calls: 0)
+
+    with { Clock: FakeClock(t: 100), Downstream: inout ds_fail } {
+        assert(cb.call(5) == Err(BreakerErr.CallFailed))
+        assert(cb.state == BreakerState.Closed)
+        assert(cb.failures == 1)
+
+        assert(cb.call(5) == Err(BreakerErr.CallFailed))
+        assert(cb.state == BreakerState.Open)
+        assert(cb.failures == 2)
+        assert(cb.open_until_ms == 150)
+    }
+    assert(ds_fail.calls == 2)
+
+    with { Clock: FakeClock(t: 149), Downstream: inout ds_fail } {
+        assert(cb.call(5) == Err(BreakerErr.CircuitOpen))
+        assert(cb.state == BreakerState.Open)
+    }
+    assert(ds_fail.calls == 2)
+
+    // At cooldown expiry, HalfOpen probe fails -> immediately re-opens with new deadline
+    with { Clock: FakeClock(t: 150), Downstream: inout ds_fail } {
+        assert(cb.call(5) == Err(BreakerErr.CallFailed))
+        assert(cb.state == BreakerState.Open)
+        assert(cb.failures == 3)
+        assert(cb.open_until_ms == 200)
+    }
+    assert(ds_fail.calls == 3)
+}
+
+@test
+fn test_circuit_breaker_resets_failures_and_closes_from_halfopen_on_success() {
+    let mut cb = match CircuitBreaker.new(2, 50) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return ()
+        }
+    }
+    let mut ds_fail = FakeDownstream(should_fail: true, calls: 0)
+    let mut ds_ok = FakeDownstream(should_fail: false, calls: 0)
+
+    // Partial failure in Closed resets to 0 on success
+    with { Clock: FakeClock(t: 10), Downstream: inout ds_fail } {
+        assert(cb.call(3) == Err(BreakerErr.CallFailed))
+        assert(cb.failures == 1)
+    }
+    with { Clock: FakeClock(t: 20), Downstream: inout ds_ok } {
+        assert(cb.call(3) == Ok(6))
+        assert(cb.state == BreakerState.Closed)
+        assert(cb.failures == 0)
+        assert(cb.open_until_ms == 0)
+    }
+
+    // Trip to Open, wait cooldown, then HalfOpen probe succeeds -> Closed
+    with { Clock: FakeClock(t: 30), Downstream: inout ds_fail } {
+        assert(cb.call(1) == Err(BreakerErr.CallFailed))
+        assert(cb.call(1) == Err(BreakerErr.CallFailed))
+        assert(cb.state == BreakerState.Open)
+        assert(cb.open_until_ms == 80)
+    }
+    with { Clock: FakeClock(t: 80), Downstream: inout ds_ok } {
+        assert(cb.call(9) == Ok(18))
+        assert(cb.state == BreakerState.Closed)
+        assert(cb.failures == 0)
+        assert(cb.open_until_ms == 0)
+    }
+}

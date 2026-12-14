@@ -1,0 +1,39 @@
+@repr(C)
+pub struct GpioRegs {
+    pub dir: Volatile<u32>,
+    pub out: Volatile<u32>,
+    pub input: Volatile<u32>,
+}
+
+comptime { assert(size_of(GpioRegs) == 12) }
+
+pub unique struct GpioPort {
+    regs: Mmio<GpioRegs>,
+}
+
+impl GpioPort {
+    pub fn map_at(base_addr: usize) -> GpioPort uses [Hardware] {
+        let regs: Mmio<GpioRegs> = unsafe { Hardware.map(base_addr) }
+        return GpioPort(regs: regs)
+    }
+
+    pub fn set_output_mask(inout self, mask: u32) uses [Hardware] {
+        let cur = self.regs.dir.read()
+        self.regs.dir.write(cur | mask)
+    }
+
+    pub fn write_pins(inout self, mask: u32, high: bool) uses [Hardware] {
+        let cur = self.regs.out.read()
+        if high {
+            self.regs.out.write(cur | mask)
+        } else {
+            self.regs.out.write(cur & (mask ^ 0xffff_ffff))
+        }
+    }
+
+    pub fn read_pins(self) -> u32 uses [Hardware] {
+        return self.regs.input.read()
+    }
+
+    pub fn discard(take self) {}
+}

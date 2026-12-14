@@ -1,0 +1,42 @@
+unique struct SpiProbe {
+    regs: Mmio<SpiRegs>,
+}
+
+impl SpiProbe {
+    fn discard(take self) {}
+}
+
+@test
+fn test_spi_transfer_byte_writes_tx_and_masks_rx() {
+    let base: usize = 0x4000_0000
+    let probe = SpiProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.status.write(0x03)
+    probe.regs.rx.write(0xabcd_005a)
+
+    let mut spi = SpiMaster.map_at(base)
+    let got = spi.transfer_byte(0xa5)
+    assert(probe.regs.tx.read() == 0xa5)
+    assert(got == 0x5a)
+
+    spi.discard()
+    probe.discard()
+}
+
+@test
+fn test_spi_sequential_transfers_update_tx_and_read_rx() {
+    let base: usize = 0x4000_1000
+    let probe = SpiProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.status.write(0x03)
+
+    let mut spi = SpiMaster.map_at(base)
+    probe.regs.rx.write(0x11)
+    assert(spi.transfer_byte(0x01) == 0x11)
+    assert(probe.regs.tx.read() == 0x01)
+
+    probe.regs.rx.write(0xff)
+    assert(spi.transfer_byte(0xfe) == 0xff)
+    assert(probe.regs.tx.read() == 0xfe)
+
+    spi.discard()
+    probe.discard()
+}

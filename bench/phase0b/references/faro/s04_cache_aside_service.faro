@@ -1,0 +1,28 @@
+pub enum StoreErr {
+    NotFound,
+    BackendDown,
+}
+
+pub struct Profile {
+    pub id: u64,
+    pub tier: u32,
+}
+
+pub cap Cache {
+    fn get_profile(self, id: u64) -> Option<Profile> uses [Async]
+    fn put_profile(inout self, p: Profile) uses [Async]
+}
+
+pub cap ProfileRepo {
+    fn fetch_profile(self, id: u64) -> Profile ! StoreErr uses [Async]
+}
+
+pub fn load_profile(id: u64) -> Profile ! StoreErr uses [Async, Cache, ProfileRepo] {
+    match Cache.get_profile(id).await {
+        Some(p) => return p,
+        None => {}
+    }
+    let p = ProfileRepo.fetch_profile(id).await?
+    Cache.put_profile(p).await
+    return p
+}

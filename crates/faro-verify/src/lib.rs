@@ -140,9 +140,14 @@ pub fn verify_workspace(
     for fn_id in target_ids {
         let fn_start = Instant::now();
         let (property, witnesses) = run_property_tests(&program, fn_id, config);
+        let can_mutate_via_tests = property
+            .skipped_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unbound capability"))
+            && !mutate::baseline_passing_tests(&program, config).is_empty();
         let (status, mutation) = if !property.passed {
             (VerifyStatus::Failed, None)
-        } else if property.skipped_reason.is_some() {
+        } else if property.skipped_reason.is_some() && !can_mutate_via_tests {
             (VerifyStatus::Skipped, None)
         } else {
             let mut_report = run_mutation_tests(&program, fn_id, &witnesses, config);

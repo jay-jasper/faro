@@ -187,13 +187,21 @@ pub fn run_property_tests(
             .max(target_cases)
     };
 
-    for attempt in 0..max_attempts {
+    let mut attempt = 0usize;
+    let mut invariant_retries = 0usize;
+    let max_invariant_retries = if func.params.is_empty() {
+        0
+    } else {
+        max_attempts.saturating_mul(24)
+    };
+    while attempt < max_attempts {
         if cases_run >= target_cases {
             break;
         }
-        let boundary_bias = attempt % 2 == 0;
+        let boundary_bias = (attempt + invariant_retries).is_multiple_of(2);
         let Some(args) = generate_args(func, program, &mut rng, boundary_bias) else {
             discarded_inputs += 1;
+            attempt += 1;
             continue;
         };
 
@@ -202,8 +210,14 @@ pub fn run_property_tests(
             .all(|arg| check_value_invariants(arg, program, config))
         {
             discarded_inputs += 1;
+            if invariant_retries < max_invariant_retries {
+                invariant_retries += 1;
+            } else {
+                attempt += 1;
+            }
             continue;
         }
+        attempt += 1;
 
         match check_requires(func, &args, program, config) {
             Ok(true) => {}

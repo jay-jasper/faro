@@ -299,3 +299,46 @@ fn reports_frontend_diagnostics_and_sets_ok_false() {
     assert!(!report.diagnostics.is_empty());
     assert!(report.results.is_empty());
 }
+
+#[test]
+fn verifies_user_cap_contract_via_passing_at_tests_when_props_hit_unbound_cap() {
+    let src = r#"
+pub cap Gate {
+    fn check(self, x: u64) -> bool
+}
+
+pub fn guarded_inc(x: u64) -> u64 uses [Gate]
+contract {
+    ensure result == x + 1
+} {
+    if Gate.check(x) {
+        return x + 1
+    }
+    return 0
+}
+
+struct AlwaysAllow {}
+impl Gate for AlwaysAllow {
+    fn check(self, x: u64) -> bool {
+        let _ = x
+        return true
+    }
+}
+
+@test
+fn test_guarded_inc() {
+    with { Gate: AlwaysAllow() } {
+        assert(guarded_inc(4) == 5)
+        assert(guarded_inc(0) == 1)
+    }
+}
+"#;
+    let report = verify_single_source("cap_verify.faro", src, None, &VerifyConfig::default());
+    assert!(report.ok, "expected ok, got {report:#?}");
+    assert_eq!(report.results.len(), 1);
+    let r = &report.results[0];
+    assert_eq!(r.status, VerifyStatus::Passed);
+    let mut_report = r.mutation.as_ref().expect("mutation report");
+    assert!(mut_report.total_mutants > 0);
+    assert!(mut_report.kill_rate_pct >= 80, "{mut_report:#?}");
+}

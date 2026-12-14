@@ -1,0 +1,43 @@
+@test
+fn test_cart_totals_coupon_discount_and_express_shipping() {
+    let mut lines: Vec<CartLine> = Vec.new()
+    lines.push(CartLine(name: "Widget", price_cents: 1000, qty: Ui.signal(2)))
+    lines.push(CartLine(name: "Cable", price_cents: 500, qty: Ui.signal(1)))
+
+    let state = CartState(
+        lines: lines,
+        express_shipping: Ui.signal(false),
+        coupon_applied: Ui.signal(false),
+    )
+
+    // subtotal = 2500
+    assert(compute_cart_total_cents(state) == 2500)
+
+    Ui.set(state.coupon_applied, true)
+    // discounted = 2250
+    assert(compute_cart_total_cents(state) == 2250)
+
+    Ui.set(state.express_shipping, true)
+    // discounted + shipping = 2250 + 750 = 3000
+    assert(compute_cart_total_cents(state) == 3000)
+
+    let _v = cart_view(state)
+}
+
+@test
+fn test_cart_zero_subtotal_does_not_charge_express_shipping() {
+    let mut lines: Vec<CartLine> = Vec.new()
+    lines.push(CartLine(name: "Widget", price_cents: 1000, qty: Ui.signal(1)))
+
+    let state = CartState(
+        lines: lines,
+        express_shipping: Ui.signal(true),
+        coupon_applied: Ui.signal(true),
+    )
+    assert(compute_cart_total_cents(state) == 1650)
+
+    Ui.update(state.lines[0].qty, |q| q - 1)
+    assert(Ui.read(state.lines[0].qty) == 0)
+    assert(compute_cart_total_cents(state) == 0)
+    let _v = cart_view(state)
+}

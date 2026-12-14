@@ -1,0 +1,40 @@
+pub enum RateErr {
+    InvalidConfig,
+    Exceeded,
+}
+
+pub struct RateWindow {
+    pub limit: u64,
+    pub window_ms: u64,
+    pub window_start: u64,
+    pub used: u64,
+}
+
+impl RateWindow {
+    pub fn new(limit: u64, window_ms: u64) -> RateWindow ! RateErr uses [Clock] {
+        if limit == 0 || window_ms == 0 {
+            fail RateErr.InvalidConfig
+        }
+        return RateWindow(limit: limit, window_ms: window_ms, window_start: Clock.now(), used: 0)
+    }
+
+    pub fn allow(inout self, cost: u64) -> u64 ! RateErr uses [Clock]
+    contract {
+        require cost > 0
+        ensure self.used <= self.limit
+        ensure result == self.limit - self.used
+        onfail self.used == old(self.used)
+        onfail self.window_start == old(self.window_start)
+    } {
+        let now = Clock.now()
+        let expired = now >= self.window_start + self.window_ms
+        let next_start = if expired { now } else { self.window_start }
+        let next_used = if expired { cost } else { self.used + cost }
+        if next_used > self.limit {
+            fail RateErr.Exceeded
+        }
+        self.window_start = next_start
+        self.used = next_used
+        return self.limit - self.used
+    }
+}

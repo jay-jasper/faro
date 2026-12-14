@@ -1,0 +1,44 @@
+pub struct SettingsState {
+    pub saved_name: String,
+    pub saved_alerts: bool,
+    pub draft_name: Signal<String>,
+    pub draft_alerts: Signal<bool>,
+}
+
+pub fn init_settings(name: String, alerts: bool) -> SettingsState uses [Alloc, Ui] {
+    return SettingsState(
+        saved_name: name,
+        saved_alerts: alerts,
+        draft_name: Ui.signal(name),
+        draft_alerts: Ui.signal(alerts),
+    )
+}
+
+pub fn is_settings_dirty(state: SettingsState) -> bool uses [Ui] {
+    let name_dirty = !Ui.read(state.draft_name).as_str().eq(state.saved_name.as_str())
+    let alerts_dirty = Ui.read(state.draft_alerts) != state.saved_alerts
+    return name_dirty || alerts_dirty
+}
+
+pub fn settings_view(state: SettingsState) -> View uses [Alloc, Ui] {
+    let draft_name_sig = state.draft_name
+    let draft_alerts_sig = state.draft_alerts
+    let saved_name = state.saved_name
+    let saved_alerts = state.saved_alerts
+
+    let status: String = if is_settings_dirty(state) {
+        "Modified"
+    } else {
+        "Clean"
+    }
+
+    return ui.vstack(gap: 8, children: [
+        ui.input(value: Ui.read(draft_name_sig), on_change: |v| Ui.set(draft_name_sig, v)),
+        ui.checkbox(checked: Ui.read(draft_alerts_sig), on_toggle: |b| Ui.set(draft_alerts_sig, b)),
+        ui.button(label: "Reset", on_click: || {
+            Ui.set(draft_name_sig, saved_name)
+            Ui.set(draft_alerts_sig, saved_alerts)
+        }),
+        ui.text(status),
+    ])
+}

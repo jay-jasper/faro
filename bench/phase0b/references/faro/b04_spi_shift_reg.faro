@@ -1,0 +1,30 @@
+@repr(C)
+pub struct SpiRegs {
+    pub ctrl: Volatile<u32>,
+    pub status: Volatile<u32>,
+    pub tx: Volatile<u32>,
+    pub rx: Volatile<u32>,
+}
+
+comptime { assert(size_of(SpiRegs) == 16) }
+
+pub unique struct SpiMaster {
+    regs: Mmio<SpiRegs>,
+}
+
+impl SpiMaster {
+    pub fn map_at(base_addr: usize) -> SpiMaster uses [Hardware] {
+        let regs: Mmio<SpiRegs> = unsafe { Hardware.map(base_addr) }
+        return SpiMaster(regs: regs)
+    }
+
+    pub fn transfer_byte(inout self, out_byte: u8) -> u8 uses [Hardware] {
+        while (self.regs.status.read() & 0x01) == 0 {}
+        self.regs.tx.write(u32.from_u8(out_byte))
+        while (self.regs.status.read() & 0x02) == 0 {}
+        let raw = self.regs.rx.read()
+        return u8.from_u32(raw & 0xff)
+    }
+
+    pub fn discard(take self) {}
+}

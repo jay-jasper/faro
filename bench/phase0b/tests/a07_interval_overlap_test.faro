@@ -1,0 +1,27 @@
+@test
+fn test_intervals_overlap_touching_contained_and_disjoint() {
+    assert(intervals_overlap(Interval(start: 0, end: 5), Interval(start: 4, end: 10)))
+    assert(intervals_overlap(Interval(start: 2, end: 8), Interval(start: 4, end: 6)))
+    assert(!intervals_overlap(Interval(start: 0, end: 5), Interval(start: 5, end: 10)))
+    assert(!intervals_overlap(Interval(start: 10, end: 12), Interval(start: 0, end: 5)))
+}
+
+@test
+fn test_merge_sorted_intervals_merges_touching_overlapping_and_nested() {
+    let empty: Vec<Interval> = Vec.new()
+    assert(merge_sorted_intervals(empty.as_slice()).is_empty())
+
+    let mut xs: Vec<Interval> = Vec.new()
+    xs.push(Interval(start: 1, end: 3))
+    xs.push(Interval(start: 2, end: 6))
+    xs.push(Interval(start: 4, end: 5))
+    xs.push(Interval(start: 6, end: 8))
+    xs.push(Interval(start: 10, end: 12))
+    xs.push(Interval(start: 15, end: 15))
+
+    let merged = merge_sorted_intervals(xs.as_slice())
+    assert(merged.len() == 3)
+    assert(merged[0] == Interval(start: 1, end: 8))
+    assert(merged[1] == Interval(start: 10, end: 12))
+    assert(merged[2] == Interval(start: 15, end: 15))
+}

@@ -1,0 +1,45 @@
+struct FakeWorker {
+    pub fail_on_id: Option<u64>,
+}
+
+impl WorkerApi for FakeWorker {
+    fn fetch_part(self, id: u64) -> u64 ! FanoutErr uses [Async] {
+        match self.fail_on_id {
+            Some(bad) => {
+                if id == bad {
+                    fail FanoutErr.WorkerFailed
+                }
+            }
+            None => {}
+        }
+        return id * 10
+    }
+}
+
+@test
+fn test_fanout_sum_aggregates_parts_with_scale_and_empty_slice() {
+    let worker = FakeWorker(fail_on_id: None)
+    with { WorkerApi: worker } {
+        let empty: Vec<u64> = Vec.new()
+        assert(fanout_sum(empty.as_slice(), 5).await == Ok(0))
+
+        let mut ids: Vec<u64> = Vec.new()
+        ids.push(1)
+        ids.push(2)
+        ids.push(4)
+        // raw_sum = 10 + 20 + 40 = 70, bonus = 5 * 3 = 15
+        assert(fanout_sum(ids.as_slice(), 5).await == Ok(85))
+    }
+}
+
+@test
+fn test_fanout_sum_propagates_worker_failure() {
+    let worker = FakeWorker(fail_on_id: Some(2))
+    with { WorkerApi: worker } {
+        let mut ids: Vec<u64> = Vec.new()
+        ids.push(1)
+        ids.push(2)
+        ids.push(3)
+        assert(fanout_sum(ids.as_slice(), 5).await == Err(FanoutErr.WorkerFailed))
+    }
+}

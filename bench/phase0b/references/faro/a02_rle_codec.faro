@@ -1,0 +1,50 @@
+pub struct RleRun {
+    pub byte: u8,
+    pub count: u32,
+}
+
+pub enum RleErr {
+    ZeroCount,
+}
+
+pub fn rle_encode(data: Slice<u8>) -> Vec<RleRun> uses [Alloc] {
+    let mut out: Vec<RleRun> = Vec.new()
+    let n = data.len()
+    if n == 0 {
+        return out
+    }
+    let mut cur = data[0]
+    let mut count: u32 = 1
+    let mut i: usize = 1
+    while i < n {
+        let b = data[i]
+        if b == cur {
+            count = count + 1
+        } else {
+            out.push(RleRun(byte: cur, count: count))
+            cur = b
+            count = 1
+        }
+        i = i + 1
+    }
+    out.push(RleRun(byte: cur, count: count))
+    return out
+}
+
+pub fn rle_decode(runs: Slice<RleRun>) -> Vec<u8> ! RleErr uses [Alloc] {
+    let mut out: Vec<u8> = Vec.new()
+    let mut i: usize = 0
+    while i < runs.len() {
+        let run = runs[i]
+        if run.count == 0 {
+            fail RleErr.ZeroCount
+        }
+        let mut k: u32 = 0
+        while k < run.count {
+            out.push(run.byte)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return out
+}

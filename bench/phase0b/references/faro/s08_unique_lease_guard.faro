@@ -1,0 +1,36 @@
+pub enum LeaseErr {
+    AcquireFailed,
+    StepFailed,
+}
+
+pub cap LeaseLog {
+    fn record_release(inout self, id: u64)
+}
+
+pub unique struct ResourceLease {
+    pub id: u64,
+}
+
+impl ResourceLease {
+    pub fn acquire(id: u64) -> ResourceLease ! LeaseErr {
+        if id == 0 {
+            fail LeaseErr.AcquireFailed
+        }
+        return ResourceLease(id: id)
+    }
+
+    pub fn discard(take self) uses [LeaseLog] {
+        LeaseLog.record_release(self.id)
+    }
+}
+
+pub fn with_two_leases(id1: u64, id2: u64, fail_step: bool) -> u64 ! LeaseErr uses [LeaseLog] {
+    let l1 = ResourceLease.acquire(id1)?
+    let l2 = ResourceLease.acquire(id2)?
+    if fail_step {
+        fail LeaseErr.StepFailed
+    }
+    l2.discard()
+    l1.discard()
+    return id1 + id2
+}

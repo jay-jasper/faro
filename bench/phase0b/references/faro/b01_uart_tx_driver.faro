@@ -1,0 +1,42 @@
+@repr(C)
+pub struct UartRegs {
+    pub thr: Volatile<u8>,
+    _reserved: [u8; 4],
+    pub lsr: Volatile<u8>,
+}
+
+comptime { assert(size_of(UartRegs) == 6) }
+
+pub cap Uart {
+    fn write_byte(inout self, b: u8)
+}
+
+pub unique struct UartTx {
+    regs: Mmio<UartRegs>,
+}
+
+impl UartTx {
+    pub fn map_at(base_addr: usize) -> UartTx uses [Hardware] {
+        let regs: Mmio<UartRegs> = unsafe { Hardware.map(base_addr) }
+        return UartTx(regs: regs)
+    }
+
+    pub fn discard(take self) {}
+}
+
+impl Uart for UartTx uses [Hardware] {
+    fn write_byte(inout self, b: u8) {
+        while (self.regs.lsr.read() & 0x20) == 0 {}
+        self.regs.thr.write(b)
+    }
+}
+
+pub fn uart_send_str(base_addr: usize, msg: str) uses [Hardware] {
+    let mut dev = UartTx.map_at(base_addr)
+    with { Uart: inout dev } {
+        for b in msg.bytes() {
+            Uart.write_byte(b)
+        }
+    }
+    dev.discard()
+}

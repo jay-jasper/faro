@@ -1,0 +1,33 @@
+@test
+fn test_wizard_init_and_can_advance_per_step() {
+    let state = init_wizard()
+    assert(Ui.read(state.step) == 0)
+    assert(!Ui.read(state.finished))
+    assert(!can_advance(state))
+    let _v0 = wizard_view(state)
+
+    Ui.set(state.name, "Faro")
+    assert(can_advance(state))
+
+    Ui.set(state.step, 1)
+    assert(!can_advance(state))
+    let _v1 = wizard_view(state)
+
+    Ui.set(state.agree, true)
+    assert(can_advance(state))
+
+    Ui.set(state.step, 2)
+    assert(can_advance(state))
+    let _v2 = wizard_view(state)
+}
+
+@test
+fn test_wizard_completion_and_back_navigation() {
+    let state = init_wizard()
+    Ui.set(state.name, "User")
+    Ui.set(state.agree, true)
+    Ui.set(state.step, 2)
+    Ui.set(state.finished, true)
+    assert(Ui.read(state.finished))
+    let _v_done = wizard_view(state)
+}

@@ -1,0 +1,61 @@
+pub enum DagErr {
+    OutOfRange,
+    CycleDetected,
+}
+
+pub struct Edge {
+    pub from: usize,
+    pub to: usize,
+}
+
+pub fn topo_sort(node_count: usize, edges: Slice<Edge>) -> Vec<usize> ! DagErr uses [Alloc] {
+    let mut in_deg: Vec<usize> = Vec.with_capacity(node_count)
+    let mut emitted: Vec<bool> = Vec.with_capacity(node_count)
+    let mut i: usize = 0
+    while i < node_count {
+        in_deg.push(0)
+        emitted.push(false)
+        i = i + 1
+    }
+
+    let mut ei: usize = 0
+    while ei < edges.len() {
+        let e = edges[ei]
+        if e.from >= node_count || e.to >= node_count {
+            fail DagErr.OutOfRange
+        }
+        in_deg[e.to] = in_deg[e.to] + 1
+        ei = ei + 1
+    }
+
+    let mut order: Vec<usize> = Vec.with_capacity(node_count)
+    while order.len() < node_count {
+        let mut next_opt: Option<usize> = None
+        let mut u: usize = 0
+        while u < node_count {
+            if !emitted[u] && in_deg[u] == 0 {
+                next_opt = Some(u)
+                break
+            }
+            u = u + 1
+        }
+
+        let u_ready = match next_opt {
+            Some(v) => v,
+            None => fail DagErr.CycleDetected,
+        }
+        emitted[u_ready] = true
+        order.push(u_ready)
+
+        let mut ej: usize = 0
+        while ej < edges.len() {
+            let e = edges[ej]
+            if e.from == u_ready {
+                in_deg[e.to] = in_deg[e.to] - 1
+            }
+            ej = ej + 1
+        }
+    }
+
+    return order
+}

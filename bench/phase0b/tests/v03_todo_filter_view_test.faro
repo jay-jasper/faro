@@ -1,0 +1,37 @@
+@test
+fn test_remaining_todos_tracks_checkbox_updates() {
+    let mut entries: Vec<TodoEntry> = Vec.new()
+    entries.push(TodoEntry(label: "Parse", done: Ui.signal(false)))
+    entries.push(TodoEntry(label: "Check", done: Ui.signal(true)))
+    entries.push(TodoEntry(label: "Emit", done: Ui.signal(false)))
+
+    let state = TodoViewState(filter: Ui.signal(FilterMode.All), entries: entries)
+    assert(remaining_todos(state) == 2)
+
+    Ui.set(state.entries[0].done, true)
+    assert(remaining_todos(state) == 1)
+
+    Ui.update(state.entries[1].done, |d| !d)
+    assert(remaining_todos(state) == 2)
+
+    let _v = todo_filter_view(state)
+}
+
+@test
+fn test_todo_filter_view_renders_across_all_filter_modes() {
+    let mut entries: Vec<TodoEntry> = Vec.new()
+    entries.push(TodoEntry(label: "Alpha", done: Ui.signal(false)))
+    entries.push(TodoEntry(label: "Beta", done: Ui.signal(true)))
+
+    let state = TodoViewState(filter: Ui.signal(FilterMode.All), entries: entries)
+    let _v_all = todo_filter_view(state)
+
+    Ui.set(state.filter, FilterMode.Active)
+    assert(Ui.read(state.filter) == FilterMode.Active)
+    let _v_active = todo_filter_view(state)
+
+    Ui.set(state.filter, FilterMode.Completed)
+    assert(Ui.read(state.filter) == FilterMode.Completed)
+    let _v_done = todo_filter_view(state)
+    assert(remaining_todos(state) == 1)
+}

@@ -1,0 +1,30 @@
+@verify
+pub fn binary_search(xs: Slice<i64>, target: i64) -> Option<usize>
+contract {
+    require forall(1..xs.len(), |k| xs[k - 1] <= xs[k])
+    ensure match result {
+        Some(i) => i < xs.len() && xs[i] == target,
+        None    => forall(0..xs.len(), |j| xs[j] != target),
+    }
+} {
+    let mut lo: usize = 0
+    let mut hi: usize = xs.len()
+    while lo < hi
+        invariant lo <= hi && hi <= xs.len()
+        invariant forall(0..lo, |j| xs[j] < target)
+        invariant forall(hi..xs.len(), |j| xs[j] > target)
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2
+        let v = xs[mid]
+        if v == target {
+            return Some(mid)
+        }
+        if v < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return None
+}

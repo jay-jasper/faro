@@ -1,0 +1,81 @@
+pub enum CsvErr {
+    UnclosedQuote,
+    UnexpectedQuote,
+}
+
+fn scan_csv(line: str, target_idx: usize, want_field: bool) -> (usize, Option<str>) ! CsvErr {
+    let n = line.len()
+    if n == 0 {
+        return (0, None)
+    }
+
+    let mut pos: usize = 0
+    let mut count: usize = 0
+    let mut found: Option<str> = None
+    let mut expect_field = true
+
+    while expect_field {
+        expect_field = false
+        let field_idx = count
+        count = count + 1
+
+        if pos < n && line.byte_at(pos) == 0x22 {
+            pos = pos + 1
+            let start = pos
+            let mut closed = false
+            while pos < n && !closed {
+                if line.byte_at(pos) == 0x22 {
+                    if pos + 1 < n && line.byte_at(pos + 1) == 0x22 {
+                        pos = pos + 2
+                    } else {
+                        if want_field && field_idx == target_idx {
+                            found = Some(line.slice(start, pos))
+                        }
+                        pos = pos + 1
+                        closed = true
+                    }
+                } else {
+                    pos = pos + 1
+                }
+            }
+            if !closed {
+                fail CsvErr.UnclosedQuote
+            }
+            if pos < n {
+                if line.byte_at(pos) == 0x2c {
+                    pos = pos + 1
+                    expect_field = true
+                } else {
+                    fail CsvErr.UnexpectedQuote
+                }
+            }
+        } else {
+            let start = pos
+            while pos < n && line.byte_at(pos) != 0x2c {
+                if line.byte_at(pos) == 0x22 {
+                    fail CsvErr.UnexpectedQuote
+                }
+                pos = pos + 1
+            }
+            if want_field && field_idx == target_idx {
+                found = Some(line.slice(start, pos))
+            }
+            if pos < n && line.byte_at(pos) == 0x2c {
+                pos = pos + 1
+                expect_field = true
+            }
+        }
+    }
+
+    return (count, found)
+}
+
+pub fn csv_count_fields(line: str) -> usize ! CsvErr {
+    let (count, _) = scan_csv(line, 0, false)?
+    return count
+}
+
+pub fn csv_nth_field(line: str, target_idx: usize) -> Option<str> ! CsvErr {
+    let (_, field) = scan_csv(line, target_idx, true)?
+    return field
+}

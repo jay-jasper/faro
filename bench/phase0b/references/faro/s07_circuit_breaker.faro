@@ -1,0 +1,72 @@
+pub enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+pub enum BreakerErr {
+    CircuitOpen,
+    CallFailed,
+    InvalidConfig,
+}
+
+pub struct CircuitBreaker {
+    pub state: BreakerState,
+    pub failures: u32,
+    pub failure_threshold: u32,
+    pub open_until_ms: u64,
+    pub cooldown_ms: u64,
+}
+
+pub cap Downstream {
+    fn invoke(inout self, req: u64) -> u64 ! BreakerErr
+}
+
+impl CircuitBreaker {
+    pub fn new(failure_threshold: u32, cooldown_ms: u64) -> CircuitBreaker ! BreakerErr {
+        if failure_threshold == 0 || cooldown_ms == 0 {
+            fail BreakerErr.InvalidConfig
+        }
+        return CircuitBreaker(
+            state: BreakerState.Closed,
+            failures: 0,
+            failure_threshold: failure_threshold,
+            open_until_ms: 0,
+            cooldown_ms: cooldown_ms,
+        )
+    }
+
+    pub fn call(inout self, req: u64) -> u64 ! BreakerErr uses [Clock, Downstream]
+    contract {
+        ensure self.state == BreakerState.Closed
+        ensure self.failures == 0
+    } {
+        let now = Clock.now()
+        if self.state == BreakerState.Open {
+            if now < self.open_until_ms {
+                fail BreakerErr.CircuitOpen
+            }
+            self.state = BreakerState.HalfOpen
+        }
+
+        match Downstream.invoke(req) {
+            Ok(v) => {
+                self.state = BreakerState.Closed
+                self.failures = 0
+                self.open_until_ms = 0
+                return v
+            }
+            Err(_) => {
+                let next_failures = self.failures + 1
+                if self.state == BreakerState.HalfOpen || next_failures >= self.failure_threshold {
+                    self.state = BreakerState.Open
+                    self.failures = next_failures
+                    self.open_until_ms = now + self.cooldown_ms
+                } else {
+                    self.failures = next_failures
+                }
+                fail BreakerErr.CallFailed
+            }
+        }
+    }
+}

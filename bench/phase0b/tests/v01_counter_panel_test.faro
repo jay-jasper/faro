@@ -1,0 +1,33 @@
+@test
+fn test_counter_state_init_and_signal_updates() {
+    let state = init_counter_state()
+    assert(Ui.read(state.count) == 0)
+    assert(Ui.read(state.step) == 1)
+
+    Ui.set(state.step, 5)
+    let s = Ui.read(state.step)
+    Ui.update(state.count, |c| c + s)
+    Ui.update(state.count, |c| c + s)
+    assert(Ui.read(state.count) == 10)
+
+    Ui.update(state.count, |c| c - s)
+    assert(Ui.read(state.count) == 5)
+
+    let _view = counter_panel_view(state)
+    Ui.set(state.count, 0)
+    assert(Ui.read(state.count) == 0)
+}
+
+@test
+fn test_counter_panel_view_renders_across_negative_and_positive_steps() {
+    let state = init_counter_state()
+    Ui.set(state.step, 3)
+    Ui.set(state.count, -9)
+    let v1 = counter_panel_view(state)
+    let _ = v1
+
+    Ui.update(state.count, |c| c + Ui.read(state.step))
+    assert(Ui.read(state.count) == -6)
+    let v2 = counter_panel_view(state)
+    let _ = v2
+}

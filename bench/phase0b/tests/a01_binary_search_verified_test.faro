@@ -1,0 +1,44 @@
+@test
+fn test_binary_search_finds_elements_and_boundaries() {
+    let mut v: Vec<i64> = Vec.new()
+    v.push(-10)
+    v.push(-3)
+    v.push(0)
+    v.push(4)
+    v.push(12)
+    v.push(42)
+    let xs = v.as_slice()
+
+    assert(binary_search(xs, -10) == Some(0))
+    assert(binary_search(xs, 0) == Some(2))
+    assert(binary_search(xs, 4) == Some(3))
+    assert(binary_search(xs, 42) == Some(5))
+    assert(binary_search(xs, -100) == None)
+    assert(binary_search(xs, 5) == None)
+    assert(binary_search(xs, 99) == None)
+}
+
+@test
+fn test_binary_search_empty_singleton_and_duplicates() {
+    let empty: Vec<i64> = Vec.new()
+    assert(binary_search(empty.as_slice(), 1) == None)
+
+    let mut single: Vec<i64> = Vec.new()
+    single.push(7)
+    assert(binary_search(single.as_slice(), 7) == Some(0))
+    assert(binary_search(single.as_slice(), 6) == None)
+    assert(binary_search(single.as_slice(), 8) == None)
+
+    let mut dups: Vec<i64> = Vec.new()
+    dups.push(2)
+    dups.push(5)
+    dups.push(5)
+    dups.push(5)
+    dups.push(9)
+    let found = binary_search(dups.as_slice(), 5)
+    assert(match found {
+        Some(idx) => dups[idx] == 5,
+        None => false,
+    })
+    assert(binary_search(dups.as_slice(), 3) == None)
+}

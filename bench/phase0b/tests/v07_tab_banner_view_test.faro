@@ -1,0 +1,28 @@
+@test
+fn test_tab_banner_state_init_and_tab_switching() {
+    let state = init_banner_state(3)
+    assert(Ui.read(state.active_tab) == TabKind.Overview)
+    assert(Ui.read(state.unread_alerts) == 3)
+    assert(!Ui.read(state.banner_dismissed))
+    let _v0 = tab_banner_view(state)
+
+    Ui.set(state.active_tab, TabKind.Alerts)
+    assert(Ui.read(state.active_tab) == TabKind.Alerts)
+    let _v1 = tab_banner_view(state)
+
+    Ui.set(state.active_tab, TabKind.Audit)
+    assert(Ui.read(state.active_tab) == TabKind.Audit)
+    let _v2 = tab_banner_view(state)
+}
+
+@test
+fn test_tab_banner_dismissal_and_zero_unread_cases() {
+    let zero_state = init_banner_state(0)
+    assert(Ui.read(zero_state.unread_alerts) == 0)
+    let _v_zero = tab_banner_view(zero_state)
+
+    let active_state = init_banner_state(4)
+    Ui.set(active_state.banner_dismissed, true)
+    assert(Ui.read(active_state.banner_dismissed))
+    let _v_dismissed = tab_banner_view(active_state)
+}

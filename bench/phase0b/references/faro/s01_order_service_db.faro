@@ -1,0 +1,47 @@
+pub enum DbErr {
+    NotFound,
+    Timeout,
+    Conflict,
+}
+
+pub enum OrderErr {
+    UserNotFound,
+    InvalidAmount,
+    InactiveUser,
+}
+
+pub struct User {
+    pub id: u64,
+    pub active: bool,
+}
+
+pub struct OrderReq {
+    pub user_id: u64,
+    pub amount_cents: u64,
+}
+
+pub struct OrderId {
+    pub raw: u64,
+}
+
+pub cap Db {
+    fn find_user(self, id: u64) -> User ! DbErr uses [Alloc, Async]
+    fn insert_order(self, user_id: u64, amount_cents: u64) -> OrderId ! DbErr uses [Alloc, Async]
+}
+
+pub cap OrderBackend = [Alloc, Async, Db]
+
+pub fn place_order(req: OrderReq) -> OrderId ! OrderErr | DbErr uses [OrderBackend] {
+    if req.amount_cents == 0 {
+        fail OrderErr.InvalidAmount
+    }
+    let user = match Db.find_user(req.user_id).await {
+        Ok(u) => u,
+        Err(DbErr.NotFound) => fail OrderErr.UserNotFound,
+        Err(e) => fail e,
+    }
+    if !user.active {
+        fail OrderErr.InactiveUser
+    }
+    return Db.insert_order(user.id, req.amount_cents).await?
+}

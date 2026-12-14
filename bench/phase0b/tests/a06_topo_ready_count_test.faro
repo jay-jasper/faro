@@ -1,0 +1,41 @@
+@test
+fn test_topo_sort_deterministic_smallest_index_and_empty() {
+    let empty_edges: Vec<Edge> = Vec.new()
+    assert(topo_sort(0, empty_edges.as_slice()) == Ok(Vec.new()))
+
+    let mut exp_no_edges: Vec<usize> = Vec.new()
+    exp_no_edges.push(0)
+    exp_no_edges.push(1)
+    exp_no_edges.push(2)
+    assert(topo_sort(3, empty_edges.as_slice()) == Ok(exp_no_edges))
+
+    let mut edges: Vec<Edge> = Vec.new()
+    edges.push(Edge(from: 2, to: 1))
+    edges.push(Edge(from: 2, to: 1))
+    edges.push(Edge(from: 0, to: 3))
+    edges.push(Edge(from: 1, to: 3))
+
+    let mut expected: Vec<usize> = Vec.new()
+    expected.push(0)
+    expected.push(2)
+    expected.push(1)
+    expected.push(3)
+    assert(topo_sort(4, edges.as_slice()) == Ok(expected))
+}
+
+@test
+fn test_topo_sort_detects_out_of_range_and_cycles() {
+    let mut bad_range: Vec<Edge> = Vec.new()
+    bad_range.push(Edge(from: 0, to: 2))
+    assert(topo_sort(2, bad_range.as_slice()) == Err(DagErr.OutOfRange))
+
+    let mut self_loop: Vec<Edge> = Vec.new()
+    self_loop.push(Edge(from: 1, to: 1))
+    assert(topo_sort(2, self_loop.as_slice()) == Err(DagErr.CycleDetected))
+
+    let mut cycle: Vec<Edge> = Vec.new()
+    cycle.push(Edge(from: 0, to: 1))
+    cycle.push(Edge(from: 1, to: 2))
+    cycle.push(Edge(from: 2, to: 0))
+    assert(topo_sort(3, cycle.as_slice()) == Err(DagErr.CycleDetected))
+}

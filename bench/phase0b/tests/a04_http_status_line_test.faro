@@ -1,0 +1,56 @@
+@test
+fn test_parse_status_line_valid_versions_and_trimming() {
+    match parse_status_line("  HTTP/1.1 200 OK\r\n") {
+        Ok(sl) => {
+            assert(sl.minor_ver == 1)
+            assert(sl.code == 200)
+            assert(sl.reason.eq("OK"))
+        }
+        Err(_) => assert(false),
+    }
+
+    match parse_status_line("\tHTTP/1.0 404   Not Found  ") {
+        Ok(sl) => {
+            assert(sl.minor_ver == 0)
+            assert(sl.code == 404)
+            assert(sl.reason.eq("Not Found"))
+        }
+        Err(_) => assert(false),
+    }
+}
+
+@test
+fn test_parse_status_line_rejects_invalid_inputs() {
+    assert(match parse_status_line("  \t\r\n ") {
+        Err(HttpLineErr.Empty) => true,
+        _ => false,
+    })
+    assert(match parse_status_line("HTTP/2.0 200 OK") {
+        Err(HttpLineErr.BadVersion) => true,
+        _ => false,
+    })
+    assert(match parse_status_line("HTTP/1.1 99 OK") {
+        Err(HttpLineErr.BadStatusCode) => true,
+        _ => false,
+    })
+    assert(match parse_status_line("HTTP/1.1 600 Too High") {
+        Err(HttpLineErr.BadStatusCode) => true,
+        _ => false,
+    })
+    assert(match parse_status_line("HTTP/1.1 200X OK") {
+        Err(HttpLineErr.BadStatusCode) => true,
+        _ => false,
+    })
+    assert(match parse_status_line("HTTP/1.1 204   ") {
+        Err(HttpLineErr.MissingReason) => true,
+        _ => false,
+    })
+    assert(match parse_status_line("HTTP/1.1 204") {
+        Err(HttpLineErr.MissingReason) => true,
+        _ => false,
+    })
+    assert(match parse_status_line("HTTP/1.1 20") {
+        Err(HttpLineErr.BadStatusCode) => true,
+        _ => false,
+    })
+}

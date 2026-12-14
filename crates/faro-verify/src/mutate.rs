@@ -928,7 +928,10 @@ fn apply_mutation(program: &mut MirProgram, fn_id: MirFnId, op: &MutationOp) {
     }
 }
 
-fn baseline_passing_tests(program: &MirProgram, config: &VerifyConfig) -> Vec<(MirFnId, String)> {
+pub(crate) fn baseline_passing_tests(
+    program: &MirProgram,
+    config: &VerifyConfig,
+) -> Vec<(MirFnId, String)> {
     let mut passing = Vec::new();
     for &test_id in &program.tests {
         let Some(test_fn) = program.get_fn(test_id) else {

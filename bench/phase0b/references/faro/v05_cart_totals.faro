@@ -1,0 +1,62 @@
+pub struct CartLine {
+    pub name: String,
+    pub price_cents: u64,
+    pub qty: Signal<u32>,
+}
+
+pub struct CartState {
+    pub lines: Vec<CartLine>,
+    pub express_shipping: Signal<bool>,
+    pub coupon_applied: Signal<bool>,
+}
+
+pub fn compute_cart_total_cents(state: CartState) -> u64 uses [Ui] {
+    let mut subtotal: u64 = 0
+    for line in state.lines {
+        let qty = Ui.read(line.qty)
+        subtotal = subtotal + line.price_cents * u64.from_u32(qty)
+    }
+    let discounted = if Ui.read(state.coupon_applied) {
+        (subtotal * 9) / 10
+    } else {
+        subtotal
+    }
+    let shipping: u64 = if Ui.read(state.express_shipping) && subtotal > 0 {
+        750
+    } else {
+        0
+    }
+    return discounted + shipping
+}
+
+pub fn cart_view(state: CartState) -> View uses [Alloc, Ui] {
+    let mut children: Vec<View> = Vec.new()
+
+    for line in state.lines {
+        let qty_sig = line.qty
+        let qty = Ui.read(qty_sig)
+        let label = String.fmt("{}: {}", [line.name, qty.to_string()])
+        let row = ui.hstack(gap: 8, children: [
+            ui.text(label),
+            ui.button(label: "+", on_click: || Ui.update(qty_sig, |q| q + 1)),
+            ui.button(label: "-", on_click: || Ui.update(qty_sig, |q| if q > 0 { q - 1 } else { 0 })),
+        ])
+        children.push(row)
+    }
+
+    let coupon_sig = state.coupon_applied
+    let express_sig = state.express_shipping
+    children.push(ui.checkbox(
+        checked: Ui.read(coupon_sig),
+        on_toggle: |b| Ui.set(coupon_sig, b),
+    ))
+    children.push(ui.checkbox(
+        checked: Ui.read(express_sig),
+        on_toggle: |b| Ui.set(express_sig, b),
+    ))
+
+    let total = compute_cart_total_cents(state)
+    children.push(ui.text(String.fmt("Total: {} cents", [total.to_string()])))
+
+    return ui.vstack(gap: 8, children: children)
+}

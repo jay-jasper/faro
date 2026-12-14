@@ -1,0 +1,45 @@
+pub enum FanoutErr {
+    WorkerFailed,
+}
+
+pub cap WorkerApi {
+    fn fetch_part(self, id: u64) -> u64 ! FanoutErr uses [Async]
+}
+
+pub fn fanout_sum(ids: Slice<u64>, scale: u64) -> u64 ! FanoutErr uses [Alloc, Async, WorkerApi] {
+    if ids.is_empty() {
+        return 0
+    }
+
+    let mut raw_sum: u64 = 0
+    let mut bonus: u64 = 0
+    let mut first_err: Option<FanoutErr> = None
+
+    task.scope(|s| {
+        s.spawn(|| {
+            for id in ids {
+                match WorkerApi.fetch_part(id).await {
+                    Ok(v) => {
+                        raw_sum = raw_sum + v
+                    }
+                    Err(e) => {
+                        match first_err {
+                            None => {
+                                first_err = Some(e)
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+        })
+        s.spawn_parallel(|| {
+            bonus = scale * u64.from_usize(ids.len())
+        })
+    }).await
+
+    match first_err {
+        Some(e) => fail e,
+        None => return raw_sum + bonus,
+    }
+}

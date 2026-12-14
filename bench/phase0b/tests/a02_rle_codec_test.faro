@@ -1,0 +1,34 @@
+@test
+fn test_rle_encode_decode_roundtrip_and_empty() {
+    let empty: Vec<u8> = Vec.new()
+    let enc_empty = rle_encode(empty.as_slice())
+    assert(enc_empty.is_empty())
+    assert(rle_decode(enc_empty.as_slice()) == Ok(empty))
+
+    let mut raw: Vec<u8> = Vec.new()
+    raw.push(65)
+    raw.push(65)
+    raw.push(65)
+    raw.push(66)
+    raw.push(67)
+    raw.push(67)
+    raw.push(65)
+
+    let runs = rle_encode(raw.as_slice())
+    assert(runs.len() == 4)
+    assert(runs[0] == RleRun(byte: 65, count: 3))
+    assert(runs[1] == RleRun(byte: 66, count: 1))
+    assert(runs[2] == RleRun(byte: 67, count: 2))
+    assert(runs[3] == RleRun(byte: 65, count: 1))
+
+    assert(rle_decode(runs.as_slice()) == Ok(raw))
+}
+
+@test
+fn test_rle_decode_rejects_zero_count() {
+    let mut bad: Vec<RleRun> = Vec.new()
+    bad.push(RleRun(byte: 10, count: 2))
+    bad.push(RleRun(byte: 20, count: 0))
+
+    assert(rle_decode(bad.as_slice()) == Err(RleErr.ZeroCount))
+}

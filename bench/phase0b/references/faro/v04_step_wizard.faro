@@ -1,0 +1,68 @@
+pub struct WizardState {
+    pub step: Signal<u32>,
+    pub name: Signal<String>,
+    pub agree: Signal<bool>,
+    pub finished: Signal<bool>,
+}
+
+pub fn init_wizard() -> WizardState uses [Alloc, Ui] {
+    return WizardState(
+        step: Ui.signal(0),
+        name: Ui.signal(""),
+        agree: Ui.signal(false),
+        finished: Ui.signal(false),
+    )
+}
+
+pub fn can_advance(state: WizardState) -> bool uses [Ui] {
+    let step = Ui.read(state.step)
+    if step == 0 {
+        return !Ui.read(state.name).is_empty()
+    }
+    if step == 1 {
+        return Ui.read(state.agree)
+    }
+    return true
+}
+
+pub fn wizard_view(state: WizardState) -> View uses [Alloc, Ui] {
+    let step = Ui.read(state.step)
+    let finished = Ui.read(state.finished)
+
+    let mut children: Vec<View> = Vec.new()
+    if finished {
+        children.push(ui.text("Completed"))
+    } else {
+        children.push(ui.text(String.fmt("Step {}", [step.to_string()])))
+    }
+
+    if step == 0 {
+        children.push(ui.input(value: Ui.read(state.name), on_change: |v| Ui.set(state.name, v)))
+    } else if step == 1 {
+        children.push(ui.checkbox(checked: Ui.read(state.agree), on_toggle: |b| Ui.set(state.agree, b)))
+    } else {
+        children.push(ui.text(String.fmt("Summary: {}", [Ui.read(state.name)])))
+    }
+
+    let mut nav: Vec<View> = Vec.new()
+    nav.push(ui.button(label: "Back", on_click: || {
+        let cur = Ui.read(state.step)
+        if cur > 0 && !Ui.read(state.finished) {
+            Ui.set(state.step, cur - 1)
+        }
+    }))
+    if step < 2 {
+        nav.push(ui.button(label: "Next", on_click: || {
+            if can_advance(state) {
+                Ui.update(state.step, |s| s + 1)
+            }
+        }))
+    } else {
+        nav.push(ui.button(label: "Finish", on_click: || {
+            Ui.set(state.finished, true)
+        }))
+    }
+    children.push(ui.hstack(gap: 8, children: nav))
+
+    return ui.vstack(gap: 8, children: children)
+}

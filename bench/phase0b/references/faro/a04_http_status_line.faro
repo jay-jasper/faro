@@ -1,0 +1,75 @@
+pub enum HttpLineErr {
+    Empty,
+    BadVersion,
+    BadStatusCode,
+    MissingReason,
+}
+
+pub view struct StatusLine {
+    pub minor_ver: u8,
+    pub code: u16,
+    pub reason: str,
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
+}
+
+fn trim_ascii_ws(s: str) -> str {
+    let mut start: usize = 0
+    let mut end = s.len()
+    while start < end && is_ascii_ws(s.byte_at(start)) {
+        start = start + 1
+    }
+    while end > start && is_ascii_ws(s.byte_at(end - 1)) {
+        end = end - 1
+    }
+    return s.slice(start, end)
+}
+
+pub fn parse_status_line(line: str) -> StatusLine ! HttpLineErr {
+    let trimmed = trim_ascii_ws(line)
+    if trimmed.is_empty() {
+        fail HttpLineErr.Empty
+    }
+
+    let minor_ver: u8 = if trimmed.starts_with("HTTP/1.0 ") {
+        0
+    } else if trimmed.starts_with("HTTP/1.1 ") {
+        1
+    } else {
+        fail HttpLineErr.BadVersion
+    }
+
+    let n = trimmed.len()
+    if n < 12 {
+        fail HttpLineErr.BadStatusCode
+    }
+
+    let mut code: u16 = 0
+    let mut i: usize = 9
+    while i < 12 {
+        let b = trimmed.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            fail HttpLineErr.BadStatusCode
+        }
+        code = code * 10 + u16.from_u8(b - 0x30)
+        i = i + 1
+    }
+    if code < 100 || code > 599 {
+        fail HttpLineErr.BadStatusCode
+    }
+    if n == 12 {
+        fail HttpLineErr.MissingReason
+    }
+    if trimmed.byte_at(12) != 0x20 {
+        fail HttpLineErr.BadStatusCode
+    }
+
+    let reason = trim_ascii_ws(trimmed.slice(13, n))
+    if reason.is_empty() {
+        fail HttpLineErr.MissingReason
+    }
+
+    return StatusLine(minor_ver: minor_ver, code: code, reason: reason)
+}

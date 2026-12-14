@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 const HOSTED_MAIN_ROOT_CAPS: &[&str] = &[
     "Alloc", "Async", "Clock", "Fs", "Net", "Ui", "Global", "RawMem", "Ffi",
 ];
-const TEST_ROOT_CAPS: &[&str] = &["Alloc", "Async", "Global"];
+const TEST_ROOT_CAPS: &[&str] = &["Alloc", "Async", "Global", "Hardware", "Ui"];
 const BARE_METAL_ROOT_CAPS: &[&str] = &["Hardware", "Global", "RawMem", "Ffi"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1836,13 +1836,13 @@ pub fn kmain() -> Never uses [Hardware] {
     fn rejects_disallowed_test_root_caps_when_uses_declared() {
         let src = r#"
 @test
-pub fn bad() uses [Hardware] {}
+pub fn bad() uses [Clock] {}
 
 @test
 pub fn ok_default() {}
 
 @test
-pub fn ok_declared() uses [Alloc] {}
+pub fn ok_declared() uses [Alloc, Hardware, Ui] {}
 "#;
         let out = run_caps(src);
         let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();

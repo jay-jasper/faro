@@ -1,0 +1,36 @@
+@test
+fn test_login_form_validation_rules_and_render() {
+    let state = init_login_form()
+    assert(!is_login_form_valid(state))
+    assert(!Ui.read(state.submitted))
+
+    Ui.set(state.username, "alice")
+    Ui.set(state.password, "1234567")
+    Ui.set(state.accept_terms, true)
+    assert(!is_login_form_valid(state))
+    let _v_short = login_form_view(state)
+
+    Ui.set(state.password, "12345678")
+    assert(is_login_form_valid(state))
+
+    Ui.set(state.accept_terms, false)
+    assert(!is_login_form_valid(state))
+
+    Ui.set(state.accept_terms, true)
+    assert(is_login_form_valid(state))
+    let _v_ready = login_form_view(state)
+}
+
+@test
+fn test_login_form_empty_username_and_submitted_state() {
+    let state = init_login_form()
+    Ui.set(state.password, "strongpass")
+    Ui.set(state.accept_terms, true)
+    assert(!is_login_form_valid(state))
+
+    Ui.set(state.username, "bob")
+    assert(is_login_form_valid(state))
+    Ui.set(state.submitted, true)
+    assert(Ui.read(state.submitted))
+    let _v_sub = login_form_view(state)
+}

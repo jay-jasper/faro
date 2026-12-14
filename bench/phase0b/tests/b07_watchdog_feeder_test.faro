@@ -1,0 +1,51 @@
+unique struct WdtProbe {
+    regs: Mmio<WdtRegs>,
+}
+
+impl WdtProbe {
+    fn discard(take self) {}
+}
+
+@test
+fn test_watchdog_zero_timeout_fails_without_mmio_writes() {
+    let base: usize = 0x7000_0000
+    let probe = WdtProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.load.write(777)
+
+    match Watchdog.enable(base, 0) {
+        Ok(w) => {
+            w.discard()
+            assert(false)
+        }
+        Err(WdtErr.ZeroTimeout) => assert(true),
+    }
+    assert(probe.regs.load.read() == 777)
+    probe.discard()
+}
+
+@test
+fn test_watchdog_enable_kick_and_disable_relocks() {
+    let base: usize = 0x7000_1000
+    let probe = WdtProbe(regs: unsafe { Hardware.map(base) })
+
+    let mut wdt = match Watchdog.enable(base, 5000) {
+        Ok(w) => w,
+        Err(_) => {
+            assert(false)
+            probe.discard()
+            return ()
+        }
+    }
+    assert(probe.regs.load.read() == 5000)
+    assert(probe.regs.ctrl.read() == 1)
+    assert(probe.regs.lock.read() == 0)
+
+    wdt.kick()
+    assert(probe.regs.feed.read() == 0xCAFE_BABE)
+    assert(probe.regs.lock.read() == 0)
+
+    wdt.disable()
+    assert(probe.regs.ctrl.read() == 0)
+    assert(probe.regs.lock.read() == 0)
+    probe.discard()
+}

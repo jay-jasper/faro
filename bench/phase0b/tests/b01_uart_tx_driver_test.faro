@@ -1,0 +1,38 @@
+unique struct UartProbe {
+    regs: Mmio<UartRegs>,
+}
+
+impl UartProbe {
+    fn discard(take self) {}
+}
+
+@test
+fn test_uart_write_byte_writes_thr_when_lsr_ready() {
+    let base: usize = 0x1000_0000
+    let probe = UartProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.lsr.write(0x20)
+
+    let mut dev = UartTx.map_at(base)
+    with { Uart: inout dev } {
+        Uart.write_byte(0x41)
+    }
+    dev.discard()
+
+    assert(probe.regs.thr.read() == 0x41)
+    probe.discard()
+}
+
+@test
+fn test_uart_send_str_transmits_all_bytes_in_order() {
+    let base: usize = 0x1000_1000
+    let probe = UartProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.lsr.write(0x20)
+
+    uart_send_str(base, "OK!")
+    assert(probe.regs.thr.read() == 33)
+
+    probe.regs.thr.write(0)
+    uart_send_str(base, "")
+    assert(probe.regs.thr.read() == 0)
+    probe.discard()
+}

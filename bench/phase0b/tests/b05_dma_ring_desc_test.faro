@@ -1,0 +1,78 @@
+unique struct DmaProbe {
+    regs: Mmio<DmaRingRegs>,
+}
+
+impl DmaProbe {
+    fn discard(take self) {}
+}
+
+@test
+fn test_dma_init_validation_and_register_setup() {
+    let base: usize = 0x5000_0000
+    let probe = DmaProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.ring_base.write(99)
+
+    match DmaTxRing.init(base, 0x8000_0000, 0) {
+        Ok(r) => {
+            r.discard()
+            assert(false)
+        }
+        Err(DmaErr.InvalidCap) => assert(true),
+        Err(_) => assert(false),
+    }
+    match DmaTxRing.init(base, 0x8000_0000, 1) {
+        Ok(r) => {
+            r.discard()
+            assert(false)
+        }
+        Err(DmaErr.InvalidCap) => assert(true),
+        Err(_) => assert(false),
+    }
+    assert(probe.regs.ring_base.read() == 99)
+
+    let ring = match DmaTxRing.init(base, 0x8000_0000, 4) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            probe.discard()
+            return ()
+        }
+    }
+    assert(probe.regs.ring_base.read() == 0x8000_0000)
+    assert(probe.regs.ring_len.read() == 4)
+    assert(probe.regs.tail.read() == 0)
+
+    ring.discard()
+    probe.discard()
+}
+
+@test
+fn test_dma_submit_wrap_and_ring_full() {
+    let base: usize = 0x5000_1000
+    let probe = DmaProbe(regs: unsafe { Hardware.map(base) })
+    probe.regs.head.write(0)
+
+    let mut ring = match DmaTxRing.init(base, 0x9000_0000, 3) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            probe.discard()
+            return ()
+        }
+    }
+
+    assert(ring.submit_one() == Ok(1))
+    assert(probe.regs.tail.read() == 1)
+    assert(ring.submit_one() == Ok(2))
+    assert(probe.regs.tail.read() == 2)
+
+    assert(ring.submit_one() == Err(DmaErr.RingFull))
+    assert(probe.regs.tail.read() == 2)
+
+    probe.regs.head.write(2)
+    assert(ring.submit_one() == Ok(0))
+    assert(probe.regs.tail.read() == 0)
+
+    ring.discard()
+    probe.discard()
+}

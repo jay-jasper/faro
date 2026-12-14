@@ -1,0 +1,79 @@
+struct FakeCache {
+    pub entries: Vec<Profile>,
+    pub puts: u32,
+}
+
+impl Cache for FakeCache uses [Alloc] {
+    fn get_profile(self, id: u64) -> Option<Profile> uses [Async] {
+        for p in self.entries {
+            if p.id == id {
+                return Some(p)
+            }
+        }
+        return None
+    }
+
+    fn put_profile(inout self, p: Profile) uses [Async] {
+        self.puts = self.puts + 1
+        self.entries.push(p)
+    }
+}
+
+struct FakeRepo {
+    pub entries: Vec<Profile>,
+    pub fail_err: Option<StoreErr>,
+}
+
+impl ProfileRepo for FakeRepo {
+    fn fetch_profile(self, id: u64) -> Profile ! StoreErr uses [Async] {
+        match self.fail_err {
+            Some(e) => fail e,
+            None => {}
+        }
+        for p in self.entries {
+            if p.id == id {
+                return p
+            }
+        }
+        fail StoreErr.NotFound
+    }
+}
+
+@test
+fn test_load_profile_cache_hit_skips_repo_and_miss_backfills() {
+    let mut cache_entries: Vec<Profile> = Vec.new()
+    cache_entries.push(Profile(id: 1, tier: 9))
+    let mut cache = FakeCache(entries: cache_entries, puts: 0)
+
+    let mut repo_entries: Vec<Profile> = Vec.new()
+    repo_entries.push(Profile(id: 2, tier: 3))
+    let down_repo = FakeRepo(entries: repo_entries.copy(), fail_err: Some(StoreErr.BackendDown))
+
+    with { Cache: inout cache, ProfileRepo: down_repo } {
+        assert(load_profile(1).await == Ok(Profile(id: 1, tier: 9)))
+    }
+    assert(cache.puts == 0)
+
+    let ok_repo = FakeRepo(entries: repo_entries, fail_err: None)
+    with { Cache: inout cache, ProfileRepo: ok_repo } {
+        assert(load_profile(2).await == Ok(Profile(id: 2, tier: 3)))
+    }
+    assert(cache.puts == 1)
+
+    with { Cache: inout cache, ProfileRepo: down_repo } {
+        assert(load_profile(2).await == Ok(Profile(id: 2, tier: 3)))
+    }
+    assert(cache.puts == 1)
+}
+
+@test
+fn test_load_profile_propagates_repo_error_without_caching() {
+    let mut cache = FakeCache(entries: Vec.new(), puts: 0)
+    let repo = FakeRepo(entries: Vec.new(), fail_err: None)
+
+    with { Cache: inout cache, ProfileRepo: repo } {
+        assert(load_profile(99).await == Err(StoreErr.NotFound))
+    }
+    assert(cache.puts == 0)
+    assert(cache.entries.is_empty())
+}

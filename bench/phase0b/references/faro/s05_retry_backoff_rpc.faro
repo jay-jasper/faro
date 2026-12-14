@@ -1,0 +1,42 @@
+pub enum RpcErr {
+    Transient,
+    Fatal,
+    InvalidConfig,
+}
+
+pub cap RpcClient {
+    fn send(inout self, payload: u64) -> u64 ! RpcErr uses [Async]
+}
+
+pub cap Sleeper {
+    fn sleep_ms(inout self, ms: u64) uses [Async]
+}
+
+pub fn call_with_retry(
+    payload: u64,
+    max_attempts: u32,
+    base_backoff_ms: u64,
+) -> u64 ! RpcErr uses [Async, RpcClient, Sleeper] {
+    if max_attempts == 0 {
+        fail RpcErr.InvalidConfig
+    }
+
+    let mut attempt: u32 = 0
+    let mut delay: u64 = base_backoff_ms
+    while attempt < max_attempts {
+        match RpcClient.send(payload).await {
+            Ok(v) => return v,
+            Err(RpcErr.Fatal) => fail RpcErr.Fatal,
+            Err(RpcErr.InvalidConfig) => fail RpcErr.InvalidConfig,
+            Err(RpcErr.Transient) => {
+                if attempt + 1 == max_attempts {
+                    fail RpcErr.Transient
+                }
+                Sleeper.sleep_ms(delay).await
+                delay = delay * 2
+            }
+        }
+        attempt = attempt + 1
+    }
+    fail RpcErr.Transient
+}
