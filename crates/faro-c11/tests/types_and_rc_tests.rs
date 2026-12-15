@@ -417,7 +417,6 @@ fn pure_non_alloc_examples_have_zero_rc_ops() {
                     .chain(b.before_term.iter())
                     .filter(|op| matches!(op, RcOp::Dup(_)))
                     .count()
-                    + usize::from(b.dup_return_value)
             })
             .sum();
         assert_eq!(

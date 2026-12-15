@@ -71,6 +71,18 @@ static void test_drop2(void *payload) {
     g_drop2_count += 1;
 }
 
+typedef struct TestBox {
+    void *child;
+} TestBox;
+
+static void test_box_drop(void *payload) {
+    TestBox *b = (TestBox *)payload;
+    if (b->child != NULL) {
+        faro_rc_dec(b->child);
+        b->child = NULL;
+    }
+}
+
 int main(void) {
     faro_rt_reset_stats();
     assert(faro_rt_live_allocs() == 0);
@@ -103,10 +115,10 @@ int main(void) {
     assert(g_drop_count == 1);
     assert(faro_rt_live_allocs() == 1);
 
-    /* Reset/reuse on unique object with sufficient capacity must reuse in-place */
+    /* Reset/reuse on unique object with sufficient capacity must reuse in-place and run old drop_fn */
     void *p_reused = faro_rc_reset_reuse(p_shared_reuse, 16, 11, test_drop);
     assert(p_reused == p_shared_reuse);
-    assert(g_drop2_count == 0);
+    assert(g_drop2_count == 1);
     assert(faro_rt_live_allocs() == 1);
     assert(faro_rc_is_unique(p_reused));
 
@@ -124,12 +136,27 @@ int main(void) {
     faro_rc_dec(p_grown);
     assert(faro_rc_is_unique(p_grown));
 
-    /* Reuse on unique MT object stays valid and drops cleanly */
+    /* Reuse on unique MT object runs old drop_fn once, stays valid, and drops cleanly once */
     void *p_mt_reused = faro_rc_reset_reuse(p_grown, 64, 13, test_drop2);
     assert(p_mt_reused == p_grown);
-    assert(g_drop2_count == 0);
+    assert(g_drop2_count == 2);
     faro_rc_dec(p_mt_reused);
-    assert(g_drop2_count == 1);
+    assert(g_drop2_count == 3);
+    assert(faro_rt_live_allocs() == 0);
+
+    /* Child RC field is dropped once on in-place reuse and once on final drop (zero leaks/double-frees) */
+    void *child1 = faro_rc_alloc(16, 1, test_drop);
+    TestBox *box1 = (TestBox *)faro_rc_alloc(sizeof(TestBox), 2, test_box_drop);
+    box1->child = child1;
+    assert(faro_rt_live_allocs() == 2);
+    TestBox *box2 = (TestBox *)faro_rc_reset_reuse(box1, sizeof(TestBox), 2, test_box_drop);
+    assert(box2 == box1);
+    assert(g_drop_count == 3);
+    assert(faro_rt_live_allocs() == 1);
+    box2->child = faro_rc_alloc(16, 1, test_drop);
+    assert(faro_rt_live_allocs() == 2);
+    faro_rc_dec(box2);
+    assert(g_drop_count == 4);
     assert(faro_rt_live_allocs() == 0);
 
     /* NULL safety & reset_reuse(NULL, 0, ...) */
@@ -144,7 +171,7 @@ int main(void) {
     assert(faro_rt_live_allocs() == 1);
     assert(faro_rc_is_unique(p_from_null));
     faro_rc_dec(p_from_null);
-    assert(g_drop_count == 3);
+    assert(g_drop_count == 5);
     assert(faro_rt_live_allocs() == 0);
 
     return 0;

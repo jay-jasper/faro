@@ -99,7 +99,10 @@ void *faro_rc_reset_reuse(void *payload, size_t new_size, uint32_t tag, FaroDrop
     if (payload != NULL && faro_rc_is_unique(payload)) {
         FaroRcHeader *hdr = faro_rc_hdr_mut(payload);
         if (hdr->alloc_size >= new_size) {
-            /* Object is uniquely owned; reset to non-MT single-owner RC=1 in-place. */
+            /* Object is uniquely owned; drop old payload children, then reset to RC=1 in-place. */
+            if (hdr->drop_fn != NULL) {
+                hdr->drop_fn(payload);
+            }
             hdr->flags = 0u;
             hdr->rc = 1;
             hdr->tag = tag;
