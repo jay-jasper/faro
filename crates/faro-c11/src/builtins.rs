@@ -754,9 +754,11 @@ fn lower_global_builtin(
                 out,
                 "    for ({idx_c} {i_var} = {rng_var}.start; {i_var} < {rng_var}.end; {i_var} += 1) {{"
             );
+            let cap_sig = ctx.closure_extra_param_sig();
+            let cap_arg = ctx.closure_extra_arg();
             let _ = writeln!(
                 out,
-                "        bool {ok_var} = ((bool (*)(void *, {pred_arg_c}))({pred_var}.fn_ptr))({pred_var}.env, ({pred_arg_c}){i_var});"
+                "        bool {ok_var} = ((bool (*)(void *, {pred_arg_c}{cap_sig}))({pred_var}.fn_ptr))({pred_var}.env, ({pred_arg_c}){i_var}{cap_arg});"
             );
             let _ = writeln!(out, "        if ({break_cond}) {{");
             let _ = writeln!(out, "            {acc_var} = {break_val};");
@@ -2028,10 +2030,12 @@ fn lower_shared_builtin(
             let _ = writeln!(out, "    {shared_c} {sh_var} = {s_expr};");
             let _ = writeln!(out, "    FaroClosure {cl_var} = {cl_expr};");
             let _ = writeln!(out, "    {shared_c} {out_var} = {sh_var};");
+            let cap_sig = ctx.closure_extra_param_sig();
+            let cap_arg = ctx.closure_extra_arg();
             let _ = writeln!(out, "    if (faro_shared_is_unique({sh_var}.ptr)) {{");
             let _ = writeln!(
                 out,
-                "        ((void (*)(void *, {inner_c} *))({cl_var}.fn_ptr))({cl_var}.env, ({inner_c} *)({sh_var}.ptr));"
+                "        ((void (*)(void *, {inner_c} *{cap_sig}))({cl_var}.fn_ptr))({cl_var}.env, ({inner_c} *)({sh_var}.ptr){cap_arg});"
             );
             let _ = writeln!(out, "    }} else {{");
             let src_deref = format!("(*(const {inner_c} *)faro_shared_get({sh_var}.ptr))");
@@ -2042,7 +2046,7 @@ fn lower_shared_builtin(
             }
             let _ = writeln!(
                 out,
-                "        ((void (*)(void *, {inner_c} *))({cl_var}.fn_ptr))({cl_var}.env, &{tmp_var});"
+                "        ((void (*)(void *, {inner_c} *{cap_sig}))({cl_var}.fn_ptr))({cl_var}.env, &{tmp_var}{cap_arg});"
             );
             let _ = writeln!(out, "        faro_rc_dec({sh_var}.ptr);");
             let _ = writeln!(

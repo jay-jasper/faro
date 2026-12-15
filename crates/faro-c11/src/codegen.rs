@@ -1,5 +1,10 @@
 //! Core MIR -> ISO C11 code generator with Perceus RC emission.
 
+use crate::caps::{
+    analyze_caps_with_mode, analyze_fn_cap_stacks, cap_vtable_c_name, compute_dynamic_vtable_ops,
+    emit_cap_type_decls, emit_cap_vtables_and_adapters, resolve_cap_impl_ty,
+    resolve_impl_name_for_ty, CapAnalysis, CapDispatchMode, DynamicVtableOp, FnCapStackPlan,
+};
 use crate::mangle::{mangle_field_name, mangle_fn_name, mangle_ident};
 use crate::rc::{
     analyze_program_rc_with_types_and_mode, infer_program_type_info, is_known_enum_name,
@@ -62,6 +67,9 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
 
     let emitted_fns = collect_emitted_fns(program, opts.contract_mode);
     let old_ctx_plan = compute_old_ctx_plan(program, &emitted_fns, opts.contract_mode);
+    let cap_analysis = analyze_caps_with_mode(program, opts.contract_mode);
+    let emit_cap_ctx = !cap_analysis.caps.is_empty();
+    let dynamic_ops = compute_dynamic_vtable_ops(program, &cap_analysis, &type_info);
     let closure_wrappers =
         collect_closure_wrappers(program, &emitted_fns, &old_ctx_plan, &type_info, &mut types);
     let rc_plans =
@@ -85,6 +93,8 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
             func,
             opts.contract_mode,
             &old_ctx_plan,
+            &cap_analysis,
+            &dynamic_ops,
             &type_info,
             &types,
             rc_plan,
@@ -98,6 +108,7 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     let mut closure_decls = String::new();
     emit_closure_wrappers(
         program,
+        &cap_analysis,
         &type_info,
         &closure_wrappers,
         &types,
@@ -129,23 +140,39 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
         out.push_str(&helpers.decls);
     }
 
+    if emit_cap_ctx {
+        emit_cap_type_decls(program, &cap_analysis, &dynamic_ops, &types, &mut out)?;
+    }
     emit_globals_decls(program, &types, &fn_names, &mut out)?;
     emit_old_ctx_typedefs(program, &old_ctx_plan, &types, &mut out)?;
     emit_fn_forward_decls(
         program,
         &emitted_fns,
         &old_ctx_plan,
+        &cap_analysis,
         &type_info,
         &types,
         &fn_names,
         &mut out,
     )?;
+    if emit_cap_ctx {
+        emit_cap_vtables_and_adapters(
+            program,
+            &cap_analysis,
+            &dynamic_ops,
+            &type_info,
+            &types,
+            &fn_names,
+            &mut out,
+        )?;
+    }
     out.push_str(&closure_decls);
     out.push_str(&fn_bodies);
 
     if opts.emit_tests {
         emit_test_main(
             program,
+            &cap_analysis,
             &type_info,
             &types,
             &fn_names,
@@ -155,6 +182,7 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     } else if opts.emit_main {
         emit_entry_main(
             program,
+            &cap_analysis,
             &type_info,
             &types,
             &fn_names,
@@ -258,6 +286,10 @@ fn ensure_program_types_registered(
     }
     for err_ty in type_info.fn_err_tys.values() {
         let _ = types.c_type(err_ty);
+    }
+    for ((_, impl_type), ops) in &program.cap_impls {
+        let impl_ty = resolve_cap_impl_ty(program, impl_type, ops);
+        let _ = types.c_type(&impl_ty);
     }
     for func in &program.fns {
         for bb in &func.blocks {
@@ -673,6 +705,11 @@ fn collect_emitted_fns(program: &MirProgram, contract_mode: ContractMode) -> BTr
             enqueue(did);
         }
     }
+    for ops in program.cap_impls.values() {
+        for &fid in ops.values() {
+            enqueue(fid);
+        }
+    }
 
     let visit_op = |op: &Operand, push: &mut dyn FnMut(MirFnId)| {
         if let Operand::Const(MirConst::FnRef(cid)) = op {
@@ -791,23 +828,28 @@ fn collect_emitted_fns(program: &MirProgram, contract_mode: ContractMode) -> BTr
     emitted
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_fn_forward_decls(
     program: &MirProgram,
     emitted_fns: &BTreeSet<MirFnId>,
     old_ctx_plan: &OldCtxPlan,
+    cap_analysis: &CapAnalysis,
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
     out: &mut String,
 ) -> Result<(), String> {
+    let emit_cap_ctx = !cap_analysis.caps.is_empty();
     out.push_str("/* Function forward declarations */\n");
     for func in &program.fns {
         if !emitted_fns.contains(&func.id) {
             continue;
         }
+        let uses_caps = emit_cap_ctx && cap_analysis.cap_using_fns.contains(&func.id);
         let sig = format_fn_signature(
             func,
             old_ctx_plan.fn_old_owner.get(&func.id).copied(),
+            uses_caps,
             type_info,
             types,
             fn_names,
@@ -828,11 +870,16 @@ fn emit_fn_forward_decls(
         let gname = const_global_c_name(name);
         let inited = const_inited_c_name(name);
         let getter = const_getter_c_name(name);
+        let cap_arg = if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&init_fn_id) {
+            "NULL"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
             "FARO_MAYBE_UNUSED static {c_ty} {getter}(void) {{\n\
              \x20   if (!{inited}) {{\n\
-             \x20       {gname} = {c_fn}();\n\
+             \x20       {gname} = {c_fn}({cap_arg});\n\
              \x20       {inited} = true;\n\
              \x20   }}\n\
              \x20   return {gname};\n\
@@ -851,7 +898,12 @@ fn emit_fn_forward_decls(
             .get(&st.init_fn)
             .ok_or_else(|| format!("missing mangled name for {}", st.init_fn))?;
         let gname = static_global_c_name(&st.name);
-        let _ = writeln!(out, "    {gname} = {c_fn}();");
+        let cap_arg = if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&st.init_fn) {
+            "NULL"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "    {gname} = {c_fn}({cap_arg});");
     }
     out.push_str("}\n\n");
 
@@ -895,6 +947,7 @@ fn emit_fn_forward_decls(
 fn format_fn_signature(
     func: &MirFn,
     old_owner: Option<MirFnId>,
+    uses_caps: bool,
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
@@ -904,10 +957,12 @@ fn format_fn_signature(
         .ok_or_else(|| format!("missing function name for {}", func.id))?;
     let ret_ty = type_info.fn_c_ret_ty(func);
     let ret_c = c_ty_str(types, &ret_ty)?;
-    if func.params.is_empty() && old_owner.is_none() {
+    if func.params.is_empty() && old_owner.is_none() && !uses_caps {
         return Ok(format!("{ret_c} {c_name}(void)"));
     }
-    let mut params = Vec::with_capacity(func.params.len() + usize::from(old_owner.is_some()));
+    let mut params = Vec::with_capacity(
+        func.params.len() + usize::from(old_owner.is_some()) + usize::from(uses_caps),
+    );
     for p in &func.params {
         let p_c = c_ty_str(types, &p.ty)?;
         let pname = format!("p_{}", p.local.0);
@@ -919,6 +974,9 @@ fn format_fn_signature(
     }
     if let Some(owner_id) = old_owner {
         params.push(format!("const FaroOld_{} *faro_old_ctx", owner_id.0));
+    }
+    if uses_caps {
+        params.push("FaroCapCtx *faro_caps".to_string());
     }
     Ok(format!("{ret_c} {c_name}({})", params.join(", ")))
 }
@@ -1299,8 +1357,10 @@ fn closure_env_needs_drop(closure_fn: &MirFn, cap_count: usize, types: &CTypeReg
         .any(|p| types.drop_fn_name(&p.ty).is_some())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_closure_wrappers(
     program: &MirProgram,
+    cap_analysis: &CapAnalysis,
     type_info: &ProgramTypeInfo,
     wrapper_plan: &ClosureWrapperPlan,
     types: &CTypeRegistry,
@@ -1311,6 +1371,7 @@ fn emit_closure_wrappers(
     if wrapper_plan.wrappers.is_empty() {
         return Ok(());
     }
+    let emit_cap_ctx = !cap_analysis.caps.is_empty();
     out.push_str("/* Closure environments, drop hooks, and trampolines */\n");
     for (&fn_id, info) in &wrapper_plan.wrappers {
         let closure_fn = program
@@ -1373,15 +1434,22 @@ fn emit_closure_wrappers(
             }
             explicit_arg_exprs.push(arg_name);
         }
+        if emit_cap_ctx {
+            tramp_params.push("FaroCapCtx *faro_caps".to_string());
+        }
 
+        let target_uses_caps = emit_cap_ctx && cap_analysis.cap_using_fns.contains(&fn_id);
         let _ = writeln!(
             out,
             "FARO_MAYBE_UNUSED static {ret_c} faro_tramp_{}({}) {{",
             fn_id.0,
             tramp_params.join(", ")
         );
-        let mut call_args =
-            Vec::with_capacity(closure_fn.params.len() + usize::from(info.old_owner.is_some()));
+        let mut call_args = Vec::with_capacity(
+            closure_fn.params.len()
+                + usize::from(info.old_owner.is_some())
+                + usize::from(target_uses_caps),
+        );
         if !has_env {
             out.push_str("    (void)_raw_env;\n");
         } else {
@@ -1402,9 +1470,15 @@ fn emit_closure_wrappers(
                 call_args.push(expr);
             }
         }
+        if emit_cap_ctx && !target_uses_caps {
+            out.push_str("    (void)faro_caps;\n");
+        }
         call_args.extend(explicit_arg_exprs.iter().cloned());
         if info.old_owner.is_some() {
             call_args.push("env->old_ctx".to_string());
+        }
+        if target_uses_caps {
+            call_args.push("faro_caps".to_string());
         }
         let _ = writeln!(out, "    return {c_fn}({});", call_args.join(", "));
         out.push_str("}\n\n");
@@ -1419,6 +1493,9 @@ fn emit_closure_wrappers(
             );
             let mut fwd_args = vec!["_raw_env".to_string()];
             fwd_args.extend(explicit_arg_exprs.iter().cloned());
+            if emit_cap_ctx {
+                fwd_args.push("faro_caps".to_string());
+            }
             let _ = writeln!(
                 out,
                 "    {ret_c} raw = faro_tramp_{}({});",
@@ -1962,6 +2039,9 @@ pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) func: &'a MirFn,
     pub(crate) contract_mode: ContractMode,
     old_ctx_plan: &'a OldCtxPlan,
+    pub(crate) cap_analysis: &'a CapAnalysis,
+    pub(crate) dynamic_ops: &'a BTreeMap<String, Vec<DynamicVtableOp>>,
+    pub(crate) cap_stack_plan: FnCapStackPlan,
     pub(crate) type_info: &'a ProgramTypeInfo,
     pub(crate) types: &'a CTypeRegistry,
     closure_wrappers: &'a ClosureWrapperPlan,
@@ -1983,6 +2063,28 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         let id = self.tmp_seq;
         self.tmp_seq += 1;
         format!("faro_{prefix}_{id}")
+    }
+
+    pub(crate) fn fn_uses_caps(&self, fn_id: MirFnId) -> bool {
+        !self.cap_analysis.caps.is_empty() && self.cap_analysis.cap_using_fns.contains(&fn_id)
+    }
+
+    pub(crate) fn closure_extra_param_sig(&self) -> &'static str {
+        if self.cap_analysis.caps.is_empty() {
+            ""
+        } else {
+            ", FaroCapCtx *"
+        }
+    }
+
+    pub(crate) fn closure_extra_arg(&self) -> &'static str {
+        if self.cap_analysis.caps.is_empty() {
+            ""
+        } else if self.cap_analysis.cap_using_fns.contains(&self.func.id) {
+            ", faro_caps"
+        } else {
+            ", NULL"
+        }
     }
 
     fn local_lvalue(&self, local: LocalId) -> String {
@@ -2699,6 +2801,9 @@ fn emit_contract_clause_checks(
         if pass_old_ctx {
             call_args.push("(&faro_old_ctx)".to_string());
         }
+        if ctx.fn_uses_caps(clause.eval_fn) {
+            call_args.push("faro_caps".to_string());
+        }
         let msg_lit = c_string_literal(&format!("{kind_label} failed: {}", clause.label));
         let file_lit = c_string_literal(&clause.span.file);
         let offset = clause.span.start as u32;
@@ -2735,6 +2840,8 @@ fn emit_fn_def<'a>(
     func: &'a MirFn,
     contract_mode: ContractMode,
     old_ctx_plan: &'a OldCtxPlan,
+    cap_analysis: &'a CapAnalysis,
+    dynamic_ops: &'a BTreeMap<String, Vec<DynamicVtableOp>>,
     type_info: &'a ProgramTypeInfo,
     types: &'a CTypeRegistry,
     rc_plan: Option<&FnRcPlan>,
@@ -2743,8 +2850,10 @@ fn emit_fn_def<'a>(
     helpers: &mut HelperEmitter<'a>,
     out: &mut String,
 ) -> Result<(), String> {
+    let emit_cap_ctx = !cap_analysis.caps.is_empty();
+    let uses_caps = emit_cap_ctx && cap_analysis.cap_using_fns.contains(&func.id);
     let fn_old_owner = old_ctx_plan.fn_old_owner.get(&func.id).copied();
-    let sig = format_fn_signature(func, fn_old_owner, type_info, types, fn_names)?;
+    let sig = format_fn_signature(func, fn_old_owner, uses_caps, type_info, types, fn_names)?;
     let _ = writeln!(out, "FARO_MAYBE_UNUSED static {sig} {{");
 
     let mut param_map = BTreeMap::new();
@@ -2754,6 +2863,43 @@ fn emit_fn_def<'a>(
     }
     if fn_old_owner.is_some() {
         out.push_str("    (void)faro_old_ctx;\n");
+    }
+    if uses_caps {
+        out.push_str("    (void)faro_caps;\n");
+    }
+
+    let cap_stack_plan = analyze_fn_cap_stacks(program, func, type_info);
+    for cap_name in &cap_stack_plan.pushed_caps {
+        if cap_analysis.caps.contains_key(cap_name) {
+            let cap_c = mangle_ident(cap_name);
+            let _ = writeln!(
+                out,
+                "    FaroCapFrame_{cap_c} *faro_saved_cap_{cap_c} = faro_caps->cap_{cap_c};"
+            );
+            let _ = writeln!(out, "    (void)faro_saved_cap_{cap_c};");
+        }
+    }
+    for push in &cap_stack_plan.pushes {
+        let k = push.index;
+        if cap_analysis.caps.contains_key(&push.cap_name) {
+            let cap_c = mangle_ident(&push.cap_name);
+            let _ = writeln!(out, "    FaroCapFrame_{cap_c} faro_cap_frame_{k} = {{0}};");
+            let _ = writeln!(out, "    (void)faro_cap_frame_{k};");
+        }
+        let _ = writeln!(out, "    bool faro_cap_active_{k} = false;");
+        let _ = writeln!(out, "    (void)faro_cap_active_{k};");
+        if !push.is_inout {
+            let val_c = c_ty_str(types, &push.val_ty)?;
+            let zero = zero_init_for_ty(program, types, &push.val_ty)?;
+            let _ = writeln!(out, "    {val_c} faro_cap_val_{k} = {zero};");
+            let _ = writeln!(out, "    (void)faro_cap_val_{k};");
+        }
+    }
+    if cap_stack_plan.needs_runtime_stack {
+        let n = cap_stack_plan.pushes.len();
+        let _ = writeln!(out, "    int faro_cap_stk[{n}] = {{0}};");
+        out.push_str("    size_t faro_cap_sp = 0u;\n");
+        out.push_str("    (void)faro_cap_stk;\n    (void)faro_cap_sp;\n");
     }
 
     let narrow_at_block_entry = compute_narrowing(func);
@@ -2802,7 +2948,11 @@ fn emit_fn_def<'a>(
         out.push_str("    (void)faro_old_ctx;\n");
     }
 
-    if !func.locals.is_empty() || !decreases_vars.is_empty() || is_old_owner {
+    if !func.locals.is_empty()
+        || !decreases_vars.is_empty()
+        || is_old_owner
+        || !cap_stack_plan.pushes.is_empty()
+    {
         out.push('\n');
     }
 
@@ -2814,6 +2964,9 @@ fn emit_fn_def<'a>(
         func,
         contract_mode,
         old_ctx_plan,
+        cap_analysis,
+        dynamic_ops,
+        cap_stack_plan,
         type_info,
         types,
         closure_wrappers,
@@ -2850,7 +3003,7 @@ fn emit_fn_def<'a>(
             let c_cap_fn = fn_names
                 .get(&cap.eval_fn)
                 .ok_or_else(|| format!("missing mangled name for {}", cap.eval_fn))?;
-            let mut cap_args = Vec::with_capacity(func.params.len());
+            let mut cap_args = Vec::with_capacity(func.params.len() + 1);
             for (p_idx, p) in func.params.iter().enumerate() {
                 let expects_inout = cap_fn
                     .params
@@ -2865,6 +3018,9 @@ fn emit_fn_def<'a>(
                 } else {
                     cap_args.push(ctx.local_lvalue(p.local));
                 }
+            }
+            if ctx.fn_uses_caps(cap.eval_fn) {
+                cap_args.push("faro_caps".to_string());
             }
             let _ = writeln!(
                 entry_checks_out,
@@ -2903,7 +3059,14 @@ fn emit_fn_def<'a>(
             }
 
             let after_ops = block_plan.and_then(|p| p.after_stmt.get(&stmt_idx));
-            emit_stmt(&mut ctx, stmt, after_ops, &mut narrow_state, &mut body_out)?;
+            emit_stmt(
+                &mut ctx,
+                stmt_idx,
+                stmt,
+                after_ops,
+                &mut narrow_state,
+                &mut body_out,
+            )?;
         }
 
         emit_terminator(&mut ctx, &bb.terminator, block_plan, &mut body_out)?;
@@ -3379,17 +3542,22 @@ fn emit_discard_unique_val(
                     .params
                     .first()
                     .is_some_and(|p| p.mode == ParamMode::Inout);
+                let cap_arg = if ctx.fn_uses_caps(discard_id) {
+                    ", faro_caps"
+                } else {
+                    ""
+                };
                 if is_inout {
                     if is_lvalue {
-                        let _ = writeln!(out, "{indent}(void){c_discard}(&({expr}));");
+                        let _ = writeln!(out, "{indent}(void){c_discard}(&({expr}){cap_arg});");
                     } else {
                         let c_ty = c_ty_str(ctx.types, ty)?;
                         let tmp = ctx.next_tmp("disc");
                         let _ = writeln!(out, "{indent}{c_ty} {tmp} = {expr};");
-                        let _ = writeln!(out, "{indent}(void){c_discard}(&{tmp});");
+                        let _ = writeln!(out, "{indent}(void){c_discard}(&{tmp}{cap_arg});");
                     }
                 } else {
-                    let _ = writeln!(out, "{indent}(void){c_discard}({expr});");
+                    let _ = writeln!(out, "{indent}(void){c_discard}({expr}{cap_arg});");
                 }
             } else {
                 for (fname, fty) in sdef.fields.iter().rev() {
@@ -3499,8 +3667,60 @@ fn emit_discard_unique_val(
     Ok(())
 }
 
+fn emit_cap_pop_for_idx(
+    ctx: &FnEmitCtx<'_, '_>,
+    k: usize,
+    out: &mut String,
+    indent: &str,
+) -> Result<(), String> {
+    let push = &ctx.cap_stack_plan.pushes[k];
+    let _ = writeln!(out, "{indent}if (faro_cap_active_{k}) {{");
+    if ctx.cap_analysis.caps.contains_key(&push.cap_name) {
+        let cap_c = mangle_ident(&push.cap_name);
+        let _ = writeln!(
+            out,
+            "{indent}    faro_caps->cap_{cap_c} = faro_cap_frame_{k}.prev;"
+        );
+    }
+    let _ = writeln!(out, "{indent}    faro_cap_active_{k} = false;");
+    if !push.is_inout {
+        if let Some(drop_fn) = ctx.types.drop_fn_name(&push.val_ty) {
+            let val_c = c_ty_str(ctx.types, &push.val_ty)?;
+            let zero = zero_init_for_ty(ctx.program, ctx.types, &push.val_ty)?;
+            let _ = writeln!(out, "{indent}    {drop_fn}(faro_cap_val_{k});");
+            let _ = writeln!(out, "{indent}    faro_cap_val_{k} = ({val_c}){zero};");
+        }
+    }
+    let _ = writeln!(out, "{indent}}}");
+    Ok(())
+}
+
+fn emit_cap_exit_cleanup(ctx: &FnEmitCtx<'_, '_>, out: &mut String, indent: &str) {
+    for cap_name in &ctx.cap_stack_plan.pushed_caps {
+        if ctx.cap_analysis.caps.contains_key(cap_name) {
+            let cap_c = mangle_ident(cap_name);
+            let _ = writeln!(
+                out,
+                "{indent}faro_caps->cap_{cap_c} = faro_saved_cap_{cap_c};"
+            );
+        }
+    }
+    for push in ctx.cap_stack_plan.pushes.iter().rev() {
+        if !push.is_inout {
+            if let Some(drop_fn) = ctx.types.drop_fn_name(&push.val_ty) {
+                let k = push.index;
+                let _ = writeln!(
+                    out,
+                    "{indent}if (faro_cap_active_{k}) {{ faro_cap_active_{k} = false; {drop_fn}(faro_cap_val_{k}); }}"
+                );
+            }
+        }
+    }
+}
+
 fn emit_stmt(
     ctx: &mut FnEmitCtx<'_, '_>,
+    stmt_idx: usize,
     stmt: &MirStmt,
     after_ops: Option<&Vec<RcOp>>,
     narrow_state: &mut BTreeMap<String, NarrowFact>,
@@ -3738,11 +3958,15 @@ fn emit_stmt(
                         } else {
                             val_tmp.clone()
                         };
+                        let mut inv_args = vec![arg];
+                        if ctx.fn_uses_caps(inv.eval_fn) {
+                            inv_args.push("faro_caps".to_string());
+                        }
                         let msg_lit = c_string_literal(&format!(
                             "invariant failed on `{type_name}`: {}",
                             inv.label
                         ));
-                        let _ = writeln!(out, "    if (!{c_fn}({arg})) {{");
+                        let _ = writeln!(out, "    if (!{c_fn}({})) {{", inv_args.join(", "));
                         let _ = writeln!(
                             out,
                             "        faro_trap(\"contract\", {msg_lit}, {file_lit}, {offset}u);"
@@ -3757,8 +3981,120 @@ fn emit_stmt(
                 }
             }
         }
-        MirStmt::Nop | MirStmt::PushCap { .. } | MirStmt::PopCap => {
-            // Task 2 implements caps.
+        MirStmt::PushCap {
+            cap_name,
+            value,
+            inout_place,
+            span: push_span,
+        } => {
+            let k = *ctx
+                .cap_stack_plan
+                .push_index_by_site
+                .get(&(ctx.cur_bb, stmt_idx))
+                .ok_or_else(|| {
+                    format!(
+                        "missing PushCap index at {:?}:{} in `{}`",
+                        ctx.cur_bb, stmt_idx, ctx.func.name
+                    )
+                })?;
+            let push_ty = ctx.cap_stack_plan.pushes[k].val_ty.clone();
+            let self_ptr_expr = if let Some(place) = inout_place {
+                let (place_expr, _) =
+                    ctx.lower_place_expr_normal_mut(place, push_span, out, "    ")?;
+                format!("(&({place_expr}))")
+            } else {
+                let val_expr =
+                    ctx.lower_operand_expr_cur(value, Some(&push_ty), push_span, out, "    ")?;
+                if let Some(drop_fn) = ctx.types.drop_fn_name(&push_ty) {
+                    let _ = writeln!(
+                        out,
+                        "    if (faro_cap_active_{k}) {{ {drop_fn}(faro_cap_val_{k}); }}"
+                    );
+                }
+                let _ = writeln!(out, "    faro_cap_val_{k} = {val_expr};");
+                format!("(&faro_cap_val_{k})")
+            };
+            if let Some(mode) = ctx.cap_analysis.caps.get(cap_name) {
+                let cap_c = mangle_ident(cap_name);
+                match mode {
+                    CapDispatchMode::Devirtualized { .. } => {
+                        let _ = writeln!(out, "    faro_cap_frame_{k}.self = {self_ptr_expr};");
+                    }
+                    CapDispatchMode::Dynamic => {
+                        let cap_impls_map: BTreeMap<String, BTreeMap<String, MirFnId>> = ctx
+                            .program
+                            .cap_impls
+                            .iter()
+                            .filter(|((c, _), _)| c == cap_name)
+                            .map(|((_, imp), ops)| (imp.clone(), ops.clone()))
+                            .collect();
+                        let impl_name = resolve_impl_name_for_ty(&push_ty, Some(&cap_impls_map))
+                            .ok_or_else(|| {
+                                format!(
+                                    "cannot resolve impl type `{}` for dynamic cap `{cap_name}`",
+                                    push_ty.display()
+                                )
+                            })?;
+                        if !cap_impls_map.contains_key(&impl_name) {
+                            return Err(format!(
+                                "missing impl of dynamic cap `{cap_name}` for `{impl_name}`"
+                            ));
+                        }
+                        let vt_name = cap_vtable_c_name(cap_name, &impl_name);
+                        let _ = writeln!(
+                            out,
+                            "    faro_cap_frame_{k}.self = (void *){self_ptr_expr};"
+                        );
+                        let _ = writeln!(out, "    faro_cap_frame_{k}.vtable = &{vt_name};");
+                    }
+                }
+                let _ = writeln!(out, "    faro_cap_frame_{k}.prev = faro_caps->cap_{cap_c};");
+                let _ = writeln!(out, "    faro_caps->cap_{cap_c} = &faro_cap_frame_{k};");
+            }
+            let _ = writeln!(out, "    faro_cap_active_{k} = true;");
+            if ctx.cap_stack_plan.needs_runtime_stack {
+                let _ = writeln!(out, "    faro_cap_stk[faro_cap_sp++] = {k};");
+            }
+            if let Some(ops) = after_ops {
+                for op in ops {
+                    ctx.emit_rc_op(op, span, out, "    ")?;
+                }
+            }
+        }
+        MirStmt::PopCap => {
+            if let Some(candidates) = ctx
+                .cap_stack_plan
+                .pop_targets
+                .get(&(ctx.cur_bb, stmt_idx))
+                .cloned()
+            {
+                if candidates.len() == 1 && !ctx.cap_stack_plan.needs_runtime_stack {
+                    emit_cap_pop_for_idx(ctx, candidates[0], out, "    ")?;
+                } else if !candidates.is_empty() {
+                    out.push_str("    if (faro_cap_sp > 0u) {\n");
+                    out.push_str("        switch (faro_cap_stk[--faro_cap_sp]) {\n");
+                    for k in candidates {
+                        let _ = writeln!(out, "            case {k}:");
+                        emit_cap_pop_for_idx(ctx, k, out, "                ")?;
+                        out.push_str("                break;\n");
+                    }
+                    out.push_str("            default:\n                break;\n");
+                    out.push_str("        }\n");
+                    out.push_str("    }\n");
+                }
+            }
+            if let Some(ops) = after_ops {
+                for op in ops {
+                    ctx.emit_rc_op(op, span, out, "    ")?;
+                }
+            }
+        }
+        MirStmt::Nop => {
+            if let Some(ops) = after_ops {
+                for op in ops {
+                    ctx.emit_rc_op(op, span, out, "    ")?;
+                }
+            }
         }
     }
     Ok(())
@@ -4892,6 +5228,7 @@ fn emit_terminator(
                 )?;
             }
             emit_old_ctx_drops(ctx, out, "    ");
+            emit_cap_exit_cleanup(ctx, out, "    ");
             if let Some(after_drops) = block_plan.map(|p| &p.after_term_drops) {
                 for &local in after_drops {
                     let ty = ctx.local_ty_cur(local)?;
@@ -4942,6 +5279,7 @@ fn emit_terminator(
                 )?;
             }
             emit_old_ctx_drops(ctx, out, "    ");
+            emit_cap_exit_cleanup(ctx, out, "    ");
             if let Some(after_drops) = block_plan.map(|p| &p.after_term_drops) {
                 for &local in after_drops {
                     let ty = ctx.local_ty_cur(local)?;
@@ -5029,8 +5367,11 @@ fn emit_terminator(
                         .iter()
                         .map(|p| (p.mode, Some(p.ty.clone())))
                         .collect();
-                    let c_args =
+                    let mut c_args =
                         lower_call_args_for_modes(ctx, args, &param_specs, call_span, out)?;
+                    if ctx.fn_uses_caps(*fn_id) {
+                        c_args.push("faro_caps".to_string());
+                    }
                     let ret_ty = ctx.type_info.fn_c_ret_ty(callee_fn);
                     let err_ty = match &ret_ty {
                         Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
@@ -5085,9 +5426,22 @@ fn emit_terminator(
                             ptr_params.push(p_c);
                         }
                     }
+                    if !ctx.cap_analysis.caps.is_empty() {
+                        ptr_params.push("FaroCapCtx *".to_string());
+                    }
                     let fn_ptr_ty = format!("{ret_c} (*)({})", ptr_params.join(", "));
                     let mut full_args = vec![format!("{cl_var}.env")];
                     full_args.extend(c_args);
+                    if !ctx.cap_analysis.caps.is_empty() {
+                        full_args.push(
+                            if ctx.cap_analysis.cap_using_fns.contains(&ctx.func.id) {
+                                "faro_caps"
+                            } else {
+                                "NULL"
+                            }
+                            .to_string(),
+                        );
+                    }
                     let err_ty = match &ret_ty {
                         Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
                             args[1].clone()
@@ -5115,9 +5469,212 @@ fn emit_terminator(
                     out,
                 )?,
                 MirCallee::CapOp { cap_name, op_name } => {
-                    return Err(format!(
-                        "capability op `{cap_name}.{op_name}` is not yet supported in Task 2 C11 codegen"
-                    ));
+                    let file_lit = c_string_literal(&call_span.file);
+                    let offset = call_span.start as u32;
+                    let emit_unbound_trap = |out: &mut String| {
+                        let msg_lit =
+                            c_string_literal(&format!("unbound capability `{cap_name}.{op_name}`"));
+                        let _ = writeln!(
+                            out,
+                            "    faro_trap(\"unbound_cap\", {msg_lit}, {file_lit}, {offset}u);"
+                        );
+                        let _ = writeln!(out, "    goto bb{};", next_bb.0);
+                        if let Some(fb) = unwind_fail_bb {
+                            let _ = writeln!(out, "    if (0) {{ goto bb{}; }}", fb.0);
+                        }
+                    };
+
+                    match ctx.cap_analysis.caps.get(cap_name) {
+                        Some(CapDispatchMode::Devirtualized { ops, .. }) => {
+                            if let Some(&op_fn_id) = ops.get(op_name) {
+                                let op_fn = ctx
+                                    .program
+                                    .get_fn(op_fn_id)
+                                    .ok_or_else(|| format!("missing cap op fn {op_fn_id}"))?;
+                                let c_fn = ctx
+                                    .fn_names
+                                    .get(&op_fn_id)
+                                    .ok_or_else(|| format!("missing mangled name for {op_fn_id}"))?
+                                    .clone();
+                                let has_self =
+                                    op_fn.params.first().is_some_and(|p| p.name == "self");
+                                let offset_p = usize::from(has_self);
+                                let param_specs: Vec<(ParamMode, Option<Ty>)> = op_fn.params
+                                    [offset_p..]
+                                    .iter()
+                                    .map(|p| (p.mode, Some(p.ty.clone())))
+                                    .collect();
+                                let c_args = lower_call_args_for_modes(
+                                    ctx,
+                                    args,
+                                    &param_specs,
+                                    call_span,
+                                    out,
+                                )?;
+                                let cap_c = mangle_ident(cap_name);
+                                let mut full_args = Vec::with_capacity(1 + c_args.len() + 1);
+                                if has_self {
+                                    let self_p = &op_fn.params[0];
+                                    let self_arg = match self_p.mode {
+                                        ParamMode::Inout => {
+                                            format!("faro_caps->cap_{cap_c}->self")
+                                        }
+                                        ParamMode::Borrow => {
+                                            format!("(*(faro_caps->cap_{cap_c}->self))")
+                                        }
+                                        ParamMode::Take => {
+                                            if let Some(dup_fn) = ctx.types.dup_fn_name(&self_p.ty)
+                                            {
+                                                format!("{dup_fn}(*(faro_caps->cap_{cap_c}->self))")
+                                            } else {
+                                                format!("(*(faro_caps->cap_{cap_c}->self))")
+                                            }
+                                        }
+                                    };
+                                    full_args.push(self_arg);
+                                }
+                                full_args.extend(c_args);
+                                if ctx.fn_uses_caps(op_fn_id) {
+                                    full_args.push("faro_caps".to_string());
+                                }
+                                let direct_call = format!("{c_fn}({})", full_args.join(", "));
+                                let ret_ty = ctx.type_info.fn_c_ret_ty(op_fn);
+                                let err_ty = match &ret_ty {
+                                    Ty::Named { name, args }
+                                        if name == "Result" && args.len() >= 2 =>
+                                    {
+                                        args[1].clone()
+                                    }
+                                    _ => Ty::Prim(PrimTy::Unit),
+                                };
+                                let call_expr = if cap_name == "Clock"
+                                    && op_name == "now"
+                                    && args.is_empty()
+                                    && !op_fn.is_fallible
+                                {
+                                    format!(
+                                        "((faro_caps != NULL && faro_caps->cap_{cap_c} != NULL) ? {direct_call} : UINT64_C(1000))"
+                                    )
+                                } else {
+                                    let msg_lit = c_string_literal(&format!(
+                                        "unbound capability `{cap_name}.{op_name}`"
+                                    ));
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (faro_caps == NULL || faro_caps->cap_{cap_c} == NULL) {{\n\
+                                         \x20       faro_trap(\"unbound_cap\", {msg_lit}, {file_lit}, {offset}u);\n\
+                                         \x20   }}"
+                                    );
+                                    direct_call
+                                };
+                                Some(PreparedCall {
+                                    call_expr,
+                                    ret_ty,
+                                    is_fallible: op_fn.is_fallible,
+                                    err_ty,
+                                })
+                            } else if cap_name == "Clock" && op_name == "now" && args.is_empty() {
+                                Some(PreparedCall {
+                                    call_expr: "UINT64_C(1000)".to_string(),
+                                    ret_ty: Ty::Prim(PrimTy::U64),
+                                    is_fallible: false,
+                                    err_ty: Ty::Prim(PrimTy::Unit),
+                                })
+                            } else {
+                                emit_unbound_trap(out);
+                                return Ok(());
+                            }
+                        }
+                        Some(CapDispatchMode::Dynamic) => {
+                            let vop = ctx
+                                .dynamic_ops
+                                .get(cap_name)
+                                .and_then(|v| v.iter().find(|o| o.op_name == *op_name))
+                                .cloned();
+                            if let Some(vop) = vop {
+                                let param_specs: Vec<(ParamMode, Option<Ty>)> = vop
+                                    .params
+                                    .iter()
+                                    .map(|(m, t)| (*m, Some(t.clone())))
+                                    .collect();
+                                let c_args = lower_call_args_for_modes(
+                                    ctx,
+                                    args,
+                                    &param_specs,
+                                    call_span,
+                                    out,
+                                )?;
+                                let cap_c = mangle_ident(cap_name);
+                                let mut full_args = vec![format!("faro_caps->cap_{cap_c}->self")];
+                                full_args.extend(c_args);
+                                if vop.needs_caps {
+                                    full_args.push("faro_caps".to_string());
+                                }
+                                let vcall = format!(
+                                    "faro_caps->cap_{cap_c}->vtable->{}({})",
+                                    vop.field_name,
+                                    full_args.join(", ")
+                                );
+                                let err_ty = match &vop.ret_ty {
+                                    Ty::Named { name, args }
+                                        if name == "Result" && args.len() >= 2 =>
+                                    {
+                                        args[1].clone()
+                                    }
+                                    _ => Ty::Prim(PrimTy::Unit),
+                                };
+                                let call_expr = if cap_name == "Clock"
+                                    && op_name == "now"
+                                    && args.is_empty()
+                                    && !vop.is_fallible
+                                {
+                                    format!(
+                                        "((faro_caps != NULL && faro_caps->cap_{cap_c} != NULL) ? {vcall} : UINT64_C(1000))"
+                                    )
+                                } else {
+                                    let msg_lit = c_string_literal(&format!(
+                                        "unbound capability `{cap_name}.{op_name}`"
+                                    ));
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (faro_caps == NULL || faro_caps->cap_{cap_c} == NULL) {{\n\
+                                         \x20       faro_trap(\"unbound_cap\", {msg_lit}, {file_lit}, {offset}u);\n\
+                                         \x20   }}"
+                                    );
+                                    vcall
+                                };
+                                Some(PreparedCall {
+                                    call_expr,
+                                    ret_ty: vop.ret_ty,
+                                    is_fallible: vop.is_fallible,
+                                    err_ty,
+                                })
+                            } else if cap_name == "Clock" && op_name == "now" && args.is_empty() {
+                                Some(PreparedCall {
+                                    call_expr: "UINT64_C(1000)".to_string(),
+                                    ret_ty: Ty::Prim(PrimTy::U64),
+                                    is_fallible: false,
+                                    err_ty: Ty::Prim(PrimTy::Unit),
+                                })
+                            } else {
+                                emit_unbound_trap(out);
+                                return Ok(());
+                            }
+                        }
+                        None => {
+                            if cap_name == "Clock" && op_name == "now" && args.is_empty() {
+                                Some(PreparedCall {
+                                    call_expr: "UINT64_C(1000)".to_string(),
+                                    ret_ty: Ty::Prim(PrimTy::U64),
+                                    is_fallible: false,
+                                    err_ty: Ty::Prim(PrimTy::Unit),
+                                })
+                            } else {
+                                emit_unbound_trap(out);
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
             };
 
@@ -5309,6 +5866,7 @@ fn emit_terminator(
                             )?;
                         }
                         emit_old_ctx_drops(ctx, out, "        ");
+                        emit_cap_exit_cleanup(ctx, out, "        ");
                         if !has_proj {
                             emit_drop_saved_olds(ctx, &saved_olds, out, "        ");
                         }
@@ -5470,15 +6028,21 @@ fn emit_rc_slice_buf_drops(
 
 fn emit_test_main(
     program: &MirProgram,
+    cap_analysis: &CapAnalysis,
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
     check_leaks: bool,
     out: &mut String,
 ) -> Result<(), String> {
+    let emit_cap_ctx = !cap_analysis.caps.is_empty();
     out.push_str("int main(void) {\n");
     out.push_str("    faro_rt_reset_stats();\n");
     out.push_str("    faro_init_globals();\n");
+    if emit_cap_ctx {
+        out.push_str("    FaroCapCtx faro_caps = {0};\n");
+        out.push_str("    (void)faro_caps;\n");
+    }
     for &test_id in &program.tests {
         let test_fn = program
             .get_fn(test_id)
@@ -5488,11 +6052,16 @@ fn emit_test_main(
             .ok_or_else(|| format!("missing mangled name for {test_id}"))?;
         let ret_ty = type_info.fn_c_ret_ty(test_fn);
         let drop_opt = types.drop_fn_name(&ret_ty);
+        let cap_arg = if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&test_id) {
+            "&faro_caps"
+        } else {
+            ""
+        };
         if test_fn.is_fallible {
             let ret_c = c_ty_str(types, &ret_ty)?;
             let t_name = c_string_literal(&test_fn.name);
             out.push_str("    {\n");
-            let _ = writeln!(out, "        {ret_c} faro_t_res = {c_fn}();");
+            let _ = writeln!(out, "        {ret_c} faro_t_res = {c_fn}({cap_arg});");
             out.push_str("        bool faro_t_ok = faro_t_res.is_ok;\n");
             if let Some(drop_fn) = drop_opt {
                 let _ = writeln!(out, "        {drop_fn}(faro_t_res);");
@@ -5510,10 +6079,10 @@ fn emit_test_main(
             let ret_c = c_ty_str(types, &ret_ty)?;
             let _ = writeln!(
                 out,
-                "    {{ {ret_c} faro_t_res = {c_fn}(); {drop_fn}(faro_t_res); }}"
+                "    {{ {ret_c} faro_t_res = {c_fn}({cap_arg}); {drop_fn}(faro_t_res); }}"
             );
         } else {
-            let _ = writeln!(out, "    (void){c_fn}();");
+            let _ = writeln!(out, "    (void){c_fn}({cap_arg});");
         }
     }
     out.push_str("    faro_drop_globals();\n");
@@ -5533,15 +6102,21 @@ fn emit_test_main(
 
 fn emit_entry_main(
     program: &MirProgram,
+    cap_analysis: &CapAnalysis,
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
     check_leaks: bool,
     out: &mut String,
 ) -> Result<(), String> {
+    let emit_cap_ctx = !cap_analysis.caps.is_empty();
     out.push_str("int main(void) {\n");
     out.push_str("    faro_rt_reset_stats();\n");
     out.push_str("    faro_init_globals();\n");
+    if emit_cap_ctx {
+        out.push_str("    FaroCapCtx faro_caps = {0};\n");
+        out.push_str("    (void)faro_caps;\n");
+    }
     if let Some(main_id) = program.entry_main {
         let main_fn = program
             .get_fn(main_id)
@@ -5551,9 +6126,14 @@ fn emit_entry_main(
             .ok_or_else(|| format!("missing mangled name for {main_id}"))?;
         let ret_ty = type_info.fn_c_ret_ty(main_fn);
         let drop_opt = types.drop_fn_name(&ret_ty);
+        let cap_arg = if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&main_id) {
+            "&faro_caps"
+        } else {
+            ""
+        };
         if main_fn.is_fallible {
             let ret_c = c_ty_str(types, &ret_ty)?;
-            let _ = writeln!(out, "    {ret_c} faro_m_res = {c_fn}();");
+            let _ = writeln!(out, "    {ret_c} faro_m_res = {c_fn}({cap_arg});");
             out.push_str("    bool faro_m_ok = faro_m_res.is_ok;\n");
             if let Some(drop_fn) = drop_opt {
                 let _ = writeln!(out, "    {drop_fn}(faro_m_res);");
@@ -5565,10 +6145,10 @@ fn emit_entry_main(
             out.push_str("    }\n");
         } else if let Some(drop_fn) = drop_opt {
             let ret_c = c_ty_str(types, &ret_ty)?;
-            let _ = writeln!(out, "    {ret_c} faro_m_res = {c_fn}();");
+            let _ = writeln!(out, "    {ret_c} faro_m_res = {c_fn}({cap_arg});");
             let _ = writeln!(out, "    {drop_fn}(faro_m_res);");
         } else {
-            let _ = writeln!(out, "    (void){c_fn}();");
+            let _ = writeln!(out, "    (void){c_fn}({cap_arg});");
         }
     }
     out.push_str("    faro_drop_globals();\n");

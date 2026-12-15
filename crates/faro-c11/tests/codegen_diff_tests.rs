@@ -570,7 +570,7 @@ pub fn main() uses [RawMem] {
         c_src
     );
 
-    // Unsupported Task 3 / SP3 P3 constructs return clean Err(...) rather than panicking.
+    // Unbound capability ops compile cleanly and emit an `unbound_cap` runtime trap matching faro-mir.
     let cap_mir = lower_faro_src(
         "cap_err",
         r#"
@@ -582,8 +582,18 @@ pub fn log_it() uses [Log] {
 }
 "#,
     );
-    let err = emit_c11(&cap_mir, &CodegenOptions::default()).unwrap_err();
-    assert!(err.contains("capability op"), "unexpected err: {err}");
+    let mut cap_interp = Interpreter::new(cap_mir.clone(), RuntimeConfig::default());
+    let cap_trap = cap_interp
+        .call_fn_by_name("log_it", vec![])
+        .expect_err("expected faro-mir UnboundCapability trap");
+    assert_eq!(cap_trap.kind, faro_mir::TrapKind::UnboundCapability);
+    let emitted_cap = emit_c11(&cap_mir, &CodegenOptions::default())
+        .expect("emit_c11 should succeed for unbound capability op");
+    assert!(
+        emitted_cap.c_source.contains("faro_trap(\"unbound_cap\""),
+        "expected unbound_cap runtime trap in C source:\n{}",
+        emitted_cap.c_source
+    );
 }
 
 fn assert_trap_parity(label: &str, faro_src: &str) {

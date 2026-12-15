@@ -382,6 +382,15 @@ fn compute_result_side_narrowing(func: &MirFn) -> BTreeMap<BlockId, BTreeMap<Loc
         .collect()
 }
 
+fn cap_op_impl_fns(program: &MirProgram, cap_name: &str, op_name: &str) -> Vec<MirFnId> {
+    program
+        .cap_impls
+        .iter()
+        .filter(|((c, _), _)| c == cap_name)
+        .filter_map(|(_, ops)| ops.get(op_name).copied())
+        .collect()
+}
+
 pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
     let mut fn_err_collectors: BTreeMap<MirFnId, ErrCollector> = BTreeMap::new();
     let mut result_locals: BTreeMap<(MirFnId, LocalId), ResultLocalInfo> = BTreeMap::new();
@@ -506,6 +515,24 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                     },
                                 );
                             }
+                            MirCallee::CapOp { cap_name, op_name } => {
+                                let impl_fids = cap_op_impl_fns(program, cap_name, op_name);
+                                if impl_fids.len() == 1 {
+                                    callee_fn_id = Some(impl_fids[0]);
+                                }
+                                for cid in impl_fids {
+                                    if let Some(cf) = program.get_fn(cid) {
+                                        if let Ty::Named { name, args } = &cf.ret_ty {
+                                            if name == "Result" && args.len() >= 2 {
+                                                ok = Some(normalize_ty_for_rc(&args[0]));
+                                                errs.add_ty(program, &args[1]);
+                                            }
+                                        } else {
+                                            ok = Some(normalize_ty_for_rc(&cf.ret_ty));
+                                        }
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                         call_dual_locals
@@ -549,6 +576,22 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                             if let Some(cd) = call_dual_locals.get_mut(&(func.id, dst.local)) {
                                 if cd.errs.merge(&fn_errs) {
                                     changed = true;
+                                }
+                            }
+                        }
+                    }
+                    Terminator::Call {
+                        callee: MirCallee::CapOp { cap_name, op_name },
+                        dst,
+                        unwind_fail_bb: Some(_),
+                        ..
+                    } if dst.projections.is_empty() => {
+                        for cid in cap_op_impl_fns(program, cap_name, op_name) {
+                            if let Some(fn_errs) = fn_err_collectors.get(&cid).cloned() {
+                                if let Some(cd) = call_dual_locals.get_mut(&(func.id, dst.local)) {
+                                    if cd.errs.merge(&fn_errs) {
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -606,6 +649,25 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                     ) =>
                             {
                                 changed = true;
+                            }
+                            MirCallee::CapOp { cap_name, op_name } => {
+                                for cid in cap_op_impl_fns(program, cap_name, op_name) {
+                                    if let Some(cf) = program.get_fn(cid) {
+                                        if cf.is_fallible {
+                                            if let Some(fn_errs) =
+                                                fn_err_collectors.get(&cid).cloned()
+                                            {
+                                                if fn_err_collectors
+                                                    .entry(func.id)
+                                                    .or_default()
+                                                    .merge(&fn_errs)
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -1583,7 +1645,11 @@ fn analyze_fn_rc_with_overrides(
                         (target.as_str(), method.as_str()),
                         ("Vec", "try_push") | ("Shared", "try_new")
                     ),
-                    _ => false,
+                    MirCallee::CapOp { cap_name, op_name } => {
+                        cap_op_impl_fns(program, cap_name, op_name)
+                            .into_iter()
+                            .any(|cid| program.get_fn(cid).is_some_and(|cf| cf.is_fallible))
+                    }
                 };
                 if callee_is_fallible && !init_after_term_reads.is_empty() {
                     plan.auto_propagate_drops = init_after_term_reads.iter().copied().collect();
@@ -2277,7 +2343,11 @@ fn collect_term_effects(
                         (target.as_str(), method.as_str()),
                         ("Vec", "try_push") | ("Shared", "try_new")
                     ),
-                    _ => false,
+                    MirCallee::CapOp { cap_name, op_name } => {
+                        cap_op_impl_fns(program, cap_name, op_name)
+                            .into_iter()
+                            .any(|cid| program.get_fn(cid).is_some_and(|cf| cf.is_fallible))
+                    }
                 };
                 if callee_is_fallible {
                     for &local in onfail_take_borrows {

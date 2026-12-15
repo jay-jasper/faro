@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use faro_c11::caps::{analyze_caps, CapDispatchMode};
 use faro_c11::{compile_c11_exe, emit_c11, write_runtime_files, CcConfig, CodegenOptions};
 use faro_check::{check_workspace_detailed, SourceFile};
 use faro_mir::{lower_workspace, ContractMode, Interpreter, MirProgram, RuntimeConfig, TrapKind};
@@ -716,4 +717,642 @@ pub fn main() {
             "ContractMode::None unexpectedly emitted {suffix}"
         );
     }
+}
+
+#[test]
+fn diff_01_ledger_contract_with_devirtualized_clock() {
+    let ledger_src = include_str!("../../../spec/examples/valid/01_ledger_contract.faro");
+    let src = format!(
+        r#"{ledger_src}
+
+struct FakeClock {{
+    t: u64,
+}}
+
+impl Clock for FakeClock {{
+    fn now(self) -> u64 {{
+        return self.t
+    }}
+}}
+
+@test
+fn test_ledger_debit_with_fake_clock() {{
+    let clk = FakeClock(t: 5555)
+    with {{ Clock: clk }} {{
+        let mut acc = Account(id: 1, balance: 100, frozen: false, updated_at: 42)
+        match debit(inout acc, 30) {{
+            Ok(bal) => {{
+                assert(bal == 70)
+                assert(acc.balance == 70)
+                assert(acc.updated_at == 5555)
+            }}
+            Err(_) => assert(false),
+        }}
+
+        match debit(inout acc, 200) {{
+            Ok(_) => assert(false),
+            Err(LedgerErr.Insufficient) => {{
+                assert(acc.balance == 70)
+                assert(acc.updated_at == 5555)
+            }}
+            Err(_) => assert(false),
+        }}
+
+        let mut frozen_acc = Account(id: 2, balance: 500, frozen: true, updated_at: 99)
+        match debit(inout frozen_acc, 10) {{
+            Ok(_) => assert(false),
+            Err(LedgerErr.Frozen) => {{
+                assert(frozen_acc.balance == 500)
+                assert(frozen_acc.updated_at == 99)
+            }}
+            Err(_) => assert(false),
+        }}
+    }}
+}}
+"#
+    );
+
+    let mir = lower_src("01_ledger_contract_caps", &src);
+    let cap_analysis = analyze_caps(&mir);
+    let clock_now_id = mir
+        .lookup_cap_op("Clock", "FakeClock", "now")
+        .expect("FakeClock.now MIR fn");
+    assert_eq!(
+        cap_analysis.caps.get("Clock"),
+        Some(&CapDispatchMode::Devirtualized {
+            impl_type: "FakeClock".to_string(),
+            ops: [("now".to_string(), clock_now_id)].into_iter().collect(),
+        })
+    );
+
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert_eq!(report.failed, 0, "faro-mir failed: {report:?}");
+    assert_eq!(report.passed, 1);
+
+    let (emitted, out) = compile_and_run_pedantic(
+        "01_ledger_contract_caps",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "01_ledger_contract native C11 failed with {:?}\nstderr:\n{}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        emitted.c_source
+    );
+
+    // Static devirtualization assertions: zero vtable emitted for Clock, direct call to FakeClock.now.
+    assert!(
+        !emitted.c_source.contains("FaroCapVtable_Clock"),
+        "single-impl Clock must be devirtualized without FaroCapVtable_Clock:\n{}",
+        emitted.c_source
+    );
+    let direct_now_name = &emitted.fn_names[&clock_now_id];
+    assert!(
+        emitted.c_source.contains(&format!("{direct_now_name}(")),
+        "expected direct call to FakeClock.now `{direct_now_name}` in C source"
+    );
+}
+
+#[test]
+fn diff_dynamic_capability_polymorphism_and_inout_mutation() {
+    let src = r#"
+pub enum StepErr {
+    Boom,
+}
+
+pub cap CounterCap {
+    fn tick(inout self, delta: u64) -> u64
+    fn read(self) -> u64
+}
+
+pub cap Logger {
+    fn log(inout self, msg: String) uses [Alloc]
+    fn count(self) -> usize
+}
+
+pub cap OwnedTag {
+    fn tag_count(self) -> usize
+}
+
+struct FixedStep {
+    base: u64,
+}
+
+struct AccumStep {
+    cur: u64,
+}
+
+impl CounterCap for FixedStep {
+    fn tick(inout self, delta: u64) -> u64 {
+        return self.base + delta
+    }
+    fn read(self) -> u64 {
+        return self.base
+    }
+}
+
+impl CounterCap for AccumStep {
+    fn tick(inout self, delta: u64) -> u64 {
+        self.cur = self.cur + delta
+        return self.cur
+    }
+    fn read(self) -> u64 {
+        return self.cur
+    }
+}
+
+struct MemLogger {
+    entries: Vec<String>,
+}
+
+struct PrefixLogger {
+    prefix: String,
+    entries: Vec<String>,
+}
+
+impl Logger for MemLogger {
+    fn log(inout self, msg: String) uses [Alloc] {
+        self.entries.push(msg)
+    }
+    fn count(self) -> usize {
+        return self.entries.len()
+    }
+}
+
+impl Logger for PrefixLogger {
+    fn log(inout self, msg: String) uses [Alloc] {
+        let prefixed = String.concat([self.prefix.as_str(), msg.as_str()])
+        self.entries.push(prefixed)
+    }
+    fn count(self) -> usize {
+        return self.entries.len()
+    }
+}
+
+struct HeapTags {
+    tags: Vec<String>,
+}
+
+impl OwnedTag for HeapTags {
+    fn tag_count(self) -> usize {
+        return self.tags.len()
+    }
+}
+
+fn step_and_log(delta: u64, should_fail: bool) -> u64 ! StepErr {
+    let v = CounterCap.tick(delta)
+    Logger.log("step")
+    if should_fail {
+        fail StepErr.Boom
+    }
+    return v
+}
+
+fn call_via_closure(f: fn() -> u64 uses [CounterCap]) -> u64 {
+    return f()
+}
+
+fn run_with_mode(use_accum: bool, should_fail: bool) -> u64 ! StepErr {
+    let mut fixed = FixedStep(base: 100)
+    let mut accum = AccumStep(cur: 10)
+    let mut log_a = MemLogger(entries: Vec.new())
+
+    with { Logger: inout log_a } {
+        if use_accum {
+            with { CounterCap: inout accum } {
+                let first = step_and_log(5, false)?
+                assert(first == 15)
+                let via_cl = call_via_closure(|| CounterCap.tick(3))
+                assert(via_cl == 18)
+
+                let mut inner_log = PrefixLogger(prefix: "p:", entries: Vec.new())
+                with { Logger: inout inner_log } {
+                    let second = step_and_log(2, should_fail)?
+                    assert(second == 20)
+                }
+                assert(inner_log.entries.len() == 1)
+                return CounterCap.read()
+            }
+        } else {
+            with { CounterCap: inout fixed } {
+                let v = step_and_log(7, should_fail)?
+                return v
+            }
+        }
+    }
+}
+
+fn run_owned_early_return(early: bool) -> usize {
+    let mut owned = HeapTags(tags: Vec.new())
+    owned.tags.push("init")
+    owned.tags.push("two")
+    with { OwnedTag: owned } {
+        if early {
+            return OwnedTag.tag_count()
+        }
+        return OwnedTag.tag_count() + 1
+    }
+}
+
+@test
+fn test_dynamic_poly_inout_nested_and_unwind() {
+    // 1. Dynamic dispatch to FixedStep + MemLogger on success path
+    let r1 = run_with_mode(false, false)
+    match r1 {
+        Ok(v) => assert(v == 107),
+        Err(_) => assert(false),
+    }
+
+    // 2. Dynamic dispatch to AccumStep + MemLogger + PrefixLogger across ? fail unwind:
+    //    `inout` mutations on accum & log_a persist even after step_and_log fails!
+    let mut accum = AccumStep(cur: 10)
+    let mut outer_log = MemLogger(entries: Vec.new())
+    with { CounterCap: inout accum, Logger: inout outer_log } {
+        let a = step_and_log(4, false)
+        assert(a == Ok(14))
+        let mut inner = PrefixLogger(prefix: "inner:", entries: Vec.new())
+        with { Logger: inout inner } {
+            let b = step_and_log(6, true)
+            assert(b == Err(StepErr.Boom))
+            assert(Logger.count() == 1)
+        }
+        assert(inner.entries.len() == 1)
+        // Restored outer_log after inner shadow popped!
+        Logger.log("after")
+        assert(Logger.count() == 2)
+    }
+    assert(accum.cur == 20)
+    assert(outer_log.entries.len() == 2)
+
+    // 3. Full run_with_mode unwind + success paths
+    match run_with_mode(true, true) {
+        Ok(_) => assert(false),
+        Err(StepErr.Boom) => {}
+    }
+    match run_with_mode(true, false) {
+        Ok(v) => assert(v == 20),
+        Err(_) => assert(false),
+    }
+
+    // 4. Owned value cap binding (inout_place == None) dropped on both early return & normal path
+    assert(run_owned_early_return(true) == 2)
+    assert(run_owned_early_return(false) == 3)
+}
+"#;
+
+    let mir = lower_src("dynamic_cap_poly", src);
+    let analysis = analyze_caps(&mir);
+    assert_eq!(
+        analysis.caps.get("CounterCap"),
+        Some(&CapDispatchMode::Dynamic)
+    );
+    assert_eq!(analysis.caps.get("Logger"), Some(&CapDispatchMode::Dynamic));
+
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert_eq!(report.failed, 0, "faro-mir failed: {report:?}");
+    assert_eq!(report.passed, 1);
+
+    let (emitted, out) = compile_and_run_pedantic(
+        "dynamic_cap_poly",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "dynamic_cap_poly native C11 failed with {:?}\nstderr:\n{}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        emitted.c_source
+    );
+    assert!(emitted.c_source.contains("FaroCapVtable_CounterCap"));
+    assert!(emitted.c_source.contains("FaroCapVtable_Logger"));
+}
+
+#[test]
+fn diff_phase0b_services_with_capabilities() {
+    let s02_src =
+        include_str!("../../../bench/phase0b/references/faro/s02_ledger_transfer_atomic.faro");
+    let s03_src =
+        include_str!("../../../bench/phase0b/references/faro/s03_rate_limiter_clock.faro");
+    let s07_src = include_str!("../../../bench/phase0b/references/faro/s07_circuit_breaker.faro");
+    let s08_src =
+        include_str!("../../../bench/phase0b/references/faro/s08_unique_lease_guard.faro");
+
+    // 1. s02_ledger_transfer_atomic (Clock + old() + ensure + onfail)
+    let s02_combined = format!(
+        r#"{s02_src}
+
+struct TestClock {{
+    t: u64,
+}}
+
+impl Clock for TestClock {{
+    fn now(self) -> u64 {{
+        return self.t
+    }}
+}}
+
+@test
+fn test_s02_transfer() {{
+    let clk = TestClock(t: 7777)
+    with {{ Clock: clk }} {{
+        let mut a1 = Account(id: 1, balance: 200, frozen: false, updated_at: 10)
+        let mut a2 = Account(id: 2, balance: 50, frozen: false, updated_at: 20)
+        assert(transfer(inout a1, inout a2, 75) == Ok((125, 125)))
+        assert(a1.updated_at == 7777)
+        assert(a2.updated_at == 7777)
+        assert(transfer(inout a1, inout a2, 500) == Err(TransferErr.Insufficient))
+        assert(a1.balance == 125)
+        assert(a2.balance == 125)
+        assert(a1.updated_at == 7777)
+    }}
+}}
+"#
+    );
+    let s02_mir = lower_src("phase0b_s02", &s02_combined);
+    let mut s02_interp = Interpreter::new(s02_mir.clone(), RuntimeConfig::default());
+    let s02_rep = s02_interp.run_tests(None);
+    assert_eq!(s02_rep.failed, 0, "s02 faro-mir failed: {s02_rep:?}");
+    let (s02_emitted, s02_out) = compile_and_run_pedantic(
+        "phase0b_s02",
+        &s02_mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    );
+    assert_eq!(
+        s02_out.status.code(),
+        Some(0),
+        "s02 C11 failed:\n{}\nC:\n{}",
+        String::from_utf8_lossy(&s02_out.stderr),
+        s02_emitted.c_source
+    );
+
+    // 2. s03_rate_limiter_clock + s07_circuit_breaker + s08_unique_lease_guard
+    let s03_combined = format!(
+        r#"{s03_src}
+
+struct StepClock {{
+    t: u64,
+}}
+
+impl Clock for StepClock {{
+    fn now(self) -> u64 {{
+        return self.t
+    }}
+}}
+
+@test
+fn test_s03_rate_limiter() {{
+    let mut clk = StepClock(t: 1000)
+    let mut rw = RateWindow(limit: 10, window_ms: 500, window_start: 0, used: 0)
+    with {{ Clock: clk }} {{
+        rw = match RateWindow.new(10, 500) {{
+            Ok(w) => w,
+            Err(_) => {{
+                assert(false)
+                return ()
+            }}
+        }}
+        assert(rw.allow(4) == Ok(6))
+        assert(rw.allow(6) == Ok(0))
+        assert(rw.allow(1) == Err(RateErr.Exceeded))
+        assert(rw.used == 10)
+    }}
+    clk.t = 1600
+    with {{ Clock: clk }} {{
+        assert(rw.allow(3) == Ok(7))
+        assert(rw.window_start == 1600)
+        assert(rw.used == 3)
+    }}
+}}
+"#
+    );
+    let s03_mir = lower_src("phase0b_s03", &s03_combined);
+    let mut s03_interp = Interpreter::new(s03_mir.clone(), RuntimeConfig::default());
+    let s03_rep = s03_interp.run_tests(None);
+    assert_eq!(s03_rep.failed, 0, "s03 faro-mir failed: {s03_rep:?}");
+    let (s03_emitted, s03_out) = compile_and_run_pedantic(
+        "phase0b_s03",
+        &s03_mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    );
+    assert_eq!(
+        s03_out.status.code(),
+        Some(0),
+        "s03 C11 failed:\n{}\nC:\n{}",
+        String::from_utf8_lossy(&s03_out.stderr),
+        s03_emitted.c_source
+    );
+
+    // 3. s07_circuit_breaker (Clock + fallible Downstream cap + contracts)
+    let s07_combined = format!(
+        r#"{s07_src}
+
+struct ManualClock {{
+    now_ms: u64,
+}}
+
+impl Clock for ManualClock {{
+    fn now(self) -> u64 {{
+        return self.now_ms
+    }}
+}}
+
+struct FlakyDownstream {{
+    fail_next: bool,
+    calls: u64,
+}}
+
+impl Downstream for FlakyDownstream {{
+    fn invoke(inout self, req: u64) -> u64 ! BreakerErr {{
+        self.calls = self.calls + 1
+        if self.fail_next {{
+            fail BreakerErr.CallFailed
+        }}
+        return req + 10
+    }}
+}}
+
+@test
+fn test_s07_circuit_breaker() {{
+    let mut clk = ManualClock(now_ms: 100)
+    let mut ds = FlakyDownstream(fail_next: true, calls: 0)
+    let mut cb = match CircuitBreaker.new(2, 50) {{
+        Ok(c) => c,
+        Err(_) => {{
+            assert(false)
+            return ()
+        }}
+    }}
+    with {{ Clock: clk, Downstream: inout ds }} {{
+        assert(cb.call(1) == Err(BreakerErr.CallFailed))
+        assert(cb.call(2) == Err(BreakerErr.CallFailed))
+        assert(cb.state == BreakerState.Open)
+        assert(cb.call(3) == Err(BreakerErr.CircuitOpen))
+    }}
+    assert(ds.calls == 2)
+
+    clk.now_ms = 160
+    ds.fail_next = false
+    with {{ Clock: clk, Downstream: inout ds }} {{
+        assert(cb.call(5) == Ok(15))
+        assert(cb.state == BreakerState.Closed)
+        assert(cb.failures == 0)
+    }}
+    assert(ds.calls == 3)
+}}
+"#
+    );
+    let s07_mir = lower_src("phase0b_s07", &s07_combined);
+    let mut s07_interp = Interpreter::new(s07_mir.clone(), RuntimeConfig::default());
+    let s07_rep = s07_interp.run_tests(None);
+    assert_eq!(s07_rep.failed, 0, "s07 faro-mir failed: {s07_rep:?}");
+    let (s07_emitted, s07_out) = compile_and_run_pedantic(
+        "phase0b_s07",
+        &s07_mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    );
+    assert_eq!(
+        s07_out.status.code(),
+        Some(0),
+        "s07 C11 failed:\n{}\nC:\n{}",
+        String::from_utf8_lossy(&s07_out.stderr),
+        s07_emitted.c_source
+    );
+
+    // 4. s08_unique_lease_guard (unique discard() using LeaseLog cap + ? fail unwind!)
+    let s08_combined = format!(
+        r#"{s08_src}
+
+struct RecLog {{
+    released: [u64; 8],
+    count: usize,
+}}
+
+impl LeaseLog for RecLog {{
+    fn record_release(inout self, id: u64) {{
+        self.released[self.count] = id
+        self.count = self.count + 1
+    }}
+}}
+
+@test
+fn test_s08_unique_lease_guard() {{
+    let mut log = RecLog(released: [0; 8], count: 0)
+    with {{ LeaseLog: inout log }} {{
+        assert(with_two_leases(10, 20, false) == Ok(30))
+        assert(with_two_leases(1, 2, true) == Err(LeaseErr.StepFailed))
+        assert(with_two_leases(3, 0, false) == Err(LeaseErr.AcquireFailed))
+    }}
+    assert(log.count == 5)
+    assert(log.released[0] == 20)
+    assert(log.released[1] == 10)
+    assert(log.released[2] == 2)
+    assert(log.released[3] == 1)
+    assert(log.released[4] == 3)
+}}
+"#
+    );
+    let s08_mir = lower_src("phase0b_s08", &s08_combined);
+    let mut s08_interp = Interpreter::new(s08_mir.clone(), RuntimeConfig::default());
+    let s08_rep = s08_interp.run_tests(None);
+    assert_eq!(s08_rep.failed, 0, "s08 faro-mir failed: {s08_rep:?}");
+    let (s08_emitted, s08_out) = compile_and_run_pedantic(
+        "phase0b_s08",
+        &s08_mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    );
+    assert_eq!(
+        s08_out.status.code(),
+        Some(0),
+        "s08 C11 failed:\n{}\nC:\n{}",
+        String::from_utf8_lossy(&s08_out.stderr),
+        s08_emitted.c_source
+    );
+}
+
+#[test]
+fn diff_builtin_clock_without_impl_and_zero_cap_overhead_for_pure() {
+    let src = r#"
+pub fn get_time() -> u64 uses [Clock] {
+    return Clock.now()
+}
+"#;
+    let mir = lower_src("builtin_clock", src);
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let outcome = interp.call_fn_by_name("get_time", vec![]).unwrap();
+    assert_eq!(
+        outcome,
+        faro_mir::EvalOutcome::Return(faro_mir::Value::U64(1000))
+    );
+    let emitted = emit_c11(
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: false,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    )
+    .expect("emit_c11 for builtin Clock.now()");
+    assert!(
+        emitted.c_source.contains("UINT64_C(1000)"),
+        "expected built-in Clock.now() fallback in C source:\n{}",
+        emitted.c_source
+    );
+    assert!(
+        !emitted.c_source.contains("FaroCapCtx"),
+        "built-in Clock.now() without user cap impls should emit zero FaroCapCtx"
+    );
+
+    let pure_mir = lower_src(
+        "pure_no_caps",
+        r#"
+pub fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+pub fn main() {
+    assert(add(2, 3) == 5)
+}
+"#,
+    );
+    let pure_emitted = emit_c11(&pure_mir, &CodegenOptions::default()).unwrap();
+    assert!(!pure_emitted.c_source.contains("FaroCapCtx"));
+    assert!(!pure_emitted.c_source.contains("FaroCapFrame"));
+    assert!(!pure_emitted.c_source.contains("FaroCapVtable"));
 }
