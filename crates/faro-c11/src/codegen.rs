@@ -56,7 +56,8 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     let mut types = CTypeRegistry::from_program(program)?;
     ensure_program_types_registered(program, &type_info, &mut types);
 
-    let closure_wrappers = collect_closure_wrappers(program, &type_info, &mut types);
+    let emitted_fns = collect_emitted_fns(program);
+    let closure_wrappers = collect_closure_wrappers(program, &emitted_fns, &type_info, &mut types);
     let rc_plans = analyze_program_rc_with_types(program, &types, &type_info);
 
     let mut fn_names = BTreeMap::new();
@@ -68,6 +69,9 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     let mut fn_bodies = String::new();
 
     for func in &program.fns {
+        if !emitted_fns.contains(&func.id) {
+            continue;
+        }
         let rc_plan = rc_plans.get(&func.id);
         emit_fn_def(
             program,
@@ -117,7 +121,14 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     }
 
     emit_globals_decls(program, &types, &fn_names, &mut out)?;
-    emit_fn_forward_decls(program, &type_info, &types, &fn_names, &mut out)?;
+    emit_fn_forward_decls(
+        program,
+        &emitted_fns,
+        &type_info,
+        &types,
+        &fn_names,
+        &mut out,
+    )?;
     out.push_str(&closure_decls);
     out.push_str(&fn_bodies);
 
@@ -442,8 +453,156 @@ fn emit_globals_decls(
     Ok(())
 }
 
+fn collect_emitted_fns(program: &MirProgram) -> BTreeSet<MirFnId> {
+    // Contract/invariant/old-capture eval_fns are not invoked while ContractCheck and
+    // InvariantCheck lower as Nop (SP3 P3 implements contracts). Skip unreferenced
+    // contract eval_fns (and closures created exclusively inside them) so `old(...)`
+    // snapshots in contracts do not fail C11 codegen.
+    let mut contract_eval_fns = BTreeSet::new();
+    for func in &program.fns {
+        for c in func
+            .requires
+            .iter()
+            .chain(&func.ensures)
+            .chain(&func.onfails)
+        {
+            contract_eval_fns.insert(c.eval_fn);
+        }
+        for cap in &func.old_captures {
+            contract_eval_fns.insert(cap.eval_fn);
+        }
+    }
+    for sdef in program.structs.values() {
+        for c in &sdef.invariants {
+            contract_eval_fns.insert(c.eval_fn);
+        }
+    }
+
+    let mut emitted = BTreeSet::new();
+    let mut worklist = Vec::new();
+    let mut enqueue = |id: MirFnId| {
+        if emitted.insert(id) {
+            worklist.push(id);
+        }
+    };
+
+    for func in &program.fns {
+        if !func.is_closure && !contract_eval_fns.contains(&func.id) {
+            enqueue(func.id);
+        }
+    }
+    if let Some(main_id) = program.entry_main {
+        enqueue(main_id);
+    }
+    for &tid in &program.tests {
+        enqueue(tid);
+    }
+    for &cid in program.consts.values() {
+        enqueue(cid);
+    }
+    for st in &program.statics {
+        enqueue(st.init_fn);
+    }
+    for sdef in program.structs.values() {
+        if let Some(did) = sdef.discard_fn {
+            enqueue(did);
+        }
+    }
+
+    let visit_op = |op: &Operand, push: &mut dyn FnMut(MirFnId)| {
+        if let Operand::Const(MirConst::FnRef(cid)) = op {
+            push(*cid);
+        }
+    };
+
+    while let Some(fid) = worklist.pop() {
+        let Some(func) = program.get_fn(fid) else {
+            continue;
+        };
+        let mut push = |cid: MirFnId| {
+            if emitted.insert(cid) {
+                worklist.push(cid);
+            }
+        };
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                match stmt {
+                    MirStmt::Assign(_, rv) => match rv {
+                        Rvalue::Closure { fn_id, captures } => {
+                            push(*fn_id);
+                            for (_, op) in captures {
+                                visit_op(op, &mut push);
+                            }
+                        }
+                        Rvalue::Use(op)
+                        | Rvalue::Unary(_, op)
+                        | Rvalue::Len(op)
+                        | Rvalue::Discriminant(op)
+                        | Rvalue::ExtractField { base: op, .. }
+                        | Rvalue::MatchTest { scrutinee: op, .. }
+                        | Rvalue::WrapResult { value: op, .. } => visit_op(op, &mut push),
+                        Rvalue::WrapOption(Some(op)) => visit_op(op, &mut push),
+                        Rvalue::WrapOption(None)
+                        | Rvalue::PlaceRef { .. }
+                        | Rvalue::ReadStatic(_)
+                        | Rvalue::ReadConst(_)
+                        | Rvalue::ReadOld(_) => {}
+                        Rvalue::Binary(_, a, b) | Rvalue::ArrayRepeat { elem: a, count: b } => {
+                            visit_op(a, &mut push);
+                            visit_op(b, &mut push);
+                        }
+                        Rvalue::Tuple(ops) | Rvalue::Array(ops) => {
+                            for op in ops {
+                                visit_op(op, &mut push);
+                            }
+                        }
+                        Rvalue::Struct { fields, .. } => {
+                            for (_, op) in fields {
+                                visit_op(op, &mut push);
+                            }
+                        }
+                        Rvalue::Enum { fields, .. } => {
+                            for op in fields {
+                                visit_op(op, &mut push);
+                            }
+                        }
+                    },
+                    MirStmt::WriteStatic { value, .. } => visit_op(value, &mut push),
+                    MirStmt::DiscardUnique { .. }
+                    | MirStmt::PushCap { .. }
+                    | MirStmt::PopCap
+                    | MirStmt::ContractCheck { .. }
+                    | MirStmt::InvariantCheck { .. }
+                    | MirStmt::Nop => {}
+                }
+            }
+            match &bb.terminator {
+                Terminator::Return(op)
+                | Terminator::Fail(op)
+                | Terminator::Branch { cond: op, .. } => {
+                    visit_op(op, &mut push);
+                }
+                Terminator::Call { callee, args, .. } => {
+                    match callee {
+                        MirCallee::Fn(cid) => push(*cid),
+                        MirCallee::Indirect(op) => visit_op(op, &mut push),
+                        MirCallee::Builtin { .. } | MirCallee::CapOp { .. } => {}
+                    }
+                    for arg in args {
+                        visit_op(&arg.operand, &mut push);
+                    }
+                }
+                Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+            }
+        }
+    }
+
+    emitted
+}
+
 fn emit_fn_forward_decls(
     program: &MirProgram,
+    emitted_fns: &BTreeSet<MirFnId>,
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
@@ -451,6 +610,9 @@ fn emit_fn_forward_decls(
 ) -> Result<(), String> {
     out.push_str("/* Function forward declarations */\n");
     for func in &program.fns {
+        if !emitted_fns.contains(&func.id) {
+            continue;
+        }
         let sig = format_fn_signature(func, type_info, types, fn_names)?;
         let _ = writeln!(out, "FARO_MAYBE_UNUSED static {sig};");
     }
@@ -670,6 +832,7 @@ fn maybe_record_coerced_trampoline(
 
 fn collect_closure_wrappers(
     program: &MirProgram,
+    emitted_fns: &BTreeSet<MirFnId>,
     type_info: &ProgramTypeInfo,
     types: &mut CTypeRegistry,
 ) -> ClosureWrapperPlan {
@@ -679,6 +842,9 @@ fn collect_closure_wrappers(
         next_coerce_idx: 0,
     };
     for func in &program.fns {
+        if !emitted_fns.contains(&func.id) {
+            continue;
+        }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 match stmt {
@@ -1775,7 +1941,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     }
 
     /// Emits index bounds checks into `out` (binding each `Projection::Index` to a temp `size_t`
-    /// variable) and returns the C expression for `place` alongside its resolved `Ty`.
+    /// variable) and returns the read-only C expression for `place` alongside its resolved `Ty`.
     pub(crate) fn lower_place_expr_cur(
         &mut self,
         place: &Place,
@@ -1785,10 +1951,24 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     ) -> Result<(String, Ty), String> {
         let expr = self.local_lvalue_cur(place.local);
         let ty = self.local_ty_cur(place.local)?;
-        self.lower_place_projections(expr, ty, &place.projections, span, out, indent)
+        self.lower_place_projections(expr, ty, &place.projections, false, span, out, indent)
     }
 
-    fn lower_place_expr_normal(
+    /// Emits index bounds checks (and CoW `faro_vec_get_mut` for `Vec`/`Bytes` indexing)
+    /// and returns an assignable C11 lvalue expression for `place` alongside its resolved `Ty`.
+    pub(crate) fn lower_place_expr_cur_mut(
+        &mut self,
+        place: &Place,
+        span: &Span,
+        out: &mut String,
+        indent: &str,
+    ) -> Result<(String, Ty), String> {
+        let expr = self.local_lvalue_cur(place.local);
+        let ty = self.local_ty_cur(place.local)?;
+        self.lower_place_projections(expr, ty, &place.projections, true, span, out, indent)
+    }
+
+    fn lower_place_expr_normal_mut(
         &mut self,
         place: &Place,
         span: &Span,
@@ -1797,14 +1977,16 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     ) -> Result<(String, Ty), String> {
         let expr = self.local_lvalue(place.local);
         let ty = self.local_ty(place.local)?.clone();
-        self.lower_place_projections(expr, ty, &place.projections, span, out, indent)
+        self.lower_place_projections(expr, ty, &place.projections, true, span, out, indent)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_place_projections(
         &mut self,
         mut expr: String,
         mut ty: Ty,
         projections: &[Projection],
+        is_mut: bool,
         span: &Span,
         out: &mut String,
         indent: &str,
@@ -1899,15 +2081,33 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                                 .cloned()
                                 .ok_or_else(|| "Vec missing element type".to_string())?;
                             let c_elem = c_ty_str(self.types, &elem)?;
-                            expr = format!(
-                                "(*(const {c_elem} *)faro_vec_get({expr}, {idx_var}, {file_lit}, {offset}u))"
-                            );
+                            if is_mut {
+                                let ptr_var = self.next_tmp("vec_mut");
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}{c_elem} *{ptr_var} = ({c_elem} *)faro_vec_get_mut(&({expr}), {idx_var}, {file_lit}, {offset}u);"
+                                );
+                                expr = format!("(*{ptr_var})");
+                            } else {
+                                expr = format!(
+                                    "(*(const {c_elem} *)faro_vec_get({expr}, {idx_var}, {file_lit}, {offset}u))"
+                                );
+                            }
                             ty = elem;
                         }
                         Ty::Named { name, .. } if name == "Bytes" => {
-                            expr = format!(
-                                "(*(const uint8_t *)faro_vec_get({expr}, {idx_var}, {file_lit}, {offset}u))"
-                            );
+                            if is_mut {
+                                let ptr_var = self.next_tmp("bytes_mut");
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}uint8_t *{ptr_var} = (uint8_t *)faro_vec_get_mut(&({expr}), {idx_var}, {file_lit}, {offset}u);"
+                                );
+                                expr = format!("(*{ptr_var})");
+                            } else {
+                                expr = format!(
+                                    "(*(const uint8_t *)faro_vec_get({expr}, {idx_var}, {file_lit}, {offset}u))"
+                                );
+                            }
                             ty = Ty::Prim(PrimTy::U8);
                         }
                         Ty::Named { name, args }
@@ -2756,7 +2956,7 @@ fn emit_stmt(
     let span = &ctx.func.span.clone();
     match stmt {
         MirStmt::Assign(dst, rvalue) => {
-            let (dst_expr, dst_ty) = ctx.lower_place_expr_normal(dst, span, out, "    ")?;
+            let (dst_expr, dst_ty) = ctx.lower_place_expr_normal_mut(dst, span, out, "    ")?;
 
             // Save any DropOld / DropOldPlace values before executing the assignment.
             let mut saved_olds: Vec<(String, Ty)> = Vec::new();
@@ -3270,8 +3470,12 @@ fn lower_rvalue_expr(
                 ))
             }
         }
-        Rvalue::PlaceRef { place, is_mut: _ } => {
-            let (p_expr, _) = ctx.lower_place_expr_cur(place, span, out, "    ")?;
+        Rvalue::PlaceRef { place, is_mut } => {
+            let (p_expr, _) = if *is_mut {
+                ctx.lower_place_expr_cur_mut(place, span, out, "    ")?
+            } else {
+                ctx.lower_place_expr_cur(place, span, out, "    ")?
+            };
             Ok(format!("(&({p_expr}))"))
         }
         Rvalue::ReadStatic(name) => {
@@ -3734,7 +3938,7 @@ fn lower_call_args_for_modes(
             None => (false, None),
         };
         if let Some(inout_place) = &arg.inout_place {
-            let (p_expr, _) = ctx.lower_place_expr_cur(inout_place, call_span, out, "    ")?;
+            let (p_expr, _) = ctx.lower_place_expr_cur_mut(inout_place, call_span, out, "    ")?;
             c_args.push(format!("(&({p_expr}))"));
         } else if expected_inout {
             let arg_expr =
@@ -3928,7 +4132,8 @@ fn emit_terminator(
             }
 
             // 2. Evaluate dst place (normal/Ok side) and save DropOld / DropOldPlace before the call.
-            let (dst_expr, dst_ty) = ctx.lower_place_expr_normal(dst, call_span, out, "    ")?;
+            let (dst_expr, dst_ty) =
+                ctx.lower_place_expr_normal_mut(dst, call_span, out, "    ")?;
             let mut saved_olds: Vec<(String, Ty)> = Vec::new();
             if let Some(ops) = block_plan.map(|p| &p.before_term) {
                 for op in ops {

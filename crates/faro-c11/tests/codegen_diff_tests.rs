@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4901,4 +4901,260 @@ pub fn test_nested_vec_i64_and_string_same_program() uses [Alloc] {
         c_src.contains("faro_eq_vec_Vec_li64_g") && c_src.contains("faro_eq_vec_Vec_lstr_g"),
         "expected distinct structural equality helpers for Vec<Vec<i64>> vs Vec<Vec<str>>:\n{c_src}"
     );
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn assert_workspace_differential_tests_pass(
+    label: &str,
+    files: &[SourceFile],
+    min_passed: usize,
+) -> String {
+    let checked = check_workspace_detailed(files);
+    assert!(
+        checked.diagnostics.is_empty(),
+        "faro_check diagnostics for {label}: {:#?}",
+        checked.diagnostics
+    );
+    let mir = lower_workspace(&checked)
+        .unwrap_or_else(|err| panic!("lower_workspace failed for {label}: {err}"));
+
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.ok && report.passed >= min_passed && report.failed == 0,
+        "faro-mir @test suite failed for {label} (expected >= {min_passed} passed, 0 failed): {report:#?}"
+    );
+
+    let opts = CodegenOptions {
+        emit_main: false,
+        emit_tests: true,
+        check_leaks: true,
+    };
+    let (c_src, out) = compile_and_run_c11_pedantic(label, &mir, &opts);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "native C11 binary failed for {label} (status {:?}):\nstdout: {}\nstderr: {}\n\nGenerated C:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+    c_src
+}
+
+#[test]
+fn diff_vec_index_mut_cow_and_rc() {
+    let src = r#"
+pub struct Boxed {
+    pub tag: String,
+    pub val: i64,
+}
+
+fn dyn_str(prefix: str, n: i64) -> String {
+    return String.concat([prefix, "-", n.to_string().as_str()])
+}
+
+@test
+pub fn test_vec_index_assign_rc_and_cow() uses [Alloc] {
+    let mut v: Vec<String> = Vec.new()
+    v.push(dyn_str("a", 1))
+    v.push(dyn_str("b", 2))
+    let v_shared: Vec<String> = v.copy()
+
+    v[0] = dyn_str("updated", 9)
+    assert(v[0] == "updated-9")
+    assert(v[1] == "b-2")
+    assert(v_shared[0] == "a-1")
+    assert(v_shared[1] == "b-2")
+
+    let mut boxes: Vec<Boxed> = Vec.new()
+    boxes.push(Boxed(tag: dyn_str("t", 1), val: 10))
+    boxes[0].tag = dyn_str("t", 2)
+    boxes[0].val = 20
+    assert(boxes[0].tag == "t-2")
+    assert(boxes[0].val == 20)
+}
+"#;
+    let mir = lower_faro_src("vec_index_mut_cow_rc", src);
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.ok && report.passed == 1 && report.failed == 0,
+        "faro-mir failed: {report:#?}"
+    );
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "vec_index_mut_cow_rc",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "vec_index_mut_cow_rc failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+}
+
+#[test]
+fn diff_corpus_spec_examples_view_lexer_and_verify_find() {
+    let root = repo_root();
+
+    let lexer_path = "spec/examples/valid/02_view_lexer.faro";
+    let lexer_src = fs::read_to_string(root.join(lexer_path))
+        .unwrap_or_else(|e| panic!("failed reading {lexer_path}: {e}"));
+    let lexer_test_src = r#"
+@test
+fn test_view_lexer_tokens_and_eof() {
+    let mut lx = Lexer.new("  hello   world  faro ")
+    match lx.next() {
+        Some(w) => assert(w.text.eq("hello")),
+        None => assert(false),
+    }
+    match lx.next() {
+        Some(w) => assert(w.text.eq("world")),
+        None => assert(false),
+    }
+    match lx.next() {
+        Some(w) => assert(w.text.eq("faro")),
+        None => assert(false),
+    }
+    assert(lx.next() == None)
+    assert(lx.next() == None)
+
+    let mut empty_lx = Lexer.new("")
+    assert(empty_lx.next() == None)
+
+    let mut ws_lx = Lexer.new("    ")
+    assert(ws_lx.next() == None)
+
+    let mut single_lx = Lexer.new("token")
+    match single_lx.next() {
+        Some(w) => assert(w.text.eq("token")),
+        None => assert(false),
+    }
+    assert(single_lx.next() == None)
+}
+"#;
+    assert_workspace_differential_tests_pass(
+        "spec_02_view_lexer",
+        &[
+            SourceFile {
+                name: lexer_path.to_string(),
+                content: lexer_src,
+            },
+            SourceFile {
+                name: "02_view_lexer_test.faro".to_string(),
+                content: lexer_test_src.to_string(),
+            },
+        ],
+        1,
+    );
+
+    let find_path = "spec/examples/valid/09_verify_find.faro";
+    let find_src = fs::read_to_string(root.join(find_path))
+        .unwrap_or_else(|e| panic!("failed reading {find_path}: {e}"));
+    let find_test_src = r#"
+@test
+fn test_verify_find_found_missing_and_empty() {
+    let empty: Vec<u32> = Vec.new()
+    assert(find(empty.as_slice(), 0) == None)
+    assert(find(empty.as_slice(), 42) == None)
+
+    let mut single: Vec<u32> = Vec.new()
+    single.push(42)
+    assert(find(single.as_slice(), 42) == Some(0))
+    assert(find(single.as_slice(), 7) == None)
+
+    let mut xs: Vec<u32> = Vec.new()
+    xs.push(10)
+    xs.push(20)
+    xs.push(30)
+    xs.push(20)
+    xs.push(40)
+    let s = xs.as_slice()
+    assert(find(s, 10) == Some(0))
+    assert(find(s, 20) == Some(1))
+    assert(find(s, 30) == Some(2))
+    assert(find(s, 40) == Some(4))
+    assert(find(s, 99) == None)
+}
+"#;
+    assert_workspace_differential_tests_pass(
+        "spec_09_verify_find",
+        &[
+            SourceFile {
+                name: find_path.to_string(),
+                content: find_src,
+            },
+            SourceFile {
+                name: "09_verify_find_test.faro".to_string(),
+                content: find_test_src.to_string(),
+            },
+        ],
+        1,
+    );
+}
+
+#[test]
+fn diff_corpus_phase0b_all_eight_algorithms() {
+    let root = repo_root();
+    let ref_dir = root.join("bench/phase0b/references/faro");
+    let mut algo_ids: Vec<String> = fs::read_dir(&ref_dir)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", ref_dir.display()))
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("a0") && name.ends_with(".faro") {
+                Some(name.trim_end_matches(".faro").to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    algo_ids.sort();
+    assert_eq!(
+        algo_ids.len(),
+        8,
+        "expected 8 Phase 0b algorithm references in {}, found {:?}",
+        ref_dir.display(),
+        algo_ids
+    );
+
+    for id in &algo_ids {
+        let ref_rel = format!("bench/phase0b/references/faro/{id}.faro");
+        let test_rel = format!("bench/phase0b/tests/{id}_test.faro");
+        let ref_src = fs::read_to_string(root.join(&ref_rel))
+            .unwrap_or_else(|e| panic!("failed reading {ref_rel}: {e}"));
+        let test_src = fs::read_to_string(root.join(&test_rel))
+            .unwrap_or_else(|e| panic!("failed reading {test_rel}: {e}"));
+
+        assert_workspace_differential_tests_pass(
+            id,
+            &[
+                SourceFile {
+                    name: ref_rel,
+                    content: ref_src,
+                },
+                SourceFile {
+                    name: test_rel,
+                    content: test_src,
+                },
+            ],
+            2,
+        );
+    }
 }

@@ -611,7 +611,7 @@ fn lower_inout_ptr_arg(
     out: &mut String,
 ) -> Result<(String, Ty), String> {
     if let Some(inout_place) = &arg.inout_place {
-        let (p_expr, p_ty) = ctx.lower_place_expr_cur(inout_place, span, out, "    ")?;
+        let (p_expr, p_ty) = ctx.lower_place_expr_cur_mut(inout_place, span, out, "    ")?;
         Ok((format!("(&({p_expr}))"), p_ty))
     } else {
         let arg_ty = normalize_ty(&ctx.resolve_operand_ty_cur(&arg.operand)?);
