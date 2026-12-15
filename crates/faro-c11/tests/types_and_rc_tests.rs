@@ -404,14 +404,31 @@ fn pure_non_alloc_examples_have_zero_rc_ops() {
     assert_eq!(find_plans.len(), find_mir.fns.len());
     for func in &find_mir.fns {
         let plan = &find_plans[&func.id];
-        // Any non-closure function (like the lowered closure body itself) has 0 managed locals;
-        // `find` / ensure helpers only create single-use `FaroClosure` temps passed to `forall`,
-        // which transfer ownership with 0 Dups and 0 Drops.
+        // No function in `09_verify_find.faro` emits any `Dup` (pure Copy code + single-use
+        // `forall` predicate closures, which are borrowed by `forall` and dropped on edge).
+        let dup_count: usize = plan
+            .blocks
+            .values()
+            .map(|b| {
+                b.before_stmt
+                    .values()
+                    .flatten()
+                    .chain(b.after_stmt.values().flatten())
+                    .chain(b.before_term.iter())
+                    .filter(|op| matches!(op, RcOp::Dup(_)))
+                    .count()
+                    + usize::from(b.dup_return_value)
+            })
+            .sum();
         assert_eq!(
-            plan.total_rc_ops, 0,
-            "09_verify_find fn `{}` expected 0 RC ops, got {plan:#?}\nMIR:\n{func}",
+            dup_count, 0,
+            "09_verify_find fn `{}` expected 0 Dups, got {plan:#?}",
             func.name
         );
+        // Any non-closure function without `forall` predicate temps has 0 RC ops.
+        if plan.managed_locals.is_empty() {
+            assert_eq!(plan.total_rc_ops, 0);
+        }
     }
 }
 
@@ -441,6 +458,21 @@ pub fn vec_single_use(flag: bool) -> Vec<i64> uses [Alloc] {
         return v
     }
     return Vec.new()
+}
+
+pub fn borrow_len(s: String) -> usize {
+    return s.len()
+}
+
+pub fn borrow_twice_caller() -> usize uses [Alloc] {
+    let s: String = "hello"
+    let a = borrow_len(s)
+    let b = borrow_len(s)
+    return a + b
+}
+
+pub fn clone_from_borrow(b: String) -> String uses [Alloc] {
+    return b
 }
 "#;
 
@@ -556,5 +588,76 @@ pub fn vec_single_use(flag: bool) -> Vec<i64> uses [Alloc] {
     assert!(
         vec_has_edge_drop,
         "vec_single_use should edge-drop `v` on the else branch, got: {vec_plan:#?}\nMIR:\n{vec_fn}"
+    );
+
+    // 5. borrow_twice_caller: `borrow_len` borrows `s`, so 0 Dups on `s` and 1 Drop when `s` dies.
+    let bt_id = mir.pub_fn_by_name["borrow_twice_caller"];
+    let bt_fn = &mir.fns[bt_id.0];
+    let bt_plan = &plans[&bt_id];
+    let bt_s = bt_fn
+        .locals
+        .iter()
+        .find(|l| l.name.as_deref() == Some("s"))
+        .expect("s local")
+        .id;
+    let bt_dups: usize = bt_plan
+        .blocks
+        .values()
+        .map(|b| {
+            b.before_stmt
+                .values()
+                .flatten()
+                .chain(b.after_stmt.values().flatten())
+                .chain(b.before_term.iter())
+                .filter(|op| **op == RcOp::Dup(bt_s))
+                .count()
+        })
+        .sum();
+    assert_eq!(bt_dups, 0, "borrow calls must not Dup `s`: {bt_plan:#?}");
+    let bt_drops: usize = bt_plan
+        .blocks
+        .values()
+        .map(|b| {
+            b.before_stmt
+                .values()
+                .flatten()
+                .chain(b.after_stmt.values().flatten())
+                .chain(b.before_term.iter())
+                .filter(|op| **op == RcOp::Drop(bt_s))
+                .count()
+                + b.edge_drops
+                    .values()
+                    .flatten()
+                    .filter(|l| **l == bt_s)
+                    .count()
+                + b.after_term_drops.iter().filter(|l| **l == bt_s).count()
+        })
+        .sum();
+    assert_eq!(
+        bt_drops, 1,
+        "caller must drop `s` once after last borrow call: {bt_plan:#?}\nMIR:\n{bt_fn}"
+    );
+
+    // 6. clone_from_borrow: `borrow b` returned -> emits Dup(b) and 0 Drops of `b`.
+    let cfb_id = mir.pub_fn_by_name["clone_from_borrow"];
+    let cfb_fn = &mir.fns[cfb_id.0];
+    let cfb_plan = &plans[&cfb_id];
+    let cfb_b = cfb_fn.params[0].local;
+    assert!(!cfb_plan.managed_locals.contains(&cfb_b));
+    let cfb_dup_b: usize = cfb_plan
+        .blocks
+        .values()
+        .map(|b| {
+            b.before_stmt
+                .values()
+                .flatten()
+                .chain(b.before_term.iter())
+                .filter(|op| **op == RcOp::Dup(cfb_b))
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        cfb_dup_b, 1,
+        "returning a borrow param must Dup it once: {cfb_plan:#?}\nMIR:\n{cfb_fn}"
     );
 }
