@@ -474,6 +474,26 @@ pub fn borrow_twice_caller() -> usize uses [Alloc] {
 pub fn clone_from_borrow(b: String) -> String uses [Alloc] {
     return b
 }
+
+pub struct MsgBox {
+    pub label: String,
+}
+
+pub fn take_str_helper(take s: String) -> usize uses [Alloc] {
+    return s.len()
+}
+
+pub fn take_field_from_take(take p: MsgBox) -> usize uses [Alloc] {
+    return take_str_helper(p.label)
+}
+
+pub fn take_field_from_borrow(p: MsgBox) -> usize uses [Alloc] {
+    return take_str_helper(p.label)
+}
+
+pub fn pair_from_field(take p: MsgBox) -> (String, String) uses [Alloc] {
+    return (p.label, "ok")
+}
 "#;
 
     let mir = lower_faro("rc_real.faro", src);
@@ -660,4 +680,57 @@ pub fn clone_from_borrow(b: String) -> String uses [Alloc] {
         cfb_dup_b, 1,
         "returning a borrow param must Dup it once: {cfb_plan:#?}\nMIR:\n{cfb_fn}"
     );
+
+    // 7. Projected RC places lowered from Faro: `take_field_from_take`, `take_field_from_borrow`,
+    // and `pair_from_field` all emit `DupPlace(p.label)`; only `take` drops `p`.
+    for (fn_name, expect_drop_p) in [
+        ("take_field_from_take", true),
+        ("take_field_from_borrow", false),
+        ("pair_from_field", true),
+    ] {
+        let fid = mir.pub_fn_by_name[fn_name];
+        let ffn = &mir.fns[fid.0];
+        let fplan = &plans[&fid];
+        let p_id = ffn.params[0].local;
+        let dup_place_count: usize = fplan
+            .blocks
+            .values()
+            .map(|b| {
+                b.before_stmt
+                    .values()
+                    .flatten()
+                    .chain(b.before_term.iter())
+                    .filter(|op| matches!(op, RcOp::DupPlace(pl) if pl.local == p_id && !pl.projections.is_empty()))
+                    .count()
+            })
+            .sum();
+        assert_eq!(
+            dup_place_count, 1,
+            "{fn_name} should emit exactly 1 DupPlace(p.label): {fplan:#?}\nMIR:\n{ffn}"
+        );
+        let drops_p: usize = fplan
+            .blocks
+            .values()
+            .map(|b| {
+                b.before_stmt
+                    .values()
+                    .flatten()
+                    .chain(b.after_stmt.values().flatten())
+                    .chain(b.before_term.iter())
+                    .filter(|op| **op == RcOp::Drop(p_id))
+                    .count()
+                    + b.edge_drops
+                        .values()
+                        .flatten()
+                        .filter(|l| **l == p_id)
+                        .count()
+                    + b.after_term_drops.iter().filter(|l| **l == p_id).count()
+            })
+            .sum();
+        assert_eq!(
+            drops_p,
+            usize::from(expect_drop_p),
+            "{fn_name} drop count mismatch for `p`: {fplan:#?}\nMIR:\n{ffn}"
+        );
+    }
 }

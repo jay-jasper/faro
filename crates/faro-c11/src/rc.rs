@@ -10,10 +10,13 @@ use faro_types::ty::{PrimTy, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Single Perceus reference-counting or FBIP reuse operation emitted in a [`BlockRcPlan`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RcOp {
     /// Increment / duplicate an owned reference to `LocalId` before a non-last-use read.
     Dup(LocalId),
+    /// Increment / duplicate an owned reference to a projected [`Place`] read in a consuming
+    /// position (where the base local is only borrowed and retains its own reference).
+    DupPlace(Place),
     /// Decrement / drop an owned reference to `LocalId`.
     Drop(LocalId),
     /// Save the pre-evaluation value of `LocalId` before evaluating an overwriting RHS or
@@ -24,7 +27,7 @@ pub enum RcOp {
 }
 
 /// Per-basic-block Perceus RC and edge-drop schedule.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlockRcPlan {
     pub before_stmt: BTreeMap<usize, Vec<RcOp>>,
     pub after_stmt: BTreeMap<usize, Vec<RcOp>>,
@@ -39,7 +42,7 @@ pub struct BlockRcPlan {
 }
 
 /// Perceus RC and FBIP reuse plan for a single [`MirFn`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FnRcPlan {
     pub fn_id: MirFnId,
     pub managed_locals: BTreeSet<LocalId>,
@@ -63,9 +66,10 @@ struct ReadAccess {
 struct Effects {
     def: Option<LocalId>,
     reads: Vec<ReadAccess>,
-    /// `Some((dst, is_ctor))` when an `Assign` stores an RC-managed value read from a
-    /// projected `Place` or `Rvalue::ExtractField` (so `dst` must be duped in `after_stmt`
-    /// before dropping dead borrows).
+    /// Projected RC places read in consuming positions (require `RcOp::DupPlace` before eval).
+    dup_places: Vec<Place>,
+    /// `true` when an `Assign` stores an RC-managed value via `Rvalue::ExtractField`
+    /// (so `dst` must be duped in `after_stmt` before dropping dead aggregate bases).
     extracts_into_rc_dst: bool,
     is_ctor: bool,
 }
@@ -117,7 +121,12 @@ pub fn analyze_fn_rc(program: &MirProgram, func: &MirFn, types: &CTypeRegistry) 
         .copied()
         .collect();
 
-    if rc_locals.is_empty() {
+    let has_proj_rc = func.locals.iter().any(|l| {
+        let mut seen = BTreeSet::new();
+        may_contain_rc_via_proj(program, &l.ty, types, &mut seen)
+    });
+
+    if rc_locals.is_empty() && !has_proj_rc {
         return FnRcPlan {
             fn_id: func.id,
             managed_locals,
@@ -144,14 +153,14 @@ pub fn analyze_fn_rc(program: &MirProgram, func: &MirFn, types: &CTypeRegistry) 
         .map(|bb| {
             bb.stmts
                 .iter()
-                .map(|s| collect_stmt_effects(func, s, &rc_locals, types))
+                .map(|s| collect_stmt_effects(program, func, s, &rc_locals, types))
                 .collect()
         })
         .collect();
     let block_term_effects: Vec<Effects> = func
         .blocks
         .iter()
-        .map(|bb| collect_term_effects(program, func, &bb.terminator, &rc_locals))
+        .map(|bb| collect_term_effects(program, func, &bb.terminator, &rc_locals, types))
         .collect();
     let block_succs: Vec<Vec<BlockId>> = func
         .blocks
@@ -354,6 +363,9 @@ pub fn analyze_fn_rc(program: &MirProgram, func: &MirFn, types: &CTypeRegistry) 
             for &dup_local in outcome.dups_rev.iter().rev() {
                 before.push(RcOp::Dup(dup_local));
             }
+            for dup_place in &eff.dup_places {
+                before.push(RcOp::DupPlace(dup_place.clone()));
+            }
 
             let mut drop_old_dst: Option<LocalId> = None;
             if let Some(dst) = eff.def {
@@ -454,6 +466,9 @@ pub fn analyze_fn_rc(program: &MirProgram, func: &MirFn, types: &CTypeRegistry) 
         for &dup_local in term_outcome.dups_rev.iter().rev() {
             plan.before_term.push(RcOp::Dup(dup_local));
         }
+        for dup_place in &term_eff.dup_places {
+            plan.before_term.push(RcOp::DupPlace(dup_place.clone()));
+        }
 
         let mut init_after_term_reads = init.clone();
         for l in &term_outcome.consumed_last_use {
@@ -484,11 +499,7 @@ pub fn analyze_fn_rc(program: &MirProgram, func: &MirFn, types: &CTypeRegistry) 
             }
         }
 
-        if let Terminator::Return(op) | Terminator::Fail(op) = &bb.terminator {
-            if is_projected_rc_operand(program, func, op, types) {
-                plan.dup_return_value = true;
-                total_rc_ops += 1;
-            }
+        if let Terminator::Return(_) | Terminator::Fail(_) = &bb.terminator {
             if reachable[bb_idx] {
                 let mut after_drops: BTreeSet<LocalId> = BTreeSet::new();
                 for &l in &term_outcome.dead_borrows {
@@ -651,51 +662,55 @@ fn unique_successors(term: &Terminator) -> Vec<BlockId> {
 }
 
 fn collect_stmt_effects(
+    program: &MirProgram,
     func: &MirFn,
     stmt: &MirStmt,
     rc_locals: &BTreeSet<LocalId>,
     types: &CTypeRegistry,
 ) -> Effects {
     let mut eff = Effects::default();
+    let mut ctx = CollectCtx {
+        program,
+        func,
+        rc_locals,
+        types,
+        reads: &mut eff.reads,
+        dup_places: &mut eff.dup_places,
+    };
     match stmt {
         MirStmt::Assign(place, rvalue) => {
-            collect_rvalue_reads(rvalue, rc_locals, &mut eff.reads);
+            collect_rvalue_reads(rvalue, &mut ctx);
             eff.is_ctor = matches!(rvalue, Rvalue::Struct { .. } | Rvalue::Enum { .. });
             if place.projections.is_empty() {
                 if rc_locals.contains(&place.local) {
                     eff.def = Some(place.local);
                     if types.rc_kind(&func.locals[place.local.0].ty) != RcKind::Copy {
-                        eff.extracts_into_rc_dst = matches!(rvalue, Rvalue::ExtractField { .. })
-                            || matches!(
-                                rvalue,
-                                Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
-                                    if !p.projections.is_empty()
-                            );
+                        eff.extracts_into_rc_dst = matches!(rvalue, Rvalue::ExtractField { .. });
                     }
                 }
             } else {
-                collect_place_borrow_reads(place, rc_locals, &mut eff.reads);
+                collect_place_borrow_reads(place, &mut ctx);
             }
         }
         MirStmt::WriteStatic { value, .. } => {
-            collect_operand_reads(value, true, rc_locals, &mut eff.reads);
+            collect_operand_reads(value, true, &mut ctx);
         }
         MirStmt::PushCap {
             value, inout_place, ..
         } => {
             if let Some(p) = inout_place {
-                collect_place_borrow_reads(p, rc_locals, &mut eff.reads);
-                collect_operand_reads(value, false, rc_locals, &mut eff.reads);
+                collect_place_borrow_reads(p, &mut ctx);
+                collect_operand_reads(value, false, &mut ctx);
             } else {
-                collect_operand_reads(value, true, rc_locals, &mut eff.reads);
+                collect_operand_reads(value, true, &mut ctx);
             }
         }
         MirStmt::PopCap | MirStmt::Nop => {}
         MirStmt::ContractCheck { cond, .. } => {
-            collect_operand_reads(cond, false, rc_locals, &mut eff.reads);
+            collect_operand_reads(cond, false, &mut ctx);
         }
         MirStmt::InvariantCheck { value, .. } => {
-            collect_operand_reads(value, false, rc_locals, &mut eff.reads);
+            collect_operand_reads(value, false, &mut ctx);
         }
         MirStmt::DiscardUnique { local, .. } => {
             if rc_locals.contains(local) {
@@ -714,31 +729,56 @@ fn collect_term_effects(
     func: &MirFn,
     term: &Terminator,
     rc_locals: &BTreeSet<LocalId>,
+    types: &CTypeRegistry,
 ) -> Effects {
     let mut eff = Effects::default();
     match term {
         Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
         Terminator::Branch { cond, .. } => {
-            collect_operand_reads(cond, false, rc_locals, &mut eff.reads);
+            let mut ctx = CollectCtx {
+                program,
+                func,
+                rc_locals,
+                types,
+                reads: &mut eff.reads,
+                dup_places: &mut eff.dup_places,
+            };
+            collect_operand_reads(cond, false, &mut ctx);
         }
         Terminator::Return(op) | Terminator::Fail(op) => {
-            collect_operand_reads(op, true, rc_locals, &mut eff.reads);
+            let mut ctx = CollectCtx {
+                program,
+                func,
+                rc_locals,
+                types,
+                reads: &mut eff.reads,
+                dup_places: &mut eff.dup_places,
+            };
+            collect_operand_reads(op, true, &mut ctx);
         }
         Terminator::Call {
             callee, args, dst, ..
         } => {
-            if let MirCallee::Indirect(op) = callee {
-                collect_operand_reads(op, false, rc_locals, &mut eff.reads);
-            }
             let arg_modes = resolve_call_arg_modes(program, func, callee, args.len());
+            let mut ctx = CollectCtx {
+                program,
+                func,
+                rc_locals,
+                types,
+                reads: &mut eff.reads,
+                dup_places: &mut eff.dup_places,
+            };
+            if let MirCallee::Indirect(op) = callee {
+                collect_operand_reads(op, false, &mut ctx);
+            }
             for (idx, arg) in args.iter().enumerate() {
                 if let Some(p) = &arg.inout_place {
-                    collect_place_borrow_reads(p, rc_locals, &mut eff.reads);
-                    collect_operand_reads(&arg.operand, false, rc_locals, &mut eff.reads);
+                    collect_place_borrow_reads(p, &mut ctx);
+                    collect_operand_reads(&arg.operand, false, &mut ctx);
                 } else {
                     let consuming =
                         arg_modes.get(idx).copied().unwrap_or(ParamMode::Borrow) == ParamMode::Take;
-                    collect_operand_reads(&arg.operand, consuming, rc_locals, &mut eff.reads);
+                    collect_operand_reads(&arg.operand, consuming, &mut ctx);
                 }
             }
             if dst.projections.is_empty() {
@@ -746,11 +786,20 @@ fn collect_term_effects(
                     eff.def = Some(dst.local);
                 }
             } else {
-                collect_place_borrow_reads(dst, rc_locals, &mut eff.reads);
+                collect_place_borrow_reads(dst, &mut ctx);
             }
         }
     }
     eff
+}
+
+struct CollectCtx<'a> {
+    program: &'a MirProgram,
+    func: &'a MirFn,
+    rc_locals: &'a BTreeSet<LocalId>,
+    types: &'a CTypeRegistry,
+    reads: &'a mut Vec<ReadAccess>,
+    dup_places: &'a mut Vec<Place>,
 }
 
 fn resolve_call_arg_modes(
@@ -823,12 +872,12 @@ fn builtin_arg_mode(target: &str, method: &str, arg_idx: usize) -> ParamMode {
 
 fn operand_ty(program: &MirProgram, func: &MirFn, op: &Operand) -> Option<Ty> {
     match op {
-        Operand::Copy(place) | Operand::Move(place) => place_ty(program, func, place),
+        Operand::Copy(place) | Operand::Move(place) => resolve_place_ty(program, func, place),
         Operand::Const(_) => None,
     }
 }
 
-fn place_ty(program: &MirProgram, func: &MirFn, place: &Place) -> Option<Ty> {
+fn resolve_place_ty(program: &MirProgram, func: &MirFn, place: &Place) -> Option<Ty> {
     let mut ty = func.locals.get(place.local.0)?.ty.clone();
     for proj in &place.projections {
         ty = match proj {
@@ -875,63 +924,90 @@ fn place_ty(program: &MirProgram, func: &MirFn, place: &Place) -> Option<Ty> {
     Some(ty)
 }
 
-fn is_projected_rc_operand(
+fn may_contain_rc_via_proj(
     program: &MirProgram,
-    func: &MirFn,
-    op: &Operand,
+    ty: &Ty,
     types: &CTypeRegistry,
+    seen: &mut BTreeSet<String>,
 ) -> bool {
-    let (Operand::Copy(place) | Operand::Move(place)) = op else {
-        return false;
-    };
-    if place.projections.is_empty() {
-        return false;
+    if types.rc_kind(ty) != RcKind::Copy {
+        return true;
     }
-    place_ty(program, func, place).is_some_and(|ty| types.rc_kind(&ty) != RcKind::Copy)
+    match ty {
+        Ty::Array(elem, _) | Ty::Range(elem) => may_contain_rc_via_proj(program, elem, types, seen),
+        Ty::Tuple(elems) => elems
+            .iter()
+            .any(|e| may_contain_rc_via_proj(program, e, types, seen)),
+        Ty::Named { name, args } => {
+            if args
+                .iter()
+                .any(|a| may_contain_rc_via_proj(program, a, types, seen))
+            {
+                return true;
+            }
+            if !seen.insert(name.clone()) {
+                return false;
+            }
+            if let Some(sdef) = program.structs.get(name) {
+                return sdef
+                    .fields
+                    .iter()
+                    .any(|(_, fty)| may_contain_rc_via_proj(program, fty, types, seen));
+            }
+            if let Some(payloads) = program.enum_payloads.get(name) {
+                return payloads.values().any(|tys| {
+                    tys.iter()
+                        .any(|pty| may_contain_rc_via_proj(program, pty, types, seen))
+                });
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
-fn collect_rvalue_reads(rv: &Rvalue, rc_locals: &BTreeSet<LocalId>, out: &mut Vec<ReadAccess>) {
+fn collect_rvalue_reads(rv: &Rvalue, ctx: &mut CollectCtx<'_>) {
     match rv {
-        Rvalue::Use(op) => collect_operand_reads(op, true, rc_locals, out),
-        Rvalue::Unary(_, op) => collect_operand_reads(op, false, rc_locals, out),
+        Rvalue::Use(op) => collect_operand_reads(op, true, ctx),
+        Rvalue::Unary(_, op) => collect_operand_reads(op, false, ctx),
         Rvalue::Binary(op, lhs, rhs) => {
             let consuming = matches!(op, BinaryOp::Range);
-            collect_operand_reads(lhs, consuming, rc_locals, out);
-            collect_operand_reads(rhs, consuming, rc_locals, out);
+            collect_operand_reads(lhs, consuming, ctx);
+            collect_operand_reads(rhs, consuming, ctx);
         }
         Rvalue::Tuple(ops) | Rvalue::Array(ops) => {
             for op in ops {
-                collect_operand_reads(op, true, rc_locals, out);
+                collect_operand_reads(op, true, ctx);
             }
         }
         Rvalue::ArrayRepeat { elem, count } => {
-            collect_operand_reads(elem, true, rc_locals, out);
-            collect_operand_reads(count, false, rc_locals, out);
+            collect_operand_reads(elem, true, ctx);
+            collect_operand_reads(count, false, ctx);
         }
         Rvalue::Struct { fields, .. } => {
             for (_, op) in fields {
-                collect_operand_reads(op, true, rc_locals, out);
+                collect_operand_reads(op, true, ctx);
             }
         }
         Rvalue::Enum { fields, .. } => {
             for op in fields {
-                collect_operand_reads(op, true, rc_locals, out);
+                collect_operand_reads(op, true, ctx);
             }
         }
         Rvalue::WrapOption(Some(op)) | Rvalue::WrapResult { value: op, .. } => {
-            collect_operand_reads(op, true, rc_locals, out);
+            collect_operand_reads(op, true, ctx);
         }
         Rvalue::Closure { captures, .. } => {
             for (_, op) in captures {
-                collect_operand_reads(op, true, rc_locals, out);
+                collect_operand_reads(op, true, ctx);
             }
         }
-        Rvalue::PlaceRef { place, .. } => collect_place_borrow_reads(place, rc_locals, out),
+        Rvalue::PlaceRef { place, .. } => collect_place_borrow_reads(place, ctx),
         Rvalue::Len(op)
         | Rvalue::Discriminant(op)
         | Rvalue::ExtractField { base: op, .. }
         | Rvalue::MatchTest { scrutinee: op, .. } => {
-            collect_operand_reads(op, false, rc_locals, out);
+            collect_operand_reads(op, false, ctx);
         }
         Rvalue::WrapOption(None)
         | Rvalue::ReadStatic(_)
@@ -940,47 +1016,45 @@ fn collect_rvalue_reads(rv: &Rvalue, rc_locals: &BTreeSet<LocalId>, out: &mut Ve
     }
 }
 
-fn collect_operand_reads(
-    op: &Operand,
-    consuming: bool,
-    rc_locals: &BTreeSet<LocalId>,
-    out: &mut Vec<ReadAccess>,
-) {
+fn collect_operand_reads(op: &Operand, consuming: bool, ctx: &mut CollectCtx<'_>) {
     match op {
         Operand::Copy(place) | Operand::Move(place) => {
             for proj in &place.projections {
                 if let Projection::Index(idx_op) = proj {
-                    collect_operand_reads(idx_op, false, rc_locals, out);
+                    collect_operand_reads(idx_op, false, ctx);
                 }
             }
-            if rc_locals.contains(&place.local) {
+            if ctx.rc_locals.contains(&place.local) {
                 let kind = if place.projections.is_empty() && consuming {
                     ReadKind::Consume
                 } else {
                     ReadKind::Borrow
                 };
-                out.push(ReadAccess {
+                ctx.reads.push(ReadAccess {
                     local: place.local,
                     kind,
                 });
+            }
+            if consuming && !place.projections.is_empty() {
+                if let Some(proj_ty) = resolve_place_ty(ctx.program, ctx.func, place) {
+                    if ctx.types.rc_kind(&proj_ty) != RcKind::Copy {
+                        ctx.dup_places.push(place.clone());
+                    }
+                }
             }
         }
         Operand::Const(_) => {}
     }
 }
 
-fn collect_place_borrow_reads(
-    place: &Place,
-    rc_locals: &BTreeSet<LocalId>,
-    out: &mut Vec<ReadAccess>,
-) {
+fn collect_place_borrow_reads(place: &Place, ctx: &mut CollectCtx<'_>) {
     for proj in &place.projections {
         if let Projection::Index(idx_op) = proj {
-            collect_operand_reads(idx_op, false, rc_locals, out);
+            collect_operand_reads(idx_op, false, ctx);
         }
     }
-    if rc_locals.contains(&place.local) {
-        out.push(ReadAccess {
+    if ctx.rc_locals.contains(&place.local) {
+        ctx.reads.push(ReadAccess {
             local: place.local,
             kind: ReadKind::Borrow,
         });
@@ -1423,9 +1497,14 @@ mod tests {
         let plans = analyze_program_rc(&prog, &types);
 
         let pf = &plans[&fid];
+        let p_label = Place::local(p).with_projection(Projection::Field("label".into()));
+        assert_eq!(
+            pf.blocks[&BlockId(0)].before_stmt.get(&0),
+            Some(&vec![RcOp::DupPlace(p_label)])
+        );
         assert_eq!(
             pf.blocks[&BlockId(0)].after_stmt.get(&0),
-            Some(&vec![RcOp::Dup(s), RcOp::Drop(p)])
+            Some(&vec![RcOp::Drop(p)])
         );
 
         let pg = &plans[&gid];
@@ -1833,10 +1912,15 @@ mod tests {
         );
 
         let plan_proj = analyze_fn_rc(&prog, &f_proj, &types);
+        let xp_label = Place::local(xp).with_projection(Projection::Field("label".into()));
         assert_eq!(plan_proj.total_rc_ops, 2);
         assert_eq!(
+            plan_proj.blocks[&BlockId(0)].before_stmt.get(&0),
+            Some(&vec![RcOp::DupPlace(xp_label)])
+        );
+        assert_eq!(
             plan_proj.blocks[&BlockId(0)].after_stmt.get(&0),
-            Some(&vec![RcOp::Dup(xp), RcOp::DropOld(xp)])
+            Some(&vec![RcOp::DropOld(xp)])
         );
     }
 
@@ -1927,9 +2011,226 @@ mod tests {
 
         let plan_rc = analyze_fn_rc(&prog, &f_rc, &types);
         let bb0_rc = &plan_rc.blocks[&BlockId(0)];
-        assert!(bb0_rc.dup_return_value);
+        let p2_label = Place::local(p2).with_projection(Projection::Field("label".into()));
+        assert!(!bb0_rc.dup_return_value);
+        assert_eq!(bb0_rc.before_term, vec![RcOp::DupPlace(p2_label)]);
         assert_eq!(bb0_rc.after_term_drops, vec![p2]);
         assert_eq!(plan_rc.total_rc_ops, 2);
+    }
+
+    #[test]
+    fn dup_place_emitted_for_projected_rc_places_in_all_consuming_positions() {
+        let mut prog = MirProgram::new();
+        prog.structs.insert(
+            "Packet".into(),
+            MirStructDef {
+                name: "Packet".into(),
+                module_id: "m".into(),
+                is_pub: true,
+                fields: vec![("label".into(), Ty::Prim(PrimTy::String))],
+                is_unique: false,
+                is_repr_c: false,
+                invariants: vec![],
+                discard_fn: None,
+            },
+        );
+        let pkt_ty = Ty::Named {
+            name: "Packet".into(),
+            args: vec![],
+        };
+        let take_str_fn = {
+            let mut tf = MirFn::new("take_str", "m", Ty::Prim(PrimTy::Usize), dummy_span());
+            let tp = tf.alloc_local(Some("s".into()), Ty::Prim(PrimTy::String), false, false);
+            tf.params.push(MirParam {
+                local: tp,
+                name: "s".into(),
+                mode: ParamMode::Take,
+                ty: Ty::Prim(PrimTy::String),
+            });
+            tf.set_terminator(
+                BlockId(0),
+                Terminator::Return(Operand::Const(MirConst::Int(1, Ty::Prim(PrimTy::Usize)))),
+            );
+            prog.alloc_fn(tf)
+        };
+
+        // 1. `fn f(take p: Packet) -> usize { return take_str(p.label) }` -> DupPlace + Drop(p).
+        let mut f_take = MirFn::new("f_take", "m", Ty::Prim(PrimTy::Usize), dummy_span());
+        let p1 = f_take.alloc_local(Some("p".into()), pkt_ty.clone(), false, false);
+        f_take.params.push(MirParam {
+            local: p1,
+            name: "p".into(),
+            mode: ParamMode::Take,
+            ty: pkt_ty.clone(),
+        });
+        let r1 = f_take.alloc_local(None, Ty::Prim(PrimTy::Usize), false, false);
+        let bb1 = f_take.alloc_block();
+        let p1_label = Place::local(p1).with_projection(Projection::Field("label".into()));
+        f_take.set_terminator(
+            BlockId(0),
+            Terminator::Call {
+                callee: MirCallee::Fn(take_str_fn),
+                args: vec![MirArg {
+                    operand: Operand::Copy(p1_label.clone()),
+                    inout_place: None,
+                }],
+                dst: Place::local(r1),
+                next_bb: bb1,
+                unwind_fail_bb: None,
+                span: dummy_span(),
+            },
+        );
+        f_take.set_terminator(bb1, Terminator::Return(Operand::Move(Place::local(r1))));
+
+        // 2. `fn g(p: Packet) -> usize { return take_str(p.label) }` -> DupPlace, NO Drop(p).
+        let mut g_borrow = MirFn::new("g_borrow", "m", Ty::Prim(PrimTy::Usize), dummy_span());
+        let p2 = g_borrow.alloc_local(Some("p".into()), pkt_ty.clone(), false, false);
+        g_borrow.params.push(MirParam {
+            local: p2,
+            name: "p".into(),
+            mode: ParamMode::Borrow,
+            ty: pkt_ty.clone(),
+        });
+        let r2 = g_borrow.alloc_local(None, Ty::Prim(PrimTy::Usize), false, false);
+        let bb2 = g_borrow.alloc_block();
+        let p2_label = Place::local(p2).with_projection(Projection::Field("label".into()));
+        g_borrow.set_terminator(
+            BlockId(0),
+            Terminator::Call {
+                callee: MirCallee::Fn(take_str_fn),
+                args: vec![MirArg {
+                    operand: Operand::Copy(p2_label.clone()),
+                    inout_place: None,
+                }],
+                dst: Place::local(r2),
+                next_bb: bb2,
+                unwind_fail_bb: None,
+                span: dummy_span(),
+            },
+        );
+        g_borrow.set_terminator(bb2, Terminator::Return(Operand::Move(Place::local(r2))));
+
+        // 3. `fn h(take p: Packet)` building `(p.label, "ok")` and `Some(p.label)` -> DupPlace on both.
+        let pair_ty = Ty::Tuple(vec![Ty::Prim(PrimTy::String), Ty::Prim(PrimTy::String)]);
+        let opt_ty = Ty::Named {
+            name: "Option".into(),
+            args: vec![Ty::Prim(PrimTy::String)],
+        };
+        let mut h = MirFn::new("h_aggs", "m", pair_ty.clone(), dummy_span());
+        let p3 = h.alloc_local(Some("p".into()), pkt_ty.clone(), false, false);
+        h.params.push(MirParam {
+            local: p3,
+            name: "p".into(),
+            mode: ParamMode::Take,
+            ty: pkt_ty,
+        });
+        let opt_l = h.alloc_local(None, opt_ty.clone(), false, false);
+        let pair_l = h.alloc_local(None, pair_ty.clone(), false, false);
+        let p3_label = Place::local(p3).with_projection(Projection::Field("label".into()));
+        h.push_stmt(
+            BlockId(0),
+            MirStmt::Assign(
+                Place::local(opt_l),
+                Rvalue::WrapOption(Some(Operand::Copy(p3_label.clone()))),
+            ),
+        );
+        h.push_stmt(
+            BlockId(0),
+            MirStmt::Assign(
+                Place::local(pair_l),
+                Rvalue::Tuple(vec![
+                    Operand::Copy(p3_label.clone()),
+                    Operand::Const(MirConst::Str("ok".into())),
+                ]),
+            ),
+        );
+        h.set_terminator(
+            BlockId(0),
+            Terminator::Return(Operand::Move(Place::local(pair_l))),
+        );
+
+        // 4. `Slice<String>` (Copy handle containing RC element) -> fast path NOT skipped, DupPlace emitted.
+        let slice_str_ty = Ty::Named {
+            name: "Slice".into(),
+            args: vec![Ty::Prim(PrimTy::String)],
+        };
+        let mut k_slice = MirFn::new("k_slice", "m", Ty::Prim(PrimTy::Usize), dummy_span());
+        let xs = k_slice.alloc_local(Some("xs".into()), slice_str_ty.clone(), false, false);
+        k_slice.params.push(MirParam {
+            local: xs,
+            name: "xs".into(),
+            mode: ParamMode::Borrow,
+            ty: slice_str_ty,
+        });
+        let rk = k_slice.alloc_local(None, Ty::Prim(PrimTy::Usize), false, false);
+        let bbk = k_slice.alloc_block();
+        let xs_0 = Place::local(xs).with_projection(Projection::Index(Operand::Const(
+            MirConst::Int(0, Ty::Prim(PrimTy::Usize)),
+        )));
+        k_slice.set_terminator(
+            BlockId(0),
+            Terminator::Call {
+                callee: MirCallee::Fn(take_str_fn),
+                args: vec![MirArg {
+                    operand: Operand::Copy(xs_0.clone()),
+                    inout_place: None,
+                }],
+                dst: Place::local(rk),
+                next_bb: bbk,
+                unwind_fail_bb: None,
+                span: dummy_span(),
+            },
+        );
+        k_slice.set_terminator(bbk, Terminator::Return(Operand::Move(Place::local(rk))));
+
+        let mut types = CTypeRegistry::from_program(&prog).expect("types");
+        types.c_type(&pair_ty);
+        types.c_type(&opt_ty);
+
+        let plan_f = analyze_fn_rc(&prog, &f_take, &types);
+        assert_eq!(
+            plan_f.blocks[&BlockId(0)].before_term,
+            vec![RcOp::DupPlace(p1_label)]
+        );
+        assert_eq!(
+            plan_f.blocks[&BlockId(0)].edge_drops.get(&bb1),
+            Some(&vec![p1])
+        );
+        assert_eq!(plan_f.total_rc_ops, 2);
+
+        let plan_g = analyze_fn_rc(&prog, &g_borrow, &types);
+        assert_eq!(
+            plan_g.blocks[&BlockId(0)].before_term,
+            vec![RcOp::DupPlace(p2_label)]
+        );
+        assert!(plan_g.blocks[&BlockId(0)].edge_drops.is_empty());
+        assert_eq!(plan_g.total_rc_ops, 1);
+
+        let plan_h = analyze_fn_rc(&prog, &h, &types);
+        assert_eq!(
+            plan_h.blocks[&BlockId(0)].before_stmt.get(&0),
+            Some(&vec![RcOp::DupPlace(p3_label.clone())])
+        );
+        assert_eq!(
+            plan_h.blocks[&BlockId(0)].after_stmt.get(&0),
+            Some(&vec![RcOp::Drop(opt_l)])
+        );
+        assert_eq!(
+            plan_h.blocks[&BlockId(0)].before_stmt.get(&1),
+            Some(&vec![RcOp::DupPlace(p3_label)])
+        );
+        assert_eq!(
+            plan_h.blocks[&BlockId(0)].after_stmt.get(&1),
+            Some(&vec![RcOp::Drop(p3)])
+        );
+        assert_eq!(plan_h.total_rc_ops, 4);
+
+        let plan_k = analyze_fn_rc(&prog, &k_slice, &types);
+        assert_eq!(
+            plan_k.blocks[&BlockId(0)].before_term,
+            vec![RcOp::DupPlace(xs_0)]
+        );
+        assert_eq!(plan_k.total_rc_ops, 1);
     }
 
     #[test]
