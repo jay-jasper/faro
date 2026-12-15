@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -1563,6 +1564,552 @@ pub fn main() uses [Alloc, Global, RawMem] {
         out.status.code(),
         Some(0),
         "native DiscardUnique binary failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+}
+
+#[test]
+fn diff_reviewer_call_dual_fnref_closures_and_unique_no_discard() {
+    let src = r#"
+pub enum ErrMsg {
+    Bad(String),
+}
+
+pub enum ErrAlt {
+    Alt(i64),
+}
+
+pub enum TagCode {
+    First(i64),
+    Second(String),
+}
+
+pub unique struct PlainUnique {
+    pub tag: i64,
+    pub text: String,
+}
+
+pub fn dyn_str(take s: String) -> String uses [Alloc] {
+    return s
+}
+
+pub fn make_err_or_ok(flag: i64) -> i64 ! ErrMsg uses [Alloc] {
+    let msg: String = dyn_str("composite_err_payload")
+    if flag < 0 {
+        fail ErrMsg.Bad(msg)
+    }
+    return flag * 10
+}
+
+// CallDual where Ok is Copy (i64) and Err is Composite (ErrMsg{Bad(String)}):
+// test both Ok path, Fail path reading payload, Fail path ignoring payload (`Err(_)`),
+// and `?` propagation.
+pub fn call_dual_discard_unused_err(flag: i64) -> i64 uses [Alloc] {
+    return match make_err_or_ok(flag) {
+        Ok(v) => v + 1,
+        Err(_) => -999,
+    }
+}
+
+pub fn call_dual_read_err(flag: i64) -> i64 uses [Alloc] {
+    return match make_err_or_ok(flag) {
+        Ok(v) => v + 2,
+        Err(ErrMsg.Bad(s)) => {
+            if s == "composite_err_payload" { -55 } else { -1 }
+        },
+    }
+}
+
+pub fn call_dual_propagate(flag: i64) -> i64 ! ErrMsg uses [Alloc] {
+    let a = make_err_or_ok(flag)?
+    let b = make_err_or_ok(flag + 1)?
+    return a + b
+}
+
+// FnRef to a fallible fn whose body NEVER executes `fail` (`Err` inferred as Unit in faro-mir)
+// plus widening ErrMsg -> ErrMsg | ErrAlt when passed via FnRef.
+pub fn always_ok(x: i64) -> i64 ! ErrMsg {
+    return x + 100
+}
+
+pub fn narrow_fn(x: i64) -> i64 ! ErrMsg uses [Alloc] {
+    if x < 0 {
+        fail ErrMsg.Bad(dyn_str("narrow_bad"))
+    }
+    return x * 2
+}
+
+pub fn run_cb(f: (fn(i64) -> i64 ! ErrMsg), x: i64) -> i64 ! ErrMsg {
+    let v = f(x)?
+    return v + 5
+}
+
+pub fn run_wide_cb(f: (fn(i64) -> i64 ! ErrMsg | ErrAlt), x: i64) -> i64 ! ErrMsg | ErrAlt {
+    let v = f(x)?
+    return v + 7
+}
+
+// 0-arg closure, inout closure param, and Take RC capture called multiple times
+pub fn run_zero_arg(f: (fn() -> i64)) -> i64 {
+    return f() + f()
+}
+
+pub fn run_inout_cb(f: (fn(inout i64) -> ()), inout x: i64) {
+    f(inout x)
+    f(inout x)
+}
+
+pub fn take_two(take a: String, b: String) -> i64 uses [Alloc] {
+    if a == b { return 10 }
+    return 1
+}
+
+pub fn call_take_cap_multi(take s: String) -> i64 uses [Alloc] {
+    let check: (fn(String) -> i64) = |cand| {
+        return take_two(s, cand)
+    }
+    let a = check(dyn_str("alpha"))
+    let b = check(dyn_str("beta"))
+    let c = check(dyn_str("alpha"))
+    return a + b + c
+}
+
+// unique struct WITHOUT discard_fn containing composite RC field (String)
+pub fn unique_no_discard_unwind(fail_early: bool) -> i64 ! ErrMsg uses [Alloc] {
+    let u = PlainUnique(tag: 42, text: dyn_str("unique_heap_str"))
+    if fail_early {
+        let _x = make_err_or_ok(-1)?
+    }
+    if u.text == "unique_heap_str" {
+        fail ErrMsg.Bad(dyn_str("after_unique"))
+    }
+    fail ErrMsg.Bad(dyn_str("unexpected"))
+}
+
+// Ok and Err share enum type TagCode (tests collect_eu_checked_locals narrowing)
+pub fn same_enum_ok_or_err(is_ok: bool) -> TagCode ! TagCode | ErrAlt uses [Alloc] {
+    if is_ok {
+        return TagCode.Second(dyn_str("ok_variant"))
+    }
+    fail TagCode.Second(dyn_str("err_variant"))
+}
+
+@test
+pub fn test_reviewer_cases() uses [Alloc] {
+    // 1. CallDual Copy Ok + Composite Err
+    assert(call_dual_discard_unused_err(4) == 41)
+    assert(call_dual_discard_unused_err(-1) == -999)
+    assert(call_dual_read_err(5) == 52)
+    assert(call_dual_read_err(-2) == -55)
+    let prop_ok = call_dual_propagate(2)
+    assert(prop_ok == Ok(50))
+    let prop_err = call_dual_propagate(-1)
+    assert(prop_err == Err(ErrMsg.Bad("composite_err_payload")))
+
+    // 2. FnRef to always_ok (no Fail in body) + ErrMsg -> ErrMsg | ErrAlt widening
+    let r_always = match run_cb(always_ok, 7) {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    assert(r_always == 112)
+    let r_wide_ok = match run_wide_cb(narrow_fn, 6) {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    assert(r_wide_ok == 19)
+    let r_wide_err = match run_wide_cb(narrow_fn, -1) {
+        Ok(_) => 0,
+        Err(ErrMsg.Bad(m)) => if m == "narrow_bad" { 333 } else { -1 },
+        Err(ErrAlt.Alt(n)) => n,
+    }
+    assert(r_wide_err == 333)
+
+    // 3. 0-arg closure, inout closure param, Take RC capture multi-call
+    let z: (fn() -> i64) = || 21
+    assert(run_zero_arg(z) == 42)
+    assert(run_zero_arg(|| 9) == 18)
+
+    let mut acc: i64 = 5
+    let add_ten: (fn(inout i64) -> ()) = |inout v| { v = v + 10 }
+    run_inout_cb(add_ten, inout acc)
+    assert(acc == 25)
+
+    assert(call_take_cap_multi(dyn_str("alpha")) == 21)
+
+    // 4. unique struct without discard_fn cleaned up on `?` and `fail` unwind
+    let u_early = unique_no_discard_unwind(true)
+    assert(u_early == Err(ErrMsg.Bad("composite_err_payload")))
+    let u_late = unique_no_discard_unwind(false)
+    assert(u_late == Err(ErrMsg.Bad("after_unique")))
+
+    // 5. Same enum type in Ok and ErrorUnion Err
+    let r_same_ok = same_enum_ok_or_err(true)
+    let ok_same = match r_same_ok {
+        Ok(v) => match v {
+            TagCode.Second(s) => if s == "ok_variant" { 10 } else { -1 },
+            TagCode.First(n) => n,
+        },
+        Err(_) => -2,
+    }
+    assert(ok_same == 10)
+    let r_same_err = same_enum_ok_or_err(false)
+    let err_same = match r_same_err {
+        Ok(_) => -1,
+        Err(TagCode.Second(s)) => if s == "err_variant" { 20 } else { -2 },
+        Err(TagCode.First(n)) => n,
+        Err(ErrAlt.Alt(n)) => n,
+    }
+    assert(err_same == 20)
+}
+"#;
+    assert_differential_tests_pass("reviewer_cases", src);
+    let mir = lower_faro_src("reviewer_cases_pedantic", src);
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "reviewer_cases_pedantic",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "pedantic reviewer cases failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+    assert!(
+        c_src.contains("_coerce_"),
+        "expected coercing FnRef trampolines in generated C:\n{c_src}"
+    );
+}
+
+#[test]
+fn diff_mir_unwind_none_auto_propagate_and_error_union_widening() {
+    // Exercises MIR Terminator::Call { unwind_fail_bb: None } calling a fallible function:
+    // 1. Auto-propagating Fail inside a fallible caller while a live String local is in scope
+    //    (must run auto_propagate_drops and result in 0 leaks).
+    // 2. Storing narrower Result<i64, ErrA> into wider Result<i64, ErrA | ErrB> via unwind_fail_bb: None.
+    let sp = Span::new("unwind_none.faro", 0, 1);
+    let mut prog = MirProgram::new();
+    prog.enums.insert("ErrA".into(), vec!["FailA".into()]);
+    prog.enum_payloads.insert(
+        "ErrA".into(),
+        BTreeMap::from([("FailA".into(), vec![Ty::Prim(PrimTy::String)])]),
+    );
+    prog.enums.insert("ErrB".into(), vec!["FailB".into()]);
+
+    let err_a = Ty::Named {
+        name: "ErrA".into(),
+        args: Vec::new(),
+    };
+    let eu_ab = Ty::ErrorUnion(BTreeSet::from(["ErrA".to_string(), "ErrB".to_string()]));
+    let res_a = Ty::Named {
+        name: "Result".into(),
+        args: vec![Ty::Prim(PrimTy::I64), err_a.clone()],
+    };
+    let res_ab = Ty::Named {
+        name: "Result".into(),
+        args: vec![Ty::Prim(PrimTy::I64), eu_ab.clone()],
+    };
+
+    // fn callee(fail_now: bool) -> i64 ! ErrA
+    let mut callee = MirFn::new(
+        "callee",
+        "unwind_none.faro",
+        Ty::Prim(PrimTy::I64),
+        sp.clone(),
+    );
+    callee.is_fallible = true;
+    let p_fail = callee.alloc_local(
+        Some("fail_now".into()),
+        Ty::Prim(PrimTy::Bool),
+        false,
+        false,
+    );
+    callee.params.push(MirParam {
+        local: p_fail,
+        name: "fail_now".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::Bool),
+    });
+    let l_msg = callee.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let l_err = callee.alloc_local(None, err_a.clone(), false, false);
+    let cb0 = callee.entry_block();
+    let cb_fail = callee.alloc_block();
+    let cb_ok = callee.alloc_block();
+    callee.set_terminator(
+        cb0,
+        Terminator::Branch {
+            cond: Operand::Copy(Place::local(p_fail)),
+            then_bb: cb_fail,
+            else_bb: cb_ok,
+        },
+    );
+    callee.push_stmt(
+        cb_fail,
+        MirStmt::Assign(
+            Place::local(l_msg),
+            Rvalue::Use(Operand::Const(MirConst::Str("inner_err".into()))),
+        ),
+    );
+    callee.push_stmt(
+        cb_fail,
+        MirStmt::Assign(
+            Place::local(l_err),
+            Rvalue::Enum {
+                enum_name: "ErrA".into(),
+                variant: "FailA".into(),
+                fields: vec![Operand::Move(Place::local(l_msg))],
+            },
+        ),
+    );
+    callee.set_terminator(
+        cb_fail,
+        Terminator::Fail(Operand::Move(Place::local(l_err))),
+    );
+    callee.set_terminator(
+        cb_ok,
+        Terminator::Return(Operand::Const(MirConst::Int(99, Ty::Prim(PrimTy::I64)))),
+    );
+    let callee_id = prog.alloc_fn(callee);
+
+    // fn caller_auto_prop(fail_now: bool) -> i64 ! ErrA | ErrB (with live String kept across Call)
+    let mut caller = MirFn::new(
+        "caller_auto_prop",
+        "unwind_none.faro",
+        Ty::Prim(PrimTy::I64),
+        sp.clone(),
+    );
+    caller.is_fallible = true;
+    let cp_fail = caller.alloc_local(
+        Some("fail_now".into()),
+        Ty::Prim(PrimTy::Bool),
+        false,
+        false,
+    );
+    caller.params.push(MirParam {
+        local: cp_fail,
+        name: "fail_now".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::Bool),
+    });
+    let cl_live = caller.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let cl_val = caller.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+    let cl_len = caller.alloc_local(None, Ty::Prim(PrimTy::Usize), false, false);
+    let cl_sum = caller.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+    let mb0 = caller.entry_block();
+    let mb1 = caller.alloc_block();
+
+    caller.push_stmt(
+        mb0,
+        MirStmt::Assign(
+            Place::local(cl_live),
+            Rvalue::Use(Operand::Const(MirConst::Str("live_outer".into()))),
+        ),
+    );
+    caller.set_terminator(
+        mb0,
+        Terminator::Call {
+            callee: MirCallee::Fn(callee_id),
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(cp_fail)),
+                inout_place: None,
+            }],
+            dst: Place::local(cl_val),
+            next_bb: mb1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    caller.push_stmt(
+        mb1,
+        MirStmt::Assign(
+            Place::local(cl_len),
+            Rvalue::Len(Operand::Move(Place::local(cl_live))),
+        ),
+    );
+    caller.push_stmt(
+        mb1,
+        MirStmt::Assign(
+            Place::local(cl_sum),
+            Rvalue::Binary(
+                BinaryOp::Add,
+                Operand::Copy(Place::local(cl_val)),
+                Operand::Const(MirConst::Int(1, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    caller.set_terminator(mb1, Terminator::Return(Operand::Move(Place::local(cl_sum))));
+    let caller_id = prog.alloc_fn(caller);
+
+    // @test fn test_unwind_none()
+    let mut tfn = MirFn::new(
+        "test_unwind_none",
+        "unwind_none.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    tfn.is_test = true;
+    let t_ok_val = tfn.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+    let t_fail_val = tfn.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+    let t_expect_wide = tfn.alloc_local(None, eu_ab.clone(), false, false);
+    let t_b1 = tfn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let t_b2 = tfn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let t_u = tfn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+    let t_err_enum = tfn.alloc_local(None, err_a.clone(), false, false);
+    let _ = (&res_a, &res_ab);
+
+    let tb0 = tfn.entry_block();
+    let tb1 = tfn.alloc_block();
+    let tb_unreach_fail = tfn.alloc_block();
+    let tb2 = tfn.alloc_block();
+    let tb_unreach_ok = tfn.alloc_block();
+    let tb_got_fail = tfn.alloc_block();
+    let tb3 = tfn.alloc_block();
+    let tb4 = tfn.alloc_block();
+
+    tfn.set_terminator(
+        tb0,
+        Terminator::Call {
+            callee: MirCallee::Fn(caller_id),
+            args: vec![MirArg {
+                operand: Operand::Const(MirConst::Bool(false)),
+                inout_place: None,
+            }],
+            dst: Place::local(t_ok_val),
+            next_bb: tb1,
+            unwind_fail_bb: Some(tb_unreach_fail),
+            span: sp.clone(),
+        },
+    );
+    tfn.set_terminator(tb_unreach_fail, Terminator::Unreachable);
+
+    tfn.push_stmt(
+        tb1,
+        MirStmt::Assign(
+            Place::local(t_b1),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(t_ok_val)),
+                Operand::Const(MirConst::Int(100, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    tfn.set_terminator(
+        tb1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(t_b1)),
+                inout_place: None,
+            }],
+            dst: Place::local(t_u),
+            next_bb: tb2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    tfn.set_terminator(
+        tb2,
+        Terminator::Call {
+            callee: MirCallee::Fn(caller_id),
+            args: vec![MirArg {
+                operand: Operand::Const(MirConst::Bool(true)),
+                inout_place: None,
+            }],
+            dst: Place::local(t_fail_val),
+            next_bb: tb_unreach_ok,
+            unwind_fail_bb: Some(tb_got_fail),
+            span: sp.clone(),
+        },
+    );
+    tfn.set_terminator(tb_unreach_ok, Terminator::Unreachable);
+
+    // On tb_got_fail, t_fail_val holds the auto-propagated ErrA (`ErrA.FailA("inner_err")`).
+    // Also exercise widening `callee` (`ErrA`) into `Result<i64, ErrA | ErrB>` via `WrapResult`.
+    let t_expect_err = tfn.alloc_local(None, err_a, false, false);
+    let _ = (&res_a, &res_ab, &eu_ab, &t_expect_wide);
+    tfn.push_stmt(
+        tb_got_fail,
+        MirStmt::Assign(
+            Place::local(t_err_enum),
+            Rvalue::Enum {
+                enum_name: "ErrA".into(),
+                variant: "FailA".into(),
+                fields: vec![Operand::Const(MirConst::Str("inner_err".into()))],
+            },
+        ),
+    );
+    tfn.push_stmt(
+        tb_got_fail,
+        MirStmt::Assign(
+            Place::local(t_expect_err),
+            Rvalue::Use(Operand::Move(Place::local(t_err_enum))),
+        ),
+    );
+    tfn.set_terminator(tb_got_fail, Terminator::Goto(tb3));
+
+    tfn.push_stmt(
+        tb3,
+        MirStmt::Assign(
+            Place::local(t_b2),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Move(Place::local(t_fail_val)),
+                Operand::Move(Place::local(t_expect_err)),
+            ),
+        ),
+    );
+    tfn.set_terminator(
+        tb3,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(t_b2)),
+                inout_place: None,
+            }],
+            dst: Place::local(t_u),
+            next_bb: tb4,
+            unwind_fail_bb: None,
+            span: sp,
+        },
+    );
+    tfn.set_terminator(tb4, Terminator::Return(Operand::Const(MirConst::Unit)));
+    prog.alloc_fn(tfn);
+
+    let mut interp = Interpreter::new(prog.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.ok && report.passed == 1,
+        "faro-mir unwind_none failed: {report:#?}"
+    );
+
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "mir_unwind_none_auto_prop",
+        &prog,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "mir_unwind_none_auto_prop failed (status {:?}):\nstderr: {}\nC:\n{}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr),
         c_src

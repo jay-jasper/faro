@@ -48,6 +48,9 @@ pub struct BlockRcPlan {
     /// and must be dropped after evaluating (and any `before_term` `DupPlace` ops on)
     /// the return/fail value.
     pub after_term_drops: Vec<LocalId>,
+    /// Managed locals that are live and initialized at a fallible `Call` with
+    /// `unwind_fail_bb: None` and must be dropped before auto-propagating `Fail`.
+    pub auto_propagate_drops: Vec<LocalId>,
 }
 
 /// Perceus RC and FBIP reuse plan for a single [`MirFn`].
@@ -124,6 +127,10 @@ pub(crate) fn is_result_ty(ty: &Ty) -> bool {
     matches!(ty, Ty::Named { name, args } if name == "Result" && args.len() >= 2)
 }
 
+pub(crate) fn is_known_enum_name(program: &MirProgram, name: &str) -> bool {
+    program.enums.contains_key(name) || matches!(name, "AllocErr" | "Ordering")
+}
+
 fn normalize_ty_for_rc(ty: &Ty) -> Ty {
     match ty {
         Ty::IntVar => Ty::Prim(PrimTy::I64),
@@ -164,7 +171,7 @@ impl ErrCollector {
                     }
                 }
             }
-            Ty::Named { name, .. } if program.enums.contains_key(name) => {
+            Ty::Named { name, .. } if is_known_enum_name(program, name) => {
                 if self.enums.insert(name.clone()) {
                     changed = true;
                 }
@@ -237,7 +244,11 @@ struct CallDualInfo {
     errs: ErrCollector,
 }
 
-fn mir_const_ty(program: &MirProgram, c: &MirConst) -> Option<Ty> {
+fn mir_const_ty(
+    program: &MirProgram,
+    c: &MirConst,
+    fn_err_tys: Option<&BTreeMap<MirFnId, Ty>>,
+) -> Option<Ty> {
     match c {
         MirConst::Unit => Some(Ty::Prim(PrimTy::Unit)),
         MirConst::Bool(_) => Some(Ty::Prim(PrimTy::Bool)),
@@ -247,9 +258,23 @@ fn mir_const_ty(program: &MirProgram, c: &MirConst) -> Option<Ty> {
         MirConst::FnRef(id) => {
             let f = program.get_fn(*id)?;
             let params = f.params.iter().map(|p| (p.mode, p.ty.clone())).collect();
+            let mut ret = faro_types::ty::RetTy::pure(f.ret_ty.clone());
+            if f.is_fallible {
+                if let Some(err_ty) = fn_err_tys.and_then(|m| m.get(id)) {
+                    match err_ty {
+                        Ty::Named { name, .. } if is_known_enum_name(program, name) => {
+                            ret.errors.insert(name.clone());
+                        }
+                        Ty::ErrorUnion(es) => {
+                            ret.errors.extend(es.iter().cloned());
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Some(Ty::Fn {
                 params,
-                ret: Box::new(faro_types::ty::RetTy::pure(f.ret_ty.clone())),
+                ret: Box::new(ret),
                 uses: Vec::new(),
             })
         }
@@ -411,16 +436,16 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                     info.ok = Some(normalize_ty_for_rc(dst_ty));
                                 } else if let Some(vt) = match value {
                                     Operand::Copy(p) | Operand::Move(p) => {
-                                        resolve_place_ty(program, func, p, None)
+                                        resolve_place_ty(program, func, p, None, None)
                                     }
-                                    Operand::Const(c) => mir_const_ty(program, c),
+                                    Operand::Const(c) => mir_const_ty(program, c, None),
                                 } {
                                     if vt != Ty::Error {
                                         info.ok = Some(normalize_ty_for_rc(&vt));
                                     }
                                 }
                             } else if let Operand::Const(c) = value {
-                                if let Some(ct) = mir_const_ty(program, c) {
+                                if let Some(ct) = mir_const_ty(program, c, None) {
                                     info.errs.add_ty(program, &ct);
                                 }
                             }
@@ -447,7 +472,8 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                             None
                         };
                         match callee {
-                            MirCallee::Fn(cid) => {
+                            MirCallee::Fn(cid)
+                            | MirCallee::Indirect(Operand::Const(MirConst::FnRef(cid))) => {
                                 callee_fn_id = Some(*cid);
                                 if let Some(cf) = program.get_fn(*cid) {
                                     if let Ty::Named { name, args } = &cf.ret_ty {
@@ -462,7 +488,7 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                             }
                             MirCallee::Indirect(op) => {
                                 if let Some(Ty::Fn { ret, .. }) =
-                                    operand_ty(program, func, op, None)
+                                    operand_ty(program, func, op, None, None)
                                 {
                                     ok = Some(normalize_ty_for_rc(&ret.ty));
                                     errs.add_enum_names(&ret.errors);
@@ -470,14 +496,22 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                             }
                             _ => {}
                         }
-                        call_dual_locals.insert(
-                            (func.id, dst.local),
-                            CallDualInfo {
+                        call_dual_locals
+                            .entry((func.id, dst.local))
+                            .and_modify(|existing| {
+                                if existing.callee_fn_id != callee_fn_id {
+                                    existing.callee_fn_id = None;
+                                }
+                                if existing.ok.is_none() {
+                                    existing.ok = ok.clone();
+                                }
+                                existing.errs.merge(&errs);
+                            })
+                            .or_insert(CallDualInfo {
                                 callee_fn_id,
                                 ok,
                                 errs,
-                            },
-                        );
+                            });
                     }
                 }
             }
@@ -490,24 +524,68 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
         for func in &program.fns {
             let narrow = &narrowing_by_fn[&func.id];
             for bb in &func.blocks {
-                if let Terminator::Call {
-                    callee,
-                    dst,
-                    unwind_fail_bb: Some(_),
-                    ..
-                } = &bb.terminator
-                {
-                    if dst.projections.is_empty() {
-                        if let MirCallee::Fn(cid) = callee {
-                            if let Some(fn_errs) = fn_err_collectors.get(cid).cloned() {
-                                if let Some(cd) = call_dual_locals.get_mut(&(func.id, dst.local)) {
-                                    if cd.errs.merge(&fn_errs) {
-                                        changed = true;
-                                    }
+                match &bb.terminator {
+                    Terminator::Call {
+                        callee:
+                            MirCallee::Fn(cid)
+                            | MirCallee::Indirect(Operand::Const(MirConst::FnRef(cid))),
+                        dst,
+                        unwind_fail_bb: Some(_),
+                        ..
+                    } if dst.projections.is_empty() => {
+                        if let Some(fn_errs) = fn_err_collectors.get(cid).cloned() {
+                            if let Some(cd) = call_dual_locals.get_mut(&(func.id, dst.local)) {
+                                if cd.errs.merge(&fn_errs) {
+                                    changed = true;
                                 }
                             }
                         }
                     }
+                    Terminator::Call {
+                        callee,
+                        dst,
+                        unwind_fail_bb: None,
+                        ..
+                    } if func.is_fallible
+                        && !is_result_ty(&func.ret_ty)
+                        && (dst.projections.is_empty()
+                            && !is_result_ty(&func.locals[dst.local.0].ty)) =>
+                    {
+                        match callee {
+                            MirCallee::Fn(cid)
+                            | MirCallee::Indirect(Operand::Const(MirConst::FnRef(cid))) => {
+                                if let Some(cf) = program.get_fn(*cid) {
+                                    if cf.is_fallible {
+                                        if let Some(fn_errs) = fn_err_collectors.get(cid).cloned() {
+                                            if fn_err_collectors
+                                                .entry(func.id)
+                                                .or_default()
+                                                .merge(&fn_errs)
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            MirCallee::Indirect(op) => {
+                                if let Some(Ty::Fn { ret, .. }) =
+                                    operand_ty(program, func, op, None, None)
+                                {
+                                    if !ret.errors.is_empty()
+                                        && fn_err_collectors
+                                            .entry(func.id)
+                                            .or_default()
+                                            .add_enum_names(&ret.errors)
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
 
                 let bb_narrow = narrow.get(&bb.id);
@@ -536,15 +614,6 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                             }
                                             if rinfo.errs.merge(&cd.errs) {
                                                 changed = true;
-                                            }
-                                            if let Some(cid) = cd.callee_fn_id {
-                                                if fn_err_collectors
-                                                    .entry(cid)
-                                                    .or_default()
-                                                    .merge(&rinfo.errs)
-                                                {
-                                                    changed = true;
-                                                }
                                             }
                                         } else if !*is_ok {
                                             let mut src_errs = ErrCollector::default();
@@ -577,7 +646,7 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                             }
                                         }
                                     } else if let Some(pt) =
-                                        resolve_place_ty(program, func, p, None)
+                                        resolve_place_ty(program, func, p, None, None)
                                     {
                                         let rinfo =
                                             result_locals.get_mut(&(func.id, dst.local)).unwrap();
@@ -652,6 +721,26 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                         if needs_update {
                                             result_locals.insert(key, merged.clone());
                                             changed = true;
+                                        }
+                                    }
+                                } else if err_payload_locals.contains_key(&src_key)
+                                    || err_payload_locals.contains_key(&dst_key)
+                                {
+                                    let mut merged = err_payload_locals
+                                        .get(&src_key)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if let Some(d) = err_payload_locals.get(&dst_key) {
+                                        merged.merge(d);
+                                    }
+                                    for (local_id, key) in
+                                        [(src.local, src_key), (dst.local, dst_key)]
+                                    {
+                                        if func.locals[local_id.0].ty == Ty::Error {
+                                            let entry = err_payload_locals.entry(key).or_default();
+                                            if entry.merge(&merged) {
+                                                changed = true;
+                                            }
                                         }
                                     }
                                 }
@@ -752,6 +841,18 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                         }
                                     }
                                 }
+                            } else if let Ty::Named { name, args } = &func.locals[src.local.0].ty {
+                                if name == "Result" && args.len() >= 2 {
+                                    let dst_ty = &func.locals[dst.local.0].ty;
+                                    if *dst_ty == Ty::Error {
+                                        let ep = err_payload_locals
+                                            .entry((func.id, dst.local))
+                                            .or_default();
+                                        if ep.add_ty(program, &args[1]) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                         _ => {}
@@ -776,12 +877,12 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                 }
                             }
                             Operand::Copy(p) | Operand::Move(p) => {
-                                if let Some(pt) = resolve_place_ty(program, func, p, None) {
+                                if let Some(pt) = resolve_place_ty(program, func, p, None, None) {
                                     fail_errs.add_ty(program, &pt);
                                 }
                             }
                             Operand::Const(c) => {
-                                if let Some(ct) = mir_const_ty(program, c) {
+                                if let Some(ct) = mir_const_ty(program, c, None) {
                                     fail_errs.add_ty(program, &ct);
                                 }
                             }
@@ -844,13 +945,15 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
 
     let mut call_dual_err_tys = BTreeMap::new();
     for ((fn_id, local_id), cd) in &call_dual_locals {
-        let err_ty = if let Some(cid) = cd.callee_fn_id {
+        let err_ty = if !cd.errs.enums.is_empty() || cd.errs.other.is_some() {
+            cd.errs.to_ty()
+        } else if let Some(cid) = cd.callee_fn_id {
             fn_err_tys
                 .get(&cid)
                 .cloned()
-                .unwrap_or_else(|| cd.errs.to_ty())
+                .unwrap_or(Ty::Prim(PrimTy::Unit))
         } else {
-            cd.errs.to_ty()
+            Ty::Prim(PrimTy::Unit)
         };
         call_dual_err_tys.insert((*fn_id, *local_id), err_ty);
     }
@@ -868,6 +971,14 @@ pub fn analyze_program_rc(
     types: &CTypeRegistry,
 ) -> BTreeMap<MirFnId, FnRcPlan> {
     let type_info = infer_program_type_info(program);
+    analyze_program_rc_with_types(program, types, &type_info)
+}
+
+pub(crate) fn analyze_program_rc_with_types(
+    program: &MirProgram,
+    types: &CTypeRegistry,
+    type_info: &ProgramTypeInfo,
+) -> BTreeMap<MirFnId, FnRcPlan> {
     program
         .fns
         .iter()
@@ -882,9 +993,26 @@ pub fn analyze_program_rc(
                         .map(|t| (l.id, t.clone()))
                 })
                 .collect();
+            let dual_errs: BTreeMap<LocalId, Ty> = func
+                .locals
+                .iter()
+                .filter_map(|l| {
+                    type_info
+                        .call_dual_err_tys
+                        .get(&(func.id, l.id))
+                        .map(|t| (l.id, t.clone()))
+                })
+                .collect();
             (
                 func.id,
-                analyze_fn_rc_with_overrides(program, func, types, &overrides),
+                analyze_fn_rc_with_overrides(
+                    program,
+                    func,
+                    types,
+                    &overrides,
+                    &dual_errs,
+                    &type_info.fn_err_tys,
+                ),
             )
         })
         .collect()
@@ -897,7 +1025,7 @@ pub fn analyze_program_rc(
 /// `total_rc_ops == 0` with an empty block map.
 pub fn analyze_fn_rc(program: &MirProgram, func: &MirFn, types: &CTypeRegistry) -> FnRcPlan {
     let empty = BTreeMap::new();
-    analyze_fn_rc_with_overrides(program, func, types, &empty)
+    analyze_fn_rc_with_overrides(program, func, types, &empty, &empty, &BTreeMap::new())
 }
 
 fn effective_fn_local_ty<'a>(
@@ -913,6 +1041,8 @@ fn analyze_fn_rc_with_overrides(
     func: &MirFn,
     types: &CTypeRegistry,
     local_overrides: &BTreeMap<LocalId, Ty>,
+    call_dual_errs: &BTreeMap<LocalId, Ty>,
+    fn_err_tys: &BTreeMap<MirFnId, Ty>,
 ) -> FnRcPlan {
     let _ = ret_errors_to_ty;
     let borrow_params: BTreeSet<LocalId> = func
@@ -937,7 +1067,11 @@ fn analyze_fn_rc_with_overrides(
         .iter()
         .filter(|l| {
             let ty = effective_fn_local_ty(func, l.id, local_overrides);
-            types.rc_kind(ty) != RcKind::Copy && !caller_owned_params.contains(&l.id)
+            let dual_non_copy = call_dual_errs
+                .get(&l.id)
+                .is_some_and(|et| types.rc_kind(et) != RcKind::Copy);
+            (types.rc_kind(ty) != RcKind::Copy || dual_non_copy)
+                && !caller_owned_params.contains(&l.id)
         })
         .map(|l| l.id)
         .collect();
@@ -995,6 +1129,7 @@ fn analyze_fn_rc_with_overrides(
                 &rc_locals,
                 types,
                 local_overrides,
+                fn_err_tys,
             )
         })
         .collect();
@@ -1354,6 +1489,37 @@ fn analyze_fn_rc_with_overrides(
             }
         }
 
+        if let Terminator::Call {
+            callee,
+            dst,
+            unwind_fail_bb: None,
+            ..
+        } = &bb.terminator
+        {
+            if reachable[bb_idx]
+                && func.is_fallible
+                && !is_result_ty(effective_fn_local_ty(func, dst.local, local_overrides))
+            {
+                let callee_is_fallible = match callee {
+                    MirCallee::Fn(cid)
+                    | MirCallee::Indirect(Operand::Const(MirConst::FnRef(cid))) => {
+                        program.get_fn(*cid).is_some_and(|cf| cf.is_fallible)
+                    }
+                    MirCallee::Indirect(op) => {
+                        matches!(
+                            operand_ty(program, func, op, Some(local_overrides), Some(fn_err_tys)),
+                            Some(Ty::Fn { ret, .. }) if !ret.errors.is_empty()
+                        )
+                    }
+                    _ => false,
+                };
+                if callee_is_fallible && !init_after_term_reads.is_empty() {
+                    plan.auto_propagate_drops = init_after_term_reads.iter().copied().collect();
+                    total_rc_ops += plan.auto_propagate_drops.len();
+                }
+            }
+        }
+
         if let Terminator::Return(_) | Terminator::Fail(_) = &bb.terminator {
             if reachable[bb_idx] {
                 let mut after_drops: BTreeSet<LocalId> = BTreeSet::new();
@@ -1596,6 +1762,7 @@ fn collect_term_effects(
     rc_locals: &BTreeSet<LocalId>,
     types: &CTypeRegistry,
     local_overrides: &BTreeMap<LocalId, Ty>,
+    fn_err_tys: &BTreeMap<MirFnId, Ty>,
 ) -> Effects {
     let mut eff = Effects::default();
     let mut read_locals = BTreeSet::new();
@@ -1630,8 +1797,14 @@ fn collect_term_effects(
         Terminator::Call {
             callee, args, dst, ..
         } => {
-            let arg_modes =
-                resolve_call_arg_modes(program, func, callee, args.len(), local_overrides);
+            let arg_modes = resolve_call_arg_modes(
+                program,
+                func,
+                callee,
+                args.len(),
+                local_overrides,
+                fn_err_tys,
+            );
             let mut ctx = CollectCtx {
                 program,
                 func,
@@ -1689,6 +1862,7 @@ fn resolve_call_arg_modes(
     callee: &MirCallee,
     arg_count: usize,
     local_overrides: &BTreeMap<LocalId, Ty>,
+    fn_err_tys: &BTreeMap<MirFnId, Ty>,
 ) -> Vec<ParamMode> {
     match callee {
         MirCallee::Fn(fn_id) => {
@@ -1707,7 +1881,7 @@ fn resolve_call_arg_modes(
         }
         MirCallee::Indirect(op) => {
             if let Some(Ty::Fn { params, .. }) =
-                operand_ty(program, func, op, Some(local_overrides))
+                operand_ty(program, func, op, Some(local_overrides), Some(fn_err_tys))
             {
                 (0..arg_count)
                     .map(|i| params.get(i).map_or(ParamMode::Borrow, |(mode, _)| *mode))
@@ -1761,12 +1935,13 @@ fn operand_ty(
     func: &MirFn,
     op: &Operand,
     local_overrides: Option<&BTreeMap<LocalId, Ty>>,
+    fn_err_tys: Option<&BTreeMap<MirFnId, Ty>>,
 ) -> Option<Ty> {
     match op {
         Operand::Copy(place) | Operand::Move(place) => {
-            resolve_place_ty(program, func, place, local_overrides)
+            resolve_place_ty(program, func, place, local_overrides, fn_err_tys)
         }
-        Operand::Const(c) => mir_const_ty(program, c),
+        Operand::Const(c) => mir_const_ty(program, c, fn_err_tys),
     }
 }
 
@@ -1775,6 +1950,7 @@ fn resolve_place_ty(
     func: &MirFn,
     place: &Place,
     local_overrides: Option<&BTreeMap<LocalId, Ty>>,
+    _fn_err_tys: Option<&BTreeMap<MirFnId, Ty>>,
 ) -> Option<Ty> {
     let mut ty = local_overrides
         .and_then(|m| m.get(&place.local).cloned())
@@ -1933,9 +2109,13 @@ fn collect_operand_reads(op: &Operand, consuming: bool, ctx: &mut CollectCtx<'_>
                 });
             }
             if consuming && !place.projections.is_empty() {
-                if let Some(proj_ty) =
-                    resolve_place_ty(ctx.program, ctx.func, place, Some(ctx.local_overrides))
-                {
+                if let Some(proj_ty) = resolve_place_ty(
+                    ctx.program,
+                    ctx.func,
+                    place,
+                    Some(ctx.local_overrides),
+                    None,
+                ) {
                     if ctx.types.rc_kind(&proj_ty) != RcKind::Copy {
                         ctx.dup_places.push(place.clone());
                     }
@@ -1972,8 +2152,14 @@ fn collect_projected_def(
     ctx: &mut CollectCtx<'_>,
 ) {
     collect_place_index_reads(place, ctx);
-    if resolve_place_ty(ctx.program, ctx.func, place, Some(ctx.local_overrides))
-        .is_some_and(|ty| ctx.types.rc_kind(&ty) != RcKind::Copy)
+    if resolve_place_ty(
+        ctx.program,
+        ctx.func,
+        place,
+        Some(ctx.local_overrides),
+        None,
+    )
+    .is_some_and(|ty| ctx.types.rc_kind(&ty) != RcKind::Copy)
     {
         *def_proj = Some(place.clone());
         *def_proj_reads_base = ctx.read_locals.contains(&place.local);
