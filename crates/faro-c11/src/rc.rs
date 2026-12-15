@@ -2132,7 +2132,7 @@ fn resolve_call_arg_modes(
 fn builtin_arg_mode(target: &str, method: &str, arg_idx: usize) -> ParamMode {
     match (target, method, arg_idx) {
         ("Vec", "push" | "try_push", 1) => ParamMode::Take,
-        ("Vec", "set", 2) => ParamMode::Take,
+        ("Vec" | "MutSlice", "set", 2) => ParamMode::Take,
         ("Map", "insert", 1 | 2) => ParamMode::Take,
         ("Store", "insert", 1) => ParamMode::Take,
         ("Shared", "new" | "try_new" | "update", 0) => ParamMode::Take,

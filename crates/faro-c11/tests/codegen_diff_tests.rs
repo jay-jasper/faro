@@ -3748,3 +3748,1157 @@ pub fn test_store_and_shared_cow() uses [Alloc] {
         c_src
     );
 }
+
+#[test]
+fn diff_reviewer_mut_slice_set_strings_zero_leaks() {
+    // MutSlice.set on MutSlice<String> with both a dead (moved) and a live (duped)
+    // replacement String must execute with zero leaks under ISO C11 pedantic + check_leaks.
+    let sp = Span::new("mut_slice_set.faro", 0, 1);
+    let mut prog = MirProgram::new();
+
+    let vec_str_ty = Ty::Named {
+        name: "Vec".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+    let mut_slice_str_ty = Ty::Named {
+        name: "MutSlice".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+    let slice_str_ty = Ty::Named {
+        name: "Slice".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+    let opt_str_ty = Ty::Named {
+        name: "Option".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+
+    let mut tf = MirFn::new(
+        "test_mut_slice_set_strings",
+        "mut_slice_set.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    tf.is_test = true;
+
+    let l_vec = tf.alloc_local(Some("v".into()), vec_str_ty, false, true);
+    let l_ms = tf.alloc_local(Some("ms".into()), mut_slice_str_ty, false, true);
+    let l_arr = tf.alloc_local(None, slice_str_ty, false, false);
+    let l_s0 = tf.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let l_s1 = tf.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let l_dead = tf.alloc_local(
+        Some("dead_s".into()),
+        Ty::Prim(PrimTy::String),
+        false,
+        false,
+    );
+    let l_live = tf.alloc_local(
+        Some("live_s".into()),
+        Ty::Prim(PrimTy::String),
+        false,
+        false,
+    );
+    let l_opt0 = tf.alloc_local(None, opt_str_ty.clone(), false, false);
+    let l_opt1 = tf.alloc_local(None, opt_str_ty.clone(), false, false);
+    let l_exp = tf.alloc_local(None, opt_str_ty, false, false);
+    let l_b0 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_b1 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_b2 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_u = tf.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+
+    let b_new = tf.entry_block();
+    let b_push0 = tf.alloc_block();
+    let b_push1 = tf.alloc_block();
+    let b_ms = tf.alloc_block();
+    let b_dead_concat = tf.alloc_block();
+    let b_set0 = tf.alloc_block();
+    let b_live_concat = tf.alloc_block();
+    let b_set1 = tf.alloc_block();
+    let b_get0 = tf.alloc_block();
+    let b_get1 = tf.alloc_block();
+    let b_check = tf.alloc_block();
+    let b_ret = tf.alloc_block();
+
+    // v = Vec.new()
+    tf.set_terminator(
+        b_new,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "Vec".into(),
+                method: "new".into(),
+            },
+            args: Vec::new(),
+            dst: Place::local(l_vec),
+            next_bb: b_push0,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    // s0 = String.concat(["init", "-0"]); v.push(s0)
+    tf.push_stmt(
+        b_push0,
+        MirStmt::Assign(
+            Place::local(l_arr),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("init".into())),
+                Operand::Const(MirConst::Str("-0".into())),
+            ]),
+        ),
+    );
+    tf.set_terminator(
+        b_push0,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(l_arr)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_s0),
+            next_bb: b_push1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    let b_push1_call = tf.alloc_block();
+    tf.set_terminator(
+        b_push1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "Vec".into(),
+                method: "push".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(l_vec)),
+                    inout_place: Some(Place::local(l_vec)),
+                },
+                MirArg {
+                    operand: Operand::Move(Place::local(l_s0)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_u),
+            next_bb: b_push1_call,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    // s1 = String.concat(["init", "-1"]); v.push(s1)
+    let b_push1_do = tf.alloc_block();
+    tf.push_stmt(
+        b_push1_call,
+        MirStmt::Assign(
+            Place::local(l_arr),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("init".into())),
+                Operand::Const(MirConst::Str("-1".into())),
+            ]),
+        ),
+    );
+    tf.set_terminator(
+        b_push1_call,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(l_arr)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_s1),
+            next_bb: b_push1_do,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    tf.set_terminator(
+        b_push1_do,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "Vec".into(),
+                method: "push".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(l_vec)),
+                    inout_place: Some(Place::local(l_vec)),
+                },
+                MirArg {
+                    operand: Operand::Move(Place::local(l_s1)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_u),
+            next_bb: b_ms,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    // ms = v.as_mut_slice()
+    tf.set_terminator(
+        b_ms,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "Vec".into(),
+                method: "as_mut_slice".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(l_vec)),
+                inout_place: Some(Place::local(l_vec)),
+            }],
+            dst: Place::local(l_ms),
+            next_bb: b_dead_concat,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    // dead_s = String.concat(["dead", "-repl"]); MutSlice.set(inout ms, 0, Move(dead_s))
+    tf.push_stmt(
+        b_dead_concat,
+        MirStmt::Assign(
+            Place::local(l_arr),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("dead".into())),
+                Operand::Const(MirConst::Str("-repl".into())),
+            ]),
+        ),
+    );
+    tf.set_terminator(
+        b_dead_concat,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(l_arr)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_dead),
+            next_bb: b_set0,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    tf.set_terminator(
+        b_set0,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "MutSlice".into(),
+                method: "set".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(l_ms)),
+                    inout_place: Some(Place::local(l_ms)),
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::Usize))),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Move(Place::local(l_dead)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_u),
+            next_bb: b_live_concat,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    // live_s = String.concat(["live", "-repl"]); MutSlice.set(inout ms, 1, Copy(live_s))
+    tf.push_stmt(
+        b_live_concat,
+        MirStmt::Assign(
+            Place::local(l_arr),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("live".into())),
+                Operand::Const(MirConst::Str("-repl".into())),
+            ]),
+        ),
+    );
+    tf.set_terminator(
+        b_live_concat,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(l_arr)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_live),
+            next_bb: b_set1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    tf.set_terminator(
+        b_set1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "MutSlice".into(),
+                method: "set".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(l_ms)),
+                    inout_place: Some(Place::local(l_ms)),
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::Int(1, Ty::Prim(PrimTy::Usize))),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Copy(Place::local(l_live)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_u),
+            next_bb: b_get0,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    // Read back Vec[0], Vec[1], and verify live_s is still intact.
+    tf.set_terminator(
+        b_get0,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "Vec".into(),
+                method: "get".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(l_vec)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::Usize))),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_opt0),
+            next_bb: b_get1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    tf.set_terminator(
+        b_get1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "Vec".into(),
+                method: "get".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Move(Place::local(l_vec)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::Int(1, Ty::Prim(PrimTy::Usize))),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_opt1),
+            next_bb: b_check,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    tf.push_stmt(
+        b_check,
+        MirStmt::Assign(
+            Place::local(l_exp),
+            Rvalue::WrapOption(Some(Operand::Const(MirConst::Str("dead-repl".into())))),
+        ),
+    );
+    tf.push_stmt(
+        b_check,
+        MirStmt::Assign(
+            Place::local(l_b0),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Move(Place::local(l_opt0)),
+                Operand::Move(Place::local(l_exp)),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b_check,
+        MirStmt::Assign(
+            Place::local(l_exp),
+            Rvalue::WrapOption(Some(Operand::Const(MirConst::Str("live-repl".into())))),
+        ),
+    );
+    tf.push_stmt(
+        b_check,
+        MirStmt::Assign(
+            Place::local(l_b1),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Move(Place::local(l_opt1)),
+                Operand::Move(Place::local(l_exp)),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b_check,
+        MirStmt::Assign(
+            Place::local(l_b2),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Move(Place::local(l_live)),
+                Operand::Const(MirConst::Str("live-repl".into())),
+            ),
+        ),
+    );
+    let l_b01 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_ball = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    tf.push_stmt(
+        b_check,
+        MirStmt::Assign(
+            Place::local(l_b01),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(l_b0)),
+                Operand::Move(Place::local(l_b1)),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b_check,
+        MirStmt::Assign(
+            Place::local(l_ball),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(l_b01)),
+                Operand::Move(Place::local(l_b2)),
+            ),
+        ),
+    );
+    tf.set_terminator(
+        b_check,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(l_ball)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_u),
+            next_bb: b_ret,
+            unwind_fail_bb: None,
+            span: sp,
+        },
+    );
+    tf.set_terminator(b_ret, Terminator::Return(Operand::Const(MirConst::Unit)));
+    prog.alloc_fn(tf);
+
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "mut_slice_set_strings",
+        &prog,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "mut_slice_set_strings failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+    assert!(
+        c_src.contains("faro_str_dup(") && c_src.contains("faro_str_drop("),
+        "expected faro_str_dup/drop for live & overwritten String in MutSlice.set:\n{c_src}"
+    );
+}
+
+#[test]
+fn diff_reviewer_str_slice_utf8_trap_and_parse_i64() {
+    let parse_src = r#"
+@test
+pub fn test_parse_i64_boundaries() uses [Alloc] {
+    let s_min: String = String.concat(["-9223372036854775", "808"])
+    let s_ovf: String = String.concat(["-9223372036854775", "809"])
+    let min_i64: i64 = -9223372036854775807 - 1
+    assert(s_min.as_str().parse_i64() == Some(min_i64))
+    assert(s_ovf.as_str().parse_i64() == None)
+}
+"#;
+    assert_differential_tests_pass("parse_i64_boundaries_diff", parse_src);
+    let parse_mir = lower_faro_src("parse_i64_boundaries_pedantic", parse_src);
+    let (parse_c, parse_out) = compile_and_run_c11_pedantic(
+        "parse_i64_boundaries_pedantic",
+        &parse_mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        parse_out.status.code(),
+        Some(0),
+        "parse_i64_boundaries failed (status {:?}):\nstderr: {}\nC:\n{}",
+        parse_out.status.code(),
+        String::from_utf8_lossy(&parse_out.stderr),
+        parse_c
+    );
+
+    // UTF-8 continuation-byte boundary traps on start/end indices must trap in both faro-mir and C11 (exit 101).
+    for (label, call_expr) in [
+        ("utf8_slice_end_trap", r#"s.as_str().slice(0, 1)"#),
+        ("utf8_slice_start_trap", r#"s.as_str().slice(1, 2)"#),
+    ] {
+        let trap_src = format!(
+            r#"
+@test
+pub fn test_utf8_trap() uses [Alloc] {{
+    let s: String = "é"
+    let _bad = {call_expr}
+}}
+"#
+        );
+        let mir = lower_faro_src(label, &trap_src);
+        let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+        let report = interp.run_tests(None);
+        assert!(
+            !report.ok && report.failed == 1,
+            "expected faro-mir UTF-8 slice trap for {label}, got {report:#?}"
+        );
+
+        let (c_src, out) = compile_and_run_c11_pedantic(
+            label,
+            &mir,
+            &CodegenOptions {
+                emit_main: false,
+                emit_tests: true,
+                check_leaks: true,
+            },
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(101),
+            "expected native exit code 101 for {label}, got {:?}\nstderr: {}\nC:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr),
+            c_src
+        );
+    }
+}
+
+#[test]
+fn diff_reviewer_forall_exists_empty_reversed_and_string_capture() {
+    let sp = Span::new("quant_edge.faro", 0, 1);
+    let mut prog = MirProgram::new();
+
+    // Stateless predicate fn(i: i64) -> bool { i > 100 }
+    let mut pred_gt = MirFn::new(
+        "pred_gt",
+        "quant_edge.faro",
+        Ty::Prim(PrimTy::Bool),
+        sp.clone(),
+    );
+    let p_i = pred_gt.alloc_local(Some("i".into()), Ty::Prim(PrimTy::I64), false, false);
+    pred_gt.params.push(MirParam {
+        local: p_i,
+        name: "i".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::I64),
+    });
+    let p_res = pred_gt.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let pb0 = pred_gt.entry_block();
+    pred_gt.push_stmt(
+        pb0,
+        MirStmt::Assign(
+            Place::local(p_res),
+            Rvalue::Binary(
+                BinaryOp::Gt,
+                Operand::Copy(Place::local(p_i)),
+                Operand::Const(MirConst::Int(100, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    pred_gt.set_terminator(pb0, Terminator::Return(Operand::Move(Place::local(p_res))));
+    let pred_gt_id = prog.alloc_fn(pred_gt);
+
+    // String-capturing predicate: fn(tag: String, i: i64) -> bool { tag == "kept-tag" && i >= 0 }
+    let mut pred_str_cap = MirFn::new(
+        "pred_str_cap",
+        "quant_edge.faro",
+        Ty::Prim(PrimTy::Bool),
+        sp.clone(),
+    );
+    let c_tag =
+        pred_str_cap.alloc_local(Some("tag".into()), Ty::Prim(PrimTy::String), false, false);
+    let c_idx = pred_str_cap.alloc_local(Some("i".into()), Ty::Prim(PrimTy::I64), false, false);
+    pred_str_cap.params.push(MirParam {
+        local: c_tag,
+        name: "tag".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::String),
+    });
+    pred_str_cap.params.push(MirParam {
+        local: c_idx,
+        name: "i".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::I64),
+    });
+    let c_b_eq = pred_str_cap.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let c_b_ge = pred_str_cap.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let c_b_and = pred_str_cap.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let cb0 = pred_str_cap.entry_block();
+    pred_str_cap.push_stmt(
+        cb0,
+        MirStmt::Assign(
+            Place::local(c_b_eq),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(c_tag)),
+                Operand::Const(MirConst::Str("kept-tag".into())),
+            ),
+        ),
+    );
+    pred_str_cap.push_stmt(
+        cb0,
+        MirStmt::Assign(
+            Place::local(c_b_ge),
+            Rvalue::Binary(
+                BinaryOp::Ge,
+                Operand::Copy(Place::local(c_idx)),
+                Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    pred_str_cap.push_stmt(
+        cb0,
+        MirStmt::Assign(
+            Place::local(c_b_and),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(c_b_eq)),
+                Operand::Move(Place::local(c_b_ge)),
+            ),
+        ),
+    );
+    pred_str_cap.set_terminator(
+        cb0,
+        Terminator::Return(Operand::Move(Place::local(c_b_and))),
+    );
+    let pred_str_cap_id = prog.alloc_fn(pred_str_cap);
+
+    let fn_ty = Ty::Fn {
+        params: vec![(ParamMode::Borrow, Ty::Prim(PrimTy::I64))],
+        ret: Box::new(faro_types::ty::RetTy::pure(Ty::Prim(PrimTy::Bool))),
+        uses: Vec::new(),
+    };
+    let slice_str_ty = Ty::Named {
+        name: "Slice".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+
+    let mut tf = MirFn::new(
+        "test_quant_empty_reversed_and_cap",
+        "quant_edge.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    tf.is_test = true;
+
+    let rng_empty = tf.alloc_local(
+        None,
+        Ty::Range(Box::new(Ty::Prim(PrimTy::I64))),
+        false,
+        false,
+    );
+    let rng_rev = tf.alloc_local(
+        None,
+        Ty::Range(Box::new(Ty::Prim(PrimTy::I64))),
+        false,
+        false,
+    );
+    let rng_nonempty = tf.alloc_local(
+        None,
+        Ty::Range(Box::new(Ty::Prim(PrimTy::I64))),
+        false,
+        false,
+    );
+    let l_arr = tf.alloc_local(None, slice_str_ty, false, false);
+    let l_cap = tf.alloc_local(Some("tag".into()), Ty::Prim(PrimTy::String), false, false);
+    let l_cl = tf.alloc_local(None, fn_ty, false, false);
+    let l_fa_empty = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_fa_rev = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_ex_empty = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_ex_rev = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_fa_cap = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_ex_cap = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_cap_ok = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_u = tf.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+
+    let b0 = tf.entry_block();
+    let b1 = tf.alloc_block();
+    let b2 = tf.alloc_block();
+    let b3 = tf.alloc_block();
+    let b4 = tf.alloc_block();
+    let b5 = tf.alloc_block();
+    let b6 = tf.alloc_block();
+    let b7 = tf.alloc_block();
+    let b8 = tf.alloc_block();
+
+    // Heap-allocate `tag = String.concat(["kept", "-tag"])`
+    tf.push_stmt(
+        b0,
+        MirStmt::Assign(
+            Place::local(rng_empty),
+            Rvalue::Binary(
+                BinaryOp::Range,
+                Operand::Const(MirConst::Int(5, Ty::Prim(PrimTy::I64))),
+                Operand::Const(MirConst::Int(5, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b0,
+        MirStmt::Assign(
+            Place::local(rng_rev),
+            Rvalue::Binary(
+                BinaryOp::Range,
+                Operand::Const(MirConst::Int(5, Ty::Prim(PrimTy::I64))),
+                Operand::Const(MirConst::Int(2, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b0,
+        MirStmt::Assign(
+            Place::local(rng_nonempty),
+            Rvalue::Binary(
+                BinaryOp::Range,
+                Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::I64))),
+                Operand::Const(MirConst::Int(3, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b0,
+        MirStmt::Assign(
+            Place::local(l_arr),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("kept".into())),
+                Operand::Const(MirConst::Str("-tag".into())),
+            ]),
+        ),
+    );
+    tf.set_terminator(
+        b0,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(l_arr)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_cap),
+            next_bb: b1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    // Build capturing closure keeping `l_cap` copied/live across quantifiers.
+    tf.push_stmt(
+        b1,
+        MirStmt::Assign(
+            Place::local(l_cl),
+            Rvalue::Closure {
+                fn_id: pred_str_cap_id,
+                captures: vec![("tag".into(), Operand::Copy(Place::local(l_cap)))],
+            },
+        ),
+    );
+    tf.set_terminator(
+        b1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "forall".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(rng_empty)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::FnRef(pred_gt_id)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_fa_empty),
+            next_bb: b2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    tf.set_terminator(
+        b2,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "forall".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(rng_rev)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::FnRef(pred_gt_id)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_fa_rev),
+            next_bb: b3,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    tf.set_terminator(
+        b3,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "exists".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Move(Place::local(rng_empty)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::FnRef(pred_gt_id)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_ex_empty),
+            next_bb: b4,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    tf.set_terminator(
+        b4,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "exists".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Move(Place::local(rng_rev)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::FnRef(pred_gt_id)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_ex_rev),
+            next_bb: b5,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    tf.set_terminator(
+        b5,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "forall".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(rng_nonempty)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Copy(Place::local(l_cl)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_fa_cap),
+            next_bb: b6,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    tf.set_terminator(
+        b6,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "exists".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Move(Place::local(rng_nonempty)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Move(Place::local(l_cl)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(l_ex_cap),
+            next_bb: b7,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    // Combine all assertions into one boolean and call assert(...)
+    let l_not_ex_empty = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_not_ex_rev = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_acc1 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_acc2 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_acc3 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_acc4 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_acc5 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_acc6 = tf.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_not_ex_empty),
+            Rvalue::Unary(far_not(), Operand::Move(Place::local(l_ex_empty))),
+        ),
+    );
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_not_ex_rev),
+            Rvalue::Unary(far_not(), Operand::Move(Place::local(l_ex_rev))),
+        ),
+    );
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_cap_ok),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Move(Place::local(l_cap)),
+                Operand::Const(MirConst::Str("kept-tag".into())),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_acc1),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(l_fa_empty)),
+                Operand::Move(Place::local(l_fa_rev)),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_acc2),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(l_acc1)),
+                Operand::Move(Place::local(l_not_ex_empty)),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_acc3),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(l_acc2)),
+                Operand::Move(Place::local(l_not_ex_rev)),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_acc4),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(l_acc3)),
+                Operand::Move(Place::local(l_fa_cap)),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_acc5),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(l_acc4)),
+                Operand::Move(Place::local(l_ex_cap)),
+            ),
+        ),
+    );
+    tf.push_stmt(
+        b7,
+        MirStmt::Assign(
+            Place::local(l_acc6),
+            Rvalue::Binary(
+                BinaryOp::And,
+                Operand::Move(Place::local(l_acc5)),
+                Operand::Move(Place::local(l_cap_ok)),
+            ),
+        ),
+    );
+    tf.set_terminator(
+        b7,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(l_acc6)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_u),
+            next_bb: b8,
+            unwind_fail_bb: None,
+            span: sp,
+        },
+    );
+    tf.set_terminator(b8, Terminator::Return(Operand::Const(MirConst::Unit)));
+    prog.alloc_fn(tf);
+
+    let mut interp = Interpreter::new(prog.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.ok && report.passed == 1 && report.failed == 0,
+        "faro-mir quant_edge failed: {report:#?}"
+    );
+
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "quant_empty_rev_str_cap",
+        &prog,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "quant_empty_rev_str_cap failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+}
+
+#[test]
+fn diff_reviewer_nested_generic_vec_elem_ops_and_eq() {
+    let src = r#"
+fn dyn_s(prefix: str, n: i64) -> String {
+    return String.concat([prefix, "-", n.to_string().as_str()])
+}
+
+@test
+pub fn test_nested_vec_i64_and_string_same_program() uses [Alloc] {
+    let mut vvi1: Vec<Vec<i64>> = Vec.new()
+    vvi1.push([1, 2])
+    vvi1.push([3, 4])
+
+    let mut vvi2: Vec<Vec<i64>> = Vec.new()
+    vvi2.push([1, 2])
+    vvi2.push([3, 4])
+
+    let mut vvi3: Vec<Vec<i64>> = Vec.new()
+    vvi3.push([1, 99])
+    vvi3.push([3, 4])
+
+    assert(vvi1 == vvi2)
+    assert(vvi1 != vvi3)
+
+    let mut vvs1: Vec<Vec<String>> = Vec.new()
+    vvs1.push([dyn_s("a", 1), dyn_s("b", 2)])
+    vvs1.push([dyn_s("c", 3)])
+
+    let mut vvs2: Vec<Vec<String>> = Vec.new()
+    vvs2.push([dyn_s("a", 1), dyn_s("b", 2)])
+    vvs2.push([dyn_s("c", 3)])
+
+    let mut vvs3: Vec<Vec<String>> = Vec.new()
+    vvs3.push([dyn_s("a", 1), dyn_s("diff", 9)])
+    vvs3.push([dyn_s("c", 3)])
+
+    assert(vvs1 == vvs2)
+    assert(vvs1 != vvs3)
+
+    let mut vvs_copy: Vec<Vec<String>> = vvs1.copy()
+    assert(vvs_copy.pop() == Some(["c-3"]))
+    assert(vvs_copy.len() == 1)
+    assert(vvs1.len() == 2)
+}
+"#;
+    assert_differential_tests_pass("nested_generic_vec_diff", src);
+    let mir = lower_faro_src("nested_generic_vec_pedantic", src);
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "nested_generic_vec_pedantic",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "nested_generic_vec_pedantic failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+    assert!(
+        c_src.contains("faro_elem_ops_Vec_li64_g") && c_src.contains("faro_elem_ops_Vec_lstr_g"),
+        "expected distinct FaroElemOps descriptors for Vec<i64> vs Vec<str>:\n{c_src}"
+    );
+    assert!(
+        c_src.contains("faro_eq_vec_Vec_li64_g") && c_src.contains("faro_eq_vec_Vec_lstr_g"),
+        "expected distinct structural equality helpers for Vec<Vec<i64>> vs Vec<Vec<str>>:\n{c_src}"
+    );
+}

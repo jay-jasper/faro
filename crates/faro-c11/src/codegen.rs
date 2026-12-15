@@ -618,7 +618,10 @@ fn resolve_place_ty_static(
             },
             Projection::Deref => match &ty {
                 Ty::Named { name, args }
-                    if matches!(name.as_str(), "Ref" | "MutRef" | "Ptr" | "MutPtr") =>
+                    if matches!(
+                        name.as_str(),
+                        "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Shared"
+                    ) =>
                 {
                     args.first()?.clone()
                 }
@@ -1350,7 +1353,8 @@ impl<'a> HelperEmitter<'a> {
 
     fn ensure_composite_eq(&mut self, program: &MirProgram, ty: &Ty) -> Result<String, String> {
         let c_ty = c_ty_str(self.types, ty)?;
-        let fn_name = format!("faro_eq_{c_ty}");
+        let safe_id = mangle_ident(&crate::builtins::canonical_elem_type_key(ty));
+        let fn_name = format!("faro_eq_{safe_id}");
         if !self.emitted_eqs.insert(fn_name.clone()) {
             return Ok(fn_name);
         }
@@ -1507,16 +1511,7 @@ impl<'a> HelperEmitter<'a> {
     ) -> Result<String, String> {
         let elem_norm = normalize_ty(elem_ty);
         let elem_c = c_ty_str(self.types, &elem_norm)?;
-        let safe_elem: String = elem_c
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe_elem = mangle_ident(&crate::builtins::canonical_elem_type_key(&elem_norm));
         let kind = if is_vec { "vec" } else { "slice" };
         let fn_name = format!("faro_eq_{kind}_{safe_elem}");
         if !self.emitted_eqs.insert(fn_name.clone()) {

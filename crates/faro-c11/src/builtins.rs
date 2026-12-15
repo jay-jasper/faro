@@ -3,7 +3,7 @@
 use crate::codegen::{
     c_string_literal, c_ty_str, normalize_ty, FnEmitCtx, HelperEmitter, PreparedCall,
 };
-use crate::mangle::mangle_field_name;
+use crate::mangle::{mangle_field_name, mangle_ident};
 use crate::types::CTypeRegistry;
 use faro_diag::Span;
 use faro_mir::{MirArg, MirConst, MirProgram, Operand};
@@ -59,18 +59,77 @@ fn prim_from_name(name: &str) -> Option<PrimTy> {
     }
 }
 
-fn sanitize_c_ident(c_ty: &str) -> String {
-    let mut out = String::with_capacity(c_ty.len());
-    for ch in c_ty.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else if ch == '*' {
-            out.push_str("ptr");
-        } else {
-            out.push('_');
+/// Returns a canonical, generic-preserving structural key for `ty` suitable for
+/// keying/mangling per-type helper descriptors (`FaroElemOps`, `faro_eq_*`, `faro_shared_drop_*`).
+pub(crate) fn canonical_elem_type_key(ty: &Ty) -> String {
+    match ty {
+        Ty::Prim(p) => match p {
+            PrimTy::Unit | PrimTy::Never => "unit".to_string(),
+            PrimTy::Bool => "bool".to_string(),
+            PrimTy::Char => "char".to_string(),
+            PrimTy::I8 => "i8".to_string(),
+            PrimTy::I16 => "i16".to_string(),
+            PrimTy::I32 => "i32".to_string(),
+            PrimTy::I64 => "i64".to_string(),
+            PrimTy::Isize => "isize".to_string(),
+            PrimTy::U8 => "u8".to_string(),
+            PrimTy::U16 => "u16".to_string(),
+            PrimTy::U32 => "u32".to_string(),
+            PrimTy::U64 => "u64".to_string(),
+            PrimTy::Usize => "usize".to_string(),
+            PrimTy::F32 => "f32".to_string(),
+            PrimTy::F64 => "f64".to_string(),
+            PrimTy::String | PrimTy::Str | PrimTy::StaticStr => "str".to_string(),
+        },
+        Ty::IntVar => "i64".to_string(),
+        Ty::FloatVar => "f64".to_string(),
+        Ty::StrLit => "str".to_string(),
+        Ty::Error => "unit".to_string(),
+        Ty::TypeParam(tp) => format!("TypeParam<{tp}>"),
+        Ty::Range(inner) => format!("Range<{}>", canonical_elem_type_key(inner)),
+        Ty::Array(elem, len) => format!("Array<{};{len}>", canonical_elem_type_key(elem)),
+        Ty::Tuple(elems) => {
+            if elems.is_empty() {
+                "unit".to_string()
+            } else {
+                let parts: Vec<String> = elems.iter().map(canonical_elem_type_key).collect();
+                format!("Tuple<{}>", parts.join(","))
+            }
+        }
+        Ty::Fn { params, ret, .. } => {
+            let ps: Vec<String> = params
+                .iter()
+                .map(|(mode, pty)| format!("{mode:?}:{}", canonical_elem_type_key(pty)))
+                .collect();
+            let errs: Vec<&str> = ret.errors.iter().map(String::as_str).collect();
+            format!(
+                "Fn({})->{};{}",
+                ps.join(","),
+                canonical_elem_type_key(&ret.ty),
+                errs.join("|")
+            )
+        }
+        Ty::ErrorUnion(errs) => {
+            if errs.is_empty() {
+                "unit".to_string()
+            } else {
+                let parts: Vec<&str> = errs.iter().map(String::as_str).collect();
+                format!("ErrorUnion<{}>", parts.join("|"))
+            }
+        }
+        Ty::Named { name, args } => {
+            if args.is_empty() {
+                match name.as_str() {
+                    "String" | "str" => "str".to_string(),
+                    "Bytes" => "Vec<u8>".to_string(),
+                    other => other.to_string(),
+                }
+            } else {
+                let arg_keys: Vec<String> = args.iter().map(canonical_elem_type_key).collect();
+                format!("{name}<{}>", arg_keys.join(","))
+            }
         }
     }
-    out
 }
 
 fn is_flat_scalar_for_memcmp(program: &MirProgram, ty: &Ty) -> bool {
@@ -418,15 +477,14 @@ pub(crate) fn ensure_elem_ops(
     }
 
     let c_ty = c_ty_str(helpers.types, &norm)?;
-    let safe_id = sanitize_c_ident(&c_ty);
-    if let Some(existing) = helpers.emitted_elem_ops.get(&safe_id) {
+    let cache_key = canonical_elem_type_key(&norm);
+    if let Some(existing) = helpers.emitted_elem_ops.get(&cache_key) {
         return Ok(existing.clone());
     }
 
+    let safe_id = mangle_ident(&cache_key);
     let ops_name = format!("faro_elem_ops_{safe_id}");
-    helpers
-        .emitted_elem_ops
-        .insert(safe_id.clone(), ops_name.clone());
+    helpers.emitted_elem_ops.insert(cache_key, ops_name.clone());
 
     let dup_ptr = if let Some(dup_fn) = helpers.types.dup_fn_name(&norm) {
         let fn_name = format!("faro_elem_dup_{safe_id}");
@@ -532,7 +590,7 @@ fn ensure_shared_drop_fn(helpers: &mut HelperEmitter<'_>, inner_ty: &Ty) -> Resu
         return Ok("NULL".to_string());
     };
     let c_ty = c_ty_str(helpers.types, &norm)?;
-    let safe_id = sanitize_c_ident(&c_ty);
+    let safe_id = mangle_ident(&canonical_elem_type_key(&norm));
     let fn_name = format!("faro_shared_drop_{safe_id}");
     if helpers.emitted_shared_drops.insert(fn_name.clone()) {
         let _ = writeln!(
@@ -755,22 +813,12 @@ fn c_size_or_align_expr(
         "String" | "Vec" | "Map" | "Shared" | "Store" | "Handle" | "Signal" | "View" | "Ref"
         | "MutRef" | "Ptr" | "MutPtr" | "Mmio" => Ok(format!("((size_t){op}(void *))")),
         other => {
-            if ctx.program.structs.contains_key(other) {
-                let sty = Ty::Named {
-                    name: other.to_string(),
-                    args: Vec::new(),
-                };
-                if let Some(c_ty) = ctx.types.c_type_of(&sty) {
-                    return Ok(format!("((size_t){op}({c_ty}))"));
-                }
-            }
-            if let Some(variants) = ctx.program.enums.get(other) {
-                let val = if variants.len() <= 256 {
-                    1usize
-                } else {
-                    4usize
-                };
-                return Ok(format!("((size_t){val}u)"));
+            let nty = Ty::Named {
+                name: other.to_string(),
+                args: Vec::new(),
+            };
+            if let Some(c_ty) = ctx.types.c_type_of(&nty) {
+                return Ok(format!("((size_t){op}({c_ty}))"));
             }
             Ok(format!("((size_t){op}(void *))"))
         }
