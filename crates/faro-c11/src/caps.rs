@@ -1,7 +1,8 @@
 //! Capability analysis, static devirtualization, and stack-frame planning for C11 codegen.
 
+use crate::codegen::{coerce_err_expr_with_helpers, HelperEmitter};
 use crate::mangle::{mangle_field_name, mangle_fn_name, mangle_ident};
-use crate::rc::{infer_program_type_info, is_result_ty, ProgramTypeInfo};
+use crate::rc::{infer_program_type_info, is_result_ty, ErrCollector, ProgramTypeInfo};
 use crate::types::CTypeRegistry;
 use faro_mir::{
     BlockId, ContractMode, MirCallee, MirConst, MirFn, MirFnId, MirProgram, MirStmt, Operand,
@@ -745,11 +746,35 @@ pub(crate) fn compute_dynamic_vtable_ops(
             let needs_caps = impl_fns
                 .iter()
                 .any(|f| cap_analysis.cap_using_fns.contains(&f.id));
-            let fallible_fn = impl_fns.iter().copied().find(|f| f.is_fallible);
-            let (ret_ty, is_fallible) = if let Some(ff) = fallible_fn {
-                (type_info.fn_c_ret_ty(ff), true)
+            let is_fallible = impl_fns
+                .iter()
+                .any(|f| f.is_fallible || is_result_ty(&f.ret_ty));
+            let ret_ty = if is_fallible {
+                let ok_ty = match &first_fn.ret_ty {
+                    Ty::Named { name, args } if name == "Result" && !args.is_empty() => {
+                        args[0].clone()
+                    }
+                    other => other.clone(),
+                };
+                let mut errs = ErrCollector::default();
+                for f in &impl_fns {
+                    let f_ret = type_info.fn_c_ret_ty(f);
+                    if let Ty::Named { name, args } = &f_ret {
+                        if name == "Result" && args.len() >= 2 {
+                            errs.add_ty(program, &args[1]);
+                        }
+                    }
+                    if let Some(err_ty) = type_info.fn_err_tys.get(&f.id) {
+                        errs.add_ty(program, err_ty);
+                    }
+                }
+                let merged_err = errs.to_ty();
+                Ty::Named {
+                    name: "Result".into(),
+                    args: vec![ok_ty, merged_err],
+                }
             } else {
-                (type_info.fn_c_ret_ty(first_fn), false)
+                type_info.fn_c_ret_ty(first_fn)
             };
             ops.push(DynamicVtableOp {
                 op_name: op_name.clone(),
@@ -848,6 +873,7 @@ pub(crate) fn emit_cap_type_decls(
 }
 
 /// Emits adapter functions and `static const FaroCapVtable_*` instances for `Dynamic` capabilities.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_cap_vtables_and_adapters(
     program: &MirProgram,
     cap_analysis: &CapAnalysis,
@@ -855,6 +881,7 @@ pub(crate) fn emit_cap_vtables_and_adapters(
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
+    helpers: &mut HelperEmitter<'_>,
     out: &mut String,
 ) -> Result<(), String> {
     if cap_analysis.caps.is_empty() {
@@ -955,14 +982,50 @@ pub(crate) fn emit_cap_vtables_and_adapters(
                     out.push_str("    (void)faro_caps;\n");
                 }
                 let actual_ret_ty = type_info.fn_c_ret_ty(op_fn);
+                let actual_c = types
+                    .c_type_of(&actual_ret_ty)
+                    .ok_or_else(|| format!("unregistered type `{}`", actual_ret_ty.display()))?;
                 if vop.is_fallible && !op_fn.is_fallible && is_result_ty(&vop.ret_ty) {
-                    let actual_c = types.c_type_of(&actual_ret_ty).ok_or_else(|| {
-                        format!("unregistered type `{}`", actual_ret_ty.display())
-                    })?;
                     let _ = writeln!(out, "    {actual_c} raw = {c_fn}({});", fwd_args.join(", "));
                     let _ = writeln!(out, "    {ret_c} out = {{0}};");
                     out.push_str("    out.is_ok = true;\n");
                     out.push_str("    out.u.ok = raw;\n");
+                    out.push_str("    return out;\n");
+                } else if vop.is_fallible
+                    && is_result_ty(&vop.ret_ty)
+                    && is_result_ty(&actual_ret_ty)
+                    && actual_c != ret_c
+                {
+                    let actual_err_ty = match &actual_ret_ty {
+                        Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
+                            args[1].clone()
+                        }
+                        _ => Ty::Prim(PrimTy::Unit),
+                    };
+                    let vop_err_ty = match &vop.ret_ty {
+                        Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
+                            args[1].clone()
+                        }
+                        _ => Ty::Prim(PrimTy::Unit),
+                    };
+                    let coerced_err = coerce_err_expr_with_helpers(
+                        program,
+                        types,
+                        helpers,
+                        &op_fn.name,
+                        "raw.u.err",
+                        &actual_err_ty,
+                        &vop_err_ty,
+                    )?;
+                    let _ = writeln!(out, "    {actual_c} raw = {c_fn}({});", fwd_args.join(", "));
+                    let _ = writeln!(out, "    {ret_c} out = {{0}};");
+                    out.push_str("    if (raw.is_ok) {\n");
+                    out.push_str("        out.is_ok = true;\n");
+                    out.push_str("        out.u.ok = raw.u.ok;\n");
+                    out.push_str("    } else {\n");
+                    out.push_str("        out.is_ok = false;\n");
+                    let _ = writeln!(out, "        out.u.err = {coerced_err};");
+                    out.push_str("    }\n");
                     out.push_str("    return out;\n");
                 } else {
                     let _ = writeln!(out, "    return {c_fn}({});", fwd_args.join(", "));

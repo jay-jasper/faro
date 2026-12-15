@@ -1356,3 +1356,169 @@ pub fn main() {
     assert!(!pure_emitted.c_source.contains("FaroCapFrame"));
     assert!(!pure_emitted.c_source.contains("FaroCapVtable"));
 }
+
+#[test]
+fn diff_inout_rc_cap_unused_after_with_dynamic_error_union_widening_and_loop_owned_cap() {
+    let src = r#"
+pub enum ErrA {
+    BadA(i64),
+}
+
+pub enum ErrB {
+    BadB(String),
+}
+
+pub cap Logger {
+    fn log(inout self, msg: String) uses [Alloc]
+}
+
+struct MemLogger {
+    entries: Vec<String>,
+}
+
+impl Logger for MemLogger {
+    fn log(inout self, msg: String) uses [Alloc] {
+        self.entries.push(msg)
+    }
+}
+
+pub cap Backend {
+    fn call(inout self, fail_it: bool) -> u64 ! ErrA | ErrB uses [Alloc]
+}
+
+struct ImplA {
+    code: i64,
+}
+
+struct ImplB {
+    tag: String,
+}
+
+impl Backend for ImplA {
+    fn call(inout self, fail_it: bool) -> u64 ! ErrA | ErrB uses [Alloc] {
+        if fail_it {
+            fail ErrA.BadA(self.code)
+        }
+        return 11
+    }
+}
+
+impl Backend for ImplB {
+    fn call(inout self, fail_it: bool) -> u64 ! ErrA | ErrB uses [Alloc] {
+        if fail_it {
+            fail ErrB.BadB(self.tag)
+        }
+        return 22
+    }
+}
+
+pub cap TagBag {
+    fn count(self) -> usize
+}
+
+struct OwnedBag {
+    items: Vec<String>,
+}
+
+impl TagBag for OwnedBag {
+    fn count(self) -> usize {
+        return self.items.len()
+    }
+}
+
+fn use_unused_after_with(msg: String) {
+    // `log` is RC-managed and NEVER referenced after `with` closes!
+    // RC analysis must keep `log` live until `PopCap` (never drop right after `PushCap`).
+    let mut log = MemLogger(entries: Vec.new())
+    with { Logger: inout log } {
+        Logger.log(msg)
+        Logger.log("second")
+    }
+}
+
+fn call_backend_propagate(fail_it: bool) -> u64 ! ErrA | ErrB {
+    let v = Backend.call(fail_it)?
+    return v + 1
+}
+
+fn loop_with_owned_cap(n: usize) -> usize {
+    let mut i: usize = 0
+    let mut total: usize = 0
+    while i < n {
+        i = i + 1
+        let mut bag = OwnedBag(items: Vec.new())
+        bag.items.push("x")
+        with { TagBag: bag } {
+            if i == 2 {
+                continue
+            }
+            total = total + TagBag.count()
+            if i == 4 {
+                break
+            }
+        }
+    }
+    return total
+}
+
+@test
+fn test_inout_liveness_dynamic_err_widening_and_loop_owned_cap() {
+    // (a) RC-managed `inout` cap binding not referenced after `with`
+    use_unused_after_with("first")
+
+    // (b) Dynamic fallible cap: ImplA fails only with ErrA, ImplB fails only with ErrB -> widened to ErrA | ErrB
+    let mut a = ImplA(code: 42)
+    with { Backend: inout a } {
+        assert(call_backend_propagate(false) == Ok(12))
+        match call_backend_propagate(true) {
+            Ok(_) => assert(false),
+            Err(ErrA.BadA(c)) => assert(c == 42),
+            Err(ErrB.BadB(_)) => assert(false),
+        }
+    }
+    let mut b = ImplB(tag: "oops")
+    with { Backend: inout b } {
+        assert(call_backend_propagate(false) == Ok(23))
+        match call_backend_propagate(true) {
+            Ok(_) => assert(false),
+            Err(ErrA.BadA(_)) => assert(false),
+            Err(ErrB.BadB(s)) => assert(s == "oops"),
+        }
+    }
+
+    // (c) Owned RC cap binding inside while loop with continue/break
+    assert(loop_with_owned_cap(6) == 3)
+}
+"#;
+
+    let mir = lower_src("inout_live_widening_loop", src);
+    let analysis = analyze_caps(&mir);
+    assert_eq!(
+        analysis.caps.get("Backend"),
+        Some(&CapDispatchMode::Dynamic)
+    );
+
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert_eq!(report.failed, 0, "faro-mir failed: {report:?}");
+    assert_eq!(report.passed, 1);
+
+    let (emitted, out) = compile_and_run_pedantic(
+        "inout_live_widening_loop",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "native C11 failed with {:?}\nstderr:\n{}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        emitted.c_source
+    );
+}

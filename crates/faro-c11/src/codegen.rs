@@ -63,13 +63,13 @@ enum NarrowFact {
 pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOutput, String> {
     let type_info = infer_program_type_info(program);
     let mut types = CTypeRegistry::from_program(program)?;
-    ensure_program_types_registered(program, &type_info, &mut types);
-
-    let emitted_fns = collect_emitted_fns(program, opts.contract_mode);
-    let old_ctx_plan = compute_old_ctx_plan(program, &emitted_fns, opts.contract_mode);
     let cap_analysis = analyze_caps_with_mode(program, opts.contract_mode);
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
     let dynamic_ops = compute_dynamic_vtable_ops(program, &cap_analysis, &type_info);
+    ensure_program_types_registered(program, &type_info, &dynamic_ops, &mut types);
+
+    let emitted_fns = collect_emitted_fns(program, opts.contract_mode);
+    let old_ctx_plan = compute_old_ctx_plan(program, &emitted_fns, opts.contract_mode);
     let closure_wrappers =
         collect_closure_wrappers(program, &emitted_fns, &old_ctx_plan, &type_info, &mut types);
     let rc_plans =
@@ -117,6 +117,20 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
         &mut closure_decls,
     )?;
 
+    let mut cap_vtables_decls = String::new();
+    if emit_cap_ctx {
+        emit_cap_vtables_and_adapters(
+            program,
+            &cap_analysis,
+            &dynamic_ops,
+            &type_info,
+            &types,
+            &fn_names,
+            &mut helpers,
+            &mut cap_vtables_decls,
+        )?;
+    }
+
     let mut out = String::with_capacity(4096 + fn_bodies.len() + closure_decls.len());
     out.push_str("#include \"faro_rt.h\"\n");
     out.push_str("#include <inttypes.h>\n");
@@ -155,17 +169,7 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
         &fn_names,
         &mut out,
     )?;
-    if emit_cap_ctx {
-        emit_cap_vtables_and_adapters(
-            program,
-            &cap_analysis,
-            &dynamic_ops,
-            &type_info,
-            &types,
-            &fn_names,
-            &mut out,
-        )?;
-    }
+    out.push_str(&cap_vtables_decls);
     out.push_str(&closure_decls);
     out.push_str(&fn_bodies);
 
@@ -243,6 +247,7 @@ fn register_nested_fn_ret_tys(ty: &Ty, types: &mut CTypeRegistry) {
 fn ensure_program_types_registered(
     program: &MirProgram,
     type_info: &ProgramTypeInfo,
+    dynamic_ops: &BTreeMap<String, Vec<DynamicVtableOp>>,
     types: &mut CTypeRegistry,
 ) {
     let _ = types.c_type(&Ty::Prim(PrimTy::Unit));
@@ -290,6 +295,21 @@ fn ensure_program_types_registered(
     for ((_, impl_type), ops) in &program.cap_impls {
         let impl_ty = resolve_cap_impl_ty(program, impl_type, ops);
         let _ = types.c_type(&impl_ty);
+    }
+    for vops in dynamic_ops.values() {
+        for vop in vops {
+            let _ = types.c_type(&vop.ret_ty);
+            register_nested_fn_ret_tys(&vop.ret_ty, types);
+            if let Ty::Named { name, args } = &vop.ret_ty {
+                if name == "Result" && args.len() >= 2 {
+                    let _ = types.c_type(&args[1]);
+                }
+            }
+            for (_, pty) in &vop.params {
+                let _ = types.c_type(pty);
+                register_nested_fn_ret_tys(pty, types);
+            }
+        }
     }
     for func in &program.fns {
         for bb in &func.blocks {
@@ -870,25 +890,42 @@ fn emit_fn_forward_decls(
         let gname = const_global_c_name(name);
         let inited = const_inited_c_name(name);
         let getter = const_getter_c_name(name);
-        let cap_arg = if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&init_fn_id) {
-            "NULL"
+        if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&init_fn_id) {
+            let _ = writeln!(
+                out,
+                "FARO_MAYBE_UNUSED static {c_ty} {getter}(void) {{\n\
+                 \x20   if (!{inited}) {{\n\
+                 \x20       FaroCapCtx faro_caps = {{0}};\n\
+                 \x20       {gname} = {c_fn}(&faro_caps);\n\
+                 \x20       {inited} = true;\n\
+                 \x20   }}\n\
+                 \x20   return {gname};\n\
+                 }}\n"
+            );
         } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "FARO_MAYBE_UNUSED static {c_ty} {getter}(void) {{\n\
-             \x20   if (!{inited}) {{\n\
-             \x20       {gname} = {c_fn}({cap_arg});\n\
-             \x20       {inited} = true;\n\
-             \x20   }}\n\
-             \x20   return {gname};\n\
-             }}\n"
-        );
+            let _ = writeln!(
+                out,
+                "FARO_MAYBE_UNUSED static {c_ty} {getter}(void) {{\n\
+                 \x20   if (!{inited}) {{\n\
+                 \x20       {gname} = {c_fn}();\n\
+                 \x20       {inited} = true;\n\
+                 \x20   }}\n\
+                 \x20   return {gname};\n\
+                 }}\n"
+            );
+        }
     }
 
     // faro_init_globals
     out.push_str("FARO_MAYBE_UNUSED static void faro_init_globals(void) {\n");
+    let any_static_uses_caps = emit_cap_ctx
+        && program
+            .statics
+            .iter()
+            .any(|st| cap_analysis.cap_using_fns.contains(&st.init_fn));
+    if any_static_uses_caps {
+        out.push_str("    FaroCapCtx faro_caps = {0};\n");
+    }
     for name in program.consts.keys() {
         let getter = const_getter_c_name(name);
         let _ = writeln!(out, "    (void){getter}();");
@@ -899,7 +936,7 @@ fn emit_fn_forward_decls(
             .ok_or_else(|| format!("missing mangled name for {}", st.init_fn))?;
         let gname = static_global_c_name(&st.name);
         let cap_arg = if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&st.init_fn) {
-            "NULL"
+            "&faro_caps"
         } else {
             ""
         };
@@ -3406,7 +3443,7 @@ fn compute_error_side_locals(
         .collect()
 }
 
-fn coerce_err_expr_with_helpers(
+pub(crate) fn coerce_err_expr_with_helpers(
     program: &MirProgram,
     types: &CTypeRegistry,
     helpers: &mut HelperEmitter<'_>,
@@ -4048,12 +4085,36 @@ fn emit_stmt(
                         let _ = writeln!(out, "    faro_cap_frame_{k}.vtable = &{vt_name};");
                     }
                 }
-                let _ = writeln!(out, "    faro_cap_frame_{k}.prev = faro_caps->cap_{cap_c};");
-                let _ = writeln!(out, "    faro_caps->cap_{cap_c} = &faro_cap_frame_{k};");
-            }
-            let _ = writeln!(out, "    faro_cap_active_{k} = true;");
-            if ctx.cap_stack_plan.needs_runtime_stack {
-                let _ = writeln!(out, "    faro_cap_stk[faro_cap_sp++] = {k};");
+                if !ctx.cap_stack_plan.needs_runtime_stack {
+                    let _ = writeln!(
+                        out,
+                        "    if (!faro_cap_active_{k}) {{\n\
+                         \x20       faro_cap_frame_{k}.prev = faro_caps->cap_{cap_c};\n\
+                         \x20       faro_caps->cap_{cap_c} = &faro_cap_frame_{k};\n\
+                         \x20       faro_cap_active_{k} = true;\n\
+                         \x20   }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    if (!faro_cap_active_{k}) {{\n\
+                         \x20       faro_cap_frame_{k}.prev = faro_caps->cap_{cap_c};\n\
+                         \x20       faro_caps->cap_{cap_c} = &faro_cap_frame_{k};\n\
+                         \x20       faro_cap_active_{k} = true;\n\
+                         \x20       faro_cap_stk[faro_cap_sp++] = {k};\n\
+                         \x20   }}"
+                    );
+                }
+            } else {
+                if ctx.cap_stack_plan.needs_runtime_stack {
+                    let _ = writeln!(
+                        out,
+                        "    if (!faro_cap_active_{k}) {{\n\
+                         \x20       faro_cap_stk[faro_cap_sp++] = {k};\n\
+                         \x20   }}"
+                    );
+                }
+                let _ = writeln!(out, "    faro_cap_active_{k} = true;");
             }
             if let Some(ops) = after_ops {
                 for op in ops {

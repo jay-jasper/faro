@@ -154,13 +154,13 @@ fn ret_errors_to_ty(errors: &BTreeSet<String>) -> Option<Ty> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct ErrCollector {
-    enums: BTreeSet<String>,
-    other: Option<Ty>,
+pub(crate) struct ErrCollector {
+    pub(crate) enums: BTreeSet<String>,
+    pub(crate) other: Option<Ty>,
 }
 
 impl ErrCollector {
-    fn add_ty(&mut self, program: &MirProgram, ty: &Ty) -> bool {
+    pub(crate) fn add_ty(&mut self, program: &MirProgram, ty: &Ty) -> bool {
         let mut changed = false;
         match ty {
             Ty::Error | Ty::Prim(PrimTy::Never) => {}
@@ -197,7 +197,7 @@ impl ErrCollector {
         changed
     }
 
-    fn merge(&mut self, other: &Self) -> bool {
+    pub(crate) fn merge(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for e in &other.enums {
             if self.enums.insert(e.clone()) {
@@ -213,7 +213,7 @@ impl ErrCollector {
         changed
     }
 
-    fn to_ty(&self) -> Ty {
+    pub(crate) fn to_ty(&self) -> Ty {
         if !self.enums.is_empty() {
             if self.enums.len() == 1 {
                 Ty::Named {
@@ -1224,7 +1224,8 @@ fn analyze_fn_rc_with_overrides(
     };
 
     // Precompute per-block statement/terminator effects and successor lists.
-    let block_stmt_effects: Vec<Vec<Effects>> = func
+    let cap_inout_borrows = compute_fn_cap_inout_borrows(func);
+    let mut block_stmt_effects: Vec<Vec<Effects>> = func
         .blocks
         .iter()
         .map(|bb| {
@@ -1244,7 +1245,27 @@ fn analyze_fn_rc_with_overrides(
                 .collect()
         })
         .collect();
-    let block_term_effects: Vec<Effects> = func
+    for ((bb_idx, stmt_idx), locals) in &cap_inout_borrows.pop_borrows {
+        if let Some(eff) = block_stmt_effects
+            .get_mut(*bb_idx)
+            .and_then(|v| v.get_mut(*stmt_idx))
+        {
+            let mut extra = BTreeSet::new();
+            for &local in locals {
+                if rc_locals.contains(&local) && !eff.reads.iter().any(|r| r.local == local) {
+                    eff.reads.push(ReadAccess {
+                        local,
+                        kind: ReadKind::Borrow,
+                    });
+                    extra.insert(local);
+                }
+            }
+            if !extra.is_empty() {
+                extend_reads_with_borrow_deps(&extra, &rc_locals, &borrow_deps, &mut eff.reads);
+            }
+        }
+    }
+    let mut block_term_effects: Vec<Effects> = func
         .blocks
         .iter()
         .map(|bb| {
@@ -1262,6 +1283,36 @@ fn analyze_fn_rc_with_overrides(
             )
         })
         .collect();
+    for (bb_idx, locals) in &cap_inout_borrows.term_borrows {
+        if let (Some(bb), Some(eff)) = (
+            func.blocks.get(*bb_idx),
+            block_term_effects.get_mut(*bb_idx),
+        ) {
+            if matches!(
+                bb.terminator,
+                Terminator::Return(_)
+                    | Terminator::Fail(_)
+                    | Terminator::Call {
+                        unwind_fail_bb: None,
+                        ..
+                    }
+            ) {
+                let mut extra = BTreeSet::new();
+                for &local in locals {
+                    if rc_locals.contains(&local) && !eff.reads.iter().any(|r| r.local == local) {
+                        eff.reads.push(ReadAccess {
+                            local,
+                            kind: ReadKind::Borrow,
+                        });
+                        extra.insert(local);
+                    }
+                }
+                if !extra.is_empty() {
+                    extend_reads_with_borrow_deps(&extra, &rc_locals, &borrow_deps, &mut eff.reads);
+                }
+            }
+        }
+    }
     let block_succs: Vec<Vec<BlockId>> = func
         .blocks
         .iter()
@@ -1966,6 +2017,70 @@ fn compute_borrow_deps(
         }
     }
     deps
+}
+
+#[derive(Default)]
+struct CapInoutBorrows {
+    pop_borrows: BTreeMap<(usize, usize), BTreeSet<LocalId>>,
+    term_borrows: BTreeMap<usize, BTreeSet<LocalId>>,
+}
+
+type CapInoutStack = Vec<(usize, usize, Option<LocalId>)>;
+
+fn compute_fn_cap_inout_borrows(func: &MirFn) -> CapInoutBorrows {
+    let mut out = CapInoutBorrows::default();
+    let has_push_cap = func.blocks.iter().any(|bb| {
+        bb.stmts
+            .iter()
+            .any(|s| matches!(s, MirStmt::PushCap { .. }))
+    });
+    if func.blocks.is_empty() || !has_push_cap {
+        return out;
+    }
+
+    let mut visited: BTreeSet<(usize, CapInoutStack)> = BTreeSet::new();
+    let mut queue: VecDeque<(usize, CapInoutStack)> = VecDeque::new();
+    visited.insert((0, Vec::new()));
+    queue.push_back((0, Vec::new()));
+
+    while let Some((bb_idx, mut stack)) = queue.pop_front() {
+        let Some(bb) = func.blocks.get(bb_idx) else {
+            continue;
+        };
+        for (stmt_idx, stmt) in bb.stmts.iter().enumerate() {
+            match stmt {
+                MirStmt::PushCap { inout_place, .. } => {
+                    let entry = (bb_idx, stmt_idx, inout_place.as_ref().map(|p| p.local));
+                    if !stack.contains(&entry) {
+                        stack.push(entry);
+                    }
+                }
+                MirStmt::PopCap => {
+                    if let Some((_, _, Some(base_local))) = stack.pop() {
+                        out.pop_borrows
+                            .entry((bb_idx, stmt_idx))
+                            .or_default()
+                            .insert(base_local);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, _, opt_local) in &stack {
+            if let Some(base_local) = opt_local {
+                out.term_borrows
+                    .entry(bb_idx)
+                    .or_default()
+                    .insert(*base_local);
+            }
+        }
+        for succ in unique_successors(&bb.terminator) {
+            if succ.0 < func.blocks.len() && visited.insert((succ.0, stack.clone())) {
+                queue.push_back((succ.0, stack.clone()));
+            }
+        }
+    }
+    out
 }
 
 fn extend_reads_with_borrow_deps(
