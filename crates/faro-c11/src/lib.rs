@@ -49,6 +49,14 @@ impl Default for CcConfig {
     }
 }
 
+impl CcConfig {
+    /// Appends an optimization flag (e.g. `-O0` or `-O2`) to the compiler invocation.
+    pub fn with_opt(mut self, opt: u8) -> Self {
+        self.flags.push(format!("-O{opt}"));
+        self
+    }
+}
+
 /// Writes `faro_rt.h` and `faro_rt.c` into `dir`, returning `(header_path, source_path)`.
 pub fn write_runtime_files(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     fs::create_dir_all(dir).map_err(|err| {
@@ -228,4 +236,57 @@ pub fn compile_c11_host_with_lib(
         &mut cmd,
         &format!("C11 host compiler '{}'", config.compiler),
     )
+}
+
+/// Compiles `c_source` together with the hosted Perceus C11 runtime into a `wasm32` module at `output_wasm`.
+pub fn compile_c11_wasm(
+    c_source: &Path,
+    output_wasm: &Path,
+    config: &CcConfig,
+) -> Result<(), String> {
+    ensure_parent_dir(output_wasm)?;
+    let (_rt_guard, rt_dir, rt_c) = resolve_runtime_dir_for_source(c_source)?;
+    let compiler = if config.compiler == "cc" {
+        "clang"
+    } else {
+        &config.compiler
+    };
+
+    let mut cmd = Command::new(compiler);
+    cmd.args([
+        "--target=wasm32",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-nostdlib",
+        "-Wl,--no-entry",
+        "-Wl,--export-all",
+    ]);
+    for flag in &config.flags {
+        if flag.starts_with("-O") {
+            cmd.arg(flag);
+        }
+    }
+    cmd.arg("-I")
+        .arg(&rt_dir)
+        .arg(c_source)
+        .arg(&rt_c)
+        .arg("-o")
+        .arg(output_wasm);
+
+    let output = cmd.output().map_err(|err| {
+        format!(
+            "failed to invoke Wasm32 C11 compiler '{compiler}' (ensure a Wasm32 toolchain, linker, and sysroot are installed): {err}"
+        )
+    })?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Wasm32 C11 compilation with '{compiler}' failed (status {}; ensure a Wasm32 toolchain, linker such as wasm-ld/lld, and sysroot/libc headers are available):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        ));
+    }
+    Ok(())
 }

@@ -37,6 +37,7 @@ name = "faro-cli"
 version = "0.1.0"
 dependencies = [
  "faro-audit",
+ "faro-c11",
  "faro-check",
  "faro-diag",
  "faro-mcp",

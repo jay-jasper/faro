@@ -1,4 +1,8 @@
 use faro_audit::audit_workspace;
+use faro_c11::{
+    compile_c11_exe, compile_c11_static_lib, compile_c11_wasm, emit_c11, emit_c_abi_library,
+    write_runtime_files, CAbiOptions, CcConfig, CodegenOptions,
+};
 use faro_check::{check_workspace, check_workspace_detailed, CheckedWorkspace, SourceFile};
 use faro_diag::{escape_json_str, write_diagnostic, CheckReport, Diagnostic, Span};
 use faro_mir::{
@@ -14,11 +18,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro test [--verify] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--emit=bin|lib|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--verify] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -100,6 +105,112 @@ fn parse_contract_option(
     }
     *slot = Some(parse_contract_mode(val, cmd)?);
     Ok(true)
+}
+
+fn parse_unique_str_option(
+    args: &[String],
+    idx: &mut usize,
+    name: &str,
+    slot: &mut Option<String>,
+    cmd: &str,
+) -> Result<bool, ExitCode> {
+    let Some(val) = parse_value_option(args, idx, name, cmd)? else {
+        return Ok(false);
+    };
+    if slot.is_some() {
+        eprintln!("Duplicate `{name}` option for `faro {cmd}`.");
+        print_usage_stderr();
+        return Err(ExitCode::from(2));
+    }
+    *slot = Some(val.to_string());
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmitKind {
+    Bin,
+    Lib,
+    C,
+    Wasm,
+}
+
+impl EmitKind {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "bin" => Some(Self::Bin),
+            "lib" => Some(Self::Lib),
+            "c" => Some(Self::C),
+            "wasm" => Some(Self::Wasm),
+            _ => None,
+        }
+    }
+}
+
+static BUILD_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct BuildTempDir {
+    path: PathBuf,
+}
+
+impl BuildTempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        let seq = BUILD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
+        fs::create_dir_all(&path)
+            .map_err(|err| format!("failed to create temp directory {}: {err}", path.display()))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for BuildTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn parent_dir_or_dot(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn write_file_with_parent(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
+        }
+    }
+    fs::write(path, content).map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+fn default_build_prefix(inputs: &[String]) -> String {
+    if inputs.len() == 1 {
+        let path = Path::new(&inputs[0]);
+        if path.is_file() {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let sanitized: String = stem
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                if sanitized
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                {
+                    return sanitized;
+                }
+            }
+        }
+    }
+    "faro_lib".to_string()
 }
 
 fn collect_and_check(inputs: &[String]) -> Result<CheckedWorkspace, ExitCode> {
@@ -412,6 +523,342 @@ fn run_run(args: &[String]) -> ExitCode {
         Err(trap) => {
             eprintln!("error: {trap}");
             ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_build(args: &[String]) -> ExitCode {
+    let mut emit_kind: Option<EmitKind> = None;
+    let mut contract_mode: Option<ContractMode> = None;
+    let mut opt_level: Option<u8> = None;
+    let mut out_opt: Option<String> = None;
+    let mut header_opt: Option<String> = None;
+    let mut prefix_opt: Option<String> = None;
+    let mut cc_opt: Option<String> = None;
+    let mut inputs: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(val) = match parse_value_option(args, &mut i, "--emit", "build") {
+            Ok(v) => v,
+            Err(code) => return code,
+        } {
+            if emit_kind.is_some() {
+                eprintln!("Duplicate `--emit` option for `faro build`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            let Some(kind) = EmitKind::parse(val) else {
+                eprintln!(
+                    "Invalid `--emit` target `{val}` for `faro build` (expected bin, lib, c, or wasm)."
+                );
+                print_usage_stderr();
+                return ExitCode::from(2);
+            };
+            emit_kind = Some(kind);
+            continue;
+        }
+        match parse_contract_option(args, &mut i, &mut contract_mode, "build") {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(code) => return code,
+        }
+        if let Some(val) = match parse_value_option(args, &mut i, "--opt", "build") {
+            Ok(v) => v,
+            Err(code) => return code,
+        } {
+            if opt_level.is_some() {
+                eprintln!("Duplicate `--opt` option for `faro build`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            let opt = match val {
+                "0" => 0,
+                "2" => 2,
+                _ => {
+                    eprintln!("Invalid `--opt` level `{val}` for `faro build` (expected 0 or 2).");
+                    print_usage_stderr();
+                    return ExitCode::from(2);
+                }
+            };
+            opt_level = Some(opt);
+            continue;
+        }
+        match parse_unique_str_option(args, &mut i, "--out", &mut out_opt, "build") {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(code) => return code,
+        }
+        match parse_unique_str_option(args, &mut i, "--header", &mut header_opt, "build") {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(code) => return code,
+        }
+        match parse_unique_str_option(args, &mut i, "--prefix", &mut prefix_opt, "build") {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(code) => return code,
+        }
+        match parse_unique_str_option(args, &mut i, "--cc", &mut cc_opt, "build") {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(code) => return code,
+        }
+        let arg = &args[i];
+        if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro build`: {arg}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
+        inputs.push(arg.clone());
+        i += 1;
+    }
+
+    if inputs.is_empty() {
+        eprintln!("`faro build` requires at least one file or directory.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+
+    let emit_kind = emit_kind.unwrap_or(EmitKind::Bin);
+    let contract_mode = contract_mode.unwrap_or(ContractMode::PubOnly);
+    let opt_level = opt_level.unwrap_or(0);
+    let prefix = prefix_opt.unwrap_or_else(|| default_build_prefix(&inputs));
+
+    let checked = match collect_and_check(&inputs) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    if !checked.diagnostics.is_empty() {
+        print_diagnostics_stderr(&checked.diagnostics);
+        return ExitCode::from(1);
+    }
+
+    let mir = match lower_workspace(&checked) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut cc_cfg = CcConfig::default();
+    if let Some(cc) = cc_opt {
+        cc_cfg.compiler = cc;
+    }
+    cc_cfg = cc_cfg.with_opt(opt_level);
+
+    match emit_kind {
+        EmitKind::Bin => {
+            if mir.entry_main.is_none() {
+                eprintln!(
+                    "No `main` function found for `faro build --emit=bin` (use `--emit=lib` or `--emit=c` for libraries)."
+                );
+                return ExitCode::from(1);
+            }
+            let output = match emit_c11(
+                &mir,
+                &CodegenOptions {
+                    emit_main: true,
+                    emit_tests: false,
+                    check_leaks: false,
+                    contract_mode,
+                },
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp = match BuildTempDir::new("faro_build_bin") {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp_c = tmp.path.join("main.c");
+            if let Err(err) = fs::write(&tmp_c, &output.c_source) {
+                eprintln!(
+                    "error: failed to write temporary C source {}: {err}",
+                    tmp_c.display()
+                );
+                return ExitCode::from(1);
+            }
+            let out_path = out_opt
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("a.out"));
+            if let Err(err) = compile_c11_exe(&tmp_c, &out_path, &cc_cfg) {
+                eprintln!("error: {err}");
+                return ExitCode::from(1);
+            }
+            println!("OK: built {}", out_path.display());
+            ExitCode::SUCCESS
+        }
+        EmitKind::Lib => {
+            let bundle = match emit_c_abi_library(
+                &mir,
+                &CAbiOptions {
+                    header_guard: format!("{}_H", prefix.to_uppercase()),
+                    lib_prefix: prefix.clone(),
+                    contract_mode,
+                },
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp = match BuildTempDir::new("faro_build_lib") {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp_c = tmp.path.join(format!("{prefix}.c"));
+            if let Err(err) = fs::write(&tmp_c, &bundle.source_c) {
+                eprintln!(
+                    "error: failed to write temporary C source {}: {err}",
+                    tmp_c.display()
+                );
+                return ExitCode::from(1);
+            }
+            let out_path = out_opt
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("lib{prefix}.a")));
+            if let Err(err) = compile_c11_static_lib(&tmp_c, &out_path, &cc_cfg) {
+                eprintln!("error: {err}");
+                return ExitCode::from(1);
+            }
+            let header_path = header_opt
+                .map(PathBuf::from)
+                .unwrap_or_else(|| parent_dir_or_dot(&out_path).join(format!("{prefix}.h")));
+            if let Err(err) = write_file_with_parent(&header_path, &bundle.header_h) {
+                eprintln!("error: {err}");
+                return ExitCode::from(1);
+            }
+            println!(
+                "OK: built {} and {}",
+                out_path.display(),
+                header_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        EmitKind::C => {
+            let out_path = out_opt
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("{prefix}.c")));
+            let rt_dir = parent_dir_or_dot(&out_path);
+            if let Some(header_path_str) = header_opt {
+                let bundle = match emit_c_abi_library(
+                    &mir,
+                    &CAbiOptions {
+                        header_guard: format!("{}_H", prefix.to_uppercase()),
+                        lib_prefix: prefix.clone(),
+                        contract_mode,
+                    },
+                ) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if let Err(err) = write_file_with_parent(&out_path, &bundle.source_c) {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+                if let Err(err) = write_runtime_files(rt_dir) {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+                let header_path = PathBuf::from(header_path_str);
+                if let Err(err) = write_file_with_parent(&header_path, &bundle.header_h) {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+                println!(
+                    "OK: wrote {} and {}",
+                    out_path.display(),
+                    header_path.display()
+                );
+            } else {
+                let output = match emit_c11(
+                    &mir,
+                    &CodegenOptions {
+                        emit_main: mir.entry_main.is_some(),
+                        emit_tests: false,
+                        check_leaks: false,
+                        contract_mode,
+                    },
+                ) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if let Err(err) = write_file_with_parent(&out_path, &output.c_source) {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+                if let Err(err) = write_runtime_files(rt_dir) {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+                println!("OK: wrote {}", out_path.display());
+            }
+            ExitCode::SUCCESS
+        }
+        EmitKind::Wasm => {
+            let bundle = match emit_c_abi_library(
+                &mir,
+                &CAbiOptions {
+                    header_guard: format!("{}_H", prefix.to_uppercase()),
+                    lib_prefix: prefix.clone(),
+                    contract_mode,
+                },
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp = match BuildTempDir::new("faro_build_wasm") {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp_c = tmp.path.join(format!("{prefix}.c"));
+            if let Err(err) = fs::write(&tmp_c, &bundle.source_c) {
+                eprintln!(
+                    "error: failed to write temporary C source {}: {err}",
+                    tmp_c.display()
+                );
+                return ExitCode::from(1);
+            }
+            let out_path = out_opt
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("{prefix}.wasm")));
+            if let Err(err) = compile_c11_wasm(&tmp_c, &out_path, &cc_cfg) {
+                eprintln!("error: {err}");
+                return ExitCode::from(1);
+            }
+            if let Some(header_path_str) = header_opt {
+                let header_path = PathBuf::from(header_path_str);
+                if let Err(err) = write_file_with_parent(&header_path, &bundle.header_h) {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            println!("OK: built {}", out_path.display());
+            ExitCode::SUCCESS
         }
     }
 }
@@ -831,6 +1278,7 @@ fn main() -> ExitCode {
         "check" => run_check(&args[1..]),
         "audit" => run_audit(&args[1..]),
         "run" => run_run(&args[1..]),
+        "build" => cmd_build(&args[1..]),
         "test" => run_test(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
         "spec" => {

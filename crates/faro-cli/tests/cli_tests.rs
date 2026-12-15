@@ -1830,3 +1830,436 @@ fn test_verify_filter_matches_substrings_consistently_with_run_tests() {
         .expect("verification array");
     assert!(empty_ver.is_empty());
 }
+
+#[test]
+fn build_emit_bin_compiles_and_runs_native_binary() {
+    let tmp = McpTempDir::new("build_bin");
+    let ok_src = tmp.write(
+        "ok_app.faro",
+        r#"pub fn add_checked(a: u64, b: u64) -> u64
+contract {
+    require a < 1000
+    ensure result == a + b
+}
+{
+    return a + b
+}
+
+pub fn main() {
+    let total = add_checked(20, 22)
+    assert(total == 42)
+}
+"#,
+    );
+    let ok_exe = tmp.path.join("out/ok_app");
+    let build_ok = faro_bin()
+        .args([
+            "build",
+            "--emit=bin",
+            "--contracts=all",
+            "--opt=2",
+            "--out",
+            ok_exe.to_str().unwrap(),
+            ok_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_ok.stderr)
+    );
+    assert!(
+        ok_exe.is_file(),
+        "expected output binary {}",
+        ok_exe.display()
+    );
+
+    let run_ok = Command::new(&ok_exe).output().unwrap();
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+
+    let trap_src = tmp.write(
+        "trap_app.faro",
+        r#"pub fn require_pos(x: u64) -> u64
+contract {
+    require x > 0
+}
+{
+    return x
+}
+
+pub fn main() {
+    let _ = require_pos(0)
+}
+"#,
+    );
+
+    let pub_exe = tmp.path.join("out/trap_pub");
+    let build_pub = faro_bin()
+        .args([
+            "build",
+            "--emit=bin",
+            "--contracts=pub",
+            "--out",
+            pub_exe.to_str().unwrap(),
+            trap_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build_pub.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_pub.stderr)
+    );
+    let run_pub = Command::new(&pub_exe).output().unwrap();
+    assert_eq!(
+        run_pub.status.code(),
+        Some(101),
+        "expected contract trap 101 under --contracts=pub, stderr: {}",
+        String::from_utf8_lossy(&run_pub.stderr)
+    );
+
+    let none_exe = tmp.path.join("out/trap_none");
+    let build_none = faro_bin()
+        .args([
+            "build",
+            "--emit=bin",
+            "--contracts=none",
+            "--out",
+            none_exe.to_str().unwrap(),
+            trap_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build_none.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_none.stderr)
+    );
+    let run_none = Command::new(&none_exe).output().unwrap();
+    assert_eq!(
+        run_none.status.code(),
+        Some(0),
+        "expected exit 0 under --contracts=none, stderr: {}",
+        String::from_utf8_lossy(&run_none.stderr)
+    );
+}
+
+#[test]
+fn build_emit_lib_and_header_links_external_c11_host() {
+    let tmp = McpTempDir::new("build_lib");
+    let ledger_src = tmp.write(
+        "ledger.faro",
+        r#"@repr(C)
+pub struct Account {
+    pub id: u64,
+    pub balance: u64,
+    pub frozen: bool,
+    pub updated_at: u64,
+}
+
+pub enum LedgerErr {
+    Insufficient,
+    Frozen,
+}
+
+pub fn can_debit(acc: Account, amount: u64) -> bool {
+    return !acc.frozen && amount > 0 && acc.balance >= amount
+}
+
+pub fn debit(inout acc: Account, amount: u64, now: u64) -> u64 ! LedgerErr
+contract {
+    require amount > 0
+    ensure  result == old(acc.balance) - amount
+    ensure  acc.balance == result
+    onfail  acc.balance == old(acc.balance)
+    onfail  acc.updated_at == old(acc.updated_at)
+} {
+    if acc.frozen {
+        fail LedgerErr.Frozen
+    }
+    if acc.balance < amount {
+        fail LedgerErr.Insufficient
+    }
+    acc.balance = acc.balance - amount
+    acc.updated_at = now
+    return acc.balance
+}
+"#,
+    );
+
+    let host_include_dir = tmp.path.join("host_include");
+    let host_dir = tmp.path.join("host");
+    fs::create_dir_all(&host_include_dir).unwrap();
+    fs::create_dir_all(&host_dir).unwrap();
+
+    let lib_a = host_dir.join("libfaro_ledger.a");
+    let header_h = host_include_dir.join("faro_ledger.h");
+
+    let build_out = faro_bin()
+        .args([
+            "build",
+            "--emit=lib",
+            "--contracts=pub",
+            "--prefix",
+            "faro_ledger",
+            "--out",
+            lib_a.to_str().unwrap(),
+            "--header",
+            header_h.to_str().unwrap(),
+            ledger_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    assert!(lib_a.is_file(), "missing {}", lib_a.display());
+    assert!(header_h.is_file(), "missing {}", header_h.display());
+
+    let host_c = host_dir.join("host.c");
+    fs::write(
+        &host_c,
+        r#"#include "faro_ledger.h"
+#include <assert.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    faro_ledger_init();
+
+    Account acc = {
+        .id = 1u,
+        .balance = 100u,
+        .frozen = false,
+        .updated_at = 10u
+    };
+
+    if (argc > 1 && strcmp(argv[1], "--trap-zero") == 0) {
+        (void)faro_ledger_debit(&acc, 0u, 20u);
+        return 0;
+    }
+
+    assert(faro_ledger_can_debit(acc, 25u) == true);
+    assert(faro_ledger_can_debit(acc, 500u) == false);
+
+    faro_ledger_debit_result res = faro_ledger_debit(&acc, 25u, 50u);
+    assert(res.is_ok == true);
+    assert(res.ok == 75u);
+    assert(acc.balance == 75u);
+    assert(acc.updated_at == 50u);
+
+    faro_ledger_debit_result fail_res = faro_ledger_debit(&acc, 200u, 60u);
+    assert(fail_res.is_ok == false);
+    assert(fail_res.err == LedgerErr_Insufficient);
+
+    faro_ledger_cleanup();
+    assert(faro_ledger_live_allocs() == 0);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let host_exe = host_dir.join("host");
+    let cc_bin = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let cc_out = Command::new(&cc_bin)
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            host_include_dir.to_str().unwrap(),
+            host_c.to_str().unwrap(),
+            lib_a.to_str().unwrap(),
+            "-o",
+            host_exe.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc_out.status.success(),
+        "C11 host compile failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run_ok = Command::new(&host_exe).output().unwrap();
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+
+    let run_trap = Command::new(&host_exe).arg("--trap-zero").output().unwrap();
+    assert_eq!(
+        run_trap.status.code(),
+        Some(101),
+        "expected exit 101 for amount == 0 trap, stderr: {}",
+        String::from_utf8_lossy(&run_trap.stderr)
+    );
+}
+
+#[test]
+fn build_emit_c_writes_standalone_c11_and_runtime() {
+    let tmp = McpTempDir::new("build_c");
+    let prog_src = tmp.write(
+        "prog.faro",
+        r#"pub fn square(n: u64) -> u64 {
+    return n * n
+}
+
+pub fn main() {
+    assert(square(7) == 49)
+}
+"#,
+    );
+    let c_dir = tmp.path.join("c_out");
+    let out_c = c_dir.join("prog.c");
+
+    let build_out = faro_bin()
+        .args([
+            "build",
+            "--emit=c",
+            "--out",
+            out_c.to_str().unwrap(),
+            prog_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let rt_h = c_dir.join("faro_rt.h");
+    let rt_c = c_dir.join("faro_rt.c");
+    assert!(out_c.is_file(), "missing {}", out_c.display());
+    assert!(rt_h.is_file(), "missing {}", rt_h.display());
+    assert!(rt_c.is_file(), "missing {}", rt_c.display());
+
+    let exe = c_dir.join("prog_exe");
+    let cc_bin = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let cc_out = Command::new(&cc_bin)
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            c_dir.to_str().unwrap(),
+            out_c.to_str().unwrap(),
+            rt_c.to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc_out.status.success(),
+        "standalone C11 compile failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run_out = Command::new(&exe).output().unwrap();
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}
+
+#[test]
+fn build_emit_wasm_and_arg_validation() {
+    let tmp = McpTempDir::new("build_wasm_args");
+    let lib_src = tmp.write(
+        "lib_only.faro",
+        r#"pub fn add_one(x: u64) -> u64 {
+    return x + 1
+}
+"#,
+    );
+
+    let bad_emit = faro_bin()
+        .args(["build", "--emit=bogus", lib_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_emit.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_emit.stderr).contains("Usage:"));
+
+    let dup_opt = faro_bin()
+        .args(["build", "--opt=0", "--opt=2", lib_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(dup_opt.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup_opt.stderr).contains("Usage:"));
+
+    let bad_opt = faro_bin()
+        .args(["build", "--opt=3", lib_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_opt.status.code(), Some(2));
+
+    let missing_input = faro_bin().args(["build"]).output().unwrap();
+    assert_eq!(missing_input.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_input.stderr).contains("Usage:"));
+
+    let bin_no_main = faro_bin()
+        .args(["build", "--emit=bin", lib_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bin_no_main.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bin_no_main.stderr).contains("main"));
+
+    let wasm_out_path = tmp.path.join("wasm_out/lib_only.wasm");
+    let wasm_out = faro_bin()
+        .args([
+            "build",
+            "--emit=wasm",
+            "--out",
+            wasm_out_path.to_str().unwrap(),
+            lib_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    match wasm_out.status.code() {
+        Some(0) => {
+            assert!(
+                wasm_out_path.is_file(),
+                "expected wasm output {}",
+                wasm_out_path.display()
+            );
+            assert!(
+                fs::metadata(&wasm_out_path).unwrap().len() > 0,
+                "expected non-empty wasm output"
+            );
+        }
+        Some(1) => {
+            let stderr_lower = String::from_utf8_lossy(&wasm_out.stderr).to_lowercase();
+            assert!(
+                stderr_lower.contains("wasm")
+                    || stderr_lower.contains("linker")
+                    || stderr_lower.contains("sysroot"),
+                "expected clear wasm toolchain/linker/sysroot diagnostic, got: {}",
+                String::from_utf8_lossy(&wasm_out.stderr)
+            );
+        }
+        other => panic!(
+            "unexpected exit status {other:?} for faro build --emit=wasm; stderr: {}",
+            String::from_utf8_lossy(&wasm_out.stderr)
+        ),
+    }
+}
