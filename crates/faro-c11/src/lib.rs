@@ -9,7 +9,7 @@ pub mod rc;
 pub mod types;
 
 pub use c_abi::{emit_c_abi_library, CAbiBundle, CAbiOptions};
-pub use codegen::{emit_c11, CodegenOptions, CodegenOutput};
+pub use codegen::{emit_c11, test_matches_filter, CodegenOptions, CodegenOutput};
 
 use std::fs;
 use std::path::{Path, PathBuf};

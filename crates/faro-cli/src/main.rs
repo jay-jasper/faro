@@ -1,12 +1,13 @@
 use faro_audit::audit_workspace;
 use faro_c11::{
     compile_c11_exe, compile_c11_static_lib, compile_c11_wasm, emit_c11, emit_c_abi_library,
-    write_runtime_files, CAbiOptions, CcConfig, CodegenOptions,
+    test_matches_filter, write_runtime_files, CAbiOptions, CcConfig, CodegenOptions,
 };
 use faro_check::{check_workspace, check_workspace_detailed, CheckedWorkspace, SourceFile};
 use faro_diag::{escape_json_str, write_diagnostic, CheckReport, Diagnostic, Span};
 use faro_mir::{
-    lower_workspace, ContractMode, EvalOutcome, Interpreter, RuntimeConfig, TestSuiteReport, Value,
+    lower_workspace, ContractMode, EvalOutcome, Interpreter, MirProgram, RuntimeConfig,
+    TestCaseResult, TestSuiteReport, Value,
 };
 use faro_syntax::{ast, parse_file_with_verified_patches};
 use faro_types::{check_files, CheckUnit};
@@ -23,7 +24,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--emit=bin|lib|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--verify] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--emit=bin|lib|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--backend=mir|c11] [--verify] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -663,6 +664,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     emit_tests: false,
                     check_leaks: false,
                     contract_mode,
+                    test_filter: None,
                 },
             ) {
                 Ok(out) => out,
@@ -793,6 +795,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                         emit_tests: false,
                         check_leaks: false,
                         contract_mode,
+                        test_filter: None,
                     },
                 ) {
                     Ok(out) => out,
@@ -980,7 +983,147 @@ fn format_test_suite_json(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestBackend {
+    Mir,
+    C11,
+}
+
+impl TestBackend {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "mir" => Some(Self::Mir),
+            "c11" => Some(Self::C11),
+            _ => None,
+        }
+    }
+}
+
+fn run_c11_tests(
+    program: &MirProgram,
+    contract_mode: ContractMode,
+    filter: Option<&str>,
+) -> Result<TestSuiteReport, String> {
+    let suite_start = Instant::now();
+    let selected_tests: Vec<(String, String)> = program
+        .tests
+        .iter()
+        .filter_map(|&fn_id| program.get_fn(fn_id))
+        .filter(|func| test_matches_filter(func, filter))
+        .map(|func| (func.module_id.clone(), func.name.clone()))
+        .collect();
+
+    let output = emit_c11(
+        program,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode,
+            test_filter: filter.map(str::to_string),
+        },
+    )?;
+
+    let tmp = BuildTempDir::new("faro_test_c11")?;
+    let tmp_c = tmp.path.join("faro_tests.c");
+    fs::write(&tmp_c, &output.c_source).map_err(|err| {
+        format!(
+            "failed to write temporary C source {}: {err}",
+            tmp_c.display()
+        )
+    })?;
+    let exe_name = format!("faro_tests{}", std::env::consts::EXE_SUFFIX);
+    let tmp_exe = tmp.path.join(exe_name);
+    compile_c11_exe(&tmp_c, &tmp_exe, &CcConfig::default())?;
+
+    let exec_out = std::process::Command::new(&tmp_exe)
+        .output()
+        .map_err(|err| {
+            format!(
+                "failed to execute C11 test runner {}: {err}",
+                tmp_exe.display()
+            )
+        })?;
+
+    let stdout_str = String::from_utf8_lossy(&exec_out.stdout);
+    let stderr_str = String::from_utf8_lossy(&exec_out.stderr).trim().to_string();
+    let passed_names: Vec<&str> = stdout_str
+        .lines()
+        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("FARO_TEST_PASS "))
+        .collect();
+
+    let mut cases = Vec::new();
+    let mut passed_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut pass_idx = 0usize;
+    let exit_ok = exec_out.status.success();
+    let exit_code = exec_out.status.code();
+
+    for (module, name) in &selected_tests {
+        if passed_names.get(pass_idx) == Some(&name.as_str()) {
+            pass_idx += 1;
+            passed_count += 1;
+            cases.push(TestCaseResult {
+                name: name.clone(),
+                module: module.clone(),
+                passed: true,
+                elapsed_ms: 0,
+                error: None,
+            });
+        } else {
+            failed_count += 1;
+            let err_msg = if !stderr_str.is_empty() {
+                stderr_str.clone()
+            } else if let Some(code) = exit_code {
+                format!("C11 test runner exited with status {code}")
+            } else {
+                "C11 test runner terminated by signal".to_string()
+            };
+            cases.push(TestCaseResult {
+                name: name.clone(),
+                module: module.clone(),
+                passed: false,
+                elapsed_ms: 0,
+                error: Some(err_msg),
+            });
+            break;
+        }
+    }
+
+    if !exit_ok && failed_count == 0 {
+        failed_count += 1;
+        let case_name = if exit_code == Some(102) {
+            "<leak-check>"
+        } else {
+            "<runtime>"
+        };
+        let err_msg = if !stderr_str.is_empty() {
+            stderr_str
+        } else if let Some(code) = exit_code {
+            format!("C11 test runner exited with status {code}")
+        } else {
+            "C11 test runner terminated by signal".to_string()
+        };
+        cases.push(TestCaseResult {
+            name: case_name.to_string(),
+            module: "<c11>".to_string(),
+            passed: false,
+            elapsed_ms: 0,
+            error: Some(err_msg),
+        });
+    }
+
+    Ok(TestSuiteReport {
+        ok: exit_ok && failed_count == 0,
+        elapsed_ms: suite_start.elapsed().as_millis() as u64,
+        passed: passed_count,
+        failed: failed_count,
+        tests: cases,
+    })
+}
+
 fn run_test(args: &[String]) -> ExitCode {
+    let mut backend: Option<TestBackend> = None;
     let mut verify = false;
     let mut json_mode = false;
     let mut filter: Option<String> = None;
@@ -988,6 +1131,25 @@ fn run_test(args: &[String]) -> ExitCode {
     let mut inputs: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if let Some(val) = match parse_value_option(args, &mut i, "--backend", "test") {
+            Ok(v) => v,
+            Err(code) => return code,
+        } {
+            if backend.is_some() {
+                eprintln!("Duplicate `--backend` option for `faro test`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            let Some(kind) = TestBackend::parse(val) else {
+                eprintln!(
+                    "Invalid `--backend` value `{val}` for `faro test` (expected mir or c11)."
+                );
+                print_usage_stderr();
+                return ExitCode::from(2);
+            };
+            backend = Some(kind);
+            continue;
+        }
         if let Some(val) = match parse_value_option(args, &mut i, "--filter", "test") {
             Ok(v) => v,
             Err(code) => return code,
@@ -1021,7 +1183,14 @@ fn run_test(args: &[String]) -> ExitCode {
             i += 1;
         }
     }
+    let backend = backend.unwrap_or(TestBackend::Mir);
     let contract_mode = contract_mode.unwrap_or(ContractMode::All);
+
+    if backend == TestBackend::C11 && verify {
+        eprintln!("--verify is only supported with --backend=mir.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
 
     if inputs.is_empty() {
         eprintln!("`faro test` requires at least one file or directory.");
@@ -1067,33 +1236,51 @@ fn run_test(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut interp = Interpreter::new(
-        program,
-        RuntimeConfig {
-            contract_mode,
-            ..RuntimeConfig::default()
-        },
-    );
-    let report = interp.run_tests(filter.as_deref());
-    let verify_report = if verify {
-        let mut vr = verify_workspace(&source_files, None, &VerifyConfig::default());
-        if let Some(pat) = filter.as_deref() {
-            vr.results.retain(|r| {
-                let owner_qualified = match &r.owner {
-                    Some(owner) => format!("{owner}.{}", r.fn_name),
-                    None => r.fn_name.clone(),
-                };
-                let full_qualified = format!("{}::{owner_qualified}", r.module);
-                r.fn_name.contains(pat)
-                    || owner_qualified.contains(pat)
-                    || full_qualified.contains(pat)
-            });
-            vr.ok = vr.diagnostics.is_empty()
-                && vr.results.iter().all(|r| r.status != VerifyStatus::Failed);
+    let (report, verify_report) = match backend {
+        TestBackend::Mir => {
+            let mut interp = Interpreter::new(
+                program,
+                RuntimeConfig {
+                    contract_mode,
+                    ..RuntimeConfig::default()
+                },
+            );
+            let report = interp.run_tests(filter.as_deref());
+            let verify_report = if verify {
+                let mut vr = verify_workspace(&source_files, None, &VerifyConfig::default());
+                if let Some(pat) = filter.as_deref() {
+                    vr.results.retain(|r| {
+                        let owner_qualified = match &r.owner {
+                            Some(owner) => format!("{owner}.{}", r.fn_name),
+                            None => r.fn_name.clone(),
+                        };
+                        let full_qualified = format!("{}::{owner_qualified}", r.module);
+                        r.fn_name.contains(pat)
+                            || owner_qualified.contains(pat)
+                            || full_qualified.contains(pat)
+                    });
+                    vr.ok = vr.diagnostics.is_empty()
+                        && vr.results.iter().all(|r| r.status != VerifyStatus::Failed);
+                }
+                Some(vr)
+            } else {
+                None
+            };
+            (report, verify_report)
         }
-        Some(vr)
-    } else {
-        None
+        TestBackend::C11 => match run_c11_tests(&program, contract_mode, filter.as_deref()) {
+            Ok(report) => (report, None),
+            Err(err) => {
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                if json_mode {
+                    let diag = Diagnostic::error("E_C11", Span::new("", 0, 0), err);
+                    println!("{}", format_test_diagnostics_json(elapsed_ms, &[diag]));
+                } else {
+                    eprintln!("error: {err}");
+                }
+                return ExitCode::from(1);
+            }
+        },
     };
     let overall_ok = report.ok && verify_report.as_ref().is_none_or(|vr| vr.ok);
 

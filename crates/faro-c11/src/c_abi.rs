@@ -97,6 +97,7 @@ pub fn emit_c_abi_library(program: &MirProgram, opts: &CAbiOptions) -> Result<CA
             emit_tests: false,
             check_leaks: false,
             contract_mode: opts.contract_mode,
+            test_filter: None,
         },
     )?;
 

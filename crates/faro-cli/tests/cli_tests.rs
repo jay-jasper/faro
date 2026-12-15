@@ -2263,3 +2263,221 @@ fn build_emit_wasm_and_arg_validation() {
         ),
     }
 }
+
+#[test]
+fn test_backend_c11_runs_phase0b_algorithm_and_service_suites() {
+    let root = repo_root();
+    let a05_ref = root.join("bench/phase0b/references/faro/a05_bounded_ring_buf.faro");
+    let a05_test = root.join("bench/phase0b/tests/a05_bounded_ring_buf_test.faro");
+
+    let a05_out = faro_bin()
+        .args([
+            "test",
+            "--backend=c11",
+            "--json",
+            a05_ref.to_str().unwrap(),
+            a05_test.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        a05_out.status.code(),
+        Some(0),
+        "a05 stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&a05_out.stderr),
+        String::from_utf8_lossy(&a05_out.stdout)
+    );
+    let a05_json =
+        parse_json(String::from_utf8(a05_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(a05_json.get("ok").and_then(Json::as_bool), Some(true));
+    assert!(a05_json.get("passed").and_then(Json::as_i64).unwrap_or(0) >= 2);
+    assert_eq!(a05_json.get("failed").and_then(Json::as_i64), Some(0));
+
+    let s02_ref = root.join("bench/phase0b/references/faro/s02_ledger_transfer_atomic.faro");
+    let s02_test = root.join("bench/phase0b/tests/s02_ledger_transfer_atomic_test.faro");
+
+    let s02_out = faro_bin()
+        .args([
+            "test",
+            "--backend=c11",
+            "--json",
+            s02_ref.to_str().unwrap(),
+            s02_test.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        s02_out.status.code(),
+        Some(0),
+        "s02 stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&s02_out.stderr),
+        String::from_utf8_lossy(&s02_out.stdout)
+    );
+    let s02_json =
+        parse_json(String::from_utf8(s02_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(s02_json.get("ok").and_then(Json::as_bool), Some(true));
+    assert!(s02_json.get("passed").and_then(Json::as_i64).unwrap_or(0) >= 2);
+    assert_eq!(s02_json.get("failed").and_then(Json::as_i64), Some(0));
+
+    // Verify --filter narrows executed tests to matching test names only.
+    let filtered_out = faro_bin()
+        .args([
+            "test",
+            "--backend=c11",
+            "--filter",
+            "wraparound",
+            "--json",
+            a05_ref.to_str().unwrap(),
+            a05_test.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        filtered_out.status.code(),
+        Some(0),
+        "filtered stderr: {}",
+        String::from_utf8_lossy(&filtered_out.stderr)
+    );
+    let filtered_json =
+        parse_json(String::from_utf8(filtered_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(filtered_json.get("ok").and_then(Json::as_bool), Some(true));
+    assert_eq!(filtered_json.get("passed").and_then(Json::as_i64), Some(1));
+    assert_eq!(filtered_json.get("failed").and_then(Json::as_i64), Some(0));
+    let filtered_tests = filtered_json
+        .get("tests")
+        .and_then(Json::as_array)
+        .expect("tests array");
+    assert_eq!(filtered_tests.len(), 1);
+    assert_eq!(
+        filtered_tests[0].get("name").and_then(Json::as_str),
+        Some("test_ring_buf_fifo_wraparound_and_len")
+    );
+}
+
+#[test]
+fn test_backend_c11_reports_failure_and_rejects_invalid_flags() {
+    let tmp = McpTempDir::new("test_c11_fail");
+    let trap_src = tmp.write(
+        "trap_tests.faro",
+        r#"fn require_pos(x: u64) -> u64
+contract {
+    require x > 0
+}
+{
+    return x
+}
+
+@test
+fn test_first_passes() {
+    assert(require_pos(5) == 5)
+}
+
+@test
+fn test_second_traps() {
+    let _ = require_pos(0)
+}
+"#,
+    );
+
+    let fail_out = faro_bin()
+        .args([
+            "test",
+            "--backend=c11",
+            "--json",
+            trap_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "expected exit 1, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_json =
+        parse_json(String::from_utf8(fail_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(fail_json.get("ok").and_then(Json::as_bool), Some(false));
+    assert_eq!(fail_json.get("passed").and_then(Json::as_i64), Some(1));
+    assert_eq!(fail_json.get("failed").and_then(Json::as_i64), Some(1));
+    let cases = fail_json
+        .get("tests")
+        .and_then(Json::as_array)
+        .expect("tests array");
+    assert_eq!(cases.len(), 2);
+    assert_eq!(cases[0].get("passed").and_then(Json::as_bool), Some(true));
+    assert_eq!(cases[1].get("passed").and_then(Json::as_bool), Some(false));
+    assert!(cases[1]
+        .get("error")
+        .and_then(Json::as_str)
+        .is_some_and(|e| !e.is_empty()));
+
+    // Fallible @test failing returns exit 1 with FARO_TEST_FAIL recorded.
+    let fallible_src = tmp.write(
+        "fallible_test.faro",
+        r#"enum MyErr {
+    Boom,
+}
+
+@test
+fn test_fallible_boom() -> u64 ! MyErr {
+    fail MyErr.Boom
+}
+"#,
+    );
+    let fallible_out = faro_bin()
+        .args([
+            "test",
+            "--backend=c11",
+            "--json",
+            fallible_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fallible_out.status.code(), Some(1));
+    let fallible_json =
+        parse_json(String::from_utf8(fallible_out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(fallible_json.get("ok").and_then(Json::as_bool), Some(false));
+    assert_eq!(fallible_json.get("failed").and_then(Json::as_i64), Some(1));
+    let fallible_cases = fallible_json
+        .get("tests")
+        .and_then(Json::as_array)
+        .expect("tests array");
+    assert_eq!(
+        fallible_cases[0].get("error").and_then(Json::as_str),
+        Some("FARO_TEST_FAIL test_fallible_boom")
+    );
+
+    // Invalid flag combinations exit 2.
+    let verify_c11 = faro_bin()
+        .args([
+            "test",
+            "--backend=c11",
+            "--verify",
+            trap_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(verify_c11.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&verify_c11.stderr)
+        .contains("--verify is only supported with --backend=mir."));
+
+    let invalid_backend = faro_bin()
+        .args(["test", "--backend=invalid", trap_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(invalid_backend.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid_backend.stderr).contains("Usage:"));
+
+    let dup_backend = faro_bin()
+        .args([
+            "test",
+            "--backend=mir",
+            "--backend=c11",
+            trap_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dup_backend.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup_backend.stderr).contains("Usage:"));
+}

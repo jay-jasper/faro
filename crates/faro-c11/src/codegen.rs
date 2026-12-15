@@ -33,6 +33,8 @@ pub struct CodegenOptions {
     pub check_leaks: bool,
     /// Runtime contract checking mode (`All`, `PubOnly`, or `None`).
     pub contract_mode: ContractMode,
+    /// Optional substring filter applied to `@test` functions when `emit_tests` is `true`.
+    pub test_filter: Option<String>,
 }
 
 impl Default for CodegenOptions {
@@ -42,8 +44,18 @@ impl Default for CodegenOptions {
             emit_tests: false,
             check_leaks: true,
             contract_mode: ContractMode::All,
+            test_filter: None,
         }
     }
+}
+
+/// Returns `true` when `func` matches `filter`, using the same substring rule as `faro_mir::Interpreter::run_tests`.
+pub fn test_matches_filter(func: &MirFn, filter: Option<&str>) -> bool {
+    let Some(pat) = filter else {
+        return true;
+    };
+    let qualified = format!("{}::{}", func.module_id, func.name);
+    func.name.contains(pat) || qualified.contains(pat)
 }
 
 /// Generated ISO C11 translation unit and deterministic MIR-to-C function name table.
@@ -180,7 +192,7 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
             &type_info,
             &types,
             &fn_names,
-            opts.check_leaks,
+            opts,
             &mut out,
         )?;
     } else if opts.emit_main {
@@ -6093,7 +6105,7 @@ fn emit_test_main(
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
-    check_leaks: bool,
+    opts: &CodegenOptions,
     out: &mut String,
 ) -> Result<(), String> {
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
@@ -6108,6 +6120,9 @@ fn emit_test_main(
         let test_fn = program
             .get_fn(test_id)
             .ok_or_else(|| format!("missing test fn {test_id}"))?;
+        if !test_matches_filter(test_fn, opts.test_filter.as_deref()) {
+            continue;
+        }
         let c_fn = fn_names
             .get(&test_id)
             .ok_or_else(|| format!("missing mangled name for {test_id}"))?;
@@ -6118,9 +6133,9 @@ fn emit_test_main(
         } else {
             ""
         };
+        let t_name = c_string_literal(&test_fn.name);
         if test_fn.is_fallible {
             let ret_c = c_ty_str(types, &ret_ty)?;
-            let t_name = c_string_literal(&test_fn.name);
             out.push_str("    {\n");
             let _ = writeln!(out, "        {ret_c} faro_t_res = {c_fn}({cap_arg});");
             out.push_str("        bool faro_t_ok = faro_t_res.is_ok;\n");
@@ -6128,11 +6143,11 @@ fn emit_test_main(
                 let _ = writeln!(out, "        {drop_fn}(faro_t_res);");
             }
             out.push_str("        if (!faro_t_ok) {\n");
-            out.push_str("            faro_drop_globals();\n");
             let _ = writeln!(
                 out,
-                "            fprintf(stderr, \"faro test failed: %s\\n\", {t_name});"
+                "            fprintf(stderr, \"FARO_TEST_FAIL %s\\n\", {t_name});"
             );
+            out.push_str("            faro_drop_globals();\n");
             out.push_str("            return 103;\n");
             out.push_str("        }\n");
             out.push_str("    }\n");
@@ -6145,9 +6160,11 @@ fn emit_test_main(
         } else {
             let _ = writeln!(out, "    (void){c_fn}({cap_arg});");
         }
+        let _ = writeln!(out, "    printf(\"FARO_TEST_PASS %s\\n\", {t_name});");
+        out.push_str("    fflush(stdout);\n");
     }
     out.push_str("    faro_drop_globals();\n");
-    if check_leaks {
+    if opts.check_leaks {
         out.push_str(
             "    int64_t faro_leaks = faro_rt_live_allocs();\n\
              \x20   if (faro_leaks != 0) {\n\
