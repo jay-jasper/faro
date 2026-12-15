@@ -494,6 +494,18 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                     errs.add_enum_names(&ret.errors);
                                 }
                             }
+                            MirCallee::Builtin { target, method }
+                                if (target == "Vec" && method == "try_push")
+                                    || (target == "Shared" && method == "try_new") =>
+                            {
+                                errs.add_ty(
+                                    program,
+                                    &Ty::Named {
+                                        name: "AllocErr".into(),
+                                        args: Vec::new(),
+                                    },
+                                );
+                            }
                             _ => {}
                         }
                         call_dual_locals
@@ -581,6 +593,19 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                         changed = true;
                                     }
                                 }
+                            }
+                            MirCallee::Builtin { target, method }
+                                if ((target == "Vec" && method == "try_push")
+                                    || (target == "Shared" && method == "try_new"))
+                                    && fn_err_collectors.entry(func.id).or_default().add_ty(
+                                        program,
+                                        &Ty::Named {
+                                            name: "AllocErr".into(),
+                                            args: Vec::new(),
+                                        },
+                                    ) =>
+                            {
+                                changed = true;
                             }
                             _ => {}
                         }
@@ -1107,6 +1132,8 @@ fn analyze_fn_rc_with_overrides(
     let mut live_in: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); n_blocks];
     let mut live_out: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); n_blocks];
 
+    let borrow_deps = compute_borrow_deps(program, func, &managed_locals, local_overrides);
+
     // Precompute per-block statement/terminator effects and successor lists.
     let block_stmt_effects: Vec<Vec<Effects>> = func
         .blocks
@@ -1114,7 +1141,17 @@ fn analyze_fn_rc_with_overrides(
         .map(|bb| {
             bb.stmts
                 .iter()
-                .map(|s| collect_stmt_effects(program, func, s, &rc_locals, types, local_overrides))
+                .map(|s| {
+                    collect_stmt_effects(
+                        program,
+                        func,
+                        s,
+                        &rc_locals,
+                        types,
+                        local_overrides,
+                        &borrow_deps,
+                    )
+                })
                 .collect()
         })
         .collect();
@@ -1130,6 +1167,7 @@ fn analyze_fn_rc_with_overrides(
                 types,
                 local_overrides,
                 fn_err_tys,
+                &borrow_deps,
             )
         })
         .collect();
@@ -1682,6 +1720,174 @@ fn unique_successors(term: &Terminator) -> Vec<BlockId> {
     out
 }
 
+fn is_borrowing_view_ty(program: &MirProgram, ty: &Ty, seen: &mut BTreeSet<String>) -> bool {
+    match ty {
+        Ty::Named { name, args } => match name.as_str() {
+            "Slice" | "MutSlice" | "StaticSlice" | "Ref" | "MutRef" => true,
+            "Option" => args
+                .first()
+                .is_some_and(|inner| is_borrowing_view_ty(program, inner, seen)),
+            _ => {
+                if !seen.insert(name.clone()) {
+                    return false;
+                }
+                let res = program.structs.get(name).is_some_and(|sdef| {
+                    sdef.fields
+                        .iter()
+                        .any(|(_, fty)| is_borrowing_view_ty(program, fty, seen))
+                }) || program.enum_payloads.get(name).is_some_and(|payloads| {
+                    payloads.values().any(|ptys| {
+                        ptys.iter()
+                            .any(|pty| is_borrowing_view_ty(program, pty, seen))
+                    })
+                });
+                seen.remove(name);
+                res
+            }
+        },
+        Ty::Tuple(elems) => elems.iter().any(|e| is_borrowing_view_ty(program, e, seen)),
+        Ty::Array(elem, _) => is_borrowing_view_ty(program, elem, seen),
+        _ => false,
+    }
+}
+
+fn is_borrowing_builtin(target: &str, method: &str) -> bool {
+    matches!(
+        (target, method),
+        ("str" | "String", "bytes" | "as_bytes")
+            | ("Vec", "as_slice" | "as_mut_slice" | "at" | "at_mut" | "get")
+            | ("Map", "get")
+            | ("Store", "get" | "get_mut")
+            | ("Shared", "get")
+            | (
+                "Slice" | "MutSlice",
+                "slice" | "as_slice" | "at" | "at_mut" | "split_at" | "get"
+            )
+    )
+}
+
+fn collect_operand_base_locals(op: &Operand, out: &mut Vec<LocalId>) {
+    if let Operand::Copy(p) | Operand::Move(p) = op {
+        out.push(p.local);
+    }
+}
+
+fn compute_borrow_deps(
+    program: &MirProgram,
+    func: &MirFn,
+    managed_locals: &BTreeSet<LocalId>,
+    local_overrides: &BTreeMap<LocalId, Ty>,
+) -> BTreeMap<LocalId, BTreeSet<LocalId>> {
+    let mut deps: BTreeMap<LocalId, BTreeSet<LocalId>> = BTreeMap::new();
+    if managed_locals.is_empty() {
+        return deps;
+    }
+
+    let add_dep =
+        |deps: &mut BTreeMap<LocalId, BTreeSet<LocalId>>, dst: LocalId, src: LocalId| -> bool {
+            let mut to_add = BTreeSet::new();
+            if managed_locals.contains(&src) {
+                to_add.insert(src);
+            }
+            if let Some(src_deps) = deps.get(&src) {
+                to_add.extend(src_deps.iter().copied());
+            }
+            if to_add.is_empty() {
+                return false;
+            }
+            let entry = deps.entry(dst).or_default();
+            let prev = entry.len();
+            entry.extend(to_add);
+            entry.len() != prev
+        };
+
+    loop {
+        let mut changed = false;
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                let MirStmt::Assign(dst, rv) = stmt else {
+                    continue;
+                };
+                if !dst.projections.is_empty() {
+                    continue;
+                }
+                let dst_ty = effective_fn_local_ty(func, dst.local, local_overrides);
+                let mut seen = BTreeSet::new();
+                if !is_borrowing_view_ty(program, dst_ty, &mut seen) {
+                    continue;
+                }
+                let mut srcs = Vec::new();
+                match rv {
+                    Rvalue::Use(op)
+                    | Rvalue::ExtractField { base: op, .. }
+                    | Rvalue::WrapOption(Some(op)) => collect_operand_base_locals(op, &mut srcs),
+                    Rvalue::Tuple(ops) => {
+                        for op in ops {
+                            collect_operand_base_locals(op, &mut srcs);
+                        }
+                    }
+                    Rvalue::PlaceRef { place, .. } => srcs.push(place.local),
+                    _ => {}
+                }
+                for src in srcs {
+                    if add_dep(&mut deps, dst.local, src) {
+                        changed = true;
+                    }
+                }
+            }
+            if let Terminator::Call {
+                callee: MirCallee::Builtin { target, method },
+                args,
+                dst,
+                ..
+            } = &bb.terminator
+            {
+                if dst.projections.is_empty() && is_borrowing_builtin(target, method) {
+                    let dst_ty = effective_fn_local_ty(func, dst.local, local_overrides);
+                    let mut seen = BTreeSet::new();
+                    if is_borrowing_view_ty(program, dst_ty, &mut seen) {
+                        if let Some(arg0) = args.first() {
+                            if let Some(ip) = &arg0.inout_place {
+                                if add_dep(&mut deps, dst.local, ip.local) {
+                                    changed = true;
+                                }
+                            } else if let Operand::Copy(p) | Operand::Move(p) = &arg0.operand {
+                                if add_dep(&mut deps, dst.local, p.local) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    deps
+}
+
+fn extend_reads_with_borrow_deps(
+    read_locals: &BTreeSet<LocalId>,
+    rc_locals: &BTreeSet<LocalId>,
+    borrow_deps: &BTreeMap<LocalId, BTreeSet<LocalId>>,
+    reads: &mut Vec<ReadAccess>,
+) {
+    for &l in read_locals {
+        if let Some(owners) = borrow_deps.get(&l) {
+            for &owner in owners {
+                if rc_locals.contains(&owner) && !read_locals.contains(&owner) {
+                    reads.push(ReadAccess {
+                        local: owner,
+                        kind: ReadKind::Borrow,
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn collect_stmt_effects(
     program: &MirProgram,
     func: &MirFn,
@@ -1689,6 +1895,7 @@ fn collect_stmt_effects(
     rc_locals: &BTreeSet<LocalId>,
     types: &CTypeRegistry,
     local_overrides: &BTreeMap<LocalId, Ty>,
+    borrow_deps: &BTreeMap<LocalId, BTreeSet<LocalId>>,
 ) -> Effects {
     let mut eff = Effects::default();
     let mut read_locals = BTreeSet::new();
@@ -1752,9 +1959,11 @@ fn collect_stmt_effects(
             }
         }
     }
+    extend_reads_with_borrow_deps(&read_locals, rc_locals, borrow_deps, &mut eff.reads);
     eff
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_term_effects(
     program: &MirProgram,
     func: &MirFn,
@@ -1763,6 +1972,7 @@ fn collect_term_effects(
     types: &CTypeRegistry,
     local_overrides: &BTreeMap<LocalId, Ty>,
     fn_err_tys: &BTreeMap<MirFnId, Ty>,
+    borrow_deps: &BTreeMap<LocalId, BTreeSet<LocalId>>,
 ) -> Effects {
     let mut eff = Effects::default();
     let mut read_locals = BTreeSet::new();
@@ -1842,6 +2052,7 @@ fn collect_term_effects(
             }
         }
     }
+    extend_reads_with_borrow_deps(&read_locals, rc_locals, borrow_deps, &mut eff.reads);
     eff
 }
 
@@ -2163,6 +2374,9 @@ fn collect_projected_def(
     {
         *def_proj = Some(place.clone());
         *def_proj_reads_base = ctx.read_locals.contains(&place.local);
+    }
+    if !ctx.rc_locals.contains(&place.local) {
+        ctx.read_locals.insert(place.local);
     }
     if ctx.rc_locals.contains(&place.local) {
         ctx.reads.push(ReadAccess {

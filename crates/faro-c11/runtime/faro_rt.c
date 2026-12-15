@@ -1,6 +1,7 @@
 #include "faro_rt.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -322,7 +323,9 @@ FaroStr faro_str_concat(FaroStr a, FaroStr b) {
 }
 
 FaroStr faro_str_slice(FaroStr s, size_t start, size_t end, const char *file, uint32_t offset) {
-    if (start > end || end > s.len) {
+    if (start > end || end > s.len ||
+        (start < s.len && (((uint8_t)s.data[start] & 0xC0u) == 0x80u)) ||
+        (end < s.len && (((uint8_t)s.data[end] & 0xC0u) == 0x80u))) {
         faro_trap("bounds", "string slice out of bounds", file, offset);
     }
     size_t slice_len = end - start;
@@ -338,6 +341,76 @@ bool faro_str_is_empty(FaroStr s) {
     return s.len == 0u;
 }
 
+uint8_t faro_str_byte_at(FaroStr s, size_t idx, const char *file, uint32_t offset) {
+    if (idx >= s.len) {
+        faro_trap("bounds", "str.byte_at index out of bounds", file, offset);
+    }
+    return (uint8_t)s.data[idx];
+}
+
+bool faro_str_contains(FaroStr hay, FaroStr needle) {
+    if (needle.len == 0u) {
+        return true;
+    }
+    if (needle.len > hay.len) {
+        return false;
+    }
+    size_t limit = hay.len - needle.len;
+    for (size_t i = 0u; i <= limit; i += 1u) {
+        if (memcmp(hay.data + i, needle.data, needle.len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool faro_str_starts_with(FaroStr s, FaroStr prefix) {
+    if (prefix.len > s.len) {
+        return false;
+    }
+    if (prefix.len == 0u) {
+        return true;
+    }
+    return memcmp(s.data, prefix.data, prefix.len) == 0;
+}
+
+bool faro_str_ends_with(FaroStr s, FaroStr suffix) {
+    if (suffix.len > s.len) {
+        return false;
+    }
+    if (suffix.len == 0u) {
+        return true;
+    }
+    return memcmp(s.data + (s.len - suffix.len), suffix.data, suffix.len) == 0;
+}
+
+FaroSlice faro_str_as_bytes(FaroStr s) {
+    FaroSlice out;
+    out.ptr = (s.len == 0u) ? NULL : (const void *)s.data;
+    out.len = s.len;
+    return out;
+}
+
+static bool faro_is_ascii_ws(uint8_t b) {
+    return b == (uint8_t)' ' || b == (uint8_t)'\t' || b == (uint8_t)'\n' ||
+           b == (uint8_t)'\r' || b == (uint8_t)'\v' || b == (uint8_t)'\f';
+}
+
+FaroStr faro_str_trim(FaroStr s) {
+    size_t start = 0u;
+    size_t end = s.len;
+    while (start < end && faro_is_ascii_ws((uint8_t)s.data[start])) {
+        start += 1u;
+    }
+    while (end > start && faro_is_ascii_ws((uint8_t)s.data[end - 1u])) {
+        end -= 1u;
+    }
+    if (start == end) {
+        return faro_str_from_bytes("", 0u);
+    }
+    return faro_str_from_bytes(s.data + start, end - start);
+}
+
 FaroStr faro_str_from_i64(int64_t val) {
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%" PRId64, val);
@@ -345,6 +418,219 @@ FaroStr faro_str_from_i64(int64_t val) {
         faro_trap("format", "failed to format i64", __FILE__, (uint32_t)__LINE__);
     }
     return faro_str_from_bytes(buf, (size_t)n);
+}
+
+FaroStr faro_str_from_u64(uint64_t val) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%" PRIu64, val);
+    if (n < 0) {
+        faro_trap("format", "failed to format u64", __FILE__, (uint32_t)__LINE__);
+    }
+    return faro_str_from_bytes(buf, (size_t)n);
+}
+
+FaroStr faro_str_from_char(uint32_t cp) {
+    char buf[4];
+    size_t len = 0u;
+    if (cp <= 0x7Fu) {
+        buf[0] = (char)cp;
+        len = 1u;
+    } else if (cp <= 0x7FFu) {
+        buf[0] = (char)(0xC0u | (cp >> 6u));
+        buf[1] = (char)(0x80u | (cp & 0x3Fu));
+        len = 2u;
+    } else if (cp <= 0xFFFFu) {
+        buf[0] = (char)(0xE0u | (cp >> 12u));
+        buf[1] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
+        buf[2] = (char)(0x80u | (cp & 0x3Fu));
+        len = 3u;
+    } else if (cp <= 0x10FFFFu) {
+        buf[0] = (char)(0xF0u | (cp >> 18u));
+        buf[1] = (char)(0x80u | ((cp >> 12u) & 0x3Fu));
+        buf[2] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
+        buf[3] = (char)(0x80u | (cp & 0x3Fu));
+        len = 4u;
+    } else {
+        /* Replacement character U+FFFD */
+        buf[0] = (char)0xEFu;
+        buf[1] = (char)0xBFu;
+        buf[2] = (char)0xBDu;
+        len = 3u;
+    }
+    return faro_str_from_bytes(buf, len);
+}
+
+FaroStr faro_str_from_f32(float val) {
+    if (isnan(val)) {
+        return faro_str_static("NaN", 3u);
+    }
+    if (isinf(val)) {
+        return val < 0.0f ? faro_str_static("-inf", 4u) : faro_str_static("inf", 3u);
+    }
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.7g", (double)val);
+    if (n < 0) {
+        faro_trap("format", "failed to format f32", __FILE__, (uint32_t)__LINE__);
+    }
+    return faro_str_from_bytes(buf, (size_t)n);
+}
+
+FaroStr faro_str_from_f64(double val) {
+    if (isnan(val)) {
+        return faro_str_static("NaN", 3u);
+    }
+    if (isinf(val)) {
+        return val < 0.0 ? faro_str_static("-inf", 4u) : faro_str_static("inf", 3u);
+    }
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.15g", val);
+    if (n < 0) {
+        faro_trap("format", "failed to format f64", __FILE__, (uint32_t)__LINE__);
+    }
+    return faro_str_from_bytes(buf, (size_t)n);
+}
+
+bool faro_str_parse_u64(FaroStr s, uint64_t *out) {
+    if (s.len == 0u || s.data == NULL) {
+        return false;
+    }
+    size_t i = 0u;
+    if (s.data[i] == '+') {
+        i += 1u;
+    }
+    if (i >= s.len) {
+        return false;
+    }
+    uint64_t acc = 0u;
+    for (; i < s.len; i += 1u) {
+        uint8_t ch = (uint8_t)s.data[i];
+        if (ch < (uint8_t)'0' || ch > (uint8_t)'9') {
+            return false;
+        }
+        uint64_t d = (uint64_t)(ch - (uint8_t)'0');
+        if (acc > (UINT64_MAX - d) / UINT64_C(10)) {
+            return false;
+        }
+        acc = acc * UINT64_C(10) + d;
+    }
+    if (out != NULL) {
+        *out = acc;
+    }
+    return true;
+}
+
+bool faro_str_parse_i64(FaroStr s, int64_t *out) {
+    if (s.len == 0u || s.data == NULL) {
+        return false;
+    }
+    size_t i = 0u;
+    bool neg = false;
+    if (s.data[i] == '-') {
+        neg = true;
+        i += 1u;
+    } else if (s.data[i] == '+') {
+        i += 1u;
+    }
+    if (i >= s.len) {
+        return false;
+    }
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + UINT64_C(1)) : (uint64_t)INT64_MAX;
+    uint64_t acc = 0u;
+    for (; i < s.len; i += 1u) {
+        uint8_t ch = (uint8_t)s.data[i];
+        if (ch < (uint8_t)'0' || ch > (uint8_t)'9') {
+            return false;
+        }
+        uint64_t d = (uint64_t)(ch - (uint8_t)'0');
+        if (acc > (limit - d) / UINT64_C(10)) {
+            return false;
+        }
+        acc = acc * UINT64_C(10) + d;
+    }
+    if (out != NULL) {
+        if (neg) {
+            *out = (acc == (uint64_t)INT64_MAX + UINT64_C(1)) ? INT64_MIN : -(int64_t)acc;
+        } else {
+            *out = (int64_t)acc;
+        }
+    }
+    return true;
+}
+
+FaroStr faro_str_concat_slice(FaroSlice parts) {
+    const FaroStr *arr = (const FaroStr *)parts.ptr;
+    size_t total = 0u;
+    for (size_t i = 0u; i < parts.len; i += 1u) {
+        if (arr[i].len > SIZE_MAX - 1u - total) {
+            faro_trap("overflow", "string concat length overflow", __FILE__, (uint32_t)__LINE__);
+        }
+        total += arr[i].len;
+    }
+    char *buf = (char *)faro_rc_alloc(total + 1u, FARO_TAG_STR, NULL);
+    size_t pos = 0u;
+    for (size_t i = 0u; i < parts.len; i += 1u) {
+        if (arr[i].len > 0u && arr[i].data != NULL) {
+            memcpy(buf + pos, arr[i].data, arr[i].len);
+            pos += arr[i].len;
+        }
+    }
+    buf[total] = '\0';
+    FaroStr s;
+    s.data = buf;
+    s.len = total;
+    s.is_heap = true;
+    return s;
+}
+
+FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args) {
+    const FaroStr *arr = (const FaroStr *)args.ptr;
+    size_t total = 0u;
+    size_t arg_idx = 0u;
+    size_t i = 0u;
+    while (i < tmpl.len) {
+        if (i + 1u < tmpl.len && tmpl.data[i] == '{' && tmpl.data[i + 1u] == '}' &&
+            arg_idx < args.len) {
+            size_t alen = arr[arg_idx].len;
+            if (alen > SIZE_MAX - 1u - total) {
+                faro_trap("overflow", "string fmt length overflow", __FILE__, (uint32_t)__LINE__);
+            }
+            total += alen;
+            arg_idx += 1u;
+            i += 2u;
+        } else {
+            if (total >= SIZE_MAX - 1u) {
+                faro_trap("overflow", "string fmt length overflow", __FILE__, (uint32_t)__LINE__);
+            }
+            total += 1u;
+            i += 1u;
+        }
+    }
+    char *buf = (char *)faro_rc_alloc(total + 1u, FARO_TAG_STR, NULL);
+    size_t pos = 0u;
+    arg_idx = 0u;
+    i = 0u;
+    while (i < tmpl.len) {
+        if (i + 1u < tmpl.len && tmpl.data[i] == '{' && tmpl.data[i + 1u] == '}' &&
+            arg_idx < args.len) {
+            FaroStr a = arr[arg_idx];
+            if (a.len > 0u && a.data != NULL) {
+                memcpy(buf + pos, a.data, a.len);
+                pos += a.len;
+            }
+            arg_idx += 1u;
+            i += 2u;
+        } else {
+            buf[pos] = tmpl.data[i];
+            pos += 1u;
+            i += 1u;
+        }
+    }
+    buf[total] = '\0';
+    FaroStr out;
+    out.data = buf;
+    out.len = total;
+    out.is_heap = true;
+    return out;
 }
 
 /* Slices */
@@ -561,6 +847,20 @@ FaroVec faro_vec_new(FaroElemOps ops) {
     return v;
 }
 
+FaroVec faro_vec_with_capacity(FaroElemOps ops, size_t cap) {
+    FaroVecInner *inner = faro_vec_alloc_inner(ops);
+    if (cap > 0u) {
+        if (ops.elem_size > 0u) {
+            size_t bytes = faro_rt_mul_size(cap, ops.elem_size);
+            inner->data = (char *)faro_rt_malloc(bytes);
+        }
+        inner->cap = cap;
+    }
+    FaroVec v;
+    v.inner = inner;
+    return v;
+}
+
 FaroVec faro_vec_dup(FaroVec v) {
     faro_rc_inc(v.inner);
     return v;
@@ -674,6 +974,66 @@ const void *faro_vec_get(FaroVec v, size_t idx, const char *file, uint32_t offse
     return (const void *)(v.inner->data + idx * v.inner->ops.elem_size);
 }
 
+void *faro_vec_get_mut(FaroVec *v, size_t idx, const char *file, uint32_t offset) {
+    if (v == NULL || v->inner == NULL) {
+        faro_trap("null", "null FaroVec", file, offset);
+    }
+    faro_slice_bounds_check(idx, v->inner->len, file, offset);
+    FaroVecInner *vec = faro_vec_ensure_unique(v);
+    if (vec->ops.elem_size == 0u) {
+        return &vec->zero_dummy;
+    }
+    return (void *)(vec->data + idx * vec->ops.elem_size);
+}
+
+void faro_vec_take_at(FaroVec *v, size_t idx, void *out_elem, const char *file, uint32_t offset) {
+    if (v == NULL || v->inner == NULL) {
+        faro_trap("null", "null FaroVec", file, offset);
+    }
+    faro_slice_bounds_check(idx, v->inner->len, file, offset);
+    FaroVecInner *vec = faro_vec_ensure_unique(v);
+    if (vec->ops.elem_size > 0u) {
+        char *slot = vec->data + idx * vec->ops.elem_size;
+        if (out_elem != NULL) {
+            memcpy(out_elem, slot, vec->ops.elem_size);
+        } else {
+            faro_elem_drop(&vec->ops, slot);
+        }
+        size_t tail = vec->len - 1u - idx;
+        if (tail > 0u) {
+            memmove(slot, slot + vec->ops.elem_size, tail * vec->ops.elem_size);
+        }
+    } else if (out_elem == NULL) {
+        faro_elem_drop(&vec->ops, &vec->zero_dummy);
+    }
+    vec->len -= 1u;
+}
+
+void faro_vec_swap(FaroVec *v, size_t i, size_t j, const char *file, uint32_t offset) {
+    if (v == NULL || v->inner == NULL) {
+        faro_trap("null", "null FaroVec", file, offset);
+    }
+    faro_slice_bounds_check(i, v->inner->len, file, offset);
+    faro_slice_bounds_check(j, v->inner->len, file, offset);
+    FaroVecInner *vec = faro_vec_ensure_unique(v);
+    if (i == j || vec->ops.elem_size == 0u) {
+        return;
+    }
+    char *a = vec->data + i * vec->ops.elem_size;
+    char *b = vec->data + j * vec->ops.elem_size;
+    uint8_t buf[256];
+    size_t rem = vec->ops.elem_size;
+    size_t off = 0u;
+    while (rem > 0u) {
+        size_t chunk = rem < sizeof(buf) ? rem : sizeof(buf);
+        memcpy(buf, a + off, chunk);
+        memcpy(a + off, b + off, chunk);
+        memcpy(b + off, buf, chunk);
+        off += chunk;
+        rem -= chunk;
+    }
+}
+
 void faro_vec_set(FaroVec *v, size_t idx, const void *elem, const char *file, uint32_t offset) {
     if (v == NULL || v->inner == NULL) {
         faro_trap("null", "null FaroVec", file, offset);
@@ -730,6 +1090,13 @@ FaroSlice faro_vec_as_slice(FaroVec v) {
         : (const void *)v.inner->data;
     s.len = v.inner->len;
     return s;
+}
+
+FaroSlice faro_vec_as_mut_slice(FaroVec *v) {
+    FaroVecInner *vec = faro_vec_ensure_unique(v);
+    FaroVec view;
+    view.inner = vec;
+    return faro_vec_as_slice(view);
 }
 
 /* FaroMap: RC-managed open-addressed hash table with linear probing and tombstones */
@@ -987,6 +1354,10 @@ const void *faro_map_get(FaroMap m, const void *key) {
 }
 
 bool faro_map_insert(FaroMap *m, const void *key, const void *val) {
+    return faro_map_insert_old(m, key, val, NULL);
+}
+
+bool faro_map_insert_old(FaroMap *m, const void *key, const void *val, void *out_old) {
     FaroMapInner *map = faro_map_ensure_unique(m);
     if ((map->key_ops.elem_size > 0u && key == NULL) ||
         (map->val_ops.elem_size > 0u && val == NULL)) {
@@ -1030,9 +1401,14 @@ bool faro_map_insert(FaroMap *m, const void *key, const void *val) {
                 first_tombstone = idx;
             }
         } else if (faro_elem_eq(&map->key_ops, faro_map_key_slot_const(map, idx), key)) {
-            faro_elem_drop(&map->val_ops, faro_map_val_slot(map, idx));
+            void *old_slot = faro_map_val_slot(map, idx);
+            if (out_old != NULL) {
+                faro_elem_move(map->val_ops.elem_size, out_old, old_slot);
+            } else {
+                faro_elem_drop(&map->val_ops, old_slot);
+            }
             faro_elem_drop(&map->key_ops, (void *)key);
-            faro_elem_move(map->val_ops.elem_size, faro_map_val_slot(map, idx), val);
+            faro_elem_move(map->val_ops.elem_size, old_slot, val);
             return false;
         }
         idx = (idx + 1u) & mask;
@@ -1286,6 +1662,23 @@ size_t faro_store_len(FaroStore s) {
     return s.inner != NULL ? s.inner->live_len : 0u;
 }
 
+FaroVec faro_store_handles(FaroStore s, FaroElemOps handle_ops) {
+    size_t cap = (s.inner != NULL) ? s.inner->live_len : 0u;
+    FaroVec out = faro_vec_with_capacity(handle_ops, cap);
+    if (s.inner != NULL) {
+        const FaroStoreInner *store = s.inner;
+        for (size_t i = 0u; i < store->total_slots; i += 1u) {
+            if (store->occupied[i] != 0u) {
+                FaroHandle h;
+                h.index = (uint32_t)i;
+                h.gen = store->gens[i];
+                faro_vec_push(&out, &h);
+            }
+        }
+    }
+    return out;
+}
+
 FaroStoreStats faro_store_stats(FaroStore s) {
     FaroStoreStats stats = { 0u, 0u, 0u, 0u, 0u };
     if (s.inner != NULL) {
@@ -1296,4 +1689,25 @@ FaroStoreStats faro_store_stats(FaroStore s) {
         stats.total_removes = s.inner->total_removes;
     }
     return stats;
+}
+
+/* Shared<T> heap payload helpers */
+void *faro_shared_new(const void *val, size_t size, FaroDropFn drop_fn) {
+    size_t alloc_size = size > 0u ? size : 1u;
+    void *payload = faro_rc_alloc(alloc_size, FARO_TAG_SHARED, drop_fn);
+    if (size > 0u && val != NULL) {
+        memcpy(payload, val, size);
+    }
+    return payload;
+}
+
+const void *faro_shared_get(const void *ptr) {
+    if (ptr == NULL) {
+        faro_trap("null", "null Shared pointer", __FILE__, (uint32_t)__LINE__);
+    }
+    return ptr;
+}
+
+bool faro_shared_is_unique(const void *ptr) {
+    return faro_rc_is_unique(ptr);
 }

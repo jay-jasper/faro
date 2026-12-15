@@ -237,9 +237,101 @@ fn ensure_program_types_registered(
     for err_ty in type_info.fn_err_tys.values() {
         let _ = types.c_type(err_ty);
     }
+    for func in &program.fns {
+        for bb in &func.blocks {
+            if let Terminator::Call {
+                callee: MirCallee::Builtin { target, method },
+                args,
+                dst,
+                ..
+            } = &bb.terminator
+            {
+                if target == "Vec" && method == "try_push" {
+                    let alloc_err = Ty::Named {
+                        name: "AllocErr".into(),
+                        args: Vec::new(),
+                    };
+                    let _ = types.c_type(&alloc_err);
+                    let _ = types.c_type(&Ty::Named {
+                        name: "Result".into(),
+                        args: vec![Ty::Prim(PrimTy::Unit), alloc_err],
+                    });
+                } else if target == "Shared" && method == "try_new" {
+                    let alloc_err = Ty::Named {
+                        name: "AllocErr".into(),
+                        args: Vec::new(),
+                    };
+                    let _ = types.c_type(&alloc_err);
+                    let dst_ty = resolve_place_ty_static(program, func, type_info, dst);
+                    let inner_opt = match dst_ty {
+                        Some(Ty::Named { name, args }) if name == "Shared" => {
+                            args.into_iter().next()
+                        }
+                        Some(Ty::Named { name, args }) if name == "Result" => {
+                            match args.into_iter().next() {
+                                Some(Ty::Named { name, args }) if name == "Shared" => {
+                                    args.into_iter().next()
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                    .or_else(|| {
+                        args.first().and_then(|a| match &a.operand {
+                            Operand::Copy(p) | Operand::Move(p) => {
+                                resolve_place_ty_static(program, func, type_info, p)
+                            }
+                            Operand::Const(MirConst::Int(_, t) | MirConst::Float(_, t)) => {
+                                Some(normalize_ty(t))
+                            }
+                            Operand::Const(MirConst::Bool(_)) => Some(Ty::Prim(PrimTy::Bool)),
+                            Operand::Const(MirConst::Char(_)) => Some(Ty::Prim(PrimTy::Char)),
+                            Operand::Const(MirConst::Str(_)) => Some(Ty::Prim(PrimTy::String)),
+                            Operand::Const(MirConst::Unit) => Some(Ty::Prim(PrimTy::Unit)),
+                            Operand::Const(MirConst::FnRef(_)) => None,
+                        })
+                    });
+                    if let Some(inner) = inner_opt {
+                        let sh = Ty::Named {
+                            name: "Shared".into(),
+                            args: vec![inner],
+                        };
+                        let _ = types.c_type(&sh);
+                        let _ = types.c_type(&Ty::Named {
+                            name: "Result".into(),
+                            args: vec![sh, alloc_err],
+                        });
+                    }
+                } else if matches!(
+                    method.as_str(),
+                    "checked_add" | "checked_sub" | "checked_mul"
+                ) {
+                    if let Some(prim) = match target.as_str() {
+                        "u8" => Some(PrimTy::U8),
+                        "u16" => Some(PrimTy::U16),
+                        "u32" => Some(PrimTy::U32),
+                        "u64" => Some(PrimTy::U64),
+                        "usize" => Some(PrimTy::Usize),
+                        "i8" => Some(PrimTy::I8),
+                        "i16" => Some(PrimTy::I16),
+                        "i32" => Some(PrimTy::I32),
+                        "i64" => Some(PrimTy::I64),
+                        "isize" => Some(PrimTy::Isize),
+                        _ => None,
+                    } {
+                        let _ = types.c_type(&Ty::Named {
+                            name: "Option".into(),
+                            args: vec![Ty::Prim(prim)],
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn c_ty_str(types: &CTypeRegistry, ty: &Ty) -> Result<String, String> {
+pub(crate) fn c_ty_str(types: &CTypeRegistry, ty: &Ty) -> Result<String, String> {
     types
         .c_type_of(ty)
         .ok_or_else(|| format!("unregistered type in C11 codegen: {}", ty.display()))
@@ -993,13 +1085,17 @@ fn emit_closure_wrappers(
     Ok(())
 }
 
-struct HelperEmitter<'a> {
-    types: &'a CTypeRegistry,
-    decls: String,
+pub(crate) struct HelperEmitter<'a> {
+    pub(crate) types: &'a CTypeRegistry,
+    pub(crate) decls: String,
     emitted_str_cmp: bool,
     emitted_shifts: BTreeSet<(bool, String, String)>,
     emitted_eqs: BTreeSet<String>,
     emitted_eu_widens: BTreeSet<(String, String)>,
+    pub(crate) emitted_elem_ops: BTreeMap<String, String>,
+    pub(crate) emitted_shared_drops: BTreeSet<String>,
+    pub(crate) emitted_hash_mix: bool,
+    pub(crate) emitted_int_methods: BTreeSet<(String, String)>,
 }
 
 impl<'a> HelperEmitter<'a> {
@@ -1011,6 +1107,10 @@ impl<'a> HelperEmitter<'a> {
             emitted_shifts: BTreeSet::new(),
             emitted_eqs: BTreeSet::new(),
             emitted_eu_widens: BTreeSet::new(),
+            emitted_elem_ops: BTreeMap::new(),
+            emitted_shared_drops: BTreeSet::new(),
+            emitted_hash_mix: false,
+            emitted_int_methods: BTreeSet::new(),
         }
     }
 
@@ -1153,7 +1253,7 @@ impl<'a> HelperEmitter<'a> {
         Ok(fn_name)
     }
 
-    fn emit_eq_expr(
+    pub(crate) fn emit_eq_expr(
         &mut self,
         program: &MirProgram,
         ty: &Ty,
@@ -1195,17 +1295,30 @@ impl<'a> HelperEmitter<'a> {
                 "Ref" | "MutRef" | "Ptr" | "MutPtr" => Ok(format!("(({lhs}) == ({rhs}))")),
                 "Option" if args.is_empty() => Ok(format!("((void)({lhs}), (void)({rhs}), true)")),
                 "Result" if args.len() < 2 => Ok(format!("((void)({lhs}), (void)({rhs}), true)")),
-                "Option" | "Result" => {
+                "Option" | "Result" | "Shared" => {
                     let fn_name = self.ensure_composite_eq(program, &ty)?;
                     Ok(format!("{fn_name}({lhs}, {rhs})"))
                 }
-                "Vec" | "Bytes" | "Map" | "Store" | "Slice" | "MutSlice" | "StaticSlice"
-                | "Shared" | "View" | "Atomic" | "Volatile" | "Mmio" | "Signal" | "TaskScope" => {
-                    Err(format!(
-                        "equality on `{}` is not yet supported in Task 1 C11 codegen",
-                        ty.display()
-                    ))
+                "Vec" | "Bytes" | "Slice" | "StaticSlice" => {
+                    let elem_ty = if name == "Bytes" {
+                        Ty::Prim(PrimTy::U8)
+                    } else {
+                        args.first().cloned().ok_or_else(|| {
+                            format!(
+                                "collection `{}` missing element type for equality",
+                                ty.display()
+                            )
+                        })?
+                    };
+                    let fn_name =
+                        self.ensure_seq_eq(program, name == "Vec" || name == "Bytes", &elem_ty)?;
+                    Ok(format!("{fn_name}({lhs}, {rhs})"))
                 }
+                "Map" | "Store" | "MutSlice" | "View" | "Atomic" | "Volatile" | "Mmio"
+                | "Signal" | "TaskScope" => Err(format!(
+                    "equality on `{}` is not supported in C11 codegen",
+                    ty.display()
+                )),
                 _ => {
                     if let Some(variants) = program.enums.get(name) {
                         let payloads = program.enum_payloads.get(name);
@@ -1247,6 +1360,19 @@ impl<'a> HelperEmitter<'a> {
             Ty::Named { name, args } if name == "Handle" => {
                 let _ = args;
                 body.push_str("    return a.index == b.index && a.gen == b.gen;\n");
+            }
+            Ty::Named { name, args } if name == "Shared" => {
+                let inner = args
+                    .first()
+                    .ok_or_else(|| "Shared missing inner type".to_string())?;
+                let inner_c = c_ty_str(self.types, inner)?;
+                let eq = self.emit_eq_expr(
+                    program,
+                    inner,
+                    &format!("(*(const {inner_c} *)faro_shared_get(a.ptr))"),
+                    &format!("(*(const {inner_c} *)faro_shared_get(b.ptr))"),
+                )?;
+                let _ = writeln!(body, "    return {eq};");
             }
             Ty::Named { name, args } if name == "Option" => {
                 let inner = args
@@ -1372,9 +1498,65 @@ impl<'a> HelperEmitter<'a> {
         );
         Ok(fn_name)
     }
+
+    fn ensure_seq_eq(
+        &mut self,
+        program: &MirProgram,
+        is_vec: bool,
+        elem_ty: &Ty,
+    ) -> Result<String, String> {
+        let elem_norm = normalize_ty(elem_ty);
+        let elem_c = c_ty_str(self.types, &elem_norm)?;
+        let safe_elem: String = elem_c
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let kind = if is_vec { "vec" } else { "slice" };
+        let fn_name = format!("faro_eq_{kind}_{safe_elem}");
+        if !self.emitted_eqs.insert(fn_name.clone()) {
+            return Ok(fn_name);
+        }
+
+        let elem_eq = self.emit_eq_expr(program, &elem_norm, "ea", "eb")?;
+        let seq_c = if is_vec { "FaroVec" } else { "FaroSlice" };
+        let body = if is_vec {
+            format!(
+                "    size_t la = faro_vec_len(a);\n\
+                 \x20   size_t lb = faro_vec_len(b);\n\
+                 \x20   if (la != lb) {{ return false; }}\n\
+                 \x20   for (size_t i = 0u; i < la; i += 1u) {{\n\
+                 \x20       {elem_c} ea = *(const {elem_c} *)faro_vec_get(a, i, \"\", 0u);\n\
+                 \x20       {elem_c} eb = *(const {elem_c} *)faro_vec_get(b, i, \"\", 0u);\n\
+                 \x20       if (!({elem_eq})) {{ return false; }}\n\
+                 \x20   }}\n\
+                 \x20   return true;\n"
+            )
+        } else {
+            format!(
+                "    if (a.len != b.len) {{ return false; }}\n\
+                 \x20   for (size_t i = 0u; i < a.len; i += 1u) {{\n\
+                 \x20       {elem_c} ea = ((const {elem_c} *)a.ptr)[i];\n\
+                 \x20       {elem_c} eb = ((const {elem_c} *)b.ptr)[i];\n\
+                 \x20       if (!({elem_eq})) {{ return false; }}\n\
+                 \x20   }}\n\
+                 \x20   return true;\n"
+            )
+        };
+        let _ = writeln!(
+            self.decls,
+            "FARO_MAYBE_UNUSED static inline bool {fn_name}({seq_c} a, {seq_c} b) {{\n{body}}}\n"
+        );
+        Ok(fn_name)
+    }
 }
 
-fn normalize_ty(ty: &Ty) -> Ty {
+pub(crate) fn normalize_ty(ty: &Ty) -> Ty {
     match ty {
         Ty::IntVar => Ty::Prim(PrimTy::I64),
         Ty::FloatVar => Ty::Prim(PrimTy::F64),
@@ -1383,24 +1565,25 @@ fn normalize_ty(ty: &Ty) -> Ty {
     }
 }
 
-struct FnEmitCtx<'a, 'b> {
-    program: &'a MirProgram,
-    func: &'a MirFn,
-    type_info: &'a ProgramTypeInfo,
-    types: &'a CTypeRegistry,
+pub(crate) struct FnEmitCtx<'a, 'b> {
+    pub(crate) program: &'a MirProgram,
+    pub(crate) func: &'a MirFn,
+    pub(crate) type_info: &'a ProgramTypeInfo,
+    pub(crate) types: &'a CTypeRegistry,
     closure_wrappers: &'a ClosureWrapperPlan,
-    fn_names: &'a BTreeMap<MirFnId, String>,
-    helpers: &'b mut HelperEmitter<'a>,
-    param_map: BTreeMap<LocalId, &'a MirParam>,
+    pub(crate) fn_names: &'a BTreeMap<MirFnId, String>,
+    pub(crate) helpers: &'b mut HelperEmitter<'a>,
+    pub(crate) param_map: BTreeMap<LocalId, &'a MirParam>,
     narrow_at_block_entry: BTreeMap<BlockId, BTreeMap<String, NarrowFact>>,
-    error_side_at_block_entry: BTreeMap<BlockId, BTreeSet<LocalId>>,
-    cur_error_side: BTreeSet<LocalId>,
-    eu_checked_locals: BTreeSet<LocalId>,
-    tmp_seq: usize,
+    pub(crate) error_side_at_block_entry: BTreeMap<BlockId, BTreeSet<LocalId>>,
+    pub(crate) cur_error_side: BTreeSet<LocalId>,
+    pub(crate) eu_checked_locals: BTreeSet<LocalId>,
+    pub(crate) slice_bufs: Vec<(String, Ty, usize, bool)>,
+    pub(crate) tmp_seq: usize,
 }
 
 impl<'a, 'b> FnEmitCtx<'a, 'b> {
-    fn next_tmp(&mut self, prefix: &str) -> String {
+    pub(crate) fn next_tmp(&mut self, prefix: &str) -> String {
         let id = self.tmp_seq;
         self.tmp_seq += 1;
         format!("faro_{prefix}_{id}")
@@ -1496,14 +1679,17 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 },
                 Projection::Deref => match &ty {
                     Ty::Named { name, args }
-                        if matches!(name.as_str(), "Ref" | "MutRef" | "Ptr" | "MutPtr") =>
+                        if matches!(
+                            name.as_str(),
+                            "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Shared"
+                        ) =>
                     {
                         args.first()
                             .cloned()
                             .ok_or_else(|| format!("pointer/ref `{name}` missing inner type"))?
                     }
                     _ => {
-                        return Err(format!("cannot deref type `{}` in Task 1", ty.display()));
+                        return Err(format!("cannot deref type `{}`", ty.display()));
                     }
                 },
             };
@@ -1516,7 +1702,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         self.step_place_ty(base, &place.projections)
     }
 
-    fn resolve_operand_ty_cur(&self, op: &Operand) -> Result<Ty, String> {
+    pub(crate) fn resolve_operand_ty_cur(&self, op: &Operand) -> Result<Ty, String> {
         match op {
             Operand::Copy(place) | Operand::Move(place) => self.resolve_place_ty_cur(place),
             Operand::Const(c) => Ok(match c {
@@ -1595,7 +1781,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
 
     /// Emits index bounds checks into `out` (binding each `Projection::Index` to a temp `size_t`
     /// variable) and returns the C expression for `place` alongside its resolved `Ty`.
-    fn lower_place_expr_cur(
+    pub(crate) fn lower_place_expr_cur(
         &mut self,
         place: &Place,
         span: &Span,
@@ -1664,22 +1850,29 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                     };
                 }
                 Projection::Deref => {
-                    expr = format!("(*({expr}))");
-                    ty = match &ty {
+                    let inner = match &ty {
                         Ty::Named { name, args }
                             if matches!(name.as_str(), "Ref" | "MutRef" | "Ptr" | "MutPtr") =>
                         {
+                            expr = format!("(*({expr}))");
                             args.first()
                                 .cloned()
                                 .ok_or_else(|| format!("pointer `{name}` missing inner type"))?
                         }
+                        Ty::Named { name, args } if name == "Shared" => {
+                            let inner_ty = args
+                                .first()
+                                .cloned()
+                                .ok_or_else(|| "Shared missing inner type".to_string())?;
+                            let inner_c = c_ty_str(self.types, &inner_ty)?;
+                            expr = format!("(*(const {inner_c} *)faro_shared_get(({expr}).ptr))");
+                            inner_ty
+                        }
                         _ => {
-                            return Err(format!(
-                                "cannot deref `{}` in Task 1 C11 codegen",
-                                ty.display()
-                            ));
+                            return Err(format!("cannot deref `{}` in C11 codegen", ty.display()));
                         }
                     };
+                    ty = inner;
                 }
                 Projection::Index(idx_op) => {
                     let idx_expr = self.lower_operand_expr_cur(idx_op, None, span, out, indent)?;
@@ -1776,7 +1969,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         Ok((expr, ty))
     }
 
-    fn lower_operand_expr_cur(
+    pub(crate) fn lower_operand_expr_cur(
         &mut self,
         op: &Operand,
         expected_ty: Option<&Ty>,
@@ -1934,14 +2127,16 @@ fn emit_fn_def<'a>(
         error_side_at_block_entry,
         cur_error_side: BTreeSet::new(),
         eu_checked_locals,
+        slice_bufs: Vec::new(),
         tmp_seq: 0,
     };
 
+    let mut body_out = String::new();
     for bb in &func.blocks {
         if jump_targets.contains(&bb.id) {
-            let _ = writeln!(out, "bb{}: {{", bb.id.0);
+            let _ = writeln!(body_out, "bb{}: {{", bb.id.0);
         } else {
-            out.push_str("    {\n");
+            body_out.push_str("    {\n");
         }
 
         let block_plan = rc_plan.and_then(|p| p.blocks.get(&bb.id));
@@ -1959,17 +2154,31 @@ fn emit_fn_def<'a>(
         for (stmt_idx, stmt) in bb.stmts.iter().enumerate() {
             if let Some(before_ops) = block_plan.and_then(|p| p.before_stmt.get(&stmt_idx)) {
                 for op in before_ops {
-                    ctx.emit_rc_op(op, &func.span, out, "    ")?;
+                    ctx.emit_rc_op(op, &func.span, &mut body_out, "    ")?;
                 }
             }
 
             let after_ops = block_plan.and_then(|p| p.after_stmt.get(&stmt_idx));
-            emit_stmt(&mut ctx, stmt, after_ops, &mut narrow_state, out)?;
+            emit_stmt(&mut ctx, stmt, after_ops, &mut narrow_state, &mut body_out)?;
         }
 
-        emit_terminator(&mut ctx, &bb.terminator, block_plan, out)?;
-        out.push_str("    }\n");
+        emit_terminator(&mut ctx, &bb.terminator, block_plan, &mut body_out)?;
+        body_out.push_str("    }\n");
     }
+
+    for (buf_name, elem_ty, len, needs_drop) in &ctx.slice_bufs {
+        let elem_c = c_ty_str(types, elem_ty)?;
+        let _ = writeln!(out, "    {elem_c} {buf_name}[{len}] = {{0}};");
+        let _ = writeln!(out, "    (void){buf_name};");
+        if *needs_drop {
+            let _ = writeln!(out, "    bool {buf_name}_init = false;");
+            let _ = writeln!(out, "    (void){buf_name}_init;");
+        }
+    }
+    if !ctx.slice_bufs.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&body_out);
 
     out.push_str("}\n\n");
     Ok(())
@@ -2705,6 +2914,90 @@ fn emit_rvalue_assign(
         }
         let _ = writeln!(out, "    {dst_expr} = {rep_arr};");
         return Ok(());
+    }
+
+    if let Rvalue::Array(ops) = rvalue {
+        match dst_ty {
+            Ty::Named { name, args }
+                if matches!(name.as_str(), "Slice" | "MutSlice" | "StaticSlice") =>
+            {
+                if ops.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "    {dst_expr} = ((FaroSlice){{ .ptr = NULL, .len = 0u }});"
+                    );
+                    return Ok(());
+                }
+                let elem_ty = args
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| format!("{name} missing element type"))?;
+                let len = ops.len();
+                let buf_name = ctx.next_tmp("sbuf");
+                let drop_opt = ctx.types.drop_fn_name(&elem_ty);
+                let needs_drop = drop_opt.is_some();
+                ctx.slice_bufs
+                    .push((buf_name.clone(), elem_ty.clone(), len, needs_drop));
+                if let Some(drop_fn) = drop_opt {
+                    let idx_var = ctx.next_tmp("sbi");
+                    let _ = writeln!(out, "    if ({buf_name}_init) {{");
+                    let _ = writeln!(
+                        out,
+                        "        for (size_t {idx_var} = 0u; {idx_var} < {len}u; {idx_var} += 1u) {{\n\
+                         \x20           {drop_fn}({buf_name}[{idx_var}]);\n\
+                         \x20       }}"
+                    );
+                    let _ = writeln!(out, "        {buf_name}_init = false;");
+                    let _ = writeln!(out, "    }}");
+                }
+                let mut exprs = Vec::with_capacity(len);
+                for op in ops {
+                    exprs.push(ctx.lower_operand_expr_cur(
+                        op,
+                        Some(&elem_ty),
+                        span,
+                        out,
+                        "    ",
+                    )?);
+                }
+                for (i, e) in exprs.into_iter().enumerate() {
+                    let _ = writeln!(out, "    {buf_name}[{i}] = {e};");
+                }
+                if needs_drop {
+                    let _ = writeln!(out, "    {buf_name}_init = true;");
+                }
+                let _ = writeln!(
+                    out,
+                    "    {dst_expr} = ((FaroSlice){{ .ptr = {buf_name}, .len = {len}u }});"
+                );
+                return Ok(());
+            }
+            Ty::Named { name, args } if name == "Vec" => {
+                let elem_ty = args
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Vec missing element type".to_string())?;
+                let elem_c = c_ty_str(ctx.types, &elem_ty)?;
+                let elem_ops =
+                    crate::builtins::ensure_elem_ops(ctx.program, ctx.helpers, &elem_ty)?;
+                let v_var = ctx.next_tmp("vec_lit");
+                let _ = writeln!(
+                    out,
+                    "    FaroVec {v_var} = faro_vec_with_capacity({elem_ops}, {}u);",
+                    ops.len()
+                );
+                for op in ops {
+                    let e_expr =
+                        ctx.lower_operand_expr_cur(op, Some(&elem_ty), span, out, "    ")?;
+                    let e_var = ctx.next_tmp("ve");
+                    let _ = writeln!(out, "    {elem_c} {e_var} = {e_expr};");
+                    let _ = writeln!(out, "    faro_vec_push(&{v_var}, &{e_var});");
+                }
+                let _ = writeln!(out, "    {dst_expr} = {v_var};");
+                return Ok(());
+            }
+            _ => {}
+        }
     }
 
     if let Rvalue::ExtractField { base, index: 0 } = rvalue {
@@ -3570,6 +3863,7 @@ fn emit_terminator(
                     }
                 }
             }
+            emit_rc_slice_buf_drops(ctx, out, "    ")?;
             let _ = writeln!(out, "    return {ret_var};");
         }
         Terminator::Fail(op) => {
@@ -3605,6 +3899,7 @@ fn emit_terminator(
                     }
                 }
             }
+            emit_rc_slice_buf_drops(ctx, out, "    ")?;
             let _ = writeln!(out, "    return {res_var};");
         }
         Terminator::Call {
@@ -3676,12 +3971,6 @@ fn emit_terminator(
             }
 
             // 3. Prepare call invocation (Fn, Indirect, Builtin, or CapOp).
-            struct PreparedCall {
-                call_expr: String,
-                ret_ty: Ty,
-                is_fallible: bool,
-                err_ty: Ty,
-            }
             let prepared: Option<PreparedCall> = match callee {
                 MirCallee::Fn(fn_id) => {
                     let callee_fn = ctx
@@ -3773,33 +4062,9 @@ fn emit_terminator(
                         err_ty,
                     })
                 }
-                MirCallee::Builtin { target, method }
-                    if target.is_empty() && method == "assert" =>
-                {
-                    let cond_arg = args
-                        .first()
-                        .ok_or_else(|| "assert() missing condition argument".to_string())?;
-                    let cond_expr = ctx.lower_operand_expr_cur(
-                        &cond_arg.operand,
-                        None,
-                        call_span,
-                        out,
-                        "    ",
-                    )?;
-                    let file_lit = c_string_literal(&call_span.file);
-                    let offset = call_span.start as u32;
-                    let _ = writeln!(
-                        out,
-                        "    if (!({cond_expr})) {{ faro_trap(\"assertion\", \"assertion failed\", {file_lit}, {offset}u); }}"
-                    );
-                    let _ = writeln!(out, "    {dst_expr} = ((FaroUnit){{0}});");
-                    None
-                }
-                MirCallee::Builtin { target, method } => {
-                    return Err(format!(
-                        "builtin `{target}.{method}` is not yet supported in Task 2 C11 codegen (will be lowered in Task 3)"
-                    ));
-                }
+                MirCallee::Builtin { target, method } => crate::builtins::lower_builtin_call(
+                    ctx, target, method, args, &dst_expr, &dst_ty, call_span, out,
+                )?,
                 MirCallee::CapOp { cap_name, op_name } => {
                     return Err(format!(
                         "capability op `{cap_name}.{op_name}` is not yet supported in Task 2 C11 codegen"
@@ -3932,6 +4197,7 @@ fn emit_terminator(
                         let _ = writeln!(out, "        {fn_ret_c} {prop_res} = {{0}};");
                         let _ = writeln!(out, "        {prop_res}.is_ok = false;");
                         let _ = writeln!(out, "        {prop_res}.u.err = {coerced};");
+                        emit_rc_slice_buf_drops(ctx, out, "        ")?;
                         let _ = writeln!(out, "        return {prop_res};");
                         let _ = writeln!(out, "    }}");
                         let _ = writeln!(out, "    {dst_expr} = {call_res}.u.ok;");
@@ -3985,6 +4251,37 @@ fn emit_terminator(
                 out,
                 "    faro_trap(\"unreachable\", \"entered unreachable code\", {f_lit}, {offset}u);"
             );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct PreparedCall {
+    pub(crate) call_expr: String,
+    pub(crate) ret_ty: Ty,
+    pub(crate) is_fallible: bool,
+    pub(crate) err_ty: Ty,
+}
+
+fn emit_rc_slice_buf_drops(
+    ctx: &FnEmitCtx<'_, '_>,
+    out: &mut String,
+    indent: &str,
+) -> Result<(), String> {
+    for (buf_name, elem_ty, len, needs_drop) in &ctx.slice_bufs {
+        if !*needs_drop {
+            continue;
+        }
+        if let Some(drop_fn) = ctx.types.drop_fn_name(elem_ty) {
+            let _ = writeln!(out, "{indent}if ({buf_name}_init) {{");
+            let _ = writeln!(
+                out,
+                "{indent}    for (size_t _sbi = 0u; _sbi < {len}u; _sbi += 1u) {{\n\
+                 {indent}        {drop_fn}({buf_name}[_sbi]);\n\
+                 {indent}    }}"
+            );
+            let _ = writeln!(out, "{indent}    {buf_name}_init = false;");
+            let _ = writeln!(out, "{indent}}}");
         }
     }
     Ok(())
@@ -4205,7 +4502,7 @@ fn format_float_const(v: f64, ty: &Ty) -> Result<String, String> {
     }
 }
 
-fn c_string_literal(s: &str) -> String {
+pub(crate) fn c_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for byte in s.bytes() {

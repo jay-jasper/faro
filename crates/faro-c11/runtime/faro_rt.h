@@ -22,6 +22,7 @@ typedef void (*FaroDropFn)(void *payload);
 #define FARO_TAG_MAP 3u
 #define FARO_TAG_STORE 4u
 #define FARO_TAG_CLOSURE 5u
+#define FARO_TAG_SHARED 6u
 
 typedef struct FaroRcHeader {
     _Alignas(16) _Alignas(max_align_t) union {
@@ -100,13 +101,28 @@ FaroStr faro_str_concat(FaroStr a, FaroStr b);
 FaroStr faro_str_slice(FaroStr s, size_t start, size_t end, const char *file, uint32_t offset);
 size_t faro_str_len(FaroStr s);
 bool faro_str_is_empty(FaroStr s);
+uint8_t faro_str_byte_at(FaroStr s, size_t idx, const char *file, uint32_t offset);
+bool faro_str_contains(FaroStr hay, FaroStr needle);
+bool faro_str_starts_with(FaroStr s, FaroStr prefix);
+bool faro_str_ends_with(FaroStr s, FaroStr suffix);
+FaroStr faro_str_trim(FaroStr s);
 FaroStr faro_str_from_i64(int64_t val);
+FaroStr faro_str_from_u64(uint64_t val);
+FaroStr faro_str_from_char(uint32_t cp);
+FaroStr faro_str_from_f32(float val);
+FaroStr faro_str_from_f64(double val);
+bool faro_str_parse_u64(FaroStr s, uint64_t *out);
+bool faro_str_parse_i64(FaroStr s, int64_t *out);
 
 /* Slices */
 typedef struct FaroSlice {
     const void *ptr;
     size_t len;
 } FaroSlice;
+
+FaroSlice faro_str_as_bytes(FaroStr s);
+FaroStr faro_str_concat_slice(FaroSlice parts);
+FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args);
 
 void faro_slice_bounds_check(size_t idx, size_t len, const char *file, uint32_t offset);
 
@@ -138,6 +154,7 @@ typedef struct FaroVec {
 } FaroVec;
 
 FaroVec faro_vec_new(FaroElemOps ops);
+FaroVec faro_vec_with_capacity(FaroElemOps ops, size_t cap);
 FaroVec faro_vec_dup(FaroVec v);
 void faro_vec_drop(FaroVec v);
 /* Deep-copies every element via ops.dup_elem into a fresh unique FaroVec. */
@@ -150,11 +167,18 @@ void faro_vec_push(FaroVec *v, const void *elem);
 bool faro_vec_pop(FaroVec *v, void *out_elem);
 /* Returns a borrowed pointer to element at idx (traps on out-of-bounds). */
 const void *faro_vec_get(FaroVec v, size_t idx, const char *file, uint32_t offset);
+/* Ensures v is unique and returns a mutable pointer to element at idx (traps on OOB). */
+void *faro_vec_get_mut(FaroVec *v, size_t idx, const char *file, uint32_t offset);
+/* Removes element at idx, moving it into *out_elem (or dropping if NULL). */
+void faro_vec_take_at(FaroVec *v, size_t idx, void *out_elem, const char *file, uint32_t offset);
+/* Swaps elements at i and j in-place (ensuring uniqueness, trapping on OOB). */
+void faro_vec_swap(FaroVec *v, size_t i, size_t j, const char *file, uint32_t offset);
 /* Drops old element at idx and moves *elem into idx (traps on out-of-bounds). */
 void faro_vec_set(FaroVec *v, size_t idx, const void *elem, const char *file, uint32_t offset);
 /* Drops all elements in v (mutates in-place if unique, detaches if shared). */
 void faro_vec_clear(FaroVec *v);
 FaroSlice faro_vec_as_slice(FaroVec v);
+FaroSlice faro_vec_as_mut_slice(FaroVec *v);
 
 /* Open-addressed hash map with linear probing, tombstones, RC, and FBIP/CoW mutation */
 typedef struct FaroMapInner FaroMapInner;
@@ -177,6 +201,11 @@ const void *faro_map_get(FaroMap m, const void *key);
  * If key exists: drops old value and caller's duplicate *key, moves *val in, returns false.
  */
 bool faro_map_insert(FaroMap *m, const void *key, const void *val);
+/* Moves *key and *val into m (FBIP/CoW).
+ * If key is new: inserts entry and returns true.
+ * If key exists: moves old value into *out_old (or drops if NULL), drops *key, moves *val in, returns false.
+ */
+bool faro_map_insert_old(FaroMap *m, const void *key, const void *val, void *out_old);
 /* Removes key (FBIP/CoW): drops stored key, moves value into *out_val (or drops if NULL). */
 bool faro_map_remove(FaroMap *m, const void *key, void *out_val);
 
@@ -212,6 +241,12 @@ void *faro_store_get_mut(FaroStore *s, FaroHandle h);
 /* Removes h if valid: moves element into *out_elem (or drops if NULL), increments gen. */
 bool faro_store_remove(FaroStore *s, FaroHandle h, void *out_elem);
 size_t faro_store_len(FaroStore s);
+FaroVec faro_store_handles(FaroStore s, FaroElemOps handle_ops);
 FaroStoreStats faro_store_stats(FaroStore s);
+
+/* Shared<T> heap payload helpers */
+void *faro_shared_new(const void *val, size_t size, FaroDropFn drop_fn);
+const void *faro_shared_get(const void *ptr);
+bool faro_shared_is_unique(const void *ptr);
 
 #endif /* FARO_RT_H */
