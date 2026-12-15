@@ -2,14 +2,15 @@
 
 use crate::mangle::{mangle_field_name, mangle_fn_name, mangle_ident};
 use crate::rc::{
-    analyze_program_rc_with_types, infer_program_type_info, is_known_enum_name, is_result_ty,
-    BlockRcPlan, FnRcPlan, ProgramTypeInfo, RcOp,
+    analyze_program_rc_with_types_and_mode, infer_program_type_info, is_known_enum_name,
+    is_result_ty, BlockRcPlan, FnRcPlan, ProgramTypeInfo, RcOp,
 };
 use crate::types::CTypeRegistry;
 use faro_diag::Span;
 use faro_mir::{
-    BlockId, LocalId, MatchTestKind, MirCallee, MirConst, MirFn, MirFnId, MirParam, MirProgram,
-    MirStmt, Operand, Place, Projection, Rvalue, Terminator,
+    BlockId, ContractKind, ContractMode, LocalId, MatchTestKind, MirCallee, MirConst,
+    MirContractClause, MirFn, MirFnId, MirParam, MirProgram, MirStmt, Operand, Place, Projection,
+    Rvalue, Terminator,
 };
 use faro_syntax::ast::{BinaryOp, ParamMode, UnaryOp};
 use faro_types::ty::{PrimTy, Ty};
@@ -25,6 +26,8 @@ pub struct CodegenOptions {
     pub emit_tests: bool,
     /// Check `faro_rt_live_allocs() == 0` before returning from generated `main()`.
     pub check_leaks: bool,
+    /// Runtime contract checking mode (`All`, `PubOnly`, or `None`).
+    pub contract_mode: ContractMode,
 }
 
 impl Default for CodegenOptions {
@@ -33,6 +36,7 @@ impl Default for CodegenOptions {
             emit_main: true,
             emit_tests: false,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         }
     }
 }
@@ -56,9 +60,12 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     let mut types = CTypeRegistry::from_program(program)?;
     ensure_program_types_registered(program, &type_info, &mut types);
 
-    let emitted_fns = collect_emitted_fns(program);
-    let closure_wrappers = collect_closure_wrappers(program, &emitted_fns, &type_info, &mut types);
-    let rc_plans = analyze_program_rc_with_types(program, &types, &type_info);
+    let emitted_fns = collect_emitted_fns(program, opts.contract_mode);
+    let old_ctx_plan = compute_old_ctx_plan(program, &emitted_fns, opts.contract_mode);
+    let closure_wrappers =
+        collect_closure_wrappers(program, &emitted_fns, &old_ctx_plan, &type_info, &mut types);
+    let rc_plans =
+        analyze_program_rc_with_types_and_mode(program, &types, &type_info, opts.contract_mode);
 
     let mut fn_names = BTreeMap::new();
     for func in &program.fns {
@@ -76,6 +83,8 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
         emit_fn_def(
             program,
             func,
+            opts.contract_mode,
+            &old_ctx_plan,
             &type_info,
             &types,
             rc_plan,
@@ -121,9 +130,11 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     }
 
     emit_globals_decls(program, &types, &fn_names, &mut out)?;
+    emit_old_ctx_typedefs(program, &old_ctx_plan, &types, &mut out)?;
     emit_fn_forward_decls(
         program,
         &emitted_fns,
+        &old_ctx_plan,
         &type_info,
         &types,
         &fn_names,
@@ -453,11 +464,165 @@ fn emit_globals_decls(
     Ok(())
 }
 
-fn collect_emitted_fns(program: &MirProgram) -> BTreeSet<MirFnId> {
-    // Contract/invariant/old-capture eval_fns are not invoked while ContractCheck and
-    // InvariantCheck lower as Nop (SP3 P3 implements contracts). Skip unreferenced
-    // contract eval_fns (and closures created exclusively inside them) so `old(...)`
-    // snapshots in contracts do not fail C11 codegen.
+fn should_check_requires(func: &MirFn, mode: ContractMode) -> bool {
+    match mode {
+        ContractMode::All => true,
+        ContractMode::PubOnly => func.is_pub,
+        ContractMode::None => false,
+    }
+}
+
+fn should_check_invariant(
+    program: &MirProgram,
+    type_name: &str,
+    is_ctor: bool,
+    mode: ContractMode,
+) -> bool {
+    match mode {
+        ContractMode::All => true,
+        ContractMode::PubOnly => {
+            is_ctor && program.structs.get(type_name).is_some_and(|s| s.is_pub)
+        }
+        ContractMode::None => false,
+    }
+}
+
+struct OldCtxPlan {
+    owners: BTreeSet<MirFnId>,
+    slots: BTreeMap<MirFnId, BTreeMap<String, (usize, Ty)>>,
+    fn_old_owner: BTreeMap<MirFnId, MirFnId>,
+}
+
+fn fn_has_read_old(func: &MirFn) -> bool {
+    func.blocks.iter().any(|bb| {
+        bb.stmts
+            .iter()
+            .any(|s| matches!(s, MirStmt::Assign(_, Rvalue::ReadOld(_))))
+    })
+}
+
+fn compute_old_ctx_plan(
+    program: &MirProgram,
+    emitted_fns: &BTreeSet<MirFnId>,
+    contract_mode: ContractMode,
+) -> OldCtxPlan {
+    let mut plan = OldCtxPlan {
+        owners: BTreeSet::new(),
+        slots: BTreeMap::new(),
+        fn_old_owner: BTreeMap::new(),
+    };
+    if contract_mode != ContractMode::All {
+        return plan;
+    }
+
+    let mut candidate_closures: BTreeMap<MirFnId, MirFnId> = BTreeMap::new();
+    let mut worklist: Vec<(MirFnId, MirFnId)> = Vec::new();
+
+    for func in &program.fns {
+        if !emitted_fns.contains(&func.id) || func.old_captures.is_empty() {
+            continue;
+        }
+        plan.owners.insert(func.id);
+        let mut slot_map = BTreeMap::new();
+        for (idx, cap) in func.old_captures.iter().enumerate() {
+            let slot_ty = program
+                .get_fn(cap.eval_fn)
+                .map(|f| f.ret_ty.clone())
+                .unwrap_or(Ty::Prim(PrimTy::Unit));
+            slot_map.insert(cap.slot_name.clone(), (idx, slot_ty));
+        }
+        plan.slots.insert(func.id, slot_map);
+        for clause in func.ensures.iter().chain(&func.onfails) {
+            plan.fn_old_owner.insert(clause.eval_fn, func.id);
+            worklist.push((clause.eval_fn, func.id));
+        }
+    }
+
+    while let Some((fid, owner_id)) = worklist.pop() {
+        let Some(func) = program.get_fn(fid) else {
+            continue;
+        };
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Assign(_, Rvalue::Closure { fn_id: cl_id, .. }) = stmt {
+                    if !candidate_closures.contains_key(cl_id) {
+                        candidate_closures.insert(*cl_id, owner_id);
+                        worklist.push((*cl_id, owner_id));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut closure_needs_old: BTreeSet<MirFnId> = candidate_closures
+        .keys()
+        .copied()
+        .filter(|cl_id| program.get_fn(*cl_id).is_some_and(fn_has_read_old))
+        .collect();
+    loop {
+        let mut changed = false;
+        for &cl_id in candidate_closures.keys() {
+            if closure_needs_old.contains(&cl_id) {
+                continue;
+            }
+            let Some(func) = program.get_fn(cl_id) else {
+                continue;
+            };
+            let creates_needy = func.blocks.iter().any(|bb| {
+                bb.stmts.iter().any(|stmt| {
+                    matches!(
+                        stmt,
+                        MirStmt::Assign(_, Rvalue::Closure { fn_id: child, .. })
+                        if closure_needs_old.contains(child)
+                    )
+                })
+            });
+            if creates_needy {
+                closure_needs_old.insert(cl_id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for cl_id in closure_needs_old {
+        if let Some(&owner_id) = candidate_closures.get(&cl_id) {
+            plan.fn_old_owner.insert(cl_id, owner_id);
+        }
+    }
+
+    plan
+}
+
+fn emit_old_ctx_typedefs(
+    program: &MirProgram,
+    old_ctx_plan: &OldCtxPlan,
+    types: &CTypeRegistry,
+    out: &mut String,
+) -> Result<(), String> {
+    if old_ctx_plan.owners.is_empty() {
+        return Ok(());
+    }
+    out.push_str("/* Contract old(...) snapshot contexts */\n");
+    for &owner_id in &old_ctx_plan.owners {
+        let Some(func) = program.get_fn(owner_id) else {
+            continue;
+        };
+        let _ = writeln!(out, "typedef struct FaroOld_{} {{", owner_id.0);
+        for (idx, cap) in func.old_captures.iter().enumerate() {
+            let cap_fn = program
+                .get_fn(cap.eval_fn)
+                .ok_or_else(|| format!("missing old capture fn {}", cap.eval_fn))?;
+            let c_ty = c_ty_str(types, &cap_fn.ret_ty)?;
+            let _ = writeln!(out, "    {c_ty} s_{idx};");
+        }
+        let _ = writeln!(out, "}} FaroOld_{};\n", owner_id.0);
+    }
+    Ok(())
+}
+
+fn collect_emitted_fns(program: &MirProgram, contract_mode: ContractMode) -> BTreeSet<MirFnId> {
     let mut contract_eval_fns = BTreeSet::new();
     for func in &program.fns {
         for c in func
@@ -524,6 +689,22 @@ fn collect_emitted_fns(program: &MirProgram) -> BTreeSet<MirFnId> {
                 worklist.push(cid);
             }
         };
+        if should_check_requires(func, contract_mode) {
+            for c in &func.requires {
+                push(c.eval_fn);
+            }
+        }
+        if contract_mode == ContractMode::All {
+            for cap in &func.old_captures {
+                push(cap.eval_fn);
+            }
+            for c in &func.ensures {
+                push(c.eval_fn);
+            }
+            for c in &func.onfails {
+                push(c.eval_fn);
+            }
+        }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 match stmt {
@@ -568,11 +749,21 @@ fn collect_emitted_fns(program: &MirProgram) -> BTreeSet<MirFnId> {
                         }
                     },
                     MirStmt::WriteStatic { value, .. } => visit_op(value, &mut push),
+                    MirStmt::InvariantCheck {
+                        type_name, is_ctor, ..
+                    } => {
+                        if should_check_invariant(program, type_name, *is_ctor, contract_mode) {
+                            if let Some(sdef) = program.structs.get(type_name) {
+                                for inv in &sdef.invariants {
+                                    push(inv.eval_fn);
+                                }
+                            }
+                        }
+                    }
                     MirStmt::DiscardUnique { .. }
                     | MirStmt::PushCap { .. }
                     | MirStmt::PopCap
                     | MirStmt::ContractCheck { .. }
-                    | MirStmt::InvariantCheck { .. }
                     | MirStmt::Nop => {}
                 }
             }
@@ -603,6 +794,7 @@ fn collect_emitted_fns(program: &MirProgram) -> BTreeSet<MirFnId> {
 fn emit_fn_forward_decls(
     program: &MirProgram,
     emitted_fns: &BTreeSet<MirFnId>,
+    old_ctx_plan: &OldCtxPlan,
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
@@ -613,7 +805,13 @@ fn emit_fn_forward_decls(
         if !emitted_fns.contains(&func.id) {
             continue;
         }
-        let sig = format_fn_signature(func, type_info, types, fn_names)?;
+        let sig = format_fn_signature(
+            func,
+            old_ctx_plan.fn_old_owner.get(&func.id).copied(),
+            type_info,
+            types,
+            fn_names,
+        )?;
         let _ = writeln!(out, "FARO_MAYBE_UNUSED static {sig};");
     }
     out.push('\n');
@@ -696,6 +894,7 @@ fn emit_fn_forward_decls(
 
 fn format_fn_signature(
     func: &MirFn,
+    old_owner: Option<MirFnId>,
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
@@ -705,10 +904,10 @@ fn format_fn_signature(
         .ok_or_else(|| format!("missing function name for {}", func.id))?;
     let ret_ty = type_info.fn_c_ret_ty(func);
     let ret_c = c_ty_str(types, &ret_ty)?;
-    if func.params.is_empty() {
+    if func.params.is_empty() && old_owner.is_none() {
         return Ok(format!("{ret_c} {c_name}(void)"));
     }
-    let mut params = Vec::with_capacity(func.params.len());
+    let mut params = Vec::with_capacity(func.params.len() + usize::from(old_owner.is_some()));
     for p in &func.params {
         let p_c = c_ty_str(types, &p.ty)?;
         let pname = format!("p_{}", p.local.0);
@@ -718,11 +917,15 @@ fn format_fn_signature(
             params.push(format!("{p_c} {pname}"));
         }
     }
+    if let Some(owner_id) = old_owner {
+        params.push(format!("const FaroOld_{} *faro_old_ctx", owner_id.0));
+    }
     Ok(format!("{ret_c} {c_name}({})", params.join(", ")))
 }
 
 struct ClosureWrapperInfo {
     cap_count: usize,
+    old_owner: Option<MirFnId>,
 }
 
 struct CoercedTrampoline {
@@ -833,6 +1036,7 @@ fn maybe_record_coerced_trampoline(
 fn collect_closure_wrappers(
     program: &MirProgram,
     emitted_fns: &BTreeSet<MirFnId>,
+    old_ctx_plan: &OldCtxPlan,
     type_info: &ProgramTypeInfo,
     types: &mut CTypeRegistry,
 ) -> ClosureWrapperPlan {
@@ -852,6 +1056,7 @@ fn collect_closure_wrappers(
                         let dst_ty = resolve_place_ty_static(program, func, type_info, dst);
                         collect_closure_wrappers_in_rvalue(
                             program,
+                            old_ctx_plan,
                             type_info,
                             types,
                             rv,
@@ -967,15 +1172,17 @@ fn collect_closure_wrappers_in_op(
     plan: &mut ClosureWrapperPlan,
 ) {
     if let Operand::Const(MirConst::FnRef(fn_id)) = op {
-        plan.wrappers
-            .entry(*fn_id)
-            .or_insert(ClosureWrapperInfo { cap_count: 0 });
+        plan.wrappers.entry(*fn_id).or_insert(ClosureWrapperInfo {
+            cap_count: 0,
+            old_owner: None,
+        });
         maybe_record_coerced_trampoline(program, type_info, types, plan, *fn_id, expected_ty);
     }
 }
 
 fn collect_closure_wrappers_in_rvalue(
     program: &MirProgram,
+    old_ctx_plan: &OldCtxPlan,
     type_info: &ProgramTypeInfo,
     types: &mut CTypeRegistry,
     rv: &Rvalue,
@@ -988,6 +1195,7 @@ fn collect_closure_wrappers_in_rvalue(
                 *fn_id,
                 ClosureWrapperInfo {
                     cap_count: captures.len(),
+                    old_owner: old_ctx_plan.fn_old_owner.get(fn_id).copied(),
                 },
             );
             maybe_record_coerced_trampoline(program, type_info, types, plan, *fn_id, dst_ty);
@@ -1124,16 +1332,20 @@ fn emit_closure_wrappers(
         let ret_ty = type_info.fn_c_ret_ty(closure_fn);
         let ret_c = c_ty_str(types, &ret_ty)?;
 
-        if !cap_params.is_empty() {
+        let has_env = !cap_params.is_empty() || info.old_owner.is_some();
+        if has_env {
             let env_c = format!("FaroEnv_{}", fn_id.0);
             let _ = writeln!(out, "typedef struct {env_c} {{");
             for (i, cp) in cap_params.iter().enumerate() {
                 let cp_c = c_ty_str(types, &cp.ty)?;
                 let _ = writeln!(out, "    {cp_c} c{i};");
             }
+            if let Some(owner_id) = info.old_owner {
+                let _ = writeln!(out, "    const FaroOld_{} *old_ctx;", owner_id.0);
+            }
             let _ = writeln!(out, "}} {env_c};\n");
 
-            if closure_env_needs_drop(closure_fn, info.cap_count, types) {
+            if !cap_params.is_empty() && closure_env_needs_drop(closure_fn, info.cap_count, types) {
                 let _ = writeln!(
                     out,
                     "FARO_MAYBE_UNUSED static void faro_env_drop_{}(void *payload) {{",
@@ -1168,8 +1380,9 @@ fn emit_closure_wrappers(
             fn_id.0,
             tramp_params.join(", ")
         );
-        let mut call_args = Vec::with_capacity(closure_fn.params.len());
-        if cap_params.is_empty() {
+        let mut call_args =
+            Vec::with_capacity(closure_fn.params.len() + usize::from(info.old_owner.is_some()));
+        if !has_env {
             out.push_str("    (void)_raw_env;\n");
         } else {
             let env_c = format!("FaroEnv_{}", fn_id.0);
@@ -1190,6 +1403,9 @@ fn emit_closure_wrappers(
             }
         }
         call_args.extend(explicit_arg_exprs.iter().cloned());
+        if info.old_owner.is_some() {
+            call_args.push("env->old_ctx".to_string());
+        }
         let _ = writeln!(out, "    return {c_fn}({});", call_args.join(", "));
         out.push_str("}\n\n");
 
@@ -1734,9 +1950,18 @@ pub(crate) fn normalize_ty(ty: &Ty) -> Ty {
     }
 }
 
+pub(crate) struct DecreasesVar {
+    key_bb: BlockId,
+    index: usize,
+    is_u64: bool,
+    loop_blocks: BTreeSet<BlockId>,
+}
+
 pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) program: &'a MirProgram,
     pub(crate) func: &'a MirFn,
+    pub(crate) contract_mode: ContractMode,
+    old_ctx_plan: &'a OldCtxPlan,
     pub(crate) type_info: &'a ProgramTypeInfo,
     pub(crate) types: &'a CTypeRegistry,
     closure_wrappers: &'a ClosureWrapperPlan,
@@ -1748,6 +1973,8 @@ pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) cur_error_side: BTreeSet<LocalId>,
     pub(crate) eu_checked_locals: BTreeSet<LocalId>,
     pub(crate) slice_bufs: Vec<(String, Ty, usize, bool)>,
+    decreases_vars: BTreeMap<(BlockId, usize), DecreasesVar>,
+    pub(crate) cur_bb: BlockId,
     pub(crate) tmp_seq: usize,
 }
 
@@ -2264,12 +2491,250 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         }
         Ok(())
     }
+
+    fn emit_decreases_resets_for_edge(
+        &self,
+        from_bb: BlockId,
+        to_bb: BlockId,
+        out: &mut String,
+        indent: &str,
+    ) {
+        for dv in self.decreases_vars.values() {
+            if dv.loop_blocks.contains(&from_bb) && !dv.loop_blocks.contains(&to_bb) {
+                let _ = writeln!(
+                    out,
+                    "{indent}faro_dec_has_{}_{} = false;",
+                    dv.key_bb.0, dv.index
+                );
+            }
+        }
+    }
+}
+
+fn compute_decreases_vars(
+    program: &MirProgram,
+    func: &MirFn,
+    type_info: &ProgramTypeInfo,
+    contract_mode: ContractMode,
+) -> BTreeMap<(BlockId, usize), DecreasesVar> {
+    let mut vars = BTreeMap::new();
+    if contract_mode != ContractMode::All {
+        return vars;
+    }
+
+    let n = func.blocks.len();
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    let mut back_edges: Vec<(BlockId, BlockId)> = Vec::new();
+    for bb in &func.blocks {
+        let mut succs = Vec::new();
+        match &bb.terminator {
+            Terminator::Goto(t) => succs.push(*t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                succs.push(*then_bb);
+                succs.push(*else_bb);
+            }
+            Terminator::Call {
+                next_bb,
+                unwind_fail_bb,
+                ..
+            } => {
+                succs.push(*next_bb);
+                if let Some(u) = unwind_fail_bb {
+                    succs.push(*u);
+                }
+            }
+            Terminator::Return(_)
+            | Terminator::Fail(_)
+            | Terminator::Trap { .. }
+            | Terminator::Unreachable => {}
+        }
+        for succ in succs {
+            if succ.0 < n {
+                preds[succ.0].push(bb.id);
+            }
+            if succ.0 <= bb.id.0 {
+                back_edges.push((bb.id, succ));
+            }
+        }
+    }
+
+    let mut loops_by_hdr: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
+    for (tail, hdr) in back_edges {
+        let blocks = loops_by_hdr.entry(hdr).or_default();
+        blocks.insert(hdr);
+        let mut queue = VecDeque::new();
+        if tail != hdr && blocks.insert(tail) {
+            queue.push_back(tail);
+        }
+        while let Some(b) = queue.pop_front() {
+            for &p in &preds[b.0] {
+                if blocks.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+    }
+
+    let mut decreases_loop = BTreeMap::new();
+    for bb in &func.blocks {
+        let has_none_hdr = bb.stmts.iter().any(|s| {
+            matches!(
+                s,
+                MirStmt::ContractCheck {
+                    kind: ContractKind::LoopDecreases,
+                    loop_header: None,
+                    ..
+                }
+            )
+        });
+        if has_none_hdr {
+            if let Some((_, best_blocks)) = loops_by_hdr
+                .iter()
+                .filter(|(_, blocks)| blocks.contains(&bb.id))
+                .min_by_key(|(hdr, blocks)| (blocks.len(), std::cmp::Reverse(hdr.0)))
+            {
+                decreases_loop.insert(bb.id, best_blocks.clone());
+            }
+        }
+    }
+
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            if let MirStmt::ContractCheck {
+                kind: ContractKind::LoopDecreases,
+                index,
+                cond,
+                loop_header,
+                ..
+            } = stmt
+            {
+                let key_bb = loop_header.unwrap_or(bb.id);
+                let cond_ty = match cond {
+                    Operand::Copy(p) | Operand::Move(p) => {
+                        resolve_place_ty_static(program, func, type_info, p)
+                            .unwrap_or(Ty::Prim(PrimTy::I64))
+                    }
+                    Operand::Const(MirConst::Int(_, t)) => t.clone(),
+                    _ => Ty::Prim(PrimTy::I64),
+                };
+                let is_u64 = matches!(
+                    normalize_ty(&cond_ty),
+                    Ty::Prim(PrimTy::U64 | PrimTy::Usize)
+                );
+                let loop_blocks = loops_by_hdr
+                    .get(&key_bb)
+                    .or_else(|| decreases_loop.get(&key_bb))
+                    .cloned()
+                    .unwrap_or_else(|| BTreeSet::from([key_bb, bb.id]));
+                vars.entry((key_bb, *index)).or_insert(DecreasesVar {
+                    key_bb,
+                    index: *index,
+                    is_u64,
+                    loop_blocks,
+                });
+            }
+        }
+    }
+
+    vars
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_contract_clause_checks(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    clauses: &[MirContractClause],
+    kind_label: &str,
+    extra_arg: Option<(&str, &Ty)>,
+    pass_old_ctx: bool,
+    out: &mut String,
+    indent: &str,
+) -> Result<(), String> {
+    for clause in clauses {
+        let eval_fn = ctx
+            .program
+            .get_fn(clause.eval_fn)
+            .ok_or_else(|| format!("missing contract eval fn {}", clause.eval_fn))?;
+        let c_eval_fn = ctx
+            .fn_names
+            .get(&clause.eval_fn)
+            .ok_or_else(|| format!("missing mangled name for {}", clause.eval_fn))?
+            .clone();
+        let mut call_args =
+            Vec::with_capacity(ctx.func.params.len() + 1 + usize::from(pass_old_ctx));
+        for (idx, p) in ctx.func.params.iter().enumerate() {
+            let expects_inout = eval_fn
+                .params
+                .get(idx)
+                .is_some_and(|ep| ep.mode == ParamMode::Inout);
+            if expects_inout {
+                if p.mode == ParamMode::Inout {
+                    call_args.push(format!("p_{}", p.local.0));
+                } else {
+                    call_args.push(format!("(&p_{})", p.local.0));
+                }
+            } else {
+                call_args.push(ctx.local_lvalue(p.local));
+            }
+        }
+        if let Some((extra_expr, extra_ty)) = extra_arg {
+            if let Some(ep) = eval_fn.params.get(ctx.func.params.len()) {
+                let extra_c = c_ty_str(ctx.types, extra_ty)?;
+                let ep_c = c_ty_str(ctx.types, &ep.ty)?;
+                let val_expr = if extra_c == ep_c {
+                    extra_expr.to_string()
+                } else {
+                    coerce_err_expr(ctx, extra_expr, extra_ty, &ep.ty)?
+                };
+                if ep.mode == ParamMode::Inout {
+                    let tmp = ctx.next_tmp("cext");
+                    let _ = writeln!(out, "{indent}{ep_c} {tmp} = {val_expr};");
+                    call_args.push(format!("(&{tmp})"));
+                } else {
+                    call_args.push(val_expr);
+                }
+            }
+        }
+        if pass_old_ctx {
+            call_args.push("(&faro_old_ctx)".to_string());
+        }
+        let msg_lit = c_string_literal(&format!("{kind_label} failed: {}", clause.label));
+        let file_lit = c_string_literal(&clause.span.file);
+        let offset = clause.span.start as u32;
+        let _ = writeln!(
+            out,
+            "{indent}if (!{c_eval_fn}({})) {{",
+            call_args.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}    faro_trap(\"contract\", {msg_lit}, {file_lit}, {offset}u);"
+        );
+        let _ = writeln!(out, "{indent}}}");
+    }
+    Ok(())
+}
+
+fn emit_old_ctx_drops(ctx: &FnEmitCtx<'_, '_>, out: &mut String, indent: &str) {
+    if !ctx.old_ctx_plan.owners.contains(&ctx.func.id) {
+        return;
+    }
+    for (idx, cap) in ctx.func.old_captures.iter().enumerate() {
+        if let Some(cap_fn) = ctx.program.get_fn(cap.eval_fn) {
+            if let Some(drop_fn) = ctx.types.drop_fn_name(&cap_fn.ret_ty) {
+                let _ = writeln!(out, "{indent}{drop_fn}(faro_old_ctx.s_{idx});");
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_fn_def<'a>(
     program: &'a MirProgram,
     func: &'a MirFn,
+    contract_mode: ContractMode,
+    old_ctx_plan: &'a OldCtxPlan,
     type_info: &'a ProgramTypeInfo,
     types: &'a CTypeRegistry,
     rc_plan: Option<&FnRcPlan>,
@@ -2278,13 +2743,17 @@ fn emit_fn_def<'a>(
     helpers: &mut HelperEmitter<'a>,
     out: &mut String,
 ) -> Result<(), String> {
-    let sig = format_fn_signature(func, type_info, types, fn_names)?;
+    let fn_old_owner = old_ctx_plan.fn_old_owner.get(&func.id).copied();
+    let sig = format_fn_signature(func, fn_old_owner, type_info, types, fn_names)?;
     let _ = writeln!(out, "FARO_MAYBE_UNUSED static {sig} {{");
 
     let mut param_map = BTreeMap::new();
     for p in &func.params {
         param_map.insert(p.local, p);
         let _ = writeln!(out, "    (void)p_{};", p.local.0);
+    }
+    if fn_old_owner.is_some() {
+        out.push_str("    (void)faro_old_ctx;\n");
     }
 
     let narrow_at_block_entry = compute_narrowing(func);
@@ -2310,7 +2779,30 @@ fn emit_fn_def<'a>(
         }
     }
 
-    if !func.locals.is_empty() {
+    let decreases_vars = compute_decreases_vars(program, func, type_info, contract_mode);
+    for dv in decreases_vars.values() {
+        let prev_c = if dv.is_u64 { "uint64_t" } else { "int64_t" };
+        let _ = writeln!(
+            out,
+            "    bool faro_dec_has_{}_{} = false;",
+            dv.key_bb.0, dv.index
+        );
+        let _ = writeln!(
+            out,
+            "    {prev_c} faro_dec_prev_{}_{} = 0;",
+            dv.key_bb.0, dv.index
+        );
+        let _ = writeln!(out, "    (void)faro_dec_has_{}_{};", dv.key_bb.0, dv.index);
+        let _ = writeln!(out, "    (void)faro_dec_prev_{}_{};", dv.key_bb.0, dv.index);
+    }
+
+    let is_old_owner = old_ctx_plan.owners.contains(&func.id);
+    if is_old_owner {
+        let _ = writeln!(out, "    FaroOld_{} faro_old_ctx = {{0}};", func.id.0);
+        out.push_str("    (void)faro_old_ctx;\n");
+    }
+
+    if !func.locals.is_empty() || !decreases_vars.is_empty() || is_old_owner {
         out.push('\n');
     }
 
@@ -2320,6 +2812,8 @@ fn emit_fn_def<'a>(
     let mut ctx = FnEmitCtx {
         program,
         func,
+        contract_mode,
+        old_ctx_plan,
         type_info,
         types,
         closure_wrappers,
@@ -2331,11 +2825,58 @@ fn emit_fn_def<'a>(
         cur_error_side: BTreeSet::new(),
         eu_checked_locals,
         slice_bufs: Vec::new(),
+        decreases_vars,
+        cur_bb: BlockId(0),
         tmp_seq: 0,
     };
 
+    let mut entry_checks_out = String::new();
+    if should_check_requires(func, contract_mode) && !func.requires.is_empty() {
+        emit_contract_clause_checks(
+            &mut ctx,
+            &func.requires,
+            "require",
+            None,
+            false,
+            &mut entry_checks_out,
+            "    ",
+        )?;
+    }
+    if is_old_owner {
+        for (idx, cap) in func.old_captures.iter().enumerate() {
+            let cap_fn = program
+                .get_fn(cap.eval_fn)
+                .ok_or_else(|| format!("missing old capture fn {}", cap.eval_fn))?;
+            let c_cap_fn = fn_names
+                .get(&cap.eval_fn)
+                .ok_or_else(|| format!("missing mangled name for {}", cap.eval_fn))?;
+            let mut cap_args = Vec::with_capacity(func.params.len());
+            for (p_idx, p) in func.params.iter().enumerate() {
+                let expects_inout = cap_fn
+                    .params
+                    .get(p_idx)
+                    .is_some_and(|ep| ep.mode == ParamMode::Inout);
+                if expects_inout {
+                    if p.mode == ParamMode::Inout {
+                        cap_args.push(format!("p_{}", p.local.0));
+                    } else {
+                        cap_args.push(format!("(&p_{})", p.local.0));
+                    }
+                } else {
+                    cap_args.push(ctx.local_lvalue(p.local));
+                }
+            }
+            let _ = writeln!(
+                entry_checks_out,
+                "    faro_old_ctx.s_{idx} = {c_cap_fn}({});",
+                cap_args.join(", ")
+            );
+        }
+    }
+
     let mut body_out = String::new();
     for bb in &func.blocks {
+        ctx.cur_bb = bb.id;
         if jump_targets.contains(&bb.id) {
             let _ = writeln!(body_out, "bb{}: {{", bb.id.0);
         } else {
@@ -2379,6 +2920,10 @@ fn emit_fn_def<'a>(
         }
     }
     if !ctx.slice_bufs.is_empty() {
+        out.push('\n');
+    }
+    if !entry_checks_out.is_empty() {
+        out.push_str(&entry_checks_out);
         out.push('\n');
     }
     out.push_str(&body_out);
@@ -3050,12 +3595,170 @@ fn emit_stmt(
                 }
             }
         }
-        MirStmt::Nop
-        | MirStmt::ContractCheck { .. }
-        | MirStmt::InvariantCheck { .. }
-        | MirStmt::PushCap { .. }
-        | MirStmt::PopCap => {
-            // Task 1/2: Nop; SP3 P3 implements contracts & caps.
+        MirStmt::ContractCheck {
+            kind,
+            index,
+            label,
+            cond,
+            loop_header,
+            span: check_span,
+        } => {
+            if ctx.contract_mode == ContractMode::All {
+                match kind {
+                    ContractKind::LoopInvariant => {
+                        let cond_expr = ctx.lower_operand_expr_cur(
+                            cond,
+                            Some(&Ty::Prim(PrimTy::Bool)),
+                            check_span,
+                            out,
+                            "    ",
+                        )?;
+                        let msg_lit = c_string_literal(&format!("loop invariant failed: {label}"));
+                        let file_lit = c_string_literal(&check_span.file);
+                        let offset = check_span.start as u32;
+                        let _ = writeln!(out, "    if (!({cond_expr})) {{");
+                        let _ = writeln!(
+                            out,
+                            "        faro_trap(\"contract\", {msg_lit}, {file_lit}, {offset}u);"
+                        );
+                        let _ = writeln!(out, "    }}");
+                    }
+                    ContractKind::LoopDecreases => {
+                        let key_bb = loop_header.unwrap_or(ctx.cur_bb);
+                        let is_u64 = ctx
+                            .decreases_vars
+                            .get(&(key_bb, *index))
+                            .is_some_and(|dv| dv.is_u64);
+                        let cond_expr =
+                            ctx.lower_operand_expr_cur(cond, None, check_span, out, "    ")?;
+                        let cur_var = ctx.next_tmp("dec_cur");
+                        let has_var = format!("faro_dec_has_{}_{}", key_bb.0, index);
+                        let prev_var = format!("faro_dec_prev_{}_{}", key_bb.0, index);
+                        let file_lit = c_string_literal(&check_span.file);
+                        let offset = check_span.start as u32;
+                        if is_u64 {
+                            let _ =
+                                writeln!(out, "    uint64_t {cur_var} = (uint64_t)({cond_expr});");
+                            let msg_lit = c_string_literal(&format!(
+                                "loop decreases did not decrease: {label}"
+                            ));
+                            let _ =
+                                writeln!(out, "    if ({has_var} && {cur_var} >= {prev_var}) {{");
+                            let _ = writeln!(
+                                out,
+                                "        faro_trap(\"contract\", {msg_lit}, {file_lit}, {offset}u);"
+                            );
+                            let _ = writeln!(out, "    }}");
+                        } else {
+                            let _ =
+                                writeln!(out, "    int64_t {cur_var} = (int64_t)({cond_expr});");
+                            let msg_lit =
+                                c_string_literal(&format!("loop decreases failed: {label}"));
+                            let _ = writeln!(
+                                out,
+                                "    if ({cur_var} < 0 || ({has_var} && {cur_var} >= {prev_var})) {{"
+                            );
+                            let _ = writeln!(
+                                out,
+                                "        faro_trap(\"contract\", {msg_lit}, {file_lit}, {offset}u);"
+                            );
+                            let _ = writeln!(out, "    }}");
+                        }
+                        let _ = writeln!(out, "    {has_var} = true;");
+                        let _ = writeln!(out, "    {prev_var} = {cur_var};");
+                    }
+                    ContractKind::Require | ContractKind::Ensure | ContractKind::Onfail => {
+                        let cond_expr = ctx.lower_operand_expr_cur(
+                            cond,
+                            Some(&Ty::Prim(PrimTy::Bool)),
+                            check_span,
+                            out,
+                            "    ",
+                        )?;
+                        let msg_lit =
+                            c_string_literal(&format!("{} failed: {label}", kind.as_str()));
+                        let file_lit = c_string_literal(&check_span.file);
+                        let offset = check_span.start as u32;
+                        let _ = writeln!(out, "    if (!({cond_expr})) {{");
+                        let _ = writeln!(
+                            out,
+                            "        faro_trap(\"contract\", {msg_lit}, {file_lit}, {offset}u);"
+                        );
+                        let _ = writeln!(out, "    }}");
+                    }
+                }
+            }
+            if let Some(ops) = after_ops {
+                for op in ops {
+                    ctx.emit_rc_op(op, span, out, "    ")?;
+                }
+            }
+        }
+        MirStmt::InvariantCheck {
+            type_name,
+            value,
+            is_ctor,
+            span: check_span,
+        } => {
+            if should_check_invariant(ctx.program, type_name, *is_ctor, ctx.contract_mode) {
+                let invariants: Vec<MirContractClause> = ctx
+                    .program
+                    .structs
+                    .get(type_name)
+                    .map(|s| s.invariants.clone())
+                    .unwrap_or_default();
+                if !invariants.is_empty() {
+                    let val_ty = ctx
+                        .program
+                        .get_fn(invariants[0].eval_fn)
+                        .and_then(|f| f.params.first().map(|p| p.ty.clone()))
+                        .unwrap_or_else(|| Ty::Named {
+                            name: type_name.clone(),
+                            args: Vec::new(),
+                        });
+                    let val_c = c_ty_str(ctx.types, &val_ty)?;
+                    let val_expr =
+                        ctx.lower_operand_expr_cur(value, Some(&val_ty), check_span, out, "    ")?;
+                    let val_tmp = ctx.next_tmp("inv_val");
+                    let _ = writeln!(out, "    {val_c} {val_tmp} = {val_expr};");
+                    let file_lit = c_string_literal(&check_span.file);
+                    let offset = check_span.start as u32;
+                    for inv in &invariants {
+                        let c_fn = ctx
+                            .fn_names
+                            .get(&inv.eval_fn)
+                            .ok_or_else(|| format!("missing invariant fn {}", inv.eval_fn))?;
+                        let expects_inout = ctx
+                            .program
+                            .get_fn(inv.eval_fn)
+                            .and_then(|f| f.params.first())
+                            .is_some_and(|p| p.mode == ParamMode::Inout);
+                        let arg = if expects_inout {
+                            format!("(&{val_tmp})")
+                        } else {
+                            val_tmp.clone()
+                        };
+                        let msg_lit = c_string_literal(&format!(
+                            "invariant failed on `{type_name}`: {}",
+                            inv.label
+                        ));
+                        let _ = writeln!(out, "    if (!{c_fn}({arg})) {{");
+                        let _ = writeln!(
+                            out,
+                            "        faro_trap(\"contract\", {msg_lit}, {file_lit}, {offset}u);"
+                        );
+                        let _ = writeln!(out, "    }}");
+                    }
+                }
+            }
+            if let Some(ops) = after_ops {
+                for op in ops {
+                    ctx.emit_rc_op(op, span, out, "    ")?;
+                }
+            }
+        }
+        MirStmt::Nop | MirStmt::PushCap { .. } | MirStmt::PopCap => {
+            // Task 2 implements caps.
         }
     }
     Ok(())
@@ -3732,7 +4435,8 @@ fn lower_rvalue_expr(
         }
         Rvalue::Closure { fn_id, captures } => {
             let tramp = ctx.tramp_name_for_fn(*fn_id, Some(dst_ty));
-            if captures.is_empty() {
+            let needs_old_ctx = ctx.old_ctx_plan.fn_old_owner.contains_key(fn_id);
+            if captures.is_empty() && !needs_old_ctx {
                 return Ok(format!(
                     "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = NULL }})"
                 ));
@@ -3747,7 +4451,9 @@ fn lower_rvalue_expr(
                 cap_exprs.push(ctx.lower_operand_expr_cur(op, cap_ty, span, out, "    ")?);
             }
             let env_c = format!("FaroEnv_{}", fn_id.0);
-            let drop_fn = if closure_env_needs_drop(closure_fn, captures.len(), ctx.types) {
+            let drop_fn = if !captures.is_empty()
+                && closure_env_needs_drop(closure_fn, captures.len(), ctx.types)
+            {
                 format!("faro_env_drop_{}", fn_id.0)
             } else {
                 "NULL".to_string()
@@ -3760,13 +4466,37 @@ fn lower_rvalue_expr(
             for (i, expr) in cap_exprs.into_iter().enumerate() {
                 let _ = writeln!(out, "    {env_var}->c{i} = {expr};");
             }
+            if needs_old_ctx {
+                let _ = writeln!(out, "    {env_var}->old_ctx = faro_old_ctx;");
+            }
             Ok(format!(
                 "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = {env_var} }})"
             ))
         }
-        Rvalue::ReadOld(_) => Err(
-            "contract `old(...)` captures are not yet supported in Task 1 C11 codegen".to_string(),
-        ),
+        Rvalue::ReadOld(slot_name) => {
+            let Some(&owner_id) = ctx.old_ctx_plan.fn_old_owner.get(&ctx.func.id) else {
+                return Err(format!(
+                    "Rvalue::ReadOld(`{slot_name}`) in `{}` without active old context",
+                    ctx.func.name
+                ));
+            };
+            let Some(&(slot_idx, ref slot_ty)) = ctx
+                .old_ctx_plan
+                .slots
+                .get(&owner_id)
+                .and_then(|m| m.get(slot_name))
+            else {
+                return Err(format!(
+                    "missing old(...) slot `{slot_name}` for owner {owner_id}"
+                ));
+            };
+            let field_expr = format!("faro_old_ctx->s_{slot_idx}");
+            if let Some(dup_fn) = ctx.types.dup_fn_name(slot_ty) {
+                Ok(format!("{dup_fn}({field_expr})"))
+            } else {
+                Ok(field_expr)
+            }
+        }
     }
 }
 
@@ -4098,6 +4828,7 @@ fn emit_terminator(
             emit_simple_before_term(ctx, out)?;
             let edge_err = ctx.cur_error_side.clone();
             ctx.emit_edge_drops(block_plan, *target, &edge_err, out, "    ")?;
+            ctx.emit_decreases_resets_for_edge(ctx.cur_bb, *target, out, "    ");
             let _ = writeln!(out, "    goto bb{};", target.0);
         }
         Terminator::Branch {
@@ -4110,9 +4841,11 @@ fn emit_terminator(
             let edge_err = ctx.cur_error_side.clone();
             let _ = writeln!(out, "    if ({cond_expr}) {{");
             ctx.emit_edge_drops(block_plan, *then_bb, &edge_err, out, "        ")?;
+            ctx.emit_decreases_resets_for_edge(ctx.cur_bb, *then_bb, out, "        ");
             let _ = writeln!(out, "        goto bb{};", then_bb.0);
             let _ = writeln!(out, "    }} else {{");
             ctx.emit_edge_drops(block_plan, *else_bb, &edge_err, out, "        ")?;
+            ctx.emit_decreases_resets_for_edge(ctx.cur_bb, *else_bb, out, "        ");
             let _ = writeln!(out, "        goto bb{};", else_bb.0);
             let _ = writeln!(out, "    }}");
         }
@@ -4128,16 +4861,37 @@ fn emit_terminator(
             };
             let ret_expr = ctx.lower_operand_expr_cur(op, expected_ret, span, out, "    ")?;
             let ret_var = ctx.next_tmp("ret");
-            if ctx.func.is_fallible && !is_result_ty(&op_ty) {
+            let (ensure_val_expr, ensure_val_ty) = if ctx.func.is_fallible && !is_result_ty(&op_ty)
+            {
                 let ok_c = c_ty_str(ctx.types, &ctx.func.ret_ty)?;
                 let ok_var = ctx.next_tmp("ok");
                 let _ = writeln!(out, "    {ok_c} {ok_var} = {ret_expr};");
                 let _ = writeln!(out, "    {ret_c} {ret_var} = {{0}};");
                 let _ = writeln!(out, "    {ret_var}.is_ok = true;");
                 let _ = writeln!(out, "    {ret_var}.u.ok = {ok_var};");
+                (ok_var, ctx.func.ret_ty.clone())
             } else {
                 let _ = writeln!(out, "    {ret_c} {ret_var} = {ret_expr};");
+                if ctx.func.is_fallible && !is_result_ty(&ctx.func.ret_ty) {
+                    (format!("{ret_var}.u.ok"), ctx.func.ret_ty.clone())
+                } else {
+                    (ret_var.clone(), fn_ret_ty.clone())
+                }
+            };
+            if ctx.contract_mode == ContractMode::All && !ctx.func.ensures.is_empty() {
+                let ensures = ctx.func.ensures.clone();
+                let pass_old = ctx.old_ctx_plan.owners.contains(&ctx.func.id);
+                emit_contract_clause_checks(
+                    ctx,
+                    &ensures,
+                    "ensure",
+                    Some((&ensure_val_expr, &ensure_val_ty)),
+                    pass_old,
+                    out,
+                    "    ",
+                )?;
             }
+            emit_old_ctx_drops(ctx, out, "    ");
             if let Some(after_drops) = block_plan.map(|p| &p.after_term_drops) {
                 for &local in after_drops {
                     let ty = ctx.local_ty_cur(local)?;
@@ -4174,6 +4928,20 @@ fn emit_terminator(
             let _ = writeln!(out, "    {ret_c} {res_var} = {{0}};");
             let _ = writeln!(out, "    {res_var}.is_ok = false;");
             let _ = writeln!(out, "    {res_var}.u.err = {err_var};");
+            if ctx.contract_mode == ContractMode::All && !ctx.func.onfails.is_empty() {
+                let onfails = ctx.func.onfails.clone();
+                let pass_old = ctx.old_ctx_plan.owners.contains(&ctx.func.id);
+                emit_contract_clause_checks(
+                    ctx,
+                    &onfails,
+                    "onfail",
+                    Some((&err_var, &target_err_ty)),
+                    pass_old,
+                    out,
+                    "    ",
+                )?;
+            }
+            emit_old_ctx_drops(ctx, out, "    ");
             if let Some(after_drops) = block_plan.map(|p| &p.after_term_drops) {
                 for &local in after_drops {
                     let ty = ctx.local_ty_cur(local)?;
@@ -4415,6 +5183,7 @@ fn emit_terminator(
                             emit_drop_saved_olds(ctx, &saved_olds, out, "        ");
                         }
                         ctx.emit_edge_drops(block_plan, *next_bb, &next_err_side, out, "        ")?;
+                        ctx.emit_decreases_resets_for_edge(ctx.cur_bb, *next_bb, out, "        ");
                         let _ = writeln!(out, "        goto bb{};", next_bb.0);
                         let _ = writeln!(out, "    }} else {{");
                         let mut fail_err_side = ctx.cur_error_side.clone();
@@ -4463,6 +5232,7 @@ fn emit_terminator(
                             }
                         }
                         ctx.emit_edge_drops(block_plan, *fb, &fail_err_side, out, "        ")?;
+                        ctx.emit_decreases_resets_for_edge(ctx.cur_bb, *fb, out, "        ");
                         let _ = writeln!(out, "        goto bb{};", fb.0);
                         let _ = writeln!(out, "    }}");
                         return Ok(());
@@ -4512,6 +5282,33 @@ fn emit_terminator(
                             _ => Ty::Prim(PrimTy::Unit),
                         };
                         let _ = writeln!(out, "    if (!{call_res}.is_ok) {{");
+                        let coerced = coerce_err_expr(
+                            ctx,
+                            &format!("{call_res}.u.err"),
+                            &call.err_ty,
+                            &target_err_ty,
+                        )?;
+                        let err_c = c_ty_str(ctx.types, &target_err_ty)?;
+                        let prop_err = ctx.next_tmp("prop_err");
+                        let prop_res = ctx.next_tmp("prop_res");
+                        let _ = writeln!(out, "        {err_c} {prop_err} = {coerced};");
+                        let _ = writeln!(out, "        {fn_ret_c} {prop_res} = {{0}};");
+                        let _ = writeln!(out, "        {prop_res}.is_ok = false;");
+                        let _ = writeln!(out, "        {prop_res}.u.err = {prop_err};");
+                        if ctx.contract_mode == ContractMode::All && !ctx.func.onfails.is_empty() {
+                            let onfails = ctx.func.onfails.clone();
+                            let pass_old = ctx.old_ctx_plan.owners.contains(&ctx.func.id);
+                            emit_contract_clause_checks(
+                                ctx,
+                                &onfails,
+                                "onfail",
+                                Some((&prop_err, &target_err_ty)),
+                                pass_old,
+                                out,
+                                "        ",
+                            )?;
+                        }
+                        emit_old_ctx_drops(ctx, out, "        ");
                         if !has_proj {
                             emit_drop_saved_olds(ctx, &saved_olds, out, "        ");
                         }
@@ -4524,16 +5321,6 @@ fn emit_terminator(
                                 }
                             }
                         }
-                        let coerced = coerce_err_expr(
-                            ctx,
-                            &format!("{call_res}.u.err"),
-                            &call.err_ty,
-                            &target_err_ty,
-                        )?;
-                        let prop_res = ctx.next_tmp("prop_res");
-                        let _ = writeln!(out, "        {fn_ret_c} {prop_res} = {{0}};");
-                        let _ = writeln!(out, "        {prop_res}.is_ok = false;");
-                        let _ = writeln!(out, "        {prop_res}.u.err = {coerced};");
                         emit_rc_slice_buf_drops(ctx, out, "        ")?;
                         let _ = writeln!(out, "        return {prop_res};");
                         let _ = writeln!(out, "    }}");
@@ -4622,6 +5409,7 @@ fn emit_terminator(
 
             // 5. Edge drops & jump to next_bb.
             ctx.emit_edge_drops(block_plan, *next_bb, &next_err_side, out, "    ")?;
+            ctx.emit_decreases_resets_for_edge(ctx.cur_bb, *next_bb, out, "    ");
             let _ = writeln!(out, "    goto bb{};", next_bb.0);
         }
         Terminator::Trap {

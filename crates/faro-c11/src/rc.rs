@@ -2,8 +2,8 @@
 
 use crate::types::{CTypeRegistry, RcKind};
 use faro_mir::{
-    BlockId, LocalId, MatchTestKind, MirCallee, MirConst, MirFn, MirFnId, MirProgram, MirStmt,
-    Operand, Place, Projection, Rvalue, Terminator,
+    BlockId, ContractMode, LocalId, MatchTestKind, MirCallee, MirConst, MirContractClause, MirFn,
+    MirFnId, MirProgram, MirStmt, Operand, Place, Projection, Rvalue, Terminator,
 };
 use faro_syntax::ast::{BinaryOp, ParamMode};
 use faro_types::ty::{PrimTy, Ty};
@@ -1004,6 +1004,15 @@ pub(crate) fn analyze_program_rc_with_types(
     types: &CTypeRegistry,
     type_info: &ProgramTypeInfo,
 ) -> BTreeMap<MirFnId, FnRcPlan> {
+    analyze_program_rc_with_types_and_mode(program, types, type_info, ContractMode::All)
+}
+
+pub(crate) fn analyze_program_rc_with_types_and_mode(
+    program: &MirProgram,
+    types: &CTypeRegistry,
+    type_info: &ProgramTypeInfo,
+    contract_mode: ContractMode,
+) -> BTreeMap<MirFnId, FnRcPlan> {
     program
         .fns
         .iter()
@@ -1037,6 +1046,7 @@ pub(crate) fn analyze_program_rc_with_types(
                     &overrides,
                     &dual_errs,
                     &type_info.fn_err_tys,
+                    contract_mode,
                 ),
             )
         })
@@ -1050,7 +1060,15 @@ pub(crate) fn analyze_program_rc_with_types(
 /// `total_rc_ops == 0` with an empty block map.
 pub fn analyze_fn_rc(program: &MirProgram, func: &MirFn, types: &CTypeRegistry) -> FnRcPlan {
     let empty = BTreeMap::new();
-    analyze_fn_rc_with_overrides(program, func, types, &empty, &empty, &BTreeMap::new())
+    analyze_fn_rc_with_overrides(
+        program,
+        func,
+        types,
+        &empty,
+        &empty,
+        &BTreeMap::new(),
+        ContractMode::All,
+    )
 }
 
 fn effective_fn_local_ty<'a>(
@@ -1068,6 +1086,7 @@ fn analyze_fn_rc_with_overrides(
     local_overrides: &BTreeMap<LocalId, Ty>,
     call_dual_errs: &BTreeMap<LocalId, Ty>,
     fn_err_tys: &BTreeMap<MirFnId, Ty>,
+    contract_mode: ContractMode,
 ) -> FnRcPlan {
     let _ = ret_errors_to_ty;
     let borrow_params: BTreeSet<LocalId> = func
@@ -1133,6 +1152,14 @@ fn analyze_fn_rc_with_overrides(
     let mut live_out: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); n_blocks];
 
     let borrow_deps = compute_borrow_deps(program, func, &managed_locals, local_overrides);
+    let (ensure_take_borrows, onfail_take_borrows) = if contract_mode == ContractMode::All {
+        (
+            collect_postcond_used_take_params(program, func, &func.ensures, &take_params),
+            collect_postcond_used_take_params(program, func, &func.onfails, &take_params),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     // Precompute per-block statement/terminator effects and successor lists.
     let block_stmt_effects: Vec<Vec<Effects>> = func
@@ -1168,6 +1195,8 @@ fn analyze_fn_rc_with_overrides(
                 local_overrides,
                 fn_err_tys,
                 &borrow_deps,
+                &ensure_take_borrows,
+                &onfail_take_borrows,
             )
         })
         .collect();
@@ -1969,6 +1998,136 @@ fn collect_stmt_effects(
     eff
 }
 
+fn place_mentions_local(place: &Place, target: LocalId) -> bool {
+    if place.local == target {
+        return true;
+    }
+    place.projections.iter().any(|proj| match proj {
+        Projection::Index(op) => operand_mentions_local(op, target),
+        _ => false,
+    })
+}
+
+fn operand_mentions_local(op: &Operand, target: LocalId) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => place_mentions_local(p, target),
+        Operand::Const(_) => false,
+    }
+}
+
+fn rvalue_mentions_local(rv: &Rvalue, target: LocalId) -> bool {
+    match rv {
+        Rvalue::Use(op)
+        | Rvalue::Unary(_, op)
+        | Rvalue::Len(op)
+        | Rvalue::Discriminant(op)
+        | Rvalue::ExtractField { base: op, .. }
+        | Rvalue::MatchTest { scrutinee: op, .. }
+        | Rvalue::WrapResult { value: op, .. } => operand_mentions_local(op, target),
+        Rvalue::WrapOption(Some(op)) => operand_mentions_local(op, target),
+        Rvalue::WrapOption(None)
+        | Rvalue::ReadStatic(_)
+        | Rvalue::ReadConst(_)
+        | Rvalue::ReadOld(_) => false,
+        Rvalue::Binary(_, a, b) | Rvalue::ArrayRepeat { elem: a, count: b } => {
+            operand_mentions_local(a, target) || operand_mentions_local(b, target)
+        }
+        Rvalue::Tuple(ops) | Rvalue::Array(ops) | Rvalue::Enum { fields: ops, .. } => {
+            ops.iter().any(|op| operand_mentions_local(op, target))
+        }
+        Rvalue::Struct { fields, .. } => fields
+            .iter()
+            .any(|(_, op)| operand_mentions_local(op, target)),
+        Rvalue::PlaceRef { place, .. } => place_mentions_local(place, target),
+        Rvalue::Closure { captures, .. } => captures
+            .iter()
+            .any(|(_, op)| operand_mentions_local(op, target)),
+    }
+}
+
+fn fn_mentions_local(func: &MirFn, target: LocalId) -> bool {
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            let hit = match stmt {
+                MirStmt::Assign(p, rv) => {
+                    place_mentions_local(p, target) || rvalue_mentions_local(rv, target)
+                }
+                MirStmt::WriteStatic { value, .. } => operand_mentions_local(value, target),
+                MirStmt::PushCap {
+                    value, inout_place, ..
+                } => {
+                    operand_mentions_local(value, target)
+                        || inout_place
+                            .as_ref()
+                            .is_some_and(|p| place_mentions_local(p, target))
+                }
+                MirStmt::ContractCheck { cond, .. } => operand_mentions_local(cond, target),
+                MirStmt::InvariantCheck { value, .. } => operand_mentions_local(value, target),
+                MirStmt::DiscardUnique { local, .. } => *local == target,
+                MirStmt::PopCap | MirStmt::Nop => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        let term_hit = match &bb.terminator {
+            Terminator::Return(op) | Terminator::Fail(op) | Terminator::Branch { cond: op, .. } => {
+                operand_mentions_local(op, target)
+            }
+            Terminator::Call {
+                callee, args, dst, ..
+            } => {
+                let callee_hit = match callee {
+                    MirCallee::Indirect(op) => operand_mentions_local(op, target),
+                    _ => false,
+                };
+                callee_hit
+                    || place_mentions_local(dst, target)
+                    || args.iter().any(|a| {
+                        operand_mentions_local(&a.operand, target)
+                            || a.inout_place
+                                .as_ref()
+                                .is_some_and(|p| place_mentions_local(p, target))
+                    })
+            }
+            Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable => false,
+        };
+        if term_hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_postcond_used_take_params(
+    program: &MirProgram,
+    func: &MirFn,
+    clauses: &[MirContractClause],
+    take_params: &BTreeSet<LocalId>,
+) -> Vec<LocalId> {
+    if clauses.is_empty() || take_params.is_empty() {
+        return Vec::new();
+    }
+    let mut used = Vec::new();
+    for (idx, param) in func.params.iter().enumerate() {
+        if !take_params.contains(&param.local) {
+            continue;
+        }
+        let is_used = clauses.iter().any(|clause| {
+            program.get_fn(clause.eval_fn).is_some_and(|eval_fn| {
+                eval_fn
+                    .params
+                    .get(idx)
+                    .is_some_and(|ep| fn_mentions_local(eval_fn, ep.local))
+            })
+        });
+        if is_used {
+            used.push(param.local);
+        }
+    }
+    used
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_term_effects(
     program: &MirProgram,
@@ -1979,6 +2138,8 @@ fn collect_term_effects(
     local_overrides: &BTreeMap<LocalId, Ty>,
     fn_err_tys: &BTreeMap<MirFnId, Ty>,
     borrow_deps: &BTreeMap<LocalId, BTreeSet<LocalId>>,
+    ensure_take_borrows: &[LocalId],
+    onfail_take_borrows: &[LocalId],
 ) -> Effects {
     let mut eff = Effects::default();
     let mut read_locals = BTreeSet::new();
@@ -1998,7 +2159,7 @@ fn collect_term_effects(
             };
             collect_operand_reads(cond, false, &mut ctx);
         }
-        Terminator::Return(op) | Terminator::Fail(op) => {
+        Terminator::Return(op) => {
             let mut ctx = CollectCtx {
                 program,
                 func,
@@ -2011,9 +2172,45 @@ fn collect_term_effects(
                 dup_places: &mut eff.dup_places,
             };
             collect_operand_reads(op, true, &mut ctx);
+            for &local in ensure_take_borrows {
+                if rc_locals.contains(&local) {
+                    eff.reads.push(ReadAccess {
+                        local,
+                        kind: ReadKind::Borrow,
+                    });
+                    read_locals.insert(local);
+                }
+            }
+        }
+        Terminator::Fail(op) => {
+            let mut ctx = CollectCtx {
+                program,
+                func,
+                rc_locals,
+                types,
+                local_overrides,
+                borrow_deps,
+                reads: &mut eff.reads,
+                read_locals: &mut read_locals,
+                dup_places: &mut eff.dup_places,
+            };
+            collect_operand_reads(op, true, &mut ctx);
+            for &local in onfail_take_borrows {
+                if rc_locals.contains(&local) {
+                    eff.reads.push(ReadAccess {
+                        local,
+                        kind: ReadKind::Borrow,
+                    });
+                    read_locals.insert(local);
+                }
+            }
         }
         Terminator::Call {
-            callee, args, dst, ..
+            callee,
+            args,
+            dst,
+            unwind_fail_bb,
+            ..
         } => {
             let arg_modes = resolve_call_arg_modes(
                 program,
@@ -2058,6 +2255,41 @@ fn collect_term_effects(
                     &mut eff.def_proj_reads_base,
                     &mut ctx,
                 );
+            }
+            if unwind_fail_bb.is_none()
+                && func.is_fallible
+                && !onfail_take_borrows.is_empty()
+                && !resolve_place_ty(program, func, dst, Some(local_overrides), Some(fn_err_tys))
+                    .is_some_and(|t| is_result_ty(&t))
+            {
+                let callee_is_fallible = match callee {
+                    MirCallee::Fn(cid)
+                    | MirCallee::Indirect(Operand::Const(MirConst::FnRef(cid))) => {
+                        program.get_fn(*cid).is_some_and(|cf| cf.is_fallible)
+                    }
+                    MirCallee::Indirect(op) => {
+                        matches!(
+                            operand_ty(program, func, op, Some(local_overrides), Some(fn_err_tys)),
+                            Some(Ty::Fn { ret, .. }) if !ret.errors.is_empty()
+                        )
+                    }
+                    MirCallee::Builtin { target, method } => matches!(
+                        (target.as_str(), method.as_str()),
+                        ("Vec", "try_push") | ("Shared", "try_new")
+                    ),
+                    _ => false,
+                };
+                if callee_is_fallible {
+                    for &local in onfail_take_borrows {
+                        if rc_locals.contains(&local) {
+                            eff.reads.push(ReadAccess {
+                                local,
+                                kind: ReadKind::Borrow,
+                            });
+                            read_locals.insert(local);
+                        }
+                    }
+                }
             }
         }
     }

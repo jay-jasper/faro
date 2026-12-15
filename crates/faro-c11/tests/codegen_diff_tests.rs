@@ -8,9 +8,9 @@ use faro_c11::{compile_c11_exe, emit_c11, write_runtime_files, CcConfig, Codegen
 use faro_check::{check_workspace_detailed, SourceFile};
 use faro_diag::Span;
 use faro_mir::{
-    lower_workspace, BlockId, Interpreter, MatchTestKind, MirArg, MirCallee, MirConst, MirFn,
-    MirParam, MirProgram, MirStaticDef, MirStmt, Operand, Place, Projection, RuntimeConfig, Rvalue,
-    Terminator,
+    lower_workspace, BlockId, ContractMode, Interpreter, MatchTestKind, MirArg, MirCallee,
+    MirConst, MirFn, MirParam, MirProgram, MirStaticDef, MirStmt, Operand, Place, Projection,
+    RuntimeConfig, Rvalue, Terminator,
 };
 use faro_syntax::ast::{BinaryOp, ParamMode};
 use faro_types::ty::{PrimTy, Ty};
@@ -91,6 +91,7 @@ fn assert_differential_tests_pass(label: &str, faro_src: &str) -> String {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -470,6 +471,7 @@ fn test_overflow_trap() {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -504,6 +506,7 @@ fn test_oob_trap() {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -600,6 +603,7 @@ fn assert_trap_parity(label: &str, faro_src: &str) {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -1160,6 +1164,7 @@ fn diff_static_mut_string_overwrite_and_result_matching_zero_leaks() {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -1304,6 +1309,7 @@ pub fn test_fallible_ok_and_fail_paths() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -1338,6 +1344,7 @@ pub fn test_should_fail() -> () ! ErrT uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -1444,6 +1451,7 @@ pub fn test_closures_and_indirect_calls() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -1559,6 +1567,7 @@ pub fn main() uses [Alloc, Global, RawMem] {
             emit_main: true,
             emit_tests: false,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -1774,6 +1783,7 @@ pub fn test_reviewer_cases() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -2105,6 +2115,7 @@ fn diff_mir_unwind_none_auto_propagate_and_error_union_widening() {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -2281,6 +2292,7 @@ pub fn test_prim_methods_and_layout() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -2601,6 +2613,7 @@ pub fn test_prim_methods_and_layout() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -3482,6 +3495,7 @@ pub fn test_prim_methods_and_layout() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -3738,6 +3752,7 @@ pub fn test_store_and_shared_cow() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -4219,6 +4234,7 @@ fn diff_reviewer_mut_slice_set_strings_zero_leaks() {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -4256,6 +4272,7 @@ pub fn test_parse_i64_boundaries() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -4296,6 +4313,7 @@ pub fn test_utf8_trap() uses [Alloc] {{
                 emit_main: false,
                 emit_tests: true,
                 check_leaks: true,
+                contract_mode: ContractMode::All,
             },
         );
         assert_eq!(
@@ -4818,6 +4836,7 @@ fn diff_reviewer_forall_exists_empty_reversed_and_string_capture() {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -4884,6 +4903,7 @@ pub fn test_nested_vec_i64_and_string_same_program() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -4937,6 +4957,7 @@ fn assert_workspace_differential_tests_pass(
         emit_main: false,
         emit_tests: true,
         check_leaks: true,
+        contract_mode: ContractMode::All,
     };
     let (c_src, out) = compile_and_run_c11_pedantic(label, &mir, &opts);
     assert_eq!(
@@ -4998,6 +5019,7 @@ pub fn test_vec_index_assign_rc_and_cow() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -5471,6 +5493,7 @@ fn diff_vec_drop_place_cow_detach_shared_static() {
             emit_main: true,
             emit_tests: false,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -5530,6 +5553,7 @@ pub fn test_recursive_tree_structural_eq() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -5631,6 +5655,7 @@ pub fn test_projected_eval_order_fallible_and_sbuf_loop() uses [Alloc] {
             emit_main: false,
             emit_tests: true,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -5967,6 +5992,7 @@ pub fn test_projected_eval_order_fallible_and_sbuf_loop() uses [Alloc] {
             emit_main: true,
             emit_tests: false,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
@@ -6101,6 +6127,7 @@ pub fn test_projected_eval_order_fallible_and_sbuf_loop() uses [Alloc] {
             emit_main: true,
             emit_tests: false,
             check_leaks: true,
+            contract_mode: ContractMode::All,
         },
     );
     assert_eq!(
