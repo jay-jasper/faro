@@ -560,8 +560,8 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                         ..
                     } if func.is_fallible
                         && !is_result_ty(&func.ret_ty)
-                        && (dst.projections.is_empty()
-                            && !is_result_ty(&func.locals[dst.local.0].ty)) =>
+                        && !resolve_place_ty(program, func, dst, None, None)
+                            .is_some_and(|t| is_result_ty(&t)) =>
                     {
                         match callee {
                             MirCallee::Fn(cid)
@@ -1536,7 +1536,8 @@ fn analyze_fn_rc_with_overrides(
         {
             if reachable[bb_idx]
                 && func.is_fallible
-                && !is_result_ty(effective_fn_local_ty(func, dst.local, local_overrides))
+                && !resolve_place_ty(program, func, dst, Some(local_overrides), Some(fn_err_tys))
+                    .is_some_and(|t| is_result_ty(&t))
             {
                 let callee_is_fallible = match callee {
                     MirCallee::Fn(cid)
@@ -1549,6 +1550,10 @@ fn analyze_fn_rc_with_overrides(
                             Some(Ty::Fn { ret, .. }) if !ret.errors.is_empty()
                         )
                     }
+                    MirCallee::Builtin { target, method } => matches!(
+                        (target.as_str(), method.as_str()),
+                        ("Vec", "try_push") | ("Shared", "try_new")
+                    ),
                     _ => false,
                 };
                 if callee_is_fallible && !init_after_term_reads.is_empty() {
@@ -1905,6 +1910,7 @@ fn collect_stmt_effects(
         rc_locals,
         types,
         local_overrides,
+        borrow_deps,
         reads: &mut eff.reads,
         read_locals: &mut read_locals,
         dup_places: &mut eff.dup_places,
@@ -1985,6 +1991,7 @@ fn collect_term_effects(
                 rc_locals,
                 types,
                 local_overrides,
+                borrow_deps,
                 reads: &mut eff.reads,
                 read_locals: &mut read_locals,
                 dup_places: &mut eff.dup_places,
@@ -1998,6 +2005,7 @@ fn collect_term_effects(
                 rc_locals,
                 types,
                 local_overrides,
+                borrow_deps,
                 reads: &mut eff.reads,
                 read_locals: &mut read_locals,
                 dup_places: &mut eff.dup_places,
@@ -2021,6 +2029,7 @@ fn collect_term_effects(
                 rc_locals,
                 types,
                 local_overrides,
+                borrow_deps,
                 reads: &mut eff.reads,
                 read_locals: &mut read_locals,
                 dup_places: &mut eff.dup_places,
@@ -2062,6 +2071,7 @@ struct CollectCtx<'a> {
     rc_locals: &'a BTreeSet<LocalId>,
     types: &'a CTypeRegistry,
     local_overrides: &'a BTreeMap<LocalId, Ty>,
+    borrow_deps: &'a BTreeMap<LocalId, BTreeSet<LocalId>>,
     reads: &'a mut Vec<ReadAccess>,
     read_locals: &'a mut BTreeSet<LocalId>,
     dup_places: &'a mut Vec<Place>,
@@ -2373,7 +2383,12 @@ fn collect_projected_def(
     .is_some_and(|ty| ctx.types.rc_kind(&ty) != RcKind::Copy)
     {
         *def_proj = Some(place.clone());
-        *def_proj_reads_base = ctx.read_locals.contains(&place.local);
+        *def_proj_reads_base = ctx.read_locals.contains(&place.local)
+            || ctx.read_locals.iter().any(|l| {
+                ctx.borrow_deps
+                    .get(l)
+                    .is_some_and(|owners| owners.contains(&place.local))
+            });
     }
     if !ctx.rc_locals.contains(&place.local) {
         ctx.read_locals.insert(place.local);
@@ -3895,5 +3910,231 @@ mod tests {
             vec![RcOp::Dup(s2)]
         );
         assert_eq!(plan_reused.total_rc_ops, 1);
+    }
+
+    #[test]
+    fn projected_write_with_borrowed_slice_rhs_emits_drop_old_place() {
+        let mut prog = MirProgram::new();
+        let vec_str_ty = Ty::Named {
+            name: "Vec".into(),
+            args: vec![Ty::Prim(PrimTy::String)],
+        };
+        let slice_str_ty = Ty::Named {
+            name: "Slice".into(),
+            args: vec![Ty::Prim(PrimTy::String)],
+        };
+
+        let mut slice_fn = MirFn::new("read_slice", "m", Ty::Prim(PrimTy::String), dummy_span());
+        let p_sl = slice_fn.alloc_local(Some("sl".into()), slice_str_ty.clone(), false, false);
+        slice_fn.params.push(MirParam {
+            local: p_sl,
+            name: "sl".into(),
+            mode: ParamMode::Borrow,
+            ty: slice_str_ty.clone(),
+        });
+        slice_fn.set_terminator(
+            BlockId(0),
+            Terminator::Return(Operand::Const(MirConst::Str("ok".into()))),
+        );
+        let read_slice_id = prog.alloc_fn(slice_fn);
+
+        // 1. `v[0] = sl[0]` where `sl = v.as_slice()`: must emit `DupPlace(sl[0])` in `before_stmt`
+        //    and `DropOldPlace(v[0])` in `after_stmt` (never `DropPlace(v[0])`).
+        let mut f_assign = MirFn::new("assign_from_slice", "m", vec_str_ty.clone(), dummy_span());
+        let v1 = f_assign.alloc_local(Some("v".into()), vec_str_ty.clone(), true, false);
+        let sl1 = f_assign.alloc_local(Some("sl".into()), slice_str_ty.clone(), false, false);
+        let bb1 = f_assign.alloc_block();
+        f_assign.push_stmt(
+            BlockId(0),
+            MirStmt::Assign(
+                Place::local(v1),
+                Rvalue::Array(vec![Operand::Const(MirConst::Str("a".into()))]),
+            ),
+        );
+        f_assign.set_terminator(
+            BlockId(0),
+            Terminator::Call {
+                callee: MirCallee::Builtin {
+                    target: "Vec".into(),
+                    method: "as_slice".into(),
+                },
+                args: vec![MirArg {
+                    operand: Operand::Copy(Place::local(v1)),
+                    inout_place: None,
+                }],
+                dst: Place::local(sl1),
+                next_bb: bb1,
+                unwind_fail_bb: None,
+                span: dummy_span(),
+            },
+        );
+        let v1_idx0 = Place::local(v1).with_projection(Projection::Index(Operand::Const(
+            MirConst::Int(0, Ty::Prim(PrimTy::Usize)),
+        )));
+        let sl1_idx0 = Place::local(sl1).with_projection(Projection::Index(Operand::Const(
+            MirConst::Int(0, Ty::Prim(PrimTy::Usize)),
+        )));
+        f_assign.push_stmt(
+            bb1,
+            MirStmt::Assign(
+                v1_idx0.clone(),
+                Rvalue::Use(Operand::Copy(sl1_idx0.clone())),
+            ),
+        );
+        f_assign.set_terminator(bb1, Terminator::Return(Operand::Move(Place::local(v1))));
+
+        // 2. `v[0] = read_slice(sl)` where `sl = v.as_slice()`: must emit `DropOldPlace(v[0])`
+        //    in `before_term` (never `DropPlace(v[0])`).
+        let mut f_call = MirFn::new("call_from_slice", "m", vec_str_ty.clone(), dummy_span());
+        let v2 = f_call.alloc_local(Some("v".into()), vec_str_ty.clone(), true, false);
+        let sl2 = f_call.alloc_local(Some("sl".into()), slice_str_ty, false, false);
+        let bb2_a = f_call.alloc_block();
+        let bb2_b = f_call.alloc_block();
+        f_call.push_stmt(
+            BlockId(0),
+            MirStmt::Assign(
+                Place::local(v2),
+                Rvalue::Array(vec![Operand::Const(MirConst::Str("a".into()))]),
+            ),
+        );
+        f_call.set_terminator(
+            BlockId(0),
+            Terminator::Call {
+                callee: MirCallee::Builtin {
+                    target: "Vec".into(),
+                    method: "as_slice".into(),
+                },
+                args: vec![MirArg {
+                    operand: Operand::Copy(Place::local(v2)),
+                    inout_place: None,
+                }],
+                dst: Place::local(sl2),
+                next_bb: bb2_a,
+                unwind_fail_bb: None,
+                span: dummy_span(),
+            },
+        );
+        let v2_idx0 = Place::local(v2).with_projection(Projection::Index(Operand::Const(
+            MirConst::Int(0, Ty::Prim(PrimTy::Usize)),
+        )));
+        f_call.set_terminator(
+            bb2_a,
+            Terminator::Call {
+                callee: MirCallee::Fn(read_slice_id),
+                args: vec![MirArg {
+                    operand: Operand::Copy(Place::local(sl2)),
+                    inout_place: None,
+                }],
+                dst: v2_idx0.clone(),
+                next_bb: bb2_b,
+                unwind_fail_bb: None,
+                span: dummy_span(),
+            },
+        );
+        f_call.set_terminator(bb2_b, Terminator::Return(Operand::Move(Place::local(v2))));
+
+        let types = CTypeRegistry::from_program(&prog).expect("types");
+
+        let plan_assign = analyze_fn_rc(&prog, &f_assign, &types);
+        assert_eq!(
+            plan_assign.blocks[&bb1].before_stmt.get(&0),
+            Some(&vec![RcOp::DupPlace(sl1_idx0)])
+        );
+        assert_eq!(
+            plan_assign.blocks[&bb1].after_stmt.get(&0),
+            Some(&vec![RcOp::DropOldPlace(v1_idx0)])
+        );
+
+        let plan_call = analyze_fn_rc(&prog, &f_call, &types);
+        assert_eq!(
+            plan_call.blocks[&bb2_a].before_term,
+            vec![RcOp::DropOldPlace(v2_idx0)]
+        );
+    }
+
+    #[test]
+    fn try_push_and_try_new_populate_auto_propagate_drops() {
+        let prog = MirProgram::new();
+        let vec_str_ty = Ty::Named {
+            name: "Vec".into(),
+            args: vec![Ty::Prim(PrimTy::String)],
+        };
+        let shared_str_ty = Ty::Named {
+            name: "Shared".into(),
+            args: vec![Ty::Prim(PrimTy::String)],
+        };
+
+        let mut f = MirFn::new("fallible_builtins", "m", vec_str_ty.clone(), dummy_span());
+        f.is_fallible = true;
+        let v = f.alloc_local(Some("v".into()), vec_str_ty.clone(), true, false);
+        let live_s = f.alloc_local(Some("s".into()), Ty::Prim(PrimTy::String), false, false);
+        let push_res = f.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+        let sh = f.alloc_local(Some("sh".into()), shared_str_ty, false, false);
+        let bb1 = f.alloc_block();
+        let bb2 = f.alloc_block();
+
+        f.push_stmt(
+            BlockId(0),
+            MirStmt::Assign(
+                Place::local(v),
+                Rvalue::Array(vec![Operand::Const(MirConst::Str("a".into()))]),
+            ),
+        );
+        f.push_stmt(
+            BlockId(0),
+            MirStmt::Assign(
+                Place::local(live_s),
+                Rvalue::Use(Operand::Const(MirConst::Str("keep".into()))),
+            ),
+        );
+        f.set_terminator(
+            BlockId(0),
+            Terminator::Call {
+                callee: MirCallee::Builtin {
+                    target: "Vec".into(),
+                    method: "try_push".into(),
+                },
+                args: vec![
+                    MirArg {
+                        operand: Operand::Copy(Place::local(v)),
+                        inout_place: Some(Place::local(v)),
+                    },
+                    MirArg {
+                        operand: Operand::Const(MirConst::Str("b".into())),
+                        inout_place: None,
+                    },
+                ],
+                dst: Place::local(push_res),
+                next_bb: bb1,
+                unwind_fail_bb: None,
+                span: dummy_span(),
+            },
+        );
+        f.set_terminator(
+            bb1,
+            Terminator::Call {
+                callee: MirCallee::Builtin {
+                    target: "Shared".into(),
+                    method: "try_new".into(),
+                },
+                args: vec![MirArg {
+                    operand: Operand::Move(Place::local(live_s)),
+                    inout_place: None,
+                }],
+                dst: Place::local(sh),
+                next_bb: bb2,
+                unwind_fail_bb: None,
+                span: dummy_span(),
+            },
+        );
+        f.set_terminator(bb2, Terminator::Return(Operand::Move(Place::local(v))));
+
+        let types = CTypeRegistry::from_program(&prog).expect("types");
+        let plan = analyze_fn_rc(&prog, &f, &types);
+        assert_eq!(
+            plan.blocks[&BlockId(0)].auto_propagate_drops,
+            vec![v, live_s]
+        );
+        assert_eq!(plan.blocks[&bb1].auto_propagate_drops, vec![v]);
     }
 }

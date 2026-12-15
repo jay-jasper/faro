@@ -397,6 +397,28 @@ int main(int argc, char **argv) {
         (void)faro_str_concat(a, b);
     } else if (strcmp(mode, "str_static_null") == 0) {
         (void)faro_str_static(NULL, 1);
+    } else if (strcmp(mode, "str_from_bytes_null") == 0) {
+        (void)faro_str_from_bytes(NULL, 1);
+    } else if (strcmp(mode, "str_concat_slice_null_parts") == 0) {
+        FaroSlice parts = { NULL, 1 };
+        (void)faro_str_concat_slice(parts);
+    } else if (strcmp(mode, "str_concat_slice_null_elem") == 0) {
+        FaroStr elems[1] = { { NULL, 2, false } };
+        FaroSlice parts = { elems, 1 };
+        (void)faro_str_concat_slice(parts);
+    } else if (strcmp(mode, "str_fmt_null_tmpl") == 0) {
+        FaroStr tmpl = { NULL, 2, false };
+        FaroSlice args = { NULL, 0 };
+        (void)faro_str_fmt(tmpl, args);
+    } else if (strcmp(mode, "str_fmt_null_args") == 0) {
+        FaroStr tmpl = faro_str_static("{}", 2);
+        FaroSlice args = { NULL, 1 };
+        (void)faro_str_fmt(tmpl, args);
+    } else if (strcmp(mode, "str_fmt_null_arg_elem") == 0) {
+        FaroStr tmpl = faro_str_static("{}", 2);
+        FaroStr elems[1] = { { NULL, 3, false } };
+        FaroSlice args = { elems, 1 };
+        (void)faro_str_fmt(tmpl, args);
     } else if (strcmp(mode, "i8_rem_ovf") == 0) {
         (void)faro_rem_i8(INT8_MIN, -1, "trap.faro", 70);
     } else if (strcmp(mode, "i8_neg_ovf") == 0) {
@@ -436,6 +458,20 @@ int main(int argc, char **argv) {
         ("str_concat_ovf_max", "faro trap [overflow]:", "faro_rt.c:"),
         ("str_concat_ovf_sum", "faro trap [overflow]:", "faro_rt.c:"),
         ("str_static_null", "faro trap [null]:", "faro_rt.c:"),
+        ("str_from_bytes_null", "faro trap [null]:", "faro_rt.c:"),
+        (
+            "str_concat_slice_null_parts",
+            "faro trap [null]:",
+            "faro_rt.c:",
+        ),
+        (
+            "str_concat_slice_null_elem",
+            "faro trap [null]:",
+            "faro_rt.c:",
+        ),
+        ("str_fmt_null_tmpl", "faro trap [null]:", "faro_rt.c:"),
+        ("str_fmt_null_args", "faro trap [null]:", "faro_rt.c:"),
+        ("str_fmt_null_arg_elem", "faro trap [null]:", "faro_rt.c:"),
         ("i8_rem_ovf", "faro trap [overflow]:", "at trap.faro:70"),
         ("i8_neg_ovf", "faro trap [overflow]:", "at trap.faro:71"),
         ("i32_rem_ovf", "faro trap [overflow]:", "at trap.faro:72"),

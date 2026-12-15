@@ -264,6 +264,9 @@ FaroStr faro_str_static(const char *lit, size_t len) {
 }
 
 FaroStr faro_str_from_bytes(const char *bytes, size_t len) {
+    if (bytes == NULL && len > 0u) {
+        faro_trap("null", "null pointer with non-zero string length", __FILE__, (uint32_t)__LINE__);
+    }
     if (len == SIZE_MAX) {
         faro_trap("overflow", "string length overflow", __FILE__, (uint32_t)__LINE__);
     }
@@ -558,9 +561,15 @@ bool faro_str_parse_i64(FaroStr s, int64_t *out) {
 }
 
 FaroStr faro_str_concat_slice(FaroSlice parts) {
+    if (parts.ptr == NULL && parts.len > 0u) {
+        faro_trap("null", "null slice pointer with non-zero length", __FILE__, (uint32_t)__LINE__);
+    }
     const FaroStr *arr = (const FaroStr *)parts.ptr;
     size_t total = 0u;
     for (size_t i = 0u; i < parts.len; i += 1u) {
+        if (arr[i].data == NULL && arr[i].len > 0u) {
+            faro_trap("null", "null pointer with non-zero string length", __FILE__, (uint32_t)__LINE__);
+        }
         if (arr[i].len > SIZE_MAX - 1u - total) {
             faro_trap("overflow", "string concat length overflow", __FILE__, (uint32_t)__LINE__);
         }
@@ -583,6 +592,12 @@ FaroStr faro_str_concat_slice(FaroSlice parts) {
 }
 
 FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args) {
+    if (tmpl.data == NULL && tmpl.len > 0u) {
+        faro_trap("null", "null template pointer with non-zero string length", __FILE__, (uint32_t)__LINE__);
+    }
+    if (args.ptr == NULL && args.len > 0u) {
+        faro_trap("null", "null args slice pointer with non-zero length", __FILE__, (uint32_t)__LINE__);
+    }
     const FaroStr *arr = (const FaroStr *)args.ptr;
     size_t total = 0u;
     size_t arg_idx = 0u;
@@ -590,6 +605,9 @@ FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args) {
     while (i < tmpl.len) {
         if (i + 1u < tmpl.len && tmpl.data[i] == '{' && tmpl.data[i + 1u] == '}' &&
             arg_idx < args.len) {
+            if (arr[arg_idx].data == NULL && arr[arg_idx].len > 0u) {
+                faro_trap("null", "null arg pointer with non-zero string length", __FILE__, (uint32_t)__LINE__);
+            }
             size_t alen = arr[arg_idx].len;
             if (alen > SIZE_MAX - 1u - total) {
                 faro_trap("overflow", "string fmt length overflow", __FILE__, (uint32_t)__LINE__);

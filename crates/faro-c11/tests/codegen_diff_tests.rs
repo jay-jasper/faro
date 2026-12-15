@@ -8,8 +8,9 @@ use faro_c11::{compile_c11_exe, emit_c11, write_runtime_files, CcConfig, Codegen
 use faro_check::{check_workspace_detailed, SourceFile};
 use faro_diag::Span;
 use faro_mir::{
-    lower_workspace, Interpreter, MatchTestKind, MirArg, MirCallee, MirConst, MirFn, MirParam,
-    MirProgram, MirStmt, Operand, Place, RuntimeConfig, Rvalue, Terminator,
+    lower_workspace, BlockId, Interpreter, MatchTestKind, MirArg, MirCallee, MirConst, MirFn,
+    MirParam, MirProgram, MirStaticDef, MirStmt, Operand, Place, Projection, RuntimeConfig, Rvalue,
+    Terminator,
 };
 use faro_syntax::ast::{BinaryOp, ParamMode};
 use faro_types::ty::{PrimTy, Ty};
@@ -5157,4 +5158,957 @@ fn diff_corpus_phase0b_all_eight_algorithms() {
             2,
         );
     }
+}
+
+#[test]
+fn diff_vec_drop_place_cow_detach_shared_static() {
+    let sp = Span::new("vec_cow_static.faro", 0, 1);
+    let vec_str_ty = Ty::Named {
+        name: "Vec".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+    let slice_str_ty = Ty::Named {
+        name: "Slice".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+    let mut prog = MirProgram::new();
+
+    // __static_S_VEC() -> [String.concat(["init", "-0"]), String.concat(["keep", "-1"])]
+    let mut init_fn = MirFn::new(
+        "__static_S_VEC",
+        "vec_cow_static.faro",
+        vec_str_ty.clone(),
+        sp.clone(),
+    );
+    let sl0 = init_fn.alloc_local(None, slice_str_ty.clone(), false, false);
+    let sl1 = init_fn.alloc_local(None, slice_str_ty.clone(), false, false);
+    let s0 = init_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let s1 = init_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let out_v = init_fn.alloc_local(None, vec_str_ty.clone(), false, false);
+    let ib0 = init_fn.entry_block();
+    let ib1 = init_fn.alloc_block();
+    let ib2 = init_fn.alloc_block();
+    init_fn.push_stmt(
+        ib0,
+        MirStmt::Assign(
+            Place::local(sl0),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("init".into())),
+                Operand::Const(MirConst::Str("-0".into())),
+            ]),
+        ),
+    );
+    init_fn.set_terminator(
+        ib0,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(sl0)),
+                inout_place: None,
+            }],
+            dst: Place::local(s0),
+            next_bb: ib1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    init_fn.push_stmt(
+        ib1,
+        MirStmt::Assign(
+            Place::local(sl1),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("keep".into())),
+                Operand::Const(MirConst::Str("-1".into())),
+            ]),
+        ),
+    );
+    init_fn.set_terminator(
+        ib1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(sl1)),
+                inout_place: None,
+            }],
+            dst: Place::local(s1),
+            next_bb: ib2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    init_fn.push_stmt(
+        ib2,
+        MirStmt::Assign(
+            Place::local(out_v),
+            Rvalue::Array(vec![
+                Operand::Move(Place::local(s0)),
+                Operand::Move(Place::local(s1)),
+            ]),
+        ),
+    );
+    init_fn.set_terminator(ib2, Terminator::Return(Operand::Move(Place::local(out_v))));
+    let init_id = prog.alloc_fn(init_fn);
+    prog.statics.push(MirStaticDef {
+        name: "S_VEC".into(),
+        is_mut: true,
+        ty: vec_str_ty.clone(),
+        init_fn: init_id,
+    });
+
+    // main():
+    //   let mut v = ReadStatic("S_VEC")     // rc == 2!
+    //   let new_s = String.concat(["updated", "-9"])
+    //   v[0] = new_s                        // DropPlace(v[0]) must CoW-detach v BEFORE dropping!
+    //   let s_after = ReadStatic("S_VEC")
+    //   assert(v[0] == "updated-9")
+    //   assert(v[1] == "keep-1")
+    //   assert(s_after[0] == "init-0")
+    //   assert(s_after[1] == "keep-1")
+    let mut main_fn = MirFn::new(
+        "main",
+        "vec_cow_static.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    let v = main_fn.alloc_local(Some("v".into()), vec_str_ty.clone(), true, false);
+    let sl_new = main_fn.alloc_local(None, slice_str_ty, false, false);
+    let new_s = main_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let s_after = main_fn.alloc_local(Some("s_after".into()), vec_str_ty, false, false);
+    let eq0 = main_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let eq1 = main_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let eq2 = main_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let eq3 = main_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let u = main_fn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+
+    let mb0 = main_fn.entry_block();
+    let mb1 = main_fn.alloc_block();
+    let mb2 = main_fn.alloc_block();
+    let mb3 = main_fn.alloc_block();
+    let mb4 = main_fn.alloc_block();
+    let mb5 = main_fn.alloc_block();
+
+    main_fn.push_stmt(
+        mb0,
+        MirStmt::Assign(Place::local(v), Rvalue::ReadStatic("S_VEC".into())),
+    );
+    main_fn.push_stmt(
+        mb0,
+        MirStmt::Assign(
+            Place::local(sl_new),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("updated".into())),
+                Operand::Const(MirConst::Str("-9".into())),
+            ]),
+        ),
+    );
+    main_fn.set_terminator(
+        mb0,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(sl_new)),
+                inout_place: None,
+            }],
+            dst: Place::local(new_s),
+            next_bb: mb1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    let idx0 = Projection::Index(Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::Usize))));
+    let idx1 = Projection::Index(Operand::Const(MirConst::Int(1, Ty::Prim(PrimTy::Usize))));
+    main_fn.push_stmt(
+        mb1,
+        MirStmt::Assign(
+            Place::local(v).with_projection(idx0.clone()),
+            Rvalue::Use(Operand::Move(Place::local(new_s))),
+        ),
+    );
+    main_fn.push_stmt(
+        mb1,
+        MirStmt::Assign(Place::local(s_after), Rvalue::ReadStatic("S_VEC".into())),
+    );
+    main_fn.push_stmt(
+        mb1,
+        MirStmt::Assign(
+            Place::local(eq0),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(v).with_projection(idx0.clone())),
+                Operand::Const(MirConst::Str("updated-9".into())),
+            ),
+        ),
+    );
+    main_fn.set_terminator(
+        mb1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(eq0)),
+                inout_place: None,
+            }],
+            dst: Place::local(u),
+            next_bb: mb2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    main_fn.push_stmt(
+        mb2,
+        MirStmt::Assign(
+            Place::local(eq1),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(v).with_projection(idx1.clone())),
+                Operand::Const(MirConst::Str("keep-1".into())),
+            ),
+        ),
+    );
+    main_fn.set_terminator(
+        mb2,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(eq1)),
+                inout_place: None,
+            }],
+            dst: Place::local(u),
+            next_bb: mb3,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    main_fn.push_stmt(
+        mb3,
+        MirStmt::Assign(
+            Place::local(eq2),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(s_after).with_projection(idx0)),
+                Operand::Const(MirConst::Str("init-0".into())),
+            ),
+        ),
+    );
+    main_fn.set_terminator(
+        mb3,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(eq2)),
+                inout_place: None,
+            }],
+            dst: Place::local(u),
+            next_bb: mb4,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+
+    main_fn.push_stmt(
+        mb4,
+        MirStmt::Assign(
+            Place::local(eq3),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(s_after).with_projection(idx1)),
+                Operand::Const(MirConst::Str("keep-1".into())),
+            ),
+        ),
+    );
+    main_fn.set_terminator(
+        mb4,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(eq3)),
+                inout_place: None,
+            }],
+            dst: Place::local(u),
+            next_bb: mb5,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    main_fn.set_terminator(mb5, Terminator::Return(Operand::Const(MirConst::Unit)));
+
+    let main_id = prog.alloc_fn(main_fn);
+    prog.entry_main = Some(main_id);
+
+    let mut interp = Interpreter::new(prog.clone(), RuntimeConfig::default());
+    assert!(matches!(
+        interp.run_main().expect("faro-mir run_main"),
+        faro_mir::EvalOutcome::Return(_)
+    ));
+
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "vec_drop_place_cow_shared",
+        &prog,
+        &CodegenOptions {
+            emit_main: true,
+            emit_tests: false,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "vec_drop_place_cow_shared failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+    let _ = BlockId(0);
+}
+
+#[test]
+fn diff_recursive_tree_structural_eq_pedantic_and_zero_leaks() {
+    let src = r#"
+pub struct Tree {
+    pub val: i64,
+    pub children: Vec<Tree>,
+}
+
+fn leaf(v: i64) -> Tree {
+    return Tree(val: v, children: Vec.new())
+}
+
+fn node(v: i64, take c1: Tree, take c2: Tree) -> Tree {
+    let mut cs: Vec<Tree> = Vec.new()
+    cs.push(c1)
+    cs.push(c2)
+    return Tree(val: v, children: cs)
+}
+
+@test
+pub fn test_recursive_tree_structural_eq() uses [Alloc] {
+    let t1: Tree = node(1, leaf(2), node(3, leaf(4), leaf(5)))
+    let t2: Tree = node(1, leaf(2), node(3, leaf(4), leaf(5)))
+    let t3: Tree = node(1, leaf(2), node(3, leaf(4), leaf(99)))
+    let t4: Tree = node(1, leaf(2), leaf(3))
+    assert(t1 == t2)
+    assert(!(t1 != t2))
+    assert(t1 != t3)
+    assert(!(t1 == t3))
+    assert(t1 != t4)
+}
+"#;
+    let mir = lower_faro_src("recursive_tree_eq", src);
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.ok && report.passed == 1 && report.failed == 0,
+        "faro-mir failed: {report:#?}"
+    );
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "recursive_tree_eq",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "recursive_tree_eq failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+    assert!(
+        c_src.contains("faro_eq_Tree(") && c_src.contains("faro_eq_vec_Tree("),
+        "expected recursive faro_eq_Tree and faro_eq_vec_Tree helpers:\n{c_src}"
+    );
+}
+
+#[test]
+fn diff_projected_assign_call_ordering_and_slice_sbuf_loop_overwrite() {
+    let src = r#"
+pub enum FailErr {
+    Boom(String),
+}
+
+pub struct Node {
+    pub tag: String,
+    pub children: Vec<Node>,
+}
+
+fn dyn_str(prefix: str, n: i64) -> String {
+    return String.concat([prefix, "-", n.to_string().as_str()])
+}
+
+fn maybe_label(should_fail: bool, n: i64) -> String ! FailErr {
+    if should_fail {
+        fail FailErr.Boom(dyn_str("err", n))
+    }
+    return dyn_str("ok", n)
+}
+
+pub fn make_child_node(take v: Vec<Node>, take label: String) -> Node uses [Alloc] {
+    return Node(tag: label, children: v)
+}
+
+fn try_overwrite_elem(should_fail: bool) -> String ! FailErr {
+    let mut v: Vec<String> = Vec.new()
+    v.push(dyn_str("init", 1))
+    v[0] = maybe_label(should_fail, 2)?
+    return v[0]
+}
+
+@test
+pub fn test_projected_eval_order_fallible_and_sbuf_loop() uses [Alloc] {
+    // 1. Fallible call into v[0] with auto-propagation.
+    match try_overwrite_elem(true) {
+        Ok(_s) => assert(false),
+        Err(e) => match e {
+            FailErr.Boom(msg) => assert(msg == "err-2"),
+        },
+    }
+    match try_overwrite_elem(false) {
+        Ok(s) => assert(s == "ok-2"),
+        Err(_e) => assert(false),
+    }
+
+    // 2. Projected call/assign where RHS consumes duped/copied base `outer`.
+    let mut nodes: Vec<Node> = Vec.new()
+    nodes.push(Node(tag: dyn_str("leaf", 0), children: Vec.new()))
+    let mut outer: Vec<Node> = Vec.new()
+    outer.push(Node(tag: dyn_str("slot", 0), children: Vec.new()))
+    outer[0] = make_child_node(nodes, dyn_str("parent", 1))
+    assert(outer[0].tag == "parent-1")
+    assert(outer[0].children[0].tag == "leaf-0")
+
+    // 3. Loop overwriting Slice<String> sbuf using element read from previous iteration.
+    let mut i: i64 = 1
+    let mut acc: String = dyn_str("start", 0)
+    while i <= 3 {
+        let cur: String = acc
+        let step: String = dyn_str("step", i)
+        let parts: Slice<String> = [cur, step]
+        let next: String = String.concat([parts[0].as_str(), ":", parts[1].as_str()])
+        acc = next
+        i = i + 1
+    }
+    assert(acc == "start-0:step-1:step-2:step-3")
+}
+"#;
+    let mir = lower_faro_src("proj_call_order_and_sbuf", src);
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.ok && report.passed == 1 && report.failed == 0,
+        "faro-mir failed: {report:#?}"
+    );
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "proj_call_order_and_sbuf",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "proj_call_order_and_sbuf failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+
+    // 4. MIR-level test: projected fallible Terminator::Call into `v[0]` with `DropOldPlace(v[0])`
+    //    for both `unwind_fail_bb: Some(fb)` and `unwind_fail_bb: None` (auto-propagate).
+    //    When the callee fails, `v[0]` must NOT be double-dropped!
+    let sp = Span::new("proj_fallible_call.faro", 0, 1);
+    let vec_str_ty = Ty::Named {
+        name: "Vec".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+    let slice_str_ty = Ty::Named {
+        name: "Slice".into(),
+        args: vec![Ty::Prim(PrimTy::String)],
+    };
+    let err_ty = Ty::Named {
+        name: "FailErr".into(),
+        args: Vec::new(),
+    };
+    let res_str_ty = Ty::Named {
+        name: "Result".into(),
+        args: vec![Ty::Prim(PrimTy::String), err_ty.clone()],
+    };
+    let mut mprog = MirProgram::new();
+    mprog.enums.insert("FailErr".into(), vec!["Boom".into()]);
+    mprog
+        .enum_payloads
+        .entry("FailErr".into())
+        .or_default()
+        .insert("Boom".into(), vec![Ty::Prim(PrimTy::String)]);
+
+    // fallible_from_vec(v: Vec<String>, should_fail: bool) -> String ! FailErr
+    let mut cal = MirFn::new(
+        "fallible_from_vec",
+        "proj_fallible_call.faro",
+        Ty::Prim(PrimTy::String),
+        sp.clone(),
+    );
+    cal.is_fallible = true;
+    let cp_v = cal.alloc_local(Some("v".into()), vec_str_ty.clone(), false, false);
+    let cp_f = cal.alloc_local(Some("fail".into()), Ty::Prim(PrimTy::Bool), false, false);
+    cal.params.push(MirParam {
+        local: cp_v,
+        name: "v".into(),
+        mode: ParamMode::Borrow,
+        ty: vec_str_ty.clone(),
+    });
+    cal.params.push(MirParam {
+        local: cp_f,
+        name: "fail".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::Bool),
+    });
+    let cs_err = cal.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let csl_err = cal.alloc_local(None, slice_str_ty.clone(), false, false);
+    let cs_ok = cal.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let csl_ok = cal.alloc_local(None, slice_str_ty.clone(), false, false);
+    let ce_val = cal.alloc_local(None, err_ty.clone(), false, false);
+    let cb_fail = cal.alloc_block();
+    let cb_fail2 = cal.alloc_block();
+    let cb_ok = cal.alloc_block();
+    let cb_ok2 = cal.alloc_block();
+    cal.set_terminator(
+        BlockId(0),
+        Terminator::Branch {
+            cond: Operand::Copy(Place::local(cp_f)),
+            then_bb: cb_fail,
+            else_bb: cb_ok,
+        },
+    );
+    cal.push_stmt(
+        cb_fail,
+        MirStmt::Assign(
+            Place::local(csl_err),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("fail".into())),
+                Operand::Const(MirConst::Str("-msg".into())),
+            ]),
+        ),
+    );
+    cal.set_terminator(
+        cb_fail,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(csl_err)),
+                inout_place: None,
+            }],
+            dst: Place::local(cs_err),
+            next_bb: cb_fail2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    cal.push_stmt(
+        cb_fail2,
+        MirStmt::Assign(
+            Place::local(ce_val),
+            Rvalue::Enum {
+                enum_name: "FailErr".into(),
+                variant: "Boom".into(),
+                fields: vec![Operand::Move(Place::local(cs_err))],
+            },
+        ),
+    );
+    cal.set_terminator(
+        cb_fail2,
+        Terminator::Fail(Operand::Move(Place::local(ce_val))),
+    );
+    cal.push_stmt(
+        cb_ok,
+        MirStmt::Assign(
+            Place::local(csl_ok),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("ok".into())),
+                Operand::Const(MirConst::Str("-msg".into())),
+            ]),
+        ),
+    );
+    cal.set_terminator(
+        cb_ok,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(csl_ok)),
+                inout_place: None,
+            }],
+            dst: Place::local(cs_ok),
+            next_bb: cb_ok2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    cal.set_terminator(
+        cb_ok2,
+        Terminator::Return(Operand::Move(Place::local(cs_ok))),
+    );
+    let cal_id = mprog.alloc_fn(cal);
+
+    // auto_prop(should_fail: bool) -> String ! FailErr:
+    //   v = [String.concat(["init", "-0"])]
+    //   v[0] = fallible_from_vec(v, should_fail)  (unwind_fail_bb: None)
+    //   return v[0]
+    let mut prop_fn = MirFn::new(
+        "auto_prop",
+        "proj_fallible_call.faro",
+        Ty::Prim(PrimTy::String),
+        sp.clone(),
+    );
+    prop_fn.is_fallible = true;
+    let pp_f = prop_fn.alloc_local(Some("fail".into()), Ty::Prim(PrimTy::Bool), false, false);
+    prop_fn.params.push(MirParam {
+        local: pp_f,
+        name: "fail".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::Bool),
+    });
+    let pv = prop_fn.alloc_local(Some("v".into()), vec_str_ty.clone(), true, false);
+    let psl = prop_fn.alloc_local(None, slice_str_ty.clone(), false, false);
+    let ps0 = prop_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let pb1 = prop_fn.alloc_block();
+    let pb2 = prop_fn.alloc_block();
+    prop_fn.push_stmt(
+        BlockId(0),
+        MirStmt::Assign(
+            Place::local(psl),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("init".into())),
+                Operand::Const(MirConst::Str("-0".into())),
+            ]),
+        ),
+    );
+    prop_fn.set_terminator(
+        BlockId(0),
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(psl)),
+                inout_place: None,
+            }],
+            dst: Place::local(ps0),
+            next_bb: pb1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    let idx0 = Projection::Index(Operand::Const(MirConst::Int(0, Ty::Prim(PrimTy::Usize))));
+    prop_fn.push_stmt(
+        pb1,
+        MirStmt::Assign(
+            Place::local(pv),
+            Rvalue::Array(vec![Operand::Move(Place::local(ps0))]),
+        ),
+    );
+    prop_fn.set_terminator(
+        pb1,
+        Terminator::Call {
+            callee: MirCallee::Fn(cal_id),
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(pv)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Copy(Place::local(pp_f)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(pv).with_projection(idx0.clone()),
+            next_bb: pb2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    prop_fn.set_terminator(
+        pb2,
+        Terminator::Return(Operand::Copy(
+            Place::local(pv).with_projection(idx0.clone()),
+        )),
+    );
+    let prop_id = mprog.alloc_fn(prop_fn);
+
+    let _ = res_str_ty;
+    // main():
+    //   1) auto_prop(true) -> unwind_fail_bb: Some(mb_got_err)
+    //   2) auto_prop(false) -> next_bb: mb_got_ok
+    let mut main_fn = MirFn::new(
+        "main",
+        "proj_fallible_call.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    let m_fail_dst = main_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let m_ok_dst = main_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let m_eq_ok = main_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let mu = main_fn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+
+    let mb_unreach_ok = main_fn.alloc_block();
+    let mb_got_err = main_fn.alloc_block();
+    let mb_got_ok = main_fn.alloc_block();
+    let mb_unreach_fail = main_fn.alloc_block();
+    let mb_ret = main_fn.alloc_block();
+
+    main_fn.set_terminator(
+        BlockId(0),
+        Terminator::Call {
+            callee: MirCallee::Fn(prop_id),
+            args: vec![MirArg {
+                operand: Operand::Const(MirConst::Bool(true)),
+                inout_place: None,
+            }],
+            dst: Place::local(m_fail_dst),
+            next_bb: mb_unreach_ok,
+            unwind_fail_bb: Some(mb_got_err),
+            span: sp.clone(),
+        },
+    );
+    main_fn.set_terminator(mb_unreach_ok, Terminator::Unreachable);
+
+    main_fn.set_terminator(
+        mb_got_err,
+        Terminator::Call {
+            callee: MirCallee::Fn(prop_id),
+            args: vec![MirArg {
+                operand: Operand::Const(MirConst::Bool(false)),
+                inout_place: None,
+            }],
+            dst: Place::local(m_ok_dst),
+            next_bb: mb_got_ok,
+            unwind_fail_bb: Some(mb_unreach_fail),
+            span: sp.clone(),
+        },
+    );
+    main_fn.set_terminator(mb_unreach_fail, Terminator::Unreachable);
+
+    main_fn.push_stmt(
+        mb_got_ok,
+        MirStmt::Assign(
+            Place::local(m_eq_ok),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(m_ok_dst)),
+                Operand::Const(MirConst::Str("ok-msg".into())),
+            ),
+        ),
+    );
+    main_fn.set_terminator(
+        mb_got_ok,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(m_eq_ok)),
+                inout_place: None,
+            }],
+            dst: Place::local(mu),
+            next_bb: mb_ret,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    main_fn.set_terminator(mb_ret, Terminator::Return(Operand::Const(MirConst::Unit)));
+    let m_id = mprog.alloc_fn(main_fn);
+    mprog.entry_main = Some(m_id);
+
+    let mut minterp = Interpreter::new(mprog.clone(), RuntimeConfig::default());
+    assert!(matches!(
+        minterp.run_main().expect("faro-mir run_main"),
+        faro_mir::EvalOutcome::Return(_)
+    ));
+    let (mc_src, mout) = compile_and_run_c11_pedantic(
+        "proj_fallible_call",
+        &mprog,
+        &CodegenOptions {
+            emit_main: true,
+            emit_tests: false,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        mout.status.code(),
+        Some(0),
+        "proj_fallible_call failed (status {:?}):\nstderr: {}\nC:\n{}",
+        mout.status.code(),
+        String::from_utf8_lossy(&mout.stderr),
+        mc_src
+    );
+
+    // 5. C11 verification for projected fallible Terminator::Call with `unwind_fail_bb: Some(fb)`:
+    //    `v[0]` is NOT overwritten on fail, so `saved_olds` (`DropOldPlace(v[0])`) must NOT be dropped on fail.
+    let mut unwind_prog = MirProgram::new();
+    unwind_prog.enums = mprog.enums.clone();
+    unwind_prog.enum_payloads = mprog.enum_payloads.clone();
+    let cal_id2 = unwind_prog.alloc_fn(mprog.get_fn(cal_id).unwrap().clone());
+    let mut umain = MirFn::new(
+        "main",
+        "proj_fallible_call.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    let uv = umain.alloc_local(Some("v".into()), vec_str_ty, true, false);
+    let usl = umain.alloc_local(None, slice_str_ty, false, false);
+    let us0 = umain.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let ueq = umain.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let uu = umain.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+    let ub1 = umain.alloc_block();
+    let ub_ok = umain.alloc_block();
+    let ub_fail = umain.alloc_block();
+    let ub_ret = umain.alloc_block();
+
+    umain.push_stmt(
+        BlockId(0),
+        MirStmt::Assign(
+            Place::local(usl),
+            Rvalue::Array(vec![
+                Operand::Const(MirConst::Str("keep".into())),
+                Operand::Const(MirConst::Str("-0".into())),
+            ]),
+        ),
+    );
+    umain.set_terminator(
+        BlockId(0),
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "String".into(),
+                method: "concat".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(usl)),
+                inout_place: None,
+            }],
+            dst: Place::local(us0),
+            next_bb: ub1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    umain.push_stmt(
+        ub1,
+        MirStmt::Assign(
+            Place::local(uv),
+            Rvalue::Array(vec![Operand::Move(Place::local(us0))]),
+        ),
+    );
+    umain.set_terminator(
+        ub1,
+        Terminator::Call {
+            callee: MirCallee::Fn(cal_id2),
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(uv)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::Bool(true)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(uv).with_projection(idx0.clone()),
+            next_bb: ub_ok,
+            unwind_fail_bb: Some(ub_fail),
+            span: sp.clone(),
+        },
+    );
+    umain.set_terminator(
+        ub_ok,
+        Terminator::Trap {
+            kind: "assert".into(),
+            message: "expected fail".into(),
+            span: sp.clone(),
+        },
+    );
+    umain.push_stmt(
+        ub_fail,
+        MirStmt::Assign(
+            Place::local(ueq),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(uv).with_projection(idx0)),
+                Operand::Const(MirConst::Str("keep-0".into())),
+            ),
+        ),
+    );
+    umain.set_terminator(
+        ub_fail,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(ueq)),
+                inout_place: None,
+            }],
+            dst: Place::local(uu),
+            next_bb: ub_ret,
+            unwind_fail_bb: None,
+            span: sp,
+        },
+    );
+    umain.set_terminator(ub_ret, Terminator::Return(Operand::Const(MirConst::Unit)));
+    let um_id = unwind_prog.alloc_fn(umain);
+    unwind_prog.entry_main = Some(um_id);
+
+    let (uc_src, uout) = compile_and_run_c11_pedantic(
+        "proj_fallible_unwind",
+        &unwind_prog,
+        &CodegenOptions {
+            emit_main: true,
+            emit_tests: false,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        uout.status.code(),
+        Some(0),
+        "proj_fallible_unwind failed (status {:?}):\nstderr: {}\nC:\n{}",
+        uout.status.code(),
+        String::from_utf8_lossy(&uout.stderr),
+        uc_src
+    );
 }

@@ -1524,6 +1524,10 @@ impl<'a> HelperEmitter<'a> {
         if !self.emitted_eqs.insert(fn_name.clone()) {
             return Ok(fn_name);
         }
+        let _ = writeln!(
+            self.decls,
+            "FARO_MAYBE_UNUSED static inline bool {fn_name}({c_ty} a, {c_ty} b);"
+        );
 
         let mut body = String::new();
         match ty {
@@ -1683,9 +1687,13 @@ impl<'a> HelperEmitter<'a> {
         if !self.emitted_eqs.insert(fn_name.clone()) {
             return Ok(fn_name);
         }
+        let seq_c = if is_vec { "FaroVec" } else { "FaroSlice" };
+        let _ = writeln!(
+            self.decls,
+            "FARO_MAYBE_UNUSED static inline bool {fn_name}({seq_c} a, {seq_c} b);"
+        );
 
         let elem_eq = self.emit_eq_expr(program, &elem_norm, "ea", "eb")?;
-        let seq_c = if is_vec { "FaroVec" } else { "FaroSlice" };
         let body = if is_vec {
             format!(
                 "    size_t la = faro_vec_len(a);\n\
@@ -2210,7 +2218,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 }
             }
             RcOp::DropPlace(place) => {
-                let (expr, ty) = self.lower_place_expr_cur(place, span, out, indent)?;
+                let (expr, ty) = self.lower_place_expr_cur_mut(place, span, out, indent)?;
                 if let Some(drop_fn) = self.types.drop_fn_name(&ty) {
                     let _ = writeln!(out, "{indent}{drop_fn}({expr});");
                 }
@@ -2956,45 +2964,38 @@ fn emit_stmt(
     let span = &ctx.func.span.clone();
     match stmt {
         MirStmt::Assign(dst, rvalue) => {
+            // When assigning to a projected place (e.g. `v[0] = expr`), evaluate non-constant
+            // RHS expressions into a temporary before calling `lower_place_expr_normal_mut(dst)`
+            // so `faro_vec_get_mut` does not CoW-detach a vector just duped for the RHS.
+            let eval_rhs_first =
+                !dst.projections.is_empty() && !matches!(rvalue, Rvalue::Use(Operand::Const(_)));
+            let rhs_tmp = if eval_rhs_first {
+                let dst_base_ty = ctx.local_ty(dst.local)?.clone();
+                let dst_ty = ctx.step_place_ty(dst_base_ty, &dst.projections)?;
+                let c_ty = c_ty_str(ctx.types, &dst_ty)?;
+                let zero = zero_init_for_ty(ctx.program, ctx.types, &dst_ty)?;
+                let tmp = ctx.next_tmp("rhs");
+                let _ = writeln!(out, "    {c_ty} {tmp} = {zero};");
+                emit_rvalue_assign(ctx, dst, &tmp, &dst_ty, rvalue, narrow_state, out)?;
+                Some(tmp)
+            } else {
+                None
+            };
+
             let (dst_expr, dst_ty) = ctx.lower_place_expr_normal_mut(dst, span, out, "    ")?;
 
             // Save any DropOld / DropOldPlace values before executing the assignment.
-            let mut saved_olds: Vec<(String, Ty)> = Vec::new();
-            if let Some(ops) = after_ops {
-                for op in ops {
-                    match op {
-                        RcOp::DropOld(old_local) => {
-                            let old_ty = ctx.local_ty_cur(*old_local)?;
-                            if ctx.types.drop_fn_name(&old_ty).is_some() {
-                                let c_ty = c_ty_str(ctx.types, &old_ty)?;
-                                let old_var = ctx.next_tmp("old");
-                                let lv = ctx.local_lvalue_cur(*old_local);
-                                let _ = writeln!(out, "    {c_ty} {old_var} = {lv};");
-                                saved_olds.push((old_var, old_ty));
-                            }
-                        }
-                        RcOp::DropOldPlace(old_place) => {
-                            let old_expr = if old_place == dst
-                                && !ctx.cur_error_side.contains(&old_place.local)
-                            {
-                                dst_expr.clone()
-                            } else {
-                                ctx.lower_place_expr_cur(old_place, span, out, "    ")?.0
-                            };
-                            let old_ty = ctx.resolve_place_ty_cur(old_place)?;
-                            if ctx.types.drop_fn_name(&old_ty).is_some() {
-                                let c_ty = c_ty_str(ctx.types, &old_ty)?;
-                                let old_var = ctx.next_tmp("old");
-                                let _ = writeln!(out, "    {c_ty} {old_var} = {old_expr};");
-                                saved_olds.push((old_var, old_ty));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            let saved_olds = if let Some(ops) = after_ops {
+                collect_drop_old_ops(ctx, ops, dst, &dst_expr, span, out, "    ")?
+            } else {
+                Vec::new()
+            };
 
-            emit_rvalue_assign(ctx, dst, &dst_expr, &dst_ty, rvalue, narrow_state, out)?;
+            if let Some(tmp) = rhs_tmp {
+                let _ = writeln!(out, "    {dst_expr} = {tmp};");
+            } else {
+                emit_rvalue_assign(ctx, dst, &dst_expr, &dst_ty, rvalue, narrow_state, out)?;
+            }
             if dst.projections.is_empty() {
                 ctx.cur_error_side.remove(&dst.local);
             }
@@ -3133,6 +3134,14 @@ fn emit_rvalue_assign(
                 let needs_drop = drop_opt.is_some();
                 ctx.slice_bufs
                     .push((buf_name.clone(), elem_ty.clone(), len, needs_drop));
+                let elem_c = c_ty_str(ctx.types, &elem_ty)?;
+                let mut tmp_vars = Vec::with_capacity(len);
+                for op in ops {
+                    let e = ctx.lower_operand_expr_cur(op, Some(&elem_ty), span, out, "    ")?;
+                    let tv = ctx.next_tmp("sbe");
+                    let _ = writeln!(out, "    {elem_c} {tv} = {e};");
+                    tmp_vars.push(tv);
+                }
                 if let Some(drop_fn) = drop_opt {
                     let idx_var = ctx.next_tmp("sbi");
                     let _ = writeln!(out, "    if ({buf_name}_init) {{");
@@ -3145,18 +3154,8 @@ fn emit_rvalue_assign(
                     let _ = writeln!(out, "        {buf_name}_init = false;");
                     let _ = writeln!(out, "    }}");
                 }
-                let mut exprs = Vec::with_capacity(len);
-                for op in ops {
-                    exprs.push(ctx.lower_operand_expr_cur(
-                        op,
-                        Some(&elem_ty),
-                        span,
-                        out,
-                        "    ",
-                    )?);
-                }
-                for (i, e) in exprs.into_iter().enumerate() {
-                    let _ = writeln!(out, "    {buf_name}[{i}] = {e};");
+                for (i, tv) in tmp_vars.into_iter().enumerate() {
+                    let _ = writeln!(out, "    {buf_name}[{i}] = {tv};");
                 }
                 if needs_drop {
                     let _ = writeln!(out, "    {buf_name}_init = true;");
@@ -3991,6 +3990,92 @@ fn store_result_with_coercion(
     Ok(())
 }
 
+fn collect_drop_old_ops(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    ops: &[RcOp],
+    dst: &Place,
+    dst_expr: &str,
+    span: &Span,
+    out: &mut String,
+    indent: &str,
+) -> Result<Vec<(String, Ty)>, String> {
+    let mut saved_olds = Vec::new();
+    for op in ops {
+        match op {
+            RcOp::DropOld(old_local) => {
+                let old_ty = ctx.local_ty_cur(*old_local)?;
+                if ctx.types.drop_fn_name(&old_ty).is_some() {
+                    let c_ty = c_ty_str(ctx.types, &old_ty)?;
+                    let old_var = ctx.next_tmp("old");
+                    let lv = ctx.local_lvalue_cur(*old_local);
+                    let _ = writeln!(out, "{indent}{c_ty} {old_var} = {lv};");
+                    saved_olds.push((old_var, old_ty));
+                }
+            }
+            RcOp::DropOldPlace(old_place) => {
+                let old_expr = if old_place == dst && !ctx.cur_error_side.contains(&old_place.local)
+                {
+                    dst_expr.to_string()
+                } else {
+                    ctx.lower_place_expr_cur(old_place, span, out, indent)?.0
+                };
+                let old_ty = ctx.resolve_place_ty_cur(old_place)?;
+                if ctx.types.drop_fn_name(&old_ty).is_some() {
+                    let c_ty = c_ty_str(ctx.types, &old_ty)?;
+                    let old_var = ctx.next_tmp("old");
+                    let _ = writeln!(out, "{indent}{c_ty} {old_var} = {old_expr};");
+                    saved_olds.push((old_var, old_ty));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(saved_olds)
+}
+
+fn emit_drop_saved_olds(
+    ctx: &FnEmitCtx<'_, '_>,
+    saved_olds: &[(String, Ty)],
+    out: &mut String,
+    indent: &str,
+) {
+    for (old_var, old_ty) in saved_olds {
+        if let Some(drop_fn) = ctx.types.drop_fn_name(old_ty) {
+            let _ = writeln!(out, "{indent}{drop_fn}({old_var});");
+        }
+    }
+}
+
+fn store_projected_call_result<F>(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    block_plan: Option<&BlockRcPlan>,
+    dst: &Place,
+    call_span: &Span,
+    out: &mut String,
+    indent: &str,
+    emit_store: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut FnEmitCtx<'_, '_>, &str, &Ty, &mut String, &str) -> Result<(), String>,
+{
+    if let Some(ops) = block_plan.map(|p| &p.before_term) {
+        for op in ops {
+            if matches!(op, RcOp::DropPlace(_)) {
+                ctx.emit_rc_op(op, call_span, out, indent)?;
+            }
+        }
+    }
+    let (dst_expr, dst_ty) = ctx.lower_place_expr_normal_mut(dst, call_span, out, indent)?;
+    let saved_olds = if let Some(ops) = block_plan.map(|p| &p.before_term) {
+        collect_drop_old_ops(ctx, ops, dst, &dst_expr, call_span, out, indent)?
+    } else {
+        Vec::new()
+    };
+    emit_store(ctx, &dst_expr, &dst_ty, out, indent)?;
+    emit_drop_saved_olds(ctx, &saved_olds, out, indent);
+    Ok(())
+}
+
 fn emit_terminator(
     ctx: &mut FnEmitCtx<'_, '_>,
     term: &Terminator,
@@ -4109,15 +4194,17 @@ fn emit_terminator(
             unwind_fail_bb,
             span: call_span,
         } => {
-            // 1. Run non-DropOld ops from before_term.
+            let has_proj = !dst.projections.is_empty();
+
+            // 1. Run non-DropOld ops from before_term (deferring DropPlace for projected dst
+            //    until the overwrite/Ok path so CoW detach and fallible failure paths stay sound).
             if let Some(ops) = block_plan.map(|p| &p.before_term) {
                 for op in ops {
                     match op {
                         RcOp::DropOld(_) | RcOp::DropOldPlace(_) => {}
+                        RcOp::DropPlace(_) if has_proj => {}
                         RcOp::Drop(l)
-                            if unwind_fail_bb.is_some()
-                                && dst.projections.is_empty()
-                                && *l == dst.local =>
+                            if unwind_fail_bb.is_some() && !has_proj && *l == dst.local =>
                         {
                             ctx.emit_rc_op(op, call_span, out, "    ")?;
                             let l_ty = ctx.local_ty_cur(*l)?;
@@ -4131,44 +4218,31 @@ fn emit_terminator(
                 }
             }
 
-            // 2. Evaluate dst place (normal/Ok side) and save DropOld / DropOldPlace before the call.
-            let (dst_expr, dst_ty) =
-                ctx.lower_place_expr_normal_mut(dst, call_span, out, "    ")?;
-            let mut saved_olds: Vec<(String, Ty)> = Vec::new();
-            if let Some(ops) = block_plan.map(|p| &p.before_term) {
-                for op in ops {
-                    match op {
-                        RcOp::DropOld(old_local) => {
-                            let old_ty = ctx.local_ty_cur(*old_local)?;
-                            if ctx.types.drop_fn_name(&old_ty).is_some() {
-                                let c_ty = c_ty_str(ctx.types, &old_ty)?;
-                                let old_var = ctx.next_tmp("old");
-                                let lv = ctx.local_lvalue_cur(*old_local);
-                                let _ = writeln!(out, "    {c_ty} {old_var} = {lv};");
-                                saved_olds.push((old_var, old_ty));
-                            }
-                        }
-                        RcOp::DropOldPlace(old_place) => {
-                            let old_expr = if old_place == dst
-                                && !ctx.cur_error_side.contains(&old_place.local)
-                            {
-                                dst_expr.clone()
-                            } else {
-                                ctx.lower_place_expr_cur(old_place, call_span, out, "    ")?
-                                    .0
-                            };
-                            let old_ty = ctx.resolve_place_ty_cur(old_place)?;
-                            if ctx.types.drop_fn_name(&old_ty).is_some() {
-                                let c_ty = c_ty_str(ctx.types, &old_ty)?;
-                                let old_var = ctx.next_tmp("old");
-                                let _ = writeln!(out, "    {c_ty} {old_var} = {old_expr};");
-                                saved_olds.push((old_var, old_ty));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            // 2. For unprojected dst, resolve dst place and save DropOld before the call;
+            //    for projected dst, defer lower_place_expr_normal_mut(dst) until after the call.
+            let (dst_expr, dst_ty, saved_olds, call_dst_expr) = if has_proj {
+                let dst_base_ty = ctx.local_ty(dst.local)?.clone();
+                let dst_ty = ctx.step_place_ty(dst_base_ty, &dst.projections)?;
+                let call_dst = if matches!(callee, MirCallee::Builtin { .. }) {
+                    let c_ty = c_ty_str(ctx.types, &dst_ty)?;
+                    let zero = zero_init_for_ty(ctx.program, ctx.types, &dst_ty)?;
+                    let tmp = ctx.next_tmp("call_dst");
+                    let _ = writeln!(out, "    {c_ty} {tmp} = {zero};");
+                    tmp
+                } else {
+                    String::new()
+                };
+                (String::new(), dst_ty, Vec::new(), call_dst)
+            } else {
+                let (dst_expr, dst_ty) =
+                    ctx.lower_place_expr_normal_mut(dst, call_span, out, "    ")?;
+                let saved_olds = if let Some(ops) = block_plan.map(|p| &p.before_term) {
+                    collect_drop_old_ops(ctx, ops, dst, &dst_expr, call_span, out, "    ")?
+                } else {
+                    Vec::new()
+                };
+                (dst_expr.clone(), dst_ty, saved_olds, dst_expr)
+            };
 
             // 3. Prepare call invocation (Fn, Indirect, Builtin, or CapOp).
             let prepared: Option<PreparedCall> = match callee {
@@ -4263,7 +4337,14 @@ fn emit_terminator(
                     })
                 }
                 MirCallee::Builtin { target, method } => crate::builtins::lower_builtin_call(
-                    ctx, target, method, args, &dst_expr, &dst_ty, call_span, out,
+                    ctx,
+                    target,
+                    method,
+                    args,
+                    &call_dst_expr,
+                    &dst_ty,
+                    call_span,
+                    out,
                 )?,
                 MirCallee::CapOp { cap_name, op_name } => {
                     return Err(format!(
@@ -4273,7 +4354,7 @@ fn emit_terminator(
             };
 
             let mut next_err_side = ctx.cur_error_side.clone();
-            if dst.projections.is_empty() {
+            if !has_proj {
                 next_err_side.remove(&dst.local);
             }
 
@@ -4285,40 +4366,66 @@ fn emit_terminator(
                 if call.is_fallible {
                     if let Some(fb) = unwind_fail_bb {
                         let _ = writeln!(out, "    if ({call_res}.is_ok) {{");
-                        if is_result_ty(&dst_ty) {
-                            store_result_with_coercion(
+                        if has_proj {
+                            let call_ret_ty = call.ret_ty.clone();
+                            let call_err_ty = call.err_ty.clone();
+                            store_projected_call_result(
                                 ctx,
-                                &call_res,
-                                &call.ret_ty,
-                                &call.err_ty,
-                                &dst_expr,
-                                &dst_ty,
+                                block_plan,
+                                dst,
+                                call_span,
                                 out,
                                 "        ",
+                                |ctx, p_dst_expr, p_dst_ty, out, indent| {
+                                    if is_result_ty(p_dst_ty) {
+                                        store_result_with_coercion(
+                                            ctx,
+                                            &call_res,
+                                            &call_ret_ty,
+                                            &call_err_ty,
+                                            p_dst_expr,
+                                            p_dst_ty,
+                                            out,
+                                            indent,
+                                        )
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "{indent}{p_dst_expr} = {call_res}.u.ok;"
+                                        );
+                                        Ok(())
+                                    }
+                                },
                             )?;
                         } else {
-                            let _ = writeln!(out, "        {dst_expr} = {call_res}.u.ok;");
-                        }
-                        for (old_var, old_ty) in &saved_olds {
-                            if let Some(drop_fn) = ctx.types.drop_fn_name(old_ty) {
-                                let _ = writeln!(out, "        {drop_fn}({old_var});");
+                            if is_result_ty(&dst_ty) {
+                                store_result_with_coercion(
+                                    ctx,
+                                    &call_res,
+                                    &call.ret_ty,
+                                    &call.err_ty,
+                                    &dst_expr,
+                                    &dst_ty,
+                                    out,
+                                    "        ",
+                                )?;
+                            } else {
+                                let _ = writeln!(out, "        {dst_expr} = {call_res}.u.ok;");
                             }
+                            emit_drop_saved_olds(ctx, &saved_olds, out, "        ");
                         }
                         ctx.emit_edge_drops(block_plan, *next_bb, &next_err_side, out, "        ")?;
                         let _ = writeln!(out, "        goto bb{};", next_bb.0);
                         let _ = writeln!(out, "    }} else {{");
-                        if dst.projections.is_empty() && ctx.types.drop_fn_name(&dst_ty).is_some() {
-                            let dst_c = c_ty_str(ctx.types, &dst_ty)?;
-                            let dst_zero = zero_init_for_ty(ctx.program, ctx.types, &dst_ty)?;
-                            let _ = writeln!(out, "        {dst_expr} = ({dst_c}){dst_zero};");
-                        }
-                        for (old_var, old_ty) in &saved_olds {
-                            if let Some(drop_fn) = ctx.types.drop_fn_name(old_ty) {
-                                let _ = writeln!(out, "        {drop_fn}({old_var});");
-                            }
-                        }
                         let mut fail_err_side = ctx.cur_error_side.clone();
-                        if dst.projections.is_empty() {
+                        let mut consumed_err = false;
+                        if !has_proj {
+                            if ctx.types.drop_fn_name(&dst_ty).is_some() {
+                                let dst_c = c_ty_str(ctx.types, &dst_ty)?;
+                                let dst_zero = zero_init_for_ty(ctx.program, ctx.types, &dst_ty)?;
+                                let _ = writeln!(out, "        {dst_expr} = ({dst_c}){dst_zero};");
+                            }
+                            emit_drop_saved_olds(ctx, &saved_olds, out, "        ");
                             if let Some(dual_err_ty) = ctx
                                 .type_info
                                 .call_dual_err_tys
@@ -4334,6 +4441,7 @@ fn emit_terminator(
                                 let _ =
                                     writeln!(out, "        l_{}_err = {coerced_err};", dst.local.0);
                                 fail_err_side.insert(dst.local);
+                                consumed_err = true;
                             } else if is_result_ty(&dst_ty) {
                                 store_result_with_coercion(
                                     ctx,
@@ -4346,6 +4454,12 @@ fn emit_terminator(
                                     "        ",
                                 )?;
                                 fail_err_side.remove(&dst.local);
+                                consumed_err = true;
+                            }
+                        }
+                        if !consumed_err {
+                            if let Some(drop_fn) = ctx.types.drop_fn_name(&call.ret_ty) {
+                                let _ = writeln!(out, "        {drop_fn}({call_res});");
                             }
                         }
                         ctx.emit_edge_drops(block_plan, *fb, &fail_err_side, out, "        ")?;
@@ -4353,16 +4467,41 @@ fn emit_terminator(
                         let _ = writeln!(out, "    }}");
                         return Ok(());
                     } else if is_result_ty(&dst_ty) {
-                        store_result_with_coercion(
-                            ctx,
-                            &call_res,
-                            &call.ret_ty,
-                            &call.err_ty,
-                            &dst_expr,
-                            &dst_ty,
-                            out,
-                            "    ",
-                        )?;
+                        if has_proj {
+                            let call_ret_ty = call.ret_ty.clone();
+                            let call_err_ty = call.err_ty.clone();
+                            store_projected_call_result(
+                                ctx,
+                                block_plan,
+                                dst,
+                                call_span,
+                                out,
+                                "    ",
+                                |ctx, p_dst_expr, p_dst_ty, out, indent| {
+                                    store_result_with_coercion(
+                                        ctx,
+                                        &call_res,
+                                        &call_ret_ty,
+                                        &call_err_ty,
+                                        p_dst_expr,
+                                        p_dst_ty,
+                                        out,
+                                        indent,
+                                    )
+                                },
+                            )?;
+                        } else {
+                            store_result_with_coercion(
+                                ctx,
+                                &call_res,
+                                &call.ret_ty,
+                                &call.err_ty,
+                                &dst_expr,
+                                &dst_ty,
+                                out,
+                                "    ",
+                            )?;
+                        }
                     } else if ctx.func.is_fallible {
                         let fn_ret_ty = ctx.type_info.fn_c_ret_ty(ctx.func);
                         let fn_ret_c = c_ty_str(ctx.types, &fn_ret_ty)?;
@@ -4373,10 +4512,8 @@ fn emit_terminator(
                             _ => Ty::Prim(PrimTy::Unit),
                         };
                         let _ = writeln!(out, "    if (!{call_res}.is_ok) {{");
-                        for (old_var, old_ty) in &saved_olds {
-                            if let Some(drop_fn) = ctx.types.drop_fn_name(old_ty) {
-                                let _ = writeln!(out, "        {drop_fn}({old_var});");
-                            }
+                        if !has_proj {
+                            emit_drop_saved_olds(ctx, &saved_olds, out, "        ");
                         }
                         if let Some(prop_drops) = block_plan.map(|p| &p.auto_propagate_drops) {
                             for &local in prop_drops {
@@ -4400,7 +4537,23 @@ fn emit_terminator(
                         emit_rc_slice_buf_drops(ctx, out, "        ")?;
                         let _ = writeln!(out, "        return {prop_res};");
                         let _ = writeln!(out, "    }}");
-                        let _ = writeln!(out, "    {dst_expr} = {call_res}.u.ok;");
+                        if has_proj {
+                            store_projected_call_result(
+                                ctx,
+                                block_plan,
+                                dst,
+                                call_span,
+                                out,
+                                "    ",
+                                |_, p_dst_expr, _, out, indent| {
+                                    let _ =
+                                        writeln!(out, "{indent}{p_dst_expr} = {call_res}.u.ok;");
+                                    Ok(())
+                                },
+                            )?;
+                        } else {
+                            let _ = writeln!(out, "    {dst_expr} = {call_res}.u.ok;");
+                        }
                     } else {
                         let _ = writeln!(out, "    if (!{call_res}.is_ok) {{");
                         if let Some(drop_fn) = ctx.types.drop_fn_name(&call.ret_ty) {
@@ -4413,18 +4566,58 @@ fn emit_terminator(
                             "        faro_trap(\"fail\", \"unhandled fallible call\", {file_lit}, {offset}u);"
                         );
                         let _ = writeln!(out, "    }}");
-                        let _ = writeln!(out, "    {dst_expr} = {call_res}.u.ok;");
+                        if has_proj {
+                            store_projected_call_result(
+                                ctx,
+                                block_plan,
+                                dst,
+                                call_span,
+                                out,
+                                "    ",
+                                |_, p_dst_expr, _, out, indent| {
+                                    let _ =
+                                        writeln!(out, "{indent}{p_dst_expr} = {call_res}.u.ok;");
+                                    Ok(())
+                                },
+                            )?;
+                        } else {
+                            let _ = writeln!(out, "    {dst_expr} = {call_res}.u.ok;");
+                        }
                     }
+                } else if has_proj {
+                    store_projected_call_result(
+                        ctx,
+                        block_plan,
+                        dst,
+                        call_span,
+                        out,
+                        "    ",
+                        |_, p_dst_expr, _, out, indent| {
+                            let _ = writeln!(out, "{indent}{p_dst_expr} = {call_res};");
+                            Ok(())
+                        },
+                    )?;
                 } else {
                     let _ = writeln!(out, "    {dst_expr} = {call_res};");
                 }
+            } else if has_proj {
+                store_projected_call_result(
+                    ctx,
+                    block_plan,
+                    dst,
+                    call_span,
+                    out,
+                    "    ",
+                    |_, p_dst_expr, _, out, indent| {
+                        let _ = writeln!(out, "{indent}{p_dst_expr} = {call_dst_expr};");
+                        Ok(())
+                    },
+                )?;
             }
 
-            // 4. Drop any saved _old values after storing the call result.
-            for (old_var, old_ty) in saved_olds {
-                if let Some(drop_fn) = ctx.types.drop_fn_name(&old_ty) {
-                    let _ = writeln!(out, "    {drop_fn}({old_var});");
-                }
+            // 4. Drop any saved _old values after storing the call result (unprojected dst).
+            if !has_proj {
+                emit_drop_saved_olds(ctx, &saved_olds, out, "    ");
             }
 
             // 5. Edge drops & jump to next_bb.
