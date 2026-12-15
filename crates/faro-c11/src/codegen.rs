@@ -205,6 +205,14 @@ fn static_global_c_name(name: &str) -> String {
     format!("faro_static_{}", mangle_ident(name))
 }
 
+fn const_inited_c_name(name: &str) -> String {
+    format!("faro_const_inited_{}", mangle_ident(name))
+}
+
+fn const_getter_c_name(name: &str) -> String {
+    format!("faro_get_const_{}", mangle_ident(name))
+}
+
 fn emit_globals_decls(
     program: &MirProgram,
     types: &CTypeRegistry,
@@ -221,7 +229,9 @@ fn emit_globals_decls(
             .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
         let c_ty = c_ty_str(types, &init_fn.ret_ty)?;
         let gname = const_global_c_name(name);
+        let inited = const_inited_c_name(name);
         let _ = writeln!(out, "FARO_MAYBE_UNUSED static {c_ty} {gname};");
+        let _ = writeln!(out, "FARO_MAYBE_UNUSED static bool {inited} = false;");
     }
 
     for st in &program.statics {
@@ -234,11 +244,6 @@ fn emit_globals_decls(
         out.push('\n');
     }
 
-    // Forward-declare global init functions before faro_init_globals? We emit faro_init_globals
-    // after function forward declarations in emit_fn_forward_decls? Wait: emit_globals_decls is
-    // called before emit_fn_forward_decls, so let's emit faro_init_globals / faro_drop_globals
-    // right after emit_fn_forward_decls, or declare them here. Let's emit storage here and
-    // init/drop bodies after forward decls!
     let _ = fn_names;
     Ok(())
 }
@@ -256,14 +261,35 @@ fn emit_fn_forward_decls(
     }
     out.push('\n');
 
-    // faro_init_globals
-    out.push_str("FARO_MAYBE_UNUSED static void faro_init_globals(void) {\n");
+    // Lazy init-once const getters (so inter-const dependencies initialize in demand order)
     for (name, &init_fn_id) in &program.consts {
+        let init_fn = program
+            .get_fn(init_fn_id)
+            .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
+        let c_ty = c_ty_str(types, &init_fn.ret_ty)?;
         let c_fn = fn_names
             .get(&init_fn_id)
             .ok_or_else(|| format!("missing mangled name for {init_fn_id}"))?;
         let gname = const_global_c_name(name);
-        let _ = writeln!(out, "    {gname} = {c_fn}();");
+        let inited = const_inited_c_name(name);
+        let getter = const_getter_c_name(name);
+        let _ = writeln!(
+            out,
+            "FARO_MAYBE_UNUSED static {c_ty} {getter}(void) {{\n\
+             \x20   if (!{inited}) {{\n\
+             \x20       {gname} = {c_fn}();\n\
+             \x20       {inited} = true;\n\
+             \x20   }}\n\
+             \x20   return {gname};\n\
+             }}\n"
+        );
+    }
+
+    // faro_init_globals
+    out.push_str("FARO_MAYBE_UNUSED static void faro_init_globals(void) {\n");
+    for name in program.consts.keys() {
+        let getter = const_getter_c_name(name);
+        let _ = writeln!(out, "    (void){getter}();");
     }
     for st in &program.statics {
         let c_fn = fn_names
@@ -274,20 +300,8 @@ fn emit_fn_forward_decls(
     }
     out.push_str("}\n\n");
 
-    // faro_drop_globals
+    // faro_drop_globals: drop statics in reverse order, then initialized consts in reverse order.
     out.push_str("FARO_MAYBE_UNUSED static void faro_drop_globals(void) {\n");
-    for (name, &init_fn_id) in program.consts.iter().rev() {
-        let init_fn = program
-            .get_fn(init_fn_id)
-            .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
-        if let Some(drop_fn) = types.drop_fn_name(&init_fn.ret_ty) {
-            let gname = const_global_c_name(name);
-            let zero = zero_init_for_ty(program, types, &init_fn.ret_ty)?;
-            let c_ty = c_ty_str(types, &init_fn.ret_ty)?;
-            let _ = writeln!(out, "    {drop_fn}({gname});");
-            let _ = writeln!(out, "    {gname} = ({c_ty}){zero};");
-        }
-    }
     for st in program.statics.iter().rev() {
         if let Some(drop_fn) = types.drop_fn_name(&st.ty) {
             let gname = static_global_c_name(&st.name);
@@ -295,6 +309,27 @@ fn emit_fn_forward_decls(
             let c_ty = c_ty_str(types, &st.ty)?;
             let _ = writeln!(out, "    {drop_fn}({gname});");
             let _ = writeln!(out, "    {gname} = ({c_ty}){zero};");
+        }
+    }
+    for (name, &init_fn_id) in program.consts.iter().rev() {
+        let init_fn = program
+            .get_fn(init_fn_id)
+            .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
+        let inited = const_inited_c_name(name);
+        if let Some(drop_fn) = types.drop_fn_name(&init_fn.ret_ty) {
+            let gname = const_global_c_name(name);
+            let zero = zero_init_for_ty(program, types, &init_fn.ret_ty)?;
+            let c_ty = c_ty_str(types, &init_fn.ret_ty)?;
+            let _ = writeln!(
+                out,
+                "    if ({inited}) {{\n\
+                 \x20       {drop_fn}({gname});\n\
+                 \x20       {gname} = ({c_ty}){zero};\n\
+                 \x20       {inited} = false;\n\
+                 \x20   }}"
+            );
+        } else {
+            let _ = writeln!(out, "    {inited} = false;");
         }
     }
     out.push_str("}\n\n");
@@ -331,7 +366,7 @@ struct HelperEmitter<'a> {
     types: &'a CTypeRegistry,
     decls: String,
     emitted_str_cmp: bool,
-    emitted_shifts: BTreeSet<(bool, String)>,
+    emitted_shifts: BTreeSet<(bool, String, String)>,
     emitted_eqs: BTreeSet<String>,
 }
 
@@ -367,61 +402,83 @@ impl<'a> HelperEmitter<'a> {
         "faro_str_cmp"
     }
 
-    fn ensure_shift_helper(&mut self, is_shl: bool, prim: PrimTy) -> Result<String, String> {
-        let (suffix, c_ty, u_ty, bits, is_signed) = match prim {
-            PrimTy::I8 => ("i8", "int8_t", "uint8_t", 8u32, true),
-            PrimTy::I16 => ("i16", "int16_t", "uint16_t", 16u32, true),
-            PrimTy::I32 => ("i32", "int32_t", "uint32_t", 32u32, true),
-            PrimTy::I64 => ("i64", "int64_t", "uint64_t", 64u32, true),
-            PrimTy::Isize => ("isize", "intptr_t", "uintptr_t", 0u32, true),
-            PrimTy::U8 => ("u8", "uint8_t", "uint8_t", 8u32, false),
-            PrimTy::U16 => ("u16", "uint16_t", "uint16_t", 16u32, false),
-            PrimTy::U32 => ("u32", "uint32_t", "uint32_t", 32u32, false),
-            PrimTy::U64 => ("u64", "uint64_t", "uint64_t", 64u32, false),
-            PrimTy::Usize => ("usize", "size_t", "size_t", 0u32, false),
-            other => {
-                return Err(format!(
+    fn ensure_shift_helper(
+        &mut self,
+        is_shl: bool,
+        lhs_prim: PrimTy,
+        rhs_prim: PrimTy,
+    ) -> Result<String, String> {
+        let int_spec = |prim: PrimTy| -> Result<
+            (&'static str, &'static str, &'static str, u32, bool),
+            String,
+        > {
+            match prim {
+                PrimTy::I8 => Ok(("i8", "int8_t", "uint8_t", 8u32, true)),
+                PrimTy::I16 => Ok(("i16", "int16_t", "uint16_t", 16u32, true)),
+                PrimTy::I32 => Ok(("i32", "int32_t", "uint32_t", 32u32, true)),
+                PrimTy::I64 => Ok(("i64", "int64_t", "uint64_t", 64u32, true)),
+                PrimTy::Isize => Ok(("isize", "intptr_t", "uintptr_t", 0u32, true)),
+                PrimTy::U8 => Ok(("u8", "uint8_t", "uint8_t", 8u32, false)),
+                PrimTy::U16 => Ok(("u16", "uint16_t", "uint16_t", 16u32, false)),
+                PrimTy::U32 => Ok(("u32", "uint32_t", "uint32_t", 32u32, false)),
+                PrimTy::U64 => Ok(("u64", "uint64_t", "uint64_t", 64u32, false)),
+                PrimTy::Usize => Ok(("usize", "size_t", "size_t", 0u32, false)),
+                other => Err(format!(
                     "shift unsupported on type {}",
                     Ty::Prim(other).display()
-                ));
+                )),
             }
         };
+        let (lhs_suffix, lhs_c_ty, lhs_u_ty, lhs_bits, lhs_signed) = int_spec(lhs_prim)?;
+        let (rhs_suffix, rhs_c_ty, _, _, rhs_signed) = int_spec(rhs_prim)?;
         let op_name = if is_shl { "shl" } else { "shr" };
-        let fn_name = format!("faro_{op_name}_{suffix}");
-        if self.emitted_shifts.insert((is_shl, suffix.to_string())) {
-            let bits_expr = if bits == 0 {
-                format!("(uint32_t)(sizeof({c_ty}) * 8u)")
+        let fn_name = format!("faro_{op_name}_{lhs_suffix}_{rhs_suffix}");
+        if self
+            .emitted_shifts
+            .insert((is_shl, lhs_suffix.to_string(), rhs_suffix.to_string()))
+        {
+            let bits_expr = if lhs_bits == 0 {
+                format!("(uint64_t)(sizeof({lhs_c_ty}) * 8u)")
             } else {
-                format!("{bits}u")
+                format!("UINT64_C({lhs_bits})")
             };
-            let body = if is_shl {
+            let range_check = if rhs_signed {
+                format!("if (shift < 0 || (uint64_t)shift >= {bits_expr})")
+            } else {
+                format!("if ((uint64_t)shift >= {bits_expr})")
+            };
+            let trap_msg = if is_shl {
+                "\"shift left overflow\""
+            } else {
+                "\"shift right overflow\""
+            };
+            let shift_op = if is_shl {
                 format!(
-                    "    if (shift >= {bits_expr}) {{\n\
-                     \x20       faro_trap(\"shift_overflow\", \"shift left overflow\", file, offset);\n\
-                     \x20   }}\n\
-                     \x20   return ({c_ty})(({u_ty})a << shift);\n"
+                    "    unsigned int s = (unsigned int)shift;\n\
+                     \x20   return ({lhs_c_ty})(((uint64_t)({lhs_u_ty})a) << s);\n"
                 )
-            } else if is_signed {
+            } else if lhs_signed {
                 format!(
-                    "    if (shift >= {bits_expr}) {{\n\
-                     \x20       faro_trap(\"shift_overflow\", \"shift right overflow\", file, offset);\n\
-                     \x20   }}\n\
+                    "    unsigned int s = (unsigned int)shift;\n\
                      \x20   if (a >= 0) {{\n\
-                     \x20       return ({c_ty})(({u_ty})a >> shift);\n\
+                     \x20       return ({lhs_c_ty})(((uint64_t)({lhs_u_ty})a) >> s);\n\
                      \x20   }}\n\
-                     \x20   return ({c_ty})(~((~({u_ty})a) >> shift));\n"
+                     \x20   {lhs_u_ty} inv = ({lhs_u_ty})(~((uint64_t)({lhs_u_ty})a));\n\
+                     \x20   return ({lhs_c_ty})(~(((uint64_t)inv) >> s));\n"
                 )
             } else {
                 format!(
-                    "    if (shift >= {bits_expr}) {{\n\
-                     \x20       faro_trap(\"shift_overflow\", \"shift right overflow\", file, offset);\n\
-                     \x20   }}\n\
-                     \x20   return ({c_ty})(a >> shift);\n"
+                    "    unsigned int s = (unsigned int)shift;\n\
+                     \x20   return ({lhs_c_ty})(((uint64_t)({lhs_u_ty})a) >> s);\n"
                 )
             };
             let _ = writeln!(
                 self.decls,
-                "FARO_MAYBE_UNUSED static inline {c_ty} {fn_name}({c_ty} a, uint32_t shift, const char *file, uint32_t offset) {{\n{body}}}\n"
+                "FARO_MAYBE_UNUSED static inline {lhs_c_ty} {fn_name}({lhs_c_ty} a, {rhs_c_ty} shift, const char *file, uint32_t offset) {{\n\
+                 \x20   {range_check} {{\n\
+                 \x20       faro_trap(\"shift_overflow\", {trap_msg}, file, offset);\n\
+                 \x20   }}\n\
+                 {shift_op}}}\n"
             );
         }
         Ok(fn_name)
@@ -862,7 +919,16 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                                 out,
                                 "{indent}faro_slice_bounds_check({idx_var}, {len}u, {file_lit}, {offset}u);"
                             );
-                            expr = format!("({expr}.data[{idx_var}])");
+                            if *len == 0 {
+                                let elem_c = c_ty_str(self.types, elem)?;
+                                let elem_zero = zero_init_for_ty(self.program, self.types, elem)?;
+                                let oob_tmp = self.next_tmp("oob_elem");
+                                let _ = writeln!(out, "{indent}{elem_c} {oob_tmp} = {elem_zero};");
+                                let _ = writeln!(out, "{indent}(void){oob_tmp};");
+                                expr = oob_tmp;
+                            } else {
+                                expr = format!("({expr}.data[{idx_var}])");
+                            }
                             ty = (**elem).clone();
                         }
                         Ty::Named { name, args } if name == "Vec" => {
@@ -1155,6 +1221,7 @@ fn compute_narrowing(func: &MirFn) -> BTreeMap<BlockId, BTreeMap<String, NarrowF
             match stmt {
                 MirStmt::Assign(dst, Rvalue::MatchTest { scrutinee, test }) => {
                     invalidate_narrowing_for_place(&mut facts, dst);
+                    invalidate_last_match_tests(&mut last_match_tests, dst.local);
                     if dst.projections.is_empty() {
                         if let Operand::Copy(sp) | Operand::Move(sp) = scrutinee {
                             last_match_tests.insert(dst.local, (sp.to_string(), test.clone()));
@@ -1163,9 +1230,7 @@ fn compute_narrowing(func: &MirFn) -> BTreeMap<BlockId, BTreeMap<String, NarrowF
                 }
                 MirStmt::Assign(dst, _) => {
                     invalidate_narrowing_for_place(&mut facts, dst);
-                    if dst.projections.is_empty() {
-                        last_match_tests.remove(&dst.local);
-                    }
+                    invalidate_last_match_tests(&mut last_match_tests, dst.local);
                 }
                 _ => {}
             }
@@ -1256,12 +1321,23 @@ fn compute_narrowing(func: &MirFn) -> BTreeMap<BlockId, BTreeMap<String, NarrowF
         .collect()
 }
 
+fn place_key_matches_local(key: &str, local: LocalId) -> bool {
+    let prefix_dot = format!("{local}.");
+    let prefix_brack = format!("{local}[");
+    let exact = local.to_string();
+    key == exact || key.starts_with(&prefix_dot) || key.starts_with(&prefix_brack)
+}
+
 fn invalidate_narrowing_for_place(facts: &mut BTreeMap<String, NarrowFact>, place: &Place) {
-    let prefix_dot = format!("{}.", place.local);
-    let prefix_brack = format!("{}[", place.local);
-    let exact = place.local.to_string();
-    facts
-        .retain(|k, _| k != &exact && !k.starts_with(&prefix_dot) && !k.starts_with(&prefix_brack));
+    facts.retain(|k, _| !place_key_matches_local(k, place.local));
+}
+
+fn invalidate_last_match_tests(
+    last_match_tests: &mut BTreeMap<LocalId, (String, MatchTestKind)>,
+    local: LocalId,
+) {
+    last_match_tests.remove(&local);
+    last_match_tests.retain(|_, (scrut_key, _)| !place_key_matches_local(scrut_key, local));
 }
 
 fn emit_stmt(
@@ -1466,10 +1542,11 @@ fn lower_rvalue_expr(
         }
         Rvalue::Binary(op, lhs, rhs) => {
             let lhs_ty = normalize_ty(&ctx.resolve_operand_ty(lhs)?);
+            let rhs_ty = normalize_ty(&ctx.resolve_operand_ty(rhs)?);
             let lhs_expr = ctx.lower_operand_expr(lhs, span, out, "    ")?;
             let rhs_expr = ctx.lower_operand_expr(rhs, span, out, "    ")?;
             lower_binary_expr(
-                ctx, *op, dst_ty, &lhs_ty, &lhs_expr, &rhs_expr, &file_lit, offset,
+                ctx, *op, dst_ty, &lhs_ty, &rhs_ty, &lhs_expr, &rhs_expr, &file_lit, offset,
             )
         }
         Rvalue::Tuple(ops) => {
@@ -1619,11 +1696,11 @@ fn lower_rvalue_expr(
                 .ok_or_else(|| format!("missing const init fn {init_fn_id}"))?
                 .ret_ty
                 .clone();
-            let gname = const_global_c_name(name);
+            let getter = const_getter_c_name(name);
             if let Some(dup_fn) = ctx.types.dup_fn_name(&const_ty) {
-                Ok(format!("{dup_fn}({gname})"))
+                Ok(format!("{dup_fn}({getter}())"))
             } else {
-                Ok(gname)
+                Ok(format!("{getter}()"))
             }
         }
         Rvalue::Len(op) => {
@@ -1691,12 +1768,18 @@ fn lower_rvalue_expr(
                     }
                     Ok(format!("({base_expr}.f{index})"))
                 }
-                Ty::Array(_, len) => {
+                Ty::Array(elem, len) => {
                     let _ = writeln!(
                         out,
                         "    faro_slice_bounds_check({index}u, {len}u, {file_lit}, {offset}u);"
                     );
-                    Ok(format!("({base_expr}.data[{index}u])"))
+                    if *len == 0 {
+                        let elem_c = c_ty_str(ctx.types, elem)?;
+                        let elem_zero = zero_init_for_ty(ctx.program, ctx.types, elem)?;
+                        Ok(format!("(({elem_c}){elem_zero})"))
+                    } else {
+                        Ok(format!("({base_expr}.data[{index}u])"))
+                    }
                 }
                 Ty::Range(_) => match *index {
                     0 => Ok(format!("({base_expr}.start)")),
@@ -1840,6 +1923,7 @@ fn lower_binary_expr(
     op: BinaryOp,
     dst_ty: &Ty,
     lhs_ty: &Ty,
+    rhs_ty: &Ty,
     lhs: &str,
     rhs: &str,
     file_lit: &str,
@@ -1891,15 +1975,19 @@ fn lower_binary_expr(
             ))
         }
         BinaryOp::Shl | BinaryOp::Shr => {
-            let Ty::Prim(prim) = lhs_ty else {
+            let Ty::Prim(lhs_prim) = lhs_ty else {
                 return Err(format!("shift unsupported on `{}`", lhs_ty.display()));
             };
-            let helper = ctx
-                .helpers
-                .ensure_shift_helper(op == BinaryOp::Shl, *prim)?;
-            Ok(format!(
-                "{helper}({lhs}, (uint32_t)({rhs}), {file_lit}, {offset}u)"
-            ))
+            let Ty::Prim(rhs_prim) = rhs_ty else {
+                return Err(format!(
+                    "shift amount unsupported on `{}`",
+                    rhs_ty.display()
+                ));
+            };
+            let helper =
+                ctx.helpers
+                    .ensure_shift_helper(op == BinaryOp::Shl, *lhs_prim, *rhs_prim)?;
+            Ok(format!("{helper}({lhs}, {rhs}, {file_lit}, {offset}u)"))
         }
         BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::BitAnd => {
             let c_op = match op {
@@ -2404,6 +2492,7 @@ fn c_string_literal(s: &str) -> String {
         match byte {
             b'\\' => out.push_str("\\\\"),
             b'"' => out.push_str("\\\""),
+            b'?' => out.push_str("\\?"),
             b'\n' => out.push_str("\\n"),
             b'\r' => out.push_str("\\r"),
             b'\t' => out.push_str("\\t"),
@@ -2432,5 +2521,6 @@ mod tests {
             "INT32_MIN"
         );
         assert_eq!(c_string_literal("a\0b\"c\n"), "\"a\\000b\\\"c\\n\"");
+        assert_eq!(c_string_literal("a??/b"), "\"a\\?\\?/b\"");
     }
 }

@@ -5,7 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use faro_c11::{compile_c11_exe, emit_c11, write_runtime_files, CcConfig, CodegenOptions};
 use faro_check::{check_workspace_detailed, SourceFile};
-use faro_mir::{lower_workspace, Interpreter, MirProgram, RuntimeConfig};
+use faro_diag::Span;
+use faro_mir::{
+    lower_workspace, Interpreter, MatchTestKind, MirArg, MirCallee, MirConst, MirFn, MirParam,
+    MirProgram, MirStmt, Operand, Place, RuntimeConfig, Rvalue, Terminator,
+};
+use faro_syntax::ast::{BinaryOp, ParamMode};
+use faro_types::ty::{PrimTy, Ty};
 
 static DIFF_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -571,4 +577,592 @@ pub fn may_fail() -> i64 ! E {
     );
     let err = emit_c11(&fallible_mir, &CodegenOptions::default()).unwrap_err();
     assert!(err.contains("fallible"), "unexpected err: {err}");
+}
+
+fn assert_trap_parity(label: &str, faro_src: &str) {
+    let mir = lower_faro_src(label, faro_src);
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert_eq!(report.passed, 0, "expected trap in faro-mir for {label}");
+    assert_eq!(
+        report.failed, 1,
+        "expected 1 failure in faro-mir for {label}"
+    );
+
+    let (c_src, out) = compile_and_run_c11(
+        label,
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(101),
+        "expected trap exit code 101 for {label}, got {:?}\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+}
+
+#[test]
+fn diff_min_ints_shifts_dependent_consts_trigraphs_and_call_drop_old() {
+    // 1. 64-bit shifts, signed i8/i16/i64 arithmetic right shifts, INT64_MIN/INT8_MIN,
+    // dependent consts (A depends on B where A < B alphabetically!), trigraphs & UTF-8,
+    // and Call DropOld (`x = borrow_id(x)`).
+    let src = r#"
+const A: i64 = B + 1
+const B: i64 = 41
+
+pub fn borrow_id(s: String) -> String uses [Alloc] {
+    return s
+}
+
+@test
+pub fn test_consts_and_strings() uses [Alloc] {
+    assert(A == 42)
+    assert(B == 41)
+
+    let trigraph: String = "a??/b??=c"
+    assert(trigraph == "a??/b??=c")
+    let utf8: String = "你好"
+    assert(utf8 == "你好")
+
+    let mut x: String = "hello"
+    x = borrow_id(x)
+    assert(x == "hello")
+}
+
+@test
+fn test_min_ints_and_shifts() {
+    let min64: i64 = -9223372036854775807 - 1
+    let min8: i8 = -127 - 1
+    assert(min64 < 0)
+    assert(min8 == -127 - 1)
+
+    let neg4_i8: i8 = -4
+    let shift1_i8: i8 = 1
+    assert((neg4_i8 >> shift1_i8) == -2)
+
+    let neg16_i16: i16 = -16
+    let shift2_i16: i16 = 2
+    assert((neg16_i16 >> shift2_i16) == -4)
+
+    let neg64: i64 = -1024
+    let shift5_i64: i64 = 5
+    assert((neg64 >> shift5_i64) == -32)
+
+    let one64: u64 = 1
+    let shift40: u64 = 40
+    assert((one64 << shift40) == 1099511627776)
+
+    let max_i8_shift: i8 = 7
+    assert((min8 >> max_i8_shift) == -1)
+}
+"#;
+    assert_differential_tests_pass("min_shifts_consts_trigraphs", src);
+
+    // 2. INT64_MIN / -1 and -INT64_MIN overflow traps -> exit 101
+    assert_trap_parity(
+        "int64_min_div_neg1",
+        r#"
+@test
+fn test_div_overflow() {
+    let m: i64 = -9223372036854775807 - 1
+    let neg1: i64 = -1
+    let r: i64 = m / neg1
+    assert(r == 0)
+}
+"#,
+    );
+    assert_trap_parity(
+        "int64_min_neg",
+        r#"
+@test
+fn test_neg_overflow() {
+    let m: i64 = -9223372036854775807 - 1
+    let r: i64 = -m
+    assert(r == 0)
+}
+"#,
+    );
+
+    // 3. Shift overflow traps: 1i64 << 64, 1i64 << -1, 1u64 << 0x1_0000_0000u64 -> exit 101
+    assert_trap_parity(
+        "shl_64_trap",
+        r#"
+@test
+fn test_shl_64() {
+    let x: i64 = 1
+    let s: i64 = 64
+    let r: i64 = x << s
+    assert(r == 0)
+}
+"#,
+    );
+    assert_trap_parity(
+        "shl_neg1_trap",
+        r#"
+@test
+fn test_shl_neg1() {
+    let x: i64 = 1
+    let s: i64 = -1
+    let r: i64 = x << s
+    assert(r == 0)
+}
+"#,
+    );
+    assert_trap_parity(
+        "shl_u64_hi_bits_trap",
+        r#"
+@test
+fn test_shl_u64_hi() {
+    let x: u64 = 1
+    let s: u64 = 4294967296
+    let r: u64 = x << s
+    assert(r == 0)
+}
+"#,
+    );
+
+    // 4. Zero-length array [i64; 0] indexing trap -> exit 101 (also verifies C11 compilation without .data[...])
+    assert_trap_parity(
+        "empty_array_index_trap",
+        r#"
+@test
+fn test_empty_arr_oob() {
+    let arr: [i64; 0] = []
+    let idx: usize = 0
+    let v: i64 = arr[idx]
+    assert(v == 0)
+}
+"#,
+    );
+}
+
+#[test]
+fn diff_static_mut_string_overwrite_and_result_matching_zero_leaks() {
+    // 1. static mut String overwrite + cleanup in entry_main -> 0 leaks (tested at MIR level since
+    // Faro surface checker forbids heap String in `static`, while MIR/C11 codegen supports it cleanly).
+    let sp = Span::new("static_str.faro", 0, 1);
+    let mut s_prog = MirProgram::new();
+
+    let mut init_fn = MirFn::new(
+        "__static_LABEL",
+        "static_str.faro",
+        Ty::Prim(PrimTy::String),
+        sp.clone(),
+    );
+    let init_bb = init_fn.entry_block();
+    init_fn.set_terminator(
+        init_bb,
+        Terminator::Return(Operand::Const(MirConst::Str("initial".into()))),
+    );
+    let init_id = s_prog.alloc_fn(init_fn);
+    s_prog.statics.push(faro_mir::MirStaticDef {
+        name: "LABEL".into(),
+        is_mut: true,
+        ty: Ty::Prim(PrimTy::String),
+        init_fn: init_id,
+    });
+
+    let mut main_fn = MirFn::new(
+        "main",
+        "static_str.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    let l_read1 = main_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let l_eq1 = main_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_read2 = main_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let l_eq2 = main_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_u = main_fn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+    let mb0 = main_fn.entry_block();
+    let mb1 = main_fn.alloc_block();
+    let mb2 = main_fn.alloc_block();
+
+    main_fn.push_stmt(
+        mb0,
+        MirStmt::Assign(Place::local(l_read1), Rvalue::ReadStatic("LABEL".into())),
+    );
+    main_fn.push_stmt(
+        mb0,
+        MirStmt::Assign(
+            Place::local(l_eq1),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(l_read1)),
+                Operand::Const(MirConst::Str("initial".into())),
+            ),
+        ),
+    );
+    main_fn.set_terminator(
+        mb0,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(l_eq1)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_u),
+            next_bb: mb1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    main_fn.push_stmt(
+        mb1,
+        MirStmt::WriteStatic {
+            name: "LABEL".into(),
+            value: Operand::Const(MirConst::Str("overwritten".into())),
+        },
+    );
+    main_fn.push_stmt(
+        mb1,
+        MirStmt::Assign(Place::local(l_read2), Rvalue::ReadStatic("LABEL".into())),
+    );
+    main_fn.push_stmt(
+        mb1,
+        MirStmt::Assign(
+            Place::local(l_eq2),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(l_read2)),
+                Operand::Const(MirConst::Str("overwritten".into())),
+            ),
+        ),
+    );
+    main_fn.set_terminator(
+        mb1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(l_eq2)),
+                inout_place: None,
+            }],
+            dst: Place::local(l_u),
+            next_bb: mb2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    main_fn.set_terminator(mb2, Terminator::Return(Operand::Const(MirConst::Unit)));
+    let main_id = s_prog.alloc_fn(main_fn);
+    s_prog.entry_main = Some(main_id);
+
+    let mut interp = Interpreter::new(s_prog.clone(), RuntimeConfig::default());
+    assert!(matches!(
+        interp.run_main().expect("faro-mir run_main"),
+        faro_mir::EvalOutcome::Return(_)
+    ));
+    let (c_src, out) =
+        compile_and_run_c11("static_mut_string", &s_prog, &CodegenOptions::default());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "static_mut_string failed: {}\nC:\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+    assert!(
+        c_src.contains("faro_str_drop"),
+        "expected static String WriteStatic/drop_globals cleanup:\n{c_src}"
+    );
+
+    // 2. MIR-level Result<i64, String> matching + INT64_MIN / INT8_MIN MirConst::Int parity
+    let sp = Span::new("res_match.faro", 0, 1);
+    let res_ty = Ty::Named {
+        name: "Result".into(),
+        args: vec![Ty::Prim(PrimTy::I64), Ty::Prim(PrimTy::String)],
+    };
+    let mut prog = MirProgram::new();
+
+    // Helper: check_res(r: Result<i64, String>) -> i64
+    let mut check_fn = MirFn::new(
+        "check_res",
+        "res_match.faro",
+        Ty::Prim(PrimTy::I64),
+        sp.clone(),
+    );
+    let p_r = check_fn.alloc_local(Some("r".into()), res_ty.clone(), false, false);
+    check_fn.params.push(MirParam {
+        local: p_r,
+        name: "r".into(),
+        mode: ParamMode::Borrow,
+        ty: res_ty.clone(),
+    });
+    let l_is_ok = check_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_ok_val = check_fn.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+    let l_err_val = check_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let l_eq = check_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let l_res = check_fn.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+
+    let bb0 = check_fn.entry_block();
+    let bb_ok = check_fn.alloc_block();
+    let bb_err = check_fn.alloc_block();
+    check_fn.push_stmt(
+        bb0,
+        MirStmt::Assign(
+            Place::local(l_is_ok),
+            Rvalue::MatchTest {
+                scrutinee: Operand::Copy(Place::local(p_r)),
+                test: MatchTestKind::IsOk,
+            },
+        ),
+    );
+    check_fn.set_terminator(
+        bb0,
+        Terminator::Branch {
+            cond: Operand::Move(Place::local(l_is_ok)),
+            then_bb: bb_ok,
+            else_bb: bb_err,
+        },
+    );
+    check_fn.push_stmt(
+        bb_ok,
+        MirStmt::Assign(
+            Place::local(l_ok_val),
+            Rvalue::ExtractField {
+                base: Operand::Copy(Place::local(p_r)),
+                index: 0,
+            },
+        ),
+    );
+    check_fn.set_terminator(
+        bb_ok,
+        Terminator::Return(Operand::Move(Place::local(l_ok_val))),
+    );
+    check_fn.push_stmt(
+        bb_err,
+        MirStmt::Assign(
+            Place::local(l_err_val),
+            Rvalue::ExtractField {
+                base: Operand::Copy(Place::local(p_r)),
+                index: 0,
+            },
+        ),
+    );
+    check_fn.push_stmt(
+        bb_err,
+        MirStmt::Assign(
+            Place::local(l_eq),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(l_err_val)),
+                Operand::Const(MirConst::Str("oops".into())),
+            ),
+        ),
+    );
+    check_fn.push_stmt(
+        bb_err,
+        MirStmt::Assign(
+            Place::local(l_res),
+            Rvalue::Use(Operand::Const(MirConst::Int(-1, Ty::Prim(PrimTy::I64)))),
+        ),
+    );
+    check_fn.set_terminator(
+        bb_err,
+        Terminator::Return(Operand::Move(Place::local(l_res))),
+    );
+    let check_id = prog.alloc_fn(check_fn);
+
+    // @test fn test_res_and_mins()
+    let mut test_fn = MirFn::new(
+        "test_res_and_mins",
+        "res_match.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    test_fn.is_test = true;
+    let r_ok = test_fn.alloc_local(None, res_ty.clone(), false, false);
+    let r_err = test_fn.alloc_local(None, res_ty.clone(), false, false);
+    let v_ok = test_fn.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+    let v_err = test_fn.alloc_local(None, Ty::Prim(PrimTy::I64), false, false);
+    let b_ok = test_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let b_err = test_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let u_tmp = test_fn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+    let l_min8 = test_fn.alloc_local(None, Ty::Prim(PrimTy::I8), false, false);
+    let b_min8 = test_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+
+    let tb0 = test_fn.entry_block();
+    let tb1 = test_fn.alloc_block();
+    let tb2 = test_fn.alloc_block();
+    let tb3 = test_fn.alloc_block();
+    let tb4 = test_fn.alloc_block();
+    let tb5 = test_fn.alloc_block();
+
+    test_fn.push_stmt(
+        tb0,
+        MirStmt::Assign(
+            Place::local(r_ok),
+            Rvalue::WrapResult {
+                is_ok: true,
+                value: Operand::Const(MirConst::Int(i64::MIN as i128, Ty::Prim(PrimTy::I64))),
+            },
+        ),
+    );
+    test_fn.push_stmt(
+        tb0,
+        MirStmt::Assign(
+            Place::local(r_err),
+            Rvalue::WrapResult {
+                is_ok: false,
+                value: Operand::Const(MirConst::Str("oops".into())),
+            },
+        ),
+    );
+    test_fn.set_terminator(
+        tb0,
+        Terminator::Call {
+            callee: MirCallee::Fn(check_id),
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(r_ok)),
+                inout_place: None,
+            }],
+            dst: Place::local(v_ok),
+            next_bb: tb1,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    test_fn.push_stmt(
+        tb1,
+        MirStmt::Assign(
+            Place::local(b_ok),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(v_ok)),
+                Operand::Const(MirConst::Int(i64::MIN as i128, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    test_fn.set_terminator(
+        tb1,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(b_ok)),
+                inout_place: None,
+            }],
+            dst: Place::local(u_tmp),
+            next_bb: tb2,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    test_fn.set_terminator(
+        tb2,
+        Terminator::Call {
+            callee: MirCallee::Fn(check_id),
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(r_err)),
+                inout_place: None,
+            }],
+            dst: Place::local(v_err),
+            next_bb: tb3,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    test_fn.push_stmt(
+        tb3,
+        MirStmt::Assign(
+            Place::local(b_err),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(v_err)),
+                Operand::Const(MirConst::Int(-1, Ty::Prim(PrimTy::I64))),
+            ),
+        ),
+    );
+    test_fn.set_terminator(
+        tb3,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(b_err)),
+                inout_place: None,
+            }],
+            dst: Place::local(u_tmp),
+            next_bb: tb4,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    test_fn.push_stmt(
+        tb4,
+        MirStmt::Assign(
+            Place::local(l_min8),
+            Rvalue::Use(Operand::Const(MirConst::Int(
+                i8::MIN as i128,
+                Ty::Prim(PrimTy::I8),
+            ))),
+        ),
+    );
+    test_fn.push_stmt(
+        tb4,
+        MirStmt::Assign(
+            Place::local(b_min8),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::local(l_min8)),
+                Operand::Const(MirConst::Int(-128, Ty::Prim(PrimTy::I8))),
+            ),
+        ),
+    );
+    test_fn.set_terminator(
+        tb4,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: String::new(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(b_min8)),
+                inout_place: None,
+            }],
+            dst: Place::local(u_tmp),
+            next_bb: tb5,
+            unwind_fail_bb: None,
+            span: sp,
+        },
+    );
+    test_fn.set_terminator(tb5, Terminator::Return(Operand::Const(MirConst::Unit)));
+    prog.alloc_fn(test_fn);
+
+    let mut mir_interp = Interpreter::new(prog.clone(), RuntimeConfig::default());
+    let mir_report = mir_interp.run_tests(None);
+    assert!(mir_report.ok && mir_report.passed == 1, "{mir_report:#?}");
+
+    let (res_c, res_out) = compile_and_run_c11(
+        "mir_result_match",
+        &prog,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        res_out.status.code(),
+        Some(0),
+        "mir_result_match failed: {}\nC:\n{}",
+        String::from_utf8_lossy(&res_out.stderr),
+        res_c
+    );
 }
