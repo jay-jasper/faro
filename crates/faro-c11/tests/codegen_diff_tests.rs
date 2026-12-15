@@ -565,18 +565,20 @@ pub fn main() uses [RawMem] {
         c_src
     );
 
-    // Unsupported Task 2/3 constructs return clean Err(...) rather than panicking.
-    let fallible_mir = lower_faro_src(
-        "fallible_err",
+    // Unsupported Task 3 / SP3 P3 constructs return clean Err(...) rather than panicking.
+    let cap_mir = lower_faro_src(
+        "cap_err",
         r#"
-pub enum E { Boom }
-pub fn may_fail() -> i64 ! E {
-    fail E.Boom
+pub cap Log {
+    fn info(msg: str)
+}
+pub fn log_it() uses [Log] {
+    Log.info("hi")
 }
 "#,
     );
-    let err = emit_c11(&fallible_mir, &CodegenOptions::default()).unwrap_err();
-    assert!(err.contains("fallible"), "unexpected err: {err}");
+    let err = emit_c11(&cap_mir, &CodegenOptions::default()).unwrap_err();
+    assert!(err.contains("capability op"), "unexpected err: {err}");
 }
 
 fn assert_trap_parity(label: &str, faro_src: &str) {
@@ -1164,5 +1166,405 @@ fn diff_static_mut_string_overwrite_and_result_matching_zero_leaks() {
         "mir_result_match failed: {}\nC:\n{}",
         String::from_utf8_lossy(&res_out.stderr),
         res_c
+    );
+}
+
+fn compile_and_run_c11_pedantic(
+    label: &str,
+    mir: &MirProgram,
+    opts: &CodegenOptions,
+) -> (String, Output) {
+    let emitted =
+        emit_c11(mir, opts).unwrap_or_else(|err| panic!("emit_c11 failed for {label}: {err}"));
+
+    let dir = TempDiffDir::new(label);
+    write_runtime_files(&dir.path).expect("write runtime files");
+    let c_path = dir.path.join("program.c");
+    let exe_path = dir.path.join("program_exe");
+    fs::write(&c_path, &emitted.c_source).expect("write generated C11 source");
+
+    let mut cfg = CcConfig::default();
+    cfg.flags.push("-Wpedantic".to_string());
+    compile_c11_exe(&c_path, &exe_path, &cfg).unwrap_or_else(|err| {
+        panic!(
+            "compile_c11_exe (-Wpedantic) failed for {label}: {err}\n\nGenerated C:\n{}",
+            emitted.c_source
+        )
+    });
+
+    let out = Command::new(&exe_path)
+        .output()
+        .unwrap_or_else(|err| panic!("failed to execute {label}: {err}"));
+    (emitted.c_source, out)
+}
+
+#[test]
+fn diff_fallible_functions_try_match_error_union_and_fail_leaks() {
+    let src = r#"
+pub enum ErrA {
+    Negative(String),
+    Zero,
+}
+
+pub enum ErrB {
+    TooLarge(i64),
+}
+
+pub fn make_msg(base: String) -> String uses [Alloc] {
+    return base
+}
+
+pub fn parse_pos(x: i64) -> i64 ! ErrA uses [Alloc] {
+    let tag: String = make_msg("neg")
+    if x < 0 {
+        fail ErrA.Negative(tag)
+    }
+    if x == 0 {
+        fail ErrA.Zero
+    }
+    return x
+}
+
+pub fn step2(x: i64) -> String ! ErrA | ErrB uses [Alloc] {
+    let live_s: String = make_msg("live_step2")
+    let v = parse_pos(x)?
+    if v > 100 {
+        fail ErrB.TooLarge(v)
+    }
+    return live_s
+}
+
+pub fn step3(x: i64) -> String ! ErrA | ErrB uses [Alloc] {
+    let outer_s: String = make_msg("live_step3")
+    let inner = step2(x)?
+    if x == 50 {
+        return outer_s
+    }
+    return inner
+}
+
+pub fn classify(x: i64) -> i64 uses [Alloc] {
+    let r = step3(x)
+    return match r {
+        Ok(s) => {
+            if s == "live_step2" { 1 } else { 2 }
+        },
+        Err(ErrA.Negative(msg)) => {
+            if msg == "neg" { -10 } else { -11 }
+        },
+        Err(ErrA.Zero) => -20,
+        Err(ErrB.TooLarge(n)) => n,
+    }
+}
+
+pub fn catchall_err(x: i64) -> i64 uses [Alloc] {
+    return match step3(x) {
+        Ok(_) => 100,
+        Err(e) => {
+            let _kept = e
+            return -99
+        },
+    }
+}
+
+@test
+pub fn test_fallible_ok_and_fail_paths() uses [Alloc] {
+    assert(classify(10) == 1)
+    assert(classify(50) == 2)
+    assert(classify(-5) == -10)
+    assert(classify(0) == -20)
+    assert(classify(150) == 150)
+
+    assert(catchall_err(10) == 100)
+    assert(catchall_err(-1) == -99)
+    assert(catchall_err(200) == -99)
+
+    let ok_res = parse_pos(7)
+    assert(ok_res == Ok(7))
+    let err_res = parse_pos(0)
+    assert(err_res == Err(ErrA.Zero))
+    let err_neg = parse_pos(-3)
+    assert(err_neg == Err(ErrA.Negative("neg")))
+}
+"#;
+    let mir = lower_faro_src("fallible_diff", src);
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.passed > 0 && report.failed == 0 && report.ok,
+        "faro-mir failed: {report:#?}"
+    );
+
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "fallible_diff",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "native fallible binary failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+
+    // A failing @test function must fail in both faro-mir and native C11 (non-zero exit 103).
+    let failing_test_src = r#"
+pub enum ErrT { Boom(String) }
+
+@test
+pub fn test_should_fail() -> () ! ErrT uses [Alloc] {
+    let s: String = "boom"
+    fail ErrT.Boom(s)
+}
+"#;
+    let fail_mir = lower_faro_src("fallible_test_fails", failing_test_src);
+    let mut fail_interp = Interpreter::new(fail_mir.clone(), RuntimeConfig::default());
+    let fail_report = fail_interp.run_tests(None);
+    assert_eq!(fail_report.passed, 0);
+    assert_eq!(fail_report.failed, 1);
+
+    let (fail_c, fail_out) = compile_and_run_c11_pedantic(
+        "fallible_test_fails",
+        &fail_mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        fail_out.status.code(),
+        Some(103),
+        "expected failing fallible @test exit code 103, got {:?}\nstderr: {}\nC:\n{}",
+        fail_out.status.code(),
+        String::from_utf8_lossy(&fail_out.stderr),
+        fail_c
+    );
+}
+
+#[test]
+fn diff_closures_stateless_capturing_fnref_and_higher_order() {
+    let src = r#"
+pub enum ClErr { Bad(i64) }
+
+pub fn add_one(x: i64) -> i64 {
+    return x + 1
+}
+
+pub fn apply(f: (fn(i64) -> i64), x: i64) -> i64 {
+    return f(x)
+}
+
+pub fn apply_twice(f: (fn(i64) -> i64), x: i64) -> i64 {
+    return f(f(x))
+}
+
+pub fn make_adder(base: i64) -> (fn(i64) -> i64) uses [Alloc] {
+    return |x| x + base
+}
+
+pub fn make_tag_checker(expected: String, bonus: i64) -> (fn(String) -> i64) uses [Alloc] {
+    return |input| {
+        if input == expected { bonus } else { 0 }
+    }
+}
+
+pub fn call_fallible_cb(f: (fn(i64) -> i64 ! ClErr), x: i64) -> i64 ! ClErr {
+    let v = f(x)?
+    return v + 10
+}
+
+@test
+pub fn test_closures_and_indirect_calls() uses [Alloc] {
+    // 1. Stateless closure & named FnRef
+    let inc: (fn(i64) -> i64) = |x| x + 1
+    assert(inc(41) == 42)
+    assert(apply(inc, 9) == 10)
+    assert(apply(add_one, 9) == 10)
+    assert(apply_twice(|n| n * 2, 3) == 12)
+
+    // 2. Capturing scalar closure returned from helper and called multiple times
+    let add5 = make_adder(5)
+    assert(add5(10) == 15)
+    assert(apply_twice(add5, 10) == 20)
+
+    // 3. Capturing heap String + i64, called multiple times + stored in local
+    let tag: String = "alpha"
+    let chk = make_tag_checker(tag, 77)
+    let a: String = "alpha"
+    let b: String = "beta"
+    assert(chk(a) == 77)
+    assert(chk(b) == 0)
+    assert(chk("alpha") == 77)
+
+    // 4. MutRef capture mutating outer local
+    let mut counter: i64 = 0
+    let bump = || { counter = counter + 3 }
+    bump()
+    bump()
+    assert(counter == 6)
+
+    // 5. Fallible closure + ? propagation
+    let guard: (fn(i64) -> i64 ! ClErr) = |n| {
+        if n < 0 { fail ClErr.Bad(n) }
+        return n * 3
+    }
+    let ok_v = match call_fallible_cb(guard, 4) {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    assert(ok_v == 22)
+    let err_v = match call_fallible_cb(guard, -3) {
+        Ok(v) => v,
+        Err(ClErr.Bad(code)) => code,
+    }
+    assert(err_v == -3)
+}
+"#;
+    let mir = lower_faro_src("closures_diff", src);
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.passed > 0 && report.failed == 0 && report.ok,
+        "faro-mir failed: {report:#?}"
+    );
+
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "closures_diff",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "native closure binary failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
+    );
+    // Stateless closures must not allocate an environment (`env = NULL`).
+    assert!(
+        c_src.contains(".env = NULL"),
+        "expected stateless closures to use .env = NULL:\n{c_src}"
+    );
+}
+
+#[test]
+fn diff_discard_unique_normal_and_fail_unwind() {
+    let src = r#"
+pub enum ResErr { Boom }
+
+static mut DISCARD_LOG: i64 = 0
+
+pub unique struct Token {
+    pub id: i64,
+    pub label: String,
+}
+
+impl Token {
+    pub fn new(id: i64, take label: String) -> Token uses [Alloc] {
+        return Token(id: id, label: label)
+    }
+
+    pub fn discard(take self) uses [Global, RawMem] {
+        unsafe {
+            DISCARD_LOG = DISCARD_LOG * 100 + self.id
+        }
+    }
+}
+
+pub fn step(should_fail: bool) -> i64 ! ResErr {
+    if should_fail {
+        fail ResErr.Boom
+    }
+    return 1
+}
+
+pub fn run_unwind(should_fail: bool) -> i64 ! ResErr uses [Alloc, Global, RawMem] {
+    let t1 = Token.new(11, "first")
+    let t2 = Token.new(22, "second")
+    let v = step(should_fail)?
+    t2.discard()
+    t1.discard()
+    return v
+}
+
+pub fn run_nested_unwind(should_fail: bool) -> i64 ! ResErr uses [Alloc, Global, RawMem] {
+    let opt = Some(Token.new(33, "opt_tok"))
+    let _ = step(should_fail)?
+    match opt {
+        Some(tok) => tok.discard(),
+        None => {},
+    }
+    return 9
+}
+
+pub fn main() uses [Alloc, Global, RawMem] {
+    unsafe { DISCARD_LOG = 0 }
+
+    // Normal exit: t2 discarded first, then t1 -> 0 -> 22 -> 2211
+    let r_ok = match run_unwind(false) {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    assert(r_ok == 1)
+    unsafe {
+        assert(DISCARD_LOG == 2211)
+        DISCARD_LOG = 0
+    }
+
+    // Error unwind via `?`: DiscardUnique runs in reverse declaration order (t2=22, then t1=11)
+    let r_err = match run_unwind(true) {
+        Ok(v) => v,
+        Err(ResErr.Boom) => 77,
+    }
+    assert(r_err == 77)
+    unsafe {
+        assert(DISCARD_LOG == 2211)
+        DISCARD_LOG = 0
+    }
+
+    // Option<Token> unwind
+    let r_opt = match run_nested_unwind(true) {
+        Ok(v) => v,
+        Err(ResErr.Boom) => 88,
+    }
+    assert(r_opt == 88)
+    unsafe {
+        assert(DISCARD_LOG == 33)
+    }
+}
+"#;
+    let mir = lower_faro_src("discard_unique_diff", src);
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let outcome = interp.run_main().expect("faro-mir run_main");
+    assert!(matches!(outcome, faro_mir::EvalOutcome::Return(_)));
+
+    let (c_src, out) = compile_and_run_c11_pedantic(
+        "discard_unique_diff",
+        &mir,
+        &CodegenOptions {
+            emit_main: true,
+            emit_tests: false,
+            check_leaks: true,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "native DiscardUnique binary failed (status {:?}):\nstderr: {}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        c_src
     );
 }

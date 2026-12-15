@@ -21,6 +21,7 @@ typedef void (*FaroDropFn)(void *payload);
 #define FARO_TAG_VEC 2u
 #define FARO_TAG_MAP 3u
 #define FARO_TAG_STORE 4u
+#define FARO_TAG_CLOSURE 5u
 
 typedef struct FaroRcHeader {
     _Alignas(16) _Alignas(max_align_t) union {

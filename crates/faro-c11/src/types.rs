@@ -1507,7 +1507,7 @@ impl CTypeRegistry {
             }
             TypeDeclKind::Closure { c_name } => {
                 let _ = writeln!(out, "typedef struct {c_name} {{");
-                let _ = writeln!(out, "    void *fn_ptr;");
+                let _ = writeln!(out, "    void (*fn_ptr)(void);");
                 let _ = writeln!(out, "    void *env;");
                 let _ = writeln!(out, "}} {c_name};\n");
             }

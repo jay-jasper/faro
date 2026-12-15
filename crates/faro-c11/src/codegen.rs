@@ -1,7 +1,10 @@
 //! Core MIR -> ISO C11 code generator with Perceus RC emission.
 
 use crate::mangle::{mangle_field_name, mangle_fn_name, mangle_ident};
-use crate::rc::{analyze_program_rc, BlockRcPlan, FnRcPlan, RcOp};
+use crate::rc::{
+    analyze_program_rc, infer_program_type_info, is_result_ty, BlockRcPlan, FnRcPlan,
+    ProgramTypeInfo, RcOp,
+};
 use crate::types::CTypeRegistry;
 use faro_diag::Span;
 use faro_mir::{
@@ -49,10 +52,12 @@ enum NarrowFact {
 
 /// Emits a self-contained ISO C11 translation unit for `program`.
 pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOutput, String> {
+    let type_info = infer_program_type_info(program);
     let mut types = CTypeRegistry::from_program(program)?;
-    ensure_program_types_registered(program, &mut types);
+    ensure_program_types_registered(program, &type_info, &mut types);
 
     let rc_plans = analyze_program_rc(program, &types);
+    let closure_wrappers = collect_closure_wrappers(program);
 
     let mut fn_names = BTreeMap::new();
     for func in &program.fns {
@@ -63,22 +68,11 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     let mut fn_bodies = String::new();
 
     for func in &program.fns {
-        if func.is_closure {
-            return Err(format!(
-                "closures are not yet supported in Task 1 C11 codegen (function `{}`)",
-                func.name
-            ));
-        }
-        if func.is_fallible {
-            return Err(format!(
-                "fallible functions are not yet supported in Task 1 C11 codegen (function `{}`)",
-                func.name
-            ));
-        }
         let rc_plan = rc_plans.get(&func.id);
         emit_fn_def(
             program,
             func,
+            &type_info,
             &types,
             rc_plan,
             &fn_names,
@@ -87,7 +81,17 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
         )?;
     }
 
-    let mut out = String::with_capacity(4096 + fn_bodies.len());
+    let mut closure_decls = String::new();
+    emit_closure_wrappers(
+        program,
+        &type_info,
+        &closure_wrappers,
+        &types,
+        &fn_names,
+        &mut closure_decls,
+    )?;
+
+    let mut out = String::with_capacity(4096 + fn_bodies.len() + closure_decls.len());
     out.push_str("#include \"faro_rt.h\"\n");
     out.push_str("#include <inttypes.h>\n");
     out.push_str("#include <math.h>\n");
@@ -111,13 +115,28 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     }
 
     emit_globals_decls(program, &types, &fn_names, &mut out)?;
-    emit_fn_forward_decls(program, &types, &fn_names, &mut out)?;
+    emit_fn_forward_decls(program, &type_info, &types, &fn_names, &mut out)?;
+    out.push_str(&closure_decls);
     out.push_str(&fn_bodies);
 
     if opts.emit_tests {
-        emit_test_main(program, &types, &fn_names, opts.check_leaks, &mut out)?;
+        emit_test_main(
+            program,
+            &type_info,
+            &types,
+            &fn_names,
+            opts.check_leaks,
+            &mut out,
+        )?;
     } else if opts.emit_main {
-        emit_entry_main(program, &types, &fn_names, opts.check_leaks, &mut out)?;
+        emit_entry_main(
+            program,
+            &type_info,
+            &types,
+            &fn_names,
+            opts.check_leaks,
+            &mut out,
+        )?;
     }
 
     Ok(CodegenOutput {
@@ -126,14 +145,79 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     })
 }
 
-fn ensure_program_types_registered(program: &MirProgram, types: &mut CTypeRegistry) {
+fn ret_ty_for_fn_ty(ret: &faro_types::ty::RetTy) -> Ty {
+    if ret.errors.is_empty() {
+        ret.ty.clone()
+    } else {
+        let err_ty = if ret.errors.len() == 1 {
+            Ty::Named {
+                name: ret.errors.iter().next().unwrap().clone(),
+                args: Vec::new(),
+            }
+        } else {
+            Ty::ErrorUnion(ret.errors.clone())
+        };
+        Ty::Named {
+            name: "Result".into(),
+            args: vec![ret.ty.clone(), err_ty],
+        }
+    }
+}
+
+fn register_nested_fn_ret_tys(ty: &Ty, types: &mut CTypeRegistry) {
+    match ty {
+        Ty::Fn { params, ret, .. } => {
+            let _ = types.c_type(&ret_ty_for_fn_ty(ret));
+            for (_, p) in params {
+                register_nested_fn_ret_tys(p, types);
+            }
+            register_nested_fn_ret_tys(&ret.ty, types);
+        }
+        Ty::Tuple(elems) => {
+            for e in elems {
+                register_nested_fn_ret_tys(e, types);
+            }
+        }
+        Ty::Array(elem, _) | Ty::Range(elem) => register_nested_fn_ret_tys(elem, types),
+        Ty::Named { args, .. } => {
+            for a in args {
+                register_nested_fn_ret_tys(a, types);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ensure_program_types_registered(
+    program: &MirProgram,
+    type_info: &ProgramTypeInfo,
+    types: &mut CTypeRegistry,
+) {
     let _ = types.c_type(&Ty::Prim(PrimTy::Unit));
     let _ = types.c_type(&Ty::Prim(PrimTy::Bool));
     let _ = types.c_type(&Ty::Prim(PrimTy::Usize));
     for &fn_id in program.consts.values() {
         if let Some(f) = program.get_fn(fn_id) {
-            let _ = types.c_type(&f.ret_ty);
+            let _ = types.c_type(&type_info.fn_c_ret_ty(f));
         }
+    }
+    for func in &program.fns {
+        let _ = types.c_type(&type_info.fn_c_ret_ty(func));
+        for p in &func.params {
+            let _ = types.c_type(&p.ty);
+            register_nested_fn_ret_tys(&p.ty, types);
+        }
+        for l in &func.locals {
+            let eff_ty = type_info.effective_local_ty(func, l.id);
+            let _ = types.c_type(eff_ty);
+            register_nested_fn_ret_tys(eff_ty, types);
+            if let Some(err_ty) = type_info.call_dual_err_tys.get(&(func.id, l.id)) {
+                let _ = types.c_type(err_ty);
+            }
+        }
+    }
+    for err_ty in type_info.fn_err_tys.values() {
+        let _ = types.c_type(err_ty);
     }
 }
 
@@ -250,13 +334,14 @@ fn emit_globals_decls(
 
 fn emit_fn_forward_decls(
     program: &MirProgram,
+    type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
     out: &mut String,
 ) -> Result<(), String> {
     out.push_str("/* Function forward declarations */\n");
     for func in &program.fns {
-        let sig = format_fn_signature(func, types, fn_names)?;
+        let sig = format_fn_signature(func, type_info, types, fn_names)?;
         let _ = writeln!(out, "FARO_MAYBE_UNUSED static {sig};");
     }
     out.push('\n');
@@ -339,13 +424,15 @@ fn emit_fn_forward_decls(
 
 fn format_fn_signature(
     func: &MirFn,
+    type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
 ) -> Result<String, String> {
     let c_name = fn_names
         .get(&func.id)
         .ok_or_else(|| format!("missing function name for {}", func.id))?;
-    let ret_c = c_ty_str(types, &func.ret_ty)?;
+    let ret_ty = type_info.fn_c_ret_ty(func);
+    let ret_c = c_ty_str(types, &ret_ty)?;
     if func.params.is_empty() {
         return Ok(format!("{ret_c} {c_name}(void)"));
     }
@@ -362,12 +449,217 @@ fn format_fn_signature(
     Ok(format!("{ret_c} {c_name}({})", params.join(", ")))
 }
 
+struct ClosureWrapperInfo {
+    cap_count: usize,
+}
+
+fn collect_closure_wrappers(program: &MirProgram) -> BTreeMap<MirFnId, ClosureWrapperInfo> {
+    let mut wrappers = BTreeMap::new();
+    for func in &program.fns {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Assign(_, rv) = stmt {
+                    collect_closure_wrappers_in_rvalue(rv, &mut wrappers);
+                }
+            }
+            match &bb.terminator {
+                Terminator::Return(op) | Terminator::Fail(op) => {
+                    collect_closure_wrappers_in_op(op, &mut wrappers);
+                }
+                Terminator::Branch { cond, .. } => {
+                    collect_closure_wrappers_in_op(cond, &mut wrappers);
+                }
+                Terminator::Call { callee, args, .. } => {
+                    if let MirCallee::Indirect(op) = callee {
+                        collect_closure_wrappers_in_op(op, &mut wrappers);
+                    }
+                    for arg in args {
+                        collect_closure_wrappers_in_op(&arg.operand, &mut wrappers);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    wrappers
+}
+
+fn collect_closure_wrappers_in_op(
+    op: &Operand,
+    wrappers: &mut BTreeMap<MirFnId, ClosureWrapperInfo>,
+) {
+    if let Operand::Const(MirConst::FnRef(fn_id)) = op {
+        wrappers
+            .entry(*fn_id)
+            .or_insert(ClosureWrapperInfo { cap_count: 0 });
+    }
+}
+
+fn collect_closure_wrappers_in_rvalue(
+    rv: &Rvalue,
+    wrappers: &mut BTreeMap<MirFnId, ClosureWrapperInfo>,
+) {
+    match rv {
+        Rvalue::Closure { fn_id, captures } => {
+            wrappers.insert(
+                *fn_id,
+                ClosureWrapperInfo {
+                    cap_count: captures.len(),
+                },
+            );
+            for (_, op) in captures {
+                collect_closure_wrappers_in_op(op, wrappers);
+            }
+        }
+        Rvalue::Use(op)
+        | Rvalue::Unary(_, op)
+        | Rvalue::Len(op)
+        | Rvalue::Discriminant(op)
+        | Rvalue::ExtractField { base: op, .. }
+        | Rvalue::MatchTest { scrutinee: op, .. } => collect_closure_wrappers_in_op(op, wrappers),
+        Rvalue::Binary(_, a, b) | Rvalue::ArrayRepeat { elem: a, count: b } => {
+            collect_closure_wrappers_in_op(a, wrappers);
+            collect_closure_wrappers_in_op(b, wrappers);
+        }
+        Rvalue::Tuple(ops) | Rvalue::Array(ops) => {
+            for op in ops {
+                collect_closure_wrappers_in_op(op, wrappers);
+            }
+        }
+        Rvalue::Struct { fields, .. } => {
+            for (_, op) in fields {
+                collect_closure_wrappers_in_op(op, wrappers);
+            }
+        }
+        Rvalue::Enum { fields, .. } => {
+            for op in fields {
+                collect_closure_wrappers_in_op(op, wrappers);
+            }
+        }
+        Rvalue::WrapOption(Some(op)) | Rvalue::WrapResult { value: op, .. } => {
+            collect_closure_wrappers_in_op(op, wrappers);
+        }
+        _ => {}
+    }
+}
+
+fn closure_env_needs_drop(closure_fn: &MirFn, cap_count: usize, types: &CTypeRegistry) -> bool {
+    closure_fn.params[..cap_count]
+        .iter()
+        .any(|p| types.drop_fn_name(&p.ty).is_some())
+}
+
+fn emit_closure_wrappers(
+    program: &MirProgram,
+    type_info: &ProgramTypeInfo,
+    wrappers: &BTreeMap<MirFnId, ClosureWrapperInfo>,
+    types: &CTypeRegistry,
+    fn_names: &BTreeMap<MirFnId, String>,
+    out: &mut String,
+) -> Result<(), String> {
+    if wrappers.is_empty() {
+        return Ok(());
+    }
+    out.push_str("/* Closure environments, drop hooks, and trampolines */\n");
+    for (&fn_id, info) in wrappers {
+        let closure_fn = program
+            .get_fn(fn_id)
+            .ok_or_else(|| format!("missing closure target function {fn_id}"))?;
+        if info.cap_count > closure_fn.params.len() {
+            return Err(format!(
+                "closure `{}` capture count {} exceeds param count {}",
+                closure_fn.name,
+                info.cap_count,
+                closure_fn.params.len()
+            ));
+        }
+        let cap_params = &closure_fn.params[..info.cap_count];
+        let explicit_params = &closure_fn.params[info.cap_count..];
+        let c_fn = fn_names
+            .get(&fn_id)
+            .ok_or_else(|| format!("missing mangled name for closure {fn_id}"))?;
+        let ret_ty = type_info.fn_c_ret_ty(closure_fn);
+        let ret_c = c_ty_str(types, &ret_ty)?;
+
+        if !cap_params.is_empty() {
+            let env_c = format!("FaroEnv_{}", fn_id.0);
+            let _ = writeln!(out, "typedef struct {env_c} {{");
+            for (i, cp) in cap_params.iter().enumerate() {
+                let cp_c = c_ty_str(types, &cp.ty)?;
+                let _ = writeln!(out, "    {cp_c} c{i};");
+            }
+            let _ = writeln!(out, "}} {env_c};\n");
+
+            if closure_env_needs_drop(closure_fn, info.cap_count, types) {
+                let _ = writeln!(
+                    out,
+                    "FARO_MAYBE_UNUSED static void faro_env_drop_{}(void *payload) {{",
+                    fn_id.0
+                );
+                let _ = writeln!(out, "    {env_c} *env = ({env_c} *)payload;");
+                for (i, cp) in cap_params.iter().enumerate() {
+                    if let Some(drop_fn) = types.drop_fn_name(&cp.ty) {
+                        let _ = writeln!(out, "    {drop_fn}(env->c{i});");
+                    }
+                }
+                let _ = writeln!(out, "}}\n");
+            }
+        }
+
+        let mut tramp_params = vec!["void *_raw_env".to_string()];
+        let mut explicit_arg_exprs = Vec::with_capacity(explicit_params.len());
+        for (i, ep) in explicit_params.iter().enumerate() {
+            let ep_c = c_ty_str(types, &ep.ty)?;
+            let arg_name = format!("arg_{i}");
+            if ep.mode == ParamMode::Inout {
+                tramp_params.push(format!("{ep_c} *{arg_name}"));
+            } else {
+                tramp_params.push(format!("{ep_c} {arg_name}"));
+            }
+            explicit_arg_exprs.push(arg_name);
+        }
+
+        let _ = writeln!(
+            out,
+            "FARO_MAYBE_UNUSED static {ret_c} faro_tramp_{}({}) {{",
+            fn_id.0,
+            tramp_params.join(", ")
+        );
+        let mut call_args = Vec::with_capacity(closure_fn.params.len());
+        if cap_params.is_empty() {
+            out.push_str("    (void)_raw_env;\n");
+        } else {
+            let env_c = format!("FaroEnv_{}", fn_id.0);
+            let _ = writeln!(out, "    {env_c} *env = ({env_c} *)_raw_env;");
+            for (i, cp) in cap_params.iter().enumerate() {
+                let expr = match cp.mode {
+                    ParamMode::Inout => format!("(&env->c{i})"),
+                    ParamMode::Take => {
+                        if let Some(dup_fn) = types.dup_fn_name(&cp.ty) {
+                            format!("{dup_fn}(env->c{i})")
+                        } else {
+                            format!("env->c{i}")
+                        }
+                    }
+                    ParamMode::Borrow => format!("env->c{i}"),
+                };
+                call_args.push(expr);
+            }
+        }
+        call_args.extend(explicit_arg_exprs);
+        let _ = writeln!(out, "    return {c_fn}({});", call_args.join(", "));
+        out.push_str("}\n\n");
+    }
+    Ok(())
+}
+
 struct HelperEmitter<'a> {
     types: &'a CTypeRegistry,
     decls: String,
     emitted_str_cmp: bool,
     emitted_shifts: BTreeSet<(bool, String, String)>,
     emitted_eqs: BTreeSet<String>,
+    emitted_eu_widens: BTreeSet<(String, String)>,
 }
 
 impl<'a> HelperEmitter<'a> {
@@ -378,7 +670,44 @@ impl<'a> HelperEmitter<'a> {
             emitted_str_cmp: false,
             emitted_shifts: BTreeSet::new(),
             emitted_eqs: BTreeSet::new(),
+            emitted_eu_widens: BTreeSet::new(),
         }
+    }
+
+    fn ensure_eu_widen_helper(
+        &mut self,
+        src_ty: &Ty,
+        dst_ty: &Ty,
+        src_errs: &BTreeSet<String>,
+    ) -> Result<String, String> {
+        let src_c = c_ty_str(self.types, src_ty)?;
+        let dst_c = c_ty_str(self.types, dst_ty)?;
+        let fn_name = format!("faro_widen_{src_c}_to_{dst_c}");
+        if self
+            .emitted_eu_widens
+            .insert((src_c.clone(), dst_c.clone()))
+        {
+            let mut body = String::new();
+            let _ = writeln!(body, "    {dst_c} out = {{0}};");
+            body.push_str("    switch (v.tag) {\n");
+            for ename in src_errs {
+                let e_tag = mangle_ident(ename);
+                let e_field = mangle_field_name(ename);
+                let _ = writeln!(
+                    body,
+                    "        case {src_c}_TAG_{e_tag}:\n\
+                     \x20           out.tag = {dst_c}_TAG_{e_tag};\n\
+                     \x20           out.u.{e_field} = v.u.{e_field};\n\
+                     \x20           return out;"
+                );
+            }
+            body.push_str("        default:\n            return out;\n    }\n");
+            let _ = writeln!(
+                self.decls,
+                "FARO_MAYBE_UNUSED static inline {dst_c} {fn_name}({src_c} v) {{\n{body}}}\n"
+            );
+        }
+        Ok(fn_name)
     }
 
     fn ensure_str_cmp(&mut self) -> &'static str {
@@ -669,6 +998,29 @@ impl<'a> HelperEmitter<'a> {
                     return Err(format!("equality unsupported for `{name}`"));
                 }
             }
+            Ty::ErrorUnion(errs) => {
+                body.push_str("    if (a.tag != b.tag) {\n        return false;\n    }\n");
+                body.push_str("    switch (a.tag) {\n");
+                for ename in errs {
+                    let e_tag = mangle_ident(ename);
+                    let e_field = mangle_field_name(ename);
+                    let ety = Ty::Named {
+                        name: ename.clone(),
+                        args: Vec::new(),
+                    };
+                    let eq = self.emit_eq_expr(
+                        program,
+                        &ety,
+                        &format!("a.u.{e_field}"),
+                        &format!("b.u.{e_field}"),
+                    )?;
+                    let _ = writeln!(
+                        body,
+                        "        case {c_ty}_TAG_{e_tag}:\n            return {eq};"
+                    );
+                }
+                body.push_str("        default:\n            return true;\n    }\n");
+            }
             _ => {
                 return Err(format!("equality unsupported for `{}`", ty.display()));
             }
@@ -694,11 +1046,14 @@ fn normalize_ty(ty: &Ty) -> Ty {
 struct FnEmitCtx<'a, 'b> {
     program: &'a MirProgram,
     func: &'a MirFn,
+    type_info: &'a ProgramTypeInfo,
     types: &'a CTypeRegistry,
     fn_names: &'a BTreeMap<MirFnId, String>,
     helpers: &'b mut HelperEmitter<'a>,
     param_map: BTreeMap<LocalId, &'a MirParam>,
     narrow_at_block_entry: BTreeMap<BlockId, BTreeMap<String, NarrowFact>>,
+    error_side_at_block_entry: BTreeMap<BlockId, BTreeSet<LocalId>>,
+    eu_checked_locals: BTreeSet<LocalId>,
     tmp_seq: usize,
 }
 
@@ -717,16 +1072,40 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         }
     }
 
-    fn local_ty(&self, local: LocalId) -> Result<&Ty, String> {
-        self.func
-            .locals
-            .get(local.0)
-            .map(|l| &l.ty)
-            .ok_or_else(|| format!("invalid local {local} in `{}`", self.func.name))
+    fn local_lvalue_in_bb(&self, bb_id: BlockId, local: LocalId) -> String {
+        if self
+            .error_side_at_block_entry
+            .get(&bb_id)
+            .is_some_and(|s| s.contains(&local))
+        {
+            format!("l_{}_err", local.0)
+        } else {
+            self.local_lvalue(local)
+        }
     }
 
-    fn resolve_place_ty(&self, place: &Place) -> Result<Ty, String> {
-        let mut ty = self.local_ty(place.local)?.clone();
+    fn local_ty(&self, local: LocalId) -> Result<&Ty, String> {
+        if local.0 >= self.func.locals.len() {
+            return Err(format!("invalid local {local} in `{}`", self.func.name));
+        }
+        Ok(self.type_info.effective_local_ty(self.func, local))
+    }
+
+    fn local_ty_in_bb(&self, bb_id: BlockId, local: LocalId) -> Result<Ty, String> {
+        if self
+            .error_side_at_block_entry
+            .get(&bb_id)
+            .is_some_and(|s| s.contains(&local))
+        {
+            if let Some(err_ty) = self.type_info.call_dual_err_tys.get(&(self.func.id, local)) {
+                return Ok(err_ty.clone());
+            }
+        }
+        Ok(self.local_ty(local)?.clone())
+    }
+
+    fn resolve_place_ty_in_bb(&self, bb_id: BlockId, place: &Place) -> Result<Ty, String> {
+        let mut ty = self.local_ty_in_bb(bb_id, place.local)?;
         for proj in &place.projections {
             ty = match proj {
                 Projection::Field(fname) => match &ty {
@@ -799,9 +1178,11 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         Ok(ty)
     }
 
-    fn resolve_operand_ty(&self, op: &Operand) -> Result<Ty, String> {
+    fn resolve_operand_ty_in_bb(&self, bb_id: BlockId, op: &Operand) -> Result<Ty, String> {
         match op {
-            Operand::Copy(place) | Operand::Move(place) => self.resolve_place_ty(place),
+            Operand::Copy(place) | Operand::Move(place) => {
+                self.resolve_place_ty_in_bb(bb_id, place)
+            }
             Operand::Const(c) => Ok(match c {
                 MirConst::Unit => Ty::Prim(PrimTy::Unit),
                 MirConst::Bool(_) => Ty::Prim(PrimTy::Bool),
@@ -814,9 +1195,23 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                         .get_fn(*id)
                         .ok_or_else(|| format!("invalid fn ref {id}"))?;
                     let params = f.params.iter().map(|p| (p.mode, p.ty.clone())).collect();
+                    let mut ret = faro_types::ty::RetTy::pure(f.ret_ty.clone());
+                    if f.is_fallible {
+                        if let Some(err_ty) = self.type_info.fn_err_tys.get(id) {
+                            match err_ty {
+                                Ty::Named { name, .. } if self.program.enums.contains_key(name) => {
+                                    ret.errors.insert(name.clone());
+                                }
+                                Ty::ErrorUnion(es) => {
+                                    ret.errors.extend(es.iter().cloned());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     Ty::Fn {
                         params,
-                        ret: Box::new(faro_types::ty::RetTy::pure(f.ret_ty.clone())),
+                        ret: Box::new(ret),
                         uses: Vec::new(),
                     }
                 }
@@ -835,10 +1230,10 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                 let lit = c_string_literal(s);
                 Ok(format!("faro_str_static({lit}, {}u)", s.len()))
             }
-            MirConst::FnRef(_) => Err(
-                "function reference constants are not yet supported in Task 1 C11 codegen"
-                    .to_string(),
-            ),
+            MirConst::FnRef(id) => Ok(format!(
+                "((FaroClosure){{ .fn_ptr = (void (*)(void))faro_tramp_{}, .env = NULL }})",
+                id.0
+            )),
         }
     }
 
@@ -851,8 +1246,19 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         out: &mut String,
         indent: &str,
     ) -> Result<(String, Ty), String> {
-        let mut expr = self.local_lvalue(place.local);
-        let mut ty = self.local_ty(place.local)?.clone();
+        self.lower_place_expr_in_bb(BlockId(0), place, span, out, indent)
+    }
+
+    fn lower_place_expr_in_bb(
+        &mut self,
+        bb_id: BlockId,
+        place: &Place,
+        span: &Span,
+        out: &mut String,
+        indent: &str,
+    ) -> Result<(String, Ty), String> {
+        let mut expr = self.local_lvalue_in_bb(bb_id, place.local);
+        let mut ty = self.local_ty_in_bb(bb_id, place.local)?;
 
         for proj in &place.projections {
             match proj {
@@ -908,7 +1314,8 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                     };
                 }
                 Projection::Index(idx_op) => {
-                    let idx_expr = self.lower_operand_expr(idx_op, span, out, indent)?;
+                    let idx_expr =
+                        self.lower_operand_expr_in_bb(bb_id, idx_op, span, out, indent)?;
                     let idx_var = self.next_tmp("idx");
                     let _ = writeln!(out, "{indent}size_t {idx_var} = (size_t)({idx_expr});");
                     let file_lit = c_string_literal(&span.file);
@@ -1002,8 +1409,9 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         Ok((expr, ty))
     }
 
-    fn lower_operand_expr(
+    fn lower_operand_expr_in_bb(
         &mut self,
+        bb_id: BlockId,
         op: &Operand,
         span: &Span,
         out: &mut String,
@@ -1011,7 +1419,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     ) -> Result<String, String> {
         match op {
             Operand::Copy(place) | Operand::Move(place) => {
-                let (expr, _) = self.lower_place_expr(place, span, out, indent)?;
+                let (expr, _) = self.lower_place_expr_in_bb(bb_id, place, span, out, indent)?;
                 Ok(expr)
             }
             Operand::Const(c) => self.emit_const(c),
@@ -1087,16 +1495,18 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_fn_def<'a>(
     program: &'a MirProgram,
     func: &'a MirFn,
+    type_info: &'a ProgramTypeInfo,
     types: &'a CTypeRegistry,
     rc_plan: Option<&FnRcPlan>,
     fn_names: &'a BTreeMap<MirFnId, String>,
     helpers: &mut HelperEmitter<'a>,
     out: &mut String,
 ) -> Result<(), String> {
-    let sig = format_fn_signature(func, types, fn_names)?;
+    let sig = format_fn_signature(func, type_info, types, fn_names)?;
     let _ = writeln!(out, "FARO_MAYBE_UNUSED static {sig} {{");
 
     let mut param_map = BTreeMap::new();
@@ -1105,14 +1515,26 @@ fn emit_fn_def<'a>(
         let _ = writeln!(out, "    (void)p_{};", p.local.0);
     }
 
+    let eu_checked_locals = collect_eu_checked_locals(func, type_info);
+
     for local in &func.locals {
-        if param_map.contains_key(&local.id) {
-            continue;
+        if !param_map.contains_key(&local.id) {
+            let eff_ty = type_info.effective_local_ty(func, local.id);
+            let c_ty = c_ty_str(types, eff_ty)?;
+            let zero = zero_init_for_ty(program, types, eff_ty)?;
+            let _ = writeln!(out, "    {c_ty} l_{} = {zero};", local.id.0);
+            let _ = writeln!(out, "    (void)l_{};", local.id.0);
         }
-        let c_ty = c_ty_str(types, &local.ty)?;
-        let zero = zero_init_for_ty(program, types, &local.ty)?;
-        let _ = writeln!(out, "    {c_ty} l_{} = {zero};", local.id.0);
-        let _ = writeln!(out, "    (void)l_{};", local.id.0);
+        if let Some(err_ty) = type_info.call_dual_err_tys.get(&(func.id, local.id)) {
+            let err_c = c_ty_str(types, err_ty)?;
+            let err_zero = zero_init_for_ty(program, types, err_ty)?;
+            let _ = writeln!(out, "    {err_c} l_{}_err = {err_zero};", local.id.0);
+            let _ = writeln!(out, "    (void)l_{}_err;", local.id.0);
+        }
+        if eu_checked_locals.contains(&local.id) {
+            let _ = writeln!(out, "    bool l_{}_eu_ok = false;", local.id.0);
+            let _ = writeln!(out, "    (void)l_{}_eu_ok;", local.id.0);
+        }
     }
 
     if !func.locals.is_empty() {
@@ -1121,15 +1543,19 @@ fn emit_fn_def<'a>(
 
     let jump_targets = collect_jump_targets(func);
     let narrow_at_block_entry = compute_narrowing(func);
+    let error_side_at_block_entry = compute_error_side_locals(func, type_info);
 
     let mut ctx = FnEmitCtx {
         program,
         func,
+        type_info,
         types,
         fn_names,
         helpers,
         param_map,
         narrow_at_block_entry,
+        error_side_at_block_entry,
+        eu_checked_locals,
         tmp_seq: 0,
     };
 
@@ -1340,6 +1766,438 @@ fn invalidate_last_match_tests(
     last_match_tests.retain(|_, (scrut_key, _)| !place_key_matches_local(scrut_key, local));
 }
 
+fn collect_eu_checked_locals(func: &MirFn, type_info: &ProgramTypeInfo) -> BTreeSet<LocalId> {
+    let mut out = BTreeSet::new();
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            if let MirStmt::Assign(
+                dst,
+                Rvalue::ExtractField {
+                    base: Operand::Copy(src) | Operand::Move(src),
+                    index: 0,
+                },
+            ) = stmt
+            {
+                if dst.projections.is_empty() && src.projections.is_empty() {
+                    let base_ty = type_info.effective_local_ty(func, src.local);
+                    let dst_ty = type_info.effective_local_ty(func, dst.local);
+                    if let (
+                        Ty::Named { name, args },
+                        Ty::Named {
+                            name: dst_enum_name,
+                            ..
+                        },
+                    ) = (base_ty, dst_ty)
+                    {
+                        if name == "Result" {
+                            if let Some(Ty::ErrorUnion(errs)) = args.get(1) {
+                                if errs.contains(dst_enum_name) {
+                                    out.insert(dst.local);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compute_error_side_locals(
+    func: &MirFn,
+    type_info: &ProgramTypeInfo,
+) -> BTreeMap<BlockId, BTreeSet<LocalId>> {
+    let n = func.blocks.len();
+    let mut in_sets: Vec<Option<BTreeSet<LocalId>>> = vec![None; n];
+    if n > 0 {
+        in_sets[0] = Some(BTreeSet::new());
+    }
+    let mut queue = VecDeque::new();
+    if n > 0 {
+        queue.push_back(0usize);
+    }
+    while let Some(bb_idx) = queue.pop_front() {
+        let Some(mut cur) = in_sets[bb_idx].clone() else {
+            continue;
+        };
+        let bb = &func.blocks[bb_idx];
+        for stmt in &bb.stmts {
+            if let MirStmt::Assign(dst, _) = stmt {
+                if dst.projections.is_empty() {
+                    cur.remove(&dst.local);
+                }
+            }
+        }
+        let mut edges = Vec::new();
+        match &bb.terminator {
+            Terminator::Goto(t) => edges.push((*t, cur)),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                edges.push((*then_bb, cur.clone()));
+                edges.push((*else_bb, cur));
+            }
+            Terminator::Call {
+                dst,
+                next_bb,
+                unwind_fail_bb,
+                ..
+            } => {
+                let mut next_set = cur.clone();
+                if dst.projections.is_empty() {
+                    next_set.remove(&dst.local);
+                }
+                edges.push((*next_bb, next_set));
+                if let Some(fb) = unwind_fail_bb {
+                    let mut fail_set = cur;
+                    if dst.projections.is_empty()
+                        && type_info
+                            .call_dual_err_tys
+                            .contains_key(&(func.id, dst.local))
+                    {
+                        fail_set.insert(dst.local);
+                    }
+                    edges.push((*fb, fail_set));
+                }
+            }
+            _ => {}
+        }
+        for (succ, edge_set) in edges {
+            if succ.0 >= n {
+                continue;
+            }
+            match &mut in_sets[succ.0] {
+                None => {
+                    in_sets[succ.0] = Some(edge_set);
+                    queue.push_back(succ.0);
+                }
+                Some(existing) => {
+                    let prev_len = existing.len();
+                    existing.retain(|l| edge_set.contains(l));
+                    if existing.len() != prev_len {
+                        queue.push_back(succ.0);
+                    }
+                }
+            }
+        }
+    }
+    in_sets
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|set| (BlockId(i), set)))
+        .collect()
+}
+
+fn coerce_err_expr(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    expr: &str,
+    src_ty: &Ty,
+    dst_err_ty: &Ty,
+) -> Result<String, String> {
+    let src_c = c_ty_str(ctx.types, src_ty)?;
+    let dst_c = c_ty_str(ctx.types, dst_err_ty)?;
+    if src_c == dst_c {
+        return Ok(expr.to_string());
+    }
+    if let Ty::ErrorUnion(dst_errs) = dst_err_ty {
+        match src_ty {
+            Ty::Named { name, .. } if dst_errs.contains(name) => {
+                let e_tag = mangle_ident(name);
+                let e_field = mangle_field_name(name);
+                return Ok(format!(
+                    "(({dst_c}){{ .tag = {dst_c}_TAG_{e_tag}, .u = {{ .{e_field} = {expr} }} }})"
+                ));
+            }
+            Ty::ErrorUnion(src_errs) => {
+                let helper = ctx
+                    .helpers
+                    .ensure_eu_widen_helper(src_ty, dst_err_ty, src_errs)?;
+                return Ok(format!("{helper}({expr})"));
+            }
+            _ => {}
+        }
+    }
+    Err(format!(
+        "cannot convert error type `{}` to `{}` in `{}`",
+        src_ty.display(),
+        dst_err_ty.display(),
+        ctx.func.name
+    ))
+}
+
+fn has_any_discard_fn(program: &MirProgram, ty: &Ty, seen: &mut BTreeSet<String>) -> bool {
+    match ty {
+        Ty::Tuple(elems) => elems.iter().any(|e| has_any_discard_fn(program, e, seen)),
+        Ty::Array(elem, len) => *len > 0 && has_any_discard_fn(program, elem, seen),
+        Ty::Named { name, args } => match name.as_str() {
+            "Option" => args
+                .first()
+                .is_some_and(|t| has_any_discard_fn(program, t, seen)),
+            "Result" => args.iter().any(|t| has_any_discard_fn(program, t, seen)),
+            _ => {
+                if !seen.insert(name.clone()) {
+                    return false;
+                }
+                if let Some(sdef) = program.structs.get(name) {
+                    if sdef.discard_fn.is_some() {
+                        return true;
+                    }
+                    return sdef
+                        .fields
+                        .iter()
+                        .any(|(_, fty)| has_any_discard_fn(program, fty, seen));
+                }
+                if let Some(payloads) = program.enum_payloads.get(name) {
+                    return payloads.values().any(|ptys| {
+                        ptys.iter()
+                            .any(|pty| has_any_discard_fn(program, pty, seen))
+                    });
+                }
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+fn emit_discard_unique_val(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    ty: &Ty,
+    expr: &str,
+    is_lvalue: bool,
+    out: &mut String,
+    indent: &str,
+) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    if !has_any_discard_fn(ctx.program, ty, &mut seen) {
+        if let Some(drop_fn) = ctx.types.drop_fn_name(ty) {
+            let _ = writeln!(out, "{indent}{drop_fn}({expr});");
+        }
+        if is_lvalue {
+            let c_ty = c_ty_str(ctx.types, ty)?;
+            let zero = zero_init_for_ty(ctx.program, ctx.types, ty)?;
+            let _ = writeln!(out, "{indent}{expr} = ({c_ty}){zero};");
+        }
+        return Ok(());
+    }
+
+    match ty {
+        Ty::Named { name, .. } if ctx.program.structs.contains_key(name) => {
+            let sdef = ctx.program.structs[name].clone();
+            if let Some(discard_id) = sdef.discard_fn {
+                let discard_fn = ctx
+                    .program
+                    .get_fn(discard_id)
+                    .ok_or_else(|| format!("missing discard fn {discard_id}"))?;
+                let c_discard = ctx
+                    .fn_names
+                    .get(&discard_id)
+                    .ok_or_else(|| format!("missing mangled name for discard {discard_id}"))?
+                    .clone();
+                let is_inout = discard_fn
+                    .params
+                    .first()
+                    .is_some_and(|p| p.mode == ParamMode::Inout);
+                if is_inout {
+                    if is_lvalue {
+                        let _ = writeln!(out, "{indent}(void){c_discard}(&({expr}));");
+                    } else {
+                        let c_ty = c_ty_str(ctx.types, ty)?;
+                        let tmp = ctx.next_tmp("disc");
+                        let _ = writeln!(out, "{indent}{c_ty} {tmp} = {expr};");
+                        let _ = writeln!(out, "{indent}(void){c_discard}(&{tmp});");
+                    }
+                } else {
+                    let _ = writeln!(out, "{indent}(void){c_discard}({expr});");
+                }
+            } else {
+                for (fname, fty) in sdef.fields.iter().rev() {
+                    let cf = mangle_field_name(fname);
+                    let fexpr = format!("({expr}.{cf})");
+                    emit_discard_unique_val(ctx, fty, &fexpr, false, out, indent)?;
+                }
+            }
+        }
+        Ty::Tuple(elems) => {
+            for (idx, ety) in elems.iter().enumerate().rev() {
+                let fexpr = format!("({expr}.f{idx})");
+                emit_discard_unique_val(ctx, ety, &fexpr, false, out, indent)?;
+            }
+        }
+        Ty::Array(elem, len) => {
+            if *len > 0 {
+                let idx_var = ctx.next_tmp("disc_i");
+                let _ = writeln!(
+                    out,
+                    "{indent}for (size_t {idx_var} = {len}u; {idx_var} > 0u; {idx_var} -= 1u) {{"
+                );
+                let elem_expr = format!("({expr}.data[{idx_var} - 1u])");
+                emit_discard_unique_val(
+                    ctx,
+                    elem,
+                    &elem_expr,
+                    false,
+                    out,
+                    &format!("{indent}    "),
+                )?;
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
+        Ty::Named { name, args } if name == "Option" => {
+            if let Some(inner) = args.first() {
+                let _ = writeln!(out, "{indent}if ({expr}.is_some) {{");
+                let inner_expr = format!("({expr}.value)");
+                emit_discard_unique_val(
+                    ctx,
+                    inner,
+                    &inner_expr,
+                    false,
+                    out,
+                    &format!("{indent}    "),
+                )?;
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
+        Ty::Named { name, args } if name == "Result" => {
+            if let (Some(ok), Some(err)) = (args.first(), args.get(1)) {
+                let _ = writeln!(out, "{indent}if ({expr}.is_ok) {{");
+                let ok_expr = format!("({expr}.u.ok)");
+                emit_discard_unique_val(ctx, ok, &ok_expr, false, out, &format!("{indent}    "))?;
+                let _ = writeln!(out, "{indent}}} else {{");
+                let err_expr = format!("({expr}.u.err)");
+                emit_discard_unique_val(ctx, err, &err_expr, false, out, &format!("{indent}    "))?;
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
+        Ty::Named { name, .. } if ctx.program.enums.contains_key(name) => {
+            let variants = ctx.program.enums[name].clone();
+            let payloads = ctx
+                .program
+                .enum_payloads
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+            let c_ty = c_ty_str(ctx.types, ty)?;
+            let _ = writeln!(out, "{indent}switch ({expr}.tag) {{");
+            for var in &variants {
+                let Some(ptys) = payloads.get(var) else {
+                    continue;
+                };
+                if ptys.is_empty() {
+                    continue;
+                }
+                let v_tag = mangle_ident(var);
+                let v_field = mangle_field_name(var);
+                let _ = writeln!(out, "{indent}    case {c_ty}_TAG_{v_tag}:");
+                for (i, pty) in ptys.iter().enumerate().rev() {
+                    let pexpr = format!("({expr}.u.{v_field}.f{i})");
+                    emit_discard_unique_val(
+                        ctx,
+                        pty,
+                        &pexpr,
+                        false,
+                        out,
+                        &format!("{indent}        "),
+                    )?;
+                }
+                let _ = writeln!(out, "{indent}        break;");
+            }
+            let _ = writeln!(
+                out,
+                "{indent}    default:\n{indent}        break;\n{indent}}}"
+            );
+        }
+        _ => {}
+    }
+
+    if is_lvalue {
+        let c_ty = c_ty_str(ctx.types, ty)?;
+        let zero = zero_init_for_ty(ctx.program, ctx.types, ty)?;
+        let _ = writeln!(out, "{indent}{expr} = ({c_ty}){zero};");
+    }
+    Ok(())
+}
+
+fn op_mentions_local(op: &Operand, target: LocalId) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            p.local == target
+                || p.projections.iter().any(
+                    |pr| matches!(pr, Projection::Index(idx) if op_mentions_local(idx, target)),
+                )
+        }
+        Operand::Const(_) => false,
+    }
+}
+
+fn rvalue_mentions_local(rv: &Rvalue, target: LocalId) -> bool {
+    match rv {
+        Rvalue::Use(op)
+        | Rvalue::Unary(_, op)
+        | Rvalue::Len(op)
+        | Rvalue::Discriminant(op)
+        | Rvalue::ExtractField { base: op, .. }
+        | Rvalue::MatchTest { scrutinee: op, .. } => op_mentions_local(op, target),
+        Rvalue::Binary(_, a, b) | Rvalue::ArrayRepeat { elem: a, count: b } => {
+            op_mentions_local(a, target) || op_mentions_local(b, target)
+        }
+        Rvalue::Tuple(ops) | Rvalue::Array(ops) => {
+            ops.iter().any(|op| op_mentions_local(op, target))
+        }
+        Rvalue::Struct { fields, .. } => fields.iter().any(|(_, op)| op_mentions_local(op, target)),
+        Rvalue::Enum { fields, .. } => fields.iter().any(|op| op_mentions_local(op, target)),
+        Rvalue::WrapOption(Some(op)) | Rvalue::WrapResult { value: op, .. } => {
+            op_mentions_local(op, target)
+        }
+        Rvalue::Closure { captures, .. } => {
+            captures.iter().any(|(_, op)| op_mentions_local(op, target))
+        }
+        Rvalue::PlaceRef { place, .. } => place.local == target,
+        _ => false,
+    }
+}
+
+fn bb_reads_local(func: &MirFn, bb_id: BlockId, target: LocalId) -> bool {
+    let Some(bb) = func.blocks.get(bb_id.0) else {
+        return false;
+    };
+    for stmt in &bb.stmts {
+        match stmt {
+            MirStmt::Assign(dst, rv) => {
+                if rvalue_mentions_local(rv, target) {
+                    return true;
+                }
+                if dst.projections.is_empty() && dst.local == target {
+                    return false;
+                }
+            }
+            MirStmt::WriteStatic { value, .. } => {
+                if op_mentions_local(value, target) {
+                    return true;
+                }
+            }
+            MirStmt::DiscardUnique { local, .. } if *local == target => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    match &bb.terminator {
+        Terminator::Return(op) | Terminator::Fail(op) => op_mentions_local(op, target),
+        Terminator::Branch { cond, .. } => op_mentions_local(cond, target),
+        Terminator::Call { callee, args, .. } => {
+            if let MirCallee::Indirect(op) = callee {
+                if op_mentions_local(op, target) {
+                    return true;
+                }
+            }
+            args.iter().any(|a| op_mentions_local(&a.operand, target))
+        }
+        _ => false,
+    }
+}
+
 fn emit_stmt(
     ctx: &mut FnEmitCtx<'_, '_>,
     bb_id: BlockId,
@@ -1351,7 +2209,7 @@ fn emit_stmt(
     let span = &ctx.func.span.clone();
     match stmt {
         MirStmt::Assign(dst, rvalue) => {
-            let (dst_expr, dst_ty) = ctx.lower_place_expr(dst, span, out, "    ")?;
+            let (dst_expr, dst_ty) = ctx.lower_place_expr_in_bb(bb_id, dst, span, out, "    ")?;
 
             // Save any DropOld / DropOldPlace values before executing the assignment.
             let mut saved_olds: Vec<(String, Ty)> = Vec::new();
@@ -1372,9 +2230,10 @@ fn emit_stmt(
                             let old_expr = if old_place == dst {
                                 dst_expr.clone()
                             } else {
-                                ctx.lower_place_expr(old_place, span, out, "    ")?.0
+                                ctx.lower_place_expr_in_bb(bb_id, old_place, span, out, "    ")?
+                                    .0
                             };
-                            let old_ty = ctx.resolve_place_ty(old_place)?;
+                            let old_ty = ctx.resolve_place_ty_in_bb(bb_id, old_place)?;
                             if ctx.types.drop_fn_name(&old_ty).is_some() {
                                 let c_ty = c_ty_str(ctx.types, &old_ty)?;
                                 let old_var = ctx.next_tmp("old");
@@ -1387,7 +2246,16 @@ fn emit_stmt(
                 }
             }
 
-            emit_rvalue_assign(ctx, bb_id, &dst_expr, &dst_ty, rvalue, narrow_state, out)?;
+            emit_rvalue_assign(
+                ctx,
+                bb_id,
+                dst,
+                &dst_expr,
+                &dst_ty,
+                rvalue,
+                narrow_state,
+                out,
+            )?;
             invalidate_narrowing_for_place(narrow_state, dst);
 
             if let Some(ops) = after_ops {
@@ -1417,7 +2285,7 @@ fn emit_stmt(
                 .map(|s| s.ty.clone())
                 .ok_or_else(|| format!("undefined static `{name}`"))?;
             let gname = static_global_c_name(name);
-            let val_expr = ctx.lower_operand_expr(value, span, out, "    ")?;
+            let val_expr = ctx.lower_operand_expr_in_bb(bb_id, value, span, out, "    ")?;
             if let Some(drop_fn) = ctx.types.drop_fn_name(&st_ty) {
                 let c_ty = c_ty_str(ctx.types, &st_ty)?;
                 let old_var = ctx.next_tmp("old_static");
@@ -1428,22 +2296,32 @@ fn emit_stmt(
                 let _ = writeln!(out, "    {gname} = {val_expr};");
             }
         }
+        MirStmt::DiscardUnique { local, span: _ } => {
+            let ty = ctx.local_ty_in_bb(bb_id, *local)?;
+            let lv = ctx.local_lvalue_in_bb(bb_id, *local);
+            emit_discard_unique_val(ctx, &ty, &lv, true, out, "    ")?;
+            if let Some(ops) = after_ops {
+                for op in ops {
+                    ctx.emit_rc_op(op, span, out, "    ")?;
+                }
+            }
+        }
         MirStmt::Nop
         | MirStmt::ContractCheck { .. }
         | MirStmt::InvariantCheck { .. }
         | MirStmt::PushCap { .. }
-        | MirStmt::PopCap
-        | MirStmt::DiscardUnique { .. } => {
-            // Task 1: Nop; Task 2 implements DiscardUnique; SP3 P3 implements contracts & caps.
+        | MirStmt::PopCap => {
+            // Task 1/2: Nop; SP3 P3 implements contracts & caps.
         }
     }
-    let _ = bb_id;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_rvalue_assign(
     ctx: &mut FnEmitCtx<'_, '_>,
-    _bb_id: BlockId,
+    bb_id: BlockId,
+    dst_place: &Place,
     dst_expr: &str,
     dst_ty: &Ty,
     rvalue: &Rvalue,
@@ -1452,11 +2330,11 @@ fn emit_rvalue_assign(
 ) -> Result<(), String> {
     let span = &ctx.func.span.clone();
     if let Rvalue::ArrayRepeat { elem, count } = rvalue {
-        let elem_expr = ctx.lower_operand_expr(elem, span, out, "    ")?;
-        let _count_expr = ctx.lower_operand_expr(count, span, out, "    ")?;
+        let elem_expr = ctx.lower_operand_expr_in_bb(bb_id, elem, span, out, "    ")?;
+        let _count_expr = ctx.lower_operand_expr_in_bb(bb_id, count, span, out, "    ")?;
         let Ty::Array(elem_ty, len) = dst_ty else {
             return Err(format!(
-                "ArrayRepeat destination must be fixed array in Task 1, got `{}`",
+                "ArrayRepeat destination must be fixed array, got `{}`",
                 dst_ty.display()
             ));
         };
@@ -1492,13 +2370,54 @@ fn emit_rvalue_assign(
         return Ok(());
     }
 
-    let expr = lower_rvalue_expr(ctx, dst_ty, rvalue, narrow_state, out)?;
+    if let Rvalue::ExtractField { base, index: 0 } = rvalue {
+        if dst_place.projections.is_empty() && ctx.eu_checked_locals.contains(&dst_place.local) {
+            let base_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, base)?);
+            if let (
+                Ty::Named { name, args },
+                Ty::Named {
+                    name: dst_enum_name,
+                    ..
+                },
+            ) = (&base_ty, dst_ty)
+            {
+                if name == "Result" {
+                    if let Some(eu_ty @ Ty::ErrorUnion(_)) = args.get(1) {
+                        let base_expr =
+                            ctx.lower_operand_expr_in_bb(bb_id, base, span, out, "    ")?;
+                        let base_c = c_ty_str(ctx.types, &base_ty)?;
+                        let eu_c = c_ty_str(ctx.types, eu_ty)?;
+                        let dst_c = c_ty_str(ctx.types, dst_ty)?;
+                        let zero = zero_init_for_ty(ctx.program, ctx.types, dst_ty)?;
+                        let e_tag = mangle_ident(dst_enum_name);
+                        let e_field = mangle_field_name(dst_enum_name);
+                        let scrut_tmp = ctx.next_tmp("eu_scrut");
+                        let _ = writeln!(out, "    {base_c} {scrut_tmp} = {base_expr};");
+                        let _ = writeln!(
+                            out,
+                            "    l_{}_eu_ok = ({scrut_tmp}.u.err.tag == {eu_c}_TAG_{e_tag});",
+                            dst_place.local.0
+                        );
+                        let _ = writeln!(
+                            out,
+                            "    {dst_expr} = l_{}_eu_ok ? {scrut_tmp}.u.err.u.{e_field} : ({dst_c}){zero};",
+                            dst_place.local.0
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    let expr = lower_rvalue_expr(ctx, bb_id, dst_ty, rvalue, narrow_state, out)?;
     let _ = writeln!(out, "    {dst_expr} = {expr};");
     Ok(())
 }
 
 fn lower_rvalue_expr(
     ctx: &mut FnEmitCtx<'_, '_>,
+    bb_id: BlockId,
     dst_ty: &Ty,
     rvalue: &Rvalue,
     narrow_state: &BTreeMap<String, NarrowFact>,
@@ -1509,10 +2428,10 @@ fn lower_rvalue_expr(
     let offset = span.start as u32;
 
     match rvalue {
-        Rvalue::Use(op) => ctx.lower_operand_expr(op, span, out, "    "),
+        Rvalue::Use(op) => ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    "),
         Rvalue::Unary(op, inner) => {
-            let inner_ty = normalize_ty(&ctx.resolve_operand_ty(inner)?);
-            let val = ctx.lower_operand_expr(inner, span, out, "    ")?;
+            let inner_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, inner)?);
+            let val = ctx.lower_operand_expr_in_bb(bb_id, inner, span, out, "    ")?;
             match op {
                 UnaryOp::Neg => match &inner_ty {
                     Ty::Prim(PrimTy::F32 | PrimTy::F64) => Ok(format!("(-({val}))")),
@@ -1541,10 +2460,10 @@ fn lower_rvalue_expr(
             }
         }
         Rvalue::Binary(op, lhs, rhs) => {
-            let lhs_ty = normalize_ty(&ctx.resolve_operand_ty(lhs)?);
-            let rhs_ty = normalize_ty(&ctx.resolve_operand_ty(rhs)?);
-            let lhs_expr = ctx.lower_operand_expr(lhs, span, out, "    ")?;
-            let rhs_expr = ctx.lower_operand_expr(rhs, span, out, "    ")?;
+            let lhs_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, lhs)?);
+            let rhs_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, rhs)?);
+            let lhs_expr = ctx.lower_operand_expr_in_bb(bb_id, lhs, span, out, "    ")?;
+            let rhs_expr = ctx.lower_operand_expr_in_bb(bb_id, rhs, span, out, "    ")?;
             lower_binary_expr(
                 ctx, *op, dst_ty, &lhs_ty, &rhs_ty, &lhs_expr, &rhs_expr, &file_lit, offset,
             )
@@ -1556,7 +2475,7 @@ fn lower_rvalue_expr(
             let c_ty = c_ty_str(ctx.types, dst_ty)?;
             let mut fields = Vec::with_capacity(ops.len());
             for (i, op) in ops.iter().enumerate() {
-                let expr = ctx.lower_operand_expr(op, span, out, "    ")?;
+                let expr = ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?;
                 fields.push(format!(".f{i} = {expr}"));
             }
             Ok(format!("(({c_ty}){{ {} }})", fields.join(", ")))
@@ -1570,7 +2489,7 @@ fn lower_rvalue_expr(
                     } else {
                         let mut elems = Vec::with_capacity(ops.len());
                         for op in ops {
-                            elems.push(ctx.lower_operand_expr(op, span, out, "    ")?);
+                            elems.push(ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?);
                         }
                         Ok(format!(
                             "(({c_ty}){{ .data = {{ {} }} }})",
@@ -1579,7 +2498,7 @@ fn lower_rvalue_expr(
                     }
                 }
                 _ => Err(format!(
-                    "Rvalue::Array destination `{}` not supported in Task 1",
+                    "Rvalue::Array destination `{}` not supported",
                     dst_ty.display()
                 )),
             }
@@ -1599,7 +2518,7 @@ fn lower_rvalue_expr(
                 let mut inits = Vec::with_capacity(fields.len());
                 for (fname, op) in fields {
                     let cf = mangle_field_name(fname);
-                    let expr = ctx.lower_operand_expr(op, span, out, "    ")?;
+                    let expr = ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?;
                     inits.push(format!(".{cf} = {expr}"));
                 }
                 Ok(format!("(({c_ty}){{ {} }})", inits.join(", ")))
@@ -1631,7 +2550,7 @@ fn lower_rvalue_expr(
                     let v_field = mangle_field_name(variant);
                     let mut inits = Vec::with_capacity(fields.len());
                     for (i, op) in fields.iter().enumerate() {
-                        let expr = ctx.lower_operand_expr(op, span, out, "    ")?;
+                        let expr = ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?;
                         inits.push(format!(".f{i} = {expr}"));
                     }
                     Ok(format!(
@@ -1645,7 +2564,7 @@ fn lower_rvalue_expr(
             let c_ty = c_ty_str(ctx.types, dst_ty)?;
             match opt_op {
                 Some(op) => {
-                    let expr = ctx.lower_operand_expr(op, span, out, "    ")?;
+                    let expr = ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?;
                     Ok(format!("(({c_ty}){{ .is_some = true, .value = {expr} }})"))
                 }
                 None => Ok(format!("(({c_ty}){{ .is_some = false }})")),
@@ -1653,19 +2572,33 @@ fn lower_rvalue_expr(
         }
         Rvalue::WrapResult { is_ok, value } => {
             let c_ty = c_ty_str(ctx.types, dst_ty)?;
-            let expr = ctx.lower_operand_expr(value, span, out, "    ")?;
+            let val_ty = ctx.resolve_operand_ty_in_bb(bb_id, value)?;
+            let expr = ctx.lower_operand_expr_in_bb(bb_id, value, span, out, "    ")?;
             if *is_ok {
                 Ok(format!(
                     "(({c_ty}){{ .is_ok = true, .u = {{ .ok = {expr} }} }})"
                 ))
             } else {
+                let coerced = if let Ty::Named { name, args } = dst_ty {
+                    if name == "Result" {
+                        if let Some(err_ty) = args.get(1) {
+                            coerce_err_expr(ctx, &expr, &val_ty, err_ty)?
+                        } else {
+                            expr
+                        }
+                    } else {
+                        expr
+                    }
+                } else {
+                    expr
+                };
                 Ok(format!(
-                    "(({c_ty}){{ .is_ok = false, .u = {{ .err = {expr} }} }})"
+                    "(({c_ty}){{ .is_ok = false, .u = {{ .err = {coerced} }} }})"
                 ))
             }
         }
         Rvalue::PlaceRef { place, is_mut: _ } => {
-            let (p_expr, _) = ctx.lower_place_expr(place, span, out, "    ")?;
+            let (p_expr, _) = ctx.lower_place_expr_in_bb(bb_id, place, span, out, "    ")?;
             Ok(format!("(&({p_expr}))"))
         }
         Rvalue::ReadStatic(name) => {
@@ -1704,8 +2637,8 @@ fn lower_rvalue_expr(
             }
         }
         Rvalue::Len(op) => {
-            let op_ty = normalize_ty(&ctx.resolve_operand_ty(op)?);
-            let val = ctx.lower_operand_expr(op, span, out, "    ")?;
+            let op_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, op)?);
+            let val = ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?;
             match &op_ty {
                 Ty::Array(_, len) => Ok(format!("((size_t){len}u)")),
                 Ty::Tuple(elems) => Ok(format!("((size_t){}u)", elems.len())),
@@ -1724,8 +2657,8 @@ fn lower_rvalue_expr(
             }
         }
         Rvalue::Discriminant(op) => {
-            let op_ty = normalize_ty(&ctx.resolve_operand_ty(op)?);
-            let val = ctx.lower_operand_expr(op, span, out, "    ")?;
+            let op_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, op)?);
+            let val = ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?;
             match &op_ty {
                 Ty::Named { name, .. } if name == "Option" => {
                     Ok(format!("((size_t)({val}.is_some ? 1u : 0u))"))
@@ -1752,8 +2685,8 @@ fn lower_rvalue_expr(
             }
         }
         Rvalue::ExtractField { base, index } => {
-            let base_ty = normalize_ty(&ctx.resolve_operand_ty(base)?);
-            let base_expr = ctx.lower_operand_expr(base, span, out, "    ")?;
+            let base_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, base)?);
+            let base_expr = ctx.lower_operand_expr_in_bb(bb_id, base, span, out, "    ")?;
             let base_narrow = match base {
                 Operand::Copy(p) | Operand::Move(p) => narrow_state.get(&p.to_string()),
                 Operand::Const(_) => None,
@@ -1841,8 +2774,16 @@ fn lower_rvalue_expr(
             }
         }
         Rvalue::MatchTest { scrutinee, test } => {
-            let scrut_ty = normalize_ty(&ctx.resolve_operand_ty(scrutinee)?);
-            let scrut_expr = ctx.lower_operand_expr(scrutinee, span, out, "    ")?;
+            let scrut_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, scrutinee)?);
+            let scrut_expr = ctx.lower_operand_expr_in_bb(bb_id, scrutinee, span, out, "    ")?;
+            let eu_guard = match scrutinee {
+                Operand::Copy(p) | Operand::Move(p)
+                    if p.projections.is_empty() && ctx.eu_checked_locals.contains(&p.local) =>
+                {
+                    Some(format!("l_{}_eu_ok", p.local.0))
+                }
+                _ => None,
+            };
             match test {
                 MatchTestKind::Bool(b) => {
                     let b_lit = if *b { "true" } else { "false" };
@@ -1894,10 +2835,15 @@ fn lower_rvalue_expr(
                         .get(&ename)
                         .is_some_and(|m| m.values().any(|ts| !ts.is_empty()));
                     let v_ident = mangle_ident(variant);
-                    if has_payload {
-                        Ok(format!("(({scrut_expr}).tag == {c_ty}_TAG_{v_ident})"))
+                    let raw_cmp = if has_payload {
+                        format!("(({scrut_expr}).tag == {c_ty}_TAG_{v_ident})")
                     } else {
-                        Ok(format!("(({scrut_expr}) == {c_ty}_V_{v_ident})"))
+                        format!("(({scrut_expr}) == {c_ty}_V_{v_ident})")
+                    };
+                    if let Some(guard) = eu_guard {
+                        Ok(format!("({guard} && {raw_cmp})"))
+                    } else {
+                        Ok(raw_cmp)
                     }
                 }
                 MatchTestKind::TupleLen(n) => match &scrut_ty {
@@ -1908,8 +2854,39 @@ fn lower_rvalue_expr(
                 },
             }
         }
-        Rvalue::Closure { .. } => {
-            Err("closures are not yet supported in Task 1 C11 codegen".to_string())
+        Rvalue::Closure { fn_id, captures } => {
+            if captures.is_empty() {
+                return Ok(format!(
+                    "((FaroClosure){{ .fn_ptr = (void (*)(void))faro_tramp_{}, .env = NULL }})",
+                    fn_id.0
+                ));
+            }
+            let closure_fn = ctx
+                .program
+                .get_fn(*fn_id)
+                .ok_or_else(|| format!("missing closure function {fn_id}"))?;
+            let mut cap_exprs = Vec::with_capacity(captures.len());
+            for (_, op) in captures {
+                cap_exprs.push(ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?);
+            }
+            let env_c = format!("FaroEnv_{}", fn_id.0);
+            let drop_fn = if closure_env_needs_drop(closure_fn, captures.len(), ctx.types) {
+                format!("faro_env_drop_{}", fn_id.0)
+            } else {
+                "NULL".to_string()
+            };
+            let env_var = ctx.next_tmp("env");
+            let _ = writeln!(
+                out,
+                "    {env_c} *{env_var} = ({env_c} *)faro_rc_alloc(sizeof({env_c}), FARO_TAG_CLOSURE, {drop_fn});"
+            );
+            for (i, expr) in cap_exprs.into_iter().enumerate() {
+                let _ = writeln!(out, "    {env_var}->c{i} = {expr};");
+            }
+            Ok(format!(
+                "((FaroClosure){{ .fn_ptr = (void (*)(void))faro_tramp_{}, .env = {env_var} }})",
+                fn_id.0
+            ))
         }
         Rvalue::ReadOld(_) => Err(
             "contract `old(...)` captures are not yet supported in Task 1 C11 codegen".to_string(),
@@ -2070,9 +3047,44 @@ fn signed_arith_suffix(prim: PrimTy) -> Option<&'static str> {
     }
 }
 
+fn lower_call_args_for_modes(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    bb_id: BlockId,
+    args: &[faro_mir::MirArg],
+    param_modes: &[ParamMode],
+    call_span: &Span,
+    out: &mut String,
+) -> Result<Vec<String>, String> {
+    let mut c_args = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        let expected_inout = param_modes
+            .get(idx)
+            .copied()
+            .is_some_and(|m| m == ParamMode::Inout);
+        if let Some(inout_place) = &arg.inout_place {
+            let (p_expr, _) =
+                ctx.lower_place_expr_in_bb(bb_id, inout_place, call_span, out, "    ")?;
+            c_args.push(format!("(&({p_expr}))"));
+        } else if expected_inout {
+            let arg_expr =
+                ctx.lower_operand_expr_in_bb(bb_id, &arg.operand, call_span, out, "    ")?;
+            let arg_ty = ctx.resolve_operand_ty_in_bb(bb_id, &arg.operand)?;
+            let c_arg_ty = c_ty_str(ctx.types, &arg_ty)?;
+            let tmp_inout = ctx.next_tmp("inout");
+            let _ = writeln!(out, "    {c_arg_ty} {tmp_inout} = {arg_expr};");
+            c_args.push(format!("(&{tmp_inout})"));
+        } else {
+            let arg_expr =
+                ctx.lower_operand_expr_in_bb(bb_id, &arg.operand, call_span, out, "    ")?;
+            c_args.push(arg_expr);
+        }
+    }
+    Ok(c_args)
+}
+
 fn emit_terminator(
     ctx: &mut FnEmitCtx<'_, '_>,
-    _bb_id: BlockId,
+    bb_id: BlockId,
     term: &Terminator,
     block_plan: Option<&BlockRcPlan>,
     out: &mut String,
@@ -2100,7 +3112,7 @@ fn emit_terminator(
             else_bb,
         } => {
             emit_simple_before_term(ctx, out)?;
-            let cond_expr = ctx.lower_operand_expr(cond, span, out, "    ")?;
+            let cond_expr = ctx.lower_operand_expr_in_bb(bb_id, cond, span, out, "    ")?;
             let _ = writeln!(out, "    if ({cond_expr}) {{");
             ctx.emit_edge_drops(block_plan, *then_bb, out, "        ")?;
             let _ = writeln!(out, "        goto bb{};", then_bb.0);
@@ -2111,10 +3123,21 @@ fn emit_terminator(
         }
         Terminator::Return(op) => {
             emit_simple_before_term(ctx, out)?;
-            let ret_c = c_ty_str(ctx.types, &ctx.func.ret_ty)?;
-            let ret_expr = ctx.lower_operand_expr(op, span, out, "    ")?;
+            let fn_ret_ty = ctx.type_info.fn_c_ret_ty(ctx.func);
+            let ret_c = c_ty_str(ctx.types, &fn_ret_ty)?;
+            let op_ty = ctx.resolve_operand_ty_in_bb(bb_id, op)?;
+            let ret_expr = ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?;
             let ret_var = ctx.next_tmp("ret");
-            let _ = writeln!(out, "    {ret_c} {ret_var} = {ret_expr};");
+            if ctx.func.is_fallible && !is_result_ty(&op_ty) {
+                let ok_c = c_ty_str(ctx.types, &ctx.func.ret_ty)?;
+                let ok_var = ctx.next_tmp("ok");
+                let _ = writeln!(out, "    {ok_c} {ok_var} = {ret_expr};");
+                let _ = writeln!(out, "    {ret_c} {ret_var} = {{0}};");
+                let _ = writeln!(out, "    {ret_var}.is_ok = true;");
+                let _ = writeln!(out, "    {ret_var}.u.ok = {ok_var};");
+            } else {
+                let _ = writeln!(out, "    {ret_c} {ret_var} = {ret_expr};");
+            }
             if let Some(after_drops) = block_plan.map(|p| &p.after_term_drops) {
                 for &local in after_drops {
                     let ty = ctx.local_ty(local)?;
@@ -2126,11 +3149,39 @@ fn emit_terminator(
             }
             let _ = writeln!(out, "    return {ret_var};");
         }
-        Terminator::Fail(_) => {
-            return Err(format!(
-                "Terminator::Fail is not yet supported in Task 1 C11 codegen (fn `{}`)",
-                ctx.func.name
-            ));
+        Terminator::Fail(op) => {
+            emit_simple_before_term(ctx, out)?;
+            let fn_ret_ty = ctx.type_info.fn_c_ret_ty(ctx.func);
+            let ret_c = c_ty_str(ctx.types, &fn_ret_ty)?;
+            let target_err_ty = match &fn_ret_ty {
+                Ty::Named { name, args } if name == "Result" && args.len() >= 2 => args[1].clone(),
+                _ => ctx
+                    .type_info
+                    .fn_err_tys
+                    .get(&ctx.func.id)
+                    .cloned()
+                    .unwrap_or(Ty::Prim(PrimTy::Unit)),
+            };
+            let op_ty = ctx.resolve_operand_ty_in_bb(bb_id, op)?;
+            let err_expr = ctx.lower_operand_expr_in_bb(bb_id, op, span, out, "    ")?;
+            let coerced = coerce_err_expr(ctx, &err_expr, &op_ty, &target_err_ty)?;
+            let err_c = c_ty_str(ctx.types, &target_err_ty)?;
+            let err_var = ctx.next_tmp("err");
+            let res_var = ctx.next_tmp("fail_res");
+            let _ = writeln!(out, "    {err_c} {err_var} = {coerced};");
+            let _ = writeln!(out, "    {ret_c} {res_var} = {{0}};");
+            let _ = writeln!(out, "    {res_var}.is_ok = false;");
+            let _ = writeln!(out, "    {res_var}.u.err = {err_var};");
+            if let Some(after_drops) = block_plan.map(|p| &p.after_term_drops) {
+                for &local in after_drops {
+                    let ty = ctx.local_ty(local)?;
+                    if let Some(drop_fn) = ctx.types.drop_fn_name(ty) {
+                        let lv = ctx.local_lvalue(local);
+                        let _ = writeln!(out, "    {drop_fn}({lv});");
+                    }
+                }
+            }
+            let _ = writeln!(out, "    return {res_var};");
         }
         Terminator::Call {
             callee,
@@ -2140,25 +3191,31 @@ fn emit_terminator(
             unwind_fail_bb,
             span: call_span,
         } => {
-            if unwind_fail_bb.is_some() {
-                return Err(format!(
-                    "fallible unwind calls are not yet supported in Task 1 C11 codegen (fn `{}`)",
-                    ctx.func.name
-                ));
-            }
-
             // 1. Run non-DropOld ops from before_term.
             if let Some(ops) = block_plan.map(|p| &p.before_term) {
                 for op in ops {
                     match op {
                         RcOp::DropOld(_) | RcOp::DropOldPlace(_) => {}
+                        RcOp::Drop(l)
+                            if unwind_fail_bb.is_some()
+                                && dst.projections.is_empty()
+                                && *l == dst.local =>
+                        {
+                            ctx.emit_rc_op(op, call_span, out, "    ")?;
+                            let l_ty = ctx.local_ty(*l)?.clone();
+                            let l_c = c_ty_str(ctx.types, &l_ty)?;
+                            let zero = zero_init_for_ty(ctx.program, ctx.types, &l_ty)?;
+                            let lv = ctx.local_lvalue(*l);
+                            let _ = writeln!(out, "    {lv} = ({l_c}){zero};");
+                        }
                         _ => ctx.emit_rc_op(op, call_span, out, "    ")?,
                     }
                 }
             }
 
             // 2. Evaluate dst place and save DropOld / DropOldPlace before executing the call.
-            let (dst_expr, dst_ty) = ctx.lower_place_expr(dst, call_span, out, "    ")?;
+            let (dst_expr, dst_ty) =
+                ctx.lower_place_expr_in_bb(bb_id, dst, call_span, out, "    ")?;
             let mut saved_olds: Vec<(String, Ty)> = Vec::new();
             if let Some(ops) = block_plan.map(|p| &p.before_term) {
                 for op in ops {
@@ -2177,9 +3234,12 @@ fn emit_terminator(
                             let old_expr = if old_place == dst {
                                 dst_expr.clone()
                             } else {
-                                ctx.lower_place_expr(old_place, call_span, out, "    ")?.0
+                                ctx.lower_place_expr_in_bb(
+                                    bb_id, old_place, call_span, out, "    ",
+                                )?
+                                .0
                             };
-                            let old_ty = ctx.resolve_place_ty(old_place)?;
+                            let old_ty = ctx.resolve_place_ty_in_bb(bb_id, old_place)?;
                             if ctx.types.drop_fn_name(&old_ty).is_some() {
                                 let c_ty = c_ty_str(ctx.types, &old_ty)?;
                                 let old_var = ctx.next_tmp("old");
@@ -2192,8 +3252,14 @@ fn emit_terminator(
                 }
             }
 
-            // 3. Emit the call and store into dst.
-            match callee {
+            // 3. Prepare call invocation (Fn, Indirect, Builtin, or CapOp).
+            struct PreparedCall {
+                call_expr: String,
+                ret_ty: Ty,
+                is_fallible: bool,
+                err_ty: Ty,
+            }
+            let prepared: Option<PreparedCall> = match callee {
                 MirCallee::Fn(fn_id) => {
                     let callee_fn = ctx
                         .program
@@ -2202,39 +3268,70 @@ fn emit_terminator(
                     let c_fn = ctx
                         .fn_names
                         .get(fn_id)
-                        .ok_or_else(|| format!("missing mangled name for {fn_id}"))?;
-                    let mut c_args = Vec::with_capacity(args.len());
-                    for (idx, arg) in args.iter().enumerate() {
-                        let expected_inout = callee_fn
-                            .params
-                            .get(idx)
-                            .is_some_and(|p| p.mode == ParamMode::Inout);
-                        if let Some(inout_place) = &arg.inout_place {
-                            let (p_expr, _) =
-                                ctx.lower_place_expr(inout_place, call_span, out, "    ")?;
-                            c_args.push(format!("(&({p_expr}))"));
-                        } else if expected_inout {
-                            let arg_expr =
-                                ctx.lower_operand_expr(&arg.operand, call_span, out, "    ")?;
-                            let arg_ty = ctx.resolve_operand_ty(&arg.operand)?;
-                            let c_arg_ty = c_ty_str(ctx.types, &arg_ty)?;
-                            let tmp_inout = ctx.next_tmp("inout");
-                            let _ = writeln!(out, "    {c_arg_ty} {tmp_inout} = {arg_expr};");
-                            c_args.push(format!("(&{tmp_inout})"));
+                        .ok_or_else(|| format!("missing mangled name for {fn_id}"))?
+                        .clone();
+                    let param_modes: Vec<ParamMode> =
+                        callee_fn.params.iter().map(|p| p.mode).collect();
+                    let c_args =
+                        lower_call_args_for_modes(ctx, bb_id, args, &param_modes, call_span, out)?;
+                    let ret_ty = ctx.type_info.fn_c_ret_ty(callee_fn);
+                    let err_ty = match &ret_ty {
+                        Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
+                            args[1].clone()
+                        }
+                        _ => Ty::Prim(PrimTy::Unit),
+                    };
+                    Some(PreparedCall {
+                        call_expr: format!("{c_fn}({})", c_args.join(", ")),
+                        ret_ty,
+                        is_fallible: callee_fn.is_fallible,
+                        err_ty,
+                    })
+                }
+                MirCallee::Indirect(op) => {
+                    let callee_ty = normalize_ty(&ctx.resolve_operand_ty_in_bb(bb_id, op)?);
+                    let Ty::Fn { params, ret, .. } = &callee_ty else {
+                        return Err(format!(
+                            "indirect callee must have function type, got `{}`",
+                            callee_ty.display()
+                        ));
+                    };
+                    let param_modes: Vec<ParamMode> = params.iter().map(|(m, _)| *m).collect();
+                    let c_args =
+                        lower_call_args_for_modes(ctx, bb_id, args, &param_modes, call_span, out)?;
+                    let cl_expr =
+                        ctx.lower_operand_expr_in_bb(bb_id, op, call_span, out, "    ")?;
+                    let cl_var = ctx.next_tmp("cl");
+                    let _ = writeln!(out, "    FaroClosure {cl_var} = {cl_expr};");
+                    let ret_ty = ret_ty_for_fn_ty(ret);
+                    let ret_c = c_ty_str(ctx.types, &ret_ty)?;
+                    let mut ptr_params = vec!["void *".to_string()];
+                    for (mode, pty) in params {
+                        let p_c = c_ty_str(ctx.types, pty)?;
+                        if *mode == ParamMode::Inout {
+                            ptr_params.push(format!("{p_c} *"));
                         } else {
-                            let arg_expr =
-                                ctx.lower_operand_expr(&arg.operand, call_span, out, "    ")?;
-                            c_args.push(arg_expr);
+                            ptr_params.push(p_c);
                         }
                     }
-                    let dst_c = c_ty_str(ctx.types, &dst_ty)?;
-                    let call_res = ctx.next_tmp("call");
-                    let _ = writeln!(
-                        out,
-                        "    {dst_c} {call_res} = {c_fn}({});",
-                        c_args.join(", ")
-                    );
-                    let _ = writeln!(out, "    {dst_expr} = {call_res};");
+                    let fn_ptr_ty = format!("{ret_c} (*)({})", ptr_params.join(", "));
+                    let mut full_args = vec![format!("{cl_var}.env")];
+                    full_args.extend(c_args);
+                    let err_ty = match &ret_ty {
+                        Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
+                            args[1].clone()
+                        }
+                        _ => Ty::Prim(PrimTy::Unit),
+                    };
+                    Some(PreparedCall {
+                        call_expr: format!(
+                            "(({fn_ptr_ty})({cl_var}.fn_ptr))({})",
+                            full_args.join(", ")
+                        ),
+                        ret_ty,
+                        is_fallible: !ret.errors.is_empty(),
+                        err_ty,
+                    })
                 }
                 MirCallee::Builtin { target, method }
                     if target.is_empty() && method == "assert" =>
@@ -2242,8 +3339,13 @@ fn emit_terminator(
                     let cond_arg = args
                         .first()
                         .ok_or_else(|| "assert() missing condition argument".to_string())?;
-                    let cond_expr =
-                        ctx.lower_operand_expr(&cond_arg.operand, call_span, out, "    ")?;
+                    let cond_expr = ctx.lower_operand_expr_in_bb(
+                        bb_id,
+                        &cond_arg.operand,
+                        call_span,
+                        out,
+                        "    ",
+                    )?;
                     let file_lit = c_string_literal(&call_span.file);
                     let offset = call_span.start as u32;
                     let _ = writeln!(
@@ -2251,22 +3353,137 @@ fn emit_terminator(
                         "    if (!({cond_expr})) {{ faro_trap(\"assertion\", \"assertion failed\", {file_lit}, {offset}u); }}"
                     );
                     let _ = writeln!(out, "    {dst_expr} = ((FaroUnit){{0}});");
+                    None
                 }
                 MirCallee::Builtin { target, method } => {
                     return Err(format!(
-                        "builtin `{target}.{method}` is not yet supported in Task 1 C11 codegen (will be lowered in Task 3)"
+                        "builtin `{target}.{method}` is not yet supported in Task 2 C11 codegen (will be lowered in Task 3)"
                     ));
-                }
-                MirCallee::Indirect(_) => {
-                    return Err(
-                        "indirect closure calls are not yet supported in Task 1 C11 codegen"
-                            .to_string(),
-                    );
                 }
                 MirCallee::CapOp { cap_name, op_name } => {
                     return Err(format!(
-                        "capability op `{cap_name}.{op_name}` is not yet supported in Task 1 C11 codegen"
+                        "capability op `{cap_name}.{op_name}` is not yet supported in Task 2 C11 codegen"
                     ));
+                }
+            };
+
+            if let Some(call) = prepared {
+                let call_ret_c = c_ty_str(ctx.types, &call.ret_ty)?;
+                let call_res = ctx.next_tmp("call");
+                let _ = writeln!(out, "    {call_ret_c} {call_res} = {};", call.call_expr);
+
+                if call.is_fallible {
+                    if let Some(fb) = unwind_fail_bb {
+                        let _ = writeln!(out, "    if ({call_res}.is_ok) {{");
+                        if is_result_ty(&dst_ty) {
+                            let _ = writeln!(out, "        {dst_expr} = {call_res};");
+                        } else {
+                            let _ = writeln!(out, "        {dst_expr} = {call_res}.u.ok;");
+                        }
+                        for (old_var, old_ty) in &saved_olds {
+                            if let Some(drop_fn) = ctx.types.drop_fn_name(old_ty) {
+                                let _ = writeln!(out, "        {drop_fn}({old_var});");
+                            }
+                        }
+                        ctx.emit_edge_drops(block_plan, *next_bb, out, "        ")?;
+                        let _ = writeln!(out, "        goto bb{};", next_bb.0);
+                        let _ = writeln!(out, "    }} else {{");
+                        if dst.projections.is_empty() && ctx.types.drop_fn_name(&dst_ty).is_some() {
+                            let dst_c = c_ty_str(ctx.types, &dst_ty)?;
+                            let dst_zero = zero_init_for_ty(ctx.program, ctx.types, &dst_ty)?;
+                            let _ = writeln!(out, "        {dst_expr} = ({dst_c}){dst_zero};");
+                        }
+                        for (old_var, old_ty) in &saved_olds {
+                            if let Some(drop_fn) = ctx.types.drop_fn_name(old_ty) {
+                                let _ = writeln!(out, "        {drop_fn}({old_var});");
+                            }
+                        }
+                        if dst.projections.is_empty() {
+                            if let Some(dual_err_ty) = ctx
+                                .type_info
+                                .call_dual_err_tys
+                                .get(&(ctx.func.id, dst.local))
+                                .cloned()
+                            {
+                                let coerced_err = coerce_err_expr(
+                                    ctx,
+                                    &format!("{call_res}.u.err"),
+                                    &call.err_ty,
+                                    &dual_err_ty,
+                                )?;
+                                let _ =
+                                    writeln!(out, "        l_{}_err = {coerced_err};", dst.local.0);
+                                if !bb_reads_local(ctx.func, *fb, dst.local) {
+                                    if let Some(err_drop) = ctx.types.drop_fn_name(&dual_err_ty) {
+                                        let err_c = c_ty_str(ctx.types, &dual_err_ty)?;
+                                        let err_zero =
+                                            zero_init_for_ty(ctx.program, ctx.types, &dual_err_ty)?;
+                                        let _ = writeln!(
+                                            out,
+                                            "        {err_drop}(l_{}_err);",
+                                            dst.local.0
+                                        );
+                                        let _ = writeln!(
+                                            out,
+                                            "        l_{}_err = ({err_c}){err_zero};",
+                                            dst.local.0
+                                        );
+                                    }
+                                }
+                            } else if is_result_ty(&dst_ty) {
+                                let _ = writeln!(out, "        {dst_expr} = {call_res};");
+                            }
+                        }
+                        ctx.emit_edge_drops(block_plan, *fb, out, "        ")?;
+                        let _ = writeln!(out, "        goto bb{};", fb.0);
+                        let _ = writeln!(out, "    }}");
+                        return Ok(());
+                    } else if is_result_ty(&dst_ty) {
+                        let _ = writeln!(out, "    {dst_expr} = {call_res};");
+                    } else if ctx.func.is_fallible {
+                        let fn_ret_ty = ctx.type_info.fn_c_ret_ty(ctx.func);
+                        let fn_ret_c = c_ty_str(ctx.types, &fn_ret_ty)?;
+                        let target_err_ty = match &fn_ret_ty {
+                            Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
+                                args[1].clone()
+                            }
+                            _ => Ty::Prim(PrimTy::Unit),
+                        };
+                        let _ = writeln!(out, "    if (!{call_res}.is_ok) {{");
+                        for (old_var, old_ty) in &saved_olds {
+                            if let Some(drop_fn) = ctx.types.drop_fn_name(old_ty) {
+                                let _ = writeln!(out, "        {drop_fn}({old_var});");
+                            }
+                        }
+                        let coerced = coerce_err_expr(
+                            ctx,
+                            &format!("{call_res}.u.err"),
+                            &call.err_ty,
+                            &target_err_ty,
+                        )?;
+                        let prop_res = ctx.next_tmp("prop_res");
+                        let _ = writeln!(out, "        {fn_ret_c} {prop_res} = {{0}};");
+                        let _ = writeln!(out, "        {prop_res}.is_ok = false;");
+                        let _ = writeln!(out, "        {prop_res}.u.err = {coerced};");
+                        let _ = writeln!(out, "        return {prop_res};");
+                        let _ = writeln!(out, "    }}");
+                        let _ = writeln!(out, "    {dst_expr} = {call_res}.u.ok;");
+                    } else {
+                        let _ = writeln!(out, "    if (!{call_res}.is_ok) {{");
+                        if let Some(drop_fn) = ctx.types.drop_fn_name(&call.ret_ty) {
+                            let _ = writeln!(out, "        {drop_fn}({call_res});");
+                        }
+                        let file_lit = c_string_literal(&call_span.file);
+                        let offset = call_span.start as u32;
+                        let _ = writeln!(
+                            out,
+                            "        faro_trap(\"fail\", \"unhandled fallible call\", {file_lit}, {offset}u);"
+                        );
+                        let _ = writeln!(out, "    }}");
+                        let _ = writeln!(out, "    {dst_expr} = {call_res}.u.ok;");
+                    }
+                } else {
+                    let _ = writeln!(out, "    {dst_expr} = {call_res};");
                 }
             }
 
@@ -2308,6 +3525,7 @@ fn emit_terminator(
 
 fn emit_test_main(
     program: &MirProgram,
+    type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
     check_leaks: bool,
@@ -2323,8 +3541,28 @@ fn emit_test_main(
         let c_fn = fn_names
             .get(&test_id)
             .ok_or_else(|| format!("missing mangled name for {test_id}"))?;
-        if let Some(drop_fn) = types.drop_fn_name(&test_fn.ret_ty) {
-            let ret_c = c_ty_str(types, &test_fn.ret_ty)?;
+        let ret_ty = type_info.fn_c_ret_ty(test_fn);
+        let drop_opt = types.drop_fn_name(&ret_ty);
+        if test_fn.is_fallible {
+            let ret_c = c_ty_str(types, &ret_ty)?;
+            let t_name = c_string_literal(&test_fn.name);
+            out.push_str("    {\n");
+            let _ = writeln!(out, "        {ret_c} faro_t_res = {c_fn}();");
+            out.push_str("        bool faro_t_ok = faro_t_res.is_ok;\n");
+            if let Some(drop_fn) = drop_opt {
+                let _ = writeln!(out, "        {drop_fn}(faro_t_res);");
+            }
+            out.push_str("        if (!faro_t_ok) {\n");
+            out.push_str("            faro_drop_globals();\n");
+            let _ = writeln!(
+                out,
+                "            fprintf(stderr, \"faro test failed: %s\\n\", {t_name});"
+            );
+            out.push_str("            return 103;\n");
+            out.push_str("        }\n");
+            out.push_str("    }\n");
+        } else if let Some(drop_fn) = drop_opt {
+            let ret_c = c_ty_str(types, &ret_ty)?;
             let _ = writeln!(
                 out,
                 "    {{ {ret_c} faro_t_res = {c_fn}(); {drop_fn}(faro_t_res); }}"
@@ -2350,6 +3588,7 @@ fn emit_test_main(
 
 fn emit_entry_main(
     program: &MirProgram,
+    type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
     check_leaks: bool,
@@ -2365,8 +3604,22 @@ fn emit_entry_main(
         let c_fn = fn_names
             .get(&main_id)
             .ok_or_else(|| format!("missing mangled name for {main_id}"))?;
-        if let Some(drop_fn) = types.drop_fn_name(&main_fn.ret_ty) {
-            let ret_c = c_ty_str(types, &main_fn.ret_ty)?;
+        let ret_ty = type_info.fn_c_ret_ty(main_fn);
+        let drop_opt = types.drop_fn_name(&ret_ty);
+        if main_fn.is_fallible {
+            let ret_c = c_ty_str(types, &ret_ty)?;
+            let _ = writeln!(out, "    {ret_c} faro_m_res = {c_fn}();");
+            out.push_str("    bool faro_m_ok = faro_m_res.is_ok;\n");
+            if let Some(drop_fn) = drop_opt {
+                let _ = writeln!(out, "    {drop_fn}(faro_m_res);");
+            }
+            out.push_str("    if (!faro_m_ok) {\n");
+            out.push_str("        faro_drop_globals();\n");
+            out.push_str("        fprintf(stderr, \"faro main failed\\n\");\n");
+            out.push_str("        return 103;\n");
+            out.push_str("    }\n");
+        } else if let Some(drop_fn) = drop_opt {
+            let ret_c = c_ty_str(types, &ret_ty)?;
             let _ = writeln!(out, "    {ret_c} faro_m_res = {c_fn}();");
             let _ = writeln!(out, "    {drop_fn}(faro_m_res);");
         } else {
