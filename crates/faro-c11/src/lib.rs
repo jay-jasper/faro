@@ -187,8 +187,15 @@ pub fn compile_c11_static_lib(
         .arg(&rt_obj);
     run_tool(&mut rt_cmd, &format!("C11 compiler '{}'", config.compiler))?;
 
-    if output_lib.exists() {
-        let _ = fs::remove_file(output_lib);
+    match fs::remove_file(output_lib) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to remove existing static library {}: {e}",
+                output_lib.display()
+            ));
+        }
     }
     let ar_bin = std::env::var("AR")
         .ok()

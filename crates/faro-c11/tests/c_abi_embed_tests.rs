@@ -479,3 +479,246 @@ int main(void) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn entry_point_a_null_inout_traps_idempotent_init_cleanup_and_param_shadowing() {
+    let src = r#"
+@repr(C)
+pub struct BoxedVal {
+    pub x: i64,
+}
+
+const HEAP_TAG: String = String.concat(["faro", "-abi-tag"])
+
+pub fn tag_len() -> usize {
+    return HEAP_TAG.len()
+}
+
+pub fn bump_inout(inout v: BoxedVal, faro_caps: i64, faro_abi_raw: i64) -> i64 {
+    v.x = v.x + faro_caps + faro_abi_raw
+    return v.x
+}
+"#;
+    let mir = lower_src("null_init_shadow", src);
+    let bundle = emit_c_abi_library(
+        &mir,
+        &CAbiOptions {
+            header_guard: "__SHADOW_TEST_H".to_string(),
+            lib_prefix: "safe_lib".to_string(),
+            contract_mode: ContractMode::PubOnly,
+        },
+    )
+    .expect("emit_c_abi_library");
+
+    assert!(bundle.header_h.contains("#ifndef FARO_H_SHADOW_TEST_H"));
+    assert!(bundle.header_h.contains(
+        "int64_t safe_lib_bump_inout(BoxedVal *v, int64_t faro_caps, int64_t faro_abi_raw);"
+    ));
+
+    let root = TempEmbedDir::new("null_init_shadow");
+    let lib_c_path = root.path.join("safe_lib.c");
+    let lib_a_path = root.path.join("libsafe_lib.a");
+    let include_dir = root.path.join("include");
+    fs::create_dir_all(&include_dir).expect("mkdir include");
+    let header_path = include_dir.join("safe_lib.h");
+    fs::write(&lib_c_path, &bundle.source_c).expect("write safe_lib.c");
+    fs::write(&header_path, &bundle.header_h).expect("write safe_lib.h");
+
+    let cfg = pedantic_cc();
+    compile_c11_static_lib(&lib_c_path, &lib_a_path, &cfg).unwrap_or_else(|err| {
+        panic!(
+            "compile_c11_static_lib failed: {err}\n\nsource_c:\n{}",
+            bundle.source_c
+        )
+    });
+
+    let host_c = r#"
+#include "safe_lib.h"
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    /* Calling init twice must be idempotent and never leak heap const/static strings. */
+    safe_lib_init();
+    safe_lib_init();
+    assert(safe_lib_live_allocs() >= 1);
+    assert(safe_lib_tag_len() == 12u);
+
+    if (argc > 1 && strcmp(argv[1], "--null-inout") == 0) {
+        (void)safe_lib_bump_inout(NULL, 10, 20);
+        return 0;
+    }
+
+    BoxedVal v = { .x = 5 };
+    int64_t res = safe_lib_bump_inout(&v, 10, 20);
+    assert(res == 35);
+    assert(v.x == 35);
+
+    /* Calling cleanup twice must be idempotent and leave zero live allocations. */
+    safe_lib_cleanup();
+    safe_lib_cleanup();
+    assert(safe_lib_live_allocs() == 0);
+    return 0;
+}
+"#;
+    let host_c_path = root.path.join("host.c");
+    let host_exe_path = root.path.join("host_exe");
+    fs::write(&host_c_path, host_c).expect("write host.c");
+
+    compile_c11_host_with_lib(
+        &host_c_path,
+        &include_dir,
+        &lib_a_path,
+        &host_exe_path,
+        &cfg,
+    )
+    .expect("compile host");
+
+    let ok_out = Command::new(&host_exe_path).output().expect("run host_exe");
+    assert!(
+        ok_out.status.success(),
+        "host_exe normal flow failed with {:?}\nstderr:\n{}",
+        ok_out.status.code(),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    let null_out = Command::new(&host_exe_path)
+        .arg("--null-inout")
+        .output()
+        .expect("run host_exe --null-inout");
+    assert_eq!(
+        null_out.status.code(),
+        Some(101),
+        "expected exit 101 on NULL inout pointer, got {:?}\nstderr: {}",
+        null_out.status.code(),
+        String::from_utf8_lossy(&null_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&null_out.stderr);
+    assert!(
+        stderr.contains("faro trap [null]") && stderr.contains("inout parameter v"),
+        "expected null inout trap message, got: {stderr}"
+    );
+}
+
+#[test]
+fn entry_point_a_self_referential_and_forward_repr_c_pointer_structs() {
+    let src = r#"
+@repr(C)
+pub struct Alpha {
+    pub p: Ptr<Zebra>,
+    pub tag: i64,
+}
+
+@repr(C)
+pub struct Zebra {
+    pub code: i64,
+}
+
+@repr(C)
+pub struct Node {
+    pub val: i64,
+    pub next: MutPtr<Node>,
+}
+
+pub fn node_val(n: Node) -> i64 {
+    return n.val
+}
+
+pub fn node_next(n: Node) -> MutPtr<Node> {
+    return n.next
+}
+
+pub fn alpha_ptr(a: Alpha) -> Ptr<Zebra> {
+    return a.p
+}
+
+pub fn zebra_code(z: Zebra) -> i64 {
+    return z.code
+}
+"#;
+    let mir = lower_src("self_ref_fwd_ptrs", src);
+    let bundle = emit_c_abi_library(
+        &mir,
+        &CAbiOptions {
+            header_guard: "FWD_PTRS_H".to_string(),
+            lib_prefix: "fwd".to_string(),
+            contract_mode: ContractMode::PubOnly,
+        },
+    )
+    .expect("emit_c_abi_library");
+
+    assert!(bundle.header_h.contains("typedef struct Alpha Alpha;"));
+    assert!(bundle.header_h.contains("typedef struct Node Node;"));
+    assert!(bundle.header_h.contains("typedef struct Zebra Zebra;"));
+    assert!(bundle.exported_types.contains(&"Alpha".to_string()));
+    assert!(bundle.exported_types.contains(&"Node".to_string()));
+    assert!(bundle.exported_types.contains(&"Zebra".to_string()));
+
+    let root = TempEmbedDir::new("self_ref_fwd_ptrs");
+    let lib_c_path = root.path.join("fwd.c");
+    let lib_a_path = root.path.join("libfwd.a");
+    let include_dir = root.path.join("include");
+    fs::create_dir_all(&include_dir).expect("mkdir include");
+    let header_path = include_dir.join("fwd.h");
+    fs::write(&lib_c_path, &bundle.source_c).expect("write fwd.c");
+    fs::write(&header_path, &bundle.header_h).expect("write fwd.h");
+
+    let cfg = pedantic_cc();
+    compile_c11_static_lib(&lib_c_path, &lib_a_path, &cfg).unwrap_or_else(|err| {
+        panic!(
+            "compile_c11_static_lib failed: {err}\n\nsource_c:\n{}",
+            bundle.source_c
+        )
+    });
+
+    let host_c = r#"
+#include "fwd.h"
+#include <assert.h>
+#include <stddef.h>
+
+int main(void) {
+    fwd_init();
+
+    Zebra z = { .code = 77 };
+    Alpha a = { .p = &z, .tag = 12 };
+    Node n2 = { .val = 200, .next = NULL };
+    Node n1 = { .val = 100, .next = &n2 };
+
+    assert(fwd_node_val(n1) == 100);
+    assert(fwd_node_next(n1) == &n2);
+    assert(fwd_node_next(n1)->val == 200);
+    assert(fwd_alpha_ptr(a) == &z);
+    assert(fwd_zebra_code(*fwd_alpha_ptr(a)) == 77);
+
+    fwd_cleanup();
+    assert(fwd_live_allocs() == 0);
+    return 0;
+}
+"#;
+    let host_c_path = root.path.join("host.c");
+    let host_exe_path = root.path.join("host_exe");
+    fs::write(&host_c_path, host_c).expect("write host.c");
+
+    compile_c11_host_with_lib(
+        &host_c_path,
+        &include_dir,
+        &lib_a_path,
+        &host_exe_path,
+        &cfg,
+    )
+    .unwrap_or_else(|err| {
+        panic!(
+            "compile_c11_host_with_lib failed: {err}\n\nheader_h:\n{}",
+            bundle.header_h
+        )
+    });
+
+    let out = Command::new(&host_exe_path).output().expect("run host_exe");
+    assert!(
+        out.status.success(),
+        "host_exe failed with {:?}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

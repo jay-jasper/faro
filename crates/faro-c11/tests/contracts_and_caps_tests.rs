@@ -1522,3 +1522,105 @@ fn test_inout_liveness_dynamic_err_widening_and_loop_owned_cap() {
         emitted.c_source
     );
 }
+
+#[test]
+fn diff_take_rc_consumed_in_return_with_ensure_and_u64_above_i64_max_decreases() {
+    let pass_src = r#"
+pub fn forward_take_str(take s: String) -> String uses [Alloc]
+contract {
+    require s.len() > 0
+    ensure  result.len() == s.len()
+    ensure  result == s
+} {
+    return s
+}
+
+fn u64_countdown(start: u64, limit: u64) -> u64
+contract {
+    require start >= limit
+    ensure  result == 3
+} {
+    let mut rem: u64 = start
+    let mut steps: u64 = 0
+    while rem > limit
+        invariant rem >= limit
+        decreases rem - limit
+    {
+        rem = rem - 1
+        steps = steps + 1
+    }
+    return steps
+}
+
+pub fn main() uses [Alloc] {
+    let owned = String.concat(["take", "-and-return"])
+    let echoed = forward_take_str(owned)
+    assert(echoed == "take-and-return")
+
+    // Values above INT64_MAX (9223372036854775807)
+    let hi: u64 = 9223372036854775815
+    let lo: u64 = 9223372036854775812
+    assert(u64_countdown(hi, lo) == 3)
+
+    // Direct u64 > INT64_MAX decreases expression
+    let mut big: u64 = 9223372036854775810
+    let mut count: u64 = 0
+    while big > 9223372036854775808
+        decreases big
+    {
+        big = big - 1
+        count = count + 1
+    }
+    assert(count == 2)
+}
+"#;
+
+    let mir = lower_src("take_return_and_u64_dec", pass_src);
+    let mut interp = Interpreter::new(
+        mir.clone(),
+        RuntimeConfig {
+            contract_mode: ContractMode::All,
+            ..RuntimeConfig::default()
+        },
+    );
+    interp
+        .run_main()
+        .expect("faro-mir run_main should succeed for take_return_and_u64_dec");
+
+    let (emitted, out) = compile_and_run_pedantic(
+        "take_return_and_u64_dec",
+        &mir,
+        &CodegenOptions {
+            emit_main: true,
+            emit_tests: false,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "C11 failed for take_return_and_u64_dec with {:?}\nstderr:\n{}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        emitted.c_source
+    );
+
+    // Non-decreasing u64 > INT64_MAX loop decreases must trap (exit 101)
+    let trap_src = r#"
+pub fn main() {
+    let mut big: u64 = 9223372036854775810
+    let mut iters: u64 = 0
+    while iters < 2
+        decreases big
+    {
+        iters = iters + 1
+    }
+}
+"#;
+    assert_c11_trap_101(
+        "u64_above_i64_max_decreases_trap",
+        trap_src,
+        ContractMode::All,
+    );
+}
