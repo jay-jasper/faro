@@ -1,0 +1,11 @@
+[package]
+name = "faro-fmt"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+faro-diag = { path = "../faro-diag" }
+faro-syntax = { path = "../faro-syntax" }
+
+[dev-dependencies]
+faro-check = { path = "../faro-check" }

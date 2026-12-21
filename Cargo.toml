@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/faro-diag",
     "crates/faro-syntax",
+    "crates/faro-fmt",
     "crates/faro-types",
     "crates/faro-check",
     "crates/faro-audit",
