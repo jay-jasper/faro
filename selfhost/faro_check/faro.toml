@@ -1,0 +1,9 @@
+[package]
+name = "faro_check_selfhost"
+version = "0.1.0"
+kind = "bin"
+contracts = "pub"
+
+[dependencies]
+faro_diag_selfhost = { path = "../faro_diag" }
+faro_syntax_selfhost = { path = "../faro_syntax" }

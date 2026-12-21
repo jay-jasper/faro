@@ -1,0 +1,179 @@
+fn cli_json_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn cli_push_json_str(inout sb: StringBuilder, s: str) {
+    sb.push_byte(0x22)
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            sb.push_str("\\\"")
+        } else if b == 0x5C {
+            sb.push_str("\\\\")
+        } else if b == 0x0A {
+            sb.push_str("\\n")
+        } else if b == 0x0D {
+            sb.push_str("\\r")
+        } else if b == 0x09 {
+            sb.push_str("\\t")
+        } else if b < 0x20 {
+            sb.push_str("\\u00")
+            sb.push_byte(cli_json_hex_nibble(b / 16))
+            sb.push_byte(cli_json_hex_nibble(b % 16))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_byte(0x22)
+}
+
+fn cli_push_diags_array(inout sb: StringBuilder, diags: Vec<Diag>) {
+    sb.push_str("[")
+    let mut i: usize = 0
+    while i < diags.len() {
+        if i > 0 {
+            sb.push_str(",")
+        }
+        let d_json = format_diag_json(diags[i])
+        sb.push_str(d_json.as_str())
+        i = i + 1
+    }
+    sb.push_str("]")
+}
+
+fn cli_format_ok_json(res: CheckResult) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":true,\"items\":")
+    sb.push_str(res.item_count.to_string().as_str())
+    sb.push_str(",\"fns\":")
+    sb.push_str(res.fn_count.to_string().as_str())
+    sb.push_str(",\"structs\":")
+    sb.push_str(res.struct_count.to_string().as_str())
+    sb.push_str(",\"enums\":")
+    sb.push_str(res.enum_count.to_string().as_str())
+    sb.push_str(",\"caps\":")
+    sb.push_str(res.cap_count.to_string().as_str())
+    sb.push_str("}")
+    return sb.finish()
+}
+
+fn cli_format_err_json(diags: Vec<Diag>) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":false,\"diags\":")
+    cli_push_diags_array(inout sb, diags)
+    sb.push_str("}")
+    return sb.finish()
+}
+
+fn cli_format_batch_line(path: str, res: CheckResult) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"file\":")
+    cli_push_json_str(inout sb, path)
+    if res.ok {
+        sb.push_str(",\"ok\":true,\"items\":")
+        sb.push_str(res.item_count.to_string().as_str())
+        sb.push_str(",\"fns\":")
+        sb.push_str(res.fn_count.to_string().as_str())
+        sb.push_str(",\"structs\":")
+        sb.push_str(res.struct_count.to_string().as_str())
+        sb.push_str(",\"enums\":")
+        sb.push_str(res.enum_count.to_string().as_str())
+        sb.push_str(",\"caps\":")
+        sb.push_str(res.cap_count.to_string().as_str())
+        sb.push_str("}")
+    } else {
+        sb.push_str(",\"ok\":false,\"diag_count\":")
+        sb.push_str(res.diags.len().to_string().as_str())
+        sb.push_str(",\"diags\":")
+        cli_push_diags_array(inout sb, res.diags)
+        sb.push_str("}")
+    }
+    return sb.finish()
+}
+
+fn cli_print_usage() {
+    Io.eprint("Usage:\n")
+    Io.eprint("  faro_check_selfhost <file.faro>\n")
+    Io.eprint("  faro_check_selfhost --batch <file1.faro> [file2.faro ...]\n")
+}
+
+pub fn main() uses [Alloc, Fs, Env, Io] {
+    let args = Env.args()
+    if args.len() < 2 {
+        cli_print_usage()
+        Io.exit(2)
+    }
+
+    let first = args.at(1).as_str()
+    if first.eq("--batch") {
+        if args.len() < 3 {
+            cli_print_usage()
+            Io.exit(2)
+        }
+        let mut any_failed = false
+        let mut idx: usize = 2
+        while idx < args.len() {
+            let path = args.at(idx).as_str()
+            match Fs.read_to_string(path) {
+                Ok(src) => {
+                    let res = check_source(path, src.as_str())
+                    if !res.ok {
+                        any_failed = true
+                    }
+                    let line = cli_format_batch_line(path, res)
+                    Io.print(line.as_str())
+                    Io.print("\n")
+                },
+                Err(_) => {
+                    any_failed = true
+                    let mut sb = StringBuilder.new()
+                    sb.push_str("{\"file\":")
+                    cli_push_json_str(inout sb, path)
+                    sb.push_str(",\"ok\":false,\"diag_count\":1,\"error\":\"read_failed\"}")
+                    let line = sb.finish()
+                    Io.print(line.as_str())
+                    Io.print("\n")
+                },
+            }
+            idx = idx + 1
+        }
+        if any_failed {
+            Io.exit(1)
+        }
+        return
+    }
+
+    if first.starts_with("-") || args.len() != 2 {
+        cli_print_usage()
+        Io.exit(2)
+    }
+
+    let path = first
+    let src = match Fs.read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => {
+            Io.eprint("Failed to read file: ")
+            Io.eprint(path)
+            Io.eprint("\n")
+            Io.exit(1)
+        },
+    }
+
+    let res = check_source(path, src.as_str())
+    if !res.ok {
+        let err_json = cli_format_err_json(res.diags)
+        Io.print(err_json.as_str())
+        Io.print("\n")
+        Io.exit(1)
+    }
+
+    let ok_json = cli_format_ok_json(res)
+    Io.print(ok_json.as_str())
+    Io.print("\n")
+}

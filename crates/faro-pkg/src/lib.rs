@@ -69,11 +69,13 @@ pub struct ResolvedProject {
 }
 
 impl ResolvedProject {
-    /// Returns all dependency `src_files` in topological order followed by `root_pkg.src_files`.
+    /// Returns all dependency library `src_files` (excluding each dependency's `src/main.faro`
+    /// binary entry point) in topological order followed by `root_pkg.src_files`.
     pub fn all_src_files(&self) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for dep in &self.deps_topo {
-            files.extend(dep.src_files.iter().cloned());
+            let dep_main = dep.root.join("src").join("main.faro");
+            files.extend(dep.src_files.iter().filter(|p| *p != &dep_main).cloned());
         }
         files.extend(self.root_pkg.src_files.iter().cloned());
         files
@@ -1055,6 +1057,40 @@ version = "0.1.0"
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(root_fmt, vec!["main.faro", "a_test.faro"]);
+    }
+
+    #[test]
+    fn resolve_project_excludes_dependency_src_main_faro_from_all_src_files() {
+        let tmp = TempDir::new("dep_bin_main");
+        tmp.write(
+            "dep/faro.toml",
+            "[package]\nname = \"dep_tool\"\nversion = \"0.1.0\"\nkind = \"bin\"\n",
+        );
+        tmp.write("dep/src/lib.faro", "pub fn helper() -> i64 { return 7 }\n");
+        tmp.write("dep/src/main.faro", "pub fn main() {}\n");
+
+        let app_manifest = tmp.write(
+            "app/faro.toml",
+            "[package]\nname = \"app_tool\"\nversion = \"0.1.0\"\nkind = \"bin\"\n\n[dependencies]\ndep_tool = { path = \"../dep\" }\n",
+        );
+        tmp.write("app/src/main.faro", "pub fn main() { let _ = helper() }\n");
+
+        let resolved = resolve_project(&app_manifest).unwrap();
+        let all_src: Vec<String> = resolved
+            .all_src_files()
+            .iter()
+            .map(|p| {
+                let pkg = p
+                    .parent()
+                    .and_then(|s| s.parent())
+                    .and_then(|d| d.file_name())
+                    .unwrap()
+                    .to_string_lossy();
+                let file = p.file_name().unwrap().to_string_lossy();
+                format!("{pkg}/{file}")
+            })
+            .collect();
+        assert_eq!(all_src, vec!["dep/lib.faro", "app/main.faro"]);
     }
 
     #[test]

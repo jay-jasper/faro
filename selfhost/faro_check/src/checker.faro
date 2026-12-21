@@ -1,0 +1,992 @@
+pub struct CheckResult {
+    pub ok: bool,
+    pub item_count: i64,
+    pub fn_count: i64,
+    pub struct_count: i64,
+    pub enum_count: i64,
+    pub cap_count: i64,
+    pub diags: Vec<Diag>,
+}
+
+struct CapAliasEdge {
+    alias_name: String,
+    target_name: String,
+}
+
+struct FnDeclInfo {
+    name: String,
+    is_test: bool,
+    has_uses: bool,
+    cap_start: usize,
+    cap_len: usize,
+    cparam_start: usize,
+    cparam_len: usize,
+    body_start: usize,
+    body_end: usize,
+}
+
+struct WithEntry {
+    depth: usize,
+    cap_name: String,
+}
+
+struct AttrScan {
+    next_pos: usize,
+    is_test: bool,
+}
+
+fn chk_tok(tokens: Vec<Token>, idx: usize) -> Token {
+    let n = tokens.len()
+    if idx < n {
+        return tokens[idx]
+    }
+    if n > 0 {
+        return tokens[n - 1]
+    }
+    return Token(kind: TokKind.Eof, start: 0, end: 0, is_virtual_semi: false)
+}
+
+fn chk_kind(tokens: Vec<Token>, idx: usize) -> TokKind {
+    return chk_tok(tokens, idx).kind
+}
+
+fn chk_text(src: str, tokens: Vec<Token>, idx: usize) -> str {
+    return tok_text(src, chk_tok(tokens, idx))
+}
+
+fn chk_skip_semis(tokens: Vec<Token>, start: usize) -> usize {
+    let mut i = start
+    while chk_kind(tokens, i) == TokKind.Semi {
+        i = i + 1
+    }
+    return i
+}
+
+fn chk_contains_str(xs: Vec<String>, target: str) -> bool {
+    let mut i: usize = 0
+    while i < xs.len() {
+        if xs[i].as_str().eq(target) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn chk_contains_str_slice(xs: Vec<String>, start: usize, len: usize, target: str) -> bool {
+    let mut i: usize = 0
+    while i < len {
+        if xs[start + i].as_str().eq(target) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn chk_is_builtin_cap(name: str) -> bool {
+    if name.eq("Alloc") || name.eq("Io") || name.eq("Fs") || name.eq("Env") || name.eq("Process") {
+        return true
+    }
+    if name.eq("Clock") || name.eq("Net") || name.eq("Rand") || name.eq("Async") || name.eq("Hardware") {
+        return true
+    }
+    if name.eq("Ui") || name.eq("Log") || name.eq("Global") || name.eq("RawMem") || name.eq("Ffi") {
+        return true
+    }
+    return false
+}
+
+fn chk_is_test_default_cap(name: str) -> bool {
+    return name.eq("Alloc") || name.eq("Async") || name.eq("Global") || name.eq("Hardware") || name.eq("Ui")
+}
+
+fn chk_is_hosted_main_cap(name: str) -> bool {
+    if name.eq("Alloc") || name.eq("Io") || name.eq("Fs") || name.eq("Env") || name.eq("Process") {
+        return true
+    }
+    if name.eq("Clock") || name.eq("Net") || name.eq("Rand") || name.eq("Async") {
+        return true
+    }
+    if name.eq("Ui") || name.eq("Log") || name.eq("Global") || name.eq("RawMem") || name.eq("Ffi") {
+        return true
+    }
+    return false
+}
+
+fn chk_is_dup_checked_kind(k: ItemKind) -> bool {
+    return match k {
+        ItemKind.Fn => true,
+        ItemKind.Struct => true,
+        ItemKind.Enum => true,
+        ItemKind.Trait => true,
+        ItemKind.Cap => true,
+        ItemKind.TypeAlias => true,
+        ItemKind.Const => true,
+        ItemKind.Static => true,
+        _ => false,
+    }
+}
+
+fn chk_skip_balanced(tokens: Vec<Token>, start: usize, open_k: TokKind, close_k: TokKind) -> usize {
+    if chk_kind(tokens, start) != open_k {
+        return start
+    }
+    let mut i = start + 1
+    let mut depth: usize = 1
+    let n = tokens.len()
+    while i < n && depth > 0 {
+        let k = chk_kind(tokens, i)
+        if k == TokKind.Eof {
+            break
+        }
+        if k == open_k {
+            depth = depth + 1
+        } else if k == close_k {
+            depth = depth - 1
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn chk_skip_generics(src: str, tokens: Vec<Token>, start: usize, inout cap_params: Vec<String>) -> usize {
+    if chk_kind(tokens, start) != TokKind.Lt {
+        return start
+    }
+    let mut i = start + 1
+    let mut angle_depth: usize = 1
+    let mut paren_depth: usize = 0
+    let mut bracket_depth: usize = 0
+    let n = tokens.len()
+    while i < n && angle_depth > 0 {
+        let k = chk_kind(tokens, i)
+        if k == TokKind.Eof || (paren_depth == 0 && bracket_depth == 0 && k == TokKind.LBrace) {
+            break
+        }
+        if k == TokKind.LParen {
+            paren_depth = paren_depth + 1
+        } else if k == TokKind.RParen {
+            if paren_depth > 0 {
+                paren_depth = paren_depth - 1
+            }
+        } else if k == TokKind.LBracket {
+            bracket_depth = bracket_depth + 1
+        } else if k == TokKind.RBracket {
+            if bracket_depth > 0 {
+                bracket_depth = bracket_depth - 1
+            }
+        } else if paren_depth == 0 && bracket_depth == 0 {
+            if k == TokKind.Lt {
+                angle_depth = angle_depth + 1
+            } else if k == TokKind.Gt {
+                angle_depth = angle_depth - 1
+            } else if k == TokKind.Shr {
+                if angle_depth >= 2 {
+                    angle_depth = angle_depth - 2
+                } else {
+                    angle_depth = 0
+                }
+            } else if k == TokKind.KwCap && chk_kind(tokens, i + 1) == TokKind.Ident {
+                cap_params.push(chk_text(src, tokens, i + 1).to_string())
+            }
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn chk_skip_attrs(src: str, tokens: Vec<Token>, start: usize) -> AttrScan {
+    let mut i = start
+    let mut is_test = false
+    while chk_kind(tokens, i) == TokKind.At {
+        i = i + 1
+        if chk_kind(tokens, i) == TokKind.Ident {
+            if chk_text(src, tokens, i).eq("test") {
+                is_test = true
+            }
+            i = i + 1
+        }
+        if chk_kind(tokens, i) == TokKind.LParen {
+            i = chk_skip_balanced(tokens, i, TokKind.LParen, TokKind.RParen)
+        }
+        i = chk_skip_semis(tokens, i)
+    }
+    return AttrScan(next_pos: i, is_test: is_test)
+}
+
+fn chk_skip_to_stmt_end(tokens: Vec<Token>, start: usize) -> usize {
+    let mut i = start
+    let mut paren_d: usize = 0
+    let mut bracket_d: usize = 0
+    let mut brace_d: usize = 0
+    let n = tokens.len()
+    while i < n {
+        let k = chk_kind(tokens, i)
+        if k == TokKind.Eof {
+            break
+        }
+        if k == TokKind.LParen {
+            paren_d = paren_d + 1
+        } else if k == TokKind.RParen {
+            if paren_d > 0 { paren_d = paren_d - 1 }
+        } else if k == TokKind.LBracket {
+            bracket_d = bracket_d + 1
+        } else if k == TokKind.RBracket {
+            if bracket_d > 0 { bracket_d = bracket_d - 1 }
+        } else if k == TokKind.LBrace {
+            brace_d = brace_d + 1
+        } else if k == TokKind.RBrace {
+            if brace_d > 0 {
+                brace_d = brace_d - 1
+            } else {
+                break
+            }
+        } else if k == TokKind.Semi && paren_d == 0 && bracket_d == 0 && brace_d == 0 {
+            return i + 1
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn chk_skip_ret_type(tokens: Vec<Token>, start: usize) -> usize {
+    if chk_kind(tokens, start) != TokKind.Arrow {
+        return start
+    }
+    let mut i = start + 1
+    let mut paren_d: usize = 0
+    let mut bracket_d: usize = 0
+    let mut brace_d: usize = 0
+    let n = tokens.len()
+    while i < n {
+        let k = chk_kind(tokens, i)
+        if k == TokKind.Eof {
+            break
+        }
+        if paren_d == 0 && bracket_d == 0 && brace_d == 0 {
+            if k == TokKind.KwUses || k == TokKind.KwContract || k == TokKind.LBrace || k == TokKind.Semi {
+                break
+            }
+        }
+        if k == TokKind.LParen {
+            paren_d = paren_d + 1
+        } else if k == TokKind.RParen {
+            if paren_d > 0 { paren_d = paren_d - 1 }
+        } else if k == TokKind.LBracket {
+            bracket_d = bracket_d + 1
+        } else if k == TokKind.RBracket {
+            if bracket_d > 0 { bracket_d = bracket_d - 1 }
+        } else if k == TokKind.LBrace {
+            brace_d = brace_d + 1
+        } else if k == TokKind.RBrace {
+            if brace_d > 0 { brace_d = brace_d - 1 }
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn chk_collect_caps_range(
+    src: str,
+    tokens: Vec<Token>,
+    range_start: usize,
+    range_end: usize,
+    inout user_caps: Vec<String>,
+    inout cap_aliases: Vec<CapAliasEdge>,
+) {
+    let mut i = chk_skip_semis(tokens, range_start)
+    while i < range_end {
+        let k = chk_kind(tokens, i)
+        if k == TokKind.Eof || k == TokKind.RBrace {
+            break
+        }
+        let attrs = chk_skip_attrs(src, tokens, i)
+        i = attrs.next_pos
+        if chk_kind(tokens, i) == TokKind.KwPub {
+            i = i + 1
+        }
+        let item_k = chk_kind(tokens, i)
+        if item_k == TokKind.KwCap {
+            i = i + 1
+            if chk_kind(tokens, i) == TokKind.Ident {
+                let cname = chk_text(src, tokens, i).to_string()
+                if !chk_contains_str(user_caps, cname.as_str()) {
+                    user_caps.push(cname.as_str().to_string())
+                }
+                i = i + 1
+                if chk_kind(tokens, i) == TokKind.Eq && chk_kind(tokens, i + 1) == TokKind.LBracket {
+                    i = i + 2
+                    while i < range_end && chk_kind(tokens, i) != TokKind.RBracket && chk_kind(tokens, i) != TokKind.Eof {
+                        if chk_kind(tokens, i) == TokKind.Ident {
+                            let target = chk_text(src, tokens, i).to_string()
+                            cap_aliases.push(CapAliasEdge(alias_name: cname.as_str().to_string(), target_name: target))
+                        }
+                        i = i + 1
+                    }
+                    if chk_kind(tokens, i) == TokKind.RBracket {
+                        i = i + 1
+                    }
+                } else if chk_kind(tokens, i) == TokKind.LBrace {
+                    i = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+                }
+            }
+        } else if item_k == TokKind.KwMod {
+            i = i + 1
+            if chk_kind(tokens, i) == TokKind.Ident {
+                i = i + 1
+            }
+            if chk_kind(tokens, i) == TokKind.LBrace {
+                let mod_end = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+                chk_collect_caps_range(src, tokens, i + 1, mod_end - 1, inout user_caps, inout cap_aliases)
+                i = mod_end
+            } else {
+                i = chk_skip_to_stmt_end(tokens, i)
+            }
+        } else if item_k == TokKind.KwFn {
+            i = i + 1
+            if chk_kind(tokens, i) == TokKind.Ident {
+                i = i + 1
+            }
+            let mut dummy_cp: Vec<String> = Vec.new()
+            i = chk_skip_generics(src, tokens, i, inout dummy_cp)
+            i = chk_skip_balanced(tokens, i, TokKind.LParen, TokKind.RParen)
+            i = chk_skip_ret_type(tokens, i)
+            if chk_kind(tokens, i) == TokKind.KwUses {
+                i = i + 1
+                i = chk_skip_balanced(tokens, i, TokKind.LBracket, TokKind.RBracket)
+            }
+            if chk_kind(tokens, i) == TokKind.KwContract {
+                i = i + 1
+                i = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+            }
+            if chk_kind(tokens, i) == TokKind.LBrace {
+                i = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+            } else {
+                i = chk_skip_to_stmt_end(tokens, i)
+            }
+        } else if item_k == TokKind.KwUnique || item_k == TokKind.KwView || item_k == TokKind.KwStruct || item_k == TokKind.KwEnum || item_k == TokKind.KwTrait || item_k == TokKind.KwImpl || item_k == TokKind.KwExtern || item_k == TokKind.KwComptime {
+            while i < range_end && chk_kind(tokens, i) != TokKind.LBrace && chk_kind(tokens, i) != TokKind.Semi && chk_kind(tokens, i) != TokKind.Eof {
+                if chk_kind(tokens, i) == TokKind.LParen {
+                    i = chk_skip_balanced(tokens, i, TokKind.LParen, TokKind.RParen)
+                } else if chk_kind(tokens, i) == TokKind.LBracket {
+                    i = chk_skip_balanced(tokens, i, TokKind.LBracket, TokKind.RBracket)
+                } else {
+                    i = i + 1
+                }
+            }
+            if chk_kind(tokens, i) == TokKind.LBrace {
+                i = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+            } else {
+                i = chk_skip_to_stmt_end(tokens, i)
+            }
+        } else {
+            i = chk_skip_to_stmt_end(tokens, i)
+            if i == attrs.next_pos {
+                i = i + 1
+            }
+        }
+        i = chk_skip_semis(tokens, i)
+    }
+}
+
+fn chk_validate_uses_bracket(
+    file_name: str,
+    src: str,
+    tokens: Vec<Token>,
+    lbracket_idx: usize,
+    user_caps: Vec<String>,
+    item_cap_params: Vec<String>,
+    fn_cap_params: Vec<String>,
+    inout diags: Vec<Diag>,
+) -> usize {
+    if chk_kind(tokens, lbracket_idx) != TokKind.LBracket {
+        return lbracket_idx
+    }
+    let mut i = lbracket_idx + 1
+    let n = tokens.len()
+    while i < n && chk_kind(tokens, i) != TokKind.RBracket && chk_kind(tokens, i) != TokKind.Eof {
+        let k = chk_kind(tokens, i)
+        if k == TokKind.Ident {
+            let tok = chk_tok(tokens, i)
+            let cname = tok_text(src, tok)
+            let known = chk_is_builtin_cap(cname) || chk_contains_str(user_caps, cname) || chk_contains_str(item_cap_params, cname) || chk_contains_str(fn_cap_params, cname)
+            if !known {
+                let mut sb = StringBuilder.new()
+                sb.push_str("Unknown capability `")
+                sb.push_str(cname)
+                sb.push_str("`.")
+                let msg = sb.finish()
+                diags.push(make_error("E_UNKNOWN_CAP", file_name, tok.start, tok.end, msg.as_str()))
+            }
+        }
+        i = i + 1
+    }
+    if chk_kind(tokens, i) == TokKind.RBracket {
+        return i + 1
+    }
+    return i
+}
+
+fn chk_validate_uses_in_range(
+    file_name: str,
+    src: str,
+    tokens: Vec<Token>,
+    range_start: usize,
+    range_end: usize,
+    user_caps: Vec<String>,
+    item_cap_params: Vec<String>,
+    fn_cap_params: Vec<String>,
+    inout diags: Vec<Diag>,
+) {
+    let mut i = range_start
+    while i < range_end {
+        if chk_kind(tokens, i) == TokKind.KwUses && chk_kind(tokens, i + 1) == TokKind.LBracket {
+            i = chk_validate_uses_bracket(file_name, src, tokens, i + 1, user_caps, item_cap_params, fn_cap_params, inout diags)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+fn chk_analyze_items_range(
+    file_name: str,
+    src: str,
+    tokens: Vec<Token>,
+    range_start: usize,
+    range_end: usize,
+    is_top_level: bool,
+    user_caps: Vec<String>,
+    inout fns: Vec<FnDeclInfo>,
+    inout fn_caps: Vec<String>,
+    inout fn_cap_params: Vec<String>,
+    inout diags: Vec<Diag>,
+) {
+    let mut i = chk_skip_semis(tokens, range_start)
+    while i < range_end {
+        let k = chk_kind(tokens, i)
+        if k == TokKind.Eof || k == TokKind.RBrace {
+            break
+        }
+        let attrs = chk_skip_attrs(src, tokens, i)
+        i = attrs.next_pos
+        if chk_kind(tokens, i) == TokKind.KwPub {
+            i = i + 1
+        }
+        let item_k = chk_kind(tokens, i)
+        if item_k == TokKind.KwFn {
+            i = i + 1
+            let mut fname = "".to_string()
+            if chk_kind(tokens, i) == TokKind.Ident {
+                fname = chk_text(src, tokens, i).to_string()
+                i = i + 1
+            }
+            let mut local_cparams: Vec<String> = Vec.new()
+            i = chk_skip_generics(src, tokens, i, inout local_cparams)
+            let params_start = i
+            let params_end = chk_skip_balanced(tokens, i, TokKind.LParen, TokKind.RParen)
+            let empty_item_cp: Vec<String> = Vec.new()
+            chk_validate_uses_in_range(file_name, src, tokens, params_start, params_end, user_caps, empty_item_cp, local_cparams, inout diags)
+            i = params_end
+
+            let ret_start = i
+            let ret_end = chk_skip_ret_type(tokens, i)
+            chk_validate_uses_in_range(file_name, src, tokens, ret_start, ret_end, user_caps, empty_item_cp, local_cparams, inout diags)
+            i = ret_end
+
+            let mut has_uses = false
+            let cap_start = fn_caps.len()
+            if chk_kind(tokens, i) == TokKind.KwUses {
+                i = i + 1
+                if chk_kind(tokens, i) == TokKind.LBracket {
+                    has_uses = true
+                    let mut u = i + 1
+                    while u < range_end && chk_kind(tokens, u) != TokKind.RBracket && chk_kind(tokens, u) != TokKind.Eof {
+                        if chk_kind(tokens, u) == TokKind.Ident {
+                            let tok = chk_tok(tokens, u)
+                            let cname = tok_text(src, tok)
+                            fn_caps.push(cname.to_string())
+                            let known = chk_is_builtin_cap(cname) || chk_contains_str(user_caps, cname) || chk_contains_str(local_cparams, cname)
+                            if !known {
+                                let mut sb = StringBuilder.new()
+                                sb.push_str("Unknown capability `")
+                                sb.push_str(cname)
+                                sb.push_str("`.")
+                                let msg = sb.finish()
+                                diags.push(make_error("E_UNKNOWN_CAP", file_name, tok.start, tok.end, msg.as_str()))
+                            }
+                        }
+                        u = u + 1
+                    }
+                    if chk_kind(tokens, u) == TokKind.RBracket {
+                        i = u + 1
+                    } else {
+                        i = u
+                    }
+                }
+            }
+            let cap_len = fn_caps.len() - cap_start
+
+            let cparam_start = fn_cap_params.len()
+            let mut cp_idx: usize = 0
+            while cp_idx < local_cparams.len() {
+                fn_cap_params.push(local_cparams[cp_idx].as_str().to_string())
+                cp_idx = cp_idx + 1
+            }
+            let cparam_len = fn_cap_params.len() - cparam_start
+
+            if chk_kind(tokens, i) == TokKind.KwContract {
+                let c_start = i
+                i = chk_skip_balanced(tokens, i + 1, TokKind.LBrace, TokKind.RBrace)
+                chk_validate_uses_in_range(file_name, src, tokens, c_start, i, user_caps, empty_item_cp, local_cparams, inout diags)
+            }
+
+            let mut body_start: usize = 0
+            let mut body_end: usize = 0
+            if chk_kind(tokens, i) == TokKind.LBrace {
+                body_start = i
+                let after_body = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+                body_end = after_body - 1
+                chk_validate_uses_in_range(file_name, src, tokens, body_start, after_body, user_caps, empty_item_cp, local_cparams, inout diags)
+                i = after_body
+            } else {
+                i = chk_skip_to_stmt_end(tokens, i)
+            }
+
+            if is_top_level && !fname.as_str().eq("") {
+                fns.push(FnDeclInfo(
+                    name: fname,
+                    is_test: attrs.is_test,
+                    has_uses: has_uses,
+                    cap_start: cap_start,
+                    cap_len: cap_len,
+                    cparam_start: cparam_start,
+                    cparam_len: cparam_len,
+                    body_start: body_start,
+                    body_end: body_end,
+                ))
+            }
+        } else if item_k == TokKind.KwCap {
+            i = i + 1
+            if chk_kind(tokens, i) == TokKind.Ident {
+                i = i + 1
+            }
+            let empty_cp: Vec<String> = Vec.new()
+            if chk_kind(tokens, i) == TokKind.Eq && chk_kind(tokens, i + 1) == TokKind.LBracket {
+                i = chk_validate_uses_bracket(file_name, src, tokens, i + 1, user_caps, empty_cp, empty_cp, inout diags)
+            } else if chk_kind(tokens, i) == TokKind.LBrace {
+                let cap_end = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+                chk_validate_uses_in_range(file_name, src, tokens, i, cap_end, user_caps, empty_cp, empty_cp, inout diags)
+                i = cap_end
+            } else {
+                i = chk_skip_to_stmt_end(tokens, i)
+            }
+        } else if item_k == TokKind.KwImpl || item_k == TokKind.KwTrait {
+            i = i + 1
+            let mut item_cp: Vec<String> = Vec.new()
+            if chk_kind(tokens, i) == TokKind.Ident {
+                i = i + 1
+            }
+            i = chk_skip_generics(src, tokens, i, inout item_cp)
+            let hdr_start = i
+            while i < range_end && chk_kind(tokens, i) != TokKind.LBrace && chk_kind(tokens, i) != TokKind.Semi && chk_kind(tokens, i) != TokKind.Eof {
+                if chk_kind(tokens, i) == TokKind.Lt {
+                    i = chk_skip_generics(src, tokens, i, inout item_cp)
+                } else if chk_kind(tokens, i) == TokKind.LParen {
+                    i = chk_skip_balanced(tokens, i, TokKind.LParen, TokKind.RParen)
+                } else if chk_kind(tokens, i) == TokKind.LBracket {
+                    i = chk_skip_balanced(tokens, i, TokKind.LBracket, TokKind.RBracket)
+                } else {
+                    i = i + 1
+                }
+            }
+            let empty_cp: Vec<String> = Vec.new()
+            chk_validate_uses_in_range(file_name, src, tokens, hdr_start, i, user_caps, item_cp, empty_cp, inout diags)
+            if chk_kind(tokens, i) == TokKind.LBrace {
+                let blk_end = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+                let mut m = chk_skip_semis(tokens, i + 1)
+                while m < blk_end - 1 {
+                    let mattrs = chk_skip_attrs(src, tokens, m)
+                    m = mattrs.next_pos
+                    if chk_kind(tokens, m) == TokKind.KwPub {
+                        m = m + 1
+                    }
+                    if chk_kind(tokens, m) == TokKind.KwFn {
+                        m = m + 1
+                        if chk_kind(tokens, m) == TokKind.Ident {
+                            m = m + 1
+                        }
+                        let mut m_cp: Vec<String> = Vec.new()
+                        m = chk_skip_generics(src, tokens, m, inout m_cp)
+                        let mp_start = m
+                        let mp_end = chk_skip_balanced(tokens, m, TokKind.LParen, TokKind.RParen)
+                        chk_validate_uses_in_range(file_name, src, tokens, mp_start, mp_end, user_caps, item_cp, m_cp, inout diags)
+                        m = mp_end
+                        let mr_start = m
+                        let mr_end = chk_skip_ret_type(tokens, m)
+                        chk_validate_uses_in_range(file_name, src, tokens, mr_start, mr_end, user_caps, item_cp, m_cp, inout diags)
+                        m = mr_end
+                        if chk_kind(tokens, m) == TokKind.KwUses && chk_kind(tokens, m + 1) == TokKind.LBracket {
+                            m = chk_validate_uses_bracket(file_name, src, tokens, m + 1, user_caps, item_cp, m_cp, inout diags)
+                        }
+                        if chk_kind(tokens, m) == TokKind.KwContract {
+                            let mc_start = m
+                            m = chk_skip_balanced(tokens, m + 1, TokKind.LBrace, TokKind.RBrace)
+                            chk_validate_uses_in_range(file_name, src, tokens, mc_start, m, user_caps, item_cp, m_cp, inout diags)
+                        }
+                        if chk_kind(tokens, m) == TokKind.LBrace {
+                            let mb_start = m
+                            m = chk_skip_balanced(tokens, m, TokKind.LBrace, TokKind.RBrace)
+                            chk_validate_uses_in_range(file_name, src, tokens, mb_start, m, user_caps, item_cp, m_cp, inout diags)
+                        } else {
+                            m = chk_skip_to_stmt_end(tokens, m)
+                        }
+                    } else {
+                        m = m + 1
+                    }
+                    m = chk_skip_semis(tokens, m)
+                }
+                i = blk_end
+            } else {
+                i = chk_skip_to_stmt_end(tokens, i)
+            }
+        } else if item_k == TokKind.KwMod {
+            i = i + 1
+            if chk_kind(tokens, i) == TokKind.Ident {
+                i = i + 1
+            }
+            if chk_kind(tokens, i) == TokKind.LBrace {
+                let mod_end = chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+                chk_analyze_items_range(file_name, src, tokens, i + 1, mod_end - 1, false, user_caps, inout fns, inout fn_caps, inout fn_cap_params, inout diags)
+                i = mod_end
+            } else {
+                i = chk_skip_to_stmt_end(tokens, i)
+            }
+        } else {
+            let stmt_start = i
+            let mut item_cp: Vec<String> = Vec.new()
+            if item_k == TokKind.KwUnique || item_k == TokKind.KwView {
+                i = i + 1
+            }
+            if chk_kind(tokens, i) == TokKind.KwStruct || chk_kind(tokens, i) == TokKind.KwEnum || chk_kind(tokens, i) == TokKind.KwType {
+                i = i + 1
+                if chk_kind(tokens, i) == TokKind.Ident {
+                    i = i + 1
+                }
+                i = chk_skip_generics(src, tokens, i, inout item_cp)
+            }
+            let stmt_end = if chk_kind(tokens, i) == TokKind.LBrace || item_k == TokKind.KwStruct || item_k == TokKind.KwEnum || item_k == TokKind.KwUnique || item_k == TokKind.KwView || item_k == TokKind.KwExtern || item_k == TokKind.KwComptime {
+                while i < range_end && chk_kind(tokens, i) != TokKind.LBrace && chk_kind(tokens, i) != TokKind.Semi && chk_kind(tokens, i) != TokKind.Eof {
+                    i = i + 1
+                }
+                if chk_kind(tokens, i) == TokKind.LBrace {
+                    chk_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+                } else {
+                    chk_skip_to_stmt_end(tokens, i)
+                }
+            } else {
+                chk_skip_to_stmt_end(tokens, i)
+            }
+            let empty_cp: Vec<String> = Vec.new()
+            chk_validate_uses_in_range(file_name, src, tokens, stmt_start, stmt_end, user_caps, item_cp, empty_cp, inout diags)
+            if stmt_end <= stmt_start {
+                i = stmt_start + 1
+            } else {
+                i = stmt_end
+            }
+        }
+        i = chk_skip_semis(tokens, i)
+    }
+}
+
+fn chk_expand_cap_into(
+    cap_name: str,
+    cap_aliases: Vec<CapAliasEdge>,
+    inout visited: Vec<String>,
+    inout out: Vec<String>,
+) {
+    if chk_contains_str(visited, cap_name) {
+        return
+    }
+    visited.push(cap_name.to_string())
+    let mut found_alias = false
+    let mut i: usize = 0
+    while i < cap_aliases.len() {
+        if cap_aliases[i].alias_name.as_str().eq(cap_name) {
+            found_alias = true
+            chk_expand_cap_into(cap_aliases[i].target_name.as_str(), cap_aliases, inout visited, inout out)
+        }
+        i = i + 1
+    }
+    if !found_alias && !chk_contains_str(out, cap_name) {
+        out.push(cap_name.to_string())
+    }
+}
+
+fn chk_expand_cap(cap_name: str, cap_aliases: Vec<CapAliasEdge>) -> Vec<String> {
+    let mut visited: Vec<String> = Vec.new()
+    let mut out: Vec<String> = Vec.new()
+    chk_expand_cap_into(cap_name, cap_aliases, inout visited, inout out)
+    return out
+}
+
+fn chk_with_stack_has(with_stack: Vec<WithEntry>, cap_needed: str) -> bool {
+    let mut i: usize = 0
+    while i < with_stack.len() {
+        if with_stack[i].cap_name.as_str().eq(cap_needed) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn chk_caller_has_cap(
+    caller: FnDeclInfo,
+    fn_caps: Vec<String>,
+    fn_cap_params: Vec<String>,
+    cap_aliases: Vec<CapAliasEdge>,
+    with_stack: Vec<WithEntry>,
+    cap_needed: str,
+) -> bool {
+    if chk_with_stack_has(with_stack, cap_needed) {
+        return true
+    }
+    if caller.is_test && !caller.has_uses && chk_is_test_default_cap(cap_needed) {
+        return true
+    }
+    if caller.name.as_str().eq("main") && !caller.has_uses && chk_is_hosted_main_cap(cap_needed) {
+        return true
+    }
+    if chk_contains_str_slice(fn_cap_params, caller.cparam_start, caller.cparam_len, cap_needed) {
+        return true
+    }
+    let mut i: usize = 0
+    while i < caller.cap_len {
+        let decl_cap = fn_caps[caller.cap_start + i].as_str()
+        if decl_cap.eq(cap_needed) {
+            return true
+        }
+        let expanded = chk_expand_cap(decl_cap, cap_aliases)
+        if chk_contains_str(expanded, cap_needed) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn chk_find_fn_idx(fns: Vec<FnDeclInfo>, name: str) -> Option<usize> {
+    let mut i: usize = 0
+    while i < fns.len() {
+        if fns[i].name.as_str().eq(name) {
+            return Some(i)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+fn chk_check_call_at(
+    file_name: str,
+    src: str,
+    tokens: Vec<Token>,
+    call_tok_idx: usize,
+    caller_idx: usize,
+    fns: Vec<FnDeclInfo>,
+    fn_caps: Vec<String>,
+    fn_cap_params: Vec<String>,
+    cap_aliases: Vec<CapAliasEdge>,
+    with_stack: Vec<WithEntry>,
+    inout diags: Vec<Diag>,
+) {
+    let prev_k = if call_tok_idx > 0 { chk_kind(tokens, call_tok_idx - 1) } else { TokKind.Eof }
+    if prev_k == TokKind.Dot || prev_k == TokKind.KwFn || prev_k == TokKind.ColonColon {
+        return
+    }
+    let tok = chk_tok(tokens, call_tok_idx)
+    let callee_name = tok_text(src, tok)
+    let callee_idx = match chk_find_fn_idx(fns, callee_name) {
+        Some(idx) => idx,
+        None => return,
+    }
+    if callee_idx == caller_idx {
+        return
+    }
+    let caller = fns[caller_idx]
+    let callee = fns[callee_idx]
+    let mut i: usize = 0
+    while i < callee.cap_len {
+        let req_raw = fn_caps[callee.cap_start + i].as_str()
+        if !chk_contains_str_slice(fn_cap_params, callee.cparam_start, callee.cparam_len, req_raw) {
+            let expanded = chk_expand_cap(req_raw, cap_aliases)
+            let mut e_idx: usize = 0
+            while e_idx < expanded.len() {
+                let req_cap = expanded[e_idx].as_str()
+                if !chk_caller_has_cap(caller, fn_caps, fn_cap_params, cap_aliases, with_stack, req_cap) {
+                    let mut sb = StringBuilder.new()
+                    sb.push_str("Function `")
+                    sb.push_str(caller.name.as_str())
+                    sb.push_str("` calls `")
+                    sb.push_str(callee_name)
+                    sb.push_str("` which requires capability `")
+                    sb.push_str(req_cap)
+                    sb.push_str("`, missing from `uses [...]`.")
+                    let msg = sb.finish()
+                    diags.push(make_error("E_MISSING_CAP", file_name, tok.start, tok.end, msg.as_str()))
+                }
+                e_idx = e_idx + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn chk_scan_body_calls(
+    file_name: str,
+    src: str,
+    tokens: Vec<Token>,
+    caller_idx: usize,
+    fns: Vec<FnDeclInfo>,
+    fn_caps: Vec<String>,
+    fn_cap_params: Vec<String>,
+    cap_aliases: Vec<CapAliasEdge>,
+    inout diags: Vec<Diag>,
+) {
+    let f = fns[caller_idx]
+    if f.body_start == 0 || f.body_end <= f.body_start {
+        return
+    }
+    let mut depth: usize = 1
+    let mut with_stack: Vec<WithEntry> = Vec.new()
+    let mut pending_with: Vec<String> = Vec.new()
+    let mut i = f.body_start + 1
+    while i < f.body_end {
+        let k = chk_kind(tokens, i)
+        if k == TokKind.KwWith && chk_kind(tokens, i + 1) == TokKind.LBrace {
+            let hdr_end = chk_skip_balanced(tokens, i + 1, TokKind.LBrace, TokKind.RBrace)
+            let mut h = i + 2
+            let mut h_brace: usize = 0
+            let mut h_paren: usize = 0
+            let mut h_bracket: usize = 0
+            while h < hdr_end - 1 {
+                let hk = chk_kind(tokens, h)
+                if hk == TokKind.LBrace {
+                    h_brace = h_brace + 1
+                } else if hk == TokKind.RBrace {
+                    if h_brace > 0 { h_brace = h_brace - 1 }
+                } else if hk == TokKind.LParen {
+                    h_paren = h_paren + 1
+                } else if hk == TokKind.RParen {
+                    if h_paren > 0 { h_paren = h_paren - 1 }
+                } else if hk == TokKind.LBracket {
+                    h_bracket = h_bracket + 1
+                } else if hk == TokKind.RBracket {
+                    if h_bracket > 0 { h_bracket = h_bracket - 1 }
+                } else if h_brace == 0 && h_paren == 0 && h_bracket == 0 && hk == TokKind.Ident && chk_kind(tokens, h + 1) == TokKind.Colon {
+                    pending_with.push(chk_text(src, tokens, h).to_string())
+                } else if hk == TokKind.Ident && chk_kind(tokens, h + 1) == TokKind.LParen {
+                    chk_check_call_at(file_name, src, tokens, h, caller_idx, fns, fn_caps, fn_cap_params, cap_aliases, with_stack, inout diags)
+                }
+                h = h + 1
+            }
+            i = chk_skip_semis(tokens, hdr_end)
+            continue
+        }
+
+        if k == TokKind.LBrace {
+            depth = depth + 1
+            if !pending_with.is_empty() {
+                let mut pw: usize = 0
+                while pw < pending_with.len() {
+                    with_stack.push(WithEntry(depth: depth, cap_name: pending_with[pw].as_str().to_string()))
+                    pw = pw + 1
+                }
+                pending_with = Vec.new()
+            }
+        } else if k == TokKind.RBrace {
+            if depth > 0 {
+                depth = depth - 1
+            }
+            while !with_stack.is_empty() && with_stack[with_stack.len() - 1].depth > depth {
+                let _ = with_stack.pop()
+            }
+        } else if k == TokKind.Ident && chk_kind(tokens, i + 1) == TokKind.LParen {
+            chk_check_call_at(file_name, src, tokens, i, caller_idx, fns, fn_caps, fn_cap_params, cap_aliases, with_stack, inout diags)
+        }
+        i = i + 1
+    }
+}
+
+pub fn check_source(file_name: str, src: str) -> CheckResult uses [Alloc] {
+    let parsed = parse_source(file_name, src)
+    let mut diags: Vec<Diag> = Vec.new()
+    let mut d_idx: usize = 0
+    while d_idx < parsed.diags.len() {
+        diags.push(parsed.diags[d_idx])
+        d_idx = d_idx + 1
+    }
+
+    let mut item_count: i64 = 0
+    let mut fn_count: i64 = 0
+    let mut struct_count: i64 = 0
+    let mut enum_count: i64 = 0
+    let mut cap_count: i64 = 0
+    let mut seen_defs: Vec<String> = Vec.new()
+
+    let mut it_idx: usize = 0
+    while it_idx < parsed.items.len() {
+        let it = parsed.items[it_idx]
+        item_count = item_count + 1
+        match it.kind {
+            ItemKind.Fn => { fn_count = fn_count + 1 },
+            ItemKind.Struct => { struct_count = struct_count + 1 },
+            ItemKind.Enum => { enum_count = enum_count + 1 },
+            ItemKind.Cap => { cap_count = cap_count + 1 },
+            _ => {},
+        }
+        if chk_is_dup_checked_kind(it.kind) {
+            let nm = it.name.as_str()
+            if !nm.eq("") && !nm.eq("<error>") {
+                if chk_contains_str(seen_defs, nm) {
+                    let mut sb = StringBuilder.new()
+                    sb.push_str("Duplicate top-level definition `")
+                    sb.push_str(nm)
+                    sb.push_str("`.")
+                    let msg = sb.finish()
+                    diags.push(make_error("E_DUPLICATE_DEF", file_name, it.span.start, it.span.end, msg.as_str()))
+                } else {
+                    seen_defs.push(nm.to_string())
+                }
+            }
+        }
+        it_idx = it_idx + 1
+    }
+
+    let lexed = lex_source(file_name, src)
+    let tokens = lexed.tokens
+    let mut user_caps: Vec<String> = Vec.new()
+    let mut cap_aliases: Vec<CapAliasEdge> = Vec.new()
+    chk_collect_caps_range(src, tokens, 0, tokens.len(), inout user_caps, inout cap_aliases)
+
+    let mut fns: Vec<FnDeclInfo> = Vec.new()
+    let mut fn_caps: Vec<String> = Vec.new()
+    let mut fn_cap_params: Vec<String> = Vec.new()
+    chk_analyze_items_range(file_name, src, tokens, 0, tokens.len(), true, user_caps, inout fns, inout fn_caps, inout fn_cap_params, inout diags)
+
+    let mut f_idx: usize = 0
+    while f_idx < fns.len() {
+        chk_scan_body_calls(file_name, src, tokens, f_idx, fns, fn_caps, fn_cap_params, cap_aliases, inout diags)
+        f_idx = f_idx + 1
+    }
+
+    return CheckResult(
+        ok: diags.is_empty(),
+        item_count: item_count,
+        fn_count: fn_count,
+        struct_count: struct_count,
+        enum_count: enum_count,
+        cap_count: cap_count,
+        diags: diags,
+    )
+}
