@@ -275,7 +275,7 @@ fn bootstrap_c11_seed_compiles_without_rust_and_reproduces_fixed_point() {
     let tmp = TempTestDir::new("seed");
     let root = repo_root();
     let seed_c = root.join("bootstrap/faroc.c");
-    let rt_dir = root.join("crates/faro-c11/runtime");
+    let rt_dir = root.join("runtime");
     let seed_bin = tmp.path.join("faroc_seed");
 
     // Compile bootstrap/faroc.c directly with C11 compiler and runtime sources (no Rust).

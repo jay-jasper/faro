@@ -112,9 +112,9 @@ Faro's compiler frontend, tooling, and native C11 compiler are implemented in Fa
 
 ```bash
 cc -std=c11 -Wall -Wextra -Werror -O2 \
-  -Icrates/faro-c11/runtime \
+  -Iruntime \
   bootstrap/faroc.c \
-  crates/faro-c11/runtime/faro_rt.c \
+  runtime/faro_rt.c \
   -pthread -o faroc
 ./faroc emit-c --check-leaks -o faroc_next.c \
   selfhost/faroc/src/ast.faro selfhost/faroc/src/lexer.faro \
@@ -135,7 +135,7 @@ cc -std=c11 -Wall -Wextra -Werror -O2 \
 
 ```bash
 # C11 runtime strict ISO C11 check
-cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c crates/faro-c11/runtime/faro_rt.c -o /dev/null
+cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
 # Rust workspace format, tests (501 tests), clippy, and Phase 0a Rust baseline
 cargo fmt --all -- --check

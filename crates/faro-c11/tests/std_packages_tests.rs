@@ -226,7 +226,7 @@ fn std_core_compiles_zero_libc_freestanding() {
     let obj_path = dir.path.join("std_core_freestanding.o");
     fs::write(&c_path, &emitted.c_source).expect("write std_core_freestanding.c");
 
-    let runtime_dir = root.join("crates/faro-c11/runtime");
+    let runtime_dir = root.join("runtime");
     let cc = std::env::var("CC")
         .ok()
         .filter(|s| !s.trim().is_empty())

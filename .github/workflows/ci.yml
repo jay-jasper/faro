@@ -33,7 +33,7 @@ jobs:
         run: brew install z3
 
       - name: Verify C11 runtime (strict ISO C11)
-        run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c crates/faro-c11/runtime/faro_rt.c -o /dev/null
+        run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
       - name: Rust format check
         run: cargo fmt --all -- --check
@@ -76,9 +76,9 @@ jobs:
       - name: Compile C11 bootstrap seed without Rust
         run: |
           cc -std=c11 -Wall -Wextra -Werror -O2 \
-            -Icrates/faro-c11/runtime \
+            -Iruntime \
             bootstrap/faroc.c \
-            crates/faro-c11/runtime/faro_rt.c \
+            runtime/faro_rt.c \
             -pthread -o /tmp/faroc_seed
 
       - name: Verify fixed-point C11 emission & zero leaks

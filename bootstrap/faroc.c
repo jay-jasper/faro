@@ -20392,7 +20392,7 @@ FaroUnit faro_fn_cli_cmd_build(FaroVec v_args, size_t v_start_idx) {
     (void)v_out_bin_8641;
     bool v_has_out_8642 = false;
     (void)v_has_out_8642;
-    FaroStr v_rt_dir_8643 = faro_str_static("crates/faro-c11/runtime", (size_t)23);
+    FaroStr v_rt_dir_8643 = faro_str_static("runtime", (size_t)7);
     (void)v_rt_dir_8643;
     FaroVec _t8644 = faro_vec_new(FARO_OPS_String);
     FaroVec v_files_8645 = _t8644;

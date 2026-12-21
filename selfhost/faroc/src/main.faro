@@ -213,7 +213,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
     let mut check_leaks = false
     let mut out_bin = "".to_string()
     let mut has_out = false
-    let mut rt_dir = "crates/faro-c11/runtime".to_string()
+    let mut rt_dir = "runtime".to_string()
     let mut files: Vec<String> = Vec.new()
 
     let mut i = start_idx

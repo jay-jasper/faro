@@ -10,9 +10,9 @@ From the repository root:
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -O2 \
-  -Icrates/faro-c11/runtime \
+  -Iruntime \
   bootstrap/faroc.c \
-  crates/faro-c11/runtime/faro_rt.c \
+  runtime/faro_rt.c \
   -pthread -o faroc
 ```
 
@@ -33,5 +33,5 @@ Re-emit `faroc` from its Faro sources using the seed binary and verify byte-for-
 ## Compile a Faro Program with the Seed
 
 ```sh
-./faroc build --check-leaks --rt crates/faro-c11/runtime -o hello path/to/hello.faro
+./faroc build --check-leaks --rt runtime -o hello path/to/hello.faro
 ```

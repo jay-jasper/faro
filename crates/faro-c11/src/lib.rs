@@ -17,13 +17,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Embedded C11 header for the hosted Perceus runtime.
-pub const FARO_RT_H: &str = include_str!("../runtime/faro_rt.h");
+pub const FARO_RT_H: &str = include_str!("../../../runtime/faro_rt.h");
 
 /// Embedded C11 implementation for the hosted Perceus runtime.
-pub const FARO_RT_C: &str = include_str!("../runtime/faro_rt.c");
+pub const FARO_RT_C: &str = include_str!("../../../runtime/faro_rt.c");
 
 /// Embedded freestanding ISO C11 runtime header (zero libc, zero heap).
-pub const FARO_RT_FREESTANDING_H: &str = include_str!("../runtime/faro_rt_freestanding.h");
+pub const FARO_RT_FREESTANDING_H: &str = include_str!("../../../runtime/faro_rt_freestanding.h");
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
