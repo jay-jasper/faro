@@ -40,6 +40,7 @@ dependencies = [
  "faro-c11",
  "faro-check",
  "faro-diag",
+ "faro-fmt",
  "faro-mcp",
  "faro-mir",
  "faro-syntax",

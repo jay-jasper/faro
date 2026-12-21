@@ -6,6 +6,7 @@ use faro_c11::{
 };
 use faro_check::{check_workspace, check_workspace_detailed, CheckedWorkspace, SourceFile};
 use faro_diag::{escape_json_str, write_diagnostic, CheckReport, Diagnostic, Span};
+use faro_fmt::{format_source, FormatOptions, FormatResult};
 use faro_mir::{
     lower_workspace, ContractMode, EvalOutcome, Interpreter, MirProgram, RuntimeConfig,
     TestCaseResult, TestSuiteReport, Value,
@@ -28,7 +29,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--freestanding] [--verify-elide] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--backend=mir|c11] [--verify] [--tier3] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro fmt [--check] [--stdout] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--freestanding] [--verify-elide] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--backend=mir|c11] [--verify] [--tier3] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -256,7 +257,7 @@ fn collect_faro_paths(input: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     Ok(())
 }
 
-fn collect_workspace_sources(paths: &[String]) -> Result<Vec<SourceFile>, String> {
+fn collect_unique_faro_paths(paths: &[String]) -> Result<Vec<PathBuf>, String> {
     let mut raw_files = Vec::new();
     for input in paths {
         collect_faro_paths(Path::new(input), &mut raw_files)?;
@@ -272,6 +273,11 @@ fn collect_workspace_sources(paths: &[String]) -> Result<Vec<SourceFile>, String
     if files.is_empty() {
         return Err("no `.faro` files found in specified path(s).".to_string());
     }
+    Ok(files)
+}
+
+fn collect_workspace_sources(paths: &[String]) -> Result<Vec<SourceFile>, String> {
+    let files = collect_unique_faro_paths(paths)?;
 
     let mut source_files = Vec::with_capacity(files.len());
     for path in &files {
@@ -1689,6 +1695,101 @@ fn run_mcp(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_fmt(args: &[String]) -> ExitCode {
+    let mut check_only = false;
+    let mut to_stdout = false;
+    let mut inputs: Vec<String> = Vec::new();
+    for arg in args {
+        if arg == "--check" {
+            check_only = true;
+        } else if arg == "--stdout" {
+            to_stdout = true;
+        } else if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro fmt`: {arg}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        } else {
+            inputs.push(arg.clone());
+        }
+    }
+    if check_only && to_stdout {
+        eprintln!("Cannot combine `--check` and `--stdout` for `faro fmt`.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+    if inputs.is_empty() {
+        eprintln!("`faro fmt` requires at least one file or directory.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+
+    let paths = match collect_unique_faro_paths(&inputs) {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("error: {err}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
+    };
+    if to_stdout && paths.len() != 1 {
+        eprintln!("`faro fmt --stdout` requires exactly one `.faro` file.");
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+
+    let opts = FormatOptions::default();
+    let mut formatted_files: Vec<(PathBuf, FormatResult)> = Vec::with_capacity(paths.len());
+    let mut all_diags: Vec<Diagnostic> = Vec::new();
+    for path in paths {
+        let source = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) => {
+                eprintln!("error: failed to read {}: {err}", path.display());
+                return ExitCode::from(1);
+            }
+        };
+        let display_name = path.to_string_lossy();
+        match format_source(&display_name, &source, &opts) {
+            Ok(result) => formatted_files.push((path, result)),
+            Err(diags) => all_diags.extend(diags),
+        }
+    }
+    if !all_diags.is_empty() {
+        print_diagnostics_stderr(&all_diags);
+        return ExitCode::from(1);
+    }
+
+    if to_stdout {
+        print!("{}", formatted_files[0].1.formatted);
+        return ExitCode::SUCCESS;
+    }
+
+    if check_only {
+        let mut any_changed = false;
+        for (path, result) in &formatted_files {
+            if result.changed {
+                eprintln!("would reformat: {}", path.display());
+                any_changed = true;
+            }
+        }
+        return if any_changed {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
+    for (path, result) in &formatted_files {
+        if result.changed {
+            if let Err(err) = fs::write(path, &result.formatted) {
+                eprintln!("error: failed to write {}: {err}", path.display());
+                return ExitCode::from(1);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -1698,6 +1799,7 @@ fn main() -> ExitCode {
 
     match cmd {
         "check" => run_check(&args[1..]),
+        "fmt" => cmd_fmt(&args[1..]),
         "audit" => run_audit(&args[1..]),
         "run" => run_run(&args[1..]),
         "build" => cmd_build(&args[1..]),

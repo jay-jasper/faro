@@ -2725,3 +2725,131 @@ fn build_verify_elide_omits_contract_traps_for_proven_find() {
         );
     }
 }
+
+#[test]
+fn fmt_stdout_check_and_in_place_round_trip() {
+    let tmp = McpTempDir::new("fmt_round_trip");
+    let messy = concat!(
+        "pub  struct   Pair<T,U> {\n",
+        "first : T ,\n",
+        "second:U\n",
+        "}\n\n\n",
+        "pub fn add( a:u64,b : u64 )->u64{\n",
+        "return a+b\n",
+        "}\n",
+    );
+    let expected = concat!(
+        "pub struct Pair<T, U> {\n",
+        "    first: T,\n",
+        "    second: U\n",
+        "}\n\n",
+        "pub fn add(a: u64, b: u64) -> u64 {\n",
+        "    return a + b\n",
+        "}\n",
+    );
+    let file = tmp.write("messy.faro", messy);
+
+    // `--stdout` prints canonical output without modifying the file.
+    let stdout_out = faro_bin()
+        .args(["fmt", "--stdout", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&stdout_out.stderr)
+    );
+    assert_eq!(String::from_utf8(stdout_out.stdout).unwrap(), expected);
+    assert_eq!(fs::read_to_string(&file).unwrap(), messy);
+
+    // `--check` exits 1 and reports the file path on stderr before formatting.
+    let check_before = faro_bin()
+        .args(["fmt", "--check", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(check_before.status.code(), Some(1));
+    let check_stderr = String::from_utf8(check_before.stderr).unwrap();
+    assert!(
+        check_stderr.contains(file.to_str().unwrap()),
+        "expected file path in stderr, got: {check_stderr}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), messy);
+
+    // Default in-place `faro fmt` exits 0 and rewrites the file canonically.
+    let fmt_in_place = faro_bin()
+        .args(["fmt", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fmt_in_place.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&fmt_in_place.stderr)
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+
+    // `--check` exits 0 once formatted.
+    let check_after = faro_bin()
+        .args(["fmt", "--check", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        check_after.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_after.stderr)
+    );
+}
+
+#[test]
+fn fmt_rejects_syntax_errors_without_modifying_file_and_invalid_flags() {
+    let tmp = McpTempDir::new("fmt_errors");
+    let invalid_src = "pub fn broken( -> u64 { return 1 }\n";
+    let bad_file = tmp.write("broken.faro", invalid_src);
+    let good_file = tmp.write("good.faro", "pub fn ok( )->u64{return 1}\n");
+    let empty_dir = tmp.path.join("empty_dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    // Syntax error exits 1 and leaves both files untouched.
+    let err_out = faro_bin()
+        .args([
+            "fmt",
+            bad_file.to_str().unwrap(),
+            good_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(err_out.status.code(), Some(1));
+    assert!(!err_out.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&bad_file).unwrap(), invalid_src);
+    assert_eq!(
+        fs::read_to_string(&good_file).unwrap(),
+        "pub fn ok( )->u64{return 1}\n"
+    );
+
+    // Invalid CLI flag combinations & usage errors all exit 2.
+    for args in [
+        vec!["fmt", "--check", "--stdout", good_file.to_str().unwrap()],
+        vec![
+            "fmt",
+            "--stdout",
+            bad_file.to_str().unwrap(),
+            good_file.to_str().unwrap(),
+        ],
+        vec!["fmt", "--bogus", good_file.to_str().unwrap()],
+        vec!["fmt"],
+        vec!["fmt", "/nonexistent/does_not_exist.faro"],
+        vec!["fmt", empty_dir.to_str().unwrap()],
+    ] {
+        let out = faro_bin().args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {:?}, got {:?}, stderr: {}",
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
