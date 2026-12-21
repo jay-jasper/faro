@@ -10,6 +10,7 @@ members = [
     "crates/faro-mir",
     "crates/faro-verify",
     "crates/faro-c11",
+    "crates/faro-pkg",
     "crates/faro-cli",
     "crates/faro-mcp",
 ]
