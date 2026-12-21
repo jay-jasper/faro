@@ -2,7 +2,7 @@
 
 **Faro** is a self-hosted systems-to-application programming language designed around two core principles: **AI writes it reliably, humans audit it accurately**.
 
-- **100% Self-Hosted, Zero-Rust Build**: `faroc` is written in Faro (`selfhost/faroc/`), compiles to deterministic ISO C11 linked against `runtime/faro_rt.{h,c}` (zero third-party dependencies), and bootstraps from the frozen C11 seed [`bootstrap/faroc.c`](bootstrap/faroc.c) using only a standard C11 compiler (`cc`).
+- **100% Self-Hosted, Zero-Rust Build**: `faroc` is written in Faro (`compiler/faroc/`), compiles to deterministic ISO C11 linked against `runtime/faro_rt.{h,c}` (zero third-party dependencies), and bootstraps from the frozen C11 seed [`bootstrap/faroc.c`](bootstrap/faroc.c) using only a standard C11 compiler (`cc`).
   - *Historical note*: the original v1 Rust bootstrap compiler (`crates/`) is permanently preserved at git tag **`v1-rust-bootstrap`**.
 - **Strict LL(1) grammar** (`spec/grammar/faro.ebnf`, 0 conflicts) with a compact AI primer (`spec/ai-primer.md`, ≤ 6k tokens) + std card (`spec/ai-std-card.md`, ≤ 1.5k tokens).
 - **Explicit capabilities & zero hidden allocation** (`uses [...]`, `with { Cap: impl }`): pure functions are visibly pure; `--freestanding` functions emit zero heap allocations, zero libc imports, and zero reference-counting instructions.
@@ -14,14 +14,14 @@
 ## Quick Start (Pure C11, Zero Rust Required)
 
 ```bash
-# Bootstrap build/faroc, verify 3-stage fixed point, and run all std/ + selfhost/ tests
+# Bootstrap build/faroc, verify 3-stage fixed point, and run all std/ + compiler/ tests
 make check-all
 
 # Individual targets
 make bootstrap          # cc -std=c11 bootstrap/faroc.c runtime/faro_rt.c -> build/faroc
 make verify-fixed-point # diff -u bootstrap/faroc.c build/faroc_next.c (byte-for-byte identical)
 make test-std           # runs all 6 std/* packages (25 @tests, 0 leaks) + freestanding std/core
-make test-selfhost      # runs selfhost/faroc unit tests (9 @tests, 0 leaks)
+make test-compiler      # runs compiler/faroc unit tests (9 @tests, 0 leaks)
 make clean              # removes build/
 ```
 
@@ -44,7 +44,7 @@ make clean              # removes build/
 | --- | --- |
 | `bootstrap/` | Frozen pure-ISO-C11 self-hosted seed (`bootstrap/faroc.c`) & bootstrap guide ([bootstrap/README.md](bootstrap/README.md)) |
 | `runtime/` | Zero-dependency ISO C11 hosted Perceus/FBIP runtime (`faro_rt.{h,c}`) & zero-libc freestanding header (`faro_rt_freestanding.h`) |
-| `selfhost/` | 100%-Faro self-hosted compiler & tools (`faroc`, `faro_diag`, `faro_syntax`, `faro_check`, `faro_pkg`, `faro_audit`, `faro_fmt`) |
+| `compiler/` | 100%-Faro self-hosted compiler & tools (`faroc`, `faro_diag`, `faro_syntax`, `faro_check`, `faro_pkg`, `faro_audit`, `faro_fmt`) |
 | `std/` | Modular 100%-Faro standard library packages (`std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, `std/testing`; see [std/README.md](std/README.md)) |
 | `spec/` | Language specification, LL(1) EBNF grammar (`spec/grammar/faro.ebnf`), AI primer, prelude, and valid/invalid examples |
 | `examples/` | Bare-metal QEMU ARM64 PL011 UART kernel template (`examples/baremetal_qemu_arm64/`) |
@@ -59,7 +59,7 @@ make clean              # removes build/
 # Strict pedantic C11 runtime check
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
-# Full zero-Rust bootstrap, 3-stage fixed point, all 6 std/* packages, freestanding std/core, and selfhost tests
+# Full zero-Rust bootstrap, 3-stage fixed point, all 6 std/* packages, freestanding std/core, and compiler tests
 make check-all && make clean
 
 # Grammar LL(1), primer budget, and Python tool tests

@@ -1,5 +1,5 @@
 [package]
-name = "faroc_selfhost"
-version = "0.1.0"
+name = "faroc"
+version = "0.2.0"
 kind = "bin"
 contracts = "none"

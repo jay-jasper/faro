@@ -1,19 +1,19 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 
-SELFHOST_SRCS := \
-	selfhost/faroc/src/ast.faro \
-	selfhost/faroc/src/lexer.faro \
-	selfhost/faroc/src/parser.faro \
-	selfhost/faroc/src/codegen.faro \
-	selfhost/faroc/src/main.faro
+COMPILER_SRCS := \
+	compiler/faroc/src/ast.faro \
+	compiler/faroc/src/lexer.faro \
+	compiler/faroc/src/parser.faro \
+	compiler/faroc/src/codegen.faro \
+	compiler/faroc/src/main.faro
 
-SELFHOST_TEST_SRCS := \
-	selfhost/faroc/src/ast.faro \
-	selfhost/faroc/src/lexer.faro \
-	selfhost/faroc/src/parser.faro \
-	selfhost/faroc/src/codegen.faro \
-	selfhost/faroc/tests/frontend_test.faro
+COMPILER_TEST_SRCS := \
+	compiler/faroc/src/ast.faro \
+	compiler/faroc/src/lexer.faro \
+	compiler/faroc/src/parser.faro \
+	compiler/faroc/src/codegen.faro \
+	compiler/faroc/tests/frontend_test.faro
 
 STD_CORE_SRCS := \
 	std/core/src/ascii.faro \
@@ -31,9 +31,9 @@ STD_TEXT_SRCS := \
 	std/text/src/json.faro \
 	std/text/src/str_ext.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-selfhost clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler clean
 
-check-all: bootstrap verify-fixed-point test-std test-selfhost
+check-all: bootstrap verify-fixed-point test-std test-compiler
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -44,7 +44,7 @@ bootstrap: build/faroc
 verify-fixed-point: build/faroc
 	@mkdir -p build
 	./build/faroc --version
-	./build/faroc emit-c --check-leaks -o build/faroc_next.c $(SELFHOST_SRCS)
+	./build/faroc emit-c --check-leaks -o build/faroc_next.c $(COMPILER_SRCS)
 	diff -u bootstrap/faroc.c build/faroc_next.c
 
 test-std: build/faroc
@@ -58,9 +58,9 @@ test-std: build/faroc
 	./build/faroc emit-c --freestanding -o build/std_core_fs.c std/core/src/math.faro std/core/src/ascii.faro std/core/src/search.faro
 	$(CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/std_core_fs.c -o build/std_core_fs.o
 
-test-selfhost: build/faroc
+test-compiler: build/faroc
 	@mkdir -p build
-	./build/faroc test --rt runtime -o build/test_faroc $(SELFHOST_TEST_SRCS)
+	./build/faroc test --rt runtime -o build/test_faroc $(COMPILER_TEST_SRCS)
 
 clean:
 	rm -rf build

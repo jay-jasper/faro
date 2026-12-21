@@ -1,6 +1,6 @@
 # Zero-Rust C11 Bootstrap Seed
 
-`bootstrap/faroc.c` is the frozen, deterministic C11 emission of the self-hosted Faro compiler (`selfhost/faroc`), compiled with Perceus reference counting and leak checking enabled.
+`bootstrap/faroc.c` is the frozen, deterministic C11 emission of the self-hosted Faro compiler (`compiler/faroc`), compiled with Perceus reference counting and leak checking enabled.
 
 It allows bootstrapping `faroc` from scratch on any machine with only an ISO C11 compiler (`cc`) and POSIX threads — **no Rust toolchain required**.
 
@@ -14,9 +14,9 @@ make check-all
 
 Individual targets:
 - `make bootstrap`: compiles `bootstrap/faroc.c` + `runtime/faro_rt.c` into `build/faroc`.
-- `make verify-fixed-point`: re-emits `build/faroc_next.c` from `selfhost/faroc/src/*.faro` with `--check-leaks` and diffs against `bootstrap/faroc.c`.
+- `make verify-fixed-point`: re-emits `build/faroc_next.c` from `compiler/faroc/src/*.faro` with `--check-leaks` and diffs against `bootstrap/faroc.c`.
 - `make test-std`: runs tests for all 6 `std/*` packages and verifies freestanding zero-libc compilation of `std/core` (`faroc emit-c --freestanding`).
-- `make test-selfhost`: runs `selfhost/faroc/tests/frontend_test.faro`.
+- `make test-compiler`: runs `compiler/faroc/tests/frontend_test.faro`.
 - `make clean`: removes `build/`.
 
 ## Build `faroc` without Rust
@@ -37,11 +37,11 @@ Re-emit `faroc` from its Faro sources using the seed binary and verify byte-for-
 
 ```sh
 ./faroc emit-c --check-leaks -o faroc_next.c \
-  selfhost/faroc/src/ast.faro \
-  selfhost/faroc/src/lexer.faro \
-  selfhost/faroc/src/parser.faro \
-  selfhost/faroc/src/codegen.faro \
-  selfhost/faroc/src/main.faro && \
+  compiler/faroc/src/ast.faro \
+  compiler/faroc/src/lexer.faro \
+  compiler/faroc/src/parser.faro \
+  compiler/faroc/src/codegen.faro \
+  compiler/faroc/src/main.faro && \
   diff -u bootstrap/faroc.c faroc_next.c
 ```
 
