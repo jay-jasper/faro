@@ -10,14 +10,22 @@ from pathlib import Path
 import sys
 
 if __package__ and __package__.startswith("tools."):
-    from tools.phase0b.checker import check_faro_phase0b, ensure_faro_binary
+    from tools.phase0b.checker import (
+        check_faro_phase0b,
+        check_rust_phase0b,
+        ensure_faro_binary,
+    )
     from tools.phase0b.eval_runner import run_eval
     from tools.phase0b.gate_report import compute_phase0b_gate_report, render_markdown
 else:
     _tools_dir = str(Path(__file__).resolve().parents[1])
     if _tools_dir not in sys.path:
         sys.path.insert(0, _tools_dir)
-    from phase0b.checker import check_faro_phase0b, ensure_faro_binary
+    from phase0b.checker import (
+        check_faro_phase0b,
+        check_rust_phase0b,
+        ensure_faro_binary,
+    )
     from phase0b.eval_runner import run_eval
     from phase0b.gate_report import compute_phase0b_gate_report, render_markdown
 
@@ -80,6 +88,8 @@ def verify_manifest(manifest_path: Path, phase0b_dir: Path) -> tuple[dict, list[
         "prompt_file",
         "faro_reference",
         "faro_hidden_test",
+        "rust_reference",
+        "rust_hidden_test",
         "required_symbols",
     )
     for idx, prob in enumerate(problems):
@@ -89,7 +99,13 @@ def verify_manifest(manifest_path: Path, phase0b_dir: Path) -> tuple[dict, list[
         for key in required_prob_keys:
             if key not in prob:
                 errors.append(f"Problem {prob.get('id', idx)} missing key '{key}'")
-        for file_key in ("prompt_file", "faro_reference", "faro_hidden_test"):
+        for file_key in (
+            "prompt_file",
+            "faro_reference",
+            "faro_hidden_test",
+            "rust_reference",
+            "rust_hidden_test",
+        ):
             rel = prob.get(file_key)
             if isinstance(rel, str):
                 target = phase0b_dir / rel
@@ -131,43 +147,15 @@ def verify_references(
                         f"Core contract reference {pid} kill_rate_pct={outcome.kill_rate_pct:.1f}% < {min_kill_pct:.1f}%"
                     )
 
+        rust_src = (phase0b_dir / prob["rust_reference"]).read_text(encoding="utf-8")
+        rust_outcome = check_rust_phase0b(rust_src, prob, repo_root)
+        if not rust_outcome.ok or rust_outcome.diagnostics:
+            errors.append(
+                f"Rust reference {pid} failed check: {rust_outcome.raw_feedback or rust_outcome.diagnostics}"
+            )
+
     mean_core_kill = sum(core_rates) / len(core_rates) if core_rates else None
     return mean_core_kill, errors
-
-
-def _synthetic_zero_round_rust_trials(manifest: dict) -> list[dict]:
-    rust_trials: list[dict] = []
-    for prob in manifest.get("problems", []):
-        rust_trials.append(
-            {
-                "problem_id": prob["id"],
-                "category": prob["category"],
-                "core_contract": bool(prob.get("core_contract", False)),
-                "third_party_holdout": bool(prob.get("third_party_holdout", False)),
-                "lang": "rust",
-                "model": "synthetic-rust-zero-round",
-                "sample_idx": 0,
-                "max_rounds": 3,
-                "passed": True,
-                "passed_round": 0,
-                "repair_rounds": 0,
-                "penalized_repair_rounds": 0,
-                "estimated_tokens": 0,
-                "contract_kill_rate_pct": None,
-                "rounds": [
-                    {
-                        "round": 0,
-                        "elapsed_ms": 0,
-                        "ok": True,
-                        "tests_passed": 1,
-                        "tests_failed": 0,
-                        "error_codes": [],
-                        "kill_rate_pct": None,
-                    }
-                ],
-            }
-        )
-    return rust_trials
 
 
 def verify_dry_run(
@@ -176,17 +164,16 @@ def verify_dry_run(
     repo_root: Path,
 ) -> tuple[dict, list[str]]:
     errors: list[str] = []
-    faro_trials = run_eval(
+    trials = run_eval(
         provider_name="reference",
         models=["reference"],
-        langs=["faro"],
+        langs=["faro", "rust"],
         samples=1,
         max_rounds=3,
         repo_root=repo_root,
         manifest_path=manifest_path,
         out_path=None,
     )
-    trials = faro_trials + _synthetic_zero_round_rust_trials(manifest)
     report = compute_phase0b_gate_report(trials, manifest)
     md = render_markdown(report)
 
@@ -199,6 +186,11 @@ def verify_dry_run(
         errors.append(f"Dry-run faro pass_at_1={faro_summary['pass_at_1']} (expected 1.0)")
     if faro_summary["pass_at_3"] != 1.0:
         errors.append(f"Dry-run faro pass_at_3={faro_summary['pass_at_3']} (expected 1.0)")
+    rust_summary = report["by_lang"]["rust"]
+    if rust_summary["pass_at_1"] != 1.0:
+        errors.append(f"Dry-run rust pass_at_1={rust_summary['pass_at_1']} (expected 1.0)")
+    if rust_summary["pass_at_3"] != 1.0:
+        errors.append(f"Dry-run rust pass_at_3={rust_summary['pass_at_3']} (expected 1.0)")
     g4_actual = report["gates"]["gate_core_contract_kill_rate"]["actual"]
     if g4_actual is None or g4_actual < 80.0:
         errors.append(
@@ -251,6 +243,7 @@ def verify_suite(
         f"{len(problems)} problems ({cat_summary}), "
         f"holdout={holdout_count}/{len(problems)} ({holdout_count / len(problems):.1%}), "
         f"{len(problems)} Faro refs ok (core_contract mean kill_rate={kill_str}), "
+        f"{len(problems)} Rust refs ok, "
         f"dry-run verdict={report['verdict']} "
         f"(pass@1={faro_stats['pass_at_1']:.1%}, pass@3={faro_stats['pass_at_3']:.1%}, repair_rounds={rr_str})."
     )

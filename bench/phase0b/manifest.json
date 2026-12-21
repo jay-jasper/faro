@@ -2,10 +2,10 @@
   "version": "phase0b-v1",
   "gate": {
     "min_pass_at_3": 0.85,
-    "min_repair_round_reduction_vs_rust": 0.30,
+    "min_repair_round_reduction_vs_rust": 0.3,
     "max_repeated_error_code_problems": 3,
-    "min_core_contract_kill_rate": 0.80,
-    "min_third_party_holdout_ratio": 0.30,
+    "min_core_contract_kill_rate": 0.8,
+    "min_third_party_holdout_ratio": 0.3,
     "max_repair_rounds": 3,
     "min_samples_per_problem": 5
   },
@@ -26,7 +26,9 @@
         "UartTx.map_at",
         "UartTx.discard",
         "uart_send_str"
-      ]
+      ],
+      "rust_reference": "references/rust/b01_uart_tx_driver.rs",
+      "rust_hidden_test": "tests_rust/b01_uart_tx_driver_test.rs"
     },
     {
       "id": "b02_gpio_pin_ctrl",
@@ -45,7 +47,9 @@
         "GpioPort.write_pins",
         "GpioPort.read_pins",
         "GpioPort.discard"
-      ]
+      ],
+      "rust_reference": "references/rust/b02_gpio_pin_ctrl.rs",
+      "rust_hidden_test": "tests_rust/b02_gpio_pin_ctrl_test.rs"
     },
     {
       "id": "b03_timer_compare",
@@ -63,7 +67,9 @@
         "TimerDev.arm_oneshot",
         "TimerDev.poll_expired",
         "TimerDev.discard"
-      ]
+      ],
+      "rust_reference": "references/rust/b03_timer_compare.rs",
+      "rust_hidden_test": "tests_rust/b03_timer_compare_test.rs"
     },
     {
       "id": "b04_spi_shift_reg",
@@ -80,7 +86,9 @@
         "SpiMaster.map_at",
         "SpiMaster.transfer_byte",
         "SpiMaster.discard"
-      ]
+      ],
+      "rust_reference": "references/rust/b04_spi_shift_reg.rs",
+      "rust_hidden_test": "tests_rust/b04_spi_shift_reg_test.rs"
     },
     {
       "id": "b05_dma_ring_desc",
@@ -98,7 +106,9 @@
         "DmaTxRing.init",
         "DmaTxRing.submit_one",
         "DmaTxRing.discard"
-      ]
+      ],
+      "rust_reference": "references/rust/b05_dma_ring_desc.rs",
+      "rust_hidden_test": "tests_rust/b05_dma_ring_desc_test.rs"
     },
     {
       "id": "b06_irq_mask_ack",
@@ -117,7 +127,9 @@
         "IrqCtrl.mask",
         "IrqCtrl.ack_highest_pending",
         "IrqCtrl.discard"
-      ]
+      ],
+      "rust_reference": "references/rust/b06_irq_mask_ack.rs",
+      "rust_hidden_test": "tests_rust/b06_irq_mask_ack_test.rs"
     },
     {
       "id": "b07_watchdog_feeder",
@@ -136,7 +148,9 @@
         "Watchdog.kick",
         "Watchdog.disable",
         "Watchdog.discard"
-      ]
+      ],
+      "rust_reference": "references/rust/b07_watchdog_feeder.rs",
+      "rust_hidden_test": "tests_rust/b07_watchdog_feeder_test.rs"
     },
     {
       "id": "a01_binary_search_verified",
@@ -149,7 +163,9 @@
       "faro_hidden_test": "tests/a01_binary_search_verified_test.faro",
       "required_symbols": [
         "binary_search"
-      ]
+      ],
+      "rust_reference": "references/rust/a01_binary_search_verified.rs",
+      "rust_hidden_test": "tests_rust/a01_binary_search_verified_test.rs"
     },
     {
       "id": "a02_rle_codec",
@@ -165,7 +181,9 @@
         "RleErr",
         "rle_encode",
         "rle_decode"
-      ]
+      ],
+      "rust_reference": "references/rust/a02_rle_codec.rs",
+      "rust_hidden_test": "tests_rust/a02_rle_codec_test.rs"
     },
     {
       "id": "a03_csv_field_count",
@@ -180,7 +198,9 @@
         "CsvErr",
         "csv_count_fields",
         "csv_nth_field"
-      ]
+      ],
+      "rust_reference": "references/rust/a03_csv_field_count.rs",
+      "rust_hidden_test": "tests_rust/a03_csv_field_count_test.rs"
     },
     {
       "id": "a04_http_status_line",
@@ -195,7 +215,9 @@
         "HttpLineErr",
         "StatusLine",
         "parse_status_line"
-      ]
+      ],
+      "rust_reference": "references/rust/a04_http_status_line.rs",
+      "rust_hidden_test": "tests_rust/a04_http_status_line_test.rs"
     },
     {
       "id": "a05_bounded_ring_buf",
@@ -214,7 +236,9 @@
         "RingBuf.capacity",
         "RingBuf.push",
         "RingBuf.pop"
-      ]
+      ],
+      "rust_reference": "references/rust/a05_bounded_ring_buf.rs",
+      "rust_hidden_test": "tests_rust/a05_bounded_ring_buf_test.rs"
     },
     {
       "id": "a06_topo_ready_count",
@@ -229,7 +253,9 @@
         "DagErr",
         "Edge",
         "topo_sort"
-      ]
+      ],
+      "rust_reference": "references/rust/a06_topo_ready_count.rs",
+      "rust_hidden_test": "tests_rust/a06_topo_ready_count_test.rs"
     },
     {
       "id": "a07_interval_overlap",
@@ -244,7 +270,9 @@
         "Interval",
         "intervals_overlap",
         "merge_sorted_intervals"
-      ]
+      ],
+      "rust_reference": "references/rust/a07_interval_overlap.rs",
+      "rust_hidden_test": "tests_rust/a07_interval_overlap_test.rs"
     },
     {
       "id": "a08_bracket_balance",
@@ -258,7 +286,9 @@
       "required_symbols": [
         "BalanceReport",
         "check_brackets"
-      ]
+      ],
+      "rust_reference": "references/rust/a08_bracket_balance.rs",
+      "rust_hidden_test": "tests_rust/a08_bracket_balance_test.rs"
     },
     {
       "id": "s01_order_service_db",
@@ -278,7 +308,9 @@
         "Db",
         "OrderBackend",
         "place_order"
-      ]
+      ],
+      "rust_reference": "references/rust/s01_order_service_db.rs",
+      "rust_hidden_test": "tests_rust/s01_order_service_db_test.rs"
     },
     {
       "id": "s02_ledger_transfer_atomic",
@@ -293,7 +325,9 @@
         "TransferErr",
         "Account",
         "transfer"
-      ]
+      ],
+      "rust_reference": "references/rust/s02_ledger_transfer_atomic.rs",
+      "rust_hidden_test": "tests_rust/s02_ledger_transfer_atomic_test.rs"
     },
     {
       "id": "s03_rate_limiter_clock",
@@ -309,7 +343,9 @@
         "RateWindow",
         "RateWindow.new",
         "RateWindow.allow"
-      ]
+      ],
+      "rust_reference": "references/rust/s03_rate_limiter_clock.rs",
+      "rust_hidden_test": "tests_rust/s03_rate_limiter_clock_test.rs"
     },
     {
       "id": "s04_cache_aside_service",
@@ -326,7 +362,9 @@
         "Cache",
         "ProfileRepo",
         "load_profile"
-      ]
+      ],
+      "rust_reference": "references/rust/s04_cache_aside_service.rs",
+      "rust_hidden_test": "tests_rust/s04_cache_aside_service_test.rs"
     },
     {
       "id": "s05_retry_backoff_rpc",
@@ -342,7 +380,9 @@
         "RpcClient",
         "Sleeper",
         "call_with_retry"
-      ]
+      ],
+      "rust_reference": "references/rust/s05_retry_backoff_rpc.rs",
+      "rust_hidden_test": "tests_rust/s05_retry_backoff_rpc_test.rs"
     },
     {
       "id": "s06_task_scope_fanout",
@@ -357,7 +397,9 @@
         "FanoutErr",
         "WorkerApi",
         "fanout_sum"
-      ]
+      ],
+      "rust_reference": "references/rust/s06_task_scope_fanout.rs",
+      "rust_hidden_test": "tests_rust/s06_task_scope_fanout_test.rs"
     },
     {
       "id": "s07_circuit_breaker",
@@ -375,7 +417,9 @@
         "Downstream",
         "CircuitBreaker.new",
         "CircuitBreaker.call"
-      ]
+      ],
+      "rust_reference": "references/rust/s07_circuit_breaker.rs",
+      "rust_hidden_test": "tests_rust/s07_circuit_breaker_test.rs"
     },
     {
       "id": "s08_unique_lease_guard",
@@ -393,7 +437,9 @@
         "ResourceLease.acquire",
         "ResourceLease.discard",
         "with_two_leases"
-      ]
+      ],
+      "rust_reference": "references/rust/s08_unique_lease_guard.rs",
+      "rust_hidden_test": "tests_rust/s08_unique_lease_guard_test.rs"
     },
     {
       "id": "v01_counter_panel",
@@ -408,7 +454,9 @@
         "CounterState",
         "init_counter_state",
         "counter_panel_view"
-      ]
+      ],
+      "rust_reference": "references/rust/v01_counter_panel.rs",
+      "rust_hidden_test": "tests_rust/v01_counter_panel_test.rs"
     },
     {
       "id": "v02_login_validation",
@@ -424,7 +472,9 @@
         "init_login_form",
         "is_login_form_valid",
         "login_form_view"
-      ]
+      ],
+      "rust_reference": "references/rust/v02_login_validation.rs",
+      "rust_hidden_test": "tests_rust/v02_login_validation_test.rs"
     },
     {
       "id": "v03_todo_filter_view",
@@ -441,7 +491,9 @@
         "TodoViewState",
         "remaining_todos",
         "todo_filter_view"
-      ]
+      ],
+      "rust_reference": "references/rust/v03_todo_filter_view.rs",
+      "rust_hidden_test": "tests_rust/v03_todo_filter_view_test.rs"
     },
     {
       "id": "v04_step_wizard",
@@ -457,7 +509,9 @@
         "init_wizard",
         "can_advance",
         "wizard_view"
-      ]
+      ],
+      "rust_reference": "references/rust/v04_step_wizard.rs",
+      "rust_hidden_test": "tests_rust/v04_step_wizard_test.rs"
     },
     {
       "id": "v05_cart_totals",
@@ -473,7 +527,9 @@
         "CartState",
         "compute_cart_total_cents",
         "cart_view"
-      ]
+      ],
+      "rust_reference": "references/rust/v05_cart_totals.rs",
+      "rust_hidden_test": "tests_rust/v05_cart_totals_test.rs"
     },
     {
       "id": "v06_settings_dirty_reset",
@@ -489,7 +545,9 @@
         "init_settings",
         "is_settings_dirty",
         "settings_view"
-      ]
+      ],
+      "rust_reference": "references/rust/v06_settings_dirty_reset.rs",
+      "rust_hidden_test": "tests_rust/v06_settings_dirty_reset_test.rs"
     },
     {
       "id": "v07_tab_banner_view",
@@ -505,7 +563,9 @@
         "BannerViewState",
         "init_banner_state",
         "tab_banner_view"
-      ]
+      ],
+      "rust_reference": "references/rust/v07_tab_banner_view.rs",
+      "rust_hidden_test": "tests_rust/v07_tab_banner_view_test.rs"
     }
   ]
 }
