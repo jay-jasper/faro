@@ -1,0 +1,58 @@
+@repr(C)
+pub struct Pl011Regs {
+    dr: Volatile<u32>,
+    _reserved: [u32; 5],
+    fr: Volatile<u32>,
+}
+
+comptime { assert(size_of(Pl011Regs) == 28) }
+
+pub cap Uart {
+    fn write_byte(inout self, b: u8)
+}
+
+pub unique struct Pl011Uart {
+    regs: Mmio<Pl011Regs>,
+}
+
+impl Pl011Uart {
+    pub fn new(take regs: Mmio<Pl011Regs>) -> Pl011Uart {
+        return Pl011Uart(regs: regs)
+    }
+
+    pub fn discard(take self) {
+    }
+}
+
+impl Uart for Pl011Uart uses [Hardware] {
+    fn write_byte(inout self, b: u8) {
+        while (self.regs.fr.read() & 0x20) != 0 {}
+        self.regs.dr.write(u32.from_u8(b))
+    }
+}
+
+fn uart_print(s: str) {
+    for b in s.bytes() {
+        Uart.write_byte(b)
+    }
+}
+
+@panic_handler
+pub fn kernel_panic(info: PanicInfo) -> Never uses [Hardware] {
+    while true {
+        unsafe { Hardware.asm("wfe") }
+    }
+}
+
+@export("kernel_main")
+pub fn kernel_main() -> Never uses [Hardware] {
+    let regs: Mmio<Pl011Regs> = unsafe { Hardware.map(0x0900_0000) }
+    let mut uart0 = Pl011Uart.new(regs)
+    with { Uart: inout uart0 } {
+        uart_print("FARO ARM64 OK\n")
+    }
+    uart0.discard()
+    while true {
+        unsafe { Hardware.asm("wfe") }
+    }
+}

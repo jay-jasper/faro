@@ -49,6 +49,7 @@ dependencies = [
  "faro-syntax",
  "faro-types",
  "faro-verify",
+ "faro-wasm",
 ]
 
 [[package]]
@@ -118,6 +119,17 @@ dependencies = [
 
 [[package]]
 name = "faro-verify"
+version = "0.1.0"
+dependencies = [
+ "faro-check",
+ "faro-diag",
+ "faro-mir",
+ "faro-syntax",
+ "faro-types",
+]
+
+[[package]]
+name = "faro-wasm"
 version = "0.1.0"
 dependencies = [
  "faro-check",

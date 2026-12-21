@@ -2235,33 +2235,40 @@ fn build_emit_wasm_and_arg_validation() {
         ])
         .output()
         .unwrap();
-    match wasm_out.status.code() {
-        Some(0) => {
-            assert!(
-                wasm_out_path.is_file(),
-                "expected wasm output {}",
-                wasm_out_path.display()
-            );
-            assert!(
-                fs::metadata(&wasm_out_path).unwrap().len() > 0,
-                "expected non-empty wasm output"
-            );
-        }
-        Some(1) => {
-            let stderr_lower = String::from_utf8_lossy(&wasm_out.stderr).to_lowercase();
-            assert!(
-                stderr_lower.contains("wasm")
-                    || stderr_lower.contains("linker")
-                    || stderr_lower.contains("sysroot"),
-                "expected clear wasm toolchain/linker/sysroot diagnostic, got: {}",
-                String::from_utf8_lossy(&wasm_out.stderr)
-            );
-        }
-        other => panic!(
-            "unexpected exit status {other:?} for faro build --emit=wasm; stderr: {}",
-            String::from_utf8_lossy(&wasm_out.stderr)
-        ),
-    }
+    assert_eq!(
+        wasm_out.status.code(),
+        Some(0),
+        "faro build --emit=wasm failed: stderr={}",
+        String::from_utf8_lossy(&wasm_out.stderr)
+    );
+    assert!(
+        wasm_out_path.is_file(),
+        "expected wasm output {}",
+        wasm_out_path.display()
+    );
+    let wasm_bytes = fs::read(&wasm_out_path).unwrap();
+    assert!(
+        wasm_bytes.starts_with(b"\0asm\x01\x00\x00\x00"),
+        "expected WebAssembly 1.0 magic header"
+    );
+
+    let node_out = Command::new("node")
+        .arg("-e")
+        .arg(
+            "const fs=require('fs'),assert=require('assert');\
+             (async()=>{const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]));\
+             assert.strictEqual(instance.exports.add_one(41n),42n);})()\
+             .catch(e=>{console.error(e);process.exit(1);});",
+        )
+        .arg(&wasm_out_path)
+        .output()
+        .expect("run node to verify emitted wasm");
+    assert!(
+        node_out.status.success(),
+        "node failed to execute emitted wasm: stdout={}, stderr={}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
 }
 
 #[test]

@@ -91,3 +91,31 @@ jobs:
             selfhost/faroc/src/codegen.faro \
             selfhost/faroc/src/main.faro
           diff -u bootstrap/faroc.c /tmp/faroc_next.c
+
+  baremetal-qemu-arm64:
+    name: Bare-Metal QEMU ARM64 UART
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install AArch64 cross-compiler & QEMU
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-system-arm
+
+      - name: Build bare-metal ARM64 kernel ELF
+        run: make -C examples/baremetal_qemu_arm64
+
+      - name: Boot in QEMU ARM64 virt and verify PL011 UART output
+        run: |
+          timeout 5s qemu-system-aarch64 \
+            -M virt \
+            -cpu cortex-a57 \
+            -nographic \
+            -kernel examples/baremetal_qemu_arm64/build/kernel.elf \
+            < /dev/null > /tmp/qemu_uart.log 2>&1 || true
+          cat /tmp/qemu_uart.log
+          grep -q "FARO ARM64 OK" /tmp/qemu_uart.log

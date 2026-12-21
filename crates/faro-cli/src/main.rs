@@ -1,8 +1,8 @@
 use faro_audit::audit_workspace;
 use faro_c11::{
     compile_c11_exe, compile_c11_freestanding_obj, compile_c11_obj, compile_c11_static_lib,
-    compile_c11_wasm, emit_c11, emit_c_abi_library, test_matches_filter,
-    write_freestanding_runtime_header, write_runtime_files, CAbiOptions, CcConfig, CodegenOptions,
+    emit_c11, emit_c_abi_library, test_matches_filter, write_freestanding_runtime_header,
+    write_runtime_files, CAbiOptions, CcConfig, CodegenOptions,
 };
 use faro_check::{check_workspace, check_workspace_detailed, CheckedWorkspace, SourceFile};
 use faro_diag::{escape_json_str, write_diagnostic, CheckReport, Diagnostic, Span};
@@ -697,6 +697,11 @@ fn cmd_build(args: &[String]) -> ExitCode {
             Ok(false) => {}
             Err(code) => return code,
         }
+        match parse_unique_str_option(args, &mut i, "-o", &mut out_opt, "build") {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(code) => return code,
+        }
         match parse_unique_str_option(args, &mut i, "--header", &mut header_opt, "build") {
             Ok(true) => continue,
             Ok(false) => {}
@@ -1113,36 +1118,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         EmitKind::Wasm => {
-            let bundle = match emit_c_abi_library(
-                &mir,
-                &CAbiOptions {
-                    header_guard: format!("{}_H", prefix.to_uppercase()),
-                    lib_prefix: prefix.clone(),
-                    contract_mode,
-                    proven_fns,
-                },
-            ) {
-                Ok(b) => b,
+            let wasm_bytes = match faro_wasm::emit_wasm_module(&mir) {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::from(1);
                 }
             };
-            let tmp = match BuildTempDir::new("faro_build_wasm") {
-                Ok(t) => t,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let tmp_c = tmp.path.join("lib.c");
-            if let Err(err) = fs::write(&tmp_c, &bundle.source_c) {
-                eprintln!(
-                    "error: failed to write temporary C source {}: {err}",
-                    tmp_c.display()
-                );
-                return ExitCode::from(1);
-            }
             let out_path = out_opt.map(PathBuf::from).unwrap_or_else(|| {
                 let file_name = format!("{prefix}.wasm");
                 match &default_out_dir {
@@ -1150,11 +1132,37 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     None => PathBuf::from(file_name),
                 }
             });
-            if let Err(err) = compile_c11_wasm(&tmp_c, &out_path, &cc_cfg) {
-                eprintln!("error: {err}");
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(err) = fs::create_dir_all(parent) {
+                        eprintln!(
+                            "error: failed to create directory {}: {err}",
+                            parent.display()
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if let Err(err) = fs::write(&out_path, &wasm_bytes) {
+                eprintln!("error: failed to write {}: {err}", out_path.display());
                 return ExitCode::from(1);
             }
             if let Some(header_path_str) = header_opt {
+                let bundle = match emit_c_abi_library(
+                    &mir,
+                    &CAbiOptions {
+                        header_guard: format!("{}_H", prefix.to_uppercase()),
+                        lib_prefix: prefix.clone(),
+                        contract_mode,
+                        proven_fns,
+                    },
+                ) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
                 let header_path = PathBuf::from(header_path_str);
                 if let Err(err) = write_file_with_parent(&header_path, &bundle.header_h) {
                     eprintln!("error: {err}");
