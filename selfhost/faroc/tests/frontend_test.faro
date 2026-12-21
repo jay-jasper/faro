@@ -1,0 +1,137 @@
+@test
+fn test_lexer_tokens_and_virtual_semis() {
+    let src = "pub fn add(a: i64, b: i64) -> i64 {\n    // comment\n    let x = a + b\n    /* nested /* c */ */\n    return x\n}\n"
+    let toks = lex_tokens(src)
+    assert(toks.len() > 0)
+    assert(toks[0].kind == TokKind.KwPub)
+    assert(toks[1].kind == TokKind.KwFn)
+    assert(toks[2].kind == TokKind.Ident)
+    assert(ast_str_eq(toks[2].text.as_str(), "add"))
+    assert(toks[toks.len() - 1].kind == TokKind.Eof)
+
+    let mut has_vsemi = false
+    let mut i: usize = 0
+    while i < toks.len() {
+        if toks[i].kind == TokKind.Semi && toks[i].is_virtual_semi {
+            has_vsemi = true
+        }
+        i = i + 1
+    }
+    assert(has_vsemi)
+}
+
+@test
+fn test_lexer_strings_ints_and_operators() {
+    let src = "\"hi\\n\\t\\\"x\\\"\" 42 0x2A 0b1010 0o12 -> => == != <= >= && || as"
+    let toks = lex_tokens(src)
+    assert(toks[0].kind == TokKind.StrLit)
+    assert(ast_str_eq(toks[0].text.as_str(), "hi\n\t\"x\""))
+    assert(toks[1].kind == TokKind.IntLit)
+    assert(toks[1].int_val == 42)
+    assert(toks[2].int_val == 42)
+    assert(toks[3].int_val == 10)
+    assert(toks[4].int_val == 10)
+    assert(toks[5].kind == TokKind.Arrow)
+    assert(toks[6].kind == TokKind.FatArrow)
+    assert(toks[7].kind == TokKind.EqEq)
+    assert(toks[8].kind == TokKind.BangEq)
+    assert(toks[9].kind == TokKind.LtEq)
+    assert(toks[10].kind == TokKind.GtEq)
+    assert(toks[11].kind == TokKind.AmpAmp)
+    assert(toks[12].kind == TokKind.PipePipe)
+    assert(toks[13].kind == TokKind.KwAs)
+}
+
+@test
+fn test_parser_structs_enums_fns_and_inout() {
+    let src = "pub enum Color {\n    Red,\n    Blue,\n}\npub struct Point {\n    pub x: i64,\n    pub y: i64,\n}\nfn bump(inout p: Point, dx: i64) -> i64 uses [Alloc] {\n    p.x = p.x + dx\n    return p.x\n}\npub fn make_point() -> Point {\n    let mut pt = Point(x: 1, y: 2)\n    let res = bump(inout pt, 3)\n    return pt\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.enums.len() == 1)
+    assert(ast_str_eq(prog.enums[0].name.as_str(), "Color"))
+    assert(prog.enums[0].var_len == 2)
+    assert(prog.structs.len() == 1)
+    assert(ast_str_eq(prog.structs[0].name.as_str(), "Point"))
+    assert(prog.structs[0].field_len == 2)
+    assert(prog.fns.len() == 2)
+    assert(ast_str_eq(prog.fns[0].name.as_str(), "bump"))
+    assert(prog.fns[0].param_len == 2)
+    assert(prog.params[0].is_inout)
+    assert(!prog.params[1].is_inout)
+    assert(prog.fns[1].body_stmt_len == 3)
+
+    // Verify struct literal in make_point()
+    let s0 = prog.stmts[usize.from_i64(prog.stmt_ids[usize.from_i64(prog.fns[1].body_stmt_start)])]
+    assert(s0.kind == StmtKind.StmtLet)
+    assert(s0.is_mut)
+    let e0 = prog.exprs[usize.from_i64(s0.expr)]
+    assert(e0.kind == ExprKind.ExprStructLit)
+    assert(ast_str_eq(e0.name.as_str(), "Point"))
+    assert(e0.field_init_len == 2)
+
+    // Verify inout call arg in bump(inout pt, 3)
+    let s1 = prog.stmts[usize.from_i64(prog.stmt_ids[usize.from_i64(prog.fns[1].body_stmt_start + 1)])]
+    assert(s1.kind == StmtKind.StmtLet)
+    let call_e = prog.exprs[usize.from_i64(s1.expr)]
+    assert(call_e.kind == ExprKind.ExprCall)
+    assert(call_e.arg_len == 2)
+    let arg0 = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(call_e.arg_start)])]
+    assert(arg0.kind == ExprKind.ExprInoutArg)
+}
+
+@test
+fn test_parser_control_flow_match_and_exprs() {
+    let src = "enum Mode { Fast, Safe }\nfn run(m: Mode, path: str) -> i64 uses [Fs, Alloc] {\n    let mut acc: i64 = 0\n    let mut i: i64 = 0\n    while i < 5 {\n        if i == 2 {\n            i = i + 1\n            continue\n        } else if i == 4 {\n            break\n        } else {\n            acc = acc + i * 2\n        }\n        i = i + 1\n    }\n    match m {\n        Mode.Fast => { acc = acc + 10 },\n        _ => { acc = acc + 1 },\n    }\n    match Fs.read_to_string(path) {\n        Ok(s) => { acc = acc + i64.from_usize(s.len()) },\n        Err(e) => { return -1 },\n    }\n    return acc\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.enums.len() == 1)
+    assert(prog.fns.len() == 1)
+    assert(prog.fns[0].body_stmt_len == 6)
+
+    let stmts_base = usize.from_i64(prog.fns[0].body_stmt_start)
+    let while_stmt = prog.stmts[usize.from_i64(prog.stmt_ids[stmts_base + 2])]
+    assert(while_stmt.kind == StmtKind.StmtWhile)
+    assert(while_stmt.then_len == 2)
+
+    let match1 = prog.stmts[usize.from_i64(prog.stmt_ids[stmts_base + 3])]
+    assert(match1.kind == StmtKind.StmtMatch)
+    assert(match1.arm_len == 2)
+    let arm0 = prog.match_arms[usize.from_i64(match1.arm_start)]
+    assert(arm0.pat_kind == 1)
+    assert(ast_str_eq(arm0.pat_enum.as_str(), "Mode"))
+    assert(ast_str_eq(arm0.pat_variant.as_str(), "Fast"))
+    let arm1 = prog.match_arms[usize.from_i64(match1.arm_start + 1)]
+    assert(arm1.pat_kind == 0)
+
+    let match2 = prog.stmts[usize.from_i64(prog.stmt_ids[stmts_base + 4])]
+    assert(match2.kind == StmtKind.StmtMatch)
+    assert(match2.arm_len == 2)
+    let ok_arm = prog.match_arms[usize.from_i64(match2.arm_start)]
+    assert(ok_arm.pat_kind == 2)
+    assert(ast_str_eq(ok_arm.pat_bind.as_str(), "s"))
+    let err_arm = prog.match_arms[usize.from_i64(match2.arm_start + 1)]
+    assert(err_arm.pat_kind == 3)
+    assert(ast_str_eq(err_arm.pat_bind.as_str(), "e"))
+}
+
+@test
+fn test_parser_brace_struct_disambiguation_and_vec_types() {
+    let src = "struct Box { val: i64 }\nfn f(v: Vec<Box>) -> Box {\n    if true {\n        let b = Box { val: 7 }\n        return b\n    }\n    return Box { val: 0 }\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.structs.len() == 1)
+    assert(prog.fns.len() == 1)
+    let p0 = prog.params[usize.from_i64(prog.fns[0].param_start)]
+    assert(p0.ty.kind == TypeKind.TyVec)
+    assert(ast_str_eq(p0.ty.elem_name.as_str(), "Box"))
+}
+
+@test
+fn test_parser_reports_errors() {
+    let mut prog = program_new()
+    parse_into_program("fn broken( { return 1 }", inout prog)
+    assert(prog.error_msg.len() > 0)
+}

@@ -1,0 +1,259 @@
+pub enum TypeKind {
+    TyUnit,
+    TyI64,
+    TyI32,
+    TyU8,
+    TyUsize,
+    TyBool,
+    TyStr,
+    TyString,
+    TyStringBuilder,
+    TyVec,
+    TyNamed,
+    TyResult,
+}
+
+pub struct TypeRef {
+    pub kind: TypeKind,
+    pub name: String,
+    pub elem_name: String,
+    pub elem_kind: TypeKind,
+}
+
+pub struct FieldDef {
+    pub name: String,
+    pub ty: TypeRef,
+}
+
+pub struct StructDef {
+    pub name: String,
+    pub field_start: i64,
+    pub field_len: i64,
+}
+
+pub struct EnumVariantDef {
+    pub name: String,
+}
+
+pub struct EnumDef {
+    pub name: String,
+    pub var_start: i64,
+    pub var_len: i64,
+}
+
+pub struct ParamDef {
+    pub name: String,
+    pub is_inout: bool,
+    pub ty: TypeRef,
+}
+
+pub struct FnDef {
+    pub name: String,
+    pub param_start: i64,
+    pub param_len: i64,
+    pub ret_ty: TypeRef,
+    pub body_stmt_start: i64,
+    pub body_stmt_len: i64,
+}
+
+pub enum StmtKind {
+    StmtLet,
+    StmtAssign,
+    StmtFieldAssign,
+    StmtIndexAssign,
+    StmtIf,
+    StmtWhile,
+    StmtReturn,
+    StmtBreak,
+    StmtContinue,
+    StmtMatch,
+    StmtExpr,
+}
+
+pub struct StmtNode {
+    pub kind: StmtKind,
+    pub name: String,
+    pub field_name: String,
+    pub is_mut: bool,
+    pub has_ty: bool,
+    pub ty: TypeRef,
+    pub expr: i64,
+    pub idx_expr: i64,
+    pub then_start: i64,
+    pub then_len: i64,
+    pub else_start: i64,
+    pub else_len: i64,
+    pub arm_start: i64,
+    pub arm_len: i64,
+}
+
+pub struct MatchArm {
+    pub pat_kind: i64,
+    pub pat_enum: String,
+    pub pat_variant: String,
+    pub pat_bind: String,
+    pub pat_int: i64,
+    pub body_start: i64,
+    pub body_len: i64,
+}
+
+pub enum ExprKind {
+    ExprInt,
+    ExprBool,
+    ExprStr,
+    ExprIdent,
+    ExprUnary,
+    ExprBinary,
+    ExprCast,
+    ExprCall,
+    ExprMethod,
+    ExprField,
+    ExprIndex,
+    ExprStructLit,
+    ExprEnumLit,
+    ExprInoutArg,
+}
+
+pub struct ExprNode {
+    pub kind: ExprKind,
+    pub int_val: i64,
+    pub bool_val: bool,
+    pub str_val: String,
+    pub name: String,
+    pub op: String,
+    pub left: i64,
+    pub right: i64,
+    pub arg_start: i64,
+    pub arg_len: i64,
+    pub field_init_start: i64,
+    pub field_init_len: i64,
+    pub cast_ty: TypeRef,
+}
+
+pub struct FieldInit {
+    pub name: String,
+    pub expr: i64,
+}
+
+pub struct Program {
+    pub structs: Vec<StructDef>,
+    pub fields: Vec<FieldDef>,
+    pub enums: Vec<EnumDef>,
+    pub enum_variants: Vec<EnumVariantDef>,
+    pub fns: Vec<FnDef>,
+    pub params: Vec<ParamDef>,
+    pub stmts: Vec<StmtNode>,
+    pub stmt_ids: Vec<i64>,
+    pub match_arms: Vec<MatchArm>,
+    pub exprs: Vec<ExprNode>,
+    pub expr_ids: Vec<i64>,
+    pub field_inits: Vec<FieldInit>,
+    pub error_msg: String,
+}
+
+pub fn type_ref_unit() -> TypeRef uses [Alloc] {
+    return TypeRef(
+        kind: TypeKind.TyUnit,
+        name: "()".to_string(),
+        elem_name: "".to_string(),
+        elem_kind: TypeKind.TyUnit,
+    )
+}
+
+pub fn type_ref_simple(kind: TypeKind, name: str) -> TypeRef uses [Alloc] {
+    return TypeRef(
+        kind: kind,
+        name: name.to_string(),
+        elem_name: "".to_string(),
+        elem_kind: TypeKind.TyUnit,
+    )
+}
+
+pub fn program_new() -> Program uses [Alloc] {
+    return Program(
+        structs: Vec.new(),
+        fields: Vec.new(),
+        enums: Vec.new(),
+        enum_variants: Vec.new(),
+        fns: Vec.new(),
+        params: Vec.new(),
+        stmts: Vec.new(),
+        stmt_ids: Vec.new(),
+        match_arms: Vec.new(),
+        exprs: Vec.new(),
+        expr_ids: Vec.new(),
+        field_inits: Vec.new(),
+        error_msg: "".to_string(),
+    )
+}
+
+pub fn ast_add_expr(inout prog: Program, node: ExprNode) -> i64 uses [Alloc] {
+    let idx = i64.from_usize(prog.exprs.len())
+    prog.exprs.push(node)
+    return idx
+}
+
+pub fn ast_add_stmt(inout prog: Program, node: StmtNode) -> i64 uses [Alloc] {
+    let idx = i64.from_usize(prog.stmts.len())
+    prog.stmts.push(node)
+    return idx
+}
+
+pub fn ast_push_struct(inout prog: Program, s: StructDef) uses [Alloc] {
+    prog.structs.push(s)
+}
+
+pub fn ast_push_field(inout prog: Program, f: FieldDef) uses [Alloc] {
+    prog.fields.push(f)
+}
+
+pub fn ast_push_enum(inout prog: Program, e: EnumDef) uses [Alloc] {
+    prog.enums.push(e)
+}
+
+pub fn ast_push_enum_variant(inout prog: Program, v: EnumVariantDef) uses [Alloc] {
+    prog.enum_variants.push(v)
+}
+
+pub fn ast_push_fn(inout prog: Program, f: FnDef) uses [Alloc] {
+    prog.fns.push(f)
+}
+
+pub fn ast_push_param(inout prog: Program, p: ParamDef) uses [Alloc] {
+    prog.params.push(p)
+}
+
+pub fn ast_push_stmt_id(inout prog: Program, id: i64) uses [Alloc] {
+    prog.stmt_ids.push(id)
+}
+
+pub fn ast_push_expr_id(inout prog: Program, id: i64) uses [Alloc] {
+    prog.expr_ids.push(id)
+}
+
+pub fn ast_push_field_init(inout prog: Program, fi: FieldInit) uses [Alloc] {
+    prog.field_inits.push(fi)
+}
+
+pub fn ast_push_match_arm(inout prog: Program, arm: MatchArm) uses [Alloc] {
+    prog.match_arms.push(arm)
+}
+
+pub fn ast_set_error(inout prog: Program, msg: str) uses [Alloc] {
+    prog.error_msg = msg.to_string()
+}
+
+pub fn ast_str_eq(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < n {
+        if a.byte_at(i) != b.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
