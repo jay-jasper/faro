@@ -98,6 +98,7 @@ contract {
             header_guard: "FARO_LEDGER_H".to_string(),
             lib_prefix: "faro_ledger".to_string(),
             contract_mode: ContractMode::PubOnly,
+            ..Default::default()
         },
     )
     .expect("emit_c_abi_library");
@@ -279,6 +280,7 @@ contract {
             header_guard: "BUGGY_LEDGER_H".to_string(),
             lib_prefix: "buggy_ledger".to_string(),
             contract_mode: ContractMode::All,
+            ..Default::default()
         },
     )
     .expect("emit_c_abi_library");
@@ -403,6 +405,7 @@ pub fn echo_char(ch: char) -> uint32_t_alias_placeholder_test {
             header_guard: "PLAIN_ABI_H".to_string(),
             lib_prefix: "plain_lib".to_string(),
             contract_mode: ContractMode::PubOnly,
+            ..Default::default()
         },
     )
     .expect("emit_c_abi_library");
@@ -506,6 +509,7 @@ pub fn bump_inout(inout v: BoxedVal, faro_caps: i64, faro_abi_raw: i64) -> i64 {
             header_guard: "__SHADOW_TEST_H".to_string(),
             lib_prefix: "safe_lib".to_string(),
             contract_mode: ContractMode::PubOnly,
+            ..Default::default()
         },
     )
     .expect("emit_c_abi_library");
@@ -644,6 +648,7 @@ pub fn zebra_code(z: Zebra) -> i64 {
             header_guard: "FWD_PTRS_H".to_string(),
             lib_prefix: "fwd".to_string(),
             contract_mode: ContractMode::PubOnly,
+            ..Default::default()
         },
     )
     .expect("emit_c_abi_library");

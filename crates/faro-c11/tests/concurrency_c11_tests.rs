@@ -308,6 +308,7 @@ fn test_task_scope_coop_and_parallel() {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: true,
+            ..Default::default()
         },
     )
     .expect_err("freestanding mode must reject task.scope/TaskScope");
@@ -326,6 +327,7 @@ fn test_task_scope_coop_and_parallel() {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     )
     .expect("emit_c11");
@@ -709,6 +711,7 @@ pub fn make_heap_msg() -> String uses [Alloc] {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     )
     .expect("emit_c11");

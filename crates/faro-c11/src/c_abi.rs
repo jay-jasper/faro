@@ -17,6 +17,7 @@ pub struct CAbiOptions {
     pub header_guard: String,
     pub lib_prefix: String,
     pub contract_mode: ContractMode,
+    pub proven_fns: BTreeSet<MirFnId>,
 }
 
 impl Default for CAbiOptions {
@@ -25,6 +26,7 @@ impl Default for CAbiOptions {
             header_guard: "FARO_ABI_H".to_string(),
             lib_prefix: "faro".to_string(),
             contract_mode: ContractMode::PubOnly,
+            proven_fns: BTreeSet::new(),
         }
     }
 }
@@ -86,8 +88,10 @@ struct ExportedFn {
 /// in `program`.
 pub fn emit_c_abi_library(program: &MirProgram, opts: &CAbiOptions) -> Result<CAbiBundle, String> {
     let type_info = infer_program_type_info(program);
-    let mut internal_types = CTypeRegistry::from_program(program)?;
-    let cap_analysis = analyze_caps_with_mode(program, opts.contract_mode);
+    let stripped = crate::codegen::strip_proven_contracts(program, &opts.proven_fns);
+    let stripped_program = stripped.as_ref();
+    let mut internal_types = CTypeRegistry::from_program(stripped_program)?;
+    let cap_analysis = analyze_caps_with_mode(stripped_program, opts.contract_mode);
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
 
     let codegen_out = emit_c11(
@@ -99,6 +103,7 @@ pub fn emit_c_abi_library(program: &MirProgram, opts: &CAbiOptions) -> Result<CA
             contract_mode: opts.contract_mode,
             test_filter: None,
             freestanding: false,
+            proven_fns: opts.proven_fns.clone(),
         },
     )?;
 
@@ -1547,6 +1552,7 @@ pub fn main() {
                 header_guard: "MY_PKG_H".to_string(),
                 lib_prefix: "mypkg".to_string(),
                 contract_mode: ContractMode::PubOnly,
+                ..Default::default()
             },
         )
         .expect("emit_c_abi_library");
@@ -1604,6 +1610,7 @@ pub fn tick(t: u64) -> u64 {
                 header_guard: "UNPREFIXED_H".to_string(),
                 lib_prefix: String::new(),
                 contract_mode: ContractMode::All,
+                ..Default::default()
             },
         )
         .expect("emit_c_abi_library");
@@ -1666,6 +1673,7 @@ pub fn tick(t: u64) -> u64 {
                 header_guard: "COLLISION_H".to_string(),
                 lib_prefix: "Foo".to_string(),
                 contract_mode: ContractMode::PubOnly,
+                ..Default::default()
             },
         )
         .expect_err("expected enum enumerator vs fn collision");

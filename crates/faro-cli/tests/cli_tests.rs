@@ -2659,3 +2659,69 @@ fn build_hosted_emit_obj_produces_object_file() {
     assert!(obj_path.is_file(), "missing {}", obj_path.display());
     assert!(fs::metadata(&obj_path).unwrap().len() > 0);
 }
+
+#[test]
+fn test_tier3_proves_09_verify_find_json() {
+    let find_path = repo_root().join("spec/examples/valid/09_verify_find.faro");
+    let out = faro_bin()
+        .args(["test", "--tier3", "--json", find_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed = parse_json(String::from_utf8(out.stdout).unwrap().trim()).expect("valid JSON");
+    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(true));
+    let tier3 = parsed
+        .get("tier3")
+        .and_then(Json::as_array)
+        .expect("tier3 array");
+    assert_eq!(tier3.len(), 1);
+    assert_eq!(tier3[0].get("fn_name").and_then(Json::as_str), Some("find"));
+    if faro_verify::z3_available() {
+        assert_eq!(
+            tier3[0].get("status").and_then(Json::as_str),
+            Some("proved")
+        );
+    } else {
+        assert_eq!(
+            tier3[0].get("status").and_then(Json::as_str),
+            Some("solver_unavailable")
+        );
+    }
+}
+
+#[test]
+fn build_verify_elide_omits_contract_traps_for_proven_find() {
+    let tmp = McpTempDir::new("build_verify_elide");
+    let find_path = repo_root().join("spec/examples/valid/09_verify_find.faro");
+    let out_c = tmp.path.join("find.c");
+    let out = faro_bin()
+        .args([
+            "build",
+            "--verify-elide",
+            "--contracts=all",
+            "--emit=c",
+            "--out",
+            out_c.to_str().unwrap(),
+            find_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let c_src = fs::read_to_string(&out_c).expect("read generated find.c");
+    if faro_verify::z3_available() {
+        assert!(
+            !c_src.contains("faro_trap(\"contract\""),
+            "expected zero contract traps in proven find.c:\n{c_src}"
+        );
+    }
+}

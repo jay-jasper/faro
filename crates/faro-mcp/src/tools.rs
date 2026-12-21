@@ -12,7 +12,10 @@ use faro_syntax::ast::{
 use faro_syntax::rustisms::apply_edits;
 use faro_types::symbols::{type_head_name, SymbolTable};
 use faro_types::ty::{PrimTy, Ty};
-use faro_verify::{verify_workspace, FnVerifyReport, VerifyConfig, VerifyStatus};
+use faro_verify::{
+    verify_workspace, verify_workspace_tier3, FnVerifyReport, SmtFnReport, SmtStatus, VerifyConfig,
+    VerifyStatus,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -869,6 +872,29 @@ fn mutation_result_to_json(r: &FnVerifyReport) -> Option<Json> {
     ]))
 }
 
+fn tier3_result_to_json(r: &SmtFnReport) -> Json {
+    let (status_str, detail) = match &r.status {
+        SmtStatus::Proved => ("proved", Json::Null),
+        SmtStatus::Counterexample(ce) => ("counterexample", Json::Str(ce.clone())),
+        SmtStatus::Unknown(reason) => ("unknown", Json::Str(reason.clone())),
+        SmtStatus::SolverUnavailable => (
+            "solver_unavailable",
+            Json::Str("z3 binary not found".to_string()),
+        ),
+    };
+    Json::obj([
+        ("fn_name", Json::Str(r.fn_name.clone())),
+        ("module", Json::Str(r.module.clone())),
+        ("status", Json::Str(status_str.to_string())),
+        (
+            "obligations_checked",
+            Json::Int(r.obligations_checked as i64),
+        ),
+        ("elapsed_ms", Json::Int(r.elapsed_ms as i64)),
+        ("detail", detail),
+    ])
+}
+
 fn diagnostics_to_json(diags: &[faro_diag::Diagnostic]) -> Result<Json, ToolError> {
     let mut diags_json = String::from("[");
     for (idx, diag) in diags.iter().enumerate() {
@@ -939,6 +965,11 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
     } else {
         (Vec::new(), Vec::new())
     };
+    let tier3_results = if report.ok && has_matching_fn {
+        verify_workspace_tier3(&files, Some(symbol), 5_000)
+    } else {
+        Vec::new()
+    };
 
     let mut contracts = Vec::new();
     let mut invariants = Vec::new();
@@ -1005,11 +1036,16 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         }
     }
 
-    let overall_ok = report.ok && verify_diagnostics.is_empty();
+    let tier3_has_counterexample = tier3_results
+        .iter()
+        .any(|r| matches!(r.status, SmtStatus::Counterexample(_)));
+    let overall_ok = report.ok && verify_diagnostics.is_empty() && !tier3_has_counterexample;
     let status = if !verify_diagnostics.is_empty() {
         "tier2_failed"
     } else if !matched {
         "not_found"
+    } else if tier3_has_counterexample {
+        "tier3_failed"
     } else if verify_results.is_empty() {
         "no_contracts"
     } else if verify_results
@@ -1045,6 +1081,7 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         .iter()
         .filter_map(mutation_result_to_json)
         .collect();
+    let tier3_json: Vec<Json> = tier3_results.iter().map(tier3_result_to_json).collect();
 
     let mut entries = vec![
         ("found", Json::Bool(matched)),
@@ -1056,6 +1093,7 @@ fn handle_run_contracts(ws: &McpWorkspace, args: &Json) -> Result<Json, ToolErro
         ("verification", verification),
         ("property", Json::Array(property_json)),
         ("mutation", Json::Array(mutation_json)),
+        ("tier3", Json::Array(tier3_json)),
     ];
     if !report.ok {
         if let Ok(parsed_audit) = parse_json(&report.to_json()) {

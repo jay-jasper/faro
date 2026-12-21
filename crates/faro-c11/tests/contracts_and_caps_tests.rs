@@ -103,6 +103,7 @@ fn assert_c11_trap_101(label: &str, src: &str, mode: ContractMode) {
             contract_mode: mode,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -297,6 +298,7 @@ pub fn main() uses [Alloc] {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -572,6 +574,7 @@ pub fn main() {
             contract_mode: ContractMode::PubOnly,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -697,6 +700,7 @@ pub fn main() {
             contract_mode: ContractMode::None,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -808,6 +812,7 @@ fn test_ledger_debit_with_fake_clock() {{
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1042,6 +1047,7 @@ fn test_dynamic_poly_inout_nested_and_unwind() {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1111,6 +1117,7 @@ fn test_s02_transfer() {{
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1175,6 +1182,7 @@ fn test_s03_rate_limiter() {{
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1258,6 +1266,7 @@ fn test_s07_circuit_breaker() {{
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1315,6 +1324,7 @@ fn test_s08_unique_lease_guard() {{
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1349,6 +1359,7 @@ pub fn get_time() -> u64 uses [Clock] {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     )
     .expect("emit_c11 for builtin Clock.now()");
@@ -1535,6 +1546,7 @@ fn test_inout_liveness_dynamic_err_widening_and_loop_owned_cap() {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1621,6 +1633,7 @@ pub fn main() uses [Alloc] {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1648,5 +1661,108 @@ pub fn main() {
         "u64_above_i64_max_decreases_trap",
         trap_src,
         ContractMode::All,
+    );
+}
+
+#[test]
+fn tier3_proven_fn_elides_all_runtime_contracts_for_09_verify_find() {
+    use std::collections::BTreeSet;
+
+    let find_src = include_str!("../../../spec/examples/valid/09_verify_find.faro");
+    let test_src = r#"
+@test
+fn test_find_proven_elided() {
+    let empty: Vec<u32> = Vec.new()
+    assert(find(empty.as_slice(), 0) == None)
+
+    let mut xs: Vec<u32> = Vec.new()
+    xs.push(10)
+    xs.push(20)
+    xs.push(30)
+    let s = xs.as_slice()
+    assert(find(s, 10) == Some(0))
+    assert(find(s, 20) == Some(1))
+    assert(find(s, 30) == Some(2))
+    assert(find(s, 99) == None)
+}
+"#;
+    let checked = check_workspace_detailed(&[
+        SourceFile {
+            name: "09_verify_find.faro".to_string(),
+            content: find_src.to_string(),
+        },
+        SourceFile {
+            name: "find_test.faro".to_string(),
+            content: test_src.to_string(),
+        },
+    ]);
+    assert!(
+        checked.diagnostics.is_empty(),
+        "check diagnostics: {:?}",
+        checked.diagnostics
+    );
+    let mir = lower_workspace(&checked).expect("lower 09_verify_find");
+    let find_id = mir.lookup_fn("09_verify_find.faro", "find").expect("find");
+    let ensure_id = mir.get_fn(find_id).unwrap().ensures[0].eval_fn;
+
+    // Baseline without proven_fns: ContractMode::All emits contract traps and find::ensure
+    let unelided = emit_c11(
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+            test_filter: None,
+            freestanding: false,
+            proven_fns: BTreeSet::new(),
+        },
+    )
+    .expect("emit_c11 unelided");
+    assert!(
+        unelided.c_source.contains("faro_trap(\"contract\""),
+        "baseline unelided C should contain contract traps"
+    );
+    assert!(
+        unelided.c_source.contains(&unelided.fn_names[&ensure_id]),
+        "baseline unelided C should contain find::ensure"
+    );
+
+    // Proven elision: zero contract traps, zero find::ensure, zero forall inside find, 0 leaks
+    let (elided, out) = compile_and_run_pedantic(
+        "tier3_elide_09_verify_find",
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+            test_filter: None,
+            freestanding: false,
+            proven_fns: BTreeSet::from([find_id]),
+        },
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "elided 09_verify_find failed with {:?}\nstderr:\n{}\nC:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        elided.c_source
+    );
+    assert!(
+        !elided.c_source.contains("faro_trap(\"contract\""),
+        "elided C must contain ZERO contract traps:\n{}",
+        elided.c_source
+    );
+    assert!(
+        !elided.c_source.contains(&elided.fn_names[&ensure_id]),
+        "elided C must not emit find::ensure:\n{}",
+        elided.c_source
+    );
+    assert!(
+        !elided.c_source.contains("faro_qacc"),
+        "elided C must not emit forall quantifier loop inside find:\n{}",
+        elided.c_source
     );
 }

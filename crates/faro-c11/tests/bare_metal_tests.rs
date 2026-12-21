@@ -277,6 +277,7 @@ fn freestanding_opts() -> CodegenOptions {
         contract_mode: ContractMode::All,
         test_filter: None,
         freestanding: true,
+        ..Default::default()
     }
 }
 
@@ -584,6 +585,7 @@ pub fn on_panic(info: PanicInfo) -> Never uses [Ffi] {
         contract_mode: ContractMode::PubOnly,
         test_filter: None,
         freestanding: true,
+        ..Default::default()
     };
     let out = emit_c11(&prog, &opts).expect("emit_c11 freestanding live driver");
 

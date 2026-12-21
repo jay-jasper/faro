@@ -12,8 +12,11 @@ use faro_mir::{
 };
 use faro_syntax::{ast, parse_file_with_verified_patches};
 use faro_types::{check_files, CheckUnit};
-use faro_verify::{verify_workspace, VerifyConfig, VerifyStatus, WorkspaceVerifyReport};
-use std::collections::HashSet;
+use faro_verify::{
+    prove_workspace_tier3, verify_workspace, SmtFnReport, SmtStatus, VerifyConfig, VerifyStatus,
+    WorkspaceVerifyReport,
+};
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -25,7 +28,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--freestanding] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--backend=mir|c11] [--verify] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--freestanding] [--verify-elide] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--backend=mir|c11] [--verify] [--tier3] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -533,6 +536,7 @@ fn run_run(args: &[String]) -> ExitCode {
 
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut freestanding = false;
+    let mut verify_elide = false;
     let mut emit_kind: Option<EmitKind> = None;
     let mut contract_mode: Option<ContractMode> = None;
     let mut opt_level: Option<u8> = None;
@@ -546,6 +550,11 @@ fn cmd_build(args: &[String]) -> ExitCode {
     while i < args.len() {
         if args[i] == "--freestanding" {
             freestanding = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--verify-elide" {
+            verify_elide = true;
             i += 1;
             continue;
         }
@@ -698,6 +707,29 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
 
+    let proven_fns = if verify_elide {
+        let reports = prove_workspace_tier3(&mir, 5_000);
+        let mut proven = BTreeSet::new();
+        for report in reports {
+            match report.status {
+                SmtStatus::Proved => {
+                    proven.insert(report.fn_id);
+                }
+                SmtStatus::Counterexample(ce) => {
+                    eprintln!(
+                        "error: Tier 3 verification counterexample for `{}`: {ce}",
+                        report.fn_name
+                    );
+                    return ExitCode::from(1);
+                }
+                SmtStatus::Unknown(_) | SmtStatus::SolverUnavailable => {}
+            }
+        }
+        proven
+    } else {
+        BTreeSet::new()
+    };
+
     let mut cc_cfg = CcConfig::default();
     if let Some(cc) = cc_opt {
         cc_cfg.compiler = cc;
@@ -721,6 +753,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     contract_mode,
                     test_filter: None,
                     freestanding: false,
+                    proven_fns: proven_fns.clone(),
                 },
             ) {
                 Ok(out) => out,
@@ -761,6 +794,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     header_guard: format!("{}_H", prefix.to_uppercase()),
                     lib_prefix: prefix.clone(),
                     contract_mode,
+                    proven_fns: proven_fns.clone(),
                 },
             ) {
                 Ok(b) => b,
@@ -815,6 +849,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     contract_mode,
                     test_filter: None,
                     freestanding,
+                    proven_fns: proven_fns.clone(),
                 },
             ) {
                 Ok(out) => out,
@@ -865,6 +900,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                         header_guard: format!("{}_H", prefix.to_uppercase()),
                         lib_prefix: prefix.clone(),
                         contract_mode,
+                        proven_fns: proven_fns.clone(),
                     },
                 ) {
                     Ok(b) => b,
@@ -901,6 +937,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                         contract_mode,
                         test_filter: None,
                         freestanding,
+                        proven_fns: proven_fns.clone(),
                     },
                 ) {
                     Ok(out) => out,
@@ -933,6 +970,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     header_guard: format!("{}_H", prefix.to_uppercase()),
                     lib_prefix: prefix.clone(),
                     contract_mode,
+                    proven_fns,
                 },
             ) {
                 Ok(b) => b,
@@ -995,9 +1033,16 @@ fn format_test_diagnostics_json(elapsed_ms: u64, diagnostics: &[Diagnostic]) -> 
 fn format_test_suite_json(
     report: &TestSuiteReport,
     verify_report: Option<&WorkspaceVerifyReport>,
+    tier3_reports: Option<&[SmtFnReport]>,
 ) -> String {
-    let overall_ok = report.ok && verify_report.is_none_or(|vr| vr.ok);
-    let elapsed_ms = report.elapsed_ms + verify_report.map_or(0, |vr| vr.elapsed_ms);
+    let tier3_ok = tier3_reports.is_none_or(|rs| {
+        !rs.iter()
+            .any(|r| matches!(r.status, SmtStatus::Counterexample(_)))
+    });
+    let overall_ok = report.ok && verify_report.is_none_or(|vr| vr.ok) && tier3_ok;
+    let tier3_elapsed_ms = tier3_reports.map_or(0, |rs| rs.iter().map(|r| r.elapsed_ms).sum());
+    let elapsed_ms =
+        report.elapsed_ms + verify_report.map_or(0, |vr| vr.elapsed_ms) + tier3_elapsed_ms;
     let mut out = String::new();
     let _ = write!(
         out,
@@ -1089,6 +1134,33 @@ fn format_test_suite_json(
         }
         out.push(']');
     }
+    if let Some(t3) = tier3_reports {
+        out.push_str(r#","tier3":["#);
+        for (idx, r) in t3.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let (status_str, detail_json) = match &r.status {
+                SmtStatus::Proved => ("proved", "null".to_string()),
+                SmtStatus::Counterexample(ce) => ("counterexample", escape_json_str(ce)),
+                SmtStatus::Unknown(reason) => ("unknown", escape_json_str(reason)),
+                SmtStatus::SolverUnavailable => {
+                    ("solver_unavailable", escape_json_str("z3 binary not found"))
+                }
+            };
+            let _ = write!(
+                out,
+                r#"{{"fn_name":{},"module":{},"status":{},"obligations_checked":{},"elapsed_ms":{},"detail":{}}}"#,
+                escape_json_str(&r.fn_name),
+                escape_json_str(&r.module),
+                escape_json_str(status_str),
+                r.obligations_checked,
+                r.elapsed_ms,
+                detail_json,
+            );
+        }
+        out.push(']');
+    }
     out.push('}');
     out
 }
@@ -1132,6 +1204,7 @@ fn run_c11_tests(
             contract_mode,
             test_filter: filter.map(str::to_string),
             freestanding: false,
+            ..Default::default()
         },
     )?;
 
@@ -1236,6 +1309,7 @@ fn run_c11_tests(
 fn run_test(args: &[String]) -> ExitCode {
     let mut backend: Option<TestBackend> = None;
     let mut verify = false;
+    let mut tier3 = false;
     let mut json_mode = false;
     let mut filter: Option<String> = None;
     let mut contract_mode: Option<ContractMode> = None;
@@ -1281,6 +1355,9 @@ fn run_test(args: &[String]) -> ExitCode {
         let arg = &args[i];
         if arg == "--verify" {
             verify = true;
+            i += 1;
+        } else if arg == "--tier3" {
+            tier3 = true;
             i += 1;
         } else if arg == "--json" {
             json_mode = true;
@@ -1347,6 +1424,19 @@ fn run_test(args: &[String]) -> ExitCode {
         }
     };
 
+    let tier3_reports = if tier3 {
+        let mut reports = prove_workspace_tier3(&program, 5_000);
+        if let Some(pat) = filter.as_deref() {
+            reports.retain(|r| {
+                let qualified = format!("{}::{}", r.module, r.fn_name);
+                r.fn_name.contains(pat) || qualified.contains(pat)
+            });
+        }
+        Some(reports)
+    } else {
+        None
+    };
+
     let (report, verify_report) = match backend {
         TestBackend::Mir => {
             let mut interp = Interpreter::new(
@@ -1393,12 +1483,16 @@ fn run_test(args: &[String]) -> ExitCode {
             }
         },
     };
-    let overall_ok = report.ok && verify_report.as_ref().is_none_or(|vr| vr.ok);
+    let tier3_ok = tier3_reports.as_ref().is_none_or(|rs| {
+        !rs.iter()
+            .any(|r| matches!(r.status, SmtStatus::Counterexample(_)))
+    });
+    let overall_ok = report.ok && verify_report.as_ref().is_none_or(|vr| vr.ok) && tier3_ok;
 
     if json_mode {
         println!(
             "{}",
-            format_test_suite_json(&report, verify_report.as_ref())
+            format_test_suite_json(&report, verify_report.as_ref(), tier3_reports.as_deref())
         );
     } else {
         for case in &report.tests {
@@ -1475,6 +1569,36 @@ fn run_test(args: &[String]) -> ExitCode {
                 "verify result: {v_status}. {v_passed} passed; {v_failed} failed; {v_skipped} skipped ({}ms)",
                 vr.elapsed_ms
             );
+        }
+        if let Some(ref t3) = tier3_reports {
+            for r in t3 {
+                match &r.status {
+                    SmtStatus::Proved => {
+                        println!(
+                            "tier3: {} -> proved ({} obligations, {}ms)",
+                            r.fn_name, r.obligations_checked, r.elapsed_ms
+                        );
+                    }
+                    SmtStatus::Counterexample(ce) => {
+                        println!(
+                            "tier3: {} -> counterexample ({} obligations, {}ms): {ce}",
+                            r.fn_name, r.obligations_checked, r.elapsed_ms
+                        );
+                    }
+                    SmtStatus::Unknown(reason) => {
+                        println!(
+                            "tier3: {} -> unknown ({} obligations, {}ms): {reason}",
+                            r.fn_name, r.obligations_checked, r.elapsed_ms
+                        );
+                    }
+                    SmtStatus::SolverUnavailable => {
+                        println!(
+                            "tier3: {} -> solver_unavailable ({} obligations, {}ms)",
+                            r.fn_name, r.obligations_checked, r.elapsed_ms
+                        );
+                    }
+                }
+            }
         }
     }
 

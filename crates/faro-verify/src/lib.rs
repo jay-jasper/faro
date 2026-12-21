@@ -175,6 +175,32 @@ pub fn verify_workspace(
     }
 }
 
+/// Checks, lowers, and runs Tier 3 SMT verification on matching `@verify` functions across `files`.
+pub fn verify_workspace_tier3(
+    files: &[SourceFile],
+    symbol_filter: Option<&str>,
+    timeout_ms: u64,
+) -> Vec<SmtFnReport> {
+    let checked = check_workspace_detailed(files);
+    if !checked.diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let Ok(program) = lower_workspace(&checked) else {
+        return Vec::new();
+    };
+    let registered_ids: BTreeSet<usize> = program.fn_by_key.values().map(|id| id.0).collect();
+    program
+        .fns
+        .iter()
+        .filter(|func| {
+            func.is_verify
+                && is_user_fn(func, &registered_ids)
+                && symbol_filter.is_none_or(|sym| matches_symbol_filter(func, sym))
+        })
+        .map(|func| prove_fn_tier3(&program, func.id, timeout_ms))
+        .collect()
+}
+
 /// Convenience wrapper for [`verify_workspace`] on a single named source file.
 pub fn verify_single_source(
     name: &str,

@@ -37,6 +37,8 @@ pub struct CodegenOptions {
     pub test_filter: Option<String>,
     /// Emit zero-libc, zero-heap freestanding C11 targeting `faro_rt_freestanding.h`.
     pub freestanding: bool,
+    /// MIR functions proven statically by Tier 3 SMT verification; their runtime contracts are elided.
+    pub proven_fns: BTreeSet<MirFnId>,
 }
 
 impl Default for CodegenOptions {
@@ -48,6 +50,7 @@ impl Default for CodegenOptions {
             contract_mode: ContractMode::All,
             test_filter: None,
             freestanding: false,
+            proven_fns: BTreeSet::new(),
         }
     }
 }
@@ -81,7 +84,10 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
             "freestanding mode does not support hosted `emit_main` or `emit_tests`".to_string(),
         );
     }
+    let orig_contract_eval_fns = collect_contract_eval_fns(program);
     let type_info = infer_program_type_info(program);
+    let stripped = strip_proven_contracts(program, &opts.proven_fns);
+    let program = stripped.as_ref();
     let mut types = CTypeRegistry::from_program_with_mode(program, opts.freestanding)?;
     let cap_analysis = analyze_caps_with_mode(program, opts.contract_mode);
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
@@ -95,6 +101,7 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
         program,
         opts.contract_mode,
         opts.freestanding,
+        &orig_contract_eval_fns,
         &static_const_inits,
         &const_inits,
     );
@@ -1195,13 +1202,7 @@ fn emit_old_ctx_typedefs(
     Ok(())
 }
 
-fn collect_emitted_fns(
-    program: &MirProgram,
-    contract_mode: ContractMode,
-    freestanding: bool,
-    static_const_inits: &BTreeMap<String, String>,
-    const_inits: &BTreeMap<String, String>,
-) -> BTreeSet<MirFnId> {
+fn collect_contract_eval_fns(program: &MirProgram) -> BTreeSet<MirFnId> {
     let mut contract_eval_fns = BTreeSet::new();
     for func in &program.fns {
         for c in func
@@ -1221,7 +1222,221 @@ fn collect_emitted_fns(
             contract_eval_fns.insert(c.eval_fn);
         }
     }
+    contract_eval_fns
+}
 
+fn collect_place_read_locals(place: &Place, out: &mut BTreeSet<LocalId>) {
+    for proj in &place.projections {
+        if let Projection::Index(idx_op) = proj {
+            collect_operand_locals(idx_op, out);
+        }
+    }
+}
+
+fn collect_operand_locals(op: &Operand, out: &mut BTreeSet<LocalId>) {
+    if let Operand::Copy(p) | Operand::Move(p) = op {
+        out.insert(p.local);
+        collect_place_read_locals(p, out);
+    }
+}
+
+fn collect_rvalue_locals(rv: &Rvalue, out: &mut BTreeSet<LocalId>) {
+    match rv {
+        Rvalue::Use(op)
+        | Rvalue::Unary(_, op)
+        | Rvalue::Len(op)
+        | Rvalue::Discriminant(op)
+        | Rvalue::ExtractField { base: op, .. }
+        | Rvalue::MatchTest { scrutinee: op, .. }
+        | Rvalue::WrapResult { value: op, .. } => collect_operand_locals(op, out),
+        Rvalue::WrapOption(Some(op)) => collect_operand_locals(op, out),
+        Rvalue::WrapOption(None)
+        | Rvalue::ReadStatic(_)
+        | Rvalue::ReadConst(_)
+        | Rvalue::ReadOld(_) => {}
+        Rvalue::Binary(_, a, b) | Rvalue::ArrayRepeat { elem: a, count: b } => {
+            collect_operand_locals(a, out);
+            collect_operand_locals(b, out);
+        }
+        Rvalue::Tuple(ops) | Rvalue::Array(ops) | Rvalue::Enum { fields: ops, .. } => {
+            for op in ops {
+                collect_operand_locals(op, out);
+            }
+        }
+        Rvalue::Struct { fields, .. } => {
+            for (_, op) in fields {
+                collect_operand_locals(op, out);
+            }
+        }
+        Rvalue::PlaceRef { place, .. } => {
+            out.insert(place.local);
+            collect_place_read_locals(place, out);
+        }
+        Rvalue::Closure { captures, .. } => {
+            for (_, op) in captures {
+                collect_operand_locals(op, out);
+            }
+        }
+    }
+}
+
+fn collect_fn_read_locals(func: &MirFn) -> BTreeSet<LocalId> {
+    let mut reads = BTreeSet::new();
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Assign(dst, rv) => {
+                    if dst.projections.is_empty() {
+                        collect_rvalue_locals(rv, &mut reads);
+                    } else {
+                        reads.insert(dst.local);
+                        collect_place_read_locals(dst, &mut reads);
+                        collect_rvalue_locals(rv, &mut reads);
+                    }
+                }
+                MirStmt::WriteStatic { value, .. } | MirStmt::InvariantCheck { value, .. } => {
+                    collect_operand_locals(value, &mut reads);
+                }
+                MirStmt::PushCap {
+                    value, inout_place, ..
+                } => {
+                    collect_operand_locals(value, &mut reads);
+                    if let Some(p) = inout_place {
+                        reads.insert(p.local);
+                        collect_place_read_locals(p, &mut reads);
+                    }
+                }
+                MirStmt::ContractCheck { cond, .. } => collect_operand_locals(cond, &mut reads),
+                MirStmt::DiscardUnique { local, .. } => {
+                    reads.insert(*local);
+                }
+                MirStmt::PopCap | MirStmt::Nop => {}
+            }
+        }
+        match &bb.terminator {
+            Terminator::Return(op) | Terminator::Fail(op) | Terminator::Branch { cond: op, .. } => {
+                collect_operand_locals(op, &mut reads);
+            }
+            Terminator::Call {
+                callee, args, dst, ..
+            } => {
+                if let MirCallee::Indirect(op) = callee {
+                    collect_operand_locals(op, &mut reads);
+                }
+                for arg in args {
+                    collect_operand_locals(&arg.operand, &mut reads);
+                    if let Some(p) = &arg.inout_place {
+                        reads.insert(p.local);
+                        collect_place_read_locals(p, &mut reads);
+                    }
+                }
+                if !dst.projections.is_empty() {
+                    reads.insert(dst.local);
+                    collect_place_read_locals(dst, &mut reads);
+                }
+            }
+            Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        }
+    }
+    reads
+}
+
+fn elide_proven_fn_contracts(func: &mut MirFn) {
+    func.requires.clear();
+    func.ensures.clear();
+    func.onfails.clear();
+    func.old_captures.clear();
+
+    let param_locals: BTreeSet<LocalId> = func.params.iter().map(|p| p.local).collect();
+    let mut candidate_locals = BTreeSet::new();
+    for bb in &mut func.blocks {
+        bb.stmts.retain(|stmt| {
+            if let MirStmt::ContractCheck { cond, .. } = stmt {
+                collect_operand_locals(cond, &mut candidate_locals);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    loop {
+        let reads = collect_fn_read_locals(func);
+        let mut changed = false;
+        let mut new_candidates = BTreeSet::new();
+
+        for bb in &mut func.blocks {
+            if let Terminator::Call {
+                callee: MirCallee::Builtin { target, method },
+                args,
+                dst,
+                next_bb,
+                unwind_fail_bb: None,
+                ..
+            } = &bb.terminator
+            {
+                if (target.is_empty() || target == "Range")
+                    && (method == "forall" || method == "exists")
+                    && dst.projections.is_empty()
+                    && candidate_locals.contains(&dst.local)
+                    && !reads.contains(&dst.local)
+                    && !param_locals.contains(&dst.local)
+                {
+                    for arg in args {
+                        collect_operand_locals(&arg.operand, &mut new_candidates);
+                    }
+                    bb.terminator = Terminator::Goto(*next_bb);
+                    changed = true;
+                }
+            }
+
+            bb.stmts.retain(|stmt| {
+                if let MirStmt::Assign(dst, rv) = stmt {
+                    if dst.projections.is_empty()
+                        && candidate_locals.contains(&dst.local)
+                        && !reads.contains(&dst.local)
+                        && !param_locals.contains(&dst.local)
+                    {
+                        collect_rvalue_locals(rv, &mut new_candidates);
+                        changed = true;
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+
+        if !changed {
+            break;
+        }
+        candidate_locals.extend(new_candidates);
+    }
+}
+
+pub(crate) fn strip_proven_contracts<'a>(
+    program: &'a MirProgram,
+    proven_fns: &BTreeSet<MirFnId>,
+) -> std::borrow::Cow<'a, MirProgram> {
+    if proven_fns.is_empty() {
+        return std::borrow::Cow::Borrowed(program);
+    }
+    let mut stripped = program.clone();
+    for func in &mut stripped.fns {
+        if proven_fns.contains(&func.id) {
+            elide_proven_fn_contracts(func);
+        }
+    }
+    std::borrow::Cow::Owned(stripped)
+}
+
+fn collect_emitted_fns(
+    program: &MirProgram,
+    contract_mode: ContractMode,
+    freestanding: bool,
+    contract_eval_fns: &BTreeSet<MirFnId>,
+    static_const_inits: &BTreeMap<String, String>,
+    const_inits: &BTreeMap<String, String>,
+) -> BTreeSet<MirFnId> {
     let mut emitted = BTreeSet::new();
     let mut worklist = Vec::new();
     let mut enqueue = |id: MirFnId| {

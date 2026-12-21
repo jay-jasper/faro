@@ -517,6 +517,58 @@ contract {
 }
 
 #[test]
+fn run_contracts_over_stdio_proves_09_verify_find_tier3() {
+    let tmp = TempDir::new("verify_find_tier3");
+    tmp.write(
+        "09_verify_find.faro",
+        include_str!("../../../spec/examples/valid/09_verify_find.faro"),
+    );
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_contracts","arguments":{"symbol":"find","paths":["09_verify_find.faro"]}}}"#;
+    let mut output = Vec::new();
+    serve_stdio(
+        Cursor::new(format!("{req}\n").as_bytes()),
+        &mut output,
+        tmp.path.clone(),
+    )
+    .expect("serve_stdio");
+    let out_str = String::from_utf8(output).unwrap();
+    let resp = parse_json(out_str.trim()).unwrap();
+    let sc = resp
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .unwrap();
+    assert_eq!(sc.get("found").and_then(Json::as_bool), Some(true));
+    assert_eq!(sc.get("ok").and_then(Json::as_bool), Some(true));
+
+    let tier3 = sc
+        .get("tier3")
+        .and_then(Json::as_array)
+        .expect("tier3 array");
+    assert_eq!(tier3.len(), 1);
+    assert_eq!(tier3[0].get("fn_name").and_then(Json::as_str), Some("find"));
+    assert!(
+        tier3[0]
+            .get("obligations_checked")
+            .and_then(Json::as_i64)
+            .is_some_and(|n| n > 0),
+        "expected obligations_checked > 0: {:?}",
+        tier3[0]
+    );
+    if faro_verify::z3_available() {
+        assert_eq!(
+            tier3[0].get("status").and_then(Json::as_str),
+            Some("proved")
+        );
+        assert_eq!(tier3[0].get("detail"), Some(&Json::Null));
+    } else {
+        assert_eq!(
+            tier3[0].get("status").and_then(Json::as_str),
+            Some("solver_unavailable")
+        );
+    }
+}
+
+#[test]
 fn content_length_framed_session_handles_multibyte_utf8_and_lf_headers() {
     let tmp = create_sample_workspace("cl_utf8");
 
