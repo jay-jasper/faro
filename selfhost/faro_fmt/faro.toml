@@ -1,0 +1,5 @@
+[package]
+name = "faro_fmt_selfhost"
+version = "0.1.0"
+kind = "bin"
+contracts = "pub"
