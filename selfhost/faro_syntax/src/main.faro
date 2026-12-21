@@ -1,0 +1,35 @@
+pub fn main() uses [Alloc, Fs, Env, Io] {
+    let args = Env.args()
+    if args.len() < 2 {
+        Io.eprint("Usage: faro_syntax_selfhost <file.faro>\n")
+        Io.exit(2)
+    }
+
+    let path = args.at(1).as_str()
+    let src = match Fs.read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => {
+            Io.eprint("Failed to read file: ")
+            Io.eprint(path)
+            Io.eprint("\n")
+            Io.exit(1)
+        },
+    }
+
+    let res = lex_source(path, src.as_str())
+    let mut i: usize = 0
+    while i < res.diags.len() {
+        let json = format_diag_json(res.diags[i])
+        Io.eprint(json.as_str())
+        Io.eprint("\n")
+        i = i + 1
+    }
+
+    if !res.diags.is_empty() {
+        Io.exit(1)
+    }
+
+    Io.print("tokens=")
+    Io.print(res.tokens.len().to_string().as_str())
+    Io.print("\n")
+}
