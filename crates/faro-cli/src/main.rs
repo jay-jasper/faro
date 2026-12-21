@@ -624,7 +624,25 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let emit_kind = emit_kind.unwrap_or(EmitKind::Bin);
     let contract_mode = contract_mode.unwrap_or(ContractMode::PubOnly);
     let opt_level = opt_level.unwrap_or(0);
-    let prefix = prefix_opt.unwrap_or_else(|| default_build_prefix(&inputs));
+    let prefix = match prefix_opt {
+        Some(p) => {
+            let valid = !p.is_empty()
+                && p.bytes().enumerate().all(|(idx, b)| match (idx, b) {
+                    (0, b'a'..=b'z' | b'A'..=b'Z' | b'_') => true,
+                    (1.., b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_') => true,
+                    _ => false,
+                });
+            if !valid {
+                eprintln!(
+                    "Invalid `--prefix` value `{p}` for `faro build` (expected C identifier [A-Za-z_][A-Za-z0-9_]*)."
+                );
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            p
+        }
+        None => default_build_prefix(&inputs),
+    };
 
     let checked = match collect_and_check(&inputs) {
         Ok(c) => c,
@@ -720,7 +738,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let tmp_c = tmp.path.join(format!("{prefix}.c"));
+            let tmp_c = tmp.path.join("lib.c");
             if let Err(err) = fs::write(&tmp_c, &bundle.source_c) {
                 eprintln!(
                     "error: failed to write temporary C source {}: {err}",
@@ -838,7 +856,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let tmp_c = tmp.path.join(format!("{prefix}.c"));
+            let tmp_c = tmp.path.join("lib.c");
             if let Err(err) = fs::write(&tmp_c, &bundle.source_c) {
                 eprintln!(
                     "error: failed to write temporary C source {}: {err}",
