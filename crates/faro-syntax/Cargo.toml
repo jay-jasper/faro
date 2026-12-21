@@ -1,7 +1,0 @@
-[package]
-name = "faro-syntax"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-faro-diag = { path = "../faro-diag" }

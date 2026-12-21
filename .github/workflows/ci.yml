@@ -7,8 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }})
+  bootstrap-and-test:
+    name: Zero-Rust Self-Host & Stdlib (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -19,87 +19,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Install Z3 (Ubuntu)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y z3
-
-      - name: Install Z3 (macOS)
-        if: runner.os == 'macOS'
-        run: brew install z3
-
       - name: Verify C11 runtime (strict ISO C11)
         run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
-      - name: Rust format check
-        run: cargo fmt --all -- --check
+      - name: Bootstrap faroc, verify 3-stage fixed point, and run all std + selfhost tests
+        run: make check-all && make clean
 
-      - name: Rust clippy check
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Rust workspace tests
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo test --workspace --locked
-
-      - name: Phase 0a Rust baseline check
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo check --manifest-path bench/phase0a/rust_baseline/Cargo.toml --locked
-
-      - name: Grammar LL(1) & primer token budget
+      - name: Grammar LL(1), primer token budget, & benchmark report tests
         run: |
           python3 -B tools/ll1_check.py spec/grammar/faro.ebnf
           python3 -B tools/check_primer_budget.py
-
-      - name: Python unit tests & benchmark suite verifiers
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: |
-          python3 -B -m unittest discover -s tools/tests
-          python3 -B tools/phase0a/verify_suite.py
-          python3 -B tools/phase0b/verify_suite.py
-          python3 -B tools/audit_study/score_study.py --verify-kit
-
-  bootstrap-seed:
-    name: Zero-Rust C11 Bootstrap Seed
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Bootstrap, verify fixed-point, and test std + selfhost without Rust
-        run: make check-all && make clean
-
-  baremetal-qemu-arm64:
-    name: Bare-Metal QEMU ARM64 UART
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install AArch64 cross-compiler & QEMU
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-system-arm
-
-      - name: Build bare-metal ARM64 kernel ELF
-        run: make -C examples/baremetal_qemu_arm64
-
-      - name: Boot in QEMU ARM64 virt and verify PL011 UART output
-        run: |
-          timeout 5s qemu-system-aarch64 \
-            -M virt \
-            -cpu cortex-a57 \
-            -nographic \
-            -kernel examples/baremetal_qemu_arm64/build/kernel.elf \
-            < /dev/null > /tmp/qemu_uart.log 2>&1 || true
-          cat /tmp/qemu_uart.log
-          grep -q "FARO ARM64 OK" /tmp/qemu_uart.log
+          python3 -B -m unittest tools/tests/test_ll1_check.py tools/tests/test_grammar_smoke.py tools/tests/test_primer_budget.py tools/tests/test_bench_report.py

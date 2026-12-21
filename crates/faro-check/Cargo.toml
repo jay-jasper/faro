@@ -1,9 +1,0 @@
-[package]
-name = "faro-check"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-faro-diag = { path = "../faro-diag" }
-faro-syntax = { path = "../faro-syntax" }
-faro-types = { path = "../faro-types" }
