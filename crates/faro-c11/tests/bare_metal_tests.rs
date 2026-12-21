@@ -496,3 +496,226 @@ pub fn step_counter(delta: u64) -> u64 uses [Global] {
     compile_c11_freestanding_obj(&c_path, &obj_path, &cfg)
         .expect("compile packed/aligned/atomic object with -Wpedantic");
 }
+
+#[test]
+fn freestanding_uart_driver_and_atomic_isr_execute_against_ram_mmio() {
+    let src = r#"
+@repr(C)
+pub struct Ns16550Regs {
+    thr: Volatile<u8>,
+    _reserved: [u8; 4],
+    lsr: Volatile<u8>,
+}
+
+comptime { assert(size_of(Ns16550Regs) == 6) }
+
+static TICKS: Atomic<u64> = Atomic.new(0)
+
+extern "C" {
+    fn memcmp(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32
+    fn host_panic_hook(code: i32) -> Never
+}
+
+pub cap Uart {
+    fn write_byte(inout self, b: u8)
+}
+
+pub unique struct Ns16550 {
+    regs: Mmio<Ns16550Regs>,
+}
+
+impl Ns16550 {
+    pub fn new(take regs: Mmio<Ns16550Regs>) -> Ns16550 {
+        return Ns16550(regs: regs)
+    }
+
+    pub fn discard(take self) {
+    }
+}
+
+impl Uart for Ns16550 uses [Hardware] {
+    fn write_byte(inout self, b: u8) {
+        while (self.regs.lsr.read() & 0x20) == 0 {}
+        self.regs.thr.write(b)
+    }
+}
+
+@export("C")
+pub fn write_uart_byte(base_addr: usize, b: u8) uses [Hardware] {
+    let regs: Mmio<Ns16550Regs> = unsafe { Hardware.map(base_addr) }
+    let mut uart0 = Ns16550.new(regs)
+    with { Uart: inout uart0 } {
+        Uart.write_byte(b)
+    }
+    uart0.discard()
+}
+
+@interrupt
+pub fn timer_isr() uses [Global] {
+    TICKS.fetch_add(1, Ordering.Relaxed)
+}
+
+@export("C")
+pub fn read_ticks() -> u64 uses [Global] {
+    return TICKS.load(Ordering.Acquire)
+}
+
+@export("C")
+pub fn check_memcmp(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32 uses [Ffi] {
+    return unsafe { memcmp(a, b, n) }
+}
+
+@export("C")
+pub fn checked_add_u64(a: u64, b: u64) -> u64 {
+    return a + b
+}
+
+@panic_handler
+pub fn on_panic(info: PanicInfo) -> Never uses [Ffi] {
+    unsafe { host_panic_hook(77) }
+}
+"#;
+
+    let prog = lower_faro("live_driver.faro", src);
+    let opts = CodegenOptions {
+        emit_main: false,
+        emit_tests: false,
+        check_leaks: false,
+        contract_mode: ContractMode::PubOnly,
+        test_filter: None,
+        freestanding: true,
+    };
+    let out = emit_c11(&prog, &opts).expect("emit_c11 freestanding live driver");
+
+    let dir = TempTestDir::new("live_exec");
+    write_freestanding_runtime_header(&dir.path).expect("write freestanding header");
+
+    let driver_c = dir.path.join("driver.c");
+    let driver_o = dir.path.join("driver.o");
+    fs::write(&driver_c, &out.c_source).expect("write driver.c");
+    compile_c11_freestanding_obj(&driver_c, &driver_o, &CcConfig::default())
+        .expect("compile freestanding driver.o");
+
+    let nm_u = Command::new("nm")
+        .arg("-u")
+        .arg(&driver_o)
+        .output()
+        .expect("invoke nm -u on driver.o");
+    assert!(
+        nm_u.status.success(),
+        "nm -u failed: {}",
+        String::from_utf8_lossy(&nm_u.stderr)
+    );
+    let undef_syms = String::from_utf8_lossy(&nm_u.stdout);
+    for forbidden in ["malloc", "free", "printf", "exit", "faro_rc_"] {
+        assert!(
+            !undef_syms.contains(forbidden),
+            "unexpected forbidden symbol `{forbidden}` in driver.o:\n{undef_syms}"
+        );
+    }
+
+    let host_c = dir.path.join("host_mmio.c");
+    let host_bin = dir.path.join("host_mmio");
+    let host_src = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+_Noreturn void host_panic_hook(int32_t code) {
+    exit(code);
+}
+
+extern void write_uart_byte(size_t, uint8_t);
+extern void timer_isr(void);
+extern uint64_t read_ticks(void);
+extern int32_t check_memcmp(const uint8_t *, const uint8_t *, size_t);
+extern uint64_t checked_add_u64(uint64_t, uint64_t);
+
+int main(int argc, char **argv) {
+    struct {
+        uint8_t thr;
+        uint8_t reserved[4];
+        uint8_t lsr;
+    } regs = { 0, {0}, 0x20 };
+
+    if (sizeof(regs) != 6) {
+        return 1;
+    }
+
+    write_uart_byte((size_t)(uintptr_t)&regs, (uint8_t)'F');
+    if (regs.thr != (uint8_t)'F') {
+        return 2;
+    }
+
+    timer_isr();
+    timer_isr();
+    timer_isr();
+    if (read_ticks() != 3u) {
+        return 3;
+    }
+
+    if (check_memcmp((const uint8_t *)"abc", (const uint8_t *)"abc", 3) != 0) {
+        return 4;
+    }
+    if (check_memcmp((const uint8_t *)"abc", (const uint8_t *)"abd", 3) == 0) {
+        return 5;
+    }
+
+    if (checked_add_u64(10u, 20u) != 30u) {
+        return 6;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--panic") == 0) {
+        (void)checked_add_u64(UINT64_MAX, 1u);
+        return 7;
+    }
+
+    return 0;
+}
+"#;
+    fs::write(&host_c, host_src).expect("write host_mmio.c");
+
+    let cc = CcConfig::default().compiler;
+    let link_out = Command::new(&cc)
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            host_c.to_str().expect("host_mmio.c path"),
+            driver_o.to_str().expect("driver.o path"),
+            "-o",
+            host_bin.to_str().expect("host_mmio path"),
+        ])
+        .output()
+        .expect("invoke cc to link host_mmio");
+    assert!(
+        link_out.status.success(),
+        "host_mmio link failed:\n{}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+
+    let normal_run = Command::new(&host_bin)
+        .output()
+        .expect("run host_mmio normally");
+    assert_eq!(
+        normal_run.status.code(),
+        Some(0),
+        "expected normal host_mmio run to exit 0, got {:?}\nstderr: {}",
+        normal_run.status.code(),
+        String::from_utf8_lossy(&normal_run.stderr)
+    );
+
+    let panic_run = Command::new(&host_bin)
+        .arg("--panic")
+        .output()
+        .expect("run host_mmio --panic");
+    assert_eq!(
+        panic_run.status.code(),
+        Some(77),
+        "expected host_mmio --panic to exit 77 via @panic_handler -> host_panic_hook(77), got {:?}\nstderr: {}",
+        panic_run.status.code(),
+        String::from_utf8_lossy(&panic_run.stderr)
+    );
+}
