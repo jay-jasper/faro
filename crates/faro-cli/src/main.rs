@@ -11,6 +11,10 @@ use faro_mir::{
     lower_workspace, ContractMode, EvalOutcome, Interpreter, MirProgram, RuntimeConfig,
     TestCaseResult, TestSuiteReport, Value,
 };
+use faro_pkg::{
+    find_manifest_upward, is_valid_pkg_name, resolve_project, scaffold_project, PackageKind,
+    ResolvedProject,
+};
 use faro_syntax::{ast, parse_file_with_verified_patches};
 use faro_types::{check_files, CheckUnit};
 use faro_verify::{
@@ -29,7 +33,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro fmt [--check] [--stdout] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--freestanding] [--verify-elide] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--backend=mir|c11] [--verify] [--tier3] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro init [--bin | --lib | --freestanding] [--name <pkg>] [dir]\n  faro check [--json] [--syntax-only | --types-only] [file_or_dir...]\n  faro fmt [--check] [--stdout] [file_or_dir...]\n  faro audit [--verify] [--json] [--show-private] [file_or_dir...]\n  faro run [--contracts=all|pub|none] [file_or_dir...]\n  faro build [--freestanding] [--verify-elide] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] [file_or_dir...]\n  faro test [--backend=mir|c11] [--verify] [--tier3] [--json] [--filter <substr>] [--contracts=all|pub|none] [file_or_dir...]\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -193,32 +197,104 @@ fn write_file_with_parent(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
+fn sanitize_c_ident(raw: &str) -> Option<String> {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        Some(sanitized)
+    } else {
+        None
+    }
+}
+
 fn default_build_prefix(inputs: &[String]) -> String {
     if inputs.len() == 1 {
         let path = Path::new(&inputs[0]);
         if path.is_file() {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                let sanitized: String = stem
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                if sanitized
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                {
+                if let Some(sanitized) = sanitize_c_ident(stem) {
                     return sanitized;
                 }
             }
         }
     }
     "faro_lib".to_string()
+}
+
+fn try_discover_project() -> Result<Option<ResolvedProject>, String> {
+    let cwd = env::current_dir()
+        .map_err(|err| format!("failed to determine current directory: {err}"))?;
+    let Some(manifest_path) = find_manifest_upward(&cwd) else {
+        return Ok(None);
+    };
+    resolve_project(&manifest_path).map(Some)
+}
+
+fn discover_project_or_usage_error(cmd: &str) -> Result<ResolvedProject, ExitCode> {
+    match try_discover_project() {
+        Ok(Some(proj)) => Ok(proj),
+        Ok(None) => {
+            eprintln!("`faro {cmd}` requires at least one file or directory.");
+            print_usage_stderr();
+            Err(ExitCode::from(2))
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
+fn load_source_files(files: &[PathBuf]) -> Result<Vec<SourceFile>, String> {
+    let mut source_files = Vec::with_capacity(files.len());
+    for path in files {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        source_files.push(SourceFile {
+            name: path.to_string_lossy().to_string(),
+            content,
+        });
+    }
+    Ok(source_files)
+}
+
+fn load_project_sources(
+    proj: &ResolvedProject,
+    include_tests: bool,
+) -> Result<Vec<SourceFile>, ExitCode> {
+    let files = if include_tests {
+        proj.all_test_files()
+    } else {
+        proj.all_src_files()
+    };
+    if files.is_empty() {
+        let kind = if include_tests {
+            "source or test "
+        } else {
+            "source "
+        };
+        eprintln!(
+            "error: no `.faro` {kind}files found in package `{}`",
+            proj.root_pkg.manifest.name
+        );
+        return Err(ExitCode::from(1));
+    }
+    load_source_files(&files).map_err(|err| {
+        eprintln!("error: {err}");
+        ExitCode::from(1)
+    })
 }
 
 fn collect_and_check(inputs: &[String]) -> Result<CheckedWorkspace, ExitCode> {
@@ -278,17 +354,7 @@ fn collect_unique_faro_paths(paths: &[String]) -> Result<Vec<PathBuf>, String> {
 
 fn collect_workspace_sources(paths: &[String]) -> Result<Vec<SourceFile>, String> {
     let files = collect_unique_faro_paths(paths)?;
-
-    let mut source_files = Vec::with_capacity(files.len());
-    for path in &files {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        source_files.push(SourceFile {
-            name: path.to_string_lossy().to_string(),
-            content,
-        });
-    }
-    Ok(source_files)
+    load_source_files(&files)
 }
 
 fn run_check(args: &[String]) -> ExitCode {
@@ -316,17 +382,23 @@ fn run_check(args: &[String]) -> ExitCode {
         print_usage_stderr();
         return ExitCode::from(2);
     }
-    if inputs.is_empty() {
-        eprintln!("`faro check` requires at least one file or directory.");
-        print_usage_stderr();
-        return ExitCode::from(2);
-    }
 
-    let source_files = match collect_workspace_sources(&inputs) {
-        Ok(files) => files,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(2);
+    let source_files = if inputs.is_empty() {
+        let proj = match discover_project_or_usage_error("check") {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        match load_project_sources(&proj, false) {
+            Ok(files) => files,
+            Err(code) => return code,
+        }
+    } else {
+        match collect_workspace_sources(&inputs) {
+            Ok(files) => files,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(2);
+            }
         }
     };
 
@@ -406,18 +478,23 @@ fn run_audit(args: &[String]) -> ExitCode {
             inputs.push(arg.clone());
         }
     }
-    if inputs.is_empty() {
-        eprintln!("`faro audit` requires at least one file or directory.");
-        print_usage_stderr();
-        return ExitCode::from(2);
-    }
-
-    let source_files = match collect_workspace_sources(&inputs) {
-        Ok(files) => files,
-        Err(err) => {
-            eprintln!("error: {err}");
-            print_usage_stderr();
-            return ExitCode::from(2);
+    let source_files = if inputs.is_empty() {
+        let proj = match discover_project_or_usage_error("audit") {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        match load_project_sources(&proj, false) {
+            Ok(files) => files,
+            Err(code) => return code,
+        }
+    } else {
+        match collect_workspace_sources(&inputs) {
+            Ok(files) => files,
+            Err(err) => {
+                eprintln!("error: {err}");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
         }
     };
 
@@ -492,15 +569,21 @@ fn run_run(args: &[String]) -> ExitCode {
     }
     let contract_mode = contract_mode.unwrap_or(ContractMode::All);
 
-    if inputs.is_empty() {
-        eprintln!("`faro run` requires at least one file or directory.");
-        print_usage_stderr();
-        return ExitCode::from(2);
-    }
-
-    let checked = match collect_and_check(&inputs) {
-        Ok(c) => c,
-        Err(code) => return code,
+    let checked = if inputs.is_empty() {
+        let proj = match discover_project_or_usage_error("run") {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        let source_files = match load_project_sources(&proj, false) {
+            Ok(files) => files,
+            Err(code) => return code,
+        };
+        check_workspace_detailed(&source_files)
+    } else {
+        match collect_and_check(&inputs) {
+            Ok(c) => c,
+            Err(code) => return code,
+        }
     };
     if !checked.diagnostics.is_empty() {
         print_diagnostics_stderr(&checked.diagnostics);
@@ -639,14 +722,44 @@ fn cmd_build(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    if inputs.is_empty() {
-        eprintln!("`faro build` requires at least one file or directory.");
-        print_usage_stderr();
-        return ExitCode::from(2);
+    let proj = if inputs.is_empty() {
+        match discover_project_or_usage_error("build") {
+            Ok(p) => Some(p),
+            Err(code) => return code,
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref p) = proj {
+        if !freestanding && p.root_pkg.manifest.kind == PackageKind::Freestanding {
+            freestanding = true;
+        }
+        if !verify_elide && p.root_pkg.manifest.verify_elide {
+            verify_elide = true;
+        }
+        if contract_mode.is_none() {
+            if let Some(ref raw_contracts) = p.root_pkg.manifest.contracts {
+                let Some(parsed) = ContractMode::parse(raw_contracts) else {
+                    eprintln!(
+                        "error: invalid `contracts` mode `{raw_contracts}` in manifest `{}`",
+                        p.root_pkg.manifest.name
+                    );
+                    return ExitCode::from(1);
+                };
+                contract_mode = Some(parsed);
+            }
+        }
     }
 
     let emit_kind = emit_kind.unwrap_or(if freestanding {
         EmitKind::Obj
+    } else if let Some(ref p) = proj {
+        match p.root_pkg.manifest.kind {
+            PackageKind::Bin => EmitKind::Bin,
+            PackageKind::Lib => EmitKind::Lib,
+            PackageKind::Freestanding => EmitKind::Obj,
+        }
     } else {
         EmitKind::Bin
     });
@@ -693,12 +806,24 @@ fn cmd_build(args: &[String]) -> ExitCode {
             }
             p
         }
-        None => default_build_prefix(&inputs),
+        None => match &proj {
+            Some(p) => sanitize_c_ident(&p.root_pkg.manifest.name)
+                .unwrap_or_else(|| "faro_lib".to_string()),
+            None => default_build_prefix(&inputs),
+        },
     };
 
-    let checked = match collect_and_check(&inputs) {
-        Ok(c) => c,
-        Err(code) => return code,
+    let checked = if let Some(ref p) = proj {
+        let source_files = match load_project_sources(p, false) {
+            Ok(files) => files,
+            Err(code) => return code,
+        };
+        check_workspace_detailed(&source_files)
+    } else {
+        match collect_and_check(&inputs) {
+            Ok(c) => c,
+            Err(code) => return code,
+        }
     };
     if !checked.diagnostics.is_empty() {
         print_diagnostics_stderr(&checked.diagnostics);
@@ -742,6 +867,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
     cc_cfg = cc_cfg.with_opt(opt_level);
 
+    let default_out_dir = proj.as_ref().map(|p| p.root_pkg.root.join("dist"));
+
     match emit_kind {
         EmitKind::Bin => {
             if mir.entry_main.is_none() {
@@ -783,9 +910,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            let out_path = out_opt
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("a.out"));
+            let out_path =
+                out_opt
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| match (&default_out_dir, &proj) {
+                        (Some(dist), Some(p)) => dist.join(&p.root_pkg.manifest.name),
+                        _ => PathBuf::from("a.out"),
+                    });
             if let Err(err) = compile_c11_exe(&tmp_c, &out_path, &cc_cfg) {
                 eprintln!("error: {err}");
                 return ExitCode::from(1);
@@ -824,9 +955,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            let out_path = out_opt
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("lib{prefix}.a")));
+            let out_path = out_opt.map(PathBuf::from).unwrap_or_else(|| {
+                let file_name = format!("lib{prefix}.a");
+                match &default_out_dir {
+                    Some(dist) => dist.join(file_name),
+                    None => PathBuf::from(file_name),
+                }
+            });
             if let Err(err) = compile_c11_static_lib(&tmp_c, &out_path, &cc_cfg) {
                 eprintln!("error: {err}");
                 return ExitCode::from(1);
@@ -879,9 +1014,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            let out_path = out_opt
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("{prefix}.o")));
+            let out_path = out_opt.map(PathBuf::from).unwrap_or_else(|| {
+                let file_name = format!("{prefix}.o");
+                match &default_out_dir {
+                    Some(dist) => dist.join(file_name),
+                    None => PathBuf::from(file_name),
+                }
+            });
             let compile_res = if freestanding {
                 compile_c11_freestanding_obj(&tmp_c, &out_path, &cc_cfg)
             } else {
@@ -895,9 +1034,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         EmitKind::C => {
-            let out_path = out_opt
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("{prefix}.c")));
+            let out_path = out_opt.map(PathBuf::from).unwrap_or_else(|| {
+                let file_name = format!("{prefix}.c");
+                match &default_out_dir {
+                    Some(dist) => dist.join(file_name),
+                    None => PathBuf::from(file_name),
+                }
+            });
             let rt_dir = parent_dir_or_dot(&out_path);
             if let Some(header_path_str) = header_opt {
                 let bundle = match emit_c_abi_library(
@@ -1000,9 +1143,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            let out_path = out_opt
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("{prefix}.wasm")));
+            let out_path = out_opt.map(PathBuf::from).unwrap_or_else(|| {
+                let file_name = format!("{prefix}.wasm");
+                match &default_out_dir {
+                    Some(dist) => dist.join(file_name),
+                    None => PathBuf::from(file_name),
+                }
+            });
             if let Err(err) = compile_c11_wasm(&tmp_c, &out_path, &cc_cfg) {
                 eprintln!("error: {err}");
                 return ExitCode::from(1);
@@ -1386,19 +1533,24 @@ fn run_test(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    if inputs.is_empty() {
-        eprintln!("`faro test` requires at least one file or directory.");
-        print_usage_stderr();
-        return ExitCode::from(2);
-    }
-
     let start = Instant::now();
-    let source_files = match collect_workspace_sources(&inputs) {
-        Ok(files) => files,
-        Err(err) => {
-            eprintln!("error: {err}");
-            print_usage_stderr();
-            return ExitCode::from(2);
+    let source_files = if inputs.is_empty() {
+        let proj = match discover_project_or_usage_error("test") {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        match load_project_sources(&proj, true) {
+            Ok(files) => files,
+            Err(code) => return code,
+        }
+    } else {
+        match collect_workspace_sources(&inputs) {
+            Ok(files) => files,
+            Err(err) => {
+                eprintln!("error: {err}");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
         }
     };
     let mut checked = check_workspace_detailed(&source_files);
@@ -1717,18 +1869,28 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
         print_usage_stderr();
         return ExitCode::from(2);
     }
-    if inputs.is_empty() {
-        eprintln!("`faro fmt` requires at least one file or directory.");
-        print_usage_stderr();
-        return ExitCode::from(2);
-    }
-
-    let paths = match collect_unique_faro_paths(&inputs) {
-        Ok(paths) => paths,
-        Err(err) => {
-            eprintln!("error: {err}");
-            print_usage_stderr();
-            return ExitCode::from(2);
+    let paths = if inputs.is_empty() {
+        let proj = match discover_project_or_usage_error("fmt") {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        let files = proj.root_fmt_files();
+        if files.is_empty() {
+            eprintln!(
+                "error: no `.faro` files found in package `{}`",
+                proj.root_pkg.manifest.name
+            );
+            return ExitCode::from(1);
+        }
+        files
+    } else {
+        match collect_unique_faro_paths(&inputs) {
+            Ok(paths) => paths,
+            Err(err) => {
+                eprintln!("error: {err}");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
         }
     };
     if to_stdout && paths.len() != 1 {
@@ -1790,6 +1952,135 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn sanitize_pkg_name(raw: &str) -> String {
+    let mut sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        return "faro_pkg".to_string();
+    }
+    if !sanitized
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        sanitized.insert(0, '_');
+    }
+    debug_assert!(is_valid_pkg_name(&sanitized));
+    sanitized
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn derive_pkg_name_from_dir(target_dir: &Path) -> String {
+    let abs = if target_dir.is_absolute() {
+        target_dir.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(target_dir)
+    } else {
+        target_dir.to_path_buf()
+    };
+    let resolved = if abs.exists() {
+        fs::canonicalize(&abs).unwrap_or_else(|_| normalize_path_lexically(&abs))
+    } else {
+        normalize_path_lexically(&abs)
+    };
+    let raw_name = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("faro_pkg");
+    sanitize_pkg_name(raw_name)
+}
+
+fn cmd_init(args: &[String]) -> ExitCode {
+    let mut kind: Option<PackageKind> = None;
+    let mut name_opt: Option<String> = None;
+    let mut dir_opt: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let flag_kind = match arg.as_str() {
+            "--bin" => Some(PackageKind::Bin),
+            "--lib" => Some(PackageKind::Lib),
+            "--freestanding" => Some(PackageKind::Freestanding),
+            _ => None,
+        };
+        if let Some(k) = flag_kind {
+            if kind.is_some() {
+                eprintln!("Conflicting or duplicate package kind option `{arg}` for `faro init`.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            kind = Some(k);
+            i += 1;
+            continue;
+        }
+        match parse_unique_str_option(args, &mut i, "--name", &mut name_opt, "init") {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(code) => return code,
+        }
+        if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro init`: {arg}");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
+        if dir_opt.is_some() {
+            eprintln!("Unexpected extra positional argument `{arg}` for `faro init`.");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
+        dir_opt = Some(arg.clone());
+        i += 1;
+    }
+
+    let kind = kind.unwrap_or(PackageKind::Bin);
+    let target_dir = PathBuf::from(dir_opt.as_deref().unwrap_or("."));
+    let pkg_name = name_opt.unwrap_or_else(|| derive_pkg_name_from_dir(&target_dir));
+
+    match scaffold_project(&target_dir, &pkg_name, kind) {
+        Ok(_files) => {
+            println!(
+                "Initialized Faro {} package `{pkg_name}` in {}",
+                kind.as_str(),
+                target_dir.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -1798,6 +2089,7 @@ fn main() -> ExitCode {
     };
 
     match cmd {
+        "init" => cmd_init(&args[1..]),
         "check" => run_check(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "audit" => run_audit(&args[1..]),

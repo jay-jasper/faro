@@ -15,6 +15,7 @@ faro-diag = { path = "../faro-diag" }
 faro-fmt = { path = "../faro-fmt" }
 faro-mcp = { path = "../faro-mcp" }
 faro-mir = { path = "../faro-mir" }
+faro-pkg = { path = "../faro-pkg" }
 faro-syntax = { path = "../faro-syntax" }
 faro-types = { path = "../faro-types" }
 faro-verify = { path = "../faro-verify" }

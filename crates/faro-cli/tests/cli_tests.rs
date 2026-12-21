@@ -2853,3 +2853,213 @@ fn fmt_rejects_syntax_errors_without_modifying_file_and_invalid_flags() {
         );
     }
 }
+
+fn run_in_dir(dir: &Path, args: &[&str]) -> std::process::Output {
+    faro_bin()
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run faro command")
+}
+
+fn assert_ok_in_dir(dir: &Path, args: &[&str]) -> std::process::Output {
+    let out = run_in_dir(dir, args);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0 for {:?} in {}, stdout:\n{}\nstderr:\n{}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[test]
+fn init_bin_lib_and_freestanding_projects_check_fmt_test_and_build() {
+    let tmp = McpTempDir::new("init_projects");
+
+    // 1. Binary package
+    let bin_dir = tmp.path.join("bin_proj");
+    let init_bin = faro_bin()
+        .args([
+            "init",
+            "--bin",
+            "--name",
+            "demo_bin",
+            bin_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        init_bin.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_bin.stderr)
+    );
+    let bin_stdout = String::from_utf8(init_bin.stdout).unwrap();
+    assert!(
+        bin_stdout.contains("Initialized Faro bin package `demo_bin`"),
+        "{bin_stdout}"
+    );
+
+    assert_ok_in_dir(&bin_dir, &["check"]);
+    assert_ok_in_dir(&bin_dir, &["fmt", "--check"]);
+    assert_ok_in_dir(&bin_dir, &["run"]);
+    assert_ok_in_dir(&bin_dir, &["test"]);
+    assert_ok_in_dir(&bin_dir, &["test", "--backend=c11"]);
+    assert_ok_in_dir(&bin_dir, &["build"]);
+
+    let built_bin = bin_dir.join("dist").join("demo_bin");
+    assert!(built_bin.is_file(), "missing {}", built_bin.display());
+    let bin_exec = Command::new(&built_bin).output().unwrap();
+    assert_eq!(bin_exec.status.code(), Some(0));
+
+    // 2. Library package
+    let lib_dir = tmp.path.join("lib_proj");
+    let init_lib = faro_bin()
+        .args([
+            "init",
+            "--lib",
+            "--name",
+            "demo_lib",
+            lib_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        init_lib.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_lib.stderr)
+    );
+    assert!(String::from_utf8(init_lib.stdout)
+        .unwrap()
+        .contains("Initialized Faro lib package `demo_lib`"));
+
+    assert_ok_in_dir(&lib_dir, &["check"]);
+    assert_ok_in_dir(&lib_dir, &["audit"]);
+    assert_ok_in_dir(&lib_dir, &["fmt", "--check"]);
+    assert_ok_in_dir(&lib_dir, &["test"]);
+    assert_ok_in_dir(&lib_dir, &["build"]);
+
+    let lib_archive = lib_dir.join("dist").join("libdemo_lib.a");
+    let lib_header = lib_dir.join("dist").join("demo_lib.h");
+    assert!(lib_archive.is_file(), "missing {}", lib_archive.display());
+    assert!(lib_header.is_file(), "missing {}", lib_header.display());
+
+    // 3. Freestanding package
+    let bare_dir = tmp.path.join("bare_proj");
+    let init_bare = faro_bin()
+        .args([
+            "init",
+            "--freestanding",
+            "--name",
+            "demo_bare",
+            bare_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        init_bare.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_bare.stderr)
+    );
+    assert!(String::from_utf8(init_bare.stdout)
+        .unwrap()
+        .contains("Initialized Faro freestanding package `demo_bare`"));
+
+    assert_ok_in_dir(&bare_dir, &["check"]);
+    assert_ok_in_dir(&bare_dir, &["fmt", "--check"]);
+    assert_ok_in_dir(&bare_dir, &["build"]);
+
+    let bare_obj = bare_dir.join("dist").join("demo_bare.o");
+    assert!(bare_obj.is_file(), "missing {}", bare_obj.display());
+    assert!(fs::metadata(&bare_obj).unwrap().len() > 0);
+}
+
+#[test]
+fn multi_package_path_dependency_check_test_and_build() {
+    let tmp = McpTempDir::new("multi_pkg_deps");
+
+    tmp.write(
+        "pkg_math/faro.toml",
+        "[package]\nname = \"pkg_math\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
+    );
+    // Intentionally leave extra spacing in pkg_math to verify `faro fmt --check` in pkg_app
+    // does not silently reformat or fail on dependency directories.
+    tmp.write(
+        "pkg_math/src/lib.faro",
+        "pub fn square(x: i64) -> i64 {  return x * x  }\n",
+    );
+
+    tmp.write(
+        "pkg_app/faro.toml",
+        "[package]\nname = \"pkg_app\"\nversion = \"0.1.0\"\nkind = \"bin\"\n\n[dependencies]\npkg_math = { path = \"../pkg_math\" }\n",
+    );
+    tmp.write(
+        "pkg_app/src/main.faro",
+        "pub fn main() {\n    assert(square(7) == 49)\n}\n",
+    );
+    tmp.write(
+        "pkg_app/tests/app_test.faro",
+        "@test\nfn test_square() {\n    assert(square(7) == 49)\n}\n",
+    );
+
+    let app_dir = tmp.path.join("pkg_app");
+    let app_src_dir = app_dir.join("src");
+    let built_bin = app_dir.join("dist").join("pkg_app");
+
+    for cwd in [&app_dir, &app_src_dir] {
+        let _ = fs::remove_file(&built_bin);
+        assert_ok_in_dir(cwd, &["check"]);
+        assert_ok_in_dir(cwd, &["fmt", "--check"]);
+        assert_ok_in_dir(cwd, &["run"]);
+        assert_ok_in_dir(cwd, &["test"]);
+        assert_ok_in_dir(cwd, &["test", "--backend=c11"]);
+        assert_ok_in_dir(cwd, &["build"]);
+
+        assert!(built_bin.is_file(), "missing {}", built_bin.display());
+        let exec_out = Command::new(&built_bin).output().unwrap();
+        assert_eq!(exec_out.status.code(), Some(0));
+    }
+
+    // Conflicting init kind flags exit 2.
+    let conflict = faro_bin()
+        .args([
+            "init",
+            "--bin",
+            "--lib",
+            tmp.path.join("x").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("Usage:"));
+
+    // Initializing twice in the same directory exits 1.
+    let dup_dir = tmp.path.join("dup_init");
+    assert_eq!(
+        faro_bin()
+            .args(["init", dup_dir.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+    let second = faro_bin()
+        .args(["init", dup_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("error:"));
+
+    // Invalid manifest in cwd exits 1 (not 2) on zero-arg check.
+    tmp.write("bad_pkg/faro.toml", "[unknown]\nfoo = \"bar\"\n");
+    let bad_check = run_in_dir(&tmp.path.join("bad_pkg"), &["check"]);
+    assert_eq!(bad_check.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_check.stderr).contains("error:"));
+}

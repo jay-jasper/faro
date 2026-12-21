@@ -43,6 +43,7 @@ dependencies = [
  "faro-fmt",
  "faro-mcp",
  "faro-mir",
+ "faro-pkg",
  "faro-syntax",
  "faro-types",
  "faro-verify",
