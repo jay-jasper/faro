@@ -73,24 +73,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Compile C11 bootstrap seed without Rust
-        run: |
-          cc -std=c11 -Wall -Wextra -Werror -O2 \
-            -Iruntime \
-            bootstrap/faroc.c \
-            runtime/faro_rt.c \
-            -pthread -o /tmp/faroc_seed
-
-      - name: Verify fixed-point C11 emission & zero leaks
-        run: |
-          /tmp/faroc_seed --version
-          /tmp/faroc_seed emit-c --check-leaks -o /tmp/faroc_next.c \
-            selfhost/faroc/src/ast.faro \
-            selfhost/faroc/src/lexer.faro \
-            selfhost/faroc/src/parser.faro \
-            selfhost/faroc/src/codegen.faro \
-            selfhost/faroc/src/main.faro
-          diff -u bootstrap/faroc.c /tmp/faroc_next.c
+      - name: Bootstrap, verify fixed-point, and test std + selfhost without Rust
+        run: make check-all && make clean
 
   baremetal-qemu-arm64:
     name: Bare-Metal QEMU ARM64 UART

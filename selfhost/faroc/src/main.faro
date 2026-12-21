@@ -169,6 +169,7 @@ fn cli_write_file(path: str, content: str) {
 
 fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
     let mut check_leaks = false
+    let mut freestanding = false
     let mut out_path = "".to_string()
     let mut has_out = false
     let mut files: Vec<String> = Vec.new()
@@ -178,6 +179,8 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
         let a = args[i]
         if ast_str_eq(a.as_str(), "--check-leaks") {
             check_leaks = true
+        } else if ast_str_eq(a.as_str(), "--freestanding") {
+            freestanding = true
         } else if ast_str_eq(a.as_str(), "-o") {
             if i + 1 >= args.len() {
                 cli_eprint_err("missing output path after -o")
@@ -200,12 +203,17 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
     }
 
     if !has_out || files.len() == 0 {
-        cli_eprint_err("usage: faroc emit-c [--check-leaks] -o <out.c> <file1.faro> [file2.faro ...]")
+        cli_eprint_err("usage: faroc emit-c [--check-leaks] [--freestanding] -o <out.c> <file1.faro> [file2.faro ...]")
         Io.exit(1)
     }
 
     let prog = cli_parse_files(files, false)
-    let c_src = emit_c11_program(prog, check_leaks)
+    let mut c_src = "".to_string()
+    if freestanding {
+        c_src = emit_c11_freestanding(prog)
+    } else {
+        c_src = emit_c11_program(prog, check_leaks)
+    }
     cli_write_file(out_path.as_str(), c_src.as_str())
 }
 

@@ -191,3 +191,25 @@ fn test_lexer_and_parser_stdlib_features() {
     assert(prog.params[0].ty.elem_kind == TypeKind.TyU64)
     assert(prog.params[1].ty.kind == TypeKind.TyU32)
 }
+
+@test
+fn test_freestanding_export_and_codegen() {
+    let src = "fn helper(x: i64) -> i64 {\n    return x + 1\n}\n@export(\"custom_entry\")\npub fn entry(a: i64) -> i64 {\n    return helper(a)\n}\n@test\nfn skipped_test() {\n    assert(true)\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.fns.len() == 3)
+    assert(ast_str_eq(prog.fns[0].export_name.as_str(), ""))
+    assert(ast_str_eq(prog.fns[1].export_name.as_str(), "custom_entry"))
+    assert(prog.fns[2].is_test)
+
+    let fs_c = emit_c11_freestanding(prog)
+    assert(fs_c.as_str().contains("#include \"faro_rt_freestanding.h\""))
+    assert(!fs_c.as_str().contains("faro_rt.h"))
+    assert(!fs_c.as_str().contains("<stdio.h>"))
+    assert(!fs_c.as_str().contains("int main("))
+    assert(!fs_c.as_str().contains("faro_rt_live_allocs"))
+    assert(!fs_c.as_str().contains("skipped_test"))
+    assert(fs_c.as_str().contains("static int64_t faro_fn_helper("))
+    assert(fs_c.as_str().contains("int64_t custom_entry("))
+}
