@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Z3 (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Install Z3 (macOS)
+        if: runner.os == 'macOS'
+        run: brew install z3
+
+      - name: Verify C11 runtime (strict ISO C11)
+        run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c crates/faro-c11/runtime/faro_rt.c -o /dev/null
+
+      - name: Rust format check
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy check
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Rust workspace tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace --locked
+
+      - name: Phase 0a Rust baseline check
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --manifest-path bench/phase0a/rust_baseline/Cargo.toml --locked
+
+      - name: Grammar LL(1) & primer token budget
+        run: |
+          python3 -B tools/ll1_check.py spec/grammar/faro.ebnf
+          python3 -B tools/check_primer_budget.py
+
+      - name: Python unit tests & benchmark suite verifiers
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          python3 -B -m unittest discover -s tools/tests
+          python3 -B tools/phase0a/verify_suite.py
+          python3 -B tools/phase0b/verify_suite.py
+          python3 -B tools/audit_study/score_study.py --verify-kit
