@@ -19,6 +19,7 @@ dependencies = [
  "faro-check",
  "faro-diag",
  "faro-mir",
+ "faro-pkg",
  "faro-syntax",
  "faro-types",
 ]

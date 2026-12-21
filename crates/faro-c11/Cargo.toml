@@ -9,3 +9,6 @@ faro-diag = { path = "../faro-diag" }
 faro-mir = { path = "../faro-mir" }
 faro-syntax = { path = "../faro-syntax" }
 faro-types = { path = "../faro-types" }
+
+[dev-dependencies]
+faro-pkg = { path = "../faro-pkg" }
