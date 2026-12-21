@@ -1,10 +1,39 @@
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#elif defined(__linux__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "faro_rt.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(__wasm__) && (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
+#define FARO_HOST_POSIX 1
+#define FARO_REACTOR_KQUEUE 1
+#include <pthread.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <unistd.h>
+#elif !defined(__wasm__) && defined(__linux__)
+#define FARO_HOST_POSIX 1
+#define FARO_REACTOR_EPOLL 1
+#include <pthread.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+#else
+#define FARO_HOST_POSIX 0
+#endif
 
 _Static_assert(sizeof(_Atomic int64_t) == sizeof(int64_t), "atomic int64_t size mismatch");
 _Static_assert((sizeof(FaroRcHeader) % 16u) == 0u, "FaroRcHeader must preserve 16-byte payload alignment");
@@ -1729,3 +1758,510 @@ const void *faro_shared_get(const void *ptr) {
 bool faro_shared_is_unique(const void *ptr) {
     return faro_rc_is_unique(ptr);
 }
+
+/* Hosted structured concurrency: FaroReactor (kqueue/epoll), owned-buffer I/O, and FaroTaskScope */
+#if FARO_HOST_POSIX
+
+#if defined(FARO_REACTOR_KQUEUE)
+struct FaroReactor {
+    int kq;
+};
+
+FaroReactor *faro_reactor_new(void) {
+    int kq = kqueue();
+    if (kq < 0) {
+        faro_trap("io", "kqueue creation failed", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroReactor *r = (FaroReactor *)faro_rt_malloc(sizeof(FaroReactor));
+    r->kq = kq;
+    return r;
+}
+
+void faro_reactor_drop(FaroReactor *r) {
+    if (r == NULL) {
+        return;
+    }
+    if (r->kq >= 0) {
+        close(r->kq);
+        r->kq = -1;
+    }
+    faro_rt_free(r);
+}
+
+int faro_reactor_wait_readable(FaroReactor *r, int fd, int timeout_ms) {
+    if (r == NULL || r->kq < 0 || fd < 0) {
+        return -1;
+    }
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+    struct kevent out_ev;
+    struct timespec ts;
+    struct timespec *ts_ptr = NULL;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = (time_t)(timeout_ms / 1000);
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        ts_ptr = &ts;
+    }
+    int n = 0;
+    do {
+        n = kevent(r->kq, &ev, 1, &out_ev, 1, ts_ptr);
+    } while (n < 0 && errno == EINTR);
+
+    if (n <= 0) {
+        struct kevent del_ev;
+        EV_SET(&del_ev, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        (void)kevent(r->kq, &del_ev, 1, NULL, 0, NULL);
+        return (n == 0) ? 0 : -1;
+    }
+    if ((out_ev.flags & EV_ERROR) != 0u && out_ev.data != 0) {
+        return -1;
+    }
+    return 1;
+}
+#elif defined(FARO_REACTOR_EPOLL)
+struct FaroReactor {
+    int epfd;
+};
+
+FaroReactor *faro_reactor_new(void) {
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (epfd < 0) {
+        faro_trap("io", "epoll_create1 failed", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroReactor *r = (FaroReactor *)faro_rt_malloc(sizeof(FaroReactor));
+    r->epfd = epfd;
+    return r;
+}
+
+void faro_reactor_drop(FaroReactor *r) {
+    if (r == NULL) {
+        return;
+    }
+    if (r->epfd >= 0) {
+        close(r->epfd);
+        r->epfd = -1;
+    }
+    faro_rt_free(r);
+}
+
+int faro_reactor_wait_readable(FaroReactor *r, int fd, int timeout_ms) {
+    if (r == NULL || r->epfd < 0 || fd < 0) {
+        return -1;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLONESHOT;
+    ev.data.fd = fd;
+    if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        if (errno != EEXIST || epoll_ctl(r->epfd, EPOLL_CTL_MOD, fd, &ev) < 0) {
+            return -1;
+        }
+    }
+    struct epoll_event out_ev;
+    int n = 0;
+    do {
+        n = epoll_wait(r->epfd, &out_ev, 1, timeout_ms);
+    } while (n < 0 && errno == EINTR);
+    (void)epoll_ctl(r->epfd, EPOLL_CTL_DEL, fd, NULL);
+    if (n < 0) {
+        return -1;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    if ((out_ev.events & EPOLLERR) != 0u && (out_ev.events & (EPOLLIN | EPOLLHUP)) == 0u) {
+        return -1;
+    }
+    return 1;
+}
+#endif
+
+size_t faro_io_read_owned(int fd, FaroVec *buf, size_t max_bytes) {
+    if (buf == NULL) {
+        faro_trap("null", "null FaroVec pointer in faro_io_read_owned", __FILE__, (uint32_t)__LINE__);
+    }
+    if (fd < 0 || max_bytes == 0u) {
+        return 0u;
+    }
+    if (buf->inner == NULL || buf->inner->ops.elem_size != sizeof(uint8_t)) {
+        faro_trap("type", "faro_io_read_owned expects Vec<u8>", __FILE__, (uint32_t)__LINE__);
+    }
+    uint8_t stack_buf[4096];
+    uint8_t *tmp = stack_buf;
+    bool heap_tmp = false;
+    if (max_bytes > sizeof(stack_buf)) {
+        tmp = (uint8_t *)faro_rt_malloc(max_bytes);
+        heap_tmp = true;
+    }
+    ssize_t n = 0;
+    do {
+        n = read(fd, tmp, max_bytes);
+    } while (n < 0 && errno == EINTR);
+    size_t read_len = 0u;
+    if (n > 0) {
+        read_len = (size_t)n;
+        for (size_t i = 0u; i < read_len; i += 1u) {
+            uint8_t b = tmp[i];
+            faro_vec_push(buf, &b);
+        }
+    }
+    if (heap_tmp) {
+        faro_rt_free(tmp);
+    }
+    return read_len;
+}
+
+size_t faro_io_write_owned(int fd, FaroVec buf) {
+    if (buf.inner == NULL) {
+        return 0u;
+    }
+    if (buf.inner->ops.elem_size != sizeof(uint8_t)) {
+        faro_vec_drop(buf);
+        faro_trap("type", "faro_io_write_owned expects Vec<u8>", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroSlice slice = faro_vec_as_slice(buf);
+    size_t written = 0u;
+    if (fd >= 0 && slice.ptr != NULL) {
+        while (written < slice.len) {
+            ssize_t n = write(fd, (const char *)slice.ptr + written, slice.len - written);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            written += (size_t)n;
+        }
+    }
+    faro_vec_drop(buf);
+    return written;
+}
+
+typedef struct FaroCoopTask {
+    FaroTaskFn fn;
+    void *env;
+} FaroCoopTask;
+
+typedef struct FaroParallelArg {
+    FaroTaskFn fn;
+    void *env;
+} FaroParallelArg;
+
+struct FaroTaskScope {
+    pthread_mutex_t mu;
+    FaroCoopTask *coop_tasks;
+    size_t coop_head;
+    size_t coop_len;
+    size_t coop_cap;
+    pthread_t *threads;
+    size_t thread_head;
+    size_t thread_len;
+    size_t thread_cap;
+    _Atomic bool cancelled;
+};
+
+static void *faro_parallel_worker(void *raw) {
+    FaroParallelArg arg = *(FaroParallelArg *)raw;
+    faro_rt_free(raw);
+    arg.fn(arg.env);
+    if (arg.env != NULL) {
+        faro_rc_dec(arg.env);
+    }
+    return NULL;
+}
+
+FaroTaskScope *faro_task_scope_begin(void) {
+    FaroTaskScope *scope = (FaroTaskScope *)faro_rt_malloc(sizeof(FaroTaskScope));
+    if (pthread_mutex_init(&scope->mu, NULL) != 0) {
+        faro_rt_free(scope);
+        faro_trap("thread", "pthread_mutex_init failed", __FILE__, (uint32_t)__LINE__);
+    }
+    scope->coop_tasks = NULL;
+    scope->coop_head = 0u;
+    scope->coop_len = 0u;
+    scope->coop_cap = 0u;
+    scope->threads = NULL;
+    scope->thread_head = 0u;
+    scope->thread_len = 0u;
+    scope->thread_cap = 0u;
+    atomic_init(&scope->cancelled, false);
+    return scope;
+}
+
+void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
+    if (scope == NULL || fn == NULL) {
+        if (env != NULL) {
+            faro_rc_dec(env);
+        }
+        faro_trap("null", "null scope or task fn in faro_task_scope_spawn", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&scope->mu);
+    if (scope->coop_len == scope->coop_cap) {
+        size_t new_cap = 0u;
+        if (scope->coop_cap == 0u) {
+            new_cap = 8u;
+        } else if (scope->coop_cap > SIZE_MAX / 2u) {
+            pthread_mutex_unlock(&scope->mu);
+            if (env != NULL) {
+                faro_rc_dec(env);
+            }
+            faro_trap("overflow", "cooperative task queue capacity overflow", __FILE__, (uint32_t)__LINE__);
+        } else {
+            new_cap = scope->coop_cap * 2u;
+        }
+        scope->coop_tasks = (FaroCoopTask *)faro_rt_realloc(
+            scope->coop_tasks, faro_rt_mul_size(new_cap, sizeof(FaroCoopTask)));
+        scope->coop_cap = new_cap;
+    }
+    scope->coop_tasks[scope->coop_len].fn = fn;
+    scope->coop_tasks[scope->coop_len].env = env;
+    scope->coop_len += 1u;
+    pthread_mutex_unlock(&scope->mu);
+}
+
+void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
+    if (scope == NULL || fn == NULL) {
+        if (env != NULL) {
+            faro_rc_dec(env);
+        }
+        faro_trap("null", "null scope or task fn in faro_task_scope_spawn_parallel", __FILE__, (uint32_t)__LINE__);
+    }
+    if (env != NULL) {
+        /* Must mark RC atomic while still thread-confined before pthread_create handoff. */
+        faro_rc_mark_mt(env);
+    }
+    FaroParallelArg *arg = (FaroParallelArg *)faro_rt_malloc(sizeof(FaroParallelArg));
+    arg->fn = fn;
+    arg->env = env;
+
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, faro_parallel_worker, arg) != 0) {
+        faro_rt_free(arg);
+        if (env != NULL) {
+            faro_rc_dec(env);
+        }
+        faro_trap("thread", "pthread_create failed in faro_task_scope_spawn_parallel", __FILE__, (uint32_t)__LINE__);
+    }
+
+    pthread_mutex_lock(&scope->mu);
+    if (scope->thread_len == scope->thread_cap) {
+        size_t new_cap = 0u;
+        if (scope->thread_cap == 0u) {
+            new_cap = 8u;
+        } else if (scope->thread_cap > SIZE_MAX / 2u) {
+            pthread_mutex_unlock(&scope->mu);
+            (void)pthread_join(tid, NULL);
+            faro_trap("overflow", "thread array capacity overflow", __FILE__, (uint32_t)__LINE__);
+        } else {
+            new_cap = scope->thread_cap * 2u;
+        }
+        scope->threads = (pthread_t *)faro_rt_realloc(
+            scope->threads, faro_rt_mul_size(new_cap, sizeof(pthread_t)));
+        scope->thread_cap = new_cap;
+    }
+    scope->threads[scope->thread_len] = tid;
+    scope->thread_len += 1u;
+    pthread_mutex_unlock(&scope->mu);
+}
+
+void faro_task_scope_cancel(FaroTaskScope *scope) {
+    if (scope == NULL) {
+        return;
+    }
+    atomic_store_explicit(&scope->cancelled, true, memory_order_release);
+}
+
+bool faro_task_scope_is_cancelled(const FaroTaskScope *scope) {
+    if (scope == NULL) {
+        return false;
+    }
+    const _Atomic bool *cp = &scope->cancelled;
+    return atomic_load_explicit((_Atomic bool *)cp, memory_order_acquire);
+}
+
+void faro_task_scope_end(FaroTaskScope *scope) {
+    if (scope == NULL) {
+        return;
+    }
+    for (;;) {
+        for (;;) {
+            if (faro_task_scope_is_cancelled(scope)) {
+                break;
+            }
+            FaroCoopTask task = { NULL, NULL };
+            bool has_task = false;
+            pthread_mutex_lock(&scope->mu);
+            if (scope->coop_head < scope->coop_len) {
+                task = scope->coop_tasks[scope->coop_head];
+                scope->coop_head += 1u;
+                has_task = true;
+            }
+            pthread_mutex_unlock(&scope->mu);
+            if (!has_task) {
+                break;
+            }
+            task.fn(task.env);
+            if (task.env != NULL) {
+                faro_rc_dec(task.env);
+            }
+        }
+
+        pthread_t tid;
+        bool has_thread = false;
+        pthread_mutex_lock(&scope->mu);
+        if (scope->thread_head < scope->thread_len) {
+            tid = scope->threads[scope->thread_head];
+            scope->thread_head += 1u;
+            has_thread = true;
+        }
+        pthread_mutex_unlock(&scope->mu);
+        if (has_thread) {
+            (void)pthread_join(tid, NULL);
+            continue;
+        }
+
+        bool more_work = false;
+        if (!faro_task_scope_is_cancelled(scope)) {
+            pthread_mutex_lock(&scope->mu);
+            more_work = (scope->coop_head < scope->coop_len);
+            pthread_mutex_unlock(&scope->mu);
+        }
+        if (!more_work) {
+            break;
+        }
+    }
+
+    for (size_t i = scope->coop_head; i < scope->coop_len; i += 1u) {
+        if (scope->coop_tasks[i].env != NULL) {
+            faro_rc_dec(scope->coop_tasks[i].env);
+            scope->coop_tasks[i].env = NULL;
+        }
+    }
+
+    pthread_mutex_destroy(&scope->mu);
+    faro_rt_free(scope->coop_tasks);
+    faro_rt_free(scope->threads);
+    faro_rt_free(scope);
+}
+
+#else /* !FARO_HOST_POSIX (e.g. wasm32 -nostdlib) */
+
+struct FaroReactor {
+    uint8_t _unused;
+};
+
+struct FaroTaskScope {
+    _Atomic bool cancelled;
+    void *coop_tasks;
+    size_t coop_head;
+    size_t coop_len;
+    size_t coop_cap;
+};
+
+typedef struct FaroCoopTaskStub {
+    FaroTaskFn fn;
+    void *env;
+} FaroCoopTaskStub;
+
+FaroReactor *faro_reactor_new(void) {
+    faro_trap("unsupported", "FaroReactor requires a POSIX host", __FILE__, (uint32_t)__LINE__);
+}
+
+void faro_reactor_drop(FaroReactor *r) {
+    (void)r;
+}
+
+int faro_reactor_wait_readable(FaroReactor *r, int fd, int timeout_ms) {
+    (void)r;
+    (void)fd;
+    (void)timeout_ms;
+    return -1;
+}
+
+size_t faro_io_read_owned(int fd, FaroVec *buf, size_t max_bytes) {
+    (void)fd;
+    (void)buf;
+    (void)max_bytes;
+    return 0u;
+}
+
+size_t faro_io_write_owned(int fd, FaroVec buf) {
+    (void)fd;
+    faro_vec_drop(buf);
+    return 0u;
+}
+
+FaroTaskScope *faro_task_scope_begin(void) {
+    FaroTaskScope *scope = (FaroTaskScope *)faro_rt_malloc(sizeof(FaroTaskScope));
+    atomic_init(&scope->cancelled, false);
+    scope->coop_tasks = NULL;
+    scope->coop_head = 0u;
+    scope->coop_len = 0u;
+    scope->coop_cap = 0u;
+    return scope;
+}
+
+void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
+    if (scope == NULL || fn == NULL) {
+        if (env != NULL) {
+            faro_rc_dec(env);
+        }
+        faro_trap("null", "null scope or task fn", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroCoopTaskStub *tasks = (FaroCoopTaskStub *)scope->coop_tasks;
+    if (scope->coop_len == scope->coop_cap) {
+        size_t new_cap = (scope->coop_cap == 0u) ? 8u : scope->coop_cap * 2u;
+        tasks = (FaroCoopTaskStub *)faro_rt_realloc(
+            tasks, faro_rt_mul_size(new_cap, sizeof(FaroCoopTaskStub)));
+        scope->coop_tasks = tasks;
+        scope->coop_cap = new_cap;
+    }
+    tasks[scope->coop_len].fn = fn;
+    tasks[scope->coop_len].env = env;
+    scope->coop_len += 1u;
+}
+
+void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
+    faro_task_scope_spawn(scope, fn, env);
+}
+
+void faro_task_scope_cancel(FaroTaskScope *scope) {
+    if (scope != NULL) {
+        atomic_store_explicit(&scope->cancelled, true, memory_order_release);
+    }
+}
+
+bool faro_task_scope_is_cancelled(const FaroTaskScope *scope) {
+    if (scope == NULL) {
+        return false;
+    }
+    const _Atomic bool *cp = &scope->cancelled;
+    return atomic_load_explicit((_Atomic bool *)cp, memory_order_acquire);
+}
+
+void faro_task_scope_end(FaroTaskScope *scope) {
+    if (scope == NULL) {
+        return;
+    }
+    FaroCoopTaskStub *tasks = (FaroCoopTaskStub *)scope->coop_tasks;
+    while (scope->coop_head < scope->coop_len && !faro_task_scope_is_cancelled(scope)) {
+        FaroCoopTaskStub t = tasks[scope->coop_head];
+        scope->coop_head += 1u;
+        t.fn(t.env);
+        if (t.env != NULL) {
+            faro_rc_dec(t.env);
+        }
+    }
+    for (size_t i = scope->coop_head; i < scope->coop_len; i += 1u) {
+        if (tasks[i].env != NULL) {
+            faro_rc_dec(tasks[i].env);
+        }
+    }
+    faro_rt_free(tasks);
+    faro_rt_free(scope);
+}
+
+#endif /* FARO_HOST_POSIX */

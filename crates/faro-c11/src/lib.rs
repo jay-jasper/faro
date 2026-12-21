@@ -177,6 +177,12 @@ fn run_tool(cmd: &mut Command, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn push_pthread_flag(cmd: &mut Command, config: &CcConfig) {
+    if !config.flags.iter().any(|f| f == "-pthread") {
+        cmd.arg("-pthread");
+    }
+}
+
 /// Compiles `c_source` together with the hosted Perceus C11 runtime into `output_exe`.
 pub fn compile_c11_exe(
     c_source: &Path,
@@ -187,8 +193,9 @@ pub fn compile_c11_exe(
     let (_rt_guard, rt_dir, rt_c) = resolve_runtime_dir_for_source(c_source)?;
 
     let mut cmd = Command::new(&config.compiler);
-    cmd.args(&config.flags)
-        .arg("-I")
+    cmd.args(&config.flags);
+    push_pthread_flag(&mut cmd, config);
+    cmd.arg("-I")
         .arg(&rt_dir)
         .arg(c_source)
         .arg(&rt_c)
@@ -207,8 +214,9 @@ pub fn compile_c11_obj(
     let (_rt_guard, rt_dir, _rt_c) = resolve_runtime_dir_for_source(c_source)?;
 
     let mut cmd = Command::new(&config.compiler);
-    cmd.args(&config.flags)
-        .arg("-c")
+    cmd.args(&config.flags);
+    push_pthread_flag(&mut cmd, config);
+    cmd.arg("-c")
         .arg("-I")
         .arg(&rt_dir)
         .arg(c_source)
@@ -251,8 +259,9 @@ pub fn compile_c11_static_lib(
     let rt_obj = obj_dir.0.join("faro_rt.o");
 
     let mut lib_cmd = Command::new(&config.compiler);
+    lib_cmd.args(&config.flags);
+    push_pthread_flag(&mut lib_cmd, config);
     lib_cmd
-        .args(&config.flags)
         .arg("-c")
         .arg("-I")
         .arg(&rt_dir)
@@ -262,8 +271,9 @@ pub fn compile_c11_static_lib(
     run_tool(&mut lib_cmd, &format!("C11 compiler '{}'", config.compiler))?;
 
     let mut rt_cmd = Command::new(&config.compiler);
+    rt_cmd.args(&config.flags);
+    push_pthread_flag(&mut rt_cmd, config);
     rt_cmd
-        .args(&config.flags)
         .arg("-c")
         .arg("-I")
         .arg(&rt_dir)
@@ -302,8 +312,9 @@ pub fn compile_c11_host_with_lib(
 ) -> Result<(), String> {
     ensure_parent_dir(output_exe)?;
     let mut cmd = Command::new(&config.compiler);
-    cmd.args(&config.flags)
-        .arg("-I")
+    cmd.args(&config.flags);
+    push_pthread_flag(&mut cmd, config);
+    cmd.arg("-I")
         .arg(include_dir)
         .arg(host_c)
         .arg(static_lib)

@@ -255,4 +255,41 @@ void *faro_shared_new(const void *val, size_t size, FaroDropFn drop_fn);
 const void *faro_shared_get(const void *ptr);
 bool faro_shared_is_unique(const void *ptr);
 
+/* Hosted structured concurrency: Reactor (kqueue/epoll), owned-buffer I/O, and TaskScope */
+typedef struct FaroReactor FaroReactor;
+typedef struct FaroTaskScope FaroTaskScope;
+typedef void (*FaroTaskFn)(void *env);
+
+FaroReactor *faro_reactor_new(void);
+void faro_reactor_drop(FaroReactor *r);
+/* Waits for `fd` to become readable within `timeout_ms` (< 0 waits indefinitely).
+ * Returns 1 if readable, 0 on timeout, -1 on error.
+ */
+int faro_reactor_wait_readable(FaroReactor *r, int fd, int timeout_ms);
+
+/* Completion-style owned-buffer I/O on `Vec<u8>`.
+ * `faro_io_read_owned` reads up to `max_bytes` into `*buf`, returning bytes read.
+ * `faro_io_write_owned` takes ownership of `buf`, writes its bytes to `fd`, drops `buf`,
+ * and returns bytes written.
+ */
+size_t faro_io_read_owned(int fd, FaroVec *buf, size_t max_bytes);
+size_t faro_io_write_owned(int fd, FaroVec buf);
+
+FaroTaskScope *faro_task_scope_begin(void);
+/* Queues a cooperative task on `scope`. Takes ownership of caller's `+1` `env` (if non-NULL);
+ * `faro_task_scope_end` calls `faro_rc_dec(env)` after running `fn(env)` or if skipped on cancel.
+ */
+void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env);
+/* Launches a parallel worker pthread on `scope`. Takes ownership of caller's `+1` `env` (if non-NULL),
+ * marks `env` multi-threaded via `faro_rc_mark_mt(env)` before `pthread_create`, and calls
+ * `faro_rc_dec(env)` when the worker finishes before `faro_task_scope_end` joins.
+ */
+void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *env);
+void faro_task_scope_cancel(FaroTaskScope *scope);
+bool faro_task_scope_is_cancelled(const FaroTaskScope *scope);
+/* Runs queued cooperative tasks while not cancelled, joins all parallel pthreads deterministically,
+ * drops any unrun cooperative task environments, and frees `scope`.
+ */
+void faro_task_scope_end(FaroTaskScope *scope);
+
 #endif /* FARO_RT_H */
