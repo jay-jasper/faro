@@ -155,7 +155,7 @@ fn is_flat_scalar_for_memcmp(program: &MirProgram, ty: &Ty) -> bool {
         Ty::Named { name, .. } => {
             if matches!(
                 name.as_str(),
-                "Ref" | "MutRef" | "Ptr" | "MutPtr" | "AllocErr" | "Ordering"
+                "Ref" | "MutRef" | "Ptr" | "MutPtr" | "AllocErr" | "Ordering" | "IoErr"
             ) {
                 return true;
             }
@@ -680,6 +680,14 @@ pub(crate) fn lower_builtin_call(
                 ));
             }
             lower_vec_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out)
+        }
+        "StringBuilder" => {
+            if ctx.freestanding {
+                return Err(format!(
+                    "StringBuilder.{method} requires Alloc and is not available in freestanding mode"
+                ));
+            }
+            lower_string_builder_builtin(ctx, method, args, dst_expr, call_span, out)
         }
         "Map" => {
             if ctx.freestanding {
@@ -1658,6 +1666,85 @@ fn lower_vec_builtin(
             Ok(None)
         }
         _ => Err(format!("unknown Vec method `{method}`")),
+    }
+}
+
+fn lower_string_builder_builtin(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    method: &str,
+    args: &[MirArg],
+    dst_expr: &str,
+    call_span: &Span,
+    out: &mut String,
+) -> Result<Option<PreparedCall>, String> {
+    match method {
+        "new" => {
+            let _ = writeln!(out, "    {dst_expr} = faro_sb_new();");
+            Ok(None)
+        }
+        "push_str" => {
+            let self_arg = args.first().ok_or("StringBuilder.push_str missing self")?;
+            let s_arg = args.get(1).ok_or("StringBuilder.push_str missing s")?;
+            let (sb_ptr, _) = lower_inout_ptr_arg(ctx, self_arg, call_span, out)?;
+            let s_expr =
+                ctx.lower_operand_expr_cur(&s_arg.operand, None, call_span, out, "    ")?;
+            let _ = writeln!(out, "    faro_sb_push_str({sb_ptr}, {s_expr});");
+            let _ = writeln!(out, "    {dst_expr} = ((FaroUnit){{0}});");
+            Ok(None)
+        }
+        "push_byte" => {
+            let self_arg = args.first().ok_or("StringBuilder.push_byte missing self")?;
+            let b_arg = args.get(1).ok_or("StringBuilder.push_byte missing b")?;
+            let (sb_ptr, _) = lower_inout_ptr_arg(ctx, self_arg, call_span, out)?;
+            let b_expr =
+                ctx.lower_operand_expr_cur(&b_arg.operand, None, call_span, out, "    ")?;
+            let _ = writeln!(out, "    faro_sb_push_byte({sb_ptr}, (uint8_t)({b_expr}));");
+            let _ = writeln!(out, "    {dst_expr} = ((FaroUnit){{0}});");
+            Ok(None)
+        }
+        "len" => {
+            let sb = ctx.lower_operand_expr_cur(
+                &args
+                    .first()
+                    .ok_or("StringBuilder.len missing self")?
+                    .operand,
+                None,
+                call_span,
+                out,
+                "    ",
+            )?;
+            let _ = writeln!(out, "    {dst_expr} = faro_sb_len({sb});");
+            Ok(None)
+        }
+        "is_empty" => {
+            let sb = ctx.lower_operand_expr_cur(
+                &args
+                    .first()
+                    .ok_or("StringBuilder.is_empty missing self")?
+                    .operand,
+                None,
+                call_span,
+                out,
+                "    ",
+            )?;
+            let _ = writeln!(out, "    {dst_expr} = faro_sb_is_empty({sb});");
+            Ok(None)
+        }
+        "finish" => {
+            let sb = ctx.lower_operand_expr_cur(
+                &args
+                    .first()
+                    .ok_or("StringBuilder.finish missing self")?
+                    .operand,
+                None,
+                call_span,
+                out,
+                "    ",
+            )?;
+            let _ = writeln!(out, "    {dst_expr} = faro_sb_finish({sb});");
+            Ok(None)
+        }
+        _ => Err(format!("unknown StringBuilder method `{method}`")),
     }
 }
 

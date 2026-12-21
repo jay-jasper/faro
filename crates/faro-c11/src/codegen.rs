@@ -506,6 +506,56 @@ fn ensure_program_types_registered(
                         uses: Vec::new(),
                     });
                 }
+            } else if let Terminator::Call {
+                callee: MirCallee::CapOp { cap_name, op_name },
+                ..
+            } = &bb.terminator
+            {
+                let io_err = Ty::Named {
+                    name: "IoErr".into(),
+                    args: Vec::new(),
+                };
+                match (cap_name.as_str(), op_name.as_str()) {
+                    ("Fs", "read_to_string") => {
+                        let _ = types.c_type(&io_err);
+                        let _ = types.c_type(&Ty::Named {
+                            name: "Result".into(),
+                            args: vec![Ty::Prim(PrimTy::String), io_err],
+                        });
+                    }
+                    ("Fs", "write") => {
+                        let _ = types.c_type(&io_err);
+                        let _ = types.c_type(&Ty::Named {
+                            name: "Result".into(),
+                            args: vec![Ty::Prim(PrimTy::Unit), io_err],
+                        });
+                    }
+                    ("Env", "args") => {
+                        let _ = types.c_type(&Ty::Named {
+                            name: "Vec".into(),
+                            args: vec![Ty::Prim(PrimTy::String)],
+                        });
+                    }
+                    ("Env", "var") => {
+                        let _ = types.c_type(&Ty::Named {
+                            name: "Option".into(),
+                            args: vec![Ty::Prim(PrimTy::String)],
+                        });
+                    }
+                    ("Process", "exec") => {
+                        let proc_out = Ty::Named {
+                            name: "ProcessOutput".into(),
+                            args: Vec::new(),
+                        };
+                        let _ = types.c_type(&io_err);
+                        let _ = types.c_type(&proc_out);
+                        let _ = types.c_type(&Ty::Named {
+                            name: "Result".into(),
+                            args: vec![proc_out, io_err],
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -566,7 +616,7 @@ fn zero_init_for_ty(
 }
 
 fn is_unit_enum(program: &MirProgram, name: &str) -> bool {
-    if matches!(name, "AllocErr" | "Ordering") {
+    if matches!(name, "AllocErr" | "Ordering" | "IoErr") {
         return true;
     }
     let Some(variants) = program.enums.get(name) else {
@@ -578,6 +628,29 @@ fn is_unit_enum(program: &MirProgram, name: &str) -> bool {
             .and_then(|p| p.get(v))
             .is_some_and(|ts| !ts.is_empty())
     })
+}
+
+fn builtin_struct_fields(name: &str) -> Option<Vec<(String, Ty)>> {
+    match name {
+        "PanicInfo" => Some(vec![
+            ("message".to_string(), Ty::Prim(PrimTy::Str)),
+            ("file".to_string(), Ty::Prim(PrimTy::Str)),
+            ("line".to_string(), Ty::Prim(PrimTy::U32)),
+        ]),
+        "ProcessOutput" => Some(vec![
+            ("code".to_string(), Ty::Prim(PrimTy::I32)),
+            ("stdout".to_string(), Ty::Prim(PrimTy::String)),
+            ("stderr".to_string(), Ty::Prim(PrimTy::String)),
+        ]),
+        _ => None,
+    }
+}
+
+fn builtin_struct_field_ty(name: &str, field: &str) -> Option<Ty> {
+    builtin_struct_fields(name)?
+        .into_iter()
+        .find(|(f, _)| f == field)
+        .map(|(_, ty)| ty)
 }
 
 fn const_global_c_name(name: &str) -> String {
@@ -1904,15 +1977,15 @@ fn resolve_place_ty_static(
                         return None;
                     }
                 }
-                Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
-                    Ty::Prim(PrimTy::Str)
-                }
                 Ty::Named { name, .. } => {
-                    let sdef = program.structs.get(name)?;
-                    sdef.fields
-                        .iter()
-                        .find(|(f, _)| f == fname)
-                        .map(|(_, fty)| fty.clone())?
+                    if let Some(sdef) = program.structs.get(name) {
+                        sdef.fields
+                            .iter()
+                            .find(|(f, _)| f == fname)
+                            .map(|(_, fty)| fty.clone())?
+                    } else {
+                        builtin_struct_field_ty(name, fname)?
+                    }
                 }
                 _ => return None,
             },
@@ -2742,7 +2815,7 @@ impl<'a> HelperEmitter<'a> {
                         if !has_payload {
                             return Ok(format!("(({lhs}) == ({rhs}))"));
                         }
-                    } else if matches!(name.as_str(), "AllocErr" | "Ordering") {
+                    } else if matches!(name.as_str(), "AllocErr" | "Ordering" | "IoErr") {
                         return Ok(format!("(({lhs}) == ({rhs}))"));
                     }
                     let fn_name = self.ensure_composite_eq(program, &ty)?;
@@ -2854,6 +2927,15 @@ impl<'a> HelperEmitter<'a> {
                         }
                         body.push_str("    return true;\n");
                     }
+                } else if let Some(fields) = builtin_struct_fields(name) {
+                    for (fname, fty) in &fields {
+                        let cf = mangle_field_name(fname);
+                        let lhs = format!("a.{cf}");
+                        let rhs = format!("b.{cf}");
+                        let eq = self.emit_eq_expr(program, fty, &lhs, &rhs)?;
+                        let _ = writeln!(body, "    if (!({eq})) {{ return false; }}");
+                    }
+                    body.push_str("    return true;\n");
                 } else if let Some(variants) = program.enums.get(name) {
                     let payloads = program.enum_payloads.get(name);
                     body.push_str("    if (a.tag != b.tag) {\n        return false;\n    }\n");
@@ -3147,18 +3229,22 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                             .map(|(_, fty)| fty.clone())
                             .ok_or_else(|| format!("missing field `{fname}` on struct `{sname}`"))?
                     }
-                    Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
-                        Ty::Prim(PrimTy::Str)
-                    }
                     Ty::Named { name, .. } => {
-                        let sdef = self.program.structs.get(name).ok_or_else(|| {
-                            format!("unknown struct `{name}` in field projection `{fname}`")
-                        })?;
-                        sdef.fields
-                            .iter()
-                            .find(|(f, _)| f == fname)
-                            .map(|(_, fty)| fty.clone())
-                            .ok_or_else(|| format!("missing field `{fname}` on struct `{name}`"))?
+                        if let Some(sdef) = self.program.structs.get(name) {
+                            sdef.fields
+                                .iter()
+                                .find(|(f, _)| f == fname)
+                                .map(|(_, fty)| fty.clone())
+                                .ok_or_else(|| {
+                                    format!("missing field `{fname}` on struct `{name}`")
+                                })?
+                        } else if let Some(fty) = builtin_struct_field_ty(name, fname) {
+                            fty
+                        } else {
+                            return Err(format!(
+                                "unknown struct `{name}` in field projection `{fname}`"
+                            ));
+                        }
                     }
                     _ => {
                         return Err(format!(
@@ -3376,18 +3462,18 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                         ty
                     };
                     ty = match &struct_ty {
-                        Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
-                            Ty::Prim(PrimTy::Str)
-                        }
                         Ty::Named { name, .. } => {
-                            let sdef = self.program.structs.get(name).ok_or_else(|| {
-                                format!("unknown struct `{name}` in field `{fname}`")
-                            })?;
-                            sdef.fields
-                                .iter()
-                                .find(|(f, _)| f == fname)
-                                .map(|(_, fty)| fty.clone())
-                                .ok_or_else(|| format!("missing field `{fname}` on `{name}`"))?
+                            if let Some(sdef) = self.program.structs.get(name) {
+                                sdef.fields
+                                    .iter()
+                                    .find(|(f, _)| f == fname)
+                                    .map(|(_, fty)| fty.clone())
+                                    .ok_or_else(|| format!("missing field `{fname}` on `{name}`"))?
+                            } else if let Some(fty) = builtin_struct_field_ty(name, fname) {
+                                fty
+                            } else {
+                                return Err(format!("unknown struct `{name}` in field `{fname}`"));
+                            }
                         }
                         _ => {
                             return Err(format!(
@@ -3556,7 +3642,21 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     ) -> Result<String, String> {
         match op {
             Operand::Copy(place) | Operand::Move(place) => {
-                let (expr, _) = self.lower_place_expr_cur(place, span, out, indent)?;
+                let (expr, ty) = self.lower_place_expr_cur(place, span, out, indent)?;
+                if matches!(ty, Ty::Prim(PrimTy::Never)) {
+                    if let Some(exp) = expected_ty {
+                        let exp_c = c_ty_str(self.types, exp)?;
+                        if exp_c != "FaroUnit" {
+                            let zero = zero_init_for_ty(self.program, self.types, exp)?;
+                            let zero_expr = if zero.starts_with('{') {
+                                format!("({exp_c}){zero}")
+                            } else {
+                                zero
+                            };
+                            return Ok(format!("((void)({expr}), {zero_expr})"));
+                        }
+                    }
+                }
                 Ok(expr)
             }
             Operand::Const(c) => self.emit_const_with_expected(c, expected_ty),
@@ -5644,6 +5744,7 @@ fn lower_rvalue_expr(
                     .structs
                     .get(type_name)
                     .map(|s| s.fields.clone())
+                    .or_else(|| builtin_struct_fields(type_name))
                     .unwrap_or_default();
                 let mut inits = Vec::with_capacity(fields.len());
                 for (fname, op) in fields {
@@ -5823,7 +5924,10 @@ fn lower_rvalue_expr(
                 Ty::Named { name, .. } if name == "Result" => {
                     Ok(format!("((size_t)({val}.is_ok ? 0u : 1u))"))
                 }
-                Ty::Named { name, .. } if ctx.program.enums.contains_key(name) => {
+                Ty::Named { name, .. }
+                    if ctx.program.enums.contains_key(name)
+                        || matches!(name.as_str(), "AllocErr" | "Ordering" | "IoErr") =>
+                {
                     let has_payload = ctx
                         .program
                         .enum_payloads
@@ -5900,7 +6004,10 @@ fn lower_rvalue_expr(
                         }
                     }
                 },
-                Ty::Named { name, .. } if ctx.program.enums.contains_key(name) => {
+                Ty::Named { name, .. }
+                    if ctx.program.enums.contains_key(name)
+                        || matches!(name.as_str(), "AllocErr" | "Ordering" | "IoErr") =>
+                {
                     let payloads = ctx.program.enum_payloads.get(name).ok_or_else(|| {
                         format!("enum `{name}` has no payload variants for ExtractField")
                     })?;
@@ -6245,6 +6352,287 @@ fn signed_arith_suffix(prim: PrimTy) -> Option<&'static str> {
         PrimTy::I64 => Some("i64"),
         PrimTy::Isize => Some("isize"),
         _ => None,
+    }
+}
+
+fn is_hosted_os_cap(cap_name: &str) -> bool {
+    matches!(cap_name, "Fs" | "Env" | "Process" | "Io")
+}
+
+fn builtin_cap_op_param_specs(cap_name: &str, op_name: &str) -> Vec<(ParamMode, Option<Ty>)> {
+    match (cap_name, op_name) {
+        ("Fs", "read_to_string" | "exists" | "is_dir") | ("Env", "var") => {
+            vec![(ParamMode::Borrow, Some(Ty::Prim(PrimTy::Str)))]
+        }
+        ("Fs", "write") => vec![
+            (ParamMode::Borrow, Some(Ty::Prim(PrimTy::Str))),
+            (ParamMode::Borrow, Some(Ty::Prim(PrimTy::Str))),
+        ],
+        ("Env", "args") => Vec::new(),
+        ("Process", "exec") => vec![
+            (ParamMode::Borrow, Some(Ty::Prim(PrimTy::Str))),
+            (
+                ParamMode::Borrow,
+                Some(Ty::Named {
+                    name: "Slice".into(),
+                    args: vec![Ty::Prim(PrimTy::Str)],
+                }),
+            ),
+        ],
+        ("Io", "print" | "eprint") => vec![(ParamMode::Borrow, Some(Ty::Prim(PrimTy::Str)))],
+        ("Io", "exit") => vec![(ParamMode::Borrow, Some(Ty::Prim(PrimTy::I32)))],
+        _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_hosted_os_cap_call_from_c_args(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    cap_name: &str,
+    op_name: &str,
+    c_args: &[String],
+    dst_var: &str,
+    expected_ret_ty: Option<&Ty>,
+    out: &mut String,
+    indent: &str,
+) -> Result<(Ty, bool, Ty), String> {
+    let io_err = Ty::Named {
+        name: "IoErr".into(),
+        args: Vec::new(),
+    };
+    let err_c = c_ty_str(ctx.types, &io_err)?;
+    match (cap_name, op_name) {
+        ("Fs", "read_to_string") => {
+            let path = c_args.first().ok_or("Fs.read_to_string missing path")?;
+            let ret_ty = Ty::Named {
+                name: "Result".into(),
+                args: vec![Ty::Prim(PrimTy::String), io_err.clone()],
+            };
+            let err_var = ctx.next_tmp("fs_err");
+            let _ = writeln!(out, "{indent}int32_t {err_var} = 0;");
+            let _ = writeln!(
+                out,
+                "{indent}if (faro_fs_read_to_string({path}, &{dst_var}.u.ok, &{err_var})) {{"
+            );
+            let _ = writeln!(out, "{indent}    {dst_var}.is_ok = true;");
+            let _ = writeln!(out, "{indent}}} else {{");
+            let _ = writeln!(out, "{indent}    {dst_var}.is_ok = false;");
+            let _ = writeln!(out, "{indent}    {dst_var}.u.err = ({err_c}){err_var};");
+            let _ = writeln!(out, "{indent}}}");
+            Ok((ret_ty, true, io_err))
+        }
+        ("Fs", "write") => {
+            let path = c_args.first().ok_or("Fs.write missing path")?;
+            let content = c_args.get(1).ok_or("Fs.write missing content")?;
+            let ret_ty = Ty::Named {
+                name: "Result".into(),
+                args: vec![Ty::Prim(PrimTy::Unit), io_err.clone()],
+            };
+            let err_var = ctx.next_tmp("fs_err");
+            let _ = writeln!(out, "{indent}int32_t {err_var} = 0;");
+            let _ = writeln!(
+                out,
+                "{indent}if (faro_fs_write({path}, {content}, &{err_var})) {{"
+            );
+            let _ = writeln!(out, "{indent}    {dst_var}.is_ok = true;");
+            let _ = writeln!(out, "{indent}}} else {{");
+            let _ = writeln!(out, "{indent}    {dst_var}.is_ok = false;");
+            let _ = writeln!(out, "{indent}    {dst_var}.u.err = ({err_c}){err_var};");
+            let _ = writeln!(out, "{indent}}}");
+            Ok((ret_ty, true, io_err))
+        }
+        ("Fs", "exists") => {
+            let path = c_args.first().ok_or("Fs.exists missing path")?;
+            let _ = writeln!(out, "{indent}{dst_var} = faro_fs_exists({path});");
+            Ok((Ty::Prim(PrimTy::Bool), false, Ty::Prim(PrimTy::Unit)))
+        }
+        ("Fs", "is_dir") => {
+            let path = c_args.first().ok_or("Fs.is_dir missing path")?;
+            let _ = writeln!(out, "{indent}{dst_var} = faro_fs_is_dir({path});");
+            Ok((Ty::Prim(PrimTy::Bool), false, Ty::Prim(PrimTy::Unit)))
+        }
+        ("Env", "args") => {
+            let ret_ty = Ty::Named {
+                name: "Vec".into(),
+                args: vec![Ty::Prim(PrimTy::String)],
+            };
+            let _ = writeln!(out, "{indent}{dst_var} = faro_env_args();");
+            Ok((ret_ty, false, Ty::Prim(PrimTy::Unit)))
+        }
+        ("Env", "var") => {
+            let key = c_args.first().ok_or("Env.var missing key")?;
+            let ret_ty = Ty::Named {
+                name: "Option".into(),
+                args: vec![Ty::Prim(PrimTy::String)],
+            };
+            let _ = writeln!(out, "{indent}if (faro_env_var({key}, &{dst_var}.value)) {{");
+            let _ = writeln!(out, "{indent}    {dst_var}.is_some = true;");
+            let _ = writeln!(out, "{indent}}}");
+            Ok((ret_ty, false, Ty::Prim(PrimTy::Unit)))
+        }
+        ("Process", "exec") => {
+            let prog = c_args.first().ok_or("Process.exec missing program")?;
+            let pargs = c_args.get(1).ok_or("Process.exec missing args")?;
+            let proc_out = Ty::Named {
+                name: "ProcessOutput".into(),
+                args: Vec::new(),
+            };
+            let ret_ty = Ty::Named {
+                name: "Result".into(),
+                args: vec![proc_out, io_err.clone()],
+            };
+            let err_var = ctx.next_tmp("proc_err");
+            let _ = writeln!(out, "{indent}int32_t {err_var} = 0;");
+            let _ = writeln!(
+                out,
+                "{indent}if (faro_process_exec({prog}, {pargs}, &{dst_var}.u.ok.code, &{dst_var}.u.ok.stdout, &{dst_var}.u.ok.stderr, &{err_var})) {{"
+            );
+            let _ = writeln!(out, "{indent}    {dst_var}.is_ok = true;");
+            let _ = writeln!(out, "{indent}}} else {{");
+            let _ = writeln!(out, "{indent}    {dst_var}.is_ok = false;");
+            let _ = writeln!(out, "{indent}    {dst_var}.u.err = ({err_c}){err_var};");
+            let _ = writeln!(out, "{indent}}}");
+            Ok((ret_ty, true, io_err))
+        }
+        ("Io", "print") => {
+            let s = c_args.first().ok_or("Io.print missing s")?;
+            let _ = writeln!(out, "{indent}faro_io_print({s});");
+            let _ = writeln!(out, "{indent}{dst_var} = ((FaroUnit){{0}});");
+            Ok((Ty::Prim(PrimTy::Unit), false, Ty::Prim(PrimTy::Unit)))
+        }
+        ("Io", "eprint") => {
+            let s = c_args.first().ok_or("Io.eprint missing s")?;
+            let _ = writeln!(out, "{indent}faro_io_eprint({s});");
+            let _ = writeln!(out, "{indent}{dst_var} = ((FaroUnit){{0}});");
+            Ok((Ty::Prim(PrimTy::Unit), false, Ty::Prim(PrimTy::Unit)))
+        }
+        ("Io", "exit") => {
+            let code = c_args.first().ok_or("Io.exit missing code")?;
+            let _ = writeln!(out, "{indent}faro_io_exit((int32_t)({code}));");
+            let ret_ty = expected_ret_ty.cloned().unwrap_or(Ty::Prim(PrimTy::Unit));
+            Ok((ret_ty, false, Ty::Prim(PrimTy::Unit)))
+        }
+        _ => Err(format!(
+            "unsupported hosted capability operation `{cap_name}.{op_name}`"
+        )),
+    }
+}
+
+fn lower_hosted_os_cap_op(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    cap_name: &str,
+    op_name: &str,
+    args: &[faro_mir::MirArg],
+    call_span: &Span,
+    out: &mut String,
+) -> Result<PreparedCall, String> {
+    let param_specs = builtin_cap_op_param_specs(cap_name, op_name);
+    let c_args = lower_call_args_for_modes(ctx, args, &param_specs, call_span, out)?;
+    match (cap_name, op_name) {
+        ("Fs", "exists") => Ok(PreparedCall {
+            call_expr: format!(
+                "faro_fs_exists({})",
+                c_args.first().ok_or("Fs.exists missing path")?
+            ),
+            ret_ty: Ty::Prim(PrimTy::Bool),
+            is_fallible: false,
+            err_ty: Ty::Prim(PrimTy::Unit),
+        }),
+        ("Fs", "is_dir") => Ok(PreparedCall {
+            call_expr: format!(
+                "faro_fs_is_dir({})",
+                c_args.first().ok_or("Fs.is_dir missing path")?
+            ),
+            ret_ty: Ty::Prim(PrimTy::Bool),
+            is_fallible: false,
+            err_ty: Ty::Prim(PrimTy::Unit),
+        }),
+        ("Env", "args") => Ok(PreparedCall {
+            call_expr: "faro_env_args()".to_string(),
+            ret_ty: Ty::Named {
+                name: "Vec".into(),
+                args: vec![Ty::Prim(PrimTy::String)],
+            },
+            is_fallible: false,
+            err_ty: Ty::Prim(PrimTy::Unit),
+        }),
+        ("Io", "print") => {
+            let s = c_args.first().ok_or("Io.print missing s")?;
+            let _ = writeln!(out, "    faro_io_print({s});");
+            Ok(PreparedCall {
+                call_expr: "((FaroUnit){0})".to_string(),
+                ret_ty: Ty::Prim(PrimTy::Unit),
+                is_fallible: false,
+                err_ty: Ty::Prim(PrimTy::Unit),
+            })
+        }
+        ("Io", "eprint") => {
+            let s = c_args.first().ok_or("Io.eprint missing s")?;
+            let _ = writeln!(out, "    faro_io_eprint({s});");
+            Ok(PreparedCall {
+                call_expr: "((FaroUnit){0})".to_string(),
+                ret_ty: Ty::Prim(PrimTy::Unit),
+                is_fallible: false,
+                err_ty: Ty::Prim(PrimTy::Unit),
+            })
+        }
+        ("Io", "exit") => {
+            let code = c_args.first().ok_or("Io.exit missing code")?;
+            let _ = writeln!(out, "    faro_io_exit((int32_t)({code}));");
+            Ok(PreparedCall {
+                call_expr: "((FaroUnit){0})".to_string(),
+                ret_ty: Ty::Prim(PrimTy::Unit),
+                is_fallible: false,
+                err_ty: Ty::Prim(PrimTy::Unit),
+            })
+        }
+        _ => {
+            let io_err = Ty::Named {
+                name: "IoErr".into(),
+                args: Vec::new(),
+            };
+            let ret_ty = match (cap_name, op_name) {
+                ("Fs", "read_to_string") => Ty::Named {
+                    name: "Result".into(),
+                    args: vec![Ty::Prim(PrimTy::String), io_err],
+                },
+                ("Fs", "write") => Ty::Named {
+                    name: "Result".into(),
+                    args: vec![Ty::Prim(PrimTy::Unit), io_err],
+                },
+                ("Env", "var") => Ty::Named {
+                    name: "Option".into(),
+                    args: vec![Ty::Prim(PrimTy::String)],
+                },
+                ("Process", "exec") => Ty::Named {
+                    name: "Result".into(),
+                    args: vec![
+                        Ty::Named {
+                            name: "ProcessOutput".into(),
+                            args: Vec::new(),
+                        },
+                        io_err,
+                    ],
+                },
+                _ => {
+                    return Err(format!(
+                        "unsupported hosted capability operation `{cap_name}.{op_name}`"
+                    ));
+                }
+            };
+            let ret_c = c_ty_str(ctx.types, &ret_ty)?;
+            let tmp = ctx.next_tmp("os_cap");
+            let _ = writeln!(out, "    {ret_c} {tmp} = {{0}};");
+            let (_, is_fallible, err_ty) = emit_hosted_os_cap_call_from_c_args(
+                ctx, cap_name, op_name, &c_args, &tmp, None, out, "    ",
+            )?;
+            Ok(PreparedCall {
+                call_expr: tmp,
+                ret_ty,
+                is_fallible,
+                err_ty,
+            })
+        }
     }
 }
 
@@ -6804,6 +7192,12 @@ fn emit_terminator(
                 MirCallee::CapOp { cap_name, op_name } => {
                     let file_lit = c_string_literal(&call_span.file);
                     let offset = call_span.start as u32;
+                    let is_os_cap = is_hosted_os_cap(cap_name);
+                    if is_os_cap && ctx.freestanding {
+                        return Err(format!(
+                            "capability `{cap_name}.{op_name}` requires a hosted runtime and is not available in freestanding mode"
+                        ));
+                    }
                     let emit_unbound_trap = |out: &mut String| {
                         let msg_lit =
                             c_string_literal(&format!("unbound capability `{cap_name}.{op_name}`"));
@@ -6866,7 +7260,7 @@ fn emit_terminator(
                                     };
                                     full_args.push(self_arg);
                                 }
-                                full_args.extend(c_args);
+                                full_args.extend(c_args.iter().cloned());
                                 if ctx.fn_uses_caps(op_fn_id) {
                                     full_args.push("faro_caps".to_string());
                                 }
@@ -6880,14 +7274,56 @@ fn emit_terminator(
                                     }
                                     _ => Ty::Prim(PrimTy::Unit),
                                 };
-                                let call_expr = if cap_name == "Clock"
+                                if cap_name == "Clock"
                                     && op_name == "now"
                                     && args.is_empty()
                                     && !op_fn.is_fallible
                                 {
-                                    format!(
-                                        "((faro_caps != NULL && faro_caps->cap_{cap_c} != NULL) ? {direct_call} : UINT64_C(1000))"
-                                    )
+                                    Some(PreparedCall {
+                                        call_expr: format!(
+                                            "((faro_caps != NULL && faro_caps->cap_{cap_c} != NULL) ? {direct_call} : UINT64_C(1000))"
+                                        ),
+                                        ret_ty,
+                                        is_fallible: op_fn.is_fallible,
+                                        err_ty,
+                                    })
+                                } else if is_os_cap {
+                                    let tmp = ctx.next_tmp("os_cap");
+                                    let ret_c = c_ty_str(ctx.types, &ret_ty)?;
+                                    let zero = zero_init_for_ty(ctx.program, ctx.types, &ret_ty)?;
+                                    let _ = writeln!(out, "    {ret_c} {tmp} = {zero};");
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (faro_caps != NULL && faro_caps->cap_{cap_c} != NULL) {{"
+                                    );
+                                    if fn_returns_c_void(op_fn) {
+                                        let _ = writeln!(out, "        {direct_call};");
+                                    } else {
+                                        let _ = writeln!(out, "        {tmp} = {direct_call};");
+                                    }
+                                    let _ = writeln!(out, "    }} else {{");
+                                    let (_, hosted_fallible, hosted_err_ty) =
+                                        emit_hosted_os_cap_call_from_c_args(
+                                            ctx,
+                                            cap_name,
+                                            op_name,
+                                            &c_args,
+                                            &tmp,
+                                            Some(&ret_ty),
+                                            out,
+                                            "        ",
+                                        )?;
+                                    let _ = writeln!(out, "    }}");
+                                    Some(PreparedCall {
+                                        call_expr: tmp,
+                                        ret_ty,
+                                        is_fallible: op_fn.is_fallible || hosted_fallible,
+                                        err_ty: if op_fn.is_fallible {
+                                            err_ty
+                                        } else {
+                                            hosted_err_ty
+                                        },
+                                    })
                                 } else {
                                     let msg_lit = c_string_literal(&format!(
                                         "unbound capability `{cap_name}.{op_name}`"
@@ -6898,14 +7334,13 @@ fn emit_terminator(
                                          \x20       faro_trap(\"unbound_cap\", {msg_lit}, {file_lit}, {offset}u);\n\
                                          \x20   }}"
                                     );
-                                    direct_call
-                                };
-                                Some(PreparedCall {
-                                    call_expr,
-                                    ret_ty,
-                                    is_fallible: op_fn.is_fallible,
-                                    err_ty,
-                                })
+                                    Some(PreparedCall {
+                                        call_expr: direct_call,
+                                        ret_ty,
+                                        is_fallible: op_fn.is_fallible,
+                                        err_ty,
+                                    })
+                                }
                             } else if cap_name == "Clock" && op_name == "now" && args.is_empty() {
                                 Some(PreparedCall {
                                     call_expr: "UINT64_C(1000)".to_string(),
@@ -6913,6 +7348,10 @@ fn emit_terminator(
                                     is_fallible: false,
                                     err_ty: Ty::Prim(PrimTy::Unit),
                                 })
+                            } else if is_os_cap {
+                                Some(lower_hosted_os_cap_op(
+                                    ctx, cap_name, op_name, args, call_span, out,
+                                )?)
                             } else {
                                 emit_unbound_trap(out);
                                 return Ok(());
@@ -6939,7 +7378,7 @@ fn emit_terminator(
                                 )?;
                                 let cap_c = mangle_ident(cap_name);
                                 let mut full_args = vec![format!("faro_caps->cap_{cap_c}->self")];
-                                full_args.extend(c_args);
+                                full_args.extend(c_args.iter().cloned());
                                 if vop.needs_caps {
                                     full_args.push("faro_caps".to_string());
                                 }
@@ -6956,14 +7395,53 @@ fn emit_terminator(
                                     }
                                     _ => Ty::Prim(PrimTy::Unit),
                                 };
-                                let call_expr = if cap_name == "Clock"
+                                if cap_name == "Clock"
                                     && op_name == "now"
                                     && args.is_empty()
                                     && !vop.is_fallible
                                 {
-                                    format!(
-                                        "((faro_caps != NULL && faro_caps->cap_{cap_c} != NULL) ? {vcall} : UINT64_C(1000))"
-                                    )
+                                    Some(PreparedCall {
+                                        call_expr: format!(
+                                            "((faro_caps != NULL && faro_caps->cap_{cap_c} != NULL) ? {vcall} : UINT64_C(1000))"
+                                        ),
+                                        ret_ty: vop.ret_ty,
+                                        is_fallible: vop.is_fallible,
+                                        err_ty,
+                                    })
+                                } else if is_os_cap {
+                                    let tmp = ctx.next_tmp("os_cap");
+                                    let ret_c = c_ty_str(ctx.types, &vop.ret_ty)?;
+                                    let zero =
+                                        zero_init_for_ty(ctx.program, ctx.types, &vop.ret_ty)?;
+                                    let _ = writeln!(out, "    {ret_c} {tmp} = {zero};");
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (faro_caps != NULL && faro_caps->cap_{cap_c} != NULL) {{"
+                                    );
+                                    let _ = writeln!(out, "        {tmp} = {vcall};");
+                                    let _ = writeln!(out, "    }} else {{");
+                                    let (_, hosted_fallible, hosted_err_ty) =
+                                        emit_hosted_os_cap_call_from_c_args(
+                                            ctx,
+                                            cap_name,
+                                            op_name,
+                                            &c_args,
+                                            &tmp,
+                                            Some(&vop.ret_ty),
+                                            out,
+                                            "        ",
+                                        )?;
+                                    let _ = writeln!(out, "    }}");
+                                    Some(PreparedCall {
+                                        call_expr: tmp,
+                                        ret_ty: vop.ret_ty,
+                                        is_fallible: vop.is_fallible || hosted_fallible,
+                                        err_ty: if vop.is_fallible {
+                                            err_ty
+                                        } else {
+                                            hosted_err_ty
+                                        },
+                                    })
                                 } else {
                                     let msg_lit = c_string_literal(&format!(
                                         "unbound capability `{cap_name}.{op_name}`"
@@ -6974,14 +7452,13 @@ fn emit_terminator(
                                          \x20       faro_trap(\"unbound_cap\", {msg_lit}, {file_lit}, {offset}u);\n\
                                          \x20   }}"
                                     );
-                                    vcall
-                                };
-                                Some(PreparedCall {
-                                    call_expr,
-                                    ret_ty: vop.ret_ty,
-                                    is_fallible: vop.is_fallible,
-                                    err_ty,
-                                })
+                                    Some(PreparedCall {
+                                        call_expr: vcall,
+                                        ret_ty: vop.ret_ty,
+                                        is_fallible: vop.is_fallible,
+                                        err_ty,
+                                    })
+                                }
                             } else if cap_name == "Clock" && op_name == "now" && args.is_empty() {
                                 Some(PreparedCall {
                                     call_expr: "UINT64_C(1000)".to_string(),
@@ -6989,6 +7466,10 @@ fn emit_terminator(
                                     is_fallible: false,
                                     err_ty: Ty::Prim(PrimTy::Unit),
                                 })
+                            } else if is_os_cap {
+                                Some(lower_hosted_os_cap_op(
+                                    ctx, cap_name, op_name, args, call_span, out,
+                                )?)
                             } else {
                                 emit_unbound_trap(out);
                                 return Ok(());
@@ -7002,6 +7483,10 @@ fn emit_terminator(
                                     is_fallible: false,
                                     err_ty: Ty::Prim(PrimTy::Unit),
                                 })
+                            } else if is_os_cap {
+                                Some(lower_hosted_os_cap_op(
+                                    ctx, cap_name, op_name, args, call_span, out,
+                                )?)
                             } else {
                                 emit_unbound_trap(out);
                                 return Ok(());
@@ -7369,8 +7854,9 @@ fn emit_test_main(
     out: &mut String,
 ) -> Result<(), String> {
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
-    out.push_str("int main(void) {\n");
+    out.push_str("int main(int argc, char **argv) {\n");
     out.push_str("    faro_rt_reset_stats();\n");
+    out.push_str("    faro_rt_set_args(argc, argv);\n");
     out.push_str("    faro_init_globals();\n");
     if emit_cap_ctx {
         out.push_str("    FaroCapCtx faro_caps = {0};\n");
@@ -7448,8 +7934,9 @@ fn emit_entry_main(
     out: &mut String,
 ) -> Result<(), String> {
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
-    out.push_str("int main(void) {\n");
+    out.push_str("int main(int argc, char **argv) {\n");
     out.push_str("    faro_rt_reset_stats();\n");
+    out.push_str("    faro_rt_set_args(argc, argv);\n");
     out.push_str("    faro_init_globals();\n");
     if emit_cap_ctx {
         out.push_str("    FaroCapCtx faro_caps = {0};\n");

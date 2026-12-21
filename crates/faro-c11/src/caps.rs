@@ -467,6 +467,11 @@ fn resolve_place_ty_basic(program: &MirProgram, func: &MirFn, place: &Place) -> 
                 Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
                     Ty::Prim(PrimTy::Str)
                 }
+                Ty::Named { name, .. } if name == "ProcessOutput" => match fname.as_str() {
+                    "code" => Ty::Prim(PrimTy::I32),
+                    "stdout" | "stderr" => Ty::Prim(PrimTy::String),
+                    _ => return None,
+                },
                 Ty::Named { name, .. } => {
                     let sdef = program.structs.get(name)?;
                     sdef.fields

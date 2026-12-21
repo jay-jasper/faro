@@ -128,7 +128,26 @@ pub(crate) fn is_result_ty(ty: &Ty) -> bool {
 }
 
 pub(crate) fn is_known_enum_name(program: &MirProgram, name: &str) -> bool {
-    program.enums.contains_key(name) || matches!(name, "AllocErr" | "Ordering")
+    program.enums.contains_key(name) || matches!(name, "AllocErr" | "Ordering" | "IoErr")
+}
+
+pub(crate) fn builtin_cap_op_result_ty(cap_name: &str, op_name: &str) -> Option<(Ty, Ty)> {
+    let io_err = Ty::Named {
+        name: "IoErr".into(),
+        args: Vec::new(),
+    };
+    match (cap_name, op_name) {
+        ("Fs", "read_to_string") => Some((Ty::Prim(PrimTy::String), io_err)),
+        ("Fs", "write") => Some((Ty::Prim(PrimTy::Unit), io_err)),
+        ("Process", "exec") => Some((
+            Ty::Named {
+                name: "ProcessOutput".into(),
+                args: Vec::new(),
+            },
+            io_err,
+        )),
+        _ => None,
+    }
 }
 
 fn normalize_ty_for_rc(ty: &Ty) -> Ty {
@@ -400,6 +419,18 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
         BTreeMap::new();
 
     // Seed initial information.
+    for ((cap_name, _), ops) in &program.cap_impls {
+        for (op_name, &fid) in ops {
+            if let Some((_, err_ty)) = builtin_cap_op_result_ty(cap_name, op_name) {
+                if program.get_fn(fid).is_some_and(|f| f.is_fallible) {
+                    fn_err_collectors
+                        .entry(fid)
+                        .or_default()
+                        .add_ty(program, &err_ty);
+                }
+            }
+        }
+    }
     for func in &program.fns {
         narrowing_by_fn.insert(func.id, compute_result_side_narrowing(func));
         if func.is_fallible {
@@ -547,18 +578,27 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                             }
                             MirCallee::CapOp { cap_name, op_name } => {
                                 let impl_fids = cap_op_impl_fns(program, cap_name, op_name);
-                                if impl_fids.len() == 1 {
-                                    callee_fn_id = Some(impl_fids[0]);
-                                }
-                                for cid in impl_fids {
-                                    if let Some(cf) = program.get_fn(cid) {
-                                        if let Ty::Named { name, args } = &cf.ret_ty {
-                                            if name == "Result" && args.len() >= 2 {
-                                                ok = Some(normalize_ty_for_rc(&args[0]));
-                                                errs.add_ty(program, &args[1]);
+                                if impl_fids.is_empty() {
+                                    if let Some((ok_ty, err_ty)) =
+                                        builtin_cap_op_result_ty(cap_name, op_name)
+                                    {
+                                        ok = Some(normalize_ty_for_rc(&ok_ty));
+                                        errs.add_ty(program, &err_ty);
+                                    }
+                                } else {
+                                    if impl_fids.len() == 1 {
+                                        callee_fn_id = Some(impl_fids[0]);
+                                    }
+                                    for cid in impl_fids {
+                                        if let Some(cf) = program.get_fn(cid) {
+                                            if let Ty::Named { name, args } = &cf.ret_ty {
+                                                if name == "Result" && args.len() >= 2 {
+                                                    ok = Some(normalize_ty_for_rc(&args[0]));
+                                                    errs.add_ty(program, &args[1]);
+                                                }
+                                            } else {
+                                                ok = Some(normalize_ty_for_rc(&cf.ret_ty));
                                             }
-                                        } else {
-                                            ok = Some(normalize_ty_for_rc(&cf.ret_ty));
                                         }
                                     }
                                 }
@@ -721,18 +761,33 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                 }
                             }
                             MirCallee::CapOp { cap_name, op_name } => {
-                                for cid in cap_op_impl_fns(program, cap_name, op_name) {
-                                    if let Some(cf) = program.get_fn(cid) {
-                                        if cf.is_fallible {
-                                            if let Some(fn_errs) =
-                                                fn_err_collectors.get(&cid).cloned()
-                                            {
-                                                if fn_err_collectors
-                                                    .entry(func.id)
-                                                    .or_default()
-                                                    .merge(&fn_errs)
+                                let impl_fids = cap_op_impl_fns(program, cap_name, op_name);
+                                if impl_fids.is_empty() {
+                                    if let Some((_, err_ty)) =
+                                        builtin_cap_op_result_ty(cap_name, op_name)
+                                    {
+                                        if fn_err_collectors
+                                            .entry(func.id)
+                                            .or_default()
+                                            .add_ty(program, &err_ty)
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                } else {
+                                    for cid in impl_fids {
+                                        if let Some(cf) = program.get_fn(cid) {
+                                            if cf.is_fallible {
+                                                if let Some(fn_errs) =
+                                                    fn_err_collectors.get(&cid).cloned()
                                                 {
-                                                    changed = true;
+                                                    if fn_err_collectors
+                                                        .entry(func.id)
+                                                        .or_default()
+                                                        .merge(&fn_errs)
+                                                    {
+                                                        changed = true;
+                                                    }
                                                 }
                                             }
                                         }
@@ -1767,9 +1822,14 @@ fn analyze_fn_rc_with_overrides(
                         ("Vec", "try_push") | ("Shared", "try_new")
                     ),
                     MirCallee::CapOp { cap_name, op_name } => {
-                        cap_op_impl_fns(program, cap_name, op_name)
-                            .into_iter()
-                            .any(|cid| program.get_fn(cid).is_some_and(|cf| cf.is_fallible))
+                        let impl_fids = cap_op_impl_fns(program, cap_name, op_name);
+                        if impl_fids.is_empty() {
+                            builtin_cap_op_result_ty(cap_name, op_name).is_some()
+                        } else {
+                            impl_fids
+                                .into_iter()
+                                .any(|cid| program.get_fn(cid).is_some_and(|cf| cf.is_fallible))
+                        }
                     }
                 };
                 if callee_is_fallible && !init_after_term_reads.is_empty() {
@@ -2529,9 +2589,14 @@ fn collect_term_effects(
                         ("Vec", "try_push") | ("Shared", "try_new")
                     ),
                     MirCallee::CapOp { cap_name, op_name } => {
-                        cap_op_impl_fns(program, cap_name, op_name)
-                            .into_iter()
-                            .any(|cid| program.get_fn(cid).is_some_and(|cf| cf.is_fallible))
+                        let impl_fids = cap_op_impl_fns(program, cap_name, op_name);
+                        if impl_fids.is_empty() {
+                            builtin_cap_op_result_ty(cap_name, op_name).is_some()
+                        } else {
+                            impl_fids
+                                .into_iter()
+                                .any(|cid| program.get_fn(cid).is_some_and(|cf| cf.is_fallible))
+                        }
                     }
                 };
                 if callee_is_fallible {
@@ -2628,6 +2693,9 @@ fn resolve_call_arg_modes(
 
 fn builtin_arg_mode(target: &str, method: &str, arg_idx: usize) -> ParamMode {
     match (target, method, arg_idx) {
+        ("StringBuilder", "finish", 0) => ParamMode::Take,
+        ("StringBuilder", "push_str" | "push_byte", 0) => ParamMode::Inout,
+        ("StringBuilder", "push_str", 1) => ParamMode::Borrow,
         ("Vec", "push" | "try_push", 1) => ParamMode::Take,
         ("Vec" | "MutSlice", "set", 2) => ParamMode::Take,
         ("Map", "insert", 1 | 2) => ParamMode::Take,
@@ -2681,6 +2749,11 @@ fn resolve_place_ty(
                 Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
                     Ty::Prim(PrimTy::Str)
                 }
+                Ty::Named { name, .. } if name == "ProcessOutput" => match fname.as_str() {
+                    "code" => Ty::Prim(PrimTy::I32),
+                    "stdout" | "stderr" => Ty::Prim(PrimTy::String),
+                    _ => return None,
+                },
                 Ty::Named { name, .. } => {
                     let sdef = program.structs.get(name)?;
                     sdef.fields

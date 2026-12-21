@@ -161,8 +161,10 @@ impl CTypeRegistry {
     pub fn new() -> Self {
         let mut named_rc_kinds = HashMap::new();
         named_rc_kinds.insert("AllocErr".to_string(), RcKind::Copy);
+        named_rc_kinds.insert("IoErr".to_string(), RcKind::Copy);
         named_rc_kinds.insert("Ordering".to_string(), RcKind::Copy);
         named_rc_kinds.insert("PanicInfo".to_string(), RcKind::Copy);
+        named_rc_kinds.insert("ProcessOutput".to_string(), RcKind::Composite);
         Self {
             freestanding: false,
             repr_c_structs: BTreeSet::new(),
@@ -261,6 +263,7 @@ impl CTypeRegistry {
             "FaroStr",
             "FaroSlice",
             "FaroVec",
+            "FaroStringBuilder",
             "FaroMap",
             "FaroStore",
             "FaroHandle",
@@ -534,7 +537,7 @@ impl CTypeRegistry {
                         RcKind::RcHeap
                     }
                 }
-                "Bytes" | "Vec" | "Map" | "Store" => RcKind::RcHeap,
+                "Bytes" | "Vec" | "Map" | "Store" | "StringBuilder" => RcKind::RcHeap,
                 "Slice" | "MutSlice" | "StaticSlice" | "Handle" | "Ref" | "MutRef" | "Ptr"
                 | "MutPtr" | "Atomic" | "Mmio" | "Volatile" | "PanicInfo" | "Signal"
                 | "TaskScope" => RcKind::Copy,
@@ -619,6 +622,7 @@ impl CTypeRegistry {
                 Ty::Named { name, .. } => match name.as_str() {
                     "String" | "str" => "faro_str_mark_mt".to_string(),
                     "Vec" | "Bytes" => "faro_vec_mark_mt".to_string(),
+                    "StringBuilder" => "faro_sb_mark_mt".to_string(),
                     "Map" => "faro_map_mark_mt".to_string(),
                     "Store" => "faro_store_mark_mt".to_string(),
                     _ => format!("faro_mark_mt_{}", self.c_type_name(ty)),
@@ -638,6 +642,7 @@ impl CTypeRegistry {
             Ty::Named { name, .. } => match name.as_str() {
                 "String" | "str" => format!("faro_str_{verb}"),
                 "Vec" | "Bytes" => format!("faro_vec_{verb}"),
+                "StringBuilder" => format!("faro_sb_{verb}"),
                 "Map" => format!("faro_map_{verb}"),
                 "Store" => format!("faro_store_{verb}"),
                 _ => format!("faro_{verb}_{}", self.c_type_name(ty)),
@@ -697,6 +702,7 @@ impl CTypeRegistry {
             Ty::Named { name, args } => match name.as_str() {
                 "String" | "str" => "prim:str".to_string(),
                 "Vec" | "Bytes" => "rt:vec".to_string(),
+                "StringBuilder" => "rt:sb".to_string(),
                 "Map" => "rt:map".to_string(),
                 "Store" => "rt:store".to_string(),
                 "Handle" => "rt:handle".to_string(),
@@ -795,6 +801,7 @@ impl CTypeRegistry {
             Ty::Named { name, args } => match name.as_str() {
                 "String" | "str" => "FaroStr".to_string(),
                 "Vec" | "Bytes" => "FaroVec".to_string(),
+                "StringBuilder" => "FaroStringBuilder".to_string(),
                 "Map" => "FaroMap".to_string(),
                 "Store" => "FaroStore".to_string(),
                 "Handle" => "FaroHandle".to_string(),
@@ -890,6 +897,7 @@ impl CTypeRegistry {
             Ty::Named { name, args } => match name.as_str() {
                 "String" | "str" => "FaroStr".to_string(),
                 "Vec" | "Bytes" => "FaroVec".to_string(),
+                "StringBuilder" => "FaroStringBuilder".to_string(),
                 "Map" => "FaroMap".to_string(),
                 "Store" => "FaroStore".to_string(),
                 "Handle" => "FaroHandle".to_string(),
@@ -1014,7 +1022,7 @@ impl CTypeRegistry {
                 self.decls.insert(key, decl);
             }
             Ty::Named { name, args } => match name.as_str() {
-                "String" | "str" | "Bytes" | "Handle" => {}
+                "String" | "str" | "Bytes" | "Handle" | "StringBuilder" => {}
                 "Vec" | "Map" | "Store" | "Slice" | "MutSlice" | "StaticSlice" => {
                     for a in args {
                         self.register_ty(a);
@@ -1148,6 +1156,39 @@ impl CTypeRegistry {
                                 variants: vec!["OutOfMemory".to_string()],
                             },
                         );
+                    } else if name == "IoErr" {
+                        self.decls.insert(
+                            key,
+                            TypeDeclKind::UnitEnum {
+                                c_name: mangle_type_name("IoErr"),
+                                variants: vec![
+                                    "NotFound".to_string(),
+                                    "PermissionDenied".to_string(),
+                                    "AlreadyExists".to_string(),
+                                    "InvalidInput".to_string(),
+                                    "Other".to_string(),
+                                ],
+                            },
+                        );
+                    } else if name == "ProcessOutput" {
+                        let fields = vec![
+                            ("code".to_string(), Ty::Prim(PrimTy::I32)),
+                            ("stdout".to_string(), Ty::Prim(PrimTy::String)),
+                            ("stderr".to_string(), Ty::Prim(PrimTy::String)),
+                        ];
+                        self.decls.insert(
+                            key,
+                            TypeDeclKind::Struct {
+                                c_name: mangle_type_name("ProcessOutput"),
+                                fields: fields.clone(),
+                                rc_kind: RcKind::Composite,
+                                is_packed: false,
+                                align: None,
+                            },
+                        );
+                        for (_, fty) in fields {
+                            self.register_ty(&fty);
+                        }
                     } else if name == "Ordering" {
                         self.decls.insert(
                             key,
@@ -1247,9 +1288,9 @@ impl CTypeRegistry {
             Ty::Tuple(elems) if elems.is_empty() => None,
             Ty::ErrorUnion(errs) if errs.is_empty() => None,
             Ty::Named { name, args } => match name.as_str() {
-                "String" | "str" | "Bytes" | "Vec" | "Map" | "Store" | "Handle" | "Slice"
-                | "MutSlice" | "StaticSlice" | "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio"
-                | "PanicInfo" | "TaskScope" => None,
+                "String" | "str" | "Bytes" | "Vec" | "Map" | "Store" | "StringBuilder"
+                | "Handle" | "Slice" | "MutSlice" | "StaticSlice" | "Ref" | "MutRef" | "Ptr"
+                | "MutPtr" | "Mmio" | "PanicInfo" | "TaskScope" => None,
                 "Volatile" => args.first().and_then(|inner| self.by_value_dep_key(inner)),
                 _ => {
                     let k = self.canonical_key(ty);

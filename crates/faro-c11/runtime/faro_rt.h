@@ -305,4 +305,44 @@ bool faro_task_scope_is_cancelled(const FaroTaskScope *scope);
  */
 void faro_task_scope_end(FaroTaskScope *scope);
 
+/* StringBuilder (wraps FaroVec of u8 with FBIP unique-in-place growth) */
+typedef struct FaroStringBuilder {
+    FaroVec bytes;
+} FaroStringBuilder;
+
+FaroStringBuilder faro_sb_new(void);
+FaroStringBuilder faro_sb_dup(FaroStringBuilder sb);
+void faro_sb_drop(FaroStringBuilder sb);
+void faro_sb_mark_mt(FaroStringBuilder sb);
+void faro_sb_push_str(FaroStringBuilder *sb, FaroStr s);
+void faro_sb_push_byte(FaroStringBuilder *sb, uint8_t b);
+size_t faro_sb_len(FaroStringBuilder sb);
+bool faro_sb_is_empty(FaroStringBuilder sb);
+FaroStr faro_sb_finish(FaroStringBuilder sb);
+
+/* CLI args & Env capability */
+void faro_rt_set_args(int argc, char **argv);
+FaroVec faro_env_args(void);
+bool faro_env_var(FaroStr key, FaroStr *out);
+
+/* Fs capability (err_code matches IoErr: 0=NotFound, 1=PermissionDenied, 2=AlreadyExists, 3=InvalidInput, 4=Other) */
+bool faro_fs_read_to_string(FaroStr path, FaroStr *out, int32_t *err_code);
+bool faro_fs_write(FaroStr path, FaroStr content, int32_t *err_code);
+bool faro_fs_exists(FaroStr path);
+bool faro_fs_is_dir(FaroStr path);
+
+/* Io capability */
+void faro_io_print(FaroStr s);
+void faro_io_eprint(FaroStr s);
+_Noreturn void faro_io_exit(int32_t code);
+
+/* Process capability */
+bool faro_process_exec(
+    FaroStr prog,
+    FaroSlice args,
+    int32_t *out_code,
+    FaroStr *out_stdout,
+    FaroStr *out_stderr,
+    int32_t *err_code);
+
 #endif /* FARO_RT_H */

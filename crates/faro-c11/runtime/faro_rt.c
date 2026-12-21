@@ -20,16 +20,24 @@
 #if !defined(__wasm__) && (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
 #define FARO_HOST_POSIX 1
 #define FARO_REACTOR_KQUEUE 1
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/event.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #elif !defined(__wasm__) && defined(__linux__)
 #define FARO_HOST_POSIX 1
 #define FARO_REACTOR_EPOLL 1
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #else
 #define FARO_HOST_POSIX 0
@@ -2327,3 +2335,600 @@ void faro_task_scope_end(FaroTaskScope *scope) {
 }
 
 #endif /* FARO_HOST_POSIX */
+
+/* ======================================================================== */
+/* FaroStringBuilder                                                        */
+/* ======================================================================== */
+
+static const FaroElemOps FARO_ELEM_OPS_U8 = {
+    sizeof(uint8_t),
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL
+};
+
+FaroStringBuilder faro_sb_new(void) {
+    FaroStringBuilder sb;
+    sb.bytes = faro_vec_new(FARO_ELEM_OPS_U8);
+    return sb;
+}
+
+FaroStringBuilder faro_sb_dup(FaroStringBuilder sb) {
+    FaroStringBuilder out;
+    out.bytes = faro_vec_dup(sb.bytes);
+    return out;
+}
+
+void faro_sb_drop(FaroStringBuilder sb) {
+    faro_vec_drop(sb.bytes);
+}
+
+void faro_sb_mark_mt(FaroStringBuilder sb) {
+    faro_vec_mark_mt(sb.bytes);
+}
+
+void faro_sb_push_str(FaroStringBuilder *sb, FaroStr s) {
+    if (sb == NULL || sb->bytes.inner == NULL) {
+        faro_trap("null", "null FaroStringBuilder", __FILE__, (uint32_t)__LINE__);
+    }
+    if (s.len == 0u) {
+        return;
+    }
+    if (s.data == NULL) {
+        faro_trap("null", "null string data in faro_sb_push_str", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroVecInner *vec = faro_vec_ensure_unique(&sb->bytes);
+    if (s.len > SIZE_MAX - vec->len) {
+        faro_trap("overflow", "StringBuilder length overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    size_t needed = vec->len + s.len;
+    if (needed > vec->cap) {
+        size_t new_cap = (vec->cap == 0u) ? 64u : vec->cap;
+        while (new_cap < needed) {
+            if (new_cap > SIZE_MAX / 2u) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        vec->data = (char *)faro_rt_realloc(vec->data, new_cap);
+        vec->cap = new_cap;
+    }
+    memcpy(vec->data + vec->len, s.data, s.len);
+    vec->len = needed;
+}
+
+void faro_sb_push_byte(FaroStringBuilder *sb, uint8_t b) {
+    if (sb == NULL) {
+        faro_trap("null", "null FaroStringBuilder", __FILE__, (uint32_t)__LINE__);
+    }
+    faro_vec_push(&sb->bytes, &b);
+}
+
+size_t faro_sb_len(FaroStringBuilder sb) {
+    return faro_vec_len(sb.bytes);
+}
+
+bool faro_sb_is_empty(FaroStringBuilder sb) {
+    return faro_vec_is_empty(sb.bytes);
+}
+
+FaroStr faro_sb_finish(FaroStringBuilder sb) {
+    FaroSlice slice = faro_vec_as_slice(sb.bytes);
+    const char *ptr = (slice.len > 0u && slice.ptr != NULL) ? (const char *)slice.ptr : "";
+    FaroStr out = faro_str_from_bytes(ptr, slice.len);
+    faro_vec_drop(sb.bytes);
+    return out;
+}
+
+/* ======================================================================== */
+/* Hosted OS Helpers: Env, Fs, Io, Process                                  */
+/* ======================================================================== */
+
+static int faro_g_argc = 0;
+static char **faro_g_argv = NULL;
+
+void faro_rt_set_args(int argc, char **argv) {
+    faro_g_argc = (argc > 0 && argv != NULL) ? argc : 0;
+    faro_g_argv = argv;
+}
+
+/* Converts FaroStr to a NUL-terminated C string (returns NULL on embedded NUL or NULL data). */
+static char *faro_str_to_cstr(FaroStr s, char *stack_buf, size_t stack_cap, bool *out_is_heap) {
+    *out_is_heap = false;
+    if (s.len > 0u && s.data == NULL) {
+        return NULL;
+    }
+    if (s.len > 0u && memchr(s.data, '\0', s.len) != NULL) {
+        return NULL;
+    }
+    if (s.len < stack_cap) {
+        if (s.len > 0u) {
+            memcpy(stack_buf, s.data, s.len);
+        }
+        stack_buf[s.len] = '\0';
+        return stack_buf;
+    }
+    if (s.len == SIZE_MAX) {
+        faro_trap("overflow", "C string length overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    char *buf = (char *)faro_rt_malloc(s.len + 1u);
+    memcpy(buf, s.data, s.len);
+    buf[s.len] = '\0';
+    *out_is_heap = true;
+    return buf;
+}
+
+static int32_t faro_errno_to_io_err(int err) {
+    switch (err) {
+        case ENOENT:
+            return 0; /* IoErr.NotFound */
+        case EACCES:
+        case EPERM:
+            return 1; /* IoErr.PermissionDenied */
+        case EEXIST:
+            return 2; /* IoErr.AlreadyExists */
+        case EINVAL:
+            return 3; /* IoErr.InvalidInput */
+        default:
+            return 4; /* IoErr.Other */
+    }
+}
+
+FaroVec faro_env_args(void) {
+    size_t count = faro_g_argc > 0 ? (size_t)faro_g_argc : 0u;
+    FaroVec v = faro_vec_with_capacity(FARO_ELEM_OPS_STR, count);
+    for (size_t i = 0u; i < count; i += 1u) {
+        const char *arg = faro_g_argv[i] != NULL ? faro_g_argv[i] : "";
+        FaroStr s = faro_str_from_bytes(arg, strlen(arg));
+        faro_vec_push(&v, &s);
+    }
+    return v;
+}
+
+bool faro_env_var(FaroStr key, FaroStr *out) {
+    if (key.len == 0u) {
+        return false;
+    }
+    char stack_buf[256];
+    bool is_heap = false;
+    char *ckey = faro_str_to_cstr(key, stack_buf, sizeof(stack_buf), &is_heap);
+    if (ckey == NULL) {
+        return false;
+    }
+    const char *val = getenv(ckey);
+    if (is_heap) {
+        faro_rt_free(ckey);
+    }
+    if (val == NULL) {
+        return false;
+    }
+    if (out != NULL) {
+        *out = faro_str_from_bytes(val, strlen(val));
+    }
+    return true;
+}
+
+bool faro_fs_read_to_string(FaroStr path, FaroStr *out, int32_t *err_code) {
+    char stack_buf[512];
+    bool is_heap = false;
+    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
+    if (cpath == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    FILE *f = fopen(cpath, "rb");
+    int saved_errno = errno;
+    if (is_heap) {
+        faro_rt_free(cpath);
+    }
+    if (f == NULL) {
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+
+    size_t cap = 4096u;
+    size_t len = 0u;
+    char *buf = (char *)faro_rt_malloc(cap);
+    for (;;) {
+        if (len == cap) {
+            if (cap > SIZE_MAX / 2u) {
+                fclose(f);
+                faro_rt_free(buf);
+                faro_trap("overflow", "file size overflow", __FILE__, (uint32_t)__LINE__);
+            }
+            cap *= 2u;
+            buf = (char *)faro_rt_realloc(buf, cap);
+        }
+        size_t avail = cap - len;
+        size_t n = fread(buf + len, 1u, avail, f);
+        len += n;
+        if (n < avail) {
+            if (ferror(f)) {
+                int rd_errno = errno;
+                fclose(f);
+                faro_rt_free(buf);
+                if (err_code != NULL) {
+                    *err_code = faro_errno_to_io_err(rd_errno);
+                }
+                return false;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    if (out != NULL) {
+        *out = faro_str_from_bytes(buf, len);
+    }
+    faro_rt_free(buf);
+    return true;
+}
+
+bool faro_fs_write(FaroStr path, FaroStr content, int32_t *err_code) {
+    char stack_buf[512];
+    bool is_heap = false;
+    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
+    if (cpath == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    FILE *f = fopen(cpath, "wb");
+    int saved_errno = errno;
+    if (is_heap) {
+        faro_rt_free(cpath);
+    }
+    if (f == NULL) {
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+    size_t written = 0u;
+    while (written < content.len) {
+        size_t n = fwrite(content.data + written, 1u, content.len - written, f);
+        if (n == 0u) {
+            int wr_errno = errno;
+            fclose(f);
+            if (err_code != NULL) {
+                *err_code = faro_errno_to_io_err(wr_errno);
+            }
+            return false;
+        }
+        written += n;
+    }
+    if (fclose(f) != 0) {
+        int cl_errno = errno;
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(cl_errno);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool faro_fs_exists(FaroStr path) {
+#if FARO_HOST_POSIX
+    char stack_buf[512];
+    bool is_heap = false;
+    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
+    if (cpath == NULL) {
+        return false;
+    }
+    struct stat st;
+    bool ok = (stat(cpath, &st) == 0);
+    if (is_heap) {
+        faro_rt_free(cpath);
+    }
+    return ok;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+bool faro_fs_is_dir(FaroStr path) {
+#if FARO_HOST_POSIX
+    char stack_buf[512];
+    bool is_heap = false;
+    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
+    if (cpath == NULL) {
+        return false;
+    }
+    struct stat st;
+    bool ok = (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode));
+    if (is_heap) {
+        faro_rt_free(cpath);
+    }
+    return ok;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+void faro_io_print(FaroStr s) {
+    if (s.len > 0u && s.data != NULL) {
+        (void)fwrite(s.data, 1u, s.len, stdout);
+    }
+    (void)fflush(stdout);
+}
+
+void faro_io_eprint(FaroStr s) {
+    if (s.len > 0u && s.data != NULL) {
+        (void)fwrite(s.data, 1u, s.len, stderr);
+    }
+    (void)fflush(stderr);
+}
+
+_Noreturn void faro_io_exit(int32_t code) {
+    exit((int)code);
+}
+
+#if FARO_HOST_POSIX
+static void faro_append_pipe_bytes(int fd, char **buf, size_t *len, size_t *cap, bool *eof) {
+    uint8_t tmp[4096];
+    ssize_t n = read(fd, tmp, sizeof(tmp));
+    if (n > 0) {
+        size_t chunk = (size_t)n;
+        if (chunk > SIZE_MAX - *len) {
+            faro_trap("overflow", "process output size overflow", __FILE__, (uint32_t)__LINE__);
+        }
+        size_t needed = *len + chunk;
+        if (needed > *cap) {
+            size_t new_cap = (*cap == 0u) ? 4096u : *cap;
+            while (new_cap < needed) {
+                if (new_cap > SIZE_MAX / 2u) {
+                    new_cap = needed;
+                    break;
+                }
+                new_cap *= 2u;
+            }
+            *buf = (char *)faro_rt_realloc(*buf, new_cap);
+            *cap = new_cap;
+        }
+        memcpy(*buf + *len, tmp, chunk);
+        *len = needed;
+    } else if (n == 0) {
+        *eof = true;
+    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+        *eof = true;
+    }
+}
+#endif
+
+bool faro_process_exec(
+    FaroStr prog,
+    FaroSlice args,
+    int32_t *out_code,
+    FaroStr *out_stdout,
+    FaroStr *out_stderr,
+    int32_t *err_code) {
+#if FARO_HOST_POSIX
+    char prog_stack[512];
+    bool prog_is_heap = false;
+    char *cprog = faro_str_to_cstr(prog, prog_stack, sizeof(prog_stack), &prog_is_heap);
+    if (cprog == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+
+    if (args.len > SIZE_MAX - 2u) {
+        if (prog_is_heap) {
+            faro_rt_free(cprog);
+        }
+        faro_trap("overflow", "argv length overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    char **argv = (char **)faro_rt_calloc(args.len + 2u, sizeof(char *));
+    argv[0] = cprog;
+    const FaroStr *arg_strs = (const FaroStr *)args.ptr;
+    for (size_t i = 0u; i < args.len; i += 1u) {
+        /* Always allocate on heap so argv elements are independent and freed uniformly. */
+        FaroStr a = arg_strs[i];
+        if ((a.len > 0u && a.data == NULL) || (a.len > 0u && memchr(a.data, '\0', a.len) != NULL)) {
+            for (size_t j = 1u; j <= i; j += 1u) {
+                faro_rt_free(argv[j]);
+            }
+            faro_rt_free(argv);
+            if (prog_is_heap) {
+                faro_rt_free(cprog);
+            }
+            if (err_code != NULL) {
+                *err_code = 3; /* InvalidInput */
+            }
+            return false;
+        }
+        char *buf = (char *)faro_rt_malloc(a.len + 1u);
+        if (a.len > 0u) {
+            memcpy(buf, a.data, a.len);
+        }
+        buf[a.len] = '\0';
+        argv[i + 1u] = buf;
+    }
+    argv[args.len + 1u] = NULL;
+
+    int out_pipe[2] = { -1, -1 };
+    int err_pipe[2] = { -1, -1 };
+    int exec_pipe[2] = { -1, -1 };
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 || pipe(exec_pipe) != 0) {
+        int p_errno = errno;
+        for (size_t j = 0u; j < 2u; j += 1u) {
+            if (out_pipe[j] >= 0) { close(out_pipe[j]); }
+            if (err_pipe[j] >= 0) { close(err_pipe[j]); }
+            if (exec_pipe[j] >= 0) { close(exec_pipe[j]); }
+        }
+        for (size_t j = 1u; j <= args.len; j += 1u) {
+            faro_rt_free(argv[j]);
+        }
+        faro_rt_free(argv);
+        if (prog_is_heap) {
+            faro_rt_free(cprog);
+        }
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(p_errno);
+        }
+        return false;
+    }
+    (void)fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int f_errno = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        for (size_t j = 1u; j <= args.len; j += 1u) {
+            faro_rt_free(argv[j]);
+        }
+        faro_rt_free(argv);
+        if (prog_is_heap) {
+            faro_rt_free(cprog);
+        }
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(f_errno);
+        }
+        return false;
+    }
+
+    if (pid == 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        close(exec_pipe[0]);
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        execvp(cprog, argv);
+        int e = errno;
+        ssize_t ignored = write(exec_pipe[1], &e, sizeof(e));
+        (void)ignored;
+        close(exec_pipe[1]);
+        _exit(127);
+    }
+
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    close(exec_pipe[1]);
+
+    int child_errno = 0;
+    bool exec_failed = false;
+    {
+        size_t got = 0u;
+        char *ep = (char *)&child_errno;
+        while (got < sizeof(child_errno)) {
+            ssize_t n = read(exec_pipe[0], ep + got, sizeof(child_errno) - got);
+            if (n > 0) {
+                got += (size_t)n;
+            } else if (n == 0) {
+                break;
+            } else if (errno != EINTR) {
+                break;
+            }
+        }
+        if (got == sizeof(child_errno)) {
+            exec_failed = true;
+        }
+    }
+    close(exec_pipe[0]);
+
+    char *out_buf = NULL;
+    size_t out_len = 0u;
+    size_t out_cap = 0u;
+    char *err_buf = NULL;
+    size_t err_len = 0u;
+    size_t err_cap = 0u;
+    bool out_eof = false;
+    bool err_eof = false;
+
+    while (!out_eof || !err_eof) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0u;
+        int out_idx = -1;
+        int err_idx = -1;
+        if (!out_eof) {
+            out_idx = (int)nfds;
+            fds[nfds].fd = out_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds += 1u;
+        }
+        if (!err_eof) {
+            err_idx = (int)nfds;
+            fds[nfds].fd = err_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds += 1u;
+        }
+        int pr = poll(fds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (out_idx >= 0 && (fds[out_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            faro_append_pipe_bytes(out_pipe[0], &out_buf, &out_len, &out_cap, &out_eof);
+        }
+        if (err_idx >= 0 && (fds[err_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            faro_append_pipe_bytes(err_pipe[0], &err_buf, &err_len, &err_cap, &err_eof);
+        }
+    }
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+
+    int status = 0;
+    pid_t wp = -1;
+    do {
+        wp = waitpid(pid, &status, 0);
+    } while (wp < 0 && errno == EINTR);
+
+    for (size_t j = 1u; j <= args.len; j += 1u) {
+        faro_rt_free(argv[j]);
+    }
+    faro_rt_free(argv);
+    if (prog_is_heap) {
+        faro_rt_free(cprog);
+    }
+
+    if (exec_failed) {
+        faro_rt_free(out_buf);
+        faro_rt_free(err_buf);
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(child_errno);
+        }
+        return false;
+    }
+
+    if (out_code != NULL) {
+        *out_code = (wp >= 0 && WIFEXITED(status)) ? (int32_t)WEXITSTATUS(status) : -1;
+    }
+    if (out_stdout != NULL) {
+        *out_stdout = faro_str_from_bytes(out_buf != NULL ? out_buf : "", out_len);
+    }
+    if (out_stderr != NULL) {
+        *out_stderr = faro_str_from_bytes(err_buf != NULL ? err_buf : "", err_len);
+    }
+    faro_rt_free(out_buf);
+    faro_rt_free(err_buf);
+    return true;
+#else
+    (void)prog;
+    (void)args;
+    (void)out_code;
+    (void)out_stdout;
+    (void)out_stderr;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
