@@ -2481,3 +2481,181 @@ fn test_fallible_boom() -> u64 ! MyErr {
     assert_eq!(dup_backend.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&dup_backend.stderr).contains("Usage:"));
 }
+
+#[test]
+fn build_freestanding_emit_obj_on_05_and_06_examples() {
+    let tmp = McpTempDir::new("build_freestanding_obj");
+    let root = repo_root();
+    let ex_05 = root.join("spec/examples/valid/05_systems_static_ffi.faro");
+    let ex_06 = root.join("spec/examples/valid/06_kernel_uart.faro");
+    let sys_o = tmp.path.join("sys.o");
+    let uart_o = tmp.path.join("uart.o");
+
+    let out_05 = faro_bin()
+        .args([
+            "build",
+            "--freestanding",
+            "--emit=obj",
+            "--out",
+            sys_o.to_str().unwrap(),
+            ex_05.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_05.status.code(),
+        Some(0),
+        "05_systems_static_ffi stderr: {}",
+        String::from_utf8_lossy(&out_05.stderr)
+    );
+    assert!(sys_o.is_file(), "missing {}", sys_o.display());
+    assert!(
+        fs::metadata(&sys_o).unwrap().len() > 0,
+        "expected non-empty {}",
+        sys_o.display()
+    );
+
+    // Default --emit under --freestanding should be obj.
+    let out_06 = faro_bin()
+        .args([
+            "build",
+            "--freestanding",
+            "--out",
+            uart_o.to_str().unwrap(),
+            ex_06.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_06.status.code(),
+        Some(0),
+        "06_kernel_uart stderr: {}",
+        String::from_utf8_lossy(&out_06.stderr)
+    );
+    assert!(uart_o.is_file(), "missing {}", uart_o.display());
+    assert!(
+        fs::metadata(&uart_o).unwrap().len() > 0,
+        "expected non-empty {}",
+        uart_o.display()
+    );
+}
+
+#[test]
+fn build_freestanding_emit_c_and_invalid_flag_combinations() {
+    let tmp = McpTempDir::new("build_freestanding_c");
+    let root = repo_root();
+    let ex_06 = root.join("spec/examples/valid/06_kernel_uart.faro");
+    let c_dir = tmp.path.join("c_out");
+    let uart_c = c_dir.join("uart.c");
+
+    let build_c = faro_bin()
+        .args([
+            "build",
+            "--freestanding",
+            "--emit=c",
+            "--out",
+            uart_c.to_str().unwrap(),
+            ex_06.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build_c.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_c.stderr)
+    );
+    assert!(uart_c.is_file(), "missing {}", uart_c.display());
+    assert!(
+        c_dir.join("faro_rt_freestanding.h").is_file(),
+        "missing faro_rt_freestanding.h"
+    );
+    assert!(
+        !c_dir.join("faro_rt.c").exists(),
+        "faro_rt.c should not be written in freestanding mode"
+    );
+    assert!(
+        !c_dir.join("faro_rt.h").exists(),
+        "faro_rt.h should not be written in freestanding mode"
+    );
+
+    let bad_bin = faro_bin()
+        .args([
+            "build",
+            "--freestanding",
+            "--emit=bin",
+            ex_06.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_bin.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_bin.stderr).contains("--freestanding"));
+
+    let bad_lib = faro_bin()
+        .args([
+            "build",
+            "--freestanding",
+            "--emit=lib",
+            ex_06.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_lib.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_lib.stderr).contains("--freestanding"));
+
+    let bad_wasm = faro_bin()
+        .args([
+            "build",
+            "--freestanding",
+            "--emit=wasm",
+            ex_06.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_wasm.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_wasm.stderr).contains("--freestanding"));
+
+    let bad_header = faro_bin()
+        .args([
+            "build",
+            "--freestanding",
+            "--emit=c",
+            "--header",
+            c_dir.join("uart.h").to_str().unwrap(),
+            "--out",
+            uart_c.to_str().unwrap(),
+            ex_06.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_header.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_header.stderr).contains("--header"));
+}
+
+#[test]
+fn build_hosted_emit_obj_produces_object_file() {
+    let tmp = McpTempDir::new("build_hosted_obj");
+    let src = tmp.write(
+        "hosted.faro",
+        "pub fn double(x: u64) -> u64 { return x * 2 }\n",
+    );
+    let obj_path = tmp.path.join("hosted.o");
+    let out = faro_bin()
+        .args([
+            "build",
+            "--emit=obj",
+            "--out",
+            obj_path.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(obj_path.is_file(), "missing {}", obj_path.display());
+    assert!(fs::metadata(&obj_path).unwrap().len() > 0);
+}

@@ -1,7 +1,8 @@
 use faro_audit::audit_workspace;
 use faro_c11::{
-    compile_c11_exe, compile_c11_static_lib, compile_c11_wasm, emit_c11, emit_c_abi_library,
-    test_matches_filter, write_runtime_files, CAbiOptions, CcConfig, CodegenOptions,
+    compile_c11_exe, compile_c11_freestanding_obj, compile_c11_obj, compile_c11_static_lib,
+    compile_c11_wasm, emit_c11, emit_c_abi_library, test_matches_filter,
+    write_freestanding_runtime_header, write_runtime_files, CAbiOptions, CcConfig, CodegenOptions,
 };
 use faro_check::{check_workspace, check_workspace_detailed, CheckedWorkspace, SourceFile};
 use faro_diag::{escape_json_str, write_diagnostic, CheckReport, Diagnostic, Span};
@@ -24,7 +25,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--emit=bin|lib|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--backend=mir|c11] [--verify] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro check [--json] [--syntax-only | --types-only] <file_or_dir>...\n  faro audit [--verify] [--json] [--show-private] <file_or_dir>...\n  faro run [--contracts=all|pub|none] <file_or_dir>...\n  faro build [--freestanding] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] <file_or_dir>...\n  faro test [--backend=mir|c11] [--verify] [--json] [--filter <substr>] [--contracts=all|pub|none] <file_or_dir>...\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -131,6 +132,7 @@ fn parse_unique_str_option(
 enum EmitKind {
     Bin,
     Lib,
+    Obj,
     C,
     Wasm,
 }
@@ -140,6 +142,7 @@ impl EmitKind {
         match raw {
             "bin" => Some(Self::Bin),
             "lib" => Some(Self::Lib),
+            "obj" => Some(Self::Obj),
             "c" => Some(Self::C),
             "wasm" => Some(Self::Wasm),
             _ => None,
@@ -529,6 +532,7 @@ fn run_run(args: &[String]) -> ExitCode {
 }
 
 fn cmd_build(args: &[String]) -> ExitCode {
+    let mut freestanding = false;
     let mut emit_kind: Option<EmitKind> = None;
     let mut contract_mode: Option<ContractMode> = None;
     let mut opt_level: Option<u8> = None;
@@ -540,6 +544,11 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--freestanding" {
+            freestanding = true;
+            i += 1;
+            continue;
+        }
         if let Some(val) = match parse_value_option(args, &mut i, "--emit", "build") {
             Ok(v) => v,
             Err(code) => return code,
@@ -551,7 +560,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             }
             let Some(kind) = EmitKind::parse(val) else {
                 eprintln!(
-                    "Invalid `--emit` target `{val}` for `faro build` (expected bin, lib, c, or wasm)."
+                    "Invalid `--emit` target `{val}` for `faro build` (expected bin, lib, obj, c, or wasm)."
                 );
                 print_usage_stderr();
                 return ExitCode::from(2);
@@ -621,7 +630,33 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let emit_kind = emit_kind.unwrap_or(EmitKind::Bin);
+    let emit_kind = emit_kind.unwrap_or(if freestanding {
+        EmitKind::Obj
+    } else {
+        EmitKind::Bin
+    });
+    if freestanding {
+        match emit_kind {
+            EmitKind::Bin => {
+                eprintln!(
+                    "--freestanding cannot be combined with --emit=bin (use --emit=obj or --emit=c)."
+                );
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            EmitKind::Lib | EmitKind::Wasm => {
+                eprintln!("--freestanding currently supports --emit=obj and --emit=c.");
+                print_usage_stderr();
+                return ExitCode::from(2);
+            }
+            EmitKind::Obj | EmitKind::C => {}
+        }
+        if header_opt.is_some() {
+            eprintln!("--header is not supported with --freestanding.");
+            print_usage_stderr();
+            return ExitCode::from(2);
+        }
+    }
     let contract_mode = contract_mode.unwrap_or(ContractMode::PubOnly);
     let opt_level = opt_level.unwrap_or(0);
     let prefix = match prefix_opt {
@@ -770,6 +805,54 @@ fn cmd_build(args: &[String]) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        EmitKind::Obj => {
+            let output = match emit_c11(
+                &mir,
+                &CodegenOptions {
+                    emit_main: false,
+                    emit_tests: false,
+                    check_leaks: false,
+                    contract_mode,
+                    test_filter: None,
+                    freestanding,
+                },
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp = match BuildTempDir::new("faro_build_obj") {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp_c = tmp.path.join(format!("{prefix}.c"));
+            if let Err(err) = fs::write(&tmp_c, &output.c_source) {
+                eprintln!(
+                    "error: failed to write temporary C source {}: {err}",
+                    tmp_c.display()
+                );
+                return ExitCode::from(1);
+            }
+            let out_path = out_opt
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("{prefix}.o")));
+            let compile_res = if freestanding {
+                compile_c11_freestanding_obj(&tmp_c, &out_path, &cc_cfg)
+            } else {
+                compile_c11_obj(&tmp_c, &out_path, &cc_cfg)
+            };
+            if let Err(err) = compile_res {
+                eprintln!("error: {err}");
+                return ExitCode::from(1);
+            }
+            println!("OK: built {}", out_path.display());
+            ExitCode::SUCCESS
+        }
         EmitKind::C => {
             let out_path = out_opt
                 .map(PathBuf::from)
@@ -812,12 +895,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 let output = match emit_c11(
                     &mir,
                     &CodegenOptions {
-                        emit_main: mir.entry_main.is_some(),
+                        emit_main: !freestanding && mir.entry_main.is_some(),
                         emit_tests: false,
                         check_leaks: false,
                         contract_mode,
                         test_filter: None,
-                        freestanding: false,
+                        freestanding,
                     },
                 ) {
                     Ok(out) => out,
@@ -830,7 +913,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     eprintln!("error: {err}");
                     return ExitCode::from(1);
                 }
-                if let Err(err) = write_runtime_files(rt_dir) {
+                if freestanding {
+                    if let Err(err) = write_freestanding_runtime_header(rt_dir) {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(1);
+                    }
+                } else if let Err(err) = write_runtime_files(rt_dir) {
                     eprintln!("error: {err}");
                     return ExitCode::from(1);
                 }

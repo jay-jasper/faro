@@ -197,6 +197,26 @@ pub fn compile_c11_exe(
     run_tool(&mut cmd, &format!("C11 compiler '{}'", config.compiler))
 }
 
+/// Compiles `c_source` in hosted ISO C11 mode into an object file `output_obj`.
+pub fn compile_c11_obj(
+    c_source: &Path,
+    output_obj: &Path,
+    config: &CcConfig,
+) -> Result<(), String> {
+    ensure_parent_dir(output_obj)?;
+    let (_rt_guard, rt_dir, _rt_c) = resolve_runtime_dir_for_source(c_source)?;
+
+    let mut cmd = Command::new(&config.compiler);
+    cmd.args(&config.flags)
+        .arg("-c")
+        .arg("-I")
+        .arg(&rt_dir)
+        .arg(c_source)
+        .arg("-o")
+        .arg(output_obj);
+    run_tool(&mut cmd, &format!("C11 compiler '{}'", config.compiler))
+}
+
 /// Compiles `c_source` in freestanding ISO C11 mode into an object file `output_obj`.
 pub fn compile_c11_freestanding_obj(
     c_source: &Path,
