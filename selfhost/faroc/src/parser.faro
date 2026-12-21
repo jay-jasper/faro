@@ -156,6 +156,7 @@ fn p_starts_expr(k: TokKind) -> bool {
         TokKind.LParen => return true,
         TokKind.Bang => return true,
         TokKind.Minus => return true,
+        TokKind.LBracket => return true,
         _ => return false,
     }
 }
@@ -595,6 +596,19 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
         let inner = p_parse_expr(inout p, inout prog, true)
         let _ = p_expect(inout p, TokKind.RParen, "')'")
         return inner
+    }
+    if k == TokKind.LBracket {
+        let _ = p_bump(inout p)
+        let mut elems: Vec<i64> = Vec.new()
+        while !p.has_error && !p_at(p, TokKind.RBracket) && !p_at(p, TokKind.Eof) {
+            elems.push(p_parse_expr(inout p, inout prog, true))
+            if !p_eat(inout p, TokKind.Comma) {
+                break
+            }
+        }
+        let _ = p_expect(inout p, TokKind.RBracket, "']'")
+        let erange = p_append_expr_ids(inout prog, elems)
+        return p_make_expr_call(inout prog, ExprKind.ExprArray, -1, "".to_string(), erange)
     }
     p_fail(inout p, tok, "expected expression")
     return -1

@@ -112,6 +112,7 @@ pub enum ExprKind {
     ExprStructLit,
     ExprEnumLit,
     ExprInoutArg,
+    ExprArray,
 }
 
 pub struct ExprNode {
