@@ -17,6 +17,7 @@ pub fn eval_builtin(
         "" => eval_global_builtin(interp, method, args, span),
         "str" => eval_str_builtin(method, args, span),
         "String" => eval_string_builtin(interp, method, args, span),
+        "StringBuilder" => eval_string_builder_builtin(interp, method, args, inout_places, span),
         "Slice" | "MutSlice" => {
             eval_slice_builtin(interp, target, method, args, inout_places, span)
         }
@@ -513,6 +514,97 @@ fn format_template(template: &str, args: &[Value]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn eval_string_builder_builtin(
+    interp: &mut Interpreter,
+    method: &str,
+    args: Vec<Value>,
+    inout_places: Vec<Option<PlaceRef>>,
+    span: &Span,
+) -> Result<EvalOutcome, Trap> {
+    match method {
+        "new" => Ok(EvalOutcome::Return(Value::StringBuilder(Vec::new()))),
+        "push_str" => {
+            let pref = expect_inout_place(&inout_places, 0, "StringBuilder.push_str", span)?;
+            let s = expect_str(args.get(1), span)?;
+            interp.mutate_place_ref(pref, |v| match v {
+                Value::StringBuilder(buf) => {
+                    buf.extend_from_slice(s.as_bytes());
+                    Ok(())
+                }
+                other => Err(Trap::with_span(
+                    TrapKind::Custom,
+                    format!("StringBuilder.push_str expected StringBuilder, got `{other}`"),
+                    span.clone(),
+                )),
+            })?;
+            Ok(EvalOutcome::Return(Value::Unit))
+        }
+        "push_byte" => {
+            let pref = expect_inout_place(&inout_places, 0, "StringBuilder.push_byte", span)?;
+            let b = match args.get(1) {
+                Some(Value::U8(b)) => *b,
+                other => {
+                    return Err(Trap::with_span(
+                        TrapKind::Custom,
+                        format!("StringBuilder.push_byte expected u8, got {other:?}"),
+                        span.clone(),
+                    ))
+                }
+            };
+            interp.mutate_place_ref(pref, |v| match v {
+                Value::StringBuilder(buf) => {
+                    buf.push(b);
+                    Ok(())
+                }
+                other => Err(Trap::with_span(
+                    TrapKind::Custom,
+                    format!("StringBuilder.push_byte expected StringBuilder, got `{other}`"),
+                    span.clone(),
+                )),
+            })?;
+            Ok(EvalOutcome::Return(Value::Unit))
+        }
+        "len" => match args.first() {
+            Some(Value::StringBuilder(buf)) => Ok(EvalOutcome::Return(Value::Usize(buf.len()))),
+            other => Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("StringBuilder.len expected StringBuilder, got {other:?}"),
+                span.clone(),
+            )),
+        },
+        "is_empty" => match args.first() {
+            Some(Value::StringBuilder(buf)) => Ok(EvalOutcome::Return(Value::Bool(buf.is_empty()))),
+            other => Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("StringBuilder.is_empty expected StringBuilder, got {other:?}"),
+                span.clone(),
+            )),
+        },
+        "finish" => match args.into_iter().next() {
+            Some(Value::StringBuilder(buf)) => {
+                let s = String::from_utf8(buf).map_err(|e| {
+                    Trap::with_span(
+                        TrapKind::Custom,
+                        format!("StringBuilder.finish invalid UTF-8: {e}"),
+                        span.clone(),
+                    )
+                })?;
+                Ok(EvalOutcome::Return(Value::Str(s)))
+            }
+            other => Err(Trap::with_span(
+                TrapKind::Custom,
+                format!("StringBuilder.finish expected StringBuilder, got {other:?}"),
+                span.clone(),
+            )),
+        },
+        _ => Err(Trap::with_span(
+            TrapKind::Custom,
+            format!("unknown StringBuilder method `{method}`"),
+            span.clone(),
+        )),
+    }
 }
 
 fn eval_slice_builtin(
@@ -1286,6 +1378,7 @@ pub(crate) fn value_type_name(v: &Value) -> String {
         Value::F32(_) => "f32".into(),
         Value::F64(_) => "f64".into(),
         Value::Str(_) => "String".into(),
+        Value::StringBuilder(_) => "StringBuilder".into(),
         Value::Struct { type_name, .. } => type_name.clone(),
         Value::Enum { enum_name, .. } => enum_name.clone(),
         _ => String::new(),
@@ -1679,7 +1772,7 @@ fn expect_bool(v: Option<&Value>, span: &Span) -> Result<bool, Trap> {
     }
 }
 
-fn expect_str(v: Option<&Value>, span: &Span) -> Result<String, Trap> {
+pub(crate) fn expect_str(v: Option<&Value>, span: &Span) -> Result<String, Trap> {
     match v {
         Some(Value::Str(s)) => Ok(s.clone()),
         other => Err(Trap::with_span(

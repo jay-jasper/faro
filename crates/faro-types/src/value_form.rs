@@ -146,7 +146,7 @@ fn classify_rec(ty: &Ty, symbols: &SymbolTable, visiting: &mut HashSet<String>) 
                         structural_eq: inner.is_none_or(|p| p.structural_eq),
                     };
                 }
-                "Vec" | "Map" | "Store" => {
+                "Vec" | "Map" | "Store" | "StringBuilder" => {
                     let mut acc = TypeProperties {
                         form: ValueForm::Owned,
                         sendable: true,
@@ -393,8 +393,8 @@ fn ty_reaches_struct(
                 "Option" => args
                     .iter()
                     .any(|a| ty_reaches_struct(start, a, symbols, seen)),
-                "Vec" | "Map" | "Store" | "Shared" | "Handle" | "Signal" | "Ptr" | "MutPtr"
-                | "Slice" | "MutSlice" | "Ref" | "MutRef" => false,
+                "Vec" | "Map" | "Store" | "StringBuilder" | "Shared" | "Handle" | "Signal"
+                | "Ptr" | "MutPtr" | "Slice" | "MutSlice" | "Ref" | "MutRef" => false,
                 _ => {
                     seen.insert(name.clone()) && check_recursive_struct(start, name, symbols, seen)
                 }

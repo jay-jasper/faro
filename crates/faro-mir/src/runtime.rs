@@ -430,8 +430,8 @@ pub fn type_name_size_and_align(program: &MirProgram, type_name: &str) -> (usize
         "u64" | "i64" | "f64" => (8, 8),
         "usize" | "isize" => (ptr, ptr),
         "str" | "Slice" | "MutSlice" | "StaticSlice" => (2 * ptr, ptr),
-        "String" | "Vec" | "Map" | "Shared" | "Store" | "Handle" | "Signal" | "View" | "Ref"
-        | "MutRef" | "Ptr" | "MutPtr" | "Mmio" => (ptr, ptr),
+        "String" | "StringBuilder" | "Vec" | "Map" | "Shared" | "Store" | "Handle" | "Signal"
+        | "View" | "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio" => (ptr, ptr),
         other => {
             let mut visiting = HashSet::new();
             struct_or_enum_size_and_align(program, other, &mut visiting)
@@ -508,8 +508,8 @@ pub fn ty_size_and_align(
                 ty_size_and_align(program, &args[0], visiting)
             }
             "Slice" | "MutSlice" | "StaticSlice" => (2 * ptr, ptr),
-            "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio" | "Shared" | "Vec" | "Map" | "Store"
-            | "Handle" | "Signal" | "View" => (ptr, ptr),
+            "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio" | "Shared" | "Vec" | "StringBuilder"
+            | "Map" | "Store" | "Handle" | "Signal" | "View" => (ptr, ptr),
             "Option" if args.len() == 1 => {
                 let (ps, pa) = ty_size_and_align(program, &args[0], visiting);
                 let align = pa.max(1);

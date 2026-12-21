@@ -1212,6 +1212,10 @@ impl Interpreter {
             ("Clock", "now") => Ok(EvalOutcome::Return(Value::U64(self.runtime.clock))),
             ("Hardware", _) => self.eval_hardware_cap_op(op_name, args, dst_ty, span),
             ("Ui", _) => self.eval_ui_cap_op(op_name, args, dst_ty, span),
+            ("Fs", _) => self.eval_fs_cap_op(op_name, args, span),
+            ("Env", _) => self.eval_env_cap_op(op_name, args, span),
+            ("Process", _) => self.eval_process_cap_op(op_name, args, span),
+            ("Io", _) => self.eval_io_cap_op(op_name, args, span),
             _ => Err(Trap::with_span(
                 TrapKind::UnboundCapability,
                 format!("unbound capability `{cap_name}.{op_name}`"),
@@ -1362,6 +1366,155 @@ impl Interpreter {
             _ => Err(Trap::with_span(
                 TrapKind::UnboundCapability,
                 format!("unbound capability `Ui.{op_name}`"),
+                span.clone(),
+            )),
+        }
+    }
+
+    /// Evaluates default `Fs` capability operations (`read_to_string`, `write`, `exists`, `is_dir`).
+    pub(crate) fn eval_fs_cap_op(
+        &mut self,
+        op_name: &str,
+        args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        let path = builtins::expect_str(args.first(), span)?;
+        match op_name {
+            "read_to_string" => match std::fs::read_to_string(&path) {
+                Ok(content) => Ok(EvalOutcome::Return(Value::Str(content))),
+                Err(err) => Ok(EvalOutcome::Fail(io_err_to_value(&err))),
+            },
+            "write" => {
+                let content = builtins::expect_str(args.get(1), span)?;
+                match std::fs::write(&path, content.as_bytes()) {
+                    Ok(()) => Ok(EvalOutcome::Return(Value::Unit)),
+                    Err(err) => Ok(EvalOutcome::Fail(io_err_to_value(&err))),
+                }
+            }
+            "exists" => Ok(EvalOutcome::Return(Value::Bool(
+                std::path::Path::new(&path).exists(),
+            ))),
+            "is_dir" => Ok(EvalOutcome::Return(Value::Bool(
+                std::path::Path::new(&path).is_dir(),
+            ))),
+            _ => Err(Trap::with_span(
+                TrapKind::UnboundCapability,
+                format!("unbound capability `Fs.{op_name}`"),
+                span.clone(),
+            )),
+        }
+    }
+
+    /// Evaluates default `Env` capability operations (`args`, `var`).
+    pub(crate) fn eval_env_cap_op(
+        &mut self,
+        op_name: &str,
+        args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        match op_name {
+            "args" => {
+                let items = std::env::args().map(Value::Str).collect();
+                Ok(EvalOutcome::Return(Value::Vec(items)))
+            }
+            "var" => {
+                let key = builtins::expect_str(args.first(), span)?;
+                let val = std::env::var(&key).ok().map(|s| Box::new(Value::Str(s)));
+                Ok(EvalOutcome::Return(Value::Option(val)))
+            }
+            _ => Err(Trap::with_span(
+                TrapKind::UnboundCapability,
+                format!("unbound capability `Env.{op_name}`"),
+                span.clone(),
+            )),
+        }
+    }
+
+    /// Evaluates default `Process` capability operation (`exec`).
+    pub(crate) fn eval_process_cap_op(
+        &mut self,
+        op_name: &str,
+        args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        match op_name {
+            "exec" => {
+                let program = builtins::expect_str(args.first(), span)?;
+                let slice_val = args.get(1).ok_or_else(|| {
+                    Trap::with_span(TrapKind::Custom, "Process.exec missing args", span.clone())
+                })?;
+                let arg_vals = self.materialize_slice(slice_val)?;
+                let mut cmd_args = Vec::with_capacity(arg_vals.len());
+                for v in &arg_vals {
+                    cmd_args.push(builtins::expect_str(Some(v), span)?);
+                }
+                match std::process::Command::new(&program)
+                    .args(&cmd_args)
+                    .output()
+                {
+                    Ok(output) => {
+                        let code = output.status.code().unwrap_or(-1);
+                        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                        let mut fields = BTreeMap::new();
+                        fields.insert("code".to_string(), Value::I32(code));
+                        fields.insert("stdout".to_string(), Value::Str(stdout));
+                        fields.insert("stderr".to_string(), Value::Str(stderr));
+                        Ok(EvalOutcome::Return(Value::Struct {
+                            type_name: "ProcessOutput".to_string(),
+                            fields,
+                        }))
+                    }
+                    Err(err) => Ok(EvalOutcome::Fail(io_err_to_value(&err))),
+                }
+            }
+            _ => Err(Trap::with_span(
+                TrapKind::UnboundCapability,
+                format!("unbound capability `Process.{op_name}`"),
+                span.clone(),
+            )),
+        }
+    }
+
+    /// Evaluates default `Io` capability operations (`print`, `eprint`, `exit`).
+    pub(crate) fn eval_io_cap_op(
+        &mut self,
+        op_name: &str,
+        args: Vec<Value>,
+        span: &Span,
+    ) -> Result<EvalOutcome, Trap> {
+        match op_name {
+            "print" => {
+                let s = builtins::expect_str(args.first(), span)?;
+                print!("{s}");
+                Ok(EvalOutcome::Return(Value::Unit))
+            }
+            "eprint" => {
+                let s = builtins::expect_str(args.first(), span)?;
+                eprint!("{s}");
+                Ok(EvalOutcome::Return(Value::Unit))
+            }
+            "exit" => {
+                let code = match args.first() {
+                    Some(Value::I32(c)) => *c,
+                    Some(v) => value_to_i128(v, Some(span))? as i32,
+                    None => {
+                        return Err(Trap::with_span(
+                            TrapKind::Custom,
+                            "Io.exit missing code",
+                            span.clone(),
+                        ))
+                    }
+                };
+                Err(Trap::with_span(
+                    TrapKind::Custom,
+                    format!("Io.exit({code})"),
+                    span.clone(),
+                ))
+            }
+            _ => Err(Trap::with_span(
+                TrapKind::UnboundCapability,
+                format!("unbound capability `Io.{op_name}`"),
                 span.clone(),
             )),
         }
@@ -2481,6 +2634,21 @@ fn extract_fail_outcome(outcome: &EvalOutcome) -> Option<Value> {
     }
 }
 
+fn io_err_to_value(err: &std::io::Error) -> Value {
+    let variant = match err.kind() {
+        std::io::ErrorKind::NotFound => "NotFound",
+        std::io::ErrorKind::PermissionDenied => "PermissionDenied",
+        std::io::ErrorKind::AlreadyExists => "AlreadyExists",
+        std::io::ErrorKind::InvalidInput => "InvalidInput",
+        _ => "Other",
+    };
+    Value::Enum {
+        enum_name: "IoErr".to_string(),
+        variant: variant.to_string(),
+        fields: Vec::new(),
+    }
+}
+
 fn wrap_clause_trap(mut trap: Trap, target_kind: TrapKind) -> Trap {
     if matches!(
         trap.kind,
@@ -2533,6 +2701,7 @@ fn value_type_head_name(v: &Value) -> String {
         Value::Option(_) => "Option".into(),
         Value::Result(_) => "Result".into(),
         Value::Vec(_) => "Vec".into(),
+        Value::StringBuilder(_) => "StringBuilder".into(),
         Value::Map(_) => "Map".into(),
         Value::Slice { is_mut, .. } => {
             if *is_mut {

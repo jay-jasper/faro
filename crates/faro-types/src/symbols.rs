@@ -483,7 +483,11 @@ impl SymbolTable {
                     if !is_prelude(module_id) {
                         check_reserved_shadow(&s.name, &s.span, false, diags);
                         check_generics_reserved(&s.generics, diags);
-                        if self.structs.contains_key(&s.name) {
+                        if self
+                            .structs
+                            .get(&s.name)
+                            .is_some_and(|prev| !is_prelude(&prev.module_id))
+                        {
                             diags.push(Diagnostic::error(
                                 "E_DUPLICATE_DEF",
                                 s.span.clone(),
@@ -510,7 +514,11 @@ impl SymbolTable {
                     if !is_prelude(module_id) {
                         check_reserved_shadow(&e.name, &e.span, false, diags);
                         check_generics_reserved(&e.generics, diags);
-                        if self.enums.contains_key(&e.name) {
+                        if self
+                            .enums
+                            .get(&e.name)
+                            .is_some_and(|prev| !is_prelude(&prev.module_id))
+                        {
                             diags.push(Diagnostic::error(
                                 "E_DUPLICATE_DEF",
                                 e.span.clone(),

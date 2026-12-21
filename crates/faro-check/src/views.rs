@@ -536,6 +536,7 @@ impl<'a> ViewChecker<'a> {
                         | "Vec"
                         | "Map"
                         | "Store"
+                        | "StringBuilder"
                         | "Shared"
                         | "Handle"
                         | "Ptr"

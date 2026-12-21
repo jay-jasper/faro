@@ -1626,3 +1626,162 @@ pub fn add_pair(a: u64, b: u64) -> u64 uses [Async] {
         EvalOutcome::Return(Value::U64(44))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Hosted OS Capabilities & StringBuilder
+// ---------------------------------------------------------------------------
+
+#[test]
+fn string_builder_lifecycle_and_operations() {
+    let src = r#"
+pub fn build_greeting(name: str) -> (bool, usize, bool, String) uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let empty_before = sb.is_empty()
+    sb.push_str("hello, ")
+    sb.push_str(name)
+    sb.push_byte(33)
+    let len_after = sb.len()
+    let empty_after = sb.is_empty()
+    let result = sb.finish()
+    return (empty_before, len_after, empty_after, result)
+}
+"#;
+    let prog = compile_single("string_builder.faro", src);
+    let mut interp = Interpreter::new(prog, RuntimeConfig::default());
+    assert_eq!(
+        interp
+            .call_fn_by_name("build_greeting", vec![Value::Str("faro".into())])
+            .unwrap(),
+        EvalOutcome::Return(Value::Tuple(vec![
+            Value::Bool(true),
+            Value::Usize(12),
+            Value::Bool(false),
+            Value::Str("hello, faro!".into()),
+        ]))
+    );
+}
+
+#[test]
+fn hosted_main_os_capabilities_fs_env_process_and_io() {
+    let tmp_dir = std::env::temp_dir().join(format!("faro_mir_os_caps_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let file_path = tmp_dir.join("sample.txt");
+    let missing_path = tmp_dir.join("does_not_exist.txt");
+    let file_path_str = file_path.to_str().unwrap().replace('\\', "\\\\");
+    let tmp_dir_str = tmp_dir.to_str().unwrap().replace('\\', "\\\\");
+    let missing_path_str = missing_path.to_str().unwrap().replace('\\', "\\\\");
+
+    let src = format!(
+        r#"
+pub fn main() -> i32 uses [Alloc, Fs, Env, Process, Io] {{
+    let mut sb = StringBuilder.new()
+    sb.push_str("hello")
+    sb.push_byte(32)
+    sb.push_str("world")
+    let content = sb.finish()
+
+    match Fs.write("{file_path_str}", content.as_str()) {{
+        Ok(_) => {{}}
+        Err(_) => {{ return 10 }}
+    }}
+
+    if !Fs.exists("{file_path_str}") || Fs.is_dir("{file_path_str}") {{
+        return 11
+    }}
+    if !Fs.is_dir("{tmp_dir_str}") {{
+        return 12
+    }}
+
+    let read_back = match Fs.read_to_string("{file_path_str}") {{
+        Ok(s) => s,
+        Err(_) => {{ return 13 }}
+    }}
+    if read_back != "hello world" {{
+        return 14
+    }}
+
+    let missing_ok = match Fs.read_to_string("{missing_path_str}") {{
+        Ok(_) => false,
+        Err(e) => match e {{
+            IoErr.NotFound => true,
+            _ => false,
+        }},
+    }}
+    if !missing_ok {{
+        return 15
+    }}
+
+    let argv = Env.args()
+    if argv.is_empty() {{
+        return 16
+    }}
+    match Env.var("PATH") {{
+        Some(v) => {{
+            if v.is_empty() {{
+                return 17
+            }}
+        }}
+        None => {{ return 18 }}
+    }}
+
+    let out = match Process.exec("/bin/echo", ["faro-mir-ok"]) {{
+        Ok(o) => o,
+        Err(_) => {{ return 19 }}
+    }}
+    if out.code != 0 || out.stdout.as_str().trim() != "faro-mir-ok" {{
+        return 20
+    }}
+
+    Io.print("")
+    Io.eprint("")
+    return 0
+}}
+"#
+    );
+
+    let prog = compile_single("os_caps_main.faro", &src);
+    let mut interp = Interpreter::new(prog, RuntimeConfig::default());
+    let res = interp.run_main().unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert_eq!(res, EvalOutcome::Return(Value::I32(0)));
+}
+
+#[test]
+fn os_capabilities_support_with_fake_override_and_io_exit_trap() {
+    let src = r#"
+pub struct FakeFs {
+    pub content: String,
+}
+
+impl Fs for FakeFs {
+    fn read_to_string(self, _path: str) -> String ! IoErr uses [Alloc] {
+        return self.content
+    }
+    fn write(self, _path: str, _content: str) -> () ! IoErr {}
+    fn exists(self, _path: str) -> bool { return true }
+    fn is_dir(self, _path: str) -> bool { return false }
+}
+
+pub fn read_via_fake() -> String ! IoErr uses [Alloc] {
+    let fake = FakeFs(content: String.concat(["mock", "-data"]))
+    with { Fs: fake } {
+        return Fs.read_to_string("/nonexistent/path")?
+    }
+}
+
+pub fn main() -> Never uses [Io] {
+    Io.exit(42)
+}
+"#;
+    let prog = compile_single("fake_fs_and_exit.faro", src);
+    let mut interp = Interpreter::new(prog, RuntimeConfig::default());
+    assert_eq!(
+        interp.call_fn_by_name("read_via_fake", vec![]).unwrap(),
+        EvalOutcome::Return(Value::Str("mock-data".into()))
+    );
+    let exit_err = interp.run_main().unwrap_err();
+    assert!(
+        exit_err.message.contains("Io.exit(42)"),
+        "unexpected trap: {exit_err}"
+    );
+}

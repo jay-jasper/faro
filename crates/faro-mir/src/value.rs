@@ -93,6 +93,7 @@ pub enum Value {
     Option(Option<Box<Value>>),
     Result(Result<Box<Value>, Box<Value>>),
     Vec(Vec<Value>),
+    StringBuilder(Vec<u8>),
     Map(Vec<(Value, Value)>),
     Slice {
         elems: Vec<Value>,
@@ -334,6 +335,7 @@ impl Value {
             (Value::Usize(a), Value::Usize(b)) => Some(a == b),
             (Value::F32(_), Value::F32(_)) | (Value::F64(_), Value::F64(_)) => None,
             (Value::Str(a), Value::Str(b)) => Some(a == b),
+            (Value::StringBuilder(a), Value::StringBuilder(b)) => Some(a == b),
             (Value::Tuple(a), Value::Tuple(b))
             | (Value::Array(a), Value::Array(b))
             | (Value::Vec(a), Value::Vec(b)) => eq_slice(a, b),
@@ -594,6 +596,7 @@ impl fmt::Display for Value {
             Value::Result(Ok(v)) => write!(f, "Ok({v})"),
             Value::Result(Err(e)) => write!(f, "Err({e})"),
             Value::Vec(elems) => write!(f, "Vec[{}]", join_values(elems)),
+            Value::StringBuilder(buf) => write!(f, "StringBuilder(len={})", buf.len()),
             Value::Map(entries) => {
                 let es: Vec<String> = entries.iter().map(|(k, v)| format!("{k}: {v}")).collect();
                 write!(f, "Map{{{}}}", es.join(", "))

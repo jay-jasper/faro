@@ -7,7 +7,7 @@ use faro_types::TypeCheckOutput;
 use std::collections::{BTreeSet, HashMap};
 
 const HOSTED_MAIN_ROOT_CAPS: &[&str] = &[
-    "Alloc", "Async", "Clock", "Fs", "Net", "Ui", "Global", "RawMem", "Ffi",
+    "Alloc", "Async", "Clock", "Fs", "Env", "Process", "Io", "Net", "Ui", "Global", "RawMem", "Ffi",
 ];
 const TEST_ROOT_CAPS: &[&str] = &["Alloc", "Async", "Global", "Hardware", "Ui"];
 const BARE_METAL_ROOT_CAPS: &[&str] = &["Hardware", "Global", "RawMem", "Ffi"];
