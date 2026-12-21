@@ -13,4 +13,5 @@ members = [
     "crates/faro-pkg",
     "crates/faro-cli",
     "crates/faro-mcp",
+    "crates/faro-lsp",
 ]

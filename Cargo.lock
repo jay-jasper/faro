@@ -42,6 +42,7 @@ dependencies = [
  "faro-check",
  "faro-diag",
  "faro-fmt",
+ "faro-lsp",
  "faro-mcp",
  "faro-mir",
  "faro-pkg",
@@ -60,6 +61,17 @@ version = "0.1.0"
 dependencies = [
  "faro-check",
  "faro-diag",
+ "faro-syntax",
+]
+
+[[package]]
+name = "faro-lsp"
+version = "0.1.0"
+dependencies = [
+ "faro-check",
+ "faro-diag",
+ "faro-fmt",
+ "faro-mcp",
  "faro-syntax",
 ]
 

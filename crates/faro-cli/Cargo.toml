@@ -13,6 +13,7 @@ faro-c11 = { path = "../faro-c11" }
 faro-check = { path = "../faro-check" }
 faro-diag = { path = "../faro-diag" }
 faro-fmt = { path = "../faro-fmt" }
+faro-lsp = { path = "../faro-lsp" }
 faro-mcp = { path = "../faro-mcp" }
 faro-mir = { path = "../faro-mir" }
 faro-pkg = { path = "../faro-pkg" }

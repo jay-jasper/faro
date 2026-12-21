@@ -1,0 +1,200 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Faro",
+  "scopeName": "source.faro",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#attributes"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#chars"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#contracts"
+    },
+    {
+      "include": "#capabilities"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#functions"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.faro",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.faro",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            {
+              "include": "#comments"
+            }
+          ]
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.faro",
+          "match": "@[A-Za-z_][A-Za-z0-9_]*",
+          "captures": {
+            "0": {
+              "name": "storage.modifier.attribute.faro"
+            }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.faro",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.faro",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.faro",
+      "match": "'([^'\\\\]|\\\\.)'"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.faro",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.faro",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.faro",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.faro",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.faro",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "contracts": {
+      "patterns": [
+        {
+          "name": "keyword.other.contract.faro",
+          "match": "\\b(contract|require|ensure|onfail|invariant|decreases)\\b"
+        },
+        {
+          "name": "support.function.contract.faro",
+          "match": "\\b(old|forall|exists)\\b"
+        },
+        {
+          "name": "variable.language.contract.faro",
+          "match": "\\b(result|err)\\b"
+        }
+      ]
+    },
+    "capabilities": {
+      "patterns": [
+        {
+          "name": "keyword.other.capability.faro",
+          "match": "\\b(cap|uses|with)\\b"
+        },
+        {
+          "name": "entity.name.type.capability.faro",
+          "match": "\\b(Alloc|Async|Global|RawMem|Ffi|Clock|Fs|Env|Process|Io|Hardware|Ui)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.faro",
+          "match": "\\b(if|else|match|for|in|while|return|break|continue|fail|await)\\b"
+        },
+        {
+          "name": "keyword.declaration.faro",
+          "match": "\\b(mod|pub|use|fn|struct|enum|trait|impl|type|const|static|extern|let|comptime|unsafe)\\b"
+        },
+        {
+          "name": "storage.modifier.faro",
+          "match": "\\b(mut|inout|take|unique|view)\\b"
+        },
+        {
+          "name": "variable.language.self.faro",
+          "match": "\\bself\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.faro",
+          "match": "\\b(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|f32|f64|bool|char|str)\\b"
+        },
+        {
+          "name": "support.type.stdlib.faro",
+          "match": "\\b(Slice|Option|Vec|Map|String|StringBuilder|Shared|Handle|Signal|Store|Atomic|Volatile|Ptr|MutPtr|View|Ordering|AllocErr|IoErr|ProcessOutput)\\b"
+        },
+        {
+          "name": "entity.name.type.faro",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.faro",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "support.function.builtin.faro",
+          "match": "\\b(assert|size_of|align_of)\\b"
+        },
+        {
+          "name": "constant.language.variant.faro",
+          "match": "\\b(Some|None|Ok|Err)\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.faro",
+          "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*[(<])"
+        }
+      ]
+    }
+  }
+}

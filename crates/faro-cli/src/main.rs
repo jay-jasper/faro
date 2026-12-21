@@ -33,7 +33,7 @@ use std::time::Instant;
 
 const AI_PRIMER: &str = include_str!("../../../spec/ai-primer.md");
 
-const USAGE: &str = "Usage:\n  faro init [--bin | --lib | --freestanding] [--name <pkg>] [dir]\n  faro check [--json] [--syntax-only | --types-only] [file_or_dir...]\n  faro fmt [--check] [--stdout] [file_or_dir...]\n  faro audit [--verify] [--json] [--show-private] [file_or_dir...]\n  faro run [--contracts=all|pub|none] [file_or_dir...]\n  faro build [--freestanding] [--verify-elide] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] [file_or_dir...]\n  faro test [--backend=mir|c11] [--verify] [--tier3] [--json] [--filter <substr>] [--contracts=all|pub|none] [file_or_dir...]\n  faro mcp [--root <dir>]\n  faro spec --ai\n  faro --version\n  faro --help";
+const USAGE: &str = "Usage:\n  faro init [--bin | --lib | --freestanding] [--name <pkg>] [dir]\n  faro check [--json] [--syntax-only | --types-only] [file_or_dir...]\n  faro fmt [--check] [--stdout] [file_or_dir...]\n  faro audit [--verify] [--json] [--show-private] [file_or_dir...]\n  faro run [--contracts=all|pub|none] [file_or_dir...]\n  faro build [--freestanding] [--verify-elide] [--emit=bin|lib|obj|c|wasm] [--contracts=pub|all|none] [--opt=0|2] [--out <path>] [--header <path>] [--prefix <name>] [--cc <compiler>] [file_or_dir...]\n  faro test [--backend=mir|c11] [--verify] [--tier3] [--json] [--filter <substr>] [--contracts=all|pub|none] [file_or_dir...]\n  faro mcp [--root <dir>]\n  faro lsp\n  faro spec --ai\n  faro --version\n  faro --help";
 
 fn print_usage_stderr() {
     eprintln!("{USAGE}");
@@ -1847,6 +1847,31 @@ fn run_mcp(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_lsp(args: &[String]) -> ExitCode {
+    for arg in args {
+        if arg == "--stdio" {
+            continue;
+        }
+        if arg.starts_with('-') {
+            eprintln!("Unknown option for `faro lsp`: {arg}");
+        } else {
+            eprintln!("Unexpected positional argument for `faro lsp`: {arg}");
+        }
+        print_usage_stderr();
+        return ExitCode::from(2);
+    }
+
+    let stdin = io::stdin().lock();
+    let stdout = io::stdout().lock();
+    match faro_lsp::run_stdio(stdin, stdout) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: lsp server failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn cmd_fmt(args: &[String]) -> ExitCode {
     let mut check_only = false;
     let mut to_stdout = false;
@@ -2097,6 +2122,7 @@ fn main() -> ExitCode {
         "build" => cmd_build(&args[1..]),
         "test" => run_test(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
+        "lsp" => run_lsp(&args[1..]),
         "spec" => {
             if args.get(1).map(String::as_str) == Some("--ai") && args.len() == 2 {
                 print!("{AI_PRIMER}");

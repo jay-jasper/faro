@@ -1,0 +1,11 @@
+[package]
+name = "faro-lsp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+faro-check = { path = "../faro-check" }
+faro-diag = { path = "../faro-diag" }
+faro-fmt = { path = "../faro-fmt" }
+faro-mcp = { path = "../faro-mcp" }
+faro-syntax = { path = "../faro-syntax" }

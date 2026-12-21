@@ -3063,3 +3063,96 @@ fn multi_package_path_dependency_check_test_and_build() {
     assert_eq!(bad_check.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad_check.stderr).contains("error:"));
 }
+
+fn encode_lsp_message(body: &str) -> Vec<u8> {
+    format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
+}
+
+fn decode_lsp_stdout(bytes: &[u8]) -> Vec<Json> {
+    let mut frames = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rest = &bytes[pos..];
+        let header_end = rest
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("expected Content-Length header separator");
+        let headers = std::str::from_utf8(&rest[..header_end]).unwrap();
+        let len = headers
+            .split("\r\n")
+            .find_map(|line| line.strip_prefix("Content-Length:"))
+            .map(|v| v.trim().parse::<usize>().unwrap())
+            .expect("Content-Length header");
+        let body_start = pos + header_end + 4;
+        let body_end = body_start + len;
+        let body_str = std::str::from_utf8(&bytes[body_start..body_end]).unwrap();
+        frames.push(parse_json(body_str).expect("valid LSP JSON payload"));
+        pos = body_end;
+    }
+    frames
+}
+
+#[test]
+fn lsp_stdio_subprocess_handles_initialize_shutdown_exit_and_help() {
+    let help = faro_bin().arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("faro lsp"), "{help_stdout}");
+
+    let mut payload = Vec::new();
+    payload.extend(encode_lsp_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    ));
+    payload.extend(encode_lsp_message(
+        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+    ));
+    payload.extend(encode_lsp_message(
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    ));
+
+    let mut child = faro_bin()
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn faro lsp");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let output = std::thread::scope(|s| {
+        s.spawn(move || {
+            stdin.write_all(&payload).expect("write LSP payload");
+            stdin.flush().expect("flush LSP payload");
+            drop(stdin);
+        });
+        child.wait_with_output().expect("wait for faro lsp")
+    });
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+
+    let responses = decode_lsp_stdout(&output.stdout);
+    assert_eq!(responses.len(), 2, "responses: {responses:?}");
+    assert_eq!(responses[0].get("id").and_then(Json::as_i64), Some(1));
+    let init_res = responses[0].get("result").unwrap();
+    assert_eq!(
+        init_res
+            .get("serverInfo")
+            .and_then(|s| s.get("name"))
+            .and_then(Json::as_str),
+        Some("faro-lsp")
+    );
+    assert_eq!(
+        init_res
+            .get("capabilities")
+            .and_then(|c| c.get("textDocumentSync"))
+            .and_then(Json::as_i64),
+        Some(1)
+    );
+    assert_eq!(responses[1].get("id").and_then(Json::as_i64), Some(2));
+    assert_eq!(responses[1].get("result"), Some(&Json::Null));
+}
