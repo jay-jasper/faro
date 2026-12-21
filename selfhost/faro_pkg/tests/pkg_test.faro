@@ -1,0 +1,57 @@
+@test
+fn test_parse_valid_bin_and_lib_manifests() {
+    let bin_src = "[package]\nname = \"my_app\"\nversion = \"0.2.0\"\nkind = \"bin\"\ncontracts = \"pub\"\n"
+    let r1 = parse_manifest("bin.toml", bin_src)
+    assert(r1.ok)
+    assert(r1.diags.is_empty())
+    assert(r1.manifest.name.as_str().eq("my_app"))
+    assert(r1.manifest.version.as_str().eq("0.2.0"))
+    assert(r1.manifest.kind.as_str().eq("bin"))
+    assert(r1.manifest.contracts.as_str().eq("pub"))
+    assert(r1.manifest.deps.is_empty())
+
+    let lib_src = "[package]\nname = \"my_lib\"\nversion = \"1.0.0\"\nkind = \"lib\"\n"
+    let r2 = parse_manifest("lib.toml", lib_src)
+    assert(r2.ok)
+    assert(r2.manifest.name.as_str().eq("my_lib"))
+    assert(r2.manifest.kind.as_str().eq("lib"))
+
+    let default_kind_src = "[package]\nname = \"default_bin\"\nversion = \"0.1.0\"\n"
+    let r3 = parse_manifest("def.toml", default_kind_src)
+    assert(r3.ok)
+    assert(r3.manifest.kind.as_str().eq("bin"))
+}
+
+@test
+fn test_parse_manifest_comments_and_deps() {
+    let src = "# top comment\n[package] # pkg section\nname = \"app\"\nversion = \"0.1.0\" # semver\nkind = \"freestanding\"\n\n[dependencies]\n# dependency list\ndiag = { path = \"../faro_diag\" }\nsyntax = { path = \"../faro_syntax\" } # trailing\n"
+    let res = parse_manifest("deps.toml", src)
+    assert(res.ok)
+    assert(res.diags.is_empty())
+    assert(res.manifest.kind.as_str().eq("freestanding"))
+    assert(res.manifest.deps.len() == 2)
+    assert(res.manifest.deps[0].name.as_str().eq("diag"))
+    assert(res.manifest.deps[0].path.as_str().eq("../faro_diag"))
+    assert(res.manifest.deps[1].name.as_str().eq("syntax"))
+    assert(res.manifest.deps[1].path.as_str().eq("../faro_syntax"))
+}
+
+@test
+fn test_parse_manifest_missing_name_and_errors() {
+    let missing_name = "[package]\nversion = \"0.1.0\"\nkind = \"bin\"\n"
+    let r1 = parse_manifest("noname.toml", missing_name)
+    assert(!r1.ok)
+    assert(!r1.diags.is_empty())
+    assert(r1.diags[0].code.as_str().eq("E_PKG_MANIFEST"))
+
+    let bad_kind = "[package]\nname = \"bad\"\nversion = \"0.1.0\"\nkind = \"dylib\"\n"
+    let r2 = parse_manifest("badkind.toml", bad_kind)
+    assert(!r2.ok)
+    assert(!r2.diags.is_empty())
+    assert(r2.diags[0].code.as_str().eq("E_PKG_MANIFEST"))
+
+    let missing_pkg = "name = \"orphan\"\n"
+    let r3 = parse_manifest("orphan.toml", missing_pkg)
+    assert(!r3.ok)
+    assert(!r3.diags.is_empty())
+}

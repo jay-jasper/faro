@@ -1,0 +1,100 @@
+fn pkg_cli_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn pkg_cli_push_json_str(inout sb: StringBuilder, s: str) {
+    sb.push_byte(0x22)
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            sb.push_str("\\\"")
+        } else if b == 0x5C {
+            sb.push_str("\\\\")
+        } else if b == 0x0A {
+            sb.push_str("\\n")
+        } else if b == 0x0D {
+            sb.push_str("\\r")
+        } else if b == 0x09 {
+            sb.push_str("\\t")
+        } else if b < 0x20 {
+            sb.push_str("\\u00")
+            sb.push_byte(pkg_cli_hex_nibble(b / 16))
+            sb.push_byte(pkg_cli_hex_nibble(b % 16))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_byte(0x22)
+}
+
+fn pkg_cli_format_ok_json(res: ResolveResult) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":true,\"root\":")
+    pkg_cli_push_json_str(inout sb, res.root.as_str())
+    sb.push_str(",\"kind\":")
+    pkg_cli_push_json_str(inout sb, res.kind.as_str())
+    sb.push_str(",\"order\":[")
+    let mut i: usize = 0
+    while i < res.order.len() {
+        if i > 0 {
+            sb.push_str(",")
+        }
+        pkg_cli_push_json_str(inout sb, res.order[i].as_str())
+        i = i + 1
+    }
+    sb.push_str("]}")
+    return sb.finish()
+}
+
+fn pkg_cli_format_err_json(diags: Vec<Diag>) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":false,\"diags\":[")
+    let mut i: usize = 0
+    while i < diags.len() {
+        if i > 0 {
+            sb.push_str(",")
+        }
+        let d_json = format_diag_json(diags[i])
+        sb.push_str(d_json.as_str())
+        i = i + 1
+    }
+    sb.push_str("]}")
+    return sb.finish()
+}
+
+fn pkg_cli_print_usage() {
+    Io.eprint("Usage:\n")
+    Io.eprint("  faro_pkg_selfhost <path/to/faro.toml>\n")
+}
+
+pub fn main() uses [Alloc, Fs, Env, Io] {
+    let args = Env.args()
+    if args.len() != 2 {
+        pkg_cli_print_usage()
+        Io.exit(2)
+    }
+
+    let first = args.at(1).as_str()
+    if first.starts_with("-") {
+        pkg_cli_print_usage()
+        Io.exit(2)
+    }
+
+    let res = resolve_order(first)
+    if !res.ok {
+        let err_json = pkg_cli_format_err_json(res.diags)
+        Io.print(err_json.as_str())
+        Io.print("\n")
+        Io.exit(1)
+    }
+
+    let ok_json = pkg_cli_format_ok_json(res)
+    Io.print(ok_json.as_str())
+    Io.print("\n")
+}

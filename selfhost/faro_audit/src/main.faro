@@ -1,0 +1,188 @@
+fn aud_cli_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn aud_cli_push_json_str(inout sb: StringBuilder, s: str) {
+    sb.push_byte(0x22)
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            sb.push_str("\\\"")
+        } else if b == 0x5C {
+            sb.push_str("\\\\")
+        } else if b == 0x0A {
+            sb.push_str("\\n")
+        } else if b == 0x0D {
+            sb.push_str("\\r")
+        } else if b == 0x09 {
+            sb.push_str("\\t")
+        } else if b < 0x20 {
+            sb.push_str("\\u00")
+            sb.push_byte(aud_cli_hex_nibble(b / 16))
+            sb.push_byte(aud_cli_hex_nibble(b % 16))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_byte(0x22)
+}
+
+fn aud_cli_push_caps_array(inout sb: StringBuilder, caps: Vec<String>) {
+    sb.push_str("[")
+    let mut i: usize = 0
+    while i < caps.len() {
+        if i > 0 {
+            sb.push_str(",")
+        }
+        aud_cli_push_json_str(inout sb, caps[i].as_str())
+        i = i + 1
+    }
+    sb.push_str("]")
+}
+
+fn aud_cli_push_diags_array(inout sb: StringBuilder, diags: Vec<Diag>) {
+    sb.push_str("[")
+    let mut i: usize = 0
+    while i < diags.len() {
+        if i > 0 {
+            sb.push_str(",")
+        }
+        let d_json = format_diag_json(diags[i])
+        sb.push_str(d_json.as_str())
+        i = i + 1
+    }
+    sb.push_str("]")
+}
+
+fn aud_cli_format_ok_json(res: AuditResult) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":true,\"total_fns\":")
+    sb.push_str(res.total_fns.to_string().as_str())
+    sb.push_str(",\"pub_fns\":")
+    sb.push_str(res.pub_fns.to_string().as_str())
+    sb.push_str(",\"contracted_fns\":")
+    sb.push_str(res.contracted_fns.to_string().as_str())
+    sb.push_str(",\"caps\":")
+    aud_cli_push_caps_array(inout sb, res.caps_used)
+    sb.push_str("}")
+    return sb.finish()
+}
+
+fn aud_cli_format_err_json(diags: Vec<Diag>) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":false,\"diags\":")
+    aud_cli_push_diags_array(inout sb, diags)
+    sb.push_str("}")
+    return sb.finish()
+}
+
+fn aud_cli_format_batch_line(path: str, res: AuditResult) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"file\":")
+    aud_cli_push_json_str(inout sb, path)
+    if res.ok {
+        sb.push_str(",\"ok\":true,\"total_fns\":")
+        sb.push_str(res.total_fns.to_string().as_str())
+        sb.push_str(",\"pub_fns\":")
+        sb.push_str(res.pub_fns.to_string().as_str())
+        sb.push_str(",\"contracted_fns\":")
+        sb.push_str(res.contracted_fns.to_string().as_str())
+        sb.push_str(",\"caps\":")
+        aud_cli_push_caps_array(inout sb, res.caps_used)
+        sb.push_str("}")
+    } else {
+        sb.push_str(",\"ok\":false,\"diag_count\":")
+        sb.push_str(res.diags.len().to_string().as_str())
+        sb.push_str(",\"diags\":")
+        aud_cli_push_diags_array(inout sb, res.diags)
+        sb.push_str("}")
+    }
+    return sb.finish()
+}
+
+fn aud_cli_print_usage() {
+    Io.eprint("Usage:\n")
+    Io.eprint("  faro_audit_selfhost <file.faro>\n")
+    Io.eprint("  faro_audit_selfhost --batch <file1.faro> [file2.faro ...]\n")
+}
+
+pub fn main() uses [Alloc, Fs, Env, Io] {
+    let args = Env.args()
+    if args.len() < 2 {
+        aud_cli_print_usage()
+        Io.exit(2)
+    }
+
+    let first = args.at(1).as_str()
+    if first.eq("--batch") {
+        if args.len() < 3 {
+            aud_cli_print_usage()
+            Io.exit(2)
+        }
+        let mut any_failed = false
+        let mut idx: usize = 2
+        while idx < args.len() {
+            let path = args.at(idx).as_str()
+            match Fs.read_to_string(path) {
+                Ok(src) => {
+                    let res = audit_source(path, src.as_str())
+                    if !res.ok {
+                        any_failed = true
+                    }
+                    let line = aud_cli_format_batch_line(path, res)
+                    Io.print(line.as_str())
+                    Io.print("\n")
+                },
+                Err(_) => {
+                    any_failed = true
+                    let mut sb = StringBuilder.new()
+                    sb.push_str("{\"file\":")
+                    aud_cli_push_json_str(inout sb, path)
+                    sb.push_str(",\"ok\":false,\"diag_count\":1,\"error\":\"read_failed\"}")
+                    let line = sb.finish()
+                    Io.print(line.as_str())
+                    Io.print("\n")
+                },
+            }
+            idx = idx + 1
+        }
+        if any_failed {
+            Io.exit(1)
+        }
+        return
+    }
+
+    if first.starts_with("-") || args.len() != 2 {
+        aud_cli_print_usage()
+        Io.exit(2)
+    }
+
+    let path = first
+    let src = match Fs.read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => {
+            Io.eprint("Failed to read file: ")
+            Io.eprint(path)
+            Io.eprint("\n")
+            Io.exit(1)
+        },
+    }
+
+    let res = audit_source(path, src.as_str())
+    if !res.ok {
+        let err_json = aud_cli_format_err_json(res.diags)
+        Io.print(err_json.as_str())
+        Io.print("\n")
+        Io.exit(1)
+    }
+
+    let ok_json = aud_cli_format_ok_json(res)
+    Io.print(ok_json.as_str())
+    Io.print("\n")
+}

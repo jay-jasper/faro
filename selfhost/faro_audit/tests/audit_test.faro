@@ -1,0 +1,59 @@
+@test
+fn test_audit_pub_private_contracts_and_sorted_caps() {
+    let src = "pub fn debit(amount: u64) -> u64 uses [Io, Alloc]\ncontract {\n    require amount > 0\n    ensure result >= 0\n} {\n    return amount\n}\n\nfn helper() uses [Alloc, Fs] {}\n\npub fn plain() -> i64 {\n    return 42\n}\n"
+    let res = audit_source("ledger.faro", src)
+    assert(res.ok)
+    assert(res.diags.is_empty())
+    assert(res.total_fns == 3)
+    assert(res.pub_fns == 2)
+    assert(res.contracted_fns == 1)
+    assert(res.fns.len() == 3)
+
+    assert(res.fns[0].name.as_str().eq("debit"))
+    assert(res.fns[0].is_pub)
+    assert(res.fns[0].has_contract)
+    assert(!res.fns[0].is_extern)
+    assert(res.fns[0].caps.len() == 2)
+
+    assert(res.fns[1].name.as_str().eq("helper"))
+    assert(!res.fns[1].is_pub)
+    assert(!res.fns[1].has_contract)
+    assert(!res.fns[1].is_extern)
+
+    assert(res.fns[2].name.as_str().eq("plain"))
+    assert(res.fns[2].is_pub)
+    assert(!res.fns[2].has_contract)
+    assert(res.fns[2].caps.is_empty())
+
+    assert(res.caps_used.len() == 3)
+    assert(res.caps_used[0].as_str().eq("Alloc"))
+    assert(res.caps_used[1].as_str().eq("Fs"))
+    assert(res.caps_used[2].as_str().eq("Io"))
+}
+
+@test
+fn test_audit_extern_and_fn_ptr_param_caps() {
+    let src = "extern \"C\" {\n    fn memcmp(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32\n}\n\npub fn map<T>(f: fn(T) -> T uses [Clock]) -> i64 uses [Alloc] {\n    return 1\n}\n"
+    let res = audit_source("ffi.faro", src)
+    assert(res.ok)
+    assert(res.total_fns == 2)
+    assert(res.pub_fns == 1)
+    assert(res.contracted_fns == 0)
+
+    assert(res.fns[0].name.as_str().eq("memcmp"))
+    assert(res.fns[0].is_extern)
+    assert(!res.fns[0].is_pub)
+
+    assert(res.fns[1].name.as_str().eq("map"))
+    assert(!res.fns[1].is_extern)
+    assert(res.fns[1].is_pub)
+    assert(res.caps_used.len() == 1)
+    assert(res.caps_used[0].as_str().eq("Alloc"))
+}
+
+@test
+fn test_audit_syntax_error_returns_not_ok() {
+    let res = audit_source("bad.faro", "pub fn broken( { return 1 }\n")
+    assert(!res.ok)
+    assert(!res.diags.is_empty())
+}

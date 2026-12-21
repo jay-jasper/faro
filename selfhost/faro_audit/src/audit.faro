@@ -1,0 +1,441 @@
+pub struct FnAudit {
+    pub name: String,
+    pub is_pub: bool,
+    pub caps: Vec<String>,
+    pub has_contract: bool,
+    pub is_extern: bool,
+}
+
+pub struct AuditResult {
+    pub ok: bool,
+    pub fns: Vec<FnAudit>,
+    pub total_fns: i64,
+    pub pub_fns: i64,
+    pub contracted_fns: i64,
+    pub caps_used: Vec<String>,
+    pub diags: Vec<Diag>,
+}
+
+fn aud_tok(tokens: Vec<Token>, idx: usize) -> Token {
+    let n = tokens.len()
+    if idx < n {
+        return tokens[idx]
+    }
+    if n > 0 {
+        return tokens[n - 1]
+    }
+    return Token(kind: TokKind.Eof, start: 0, end: 0, is_virtual_semi: false)
+}
+
+fn aud_kind(tokens: Vec<Token>, idx: usize) -> TokKind {
+    return aud_tok(tokens, idx).kind
+}
+
+fn aud_text(src: str, tokens: Vec<Token>, idx: usize) -> str {
+    return tok_text(src, aud_tok(tokens, idx))
+}
+
+fn aud_skip_semis(tokens: Vec<Token>, start: usize) -> usize {
+    let mut i = start
+    while aud_kind(tokens, i) == TokKind.Semi {
+        i = i + 1
+    }
+    return i
+}
+
+fn aud_contains_str(xs: Vec<String>, target: str) -> bool {
+    let mut i: usize = 0
+    while i < xs.len() {
+        if xs[i].as_str().eq(target) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn aud_str_lt(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let min_n = if na < nb { na } else { nb }
+    let mut i: usize = 0
+    while i < min_n {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba < bb {
+            return true
+        }
+        if ba > bb {
+            return false
+        }
+        i = i + 1
+    }
+    return na < nb
+}
+
+fn aud_sort_strings(inout xs: Vec<String>) {
+    let n = xs.len()
+    let mut i: usize = 0
+    while i < n {
+        let mut min_idx = i
+        let mut j = i + 1
+        while j < n {
+            if aud_str_lt(xs[j].as_str(), xs[min_idx].as_str()) {
+                min_idx = j
+            }
+            j = j + 1
+        }
+        if min_idx != i {
+            xs.swap(i, min_idx)
+        }
+        i = i + 1
+    }
+}
+
+fn aud_skip_balanced(tokens: Vec<Token>, start: usize, open_k: TokKind, close_k: TokKind) -> usize {
+    if aud_kind(tokens, start) != open_k {
+        return start
+    }
+    let mut i = start + 1
+    let mut depth: usize = 1
+    let n = tokens.len()
+    while i < n && depth > 0 {
+        let k = aud_kind(tokens, i)
+        if k == TokKind.Eof {
+            break
+        }
+        if k == open_k {
+            depth = depth + 1
+        } else if k == close_k {
+            depth = depth - 1
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn aud_skip_attrs(tokens: Vec<Token>, start: usize) -> usize {
+    let mut i = start
+    while aud_kind(tokens, i) == TokKind.At {
+        i = i + 1
+        if aud_kind(tokens, i) == TokKind.Ident {
+            i = i + 1
+        }
+        if aud_kind(tokens, i) == TokKind.LParen {
+            i = aud_skip_balanced(tokens, i, TokKind.LParen, TokKind.RParen)
+        }
+        i = aud_skip_semis(tokens, i)
+    }
+    return i
+}
+
+fn aud_skip_generics(tokens: Vec<Token>, start: usize) -> usize {
+    if aud_kind(tokens, start) != TokKind.Lt {
+        return start
+    }
+    let mut i = start + 1
+    let mut angle_depth: usize = 1
+    let mut paren_depth: usize = 0
+    let mut bracket_depth: usize = 0
+    let n = tokens.len()
+    while i < n && angle_depth > 0 {
+        let k = aud_kind(tokens, i)
+        if k == TokKind.Eof || (paren_depth == 0 && bracket_depth == 0 && k == TokKind.LBrace) {
+            break
+        }
+        if k == TokKind.LParen {
+            paren_depth = paren_depth + 1
+        } else if k == TokKind.RParen {
+            if paren_depth > 0 { paren_depth = paren_depth - 1 }
+        } else if k == TokKind.LBracket {
+            bracket_depth = bracket_depth + 1
+        } else if k == TokKind.RBracket {
+            if bracket_depth > 0 { bracket_depth = bracket_depth - 1 }
+        } else if paren_depth == 0 && bracket_depth == 0 {
+            if k == TokKind.Lt {
+                angle_depth = angle_depth + 1
+            } else if k == TokKind.Gt {
+                angle_depth = angle_depth - 1
+            } else if k == TokKind.Shr {
+                if angle_depth >= 2 {
+                    angle_depth = angle_depth - 2
+                } else {
+                    angle_depth = 0
+                }
+            }
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn aud_skip_ret_type(tokens: Vec<Token>, start: usize) -> usize {
+    if aud_kind(tokens, start) != TokKind.Arrow {
+        return start
+    }
+    let mut i = start + 1
+    let mut paren_d: usize = 0
+    let mut bracket_d: usize = 0
+    let mut brace_d: usize = 0
+    let n = tokens.len()
+    while i < n {
+        let k = aud_kind(tokens, i)
+        if k == TokKind.Eof {
+            break
+        }
+        if paren_d == 0 && bracket_d == 0 && brace_d == 0 {
+            if k == TokKind.KwUses || k == TokKind.KwContract || k == TokKind.LBrace || k == TokKind.Semi {
+                break
+            }
+        }
+        if k == TokKind.LParen {
+            paren_d = paren_d + 1
+        } else if k == TokKind.RParen {
+            if paren_d > 0 { paren_d = paren_d - 1 }
+        } else if k == TokKind.LBracket {
+            bracket_d = bracket_d + 1
+        } else if k == TokKind.RBracket {
+            if bracket_d > 0 { bracket_d = bracket_d - 1 }
+        } else if k == TokKind.LBrace {
+            brace_d = brace_d + 1
+        } else if k == TokKind.RBrace {
+            if brace_d > 0 { brace_d = brace_d - 1 }
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn aud_skip_to_stmt_end(tokens: Vec<Token>, start: usize) -> usize {
+    let mut i = start
+    let mut paren_d: usize = 0
+    let mut bracket_d: usize = 0
+    let mut brace_d: usize = 0
+    let n = tokens.len()
+    while i < n {
+        let k = aud_kind(tokens, i)
+        if k == TokKind.Eof {
+            break
+        }
+        if k == TokKind.LParen {
+            paren_d = paren_d + 1
+        } else if k == TokKind.RParen {
+            if paren_d > 0 { paren_d = paren_d - 1 }
+        } else if k == TokKind.LBracket {
+            bracket_d = bracket_d + 1
+        } else if k == TokKind.RBracket {
+            if bracket_d > 0 { bracket_d = bracket_d - 1 }
+        } else if k == TokKind.LBrace {
+            brace_d = brace_d + 1
+        } else if k == TokKind.RBrace {
+            if brace_d > 0 {
+                brace_d = brace_d - 1
+            } else {
+                break
+            }
+        } else if k == TokKind.Semi && paren_d == 0 && bracket_d == 0 && brace_d == 0 {
+            return i + 1
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn aud_extract_fn(
+    src: str,
+    tokens: Vec<Token>,
+    fn_kw_idx: usize,
+    range_end: usize,
+    is_pub: bool,
+    is_extern: bool,
+    inout fns: Vec<FnAudit>,
+    inout caps_used: Vec<String>,
+) -> usize {
+    let mut i = fn_kw_idx + 1
+    let mut fname = "".to_string()
+    if aud_kind(tokens, i) == TokKind.Ident {
+        fname = aud_text(src, tokens, i).to_string()
+        i = i + 1
+    }
+    i = aud_skip_generics(tokens, i)
+    i = aud_skip_balanced(tokens, i, TokKind.LParen, TokKind.RParen)
+    i = aud_skip_ret_type(tokens, i)
+
+    let mut fn_caps: Vec<String> = Vec.new()
+    if aud_kind(tokens, i) == TokKind.KwUses {
+        i = i + 1
+        if aud_kind(tokens, i) == TokKind.LBracket {
+            i = i + 1
+            while i < range_end && aud_kind(tokens, i) != TokKind.RBracket && aud_kind(tokens, i) != TokKind.Eof {
+                if aud_kind(tokens, i) == TokKind.Ident {
+                    let cname = aud_text(src, tokens, i)
+                    if !aud_contains_str(fn_caps, cname) {
+                        fn_caps.push(cname.to_string())
+                    }
+                    if !aud_contains_str(caps_used, cname) {
+                        caps_used.push(cname.to_string())
+                    }
+                }
+                i = i + 1
+            }
+            if aud_kind(tokens, i) == TokKind.RBracket {
+                i = i + 1
+            }
+        }
+    }
+
+    let mut has_contract = false
+    if aud_kind(tokens, i) == TokKind.KwContract {
+        has_contract = true
+        i = i + 1
+        i = aud_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+    }
+
+    if aud_kind(tokens, i) == TokKind.LBrace {
+        i = aud_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+    } else {
+        i = aud_skip_to_stmt_end(tokens, i)
+    }
+
+    if !fname.as_str().eq("") {
+        fns.push(FnAudit(
+            name: fname,
+            is_pub: is_pub,
+            caps: fn_caps,
+            has_contract: has_contract,
+            is_extern: is_extern,
+        ))
+    }
+    return i
+}
+
+pub fn audit_source(file_name: str, src: str) -> AuditResult uses [Alloc] {
+    let parsed = parse_source(file_name, src)
+    let mut diags: Vec<Diag> = Vec.new()
+    let mut d_idx: usize = 0
+    while d_idx < parsed.diags.len() {
+        diags.push(parsed.diags[d_idx])
+        d_idx = d_idx + 1
+    }
+
+    let lexed = lex_source(file_name, src)
+    let tokens = lexed.tokens
+    let n = tokens.len()
+    let mut fns: Vec<FnAudit> = Vec.new()
+    let mut caps_used: Vec<String> = Vec.new()
+
+    let mut i = aud_skip_semis(tokens, 0)
+    while i < n {
+        let k = aud_kind(tokens, i)
+        if k == TokKind.Eof {
+            break
+        }
+        let item_start = i
+        i = aud_skip_attrs(tokens, i)
+
+        let mut is_pub = false
+        if aud_kind(tokens, i) == TokKind.KwPub {
+            is_pub = true
+            i = i + 1
+        }
+        if aud_kind(tokens, i) == TokKind.Ident && aud_text(src, tokens, i).eq("async") && aud_kind(tokens, i + 1) == TokKind.KwFn {
+            i = i + 1
+        }
+
+        let item_k = aud_kind(tokens, i)
+        if item_k == TokKind.KwFn {
+            i = aud_extract_fn(src, tokens, i, n, is_pub, false, inout fns, inout caps_used)
+        } else if item_k == TokKind.KwExtern {
+            i = i + 1
+            if aud_kind(tokens, i) == TokKind.StringLit {
+                i = i + 1
+            }
+            if aud_kind(tokens, i) == TokKind.LBrace {
+                let blk_end = aud_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+                let mut m = aud_skip_semis(tokens, i + 1)
+                while m < blk_end - 1 {
+                    let m_before = m
+                    m = aud_skip_attrs(tokens, m)
+                    let mut inner_pub = is_pub
+                    if aud_kind(tokens, m) == TokKind.KwPub {
+                        inner_pub = true
+                        m = m + 1
+                    }
+                    if aud_kind(tokens, m) == TokKind.KwFn {
+                        m = aud_extract_fn(src, tokens, m, blk_end - 1, inner_pub, true, inout fns, inout caps_used)
+                    } else {
+                        m = aud_skip_to_stmt_end(tokens, m)
+                    }
+                    if m <= m_before {
+                        m = m_before + 1
+                    }
+                    m = aud_skip_semis(tokens, m)
+                }
+                i = blk_end
+            } else if aud_kind(tokens, i) == TokKind.KwFn {
+                i = aud_extract_fn(src, tokens, i, n, is_pub, true, inout fns, inout caps_used)
+            } else {
+                i = aud_skip_to_stmt_end(tokens, i)
+            }
+        } else if item_k == TokKind.KwUnique || item_k == TokKind.KwView || item_k == TokKind.KwStruct || item_k == TokKind.KwEnum || item_k == TokKind.KwTrait || item_k == TokKind.KwImpl || item_k == TokKind.KwMod || item_k == TokKind.KwComptime {
+            while i < n && aud_kind(tokens, i) != TokKind.LBrace && aud_kind(tokens, i) != TokKind.Semi && aud_kind(tokens, i) != TokKind.Eof {
+                if aud_kind(tokens, i) == TokKind.LParen {
+                    i = aud_skip_balanced(tokens, i, TokKind.LParen, TokKind.RParen)
+                } else if aud_kind(tokens, i) == TokKind.LBracket {
+                    i = aud_skip_balanced(tokens, i, TokKind.LBracket, TokKind.RBracket)
+                } else {
+                    i = i + 1
+                }
+            }
+            if aud_kind(tokens, i) == TokKind.LBrace {
+                i = aud_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+            } else {
+                i = aud_skip_to_stmt_end(tokens, i)
+            }
+        } else if item_k == TokKind.KwCap {
+            i = i + 1
+            if aud_kind(tokens, i) == TokKind.Ident {
+                i = i + 1
+            }
+            if aud_kind(tokens, i) == TokKind.LBrace {
+                i = aud_skip_balanced(tokens, i, TokKind.LBrace, TokKind.RBrace)
+            } else {
+                i = aud_skip_to_stmt_end(tokens, i)
+            }
+        } else {
+            i = aud_skip_to_stmt_end(tokens, i)
+        }
+
+        if i <= item_start {
+            i = item_start + 1
+        }
+        i = aud_skip_semis(tokens, i)
+    }
+
+    aud_sort_strings(inout caps_used)
+
+    let mut total_fns: i64 = 0
+    let mut pub_fns: i64 = 0
+    let mut contracted_fns: i64 = 0
+    let mut fi: usize = 0
+    while fi < fns.len() {
+        total_fns = total_fns + 1
+        if fns[fi].is_pub {
+            pub_fns = pub_fns + 1
+        }
+        if fns[fi].has_contract {
+            contracted_fns = contracted_fns + 1
+        }
+        fi = fi + 1
+    }
+
+    return AuditResult(
+        ok: diags.is_empty(),
+        fns: fns,
+        total_fns: total_fns,
+        pub_fns: pub_fns,
+        contracted_fns: contracted_fns,
+        caps_used: caps_used,
+        diags: diags,
+    )
+}
