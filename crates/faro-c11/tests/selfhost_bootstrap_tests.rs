@@ -458,3 +458,88 @@ pub fn main() uses [Alloc, Io] {
         "hello|ans:42|empty|21\n"
     );
 }
+
+#[test]
+fn bootstrap_c11_seed_runs_all_6_std_packages_zero_rust_zero_leaks() {
+    let tmp = TempTestDir::new("seed_std6");
+    let root = repo_root();
+    let seed_c = root.join("bootstrap/faroc.c");
+    let rt_dir = root.join("runtime");
+    let seed_bin = tmp.path.join("faroc_seed");
+
+    // Compile bootstrap/faroc.c directly with C11 compiler and runtime sources (ZERO Rust!).
+    compile_c11_direct(&seed_c, &rt_dir, &seed_bin);
+
+    let suites: &[(&str, &[&str], &str)] = &[
+        (
+            "std/core",
+            &[
+                "std/core/src/ascii.faro",
+                "std/core/src/math.faro",
+                "std/core/src/search.faro",
+                "std/core/tests/core_test.faro",
+            ],
+            "5 passed; 0 failed",
+        ),
+        (
+            "std/collections",
+            &[
+                "std/collections/src/deque.faro",
+                "std/collections/src/ordered_map.faro",
+                "std/collections/src/set.faro",
+                "std/collections/src/sort.faro",
+                "std/collections/tests/collections_test.faro",
+            ],
+            "4 passed; 0 failed",
+        ),
+        (
+            "std/text",
+            &[
+                "std/text/src/encoding.faro",
+                "std/text/src/json.faro",
+                "std/text/src/str_ext.faro",
+                "std/text/tests/text_test.faro",
+            ],
+            "6 passed; 0 failed",
+        ),
+        (
+            "std/path",
+            &["std/path/src/path.faro", "std/path/tests/path_test.faro"],
+            "4 passed; 0 failed",
+        ),
+        (
+            "std/cli",
+            &["std/cli/src/cli.faro", "std/cli/tests/cli_test.faro"],
+            "3 passed; 0 failed",
+        ),
+        (
+            "std/testing",
+            &[
+                "std/testing/src/assert.faro",
+                "std/testing/tests/testing_test.faro",
+            ],
+            "3 passed; 0 failed",
+        ),
+    ];
+
+    for (pkg_name, rel_files, expected_summary) in suites {
+        let out_bin = tmp
+            .path
+            .join(format!("test_{}", pkg_name.replace('/', "_")));
+        let mut cmd = Command::new(&seed_bin);
+        cmd.arg("test")
+            .arg("--rt")
+            .arg(&rt_dir)
+            .arg("-o")
+            .arg(&out_bin);
+        for rel in *rel_files {
+            cmd.arg(root.join(rel));
+        }
+        let output = run_checked(&mut cmd, &format!("faroc_seed test {pkg_name}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected_summary),
+            "{pkg_name} expected `{expected_summary}` in stdout:\n{stdout}"
+        );
+    }
+}

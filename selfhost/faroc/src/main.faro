@@ -209,6 +209,52 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
     cli_write_file(out_path.as_str(), c_src.as_str())
 }
 
+fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str) {
+    let mut inc_sb = StringBuilder.new()
+    inc_sb.push_str("-I")
+    inc_sb.push_str(rt_dir)
+    let inc_flag = inc_sb.finish()
+
+    let mut rt_sb = StringBuilder.new()
+    rt_sb.push_str(rt_dir)
+    rt_sb.push_str("/faro_rt.c")
+    let rt_c = rt_sb.finish()
+
+    let mut exec_ok = false
+    let mut exit_code: i32 = 1
+    let mut err_out = "".to_string()
+    match Process.exec("cc", [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        inc_flag.as_str(),
+        out_c,
+        rt_c.as_str(),
+        "-pthread",
+        "-o",
+        out_bin,
+    ]) {
+        Ok(out) => {
+            exec_ok = true
+            exit_code = out.code
+            err_out = out.stderr
+        },
+        Err(_) => {
+            exec_ok = false
+        },
+    }
+    if !exec_ok {
+        cli_eprint_err("failed to execute cc")
+        Io.exit(1)
+    }
+    if exit_code != 0 {
+        Io.eprint(err_out.as_str())
+        Io.exit(1)
+    }
+}
+
 fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
     let mut check_leaks = false
     let mut out_bin = "".to_string()
@@ -263,49 +309,158 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
     let out_c = c_sb.finish()
 
     cli_write_file(out_c.as_str(), c_src.as_str())
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), out_bin.as_str())
+}
 
-    let mut inc_sb = StringBuilder.new()
-    inc_sb.push_str("-I")
-    inc_sb.push_str(rt_dir.as_str())
-    let inc_flag = inc_sb.finish()
+fn cli_test_temp_base(files: Vec<String>) -> String {
+    let mut h: u64 = 5381
+    let mut fi: usize = 0
+    while fi < files.len() {
+        let s = files[fi].as_str()
+        let mut bi: usize = 0
+        while bi < s.len() {
+            h = (h * 131 + u64.from_u8(s.byte_at(bi))) % 4294967291
+            bi = bi + 1
+        }
+        h = (h * 131 + 1) % 4294967291
+        fi = fi + 1
+    }
+    let last = files[files.len() - 1].as_str()
+    let mut slash: usize = 0
+    let mut idx: usize = 0
+    while idx < last.len() {
+        if last.byte_at(idx) == 0x2F {
+            slash = idx + 1
+        }
+        idx = idx + 1
+    }
+    let mut dot = last.len()
+    idx = slash
+    while idx < last.len() {
+        if last.byte_at(idx) == 0x2E {
+            dot = idx
+        }
+        idx = idx + 1
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("/tmp/faroc_test_")
+    if dot > slash {
+        sb.push_str(last.slice(slash, dot))
+    } else {
+        sb.push_str("suite")
+    }
+    sb.push_str("_")
+    sb.push_str(h.to_string().as_str())
+    return sb.finish()
+}
 
-    let mut rt_sb = StringBuilder.new()
-    rt_sb.push_str(rt_dir.as_str())
-    rt_sb.push_str("/faro_rt.c")
-    let rt_c = rt_sb.finish()
+fn cli_cmd_test(args: Vec<String>, start_idx: usize) {
+    let mut emit_c_only = false
+    let mut check_leaks = true
+    let mut out_path = "".to_string()
+    let mut has_out = false
+    let mut rt_dir = "runtime".to_string()
+    let mut files: Vec<String> = Vec.new()
 
-    let mut exec_ok = false
-    let mut exit_code: i32 = 1
-    let mut err_out = "".to_string()
-    match Process.exec("cc", [
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O2",
-        inc_flag.as_str(),
-        out_c.as_str(),
-        rt_c.as_str(),
-        "-pthread",
-        "-o",
-        out_bin.as_str(),
-    ]) {
+    let mut i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if ast_str_eq(a.as_str(), "--emit-c") {
+            emit_c_only = true
+        } else if ast_str_eq(a.as_str(), "--check-leaks") {
+            check_leaks = true
+        } else if ast_str_eq(a.as_str(), "-o") {
+            if i + 1 >= args.len() {
+                cli_eprint_err("missing output path after -o")
+                Io.exit(1)
+            }
+            i = i + 1
+            out_path = args[i]
+            has_out = true
+        } else if ast_str_eq(a.as_str(), "--rt") {
+            if i + 1 >= args.len() {
+                cli_eprint_err("missing runtime directory after --rt")
+                Io.exit(1)
+            }
+            i = i + 1
+            rt_dir = args[i]
+        } else if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
+            let mut sb = StringBuilder.new()
+            sb.push_str("unknown option for test: ")
+            sb.push_str(a.as_str())
+            let err = sb.finish()
+            cli_eprint_err(err.as_str())
+            Io.exit(1)
+        } else {
+            files.push(a)
+        }
+        i = i + 1
+    }
+
+    if files.len() == 0 {
+        cli_eprint_err("usage: faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] <file1.faro> [file2.faro ...]")
+        Io.exit(1)
+    }
+
+    let prog = cli_parse_files(files, false)
+    let c_src = emit_c11_test_program(prog, check_leaks)
+
+    let mut base = "".to_string()
+    if !has_out {
+        base = cli_test_temp_base(files)
+    }
+
+    if emit_c_only {
+        let mut c_only_path = out_path
+        if !has_out {
+            let mut sb = StringBuilder.new()
+            sb.push_str(base.as_str())
+            sb.push_str(".c")
+            c_only_path = sb.finish()
+        }
+        cli_write_file(c_only_path.as_str(), c_src.as_str())
+        return
+    }
+
+    let mut bin_path = out_path
+    if !has_out {
+        bin_path = base
+    }
+    let mut c_sb = StringBuilder.new()
+    c_sb.push_str(bin_path.as_str())
+    c_sb.push_str(".c")
+    let out_c = c_sb.finish()
+
+    cli_write_file(out_c.as_str(), c_src.as_str())
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str())
+
+    let mut run_ok = false
+    let mut run_code: i32 = 1
+    let mut run_stdout = "".to_string()
+    let mut run_stderr = "".to_string()
+    match Process.exec(bin_path.as_str(), []) {
         Ok(out) => {
-            exec_ok = true
-            exit_code = out.code
-            err_out = out.stderr
+            run_ok = true
+            run_code = out.code
+            run_stdout = out.stdout
+            run_stderr = out.stderr
         },
         Err(_) => {
-            exec_ok = false
+            run_ok = false
         },
     }
-    if !exec_ok {
-        cli_eprint_err("failed to execute cc")
+    if !run_ok {
+        cli_eprint_err("failed to execute compiled test binary")
         Io.exit(1)
     }
-    if exit_code != 0 {
-        Io.eprint(err_out.as_str())
-        Io.exit(1)
+    if run_stdout.len() > 0 {
+        Io.print(run_stdout.as_str())
+    }
+    if run_stderr.len() > 0 {
+        Io.eprint(run_stderr.as_str())
+    }
+    if run_code != 0 {
+        Io.exit(run_code)
     }
 }
 
@@ -347,6 +502,10 @@ pub fn main() uses [Alloc, Fs, Env, Process, Io] {
     }
     if ast_str_eq(sub.as_str(), "build") {
         cli_cmd_build(args, 2)
+        return
+    }
+    if ast_str_eq(sub.as_str(), "test") {
+        cli_cmd_test(args, 2)
         return
     }
 

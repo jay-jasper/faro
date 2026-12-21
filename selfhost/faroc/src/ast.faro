@@ -2,6 +2,8 @@ pub enum TypeKind {
     TyUnit,
     TyI64,
     TyI32,
+    TyU64,
+    TyU32,
     TyU8,
     TyUsize,
     TyBool,
@@ -9,6 +11,8 @@ pub enum TypeKind {
     TyString,
     TyStringBuilder,
     TyVec,
+    TySlice,
+    TyOption,
     TyNamed,
     TyResult,
 }
@@ -52,6 +56,7 @@ pub struct ParamDef {
 
 pub struct FnDef {
     pub name: String,
+    pub is_test: bool,
     pub param_start: i64,
     pub param_len: i64,
     pub ret_ty: TypeRef,
@@ -87,6 +92,7 @@ pub struct StmtNode {
     pub ty: TypeRef,
     pub expr: i64,
     pub idx_expr: i64,
+    pub target_expr: i64,
     pub then_start: i64,
     pub then_len: i64,
     pub else_start: i64,
@@ -105,9 +111,11 @@ pub struct MatchArm {
     pub pat_int: i64,
     pub body_start: i64,
     pub body_len: i64,
+    pub tail_expr: i64,
 }
 
 pub enum ExprKind {
+    ExprUnit,
     ExprInt,
     ExprBool,
     ExprStr,
@@ -123,11 +131,15 @@ pub enum ExprKind {
     ExprEnumLit,
     ExprInoutArg,
     ExprArray,
+    ExprIf,
+    ExprMatch,
+    ExprBlock,
 }
 
 pub struct ExprNode {
     pub kind: ExprKind,
     pub int_val: i64,
+    pub u64_val: u64,
     pub bool_val: bool,
     pub str_val: String,
     pub name: String,

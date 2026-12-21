@@ -166,3 +166,28 @@ fn test_lexer_and_parser_m6_features() {
     assert(prog.fns[2].req_len == 1)
     assert(prog.fns[2].ens_len == 1)
 }
+
+@test
+fn test_lexer_and_parser_stdlib_features() {
+    let toks = lex_tokens("& | ^ << >> take 18446744073709551615")
+    assert(toks[0].kind == TokKind.Amp)
+    assert(toks[1].kind == TokKind.Pipe)
+    assert(toks[2].kind == TokKind.Caret)
+    assert(toks[3].kind == TokKind.Shl)
+    assert(toks[4].kind == TokKind.Shr)
+    assert(toks[5].kind == TokKind.KwTake)
+    assert(toks[6].kind == TokKind.IntLit)
+    assert(toks[6].u64_val == 18446744073709551615)
+
+    let src = "@test\nfn check_opt(xs: Slice<u64>, n: u32, take label: String) -> Option<String> {\n    let mask = (xs[0] & 1) | (1 << 2)\n    let picked = if mask > 0 { Some(label) } else { None }\n    let out = match picked {\n        Some(s) => s,\n        None => \"\".to_string(),\n    }\n    return Some(out)\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.fns.len() == 1)
+    assert(prog.fns[0].is_test)
+    assert(prog.fns[0].ret_ty.kind == TypeKind.TyOption)
+    assert(prog.fns[0].ret_ty.elem_kind == TypeKind.TyString)
+    assert(prog.params[0].ty.kind == TypeKind.TySlice)
+    assert(prog.params[0].ty.elem_kind == TypeKind.TyU64)
+    assert(prog.params[1].ty.kind == TypeKind.TyU32)
+}
