@@ -88,6 +88,36 @@ cargo run -p faro-cli -- spec --ai
 
 ---
 
+## Self-Hosting (`selfhost/`) & Zero-Rust C11 Bootstrap (`bootstrap/`)
+
+Faro's compiler frontend, tooling, and native C11 compiler are implemented in Faro under `selfhost/` and verified differentially against the Rust workspace:
+
+| Package | Responsibility |
+| --- | --- |
+| `selfhost/faro_fmt` | Canonical lossless Faro formatter |
+| `selfhost/faro_diag` | Spans, structured diagnostics, and JSON rendering |
+| `selfhost/faro_syntax` | Lexer, flat-arena AST, and LL(1) recursive-descent parser |
+| `selfhost/faro_check` | Type, capability, exclusivity, and linearity checker |
+| `selfhost/faro_pkg` | `faro.toml` manifest parser and dependency resolver |
+| `selfhost/faro_audit` | Human audit summary and capability/error/unsafe view |
+| `selfhost/faroc` | Self-hosted Faro-to-C11 compiler (`check`, `emit-c`, `build`) |
+
+`bootstrap/faroc.c` freezes the deterministic, zero-leak C11 output of `selfhost/faroc` so `faroc` can be built and verified at a 3-stage fixed point using only an ISO C11 compiler (see [bootstrap/README.md](bootstrap/README.md)):
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror -O2 \
+  -Icrates/faro-c11/runtime \
+  bootstrap/faroc.c \
+  crates/faro-c11/runtime/faro_rt.c \
+  -pthread -o faroc
+./faroc emit-c --check-leaks -o faroc_next.c \
+  selfhost/faroc/src/ast.faro selfhost/faroc/src/lexer.faro \
+  selfhost/faroc/src/parser.faro selfhost/faroc/src/codegen.faro \
+  selfhost/faroc/src/main.faro && diff -u bootstrap/faroc.c faroc_next.c
+```
+
+---
+
 ## Benchmarks, Specs, & Verification Suites
 
 - **Design Spec & Grammar**: `docs/superpowers/specs/2026-12-08-faro-language-design.md`, `spec/grammar/faro.ebnf`, `spec/ai-primer.md`, `spec/ai-std-card.md`, `spec/std/phase0a_prelude.faro`.
