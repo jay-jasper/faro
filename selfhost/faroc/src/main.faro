@@ -115,6 +115,38 @@ fn cli_cmd_check(files: Vec<String>) {
     Io.print(out.as_str())
 }
 
+fn cli_cmd_audit(files: Vec<String>) {
+    if files.len() == 0 {
+        cli_print_error("usage: faroc audit <file1.faro> [file2.faro ...]")
+        Io.exit(1)
+    }
+    let prog = cli_parse_files(files, true)
+    let s_count = i64.from_usize(prog.structs.len())
+    let e_count = i64.from_usize(prog.enums.len())
+    let f_count = i64.from_usize(prog.fns.len())
+    let mut k_count: i64 = 0
+    let mut fi: usize = 0
+    while fi < prog.fns.len() {
+        let fdef = prog.fns[fi]
+        if fdef.req_len > 0 || fdef.ens_len > 0 {
+            k_count = k_count + 1
+        }
+        fi = fi + 1
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":true,\"structs\":")
+    sb.push_str(s_count.to_string().as_str())
+    sb.push_str(",\"enums\":")
+    sb.push_str(e_count.to_string().as_str())
+    sb.push_str(",\"fns\":")
+    sb.push_str(f_count.to_string().as_str())
+    sb.push_str(",\"contracted_fns\":")
+    sb.push_str(k_count.to_string().as_str())
+    sb.push_str("}\n")
+    let out = sb.finish()
+    Io.print(out.as_str())
+}
+
 fn cli_write_file(path: str, content: str) {
     let mut write_ok = false
     match Fs.write(path, content) {
@@ -297,6 +329,16 @@ pub fn main() uses [Alloc, Fs, Env, Process, Io] {
             i = i + 1
         }
         cli_cmd_check(files)
+        return
+    }
+    if ast_str_eq(sub.as_str(), "audit") {
+        let mut files: Vec<String> = Vec.new()
+        let mut i: usize = 2
+        while i < args.len() {
+            files.push(args[i])
+            i = i + 1
+        }
+        cli_cmd_audit(files)
         return
     }
     if ast_str_eq(sub.as_str(), "emit-c") {

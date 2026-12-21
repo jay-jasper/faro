@@ -309,3 +309,152 @@ fn bootstrap_c11_seed_compiles_without_rust_and_reproduces_fixed_point() {
         "seed_next.c != bootstrap/faroc.c (zero-Rust fixed-point mismatch)"
     );
 }
+
+#[test]
+fn faroc3_compiles_payload_enums_impl_for_and_contracts() {
+    let tmp = TempTestDir::new("m6_features");
+    let root = repo_root();
+    let seed_c = root.join("bootstrap/faroc.c");
+    let rt_dir = tmp.path.join("rt");
+    write_runtime_files(&rt_dir).expect("write_runtime_files");
+
+    let faroc2_bin = tmp.path.join("faroc2");
+    compile_c11_direct(&seed_c, &rt_dir, &faroc2_bin);
+
+    let faroc3_bin = tmp.path.join("faroc3");
+    let faroc_srcs = faroc_src_paths(&root);
+    let mut build_faroc3 = Command::new(&faroc2_bin);
+    build_faroc3
+        .arg("build")
+        .arg("--check-leaks")
+        .arg("--rt")
+        .arg(&rt_dir)
+        .arg("-o")
+        .arg(&faroc3_bin);
+    for p in &faroc_srcs {
+        build_faroc3.arg(p);
+    }
+    run_checked(&mut build_faroc3, "faroc2 build faroc3");
+
+    let app_src = r#"enum Msg {
+    Text(String),
+    Pair(i64, String),
+    Empty,
+}
+
+impl Msg {
+    pub fn describe(self) -> String uses [Alloc] {
+        match self {
+            Msg.Text(s) => return s,
+            Msg.Pair(n, label) => {
+                let mut sb = StringBuilder.new()
+                sb.push_str(label.as_str())
+                sb.push_str(":")
+                sb.push_str(n.to_string().as_str())
+                return sb.finish()
+            },
+            Msg.Empty => return "empty".to_string(),
+        }
+    }
+}
+
+struct Counter {
+    val: i64,
+}
+
+impl Counter {
+    pub fn add(inout self, delta: i64) {
+        self.val = self.val + delta
+    }
+
+    pub fn get(self) -> i64 {
+        return self.val
+    }
+}
+
+fn bounded_sum(limit: i64) -> i64
+contract {
+    require limit >= 0
+    ensure result >= 0
+} {
+    let mut acc: i64 = 0
+    for i in 0..5 {
+        if i == 2 {
+            continue
+        }
+        acc = acc + i
+    }
+    for j in 0..=3 {
+        if j > limit {
+            break
+        }
+        acc = acc + j
+    }
+    return acc
+}
+
+pub fn main() uses [Alloc, Io] {
+    let mut s0 = StringBuilder.new()
+    s0.push_str("hel")
+    s0.push_str("lo")
+    let m1 = Msg.Text(s0.finish())
+
+    let mut s1 = StringBuilder.new()
+    s1.push_str("ans")
+    let m2 = Msg.Pair(42, s1.finish())
+
+    let m3 = Msg.Empty
+
+    let mut msgs: Vec<Msg> = Vec.new()
+    msgs.push(m1)
+    msgs.push(m2)
+    msgs.push(m3)
+
+    let mut c = Counter(val: 10)
+    c.add(bounded_sum(2))
+    let total = c.get()
+
+    let mut sb = StringBuilder.new()
+    sb.push_str(msgs[0].describe().as_str())
+    sb.push_str("|")
+    sb.push_str(msgs[1].describe().as_str())
+    sb.push_str("|")
+    sb.push_str(msgs[2].describe().as_str())
+    sb.push_str("|")
+    sb.push_str(total.to_string().as_str())
+    sb.push_str("\n")
+    let out = sb.finish()
+    Io.print(out.as_str())
+}
+"#;
+    let app_faro = tmp.path.join("m6_app.faro");
+    let app_bin = tmp.path.join("m6_app");
+    fs::write(&app_faro, app_src).expect("write m6_app.faro");
+
+    let audit_out = run_checked(
+        Command::new(&faroc3_bin).arg("audit").arg(&app_faro),
+        "faroc3 audit m6_app.faro",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&audit_out.stdout).trim(),
+        r#"{"ok":true,"structs":1,"enums":1,"fns":5,"contracted_fns":1}"#
+    );
+
+    let mut build_app = Command::new(&faroc3_bin);
+    build_app
+        .arg("build")
+        .arg("--check-leaks")
+        .arg("--rt")
+        .arg(&rt_dir)
+        .arg("-o")
+        .arg(&app_bin)
+        .arg(&app_faro);
+    run_checked(&mut build_app, "faroc3 build m6_app.faro");
+
+    let app_out = run_checked(&mut Command::new(&app_bin), "run m6_app");
+    // 0+1+3+4 = 8; 0+1+2 = 3; 10 + 8 + 3 = 21
+    assert_eq!(
+        String::from_utf8_lossy(&app_out.stdout),
+        "hello|ans:42|empty|21\n"
+    );
+}

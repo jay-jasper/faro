@@ -135,3 +135,34 @@ fn test_parser_reports_errors() {
     parse_into_program("fn broken( { return 1 }", inout prog)
     assert(prog.error_msg.len() > 0)
 }
+
+@test
+fn test_lexer_and_parser_m6_features() {
+    let toks = lex_tokens("impl for in contract require ensure 0..5 0..=3")
+    assert(toks[0].kind == TokKind.KwImpl)
+    assert(toks[1].kind == TokKind.KwFor)
+    assert(toks[2].kind == TokKind.KwIn)
+    assert(toks[3].kind == TokKind.KwContract)
+    assert(toks[4].kind == TokKind.KwRequire)
+    assert(toks[5].kind == TokKind.KwEnsure)
+    assert(toks[7].kind == TokKind.DotDot)
+    assert(toks[10].kind == TokKind.DotDotEq)
+
+    let src = "enum Shape {\n    Circle(i64),\n    Rect(i64, i64),\n    Empty,\n}\nimpl Shape {\n    pub fn area(self) -> i64 {\n        match self {\n            Shape.Circle(r) => return r * r,\n            Shape.Rect(w, h) => return w * h,\n            Shape.Empty => return 0,\n        }\n    }\n    pub fn scale(inout self, k: i64) {\n        return\n    }\n}\nfn sum_ranges(n: i64) -> i64\ncontract {\n    require n >= 0\n    ensure result >= 0\n} {\n    let mut acc: i64 = 0\n    for i in 0..n {\n        acc = acc + i\n    }\n    for j in 0..=n {\n        acc = acc + j\n    }\n    return acc\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.enums.len() == 1)
+    assert(prog.enums[0].has_payload)
+    assert(prog.enums[0].var_len == 3)
+    assert(prog.enum_variants[0].field_len == 1)
+    assert(prog.enum_variants[1].field_len == 2)
+    assert(prog.enum_variants[2].field_len == 0)
+    assert(prog.fns.len() == 3)
+    assert(ast_str_eq(prog.fns[0].name.as_str(), "Shape__area"))
+    assert(!prog.params[usize.from_i64(prog.fns[0].param_start)].is_inout)
+    assert(ast_str_eq(prog.fns[1].name.as_str(), "Shape__scale"))
+    assert(prog.params[usize.from_i64(prog.fns[1].param_start)].is_inout)
+    assert(prog.fns[2].req_len == 1)
+    assert(prog.fns[2].ens_len == 1)
+}

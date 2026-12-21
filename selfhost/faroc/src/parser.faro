@@ -887,6 +887,8 @@ fn p_parse_match_arm(inout p: Parser, inout prog: Program) -> MatchArm {
     let mut pat_enum = "".to_string()
     let mut pat_variant = "".to_string()
     let mut pat_bind = "".to_string()
+    let mut bind_start: i64 = 0
+    let mut bind_len: i64 = 0
     let mut pat_int: i64 = 0
 
     let tok = p_cur(p)
@@ -910,6 +912,18 @@ fn p_parse_match_arm(inout p: Parser, inout prog: Program) -> MatchArm {
             let _ = p_bump(inout p)
             pat_variant = p_expect_ident(inout p, "enum variant")
             pat_kind = 1
+            if p_eat(inout p, TokKind.LParen) {
+                bind_start = i64.from_usize(prog.match_binds.len())
+                while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
+                    let bname = p_expect_ident(inout p, "pattern binding")
+                    ast_push_match_bind(inout prog, bname)
+                    bind_len = bind_len + 1
+                    if !p_eat(inout p, TokKind.Comma) {
+                        break
+                    }
+                }
+                let _ = p_expect(inout p, TokKind.RParen, "')'")
+            }
         } else {
             p_fail(inout p, tok, "expected match pattern")
         }
@@ -954,6 +968,8 @@ fn p_parse_match_arm(inout p: Parser, inout prog: Program) -> MatchArm {
         pat_enum: pat_enum,
         pat_variant: pat_variant,
         pat_bind: pat_bind,
+        bind_start: bind_start,
+        bind_len: bind_len,
         pat_int: pat_int,
         body_start: body_start,
         body_len: body_len,
@@ -1041,6 +1057,36 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
             ty: type_ref_unit(),
             expr: cond,
             idx_expr: -1,
+            then_start: body.start,
+            then_len: body.len,
+            else_start: 0,
+            else_len: 0,
+            arm_start: 0,
+            arm_len: 0,
+        ))
+    }
+    if k == TokKind.KwFor {
+        let _ = p_bump(inout p)
+        let var_name = p_expect_ident(inout p, "loop variable")
+        let _ = p_expect(inout p, TokKind.KwIn, "'in'")
+        let start_expr = p_parse_expr(inout p, inout prog, false)
+        let mut inclusive = false
+        if p_eat(inout p, TokKind.DotDotEq) {
+            inclusive = true
+        } else {
+            let _ = p_expect(inout p, TokKind.DotDot, "'..' or '..='")
+        }
+        let end_expr = p_parse_expr(inout p, inout prog, false)
+        let body = p_parse_block(inout p, inout prog)
+        return ast_add_stmt(inout prog, StmtNode(
+            kind: StmtKind.StmtForRange,
+            name: var_name,
+            field_name: "".to_string(),
+            is_mut: inclusive,
+            has_ty: false,
+            ty: type_ref_unit(),
+            expr: start_expr,
+            idx_expr: end_expr,
             then_start: body.start,
             then_len: body.len,
             else_start: 0,
@@ -1183,23 +1229,57 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program) {
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
     let vstart = i64.from_usize(prog.enum_variants.len())
     let mut vcount: i64 = 0
+    let mut has_payload = false
     p_skip_seps(inout p)
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
         let vname = p_expect_ident(inout p, "variant name")
-        if p_at(p, TokKind.LParen) {
-            p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
+        let vfield_start = i64.from_usize(prog.fields.len())
+        let mut vfield_len: i64 = 0
+        if p_eat(inout p, TokKind.LParen) {
+            while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
+                let fty = p_parse_type_ref(inout p)
+                let mut fname_sb = StringBuilder.new()
+                fname_sb.push_str("f")
+                fname_sb.push_str(vfield_len.to_string().as_str())
+                ast_push_field(inout prog, FieldDef(name: fname_sb.finish(), ty: fty))
+                vfield_len = vfield_len + 1
+                if !p_eat(inout p, TokKind.Comma) {
+                    break
+                }
+            }
+            let _ = p_expect(inout p, TokKind.RParen, "')'")
+            if vfield_len > 0 {
+                has_payload = true
+            }
         }
-        ast_push_enum_variant(inout prog, EnumVariantDef(name: vname))
+        ast_push_enum_variant(inout prog, EnumVariantDef(
+            name: vname,
+            field_start: vfield_start,
+            field_len: vfield_len,
+        ))
         vcount = vcount + 1
         p_skip_seps(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
-    ast_push_enum(inout prog, EnumDef(name: ename, var_start: vstart, var_len: vcount))
+    ast_push_enum(inout prog, EnumDef(
+        name: ename,
+        var_start: vstart,
+        var_len: vcount,
+        has_payload: has_payload,
+    ))
 }
 
-fn p_parse_fn_def(inout p: Parser, inout prog: Program) {
+fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str) {
     let _ = p_expect(inout p, TokKind.KwFn, "'fn'")
-    let fname = p_expect_ident(inout p, "function name")
+    let raw_fname = p_expect_ident(inout p, "function name")
+    let mut fname = raw_fname
+    if impl_type.len() > 0 {
+        let mut name_sb = StringBuilder.new()
+        name_sb.push_str(impl_type)
+        name_sb.push_str("__")
+        name_sb.push_str(fname.as_str())
+        fname = name_sb.finish()
+    }
     if p_at(p, TokKind.Lt) {
         p_skip_balanced(inout p, TokKind.Lt, TokKind.Gt)
     }
@@ -1209,8 +1289,13 @@ fn p_parse_fn_def(inout p: Parser, inout prog: Program) {
     while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
         let is_inout = p_eat(inout p, TokKind.KwInout)
         let pname = p_expect_ident(inout p, "parameter name")
-        let _ = p_expect(inout p, TokKind.Colon, "':'")
-        let pty = p_parse_type_ref(inout p)
+        let mut pty = type_ref_unit()
+        if impl_type.len() > 0 && ast_str_eq(pname.as_str(), "self") && !p_at(p, TokKind.Colon) {
+            pty = type_ref_simple(TypeKind.TyNamed, impl_type)
+        } else {
+            let _ = p_expect(inout p, TokKind.Colon, "':'")
+            pty = p_parse_type_ref(inout p)
+        }
         ast_push_param(inout prog, ParamDef(name: pname, is_inout: is_inout, ty: pty))
         pcount = pcount + 1
         if !p_eat(inout p, TokKind.Comma) {
@@ -1226,15 +1311,78 @@ fn p_parse_fn_def(inout p: Parser, inout prog: Program) {
             let _ = p_expect_ident(inout p, "capability name")
         }
     }
+
+    let mut req_ids: Vec<i64> = Vec.new()
+    let mut ens_ids: Vec<i64> = Vec.new()
+    if p_eat(inout p, TokKind.KwContract) {
+        let _ = p_expect(inout p, TokKind.LBrace, "'{'")
+        p_skip_semis(inout p)
+        while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
+            if p_eat(inout p, TokKind.KwRequire) {
+                req_ids.push(p_parse_expr(inout p, inout prog, true))
+            } else if p_eat(inout p, TokKind.KwEnsure) {
+                ens_ids.push(p_parse_expr(inout p, inout prog, true))
+            } else {
+                p_fail(inout p, p_cur(p), "expected 'require' or 'ensure' in contract block")
+                break
+            }
+            p_skip_semis(inout p)
+        }
+        let _ = p_expect(inout p, TokKind.RBrace, "'}'")
+    }
+    let req_range = p_append_expr_ids(inout prog, req_ids)
+    let ens_range = p_append_expr_ids(inout prog, ens_ids)
+
     let body = p_parse_block(inout p, inout prog)
     ast_push_fn(inout prog, FnDef(
         name: fname,
         param_start: pstart,
         param_len: pcount,
         ret_ty: ret_ty,
+        req_start: req_range.start,
+        req_len: req_range.len,
+        ens_start: ens_range.start,
+        ens_len: ens_range.len,
         body_stmt_start: body.start,
         body_stmt_len: body.len,
     ))
+}
+
+fn p_parse_fn_def(inout p: Parser, inout prog: Program) {
+    p_parse_fn_def_named(inout p, inout prog, "")
+}
+
+fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
+    let _ = p_expect(inout p, TokKind.KwImpl, "'impl'")
+    let type_name = p_expect_ident(inout p, "type name")
+    if p_at(p, TokKind.Lt) {
+        p_skip_balanced(inout p, TokKind.Lt, TokKind.Gt)
+    }
+    if p_eat(inout p, TokKind.KwUses) {
+        if p_at(p, TokKind.LBracket) {
+            p_skip_balanced(inout p, TokKind.LBracket, TokKind.RBracket)
+        } else {
+            let _ = p_expect_ident(inout p, "capability name")
+        }
+    }
+    let _ = p_expect(inout p, TokKind.LBrace, "'{'")
+    p_skip_semis(inout p)
+    while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
+        while !p.has_error && p_eat(inout p, TokKind.At) {
+            let _ = p_expect_ident(inout p, "attribute name")
+            if p_at(p, TokKind.LParen) {
+                p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
+            }
+            p_skip_semis(inout p)
+        }
+        if p.has_error || p_at(p, TokKind.RBrace) || p_at(p, TokKind.Eof) {
+            break
+        }
+        let _ = p_eat(inout p, TokKind.KwPub)
+        p_parse_fn_def_named(inout p, inout prog, type_name.as_str())
+        p_skip_semis(inout p)
+    }
+    let _ = p_expect(inout p, TokKind.RBrace, "'}'")
 }
 
 fn p_parse_item(inout p: Parser, inout prog: Program) {
@@ -1285,11 +1433,15 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         p_parse_enum_def(inout p, inout prog)
         return
     }
+    if k == TokKind.KwImpl {
+        p_parse_impl_def(inout p, inout prog)
+        return
+    }
     if k == TokKind.KwFn {
         p_parse_fn_def(inout p, inout prog)
         return
     }
-    p_fail(inout p, p_cur(p), "expected top-level item (struct, enum, or fn)")
+    p_fail(inout p, p_cur(p), "expected top-level item (struct, enum, impl, or fn)")
 }
 
 pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
