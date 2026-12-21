@@ -12,7 +12,7 @@
 - **Dual C11 compilation targets**:
   - **Hosted C11** (Entry Point A): standalone binaries, C ABI static libraries (`.a` + zero-leakage `.h` header), Wasm32 target path, and structured concurrency (`kqueue`/`epoll` reactor + `pthread` `spawn_parallel`).
   - **Freestanding C11** (Entry Point B): zero-libc, zero-heap bare-metal object compilation (`faro build --freestanding`) with `Atomic<T>`, `Mmio<T>` / `Volatile<U>`, `Hardware.{map,asm}`, `extern "C"`, `@export`, `@section`, `@interrupt`, `@panic_handler`, and `comptime` `_Static_assert`.
-- **Zero third-party dependencies**: all 11 Rust workspace crates use Rust `std` only; the C11 runtime uses ISO C11 / OS POSIX headers only; all benchmark & verification tooling uses pure Python 3 stdlib.
+- **Zero third-party dependencies**: all 12 Rust workspace crates use Rust `std` only; the C11 runtime uses ISO C11 / OS POSIX headers only; all benchmark & verification tooling uses pure Python 3 stdlib.
 
 ---
 
@@ -57,7 +57,8 @@ cargo run -p faro-cli -- spec --ai
 
 | Command | Purpose |
 | --- | --- |
-| `faro check [--json] [--syntax-only \| --types-only] <paths...>` | Full frontend check with verified JSON fix-patches |
+| `faro init [--bin \| --lib \| --freestanding] [--name <pkg>] [dir]` | Scaffold a `faro.toml` package (`bin`, `lib`, or `freestanding`) |
+| `faro check [--json] [--syntax-only \| --types-only] [paths...]` | Full frontend check with verified JSON fix-patches (auto-discovers `faro.toml` when no paths given) |
 | `faro audit [--verify] [--json] [--show-private] <paths...>` | Human audit view (capabilities, errors, contracts, `unsafe`, kill rates) |
 | `faro run [--contracts=all\|pub\|none] <paths...>` | Execute `main()` on the MIR interpreter |
 | `faro test [--backend=mir\|c11] [--verify] [--tier3] [--json] [--filter <pat>] [--contracts=all\|pub\|none] <paths...>` | Run `@test` suites on MIR or native C11, Tier 2 mutation testing, or Tier 3 Z3 proofs |
@@ -68,7 +69,7 @@ cargo run -p faro-cli -- spec --ai
 
 ---
 
-## Workspace Architecture (11 Zero-Dependency Rust Crates)
+## Workspace Architecture (12 Zero-Dependency Rust Crates)
 
 | Crate | Responsibility |
 | --- | --- |
@@ -82,6 +83,7 @@ cargo run -p faro-cli -- spec --ai
 | `crates/faro-verify` | Tier 2 property & MIR mutation tester + Tier 3 SMT-LIB2 VC generator & Z3 prover |
 | `crates/faro-c11` | Hosted Perceus/FBIP & freestanding C11 runtimes, type layout, RC liveness pass, MIR→C11 codegen, capability devirtualization, C ABI exporter |
 | `crates/faro-fmt` | Lossless canonical formatter verified idempotent across all 90 repo `.faro` files |
+| `crates/faro-pkg` | `faro.toml` manifest parser, upward project discovery, topological path-dependency resolver, and `faro init` scaffolder |
 | `crates/faro-cli` | Unified `faro` CLI binary |
 
 ---
