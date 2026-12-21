@@ -1,12 +1,13 @@
 //! Lowering for hosted Faro builtins (`MirCallee::Builtin`) and per-type `FaroElemOps` descriptors.
 
 use crate::codegen::{
-    c_string_literal, c_ty_str, normalize_ty, FnEmitCtx, HelperEmitter, PreparedCall,
+    c_string_literal, c_ty_str, closure_env_needs_drop, normalize_ty, ret_ty_for_fn_ty, FnEmitCtx,
+    HelperEmitter, PreparedCall,
 };
 use crate::mangle::{mangle_field_name, mangle_ident};
 use crate::types::CTypeRegistry;
 use faro_diag::Span;
-use faro_mir::{MirArg, MirConst, MirProgram, Operand};
+use faro_mir::{LocalId, MirArg, MirConst, MirFn, MirFnId, MirProgram, MirStmt, Operand, Rvalue};
 use faro_syntax::ast::ParamMode;
 use faro_types::ty::{PrimTy, Ty};
 use std::collections::BTreeSet;
@@ -691,6 +692,22 @@ pub(crate) fn lower_builtin_call(
         "Atomic" => lower_atomic_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
         "Volatile" => lower_volatile_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
         "extern" => lower_extern_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
+        "task" => {
+            if ctx.freestanding {
+                return Err(format!(
+                    "task.{method} requires hosted concurrency runtime and is not available in freestanding mode"
+                ));
+            }
+            lower_task_builtin(ctx, method, args, dst_ty, call_span, out)
+        }
+        "TaskScope" => {
+            if ctx.freestanding {
+                return Err(format!(
+                    "TaskScope.{method} requires hosted concurrency runtime and is not available in freestanding mode"
+                ));
+            }
+            lower_task_scope_builtin(ctx, method, args, dst_expr, call_span, out)
+        }
         prim if is_prim_target(prim) => {
             lower_prim_builtin(ctx, prim, method, args, dst_expr, call_span, out)
         }
@@ -2895,4 +2912,269 @@ fn lower_extern_builtin(
         let _ = writeln!(out, "    {dst_expr} = {call_expr};");
     }
     Ok(None)
+}
+
+fn trace_closure_fn_id(func: &MirFn, mut local: LocalId) -> Option<MirFnId> {
+    let mut visited = BTreeSet::new();
+    while visited.insert(local) {
+        let mut found_closure: Option<MirFnId> = None;
+        let mut found_alias: Option<LocalId> = None;
+        let mut multiple = false;
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Assign(dst, rv) = stmt {
+                    if dst.local == local && dst.projections.is_empty() {
+                        match rv {
+                            Rvalue::Closure { fn_id, .. } => {
+                                if found_closure.is_some() || found_alias.is_some() {
+                                    multiple = true;
+                                }
+                                found_closure = Some(*fn_id);
+                            }
+                            Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                                if src.projections.is_empty() =>
+                            {
+                                if found_closure.is_some() || found_alias.is_some() {
+                                    multiple = true;
+                                }
+                                found_alias = Some(src.local);
+                            }
+                            _ => {
+                                multiple = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if multiple {
+            return None;
+        }
+        if let Some(fid) = found_closure {
+            return Some(fid);
+        }
+        local = found_alias?;
+    }
+    None
+}
+
+fn resolve_closure_ret_info(
+    ctx: &FnEmitCtx<'_, '_>,
+    op: &Operand,
+    fallback_ret_ty: &Ty,
+) -> Result<(Ty, bool, Ty), String> {
+    let (ret_ty, is_fallible) = match op {
+        Operand::Const(MirConst::FnRef(cid)) => {
+            let cf = ctx
+                .program
+                .get_fn(*cid)
+                .ok_or_else(|| format!("missing closure fn {cid}"))?;
+            (ctx.type_info.fn_c_ret_ty(cf), cf.is_fallible)
+        }
+        _ => {
+            let op_ty = normalize_ty(&ctx.resolve_operand_ty_cur(op)?);
+            if let Ty::Fn { ret, .. } = op_ty {
+                (ret_ty_for_fn_ty(&ret), !ret.errors.is_empty())
+            } else if let Some(cid) = match op {
+                Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
+                    trace_closure_fn_id(ctx.func, p.local)
+                }
+                _ => None,
+            } {
+                let cf = ctx
+                    .program
+                    .get_fn(cid)
+                    .ok_or_else(|| format!("missing closure fn {cid}"))?;
+                (ctx.type_info.fn_c_ret_ty(cf), cf.is_fallible)
+            } else {
+                (normalize_ty(fallback_ret_ty), false)
+            }
+        }
+    };
+    let err_ty = match &ret_ty {
+        Ty::Named { name, args } if name == "Result" && args.len() >= 2 => args[1].clone(),
+        _ => Ty::Prim(PrimTy::Unit),
+    };
+    Ok((ret_ty, is_fallible, err_ty))
+}
+
+fn ensure_task_box_helper(helpers: &mut HelperEmitter<'_>, has_caps: bool) {
+    if helpers.emitted_task_box {
+        return;
+    }
+    helpers.emitted_task_box = true;
+    helpers
+        .decls
+        .push_str("typedef struct FaroTaskBox {\n    FaroClosure cl;\n");
+    if has_caps {
+        helpers.decls.push_str("    struct FaroCapCtx *caps;\n");
+    }
+    helpers.decls.push_str(
+        "} FaroTaskBox;\n\n\
+         FARO_MAYBE_UNUSED static void faro_task_box_drop(void *payload) {\n\
+         \x20   FaroTaskBox *box = (FaroTaskBox *)payload;\n\
+         \x20   faro_drop_FaroClosure(box->cl);\n\
+         }\n\n",
+    );
+}
+
+fn ensure_task_tramp_helper(
+    helpers: &mut HelperEmitter<'_>,
+    ret_ty: &Ty,
+    has_caps: bool,
+) -> Result<String, String> {
+    let ret_norm = normalize_ty(ret_ty);
+    let ret_c = c_ty_str(helpers.types, &ret_norm)?;
+    let safe_id = mangle_ident(&canonical_elem_type_key(&ret_norm));
+    let fn_name = format!("faro_task_tramp_{safe_id}");
+    if !helpers.emitted_task_tramps.insert(fn_name.clone()) {
+        return Ok(fn_name);
+    }
+    let cap_sig = if has_caps {
+        ", struct FaroCapCtx *"
+    } else {
+        ""
+    };
+    let cap_arg = if has_caps { ", box->caps" } else { "" };
+    let cleanup = if let Some(drop_fn) = helpers.types.drop_fn_name(&ret_norm) {
+        format!("{drop_fn}(ret);")
+    } else {
+        "(void)ret;".to_string()
+    };
+    let _ = writeln!(
+        helpers.decls,
+        "FARO_MAYBE_UNUSED static void {fn_name}(void *raw) {{\n\
+         \x20   FaroTaskBox *box = (FaroTaskBox *)raw;\n\
+         \x20   {ret_c} ret = (({ret_c} (*)(void *{cap_sig}))(box->cl.fn_ptr))(box->cl.env{cap_arg});\n\
+         \x20   {cleanup}\n\
+         }}\n"
+    );
+    Ok(fn_name)
+}
+
+fn lower_task_builtin(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    method: &str,
+    args: &[MirArg],
+    dst_ty: &Ty,
+    call_span: &Span,
+    out: &mut String,
+) -> Result<Option<PreparedCall>, String> {
+    match method {
+        "scope" => {
+            let body_arg = args.first().ok_or("task.scope missing body closure")?;
+            let (ret_ty, is_fallible, err_ty) =
+                resolve_closure_ret_info(ctx, &body_arg.operand, dst_ty)?;
+            let ret_c = c_ty_str(ctx.types, &ret_ty)?;
+            let cl_expr =
+                ctx.lower_operand_expr_cur(&body_arg.operand, None, call_span, out, "    ")?;
+            let cl_var = ctx.next_tmp("scope_cl");
+            let sc_var = ctx.next_tmp("sc");
+            let res_var = ctx.next_tmp("scope_res");
+            let cap_sig = ctx.closure_extra_param_sig();
+            let cap_arg = ctx.closure_extra_arg();
+            let _ = writeln!(out, "    FaroClosure {cl_var} = {cl_expr};");
+            let _ = writeln!(
+                out,
+                "    FaroTaskScope *{sc_var} = faro_task_scope_begin();"
+            );
+            let _ = writeln!(
+                out,
+                "    {ret_c} {res_var} = (({ret_c} (*)(void *, FaroTaskScope *{cap_sig}))({cl_var}.fn_ptr))({cl_var}.env, {sc_var}{cap_arg});"
+            );
+            if is_fallible {
+                let _ = writeln!(
+                    out,
+                    "    if (!{res_var}.is_ok) {{ faro_task_scope_cancel({sc_var}); }}"
+                );
+            }
+            let _ = writeln!(out, "    faro_task_scope_end({sc_var});");
+            Ok(Some(PreparedCall {
+                call_expr: res_var,
+                ret_ty,
+                is_fallible,
+                err_ty,
+            }))
+        }
+        _ => Err(format!("unknown task method `{method}`")),
+    }
+}
+
+fn lower_task_scope_builtin(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    method: &str,
+    args: &[MirArg],
+    dst_expr: &str,
+    call_span: &Span,
+    out: &mut String,
+) -> Result<Option<PreparedCall>, String> {
+    match method {
+        "spawn" | "spawn_parallel" => {
+            let scope_arg = args
+                .first()
+                .ok_or_else(|| format!("TaskScope.{method} missing scope receiver"))?;
+            let task_arg = args
+                .get(1)
+                .ok_or_else(|| format!("TaskScope.{method} missing task closure"))?;
+            let (task_ret_ty, _, _) =
+                resolve_closure_ret_info(ctx, &task_arg.operand, &Ty::Prim(PrimTy::Unit))?;
+            let has_caps = !ctx.cap_analysis.caps.is_empty();
+            ensure_task_box_helper(ctx.helpers, has_caps);
+            let tramp_fn = ensure_task_tramp_helper(ctx.helpers, &task_ret_ty, has_caps)?;
+
+            let sc_expr =
+                ctx.lower_operand_expr_cur(&scope_arg.operand, None, call_span, out, "    ")?;
+            let cl_expr =
+                ctx.lower_operand_expr_cur(&task_arg.operand, None, call_span, out, "    ")?;
+            let sc_var = ctx.next_tmp("sc");
+            let cl_var = ctx.next_tmp("task_cl");
+            let box_var = ctx.next_tmp("task_box");
+            let _ = writeln!(out, "    FaroTaskScope *{sc_var} = {sc_expr};");
+            let _ = writeln!(out, "    FaroClosure {cl_var} = {cl_expr};");
+            let _ = writeln!(
+                out,
+                "    FaroTaskBox *{box_var} = (FaroTaskBox *)faro_rc_alloc(sizeof(FaroTaskBox), FARO_TAG_CLOSURE, faro_task_box_drop);"
+            );
+            let _ = writeln!(out, "    {box_var}->cl = {cl_var};");
+            if has_caps {
+                let cap_val = if ctx.cap_analysis.cap_using_fns.contains(&ctx.func.id) {
+                    "faro_caps"
+                } else {
+                    "NULL"
+                };
+                let _ = writeln!(out, "    {box_var}->caps = {cap_val};");
+            }
+            if method == "spawn_parallel" {
+                let mark_mt_env = match &task_arg.operand {
+                    Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
+                        trace_closure_fn_id(ctx.func, p.local).and_then(|fid| {
+                            let info = ctx.closure_wrappers.wrappers.get(&fid)?;
+                            let cf = ctx.program.get_fn(fid)?;
+                            (info.cap_count > 0
+                                && closure_env_needs_drop(cf, info.cap_count, ctx.types))
+                            .then_some(fid)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(fid) = mark_mt_env {
+                    let _ = writeln!(out, "    faro_env_mark_mt_{}({box_var}->cl.env);", fid.0);
+                } else {
+                    let _ = writeln!(out, "    faro_rc_mark_mt({box_var}->cl.env);");
+                }
+                let _ = writeln!(
+                    out,
+                    "    faro_task_scope_spawn_parallel({sc_var}, {tramp_fn}, {box_var});"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    faro_task_scope_spawn({sc_var}, {tramp_fn}, {box_var});"
+                );
+            }
+            let _ = writeln!(out, "    {dst_expr} = ((FaroUnit){{0}});");
+            Ok(None)
+        }
+        _ => Err(format!("unknown TaskScope method `{method}`")),
+    }
 }

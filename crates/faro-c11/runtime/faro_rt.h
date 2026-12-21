@@ -255,6 +255,30 @@ void *faro_shared_new(const void *val, size_t size, FaroDropFn drop_fn);
 const void *faro_shared_get(const void *ptr);
 bool faro_shared_is_unique(const void *ptr);
 
+static inline void faro_str_mark_mt(FaroStr s) {
+    if (s.is_heap && s.data != NULL) {
+        faro_rc_mark_mt((void *)(uintptr_t)s.data);
+    }
+}
+
+static inline void faro_vec_mark_mt(FaroVec v) {
+    if (v.inner != NULL) {
+        faro_rc_mark_mt((void *)v.inner);
+    }
+}
+
+static inline void faro_map_mark_mt(FaroMap m) {
+    if (m.inner != NULL) {
+        faro_rc_mark_mt((void *)m.inner);
+    }
+}
+
+static inline void faro_store_mark_mt(FaroStore s) {
+    if (s.inner != NULL) {
+        faro_rc_mark_mt((void *)s.inner);
+    }
+}
+
 /* Hosted structured concurrency: Reactor (kqueue/epoll), owned-buffer I/O, and TaskScope */
 typedef struct FaroReactor FaroReactor;
 typedef struct FaroTaskScope FaroTaskScope;

@@ -167,6 +167,7 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
         &closure_wrappers,
         &types,
         &fn_names,
+        opts.freestanding,
         &mut helpers,
         &mut closure_decls,
     )?;
@@ -274,7 +275,7 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     })
 }
 
-fn ret_ty_for_fn_ty(ret: &faro_types::ty::RetTy) -> Ty {
+pub(crate) fn ret_ty_for_fn_ty(ret: &faro_types::ty::RetTy) -> Ty {
     if ret.errors.is_empty() {
         ret.ty.clone()
     } else {
@@ -491,6 +492,12 @@ fn ensure_program_types_registered(
                             args: vec![Ty::Prim(prim)],
                         });
                     }
+                } else if matches!(target.as_str(), "task" | "TaskScope") {
+                    let _ = types.c_type(&Ty::Fn {
+                        params: Vec::new(),
+                        ret: Box::new(faro_types::ty::RetTy::pure(Ty::Prim(PrimTy::Unit))),
+                        uses: Vec::new(),
+                    });
                 }
             }
         }
@@ -536,7 +543,10 @@ fn zero_init_for_ty(
             .map(|inner| zero_init_for_ty(program, types, inner))
             .unwrap_or_else(|| Ok("0".to_string())),
         Ty::Named { name, .. }
-            if matches!(name.as_str(), "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio") =>
+            if matches!(
+                name.as_str(),
+                "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio" | "TaskScope"
+            ) =>
         {
             Ok("NULL".to_string())
         }
@@ -1637,8 +1647,8 @@ fn format_fn_signature(
     Ok(format!("{ret_c} {c_name}({})", params.join(", ")))
 }
 
-struct ClosureWrapperInfo {
-    cap_count: usize,
+pub(crate) struct ClosureWrapperInfo {
+    pub(crate) cap_count: usize,
     old_owner: Option<MirFnId>,
 }
 
@@ -1648,8 +1658,8 @@ struct CoercedTrampoline {
     tramp_name: String,
 }
 
-struct ClosureWrapperPlan {
-    wrappers: BTreeMap<MirFnId, ClosureWrapperInfo>,
+pub(crate) struct ClosureWrapperPlan {
+    pub(crate) wrappers: BTreeMap<MirFnId, ClosureWrapperInfo>,
     coerced: BTreeMap<(MirFnId, String), CoercedTrampoline>,
     next_coerce_idx: usize,
 }
@@ -2022,7 +2032,11 @@ fn collect_closure_wrappers_in_rvalue(
     }
 }
 
-fn closure_env_needs_drop(closure_fn: &MirFn, cap_count: usize, types: &CTypeRegistry) -> bool {
+pub(crate) fn closure_env_needs_drop(
+    closure_fn: &MirFn,
+    cap_count: usize,
+    types: &CTypeRegistry,
+) -> bool {
     closure_fn.params[..cap_count]
         .iter()
         .any(|p| types.drop_fn_name(&p.ty).is_some())
@@ -2036,6 +2050,7 @@ fn emit_closure_wrappers(
     wrapper_plan: &ClosureWrapperPlan,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
+    freestanding: bool,
     helpers: &mut HelperEmitter<'_>,
     out: &mut String,
 ) -> Result<(), String> {
@@ -2090,6 +2105,23 @@ fn emit_closure_wrappers(
                     }
                 }
                 let _ = writeln!(out, "}}\n");
+
+                if !freestanding {
+                    let _ = writeln!(
+                        out,
+                        "FARO_MAYBE_UNUSED static inline void faro_env_mark_mt_{}(void *payload) {{",
+                        fn_id.0
+                    );
+                    out.push_str("    if (payload == NULL) {\n        return;\n    }\n");
+                    out.push_str("    faro_rc_mark_mt(payload);\n");
+                    let _ = writeln!(out, "    {env_c} *env = ({env_c} *)payload;");
+                    for (i, cp) in cap_params.iter().enumerate() {
+                        if let Some(mark_fn) = types.mark_mt_fn_name(&cp.ty) {
+                            let _ = writeln!(out, "    {mark_fn}(env->c{i});");
+                        }
+                    }
+                    let _ = writeln!(out, "}}\n");
+                }
             }
         }
 
@@ -2238,6 +2270,8 @@ pub(crate) struct HelperEmitter<'a> {
     pub(crate) emitted_hash_mix: bool,
     pub(crate) emitted_int_methods: BTreeSet<(String, String)>,
     pub(crate) emitted_atomic_ordering: bool,
+    pub(crate) emitted_task_box: bool,
+    pub(crate) emitted_task_tramps: BTreeSet<String>,
 }
 
 impl<'a> HelperEmitter<'a> {
@@ -2255,6 +2289,8 @@ impl<'a> HelperEmitter<'a> {
             emitted_hash_mix: false,
             emitted_int_methods: BTreeSet::new(),
             emitted_atomic_ordering: false,
+            emitted_task_box: false,
+            emitted_task_tramps: BTreeSet::new(),
         }
     }
 
@@ -2744,7 +2780,7 @@ pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) cap_stack_plan: FnCapStackPlan,
     pub(crate) type_info: &'a ProgramTypeInfo,
     pub(crate) types: &'a CTypeRegistry,
-    closure_wrappers: &'a ClosureWrapperPlan,
+    pub(crate) closure_wrappers: &'a ClosureWrapperPlan,
     pub(crate) fn_names: &'a BTreeMap<MirFnId, String>,
     pub(crate) helpers: &'b mut HelperEmitter<'a>,
     pub(crate) param_map: BTreeMap<LocalId, &'a MirParam>,

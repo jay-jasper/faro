@@ -465,6 +465,7 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
             }
             if let Terminator::Call {
                 callee,
+                args,
                 dst,
                 unwind_fail_bb: Some(_),
                 ..
@@ -514,6 +515,35 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                         args: Vec::new(),
                                     },
                                 );
+                            }
+                            MirCallee::Builtin { target, method }
+                                if target == "task" && method == "scope" =>
+                            {
+                                if let Some(body_arg) = args.first() {
+                                    match &body_arg.operand {
+                                        Operand::Const(MirConst::FnRef(cid)) => {
+                                            callee_fn_id = Some(*cid);
+                                            if let Some(cf) = program.get_fn(*cid) {
+                                                if let Ty::Named { name, args } = &cf.ret_ty {
+                                                    if name == "Result" && args.len() >= 2 {
+                                                        ok = Some(normalize_ty_for_rc(&args[0]));
+                                                        errs.add_ty(program, &args[1]);
+                                                    }
+                                                } else {
+                                                    ok = Some(normalize_ty_for_rc(&cf.ret_ty));
+                                                }
+                                            }
+                                        }
+                                        op => {
+                                            if let Some(Ty::Fn { ret, .. }) =
+                                                operand_ty(program, func, op, None, None)
+                                            {
+                                                ok = Some(normalize_ty_for_rc(&ret.ty));
+                                                errs.add_enum_names(&ret.errors);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             MirCallee::CapOp { cap_name, op_name } => {
                                 let impl_fids = cap_op_impl_fns(program, cap_name, op_name);
@@ -598,6 +628,7 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                     }
                     Terminator::Call {
                         callee,
+                        args,
                         dst,
                         unwind_fail_bb: None,
                         ..
@@ -649,6 +680,45 @@ pub(crate) fn infer_program_type_info(program: &MirProgram) -> ProgramTypeInfo {
                                     ) =>
                             {
                                 changed = true;
+                            }
+                            MirCallee::Builtin { target, method }
+                                if target == "task" && method == "scope" =>
+                            {
+                                if let Some(body_arg) = args.first() {
+                                    match &body_arg.operand {
+                                        Operand::Const(MirConst::FnRef(cid)) => {
+                                            if let Some(cf) = program.get_fn(*cid) {
+                                                if cf.is_fallible {
+                                                    if let Some(fn_errs) =
+                                                        fn_err_collectors.get(cid).cloned()
+                                                    {
+                                                        if fn_err_collectors
+                                                            .entry(func.id)
+                                                            .or_default()
+                                                            .merge(&fn_errs)
+                                                        {
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        op => {
+                                            if let Some(Ty::Fn { ret, .. }) =
+                                                operand_ty(program, func, op, None, None)
+                                            {
+                                                if !ret.errors.is_empty()
+                                                    && fn_err_collectors
+                                                        .entry(func.id)
+                                                        .or_default()
+                                                        .add_enum_names(&ret.errors)
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             MirCallee::CapOp { cap_name, op_name } => {
                                 for cid in cap_op_impl_fns(program, cap_name, op_name) {
@@ -2563,6 +2633,8 @@ fn builtin_arg_mode(target: &str, method: &str, arg_idx: usize) -> ParamMode {
         ("Map", "insert", 1 | 2) => ParamMode::Take,
         ("Store", "insert", 1) => ParamMode::Take,
         ("Shared", "new" | "try_new" | "update", 0) => ParamMode::Take,
+        ("TaskScope", "spawn" | "spawn_parallel", 1) => ParamMode::Take,
+        ("task", "scope", 0) => ParamMode::Borrow,
         ("ui", "vstack" | "hstack" | "button" | "input" | "checkbox", 1) => ParamMode::Take,
         _ => ParamMode::Borrow,
     }

@@ -69,6 +69,7 @@ enum TypeDeclKind {
     },
     Shared {
         c_name: String,
+        inner: Option<Ty>,
     },
     Atomic {
         c_name: String,
@@ -81,9 +82,6 @@ enum TypeDeclKind {
         c_name: String,
     },
     View {
-        c_name: String,
-    },
-    TaskScope {
         c_name: String,
     },
 }
@@ -100,12 +98,11 @@ impl TypeDeclKind {
             | TypeDeclKind::Result { c_name, .. }
             | TypeDeclKind::Range { c_name, .. }
             | TypeDeclKind::ErrorUnion { c_name, .. }
-            | TypeDeclKind::Shared { c_name }
+            | TypeDeclKind::Shared { c_name, .. }
             | TypeDeclKind::Atomic { c_name, .. }
             | TypeDeclKind::Signal { c_name }
             | TypeDeclKind::Closure { c_name }
-            | TypeDeclKind::View { c_name }
-            | TypeDeclKind::TaskScope { c_name } => c_name,
+            | TypeDeclKind::View { c_name } => c_name,
         }
     }
 
@@ -124,8 +121,7 @@ impl TypeDeclKind {
             | TypeDeclKind::View { .. } => RcKind::Composite,
             TypeDeclKind::UnitEnum { .. }
             | TypeDeclKind::Atomic { .. }
-            | TypeDeclKind::Signal { .. }
-            | TypeDeclKind::TaskScope { .. } => RcKind::Copy,
+            | TypeDeclKind::Signal { .. } => RcKind::Copy,
         }
     }
 
@@ -451,6 +447,11 @@ impl CTypeRegistry {
                 self.register_operand_tys(op);
             }
             Rvalue::Closure { captures, .. } => {
+                self.register_ty(&Ty::Fn {
+                    params: Vec::new(),
+                    ret: Box::new(faro_types::ty::RetTy::pure(Ty::Prim(PrimTy::Unit))),
+                    uses: Vec::new(),
+                });
                 for (_, op) in captures {
                     self.register_operand_tys(op);
                 }
@@ -603,6 +604,31 @@ impl CTypeRegistry {
         }
     }
 
+    /// Returns the C11 `mark_mt` function name for `ty` in hosted mode, or `None` if
+    /// `freestanding` is enabled or `ty` is `RcKind::Copy`.
+    pub fn mark_mt_fn_name(&self, ty: &Ty) -> Option<String> {
+        if self.freestanding {
+            return None;
+        }
+        match self.rc_kind(ty) {
+            RcKind::Copy => None,
+            RcKind::RcHeap => Some(match ty {
+                Ty::Prim(PrimTy::String | PrimTy::Str | PrimTy::StaticStr) | Ty::StrLit => {
+                    "faro_str_mark_mt".to_string()
+                }
+                Ty::Named { name, .. } => match name.as_str() {
+                    "String" | "str" => "faro_str_mark_mt".to_string(),
+                    "Vec" | "Bytes" => "faro_vec_mark_mt".to_string(),
+                    "Map" => "faro_map_mark_mt".to_string(),
+                    "Store" => "faro_store_mark_mt".to_string(),
+                    _ => format!("faro_mark_mt_{}", self.c_type_name(ty)),
+                },
+                _ => format!("faro_mark_mt_{}", self.c_type_name(ty)),
+            }),
+            RcKind::Composite => Some(format!("faro_mark_mt_{}", self.c_type_name(ty))),
+        }
+    }
+
     fn rc_heap_op_name(&self, ty: &Ty, is_dup: bool) -> String {
         let verb = if is_dup { "dup" } else { "drop" };
         match ty {
@@ -715,7 +741,7 @@ impl CTypeRegistry {
                 },
                 "PanicInfo" => "rt:panic_info".to_string(),
                 "View" => "decl:view".to_string(),
-                "TaskScope" => "decl:task_scope".to_string(),
+                "TaskScope" => "rt:task_scope".to_string(),
                 _ => format!("user:{name}"),
             },
         }
@@ -901,7 +927,7 @@ impl CTypeRegistry {
                 },
                 "PanicInfo" => "FaroPanicInfo".to_string(),
                 "View" => "FaroView".to_string(),
-                "TaskScope" => "FaroTaskScope".to_string(),
+                "TaskScope" => "FaroTaskScope *".to_string(),
                 _ => {
                     if self.repr_c_structs.contains(name) {
                         mangle_c_export_name(name)
@@ -1025,7 +1051,9 @@ impl CTypeRegistry {
                 }
                 "Shared" => {
                     let c_name = self.c_type_name(ty);
-                    self.decls.insert(key, TypeDeclKind::Shared { c_name });
+                    let inner = args.first().cloned();
+                    self.decls
+                        .insert(key, TypeDeclKind::Shared { c_name, inner });
                     if let Some(inner) = args.first() {
                         self.register_ty(inner);
                     }
@@ -1065,12 +1093,7 @@ impl CTypeRegistry {
                     );
                 }
                 "TaskScope" => {
-                    self.decls.insert(
-                        key,
-                        TypeDeclKind::TaskScope {
-                            c_name: "FaroTaskScope".to_string(),
-                        },
-                    );
+                    // Mapped directly to `FaroTaskScope *` from faro_rt.h.
                 }
                 _ => {
                     if let Some(sdef) = self.user_structs.get(name).cloned() {
@@ -1210,8 +1233,7 @@ impl CTypeRegistry {
             | TypeDeclKind::Shared { .. }
             | TypeDeclKind::Signal { .. }
             | TypeDeclKind::Closure { .. }
-            | TypeDeclKind::View { .. }
-            | TypeDeclKind::TaskScope { .. } => {}
+            | TypeDeclKind::View { .. } => {}
         }
         deps
     }
@@ -1227,7 +1249,7 @@ impl CTypeRegistry {
             Ty::Named { name, args } => match name.as_str() {
                 "String" | "str" | "Bytes" | "Vec" | "Map" | "Store" | "Handle" | "Slice"
                 | "MutSlice" | "StaticSlice" | "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio"
-                | "PanicInfo" => None,
+                | "PanicInfo" | "TaskScope" => None,
                 "Volatile" => args.first().and_then(|inner| self.by_value_dep_key(inner)),
                 _ => {
                     let k = self.canonical_key(ty);
@@ -1366,6 +1388,12 @@ impl CTypeRegistry {
                     out,
                     "FARO_MAYBE_UNUSED static inline void faro_drop_{c_name}({c_name} v);"
                 );
+                if !self.freestanding {
+                    let _ = writeln!(
+                        out,
+                        "FARO_MAYBE_UNUSED static inline void faro_mark_mt_{c_name}({c_name} v);"
+                    );
+                }
             }
             out.push('\n');
 
@@ -1523,7 +1551,7 @@ impl CTypeRegistry {
                 let _ = writeln!(out, "    }} u;");
                 let _ = writeln!(out, "}} {c_name};\n");
             }
-            TypeDeclKind::Shared { c_name } => {
+            TypeDeclKind::Shared { c_name, .. } => {
                 let _ = writeln!(out, "typedef struct {c_name} {{");
                 let _ = writeln!(out, "    void *ptr;");
                 let _ = writeln!(out, "}} {c_name};\n");
@@ -1544,11 +1572,6 @@ impl CTypeRegistry {
                 let _ = writeln!(out, "}} {c_name};\n");
             }
             TypeDeclKind::View { c_name } => {
-                let _ = writeln!(out, "typedef struct {c_name} {{");
-                let _ = writeln!(out, "    void *ptr;");
-                let _ = writeln!(out, "}} {c_name};\n");
-            }
-            TypeDeclKind::TaskScope { c_name } => {
                 let _ = writeln!(out, "typedef struct {c_name} {{");
                 let _ = writeln!(out, "    void *ptr;");
                 let _ = writeln!(out, "}} {c_name};\n");
@@ -1678,8 +1701,7 @@ impl CTypeRegistry {
             }
             TypeDeclKind::UnitEnum { .. }
             | TypeDeclKind::Atomic { .. }
-            | TypeDeclKind::Signal { .. }
-            | TypeDeclKind::TaskScope { .. } => {}
+            | TypeDeclKind::Signal { .. } => {}
         }
         let _ = writeln!(out, "    return v;");
         let _ = writeln!(out, "}}\n");
@@ -1799,10 +1821,164 @@ impl CTypeRegistry {
             }
             TypeDeclKind::UnitEnum { .. }
             | TypeDeclKind::Atomic { .. }
-            | TypeDeclKind::Signal { .. }
-            | TypeDeclKind::TaskScope { .. } => {}
+            | TypeDeclKind::Signal { .. } => {}
         }
         let _ = writeln!(out, "}}\n");
+
+        if !self.freestanding {
+            // mark_mt helper (hosted mode only)
+            let _ = writeln!(
+                out,
+                "FARO_MAYBE_UNUSED static inline void faro_mark_mt_{c_name}({c_name} v) {{"
+            );
+            match decl {
+                TypeDeclKind::Struct { fields, .. } => {
+                    let mut emitted = false;
+                    for (fname, fty) in fields {
+                        if let Some(mark_fn) = self.mark_mt_fn_name(fty) {
+                            let f = mangle_field_name(fname);
+                            let _ = writeln!(out, "    {mark_fn}(v.{f});");
+                            emitted = true;
+                        }
+                    }
+                    if !emitted {
+                        let _ = writeln!(out, "    (void)v;");
+                    }
+                }
+                TypeDeclKind::TaggedEnum { variants, .. } => {
+                    let _ = writeln!(out, "    switch (v.tag) {{");
+                    for (var, tys) in variants {
+                        let non_copy: Vec<(usize, String)> = tys
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, pty)| self.mark_mt_fn_name(pty).map(|f| (i, f)))
+                            .collect();
+                        if non_copy.is_empty() {
+                            continue;
+                        }
+                        let v_tag = mangle_ident(var);
+                        let v_field = mangle_field_name(var);
+                        let _ = writeln!(out, "        case {c_name}_TAG_{v_tag}:");
+                        for (idx, mark_fn) in non_copy {
+                            let _ = writeln!(out, "            {mark_fn}(v.u.{v_field}.f{idx});");
+                        }
+                        let _ = writeln!(out, "            break;");
+                    }
+                    let _ = writeln!(out, "        default:");
+                    let _ = writeln!(out, "            break;");
+                    let _ = writeln!(out, "    }}");
+                }
+                TypeDeclKind::Tuple { elems, .. } => {
+                    let mut emitted = false;
+                    for (idx, ety) in elems.iter().enumerate() {
+                        if let Some(mark_fn) = self.mark_mt_fn_name(ety) {
+                            let _ = writeln!(out, "    {mark_fn}(v.f{idx});");
+                            emitted = true;
+                        }
+                    }
+                    if !emitted {
+                        let _ = writeln!(out, "    (void)v;");
+                    }
+                }
+                TypeDeclKind::Array { elem, len, .. } => {
+                    if *len == 0 {
+                        let _ = writeln!(out, "    (void)v;");
+                    } else if let Some(mark_fn) = self.mark_mt_fn_name(elem) {
+                        let _ = writeln!(out, "    for (size_t i = 0; i < {len}u; i++) {{");
+                        let _ = writeln!(out, "        {mark_fn}(v.data[i]);");
+                        let _ = writeln!(out, "    }}");
+                    } else {
+                        let _ = writeln!(out, "    (void)v;");
+                    }
+                }
+                TypeDeclKind::Option { inner, .. } => {
+                    if let Some(mark_fn) = self.mark_mt_fn_name(inner) {
+                        let _ = writeln!(out, "    if (v.is_some) {{");
+                        let _ = writeln!(out, "        {mark_fn}(v.value);");
+                        let _ = writeln!(out, "    }}");
+                    } else {
+                        let _ = writeln!(out, "    (void)v;");
+                    }
+                }
+                TypeDeclKind::Result { ok, err, .. } => {
+                    match (self.mark_mt_fn_name(ok), self.mark_mt_fn_name(err)) {
+                        (Some(mark_ok), Some(mark_err)) => {
+                            let _ = writeln!(out, "    if (v.is_ok) {{");
+                            let _ = writeln!(out, "        {mark_ok}(v.u.ok);");
+                            let _ = writeln!(out, "    }} else {{");
+                            let _ = writeln!(out, "        {mark_err}(v.u.err);");
+                            let _ = writeln!(out, "    }}");
+                        }
+                        (Some(mark_ok), None) => {
+                            let _ = writeln!(out, "    if (v.is_ok) {{");
+                            let _ = writeln!(out, "        {mark_ok}(v.u.ok);");
+                            let _ = writeln!(out, "    }}");
+                        }
+                        (None, Some(mark_err)) => {
+                            let _ = writeln!(out, "    if (!v.is_ok) {{");
+                            let _ = writeln!(out, "        {mark_err}(v.u.err);");
+                            let _ = writeln!(out, "    }}");
+                        }
+                        (None, None) => {
+                            let _ = writeln!(out, "    (void)v;");
+                        }
+                    }
+                }
+                TypeDeclKind::Range { inner, .. } => {
+                    if let Some(mark_fn) = self.mark_mt_fn_name(inner) {
+                        let _ = writeln!(out, "    {mark_fn}(v.start);");
+                        let _ = writeln!(out, "    {mark_fn}(v.end);");
+                    } else {
+                        let _ = writeln!(out, "    (void)v;");
+                    }
+                }
+                TypeDeclKind::ErrorUnion { errs, .. } => {
+                    let _ = writeln!(out, "    switch (v.tag) {{");
+                    for ename in errs {
+                        let ety = Ty::Named {
+                            name: ename.clone(),
+                            args: Vec::new(),
+                        };
+                        if let Some(mark_fn) = self.mark_mt_fn_name(&ety) {
+                            let e_tag = mangle_ident(ename);
+                            let e_field = mangle_field_name(ename);
+                            let _ = writeln!(out, "        case {c_name}_TAG_{e_tag}:");
+                            let _ = writeln!(out, "            {mark_fn}(v.u.{e_field});");
+                            let _ = writeln!(out, "            break;");
+                        }
+                    }
+                    let _ = writeln!(out, "        default:");
+                    let _ = writeln!(out, "            break;");
+                    let _ = writeln!(out, "    }}");
+                }
+                TypeDeclKind::Shared { inner, .. } => {
+                    let _ = writeln!(out, "    if (v.ptr != NULL) {{");
+                    let _ = writeln!(out, "        faro_rc_mark_mt(v.ptr);");
+                    if let Some(inner_ty) = inner {
+                        if let Some(inner_mark) = self.mark_mt_fn_name(inner_ty) {
+                            let inner_c = self.c_type_name(inner_ty);
+                            let _ = writeln!(
+                                out,
+                                "        {inner_mark}(*(const {inner_c} *)faro_shared_get(v.ptr));"
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "    }}");
+                }
+                TypeDeclKind::View { .. } => {
+                    let _ = writeln!(out, "    faro_rc_mark_mt(v.ptr);");
+                }
+                TypeDeclKind::Closure { .. } => {
+                    let _ = writeln!(out, "    faro_rc_mark_mt(v.env);");
+                }
+                TypeDeclKind::UnitEnum { .. }
+                | TypeDeclKind::Atomic { .. }
+                | TypeDeclKind::Signal { .. } => {
+                    let _ = writeln!(out, "    (void)v;");
+                }
+            }
+            let _ = writeln!(out, "}}\n");
+        }
     }
 }
 

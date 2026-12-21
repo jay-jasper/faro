@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use faro_c11::{compile_c11_exe, write_runtime_files, CcConfig};
+use faro_c11::{compile_c11_exe, emit_c11, write_runtime_files, CcConfig, CodegenOptions};
+use faro_check::{check_workspace_detailed, SourceFile};
+use faro_mir::{lower_workspace, ContractMode, Interpreter, RuntimeConfig};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -232,5 +234,498 @@ int main(void) {
         out.status.code(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn diff_faro_task_scope_spawn_and_spawn_parallel_zero_leaks() {
+    let src = r#"
+static TICKS: Atomic<u64> = Atomic.new(0)
+
+pub fn async_bump(x: u64) -> u64 uses [Async] {
+    return x + 1
+}
+
+pub fn run_tasks(seed: u64, prefix: str) -> u64 uses [Async, Global, Alloc] {
+    let label: String = String.concat([prefix, "-work"])
+    let weight: i64 = 10
+    let done: u64 = task.scope(|s| {
+        s.spawn(|| {
+            let bump: u64 = async_bump(seed).await
+            let _ = TICKS.fetch_add(bump, Ordering.Relaxed)
+        })
+        s.spawn_parallel(|| {
+            if label.len() == 9 && weight == 10 {
+                let _ = TICKS.fetch_add(10, Ordering.Relaxed)
+            }
+        })
+        s.spawn_parallel(|| {
+            if label.as_str() == "faro-work" {
+                let _ = TICKS.fetch_add(10, Ordering.Relaxed)
+            }
+        })
+        return 1
+    }).await
+    return TICKS.load(Ordering.SeqCst) + done
+}
+
+@test
+fn test_task_scope_coop_and_parallel() {
+    TICKS.store(0, Ordering.SeqCst)
+    let total: u64 = run_tasks(4, "faro").await
+    // async_bump(4) = 5; two spawn_parallel tasks add 10 each -> 25; done = 1 -> 26.
+    assert(total == 26)
+    assert(TICKS.load(Ordering.SeqCst) == 25)
+}
+"#;
+
+    let checked = check_workspace_detailed(&[SourceFile {
+        name: "task_scope_diff.faro".to_string(),
+        content: src.to_string(),
+    }]);
+    assert!(
+        checked.diagnostics.is_empty(),
+        "faro_check diagnostics: {:?}",
+        checked.diagnostics
+    );
+    let mir = lower_workspace(&checked).expect("lower_workspace");
+
+    // 1. Interpreter parity check
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.passed == 1 && report.failed == 0 && report.ok,
+        "faro-mir @test suite failed: {report:#?}"
+    );
+
+    // 2. Freestanding mode cleanly rejects task.scope / TaskScope
+    let fs_err = emit_c11(
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: false,
+            check_leaks: false,
+            contract_mode: ContractMode::All,
+            test_filter: None,
+            freestanding: true,
+        },
+    )
+    .expect_err("freestanding mode must reject task.scope/TaskScope");
+    assert!(
+        fs_err.contains("freestanding"),
+        "expected freestanding rejection, got: {fs_err}"
+    );
+
+    // 3. Hosted C11 codegen + -Wpedantic compilation + leak check (faro_rt_live_allocs() == 0)
+    let emitted = emit_c11(
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+            test_filter: None,
+            freestanding: false,
+        },
+    )
+    .expect("emit_c11");
+    assert!(
+        emitted.c_source.contains("faro_task_scope_begin"),
+        "expected faro_task_scope_begin in generated C:\n{}",
+        emitted.c_source
+    );
+    assert!(
+        emitted.c_source.contains("faro_task_scope_spawn_parallel"),
+        "expected faro_task_scope_spawn_parallel in generated C:\n{}",
+        emitted.c_source
+    );
+    assert!(
+        emitted.c_source.contains("faro_env_mark_mt_"),
+        "expected faro_env_mark_mt_ for heap String capture in spawn_parallel:\n{}",
+        emitted.c_source
+    );
+
+    let out = compile_and_run("faro_task_scope_diff", &emitted.c_source);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "native C11 binary failed (status {:?}):\nstdout: {}\nstderr: {}\n\nGenerated C:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        emitted.c_source
+    );
+}
+
+#[test]
+fn mir_task_scope_fallible_body_cancels_queued_tasks_zero_leaks() {
+    use faro_diag::Span;
+    use faro_mir::{
+        MirArg, MirCallee, MirConst, MirFn, MirParam, MirStmt, Operand, Place, Rvalue, Terminator,
+    };
+    use faro_syntax::ast::ParamMode;
+    use faro_types::ty::{PrimTy, RetTy, Ty};
+    use std::collections::BTreeSet;
+
+    let base_src = r#"
+pub enum ScopeErr { Aborted }
+
+static TICKS: Atomic<u64> = Atomic.new(0)
+
+pub fn read_ticks() -> u64 uses [Global] {
+    return TICKS.load(Ordering.SeqCst)
+}
+
+pub fn make_heap_msg() -> String uses [Alloc] {
+    return String.concat(["heap-", "cancel"])
+}
+"#;
+    let checked = check_workspace_detailed(&[SourceFile {
+        name: "task_scope_cancel.faro".to_string(),
+        content: base_src.to_string(),
+    }]);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut prog = lower_workspace(&checked).expect("lower_workspace");
+    let sp = Span::new("task_scope_cancel.faro", 0, 0);
+
+    // Queued cooperative task capturing a heap String and incrementing TICKS if run.
+    let mut task_fn = MirFn::new(
+        "queued_coop_task",
+        "task_scope_cancel.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    task_fn.is_closure = true;
+    let cap_str = task_fn.alloc_local(Some("msg".into()), Ty::Prim(PrimTy::String), false, false);
+    task_fn.params.push(MirParam {
+        local: cap_str,
+        name: "msg".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::String),
+    });
+    let ticks_ref = task_fn.alloc_local(
+        None,
+        Ty::Named {
+            name: "Atomic".into(),
+            args: vec![Ty::Prim(PrimTy::U64)],
+        },
+        false,
+        false,
+    );
+    let old_val = task_fn.alloc_local(None, Ty::Prim(PrimTy::U64), false, false);
+    let bb_ret = task_fn.alloc_block();
+    task_fn.push_stmt(
+        task_fn.entry_block(),
+        MirStmt::Assign(Place::local(ticks_ref), Rvalue::ReadStatic("TICKS".into())),
+    );
+    task_fn.set_terminator(
+        task_fn.entry_block(),
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "Atomic".into(),
+                method: "fetch_add".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(ticks_ref)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::Int(100u64.into(), Ty::Prim(PrimTy::U64))),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Const(MirConst::Int(0u64.into(), Ty::Prim(PrimTy::U64))),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(old_val),
+            next_bb: bb_ret,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    task_fn.set_terminator(bb_ret, Terminator::Return(Operand::Const(MirConst::Unit)));
+    let task_fn_id = prog.alloc_fn(task_fn);
+
+    // Fallible scope body: queues `queued_coop_task` and then fails with `ScopeErr.Aborted`.
+    let mut body_fn = MirFn::new(
+        "failing_scope_body",
+        "task_scope_cancel.faro",
+        Ty::Prim(PrimTy::U64),
+        sp.clone(),
+    );
+    body_fn.is_closure = true;
+    body_fn.is_fallible = true;
+    let b_cap = body_fn.alloc_local(Some("msg".into()), Ty::Prim(PrimTy::String), false, false);
+    let b_scope = body_fn.alloc_local(
+        Some("s".into()),
+        Ty::Named {
+            name: "TaskScope".into(),
+            args: vec![],
+        },
+        false,
+        false,
+    );
+    body_fn.params.push(MirParam {
+        local: b_cap,
+        name: "msg".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Prim(PrimTy::String),
+    });
+    body_fn.params.push(MirParam {
+        local: b_scope,
+        name: "s".into(),
+        mode: ParamMode::Borrow,
+        ty: Ty::Named {
+            name: "TaskScope".into(),
+            args: vec![],
+        },
+    });
+    let cl_local = body_fn.alloc_local(
+        None,
+        Ty::Fn {
+            params: vec![],
+            ret: Box::new(RetTy::pure(Ty::Prim(PrimTy::Unit))),
+            uses: vec![],
+        },
+        false,
+        false,
+    );
+    let spawn_dst = body_fn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+    let err_local = body_fn.alloc_local(
+        None,
+        Ty::Named {
+            name: "ScopeErr".into(),
+            args: vec![],
+        },
+        false,
+        false,
+    );
+    body_fn.push_stmt(
+        body_fn.entry_block(),
+        MirStmt::Assign(
+            Place::local(cl_local),
+            Rvalue::Closure {
+                fn_id: task_fn_id,
+                captures: vec![("msg".into(), Operand::Copy(Place::local(b_cap)))],
+            },
+        ),
+    );
+    let bb_fail = body_fn.alloc_block();
+    body_fn.set_terminator(
+        body_fn.entry_block(),
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "TaskScope".into(),
+                method: "spawn".into(),
+            },
+            args: vec![
+                MirArg {
+                    operand: Operand::Copy(Place::local(b_scope)),
+                    inout_place: None,
+                },
+                MirArg {
+                    operand: Operand::Move(Place::local(cl_local)),
+                    inout_place: None,
+                },
+            ],
+            dst: Place::local(spawn_dst),
+            next_bb: bb_fail,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    body_fn.push_stmt(
+        bb_fail,
+        MirStmt::Assign(
+            Place::local(err_local),
+            Rvalue::Enum {
+                enum_name: "ScopeErr".into(),
+                variant: "Aborted".into(),
+                fields: vec![],
+            },
+        ),
+    );
+    body_fn.set_terminator(
+        bb_fail,
+        Terminator::Fail(Operand::Move(Place::local(err_local))),
+    );
+    let body_fn_id = prog.alloc_fn(body_fn);
+
+    let mut errs = BTreeSet::new();
+    errs.insert("ScopeErr".to_string());
+    let body_fn_ty = Ty::Fn {
+        params: vec![(
+            ParamMode::Borrow,
+            Ty::Named {
+                name: "TaskScope".into(),
+                args: vec![],
+            },
+        )],
+        ret: Box::new(RetTy {
+            ty: Ty::Prim(PrimTy::U64),
+            errors: errs,
+        }),
+        uses: vec![],
+    };
+
+    // Driver @test fn: constructs heap String, runs fallible task.scope, asserts Err & 0 ticks.
+    let mut test_fn = MirFn::new(
+        "test_fallible_scope_cancel",
+        "task_scope_cancel.faro",
+        Ty::Prim(PrimTy::Unit),
+        sp.clone(),
+    );
+    let heap_msg = test_fn.alloc_local(None, Ty::Prim(PrimTy::String), false, false);
+    let scope_cl = test_fn.alloc_local(None, body_fn_ty, false, false);
+    let scope_dst = test_fn.alloc_local(None, Ty::Prim(PrimTy::U64), false, false);
+    let ticks_after = test_fn.alloc_local(None, Ty::Prim(PrimTy::U64), false, false);
+    let eq_zero = test_fn.alloc_local(None, Ty::Prim(PrimTy::Bool), false, false);
+    let assert_ok = test_fn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+    let assert_fail = test_fn.alloc_local(None, Ty::Prim(PrimTy::Unit), false, false);
+
+    let bb_scope_ok = test_fn.alloc_block();
+    let bb_scope_err = test_fn.alloc_block();
+    let bb_assert = test_fn.alloc_block();
+    let bb_done = test_fn.alloc_block();
+    let bb_after_concat = test_fn.alloc_block();
+
+    let make_heap_msg_id = prog.pub_fn_by_name["make_heap_msg"];
+    test_fn.set_terminator(
+        test_fn.entry_block(),
+        Terminator::Call {
+            callee: MirCallee::Fn(make_heap_msg_id),
+            args: vec![],
+            dst: Place::local(heap_msg),
+            next_bb: bb_after_concat,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    test_fn.push_stmt(
+        bb_after_concat,
+        MirStmt::Assign(
+            Place::local(scope_cl),
+            Rvalue::Closure {
+                fn_id: body_fn_id,
+                captures: vec![("msg".into(), Operand::Move(Place::local(heap_msg)))],
+            },
+        ),
+    );
+    test_fn.set_terminator(
+        bb_after_concat,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "task".into(),
+                method: "scope".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Copy(Place::local(scope_cl)),
+                inout_place: None,
+            }],
+            dst: Place::local(scope_dst),
+            next_bb: bb_scope_ok,
+            unwind_fail_bb: Some(bb_scope_err),
+            span: sp.clone(),
+        },
+    );
+    // Unexpected Ok branch: fail test
+    test_fn.set_terminator(
+        bb_scope_ok,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "".into(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Const(MirConst::Bool(false)),
+                inout_place: None,
+            }],
+            dst: Place::local(assert_fail),
+            next_bb: bb_done,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    // Expected Err branch: verify TICKS == 0 (queued task was cancelled!)
+    let read_ticks_id = prog.pub_fn_by_name["read_ticks"];
+    test_fn.set_terminator(
+        bb_scope_err,
+        Terminator::Call {
+            callee: MirCallee::Fn(read_ticks_id),
+            args: vec![],
+            dst: Place::local(ticks_after),
+            next_bb: bb_assert,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    test_fn.push_stmt(
+        bb_assert,
+        MirStmt::Assign(
+            Place::local(eq_zero),
+            Rvalue::Binary(
+                faro_syntax::ast::BinaryOp::Eq,
+                Operand::Move(Place::local(ticks_after)),
+                Operand::Const(MirConst::Int(0u64.into(), Ty::Prim(PrimTy::U64))),
+            ),
+        ),
+    );
+    test_fn.set_terminator(
+        bb_assert,
+        Terminator::Call {
+            callee: MirCallee::Builtin {
+                target: "".into(),
+                method: "assert".into(),
+            },
+            args: vec![MirArg {
+                operand: Operand::Move(Place::local(eq_zero)),
+                inout_place: None,
+            }],
+            dst: Place::local(assert_ok),
+            next_bb: bb_done,
+            unwind_fail_bb: None,
+            span: sp.clone(),
+        },
+    );
+    test_fn.set_terminator(bb_done, Terminator::Return(Operand::Const(MirConst::Unit)));
+    let test_fn_id = prog.alloc_fn(test_fn);
+    prog.tests.push(test_fn_id);
+
+    let mut interp = Interpreter::new(prog.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.passed == 1 && report.failed == 0 && report.ok,
+        "faro-mir fallible cancel test failed: {report:#?}"
+    );
+
+    let emitted = emit_c11(
+        &prog,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+            test_filter: None,
+            freestanding: false,
+        },
+    )
+    .expect("emit_c11");
+    assert!(
+        emitted.c_source.contains("faro_task_scope_cancel"),
+        "expected faro_task_scope_cancel in generated C:\n{}",
+        emitted.c_source
+    );
+
+    let out = compile_and_run("mir_task_scope_cancel", &emitted.c_source);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "native C11 binary failed (status {:?}):\nstdout: {}\nstderr: {}\n\nGenerated C:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        emitted.c_source
     );
 }
