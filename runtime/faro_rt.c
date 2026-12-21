@@ -20,24 +20,34 @@
 #if !defined(__wasm__) && (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
 #define FARO_HOST_POSIX 1
 #define FARO_REACTOR_KQUEUE 1
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/event.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #elif !defined(__wasm__) && defined(__linux__)
 #define FARO_HOST_POSIX 1
 #define FARO_REACTOR_EPOLL 1
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #else
 #define FARO_HOST_POSIX 0
@@ -2511,6 +2521,14 @@ bool faro_env_var(FaroStr key, FaroStr *out) {
     return true;
 }
 
+FaroStr faro_env_temp_dir(void) {
+    const char *td = getenv("TMPDIR");
+    if (td != NULL && td[0] != '\0') {
+        return faro_str_from_bytes(td, strlen(td));
+    }
+    return faro_str_static("/tmp", 4u);
+}
+
 bool faro_fs_read_to_string(FaroStr path, FaroStr *out, int32_t *err_code) {
     char stack_buf[512];
     bool is_heap = false;
@@ -2650,6 +2668,272 @@ bool faro_fs_is_dir(FaroStr path) {
     return ok;
 #else
     (void)path;
+    return false;
+#endif
+}
+
+#if FARO_HOST_POSIX
+static int faro_cmp_cstr_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+#endif
+
+bool faro_fs_read_dir(FaroStr path, FaroVec *out_names, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    char stack_buf[512];
+    bool is_heap = false;
+    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
+    if (cpath == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    DIR *dir = opendir(cpath);
+    int saved_errno = errno;
+    if (is_heap) {
+        faro_rt_free(cpath);
+    }
+    if (dir == NULL) {
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+
+    char **names = NULL;
+    size_t count = 0u;
+    size_t cap = 0u;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (ent == NULL) {
+            int rd_errno = errno;
+            if (rd_errno != 0) {
+                closedir(dir);
+                for (size_t i = 0u; i < count; i += 1u) {
+                    faro_rt_free(names[i]);
+                }
+                faro_rt_free(names);
+                if (err_code != NULL) {
+                    *err_code = faro_errno_to_io_err(rd_errno);
+                }
+                return false;
+            }
+            break;
+        }
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        if (count == cap) {
+            size_t new_cap = (cap == 0u) ? 16u : (cap <= SIZE_MAX / 2u ? cap * 2u : SIZE_MAX);
+            if (new_cap == count || new_cap > SIZE_MAX / sizeof(char *)) {
+                closedir(dir);
+                for (size_t i = 0u; i < count; i += 1u) {
+                    faro_rt_free(names[i]);
+                }
+                faro_rt_free(names);
+                faro_trap("overflow", "directory entry count overflow", __FILE__, (uint32_t)__LINE__);
+            }
+            names = (char **)faro_rt_realloc(names, new_cap * sizeof(char *));
+            cap = new_cap;
+        }
+        size_t nlen = strlen(ent->d_name);
+        char *copy = (char *)faro_rt_malloc(nlen + 1u);
+        memcpy(copy, ent->d_name, nlen + 1u);
+        names[count] = copy;
+        count += 1u;
+    }
+    closedir(dir);
+
+    if (count > 1u) {
+        qsort(names, count, sizeof(char *), faro_cmp_cstr_ptr);
+    }
+
+    FaroVec vec = faro_vec_with_capacity(FARO_ELEM_OPS_STR, count);
+    for (size_t i = 0u; i < count; i += 1u) {
+        FaroStr s = faro_str_from_bytes(names[i], strlen(names[i]));
+        faro_vec_push(&vec, &s);
+        faro_rt_free(names[i]);
+    }
+    faro_rt_free(names);
+
+    if (out_names != NULL) {
+        *out_names = vec;
+    } else {
+        faro_vec_drop(vec);
+    }
+    return true;
+#else
+    (void)path;
+    (void)out_names;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
+
+bool faro_fs_create_dir_all(FaroStr path, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    if (path.len == 0u) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    char stack_buf[512];
+    bool is_heap = false;
+    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
+    if (cpath == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+
+    size_t len = strlen(cpath);
+    while (len > 1u && cpath[len - 1u] == '/') {
+        cpath[len - 1u] = '\0';
+        len -= 1u;
+    }
+
+    if (len == 1u && cpath[0] == '/') {
+        struct stat st;
+        bool ok = (stat("/", &st) == 0 && S_ISDIR(st.st_mode));
+        int saved_errno = errno;
+        if (is_heap) {
+            faro_rt_free(cpath);
+        }
+        if (!ok && err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return ok;
+    }
+
+    for (size_t i = 1u; i < len; i += 1u) {
+        if (cpath[i] == '/' && cpath[i - 1u] != '/') {
+            cpath[i] = '\0';
+            if (mkdir(cpath, 0755) != 0) {
+                int mk_errno = errno;
+                if (mk_errno == EEXIST) {
+                    struct stat st;
+                    if (stat(cpath, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                        if (is_heap) {
+                            faro_rt_free(cpath);
+                        }
+                        if (err_code != NULL) {
+                            *err_code = 2; /* AlreadyExists */
+                        }
+                        return false;
+                    }
+                } else {
+                    if (is_heap) {
+                        faro_rt_free(cpath);
+                    }
+                    if (err_code != NULL) {
+                        *err_code = faro_errno_to_io_err(mk_errno);
+                    }
+                    return false;
+                }
+            }
+            cpath[i] = '/';
+        }
+    }
+
+    bool ok = true;
+    if (mkdir(cpath, 0755) != 0) {
+        int mk_errno = errno;
+        if (mk_errno == EEXIST) {
+            struct stat st;
+            if (stat(cpath, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                ok = false;
+                if (err_code != NULL) {
+                    *err_code = 2; /* AlreadyExists */
+                }
+            }
+        } else {
+            ok = false;
+            if (err_code != NULL) {
+                *err_code = faro_errno_to_io_err(mk_errno);
+            }
+        }
+    }
+    if (is_heap) {
+        faro_rt_free(cpath);
+    }
+    return ok;
+#else
+    (void)path;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
+
+bool faro_fs_remove_file(FaroStr path, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    char stack_buf[512];
+    bool is_heap = false;
+    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
+    if (cpath == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    int rc = unlink(cpath);
+    int saved_errno = errno;
+    if (is_heap) {
+        faro_rt_free(cpath);
+    }
+    if (rc != 0) {
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+    return true;
+#else
+    (void)path;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
+
+bool faro_fs_remove_dir(FaroStr path, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    char stack_buf[512];
+    bool is_heap = false;
+    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
+    if (cpath == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    int rc = rmdir(cpath);
+    int saved_errno = errno;
+    if (is_heap) {
+        faro_rt_free(cpath);
+    }
+    if (rc != 0) {
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+    return true;
+#else
+    (void)path;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
     return false;
 #endif
 }
@@ -2930,5 +3214,417 @@ bool faro_process_exec(
         *err_code = 4; /* Other */
     }
     return false;
+#endif
+}
+
+/* ======================================================================== */
+/* Clock, Rand (CSPRNG), Net (POSIX TCP)                                    */
+/* ======================================================================== */
+
+int64_t faro_clock_now_unix_ms(void) {
+#if FARO_HOST_POSIX
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+#else
+    return 0;
+#endif
+}
+
+int64_t faro_clock_monotonic_ns(void) {
+#if FARO_HOST_POSIX
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
+
+void faro_clock_sleep_ms(int64_t ms) {
+#if FARO_HOST_POSIX
+    if (ms <= 0) {
+        return;
+    }
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000LL);
+    req.tv_nsec = (long)((ms % 1000LL) * 1000000LL);
+    struct timespec rem;
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        req = rem;
+    }
+#else
+    (void)ms;
+#endif
+}
+
+#if FARO_HOST_POSIX
+static bool faro_read_urandom(uint8_t *dst, size_t len) {
+    if (len == 0u) {
+        return true;
+    }
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    size_t got = 0u;
+    while (got < len) {
+        ssize_t n = read(fd, dst + got, len - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    return true;
+}
+#endif
+
+FaroVec faro_rand_bytes(size_t len) {
+    FaroElemOps ops = { 1u, NULL, NULL, NULL, NULL, NULL };
+    FaroVec v = faro_vec_with_capacity(ops, len);
+#if FARO_HOST_POSIX
+    if (len > 0u) {
+        if (!faro_read_urandom((uint8_t *)v.inner->data, len)) {
+            faro_vec_drop(v);
+            faro_trap("io", "failed to read /dev/urandom", __FILE__, (uint32_t)__LINE__);
+        }
+        v.inner->len = len;
+    }
+    return v;
+#else
+    (void)len;
+    faro_vec_drop(v);
+    faro_trap("unsupported", "CSPRNG unavailable on this target", __FILE__, (uint32_t)__LINE__);
+#endif
+}
+
+uint64_t faro_rand_u64(void) {
+#if FARO_HOST_POSIX
+    uint8_t buf[8];
+    if (!faro_read_urandom(buf, sizeof(buf))) {
+        faro_trap("io", "failed to read /dev/urandom", __FILE__, (uint32_t)__LINE__);
+    }
+    uint64_t val = 0u;
+    memcpy(&val, buf, sizeof(val));
+    return val;
+#else
+    faro_trap("unsupported", "CSPRNG unavailable on this target", __FILE__, (uint32_t)__LINE__);
+#endif
+}
+
+bool faro_net_tcp_listen(FaroStr host, int32_t port, int32_t *out_fd, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    if (port < 0 || port > 65535) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    char stack_buf[128];
+    bool is_heap = false;
+    char *chost = faro_str_to_cstr(host, stack_buf, sizeof(stack_buf), &is_heap);
+    if (chost == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    int pton_rc = inet_pton(AF_INET, chost, &addr.sin_addr);
+    if (is_heap) {
+        faro_rt_free(chost);
+    }
+    if (pton_rc != 1) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(errno);
+        }
+        return false;
+    }
+    int yes = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, (socklen_t)sizeof(yes));
+
+    if (bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        int saved_errno = errno;
+        close(fd);
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+    if (listen(fd, 64) != 0) {
+        int saved_errno = errno;
+        close(fd);
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+    if (out_fd != NULL) {
+        *out_fd = (int32_t)fd;
+    } else {
+        close(fd);
+    }
+    return true;
+#else
+    (void)host;
+    (void)port;
+    (void)out_fd;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
+
+int32_t faro_net_tcp_local_port(int32_t fd) {
+#if FARO_HOST_POSIX
+    if (fd < 0) {
+        return -1;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    socklen_t len = (socklen_t)sizeof(addr);
+    if (getsockname((int)fd, (struct sockaddr *)&addr, &len) != 0) {
+        return -1;
+    }
+    if (addr.sin_family != AF_INET) {
+        return -1;
+    }
+    return (int32_t)ntohs(addr.sin_port);
+#else
+    (void)fd;
+    return -1;
+#endif
+}
+
+bool faro_net_tcp_accept(int32_t listener_fd, int32_t *out_fd, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    if (listener_fd < 0) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    int cfd = -1;
+    do {
+        cfd = accept((int)listener_fd, NULL, NULL);
+    } while (cfd < 0 && errno == EINTR);
+    if (cfd < 0) {
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(errno);
+        }
+        return false;
+    }
+    if (out_fd != NULL) {
+        *out_fd = (int32_t)cfd;
+    } else {
+        close(cfd);
+    }
+    return true;
+#else
+    (void)listener_fd;
+    (void)out_fd;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
+
+bool faro_net_tcp_connect(FaroStr host, int32_t port, int32_t *out_fd, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    if (port < 0 || port > 65535) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    char stack_buf[128];
+    bool is_heap = false;
+    char *chost = faro_str_to_cstr(host, stack_buf, sizeof(stack_buf), &is_heap);
+    if (chost == NULL) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    int pton_rc = inet_pton(AF_INET, chost, &addr.sin_addr);
+    if (is_heap) {
+        faro_rt_free(chost);
+    }
+    if (pton_rc != 1) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(errno);
+        }
+        return false;
+    }
+    int rc = 0;
+    do {
+        rc = connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
+        int saved_errno = errno;
+        close(fd);
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+    if (out_fd != NULL) {
+        *out_fd = (int32_t)fd;
+    } else {
+        close(fd);
+    }
+    return true;
+#else
+    (void)host;
+    (void)port;
+    (void)out_fd;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
+
+bool faro_net_tcp_read(int32_t fd, size_t max_bytes, FaroStr *out_data, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    if (fd < 0) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    if (max_bytes == 0u) {
+        if (out_data != NULL) {
+            *out_data = faro_str_static("", 0u);
+        }
+        return true;
+    }
+    char stack_buf[4096];
+    char *buf = stack_buf;
+    bool heap_buf = false;
+    if (max_bytes > sizeof(stack_buf)) {
+        buf = (char *)faro_rt_malloc(max_bytes);
+        heap_buf = true;
+    }
+    ssize_t n = 0;
+    do {
+        n = read((int)fd, buf, max_bytes);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        int saved_errno = errno;
+        if (heap_buf) {
+            faro_rt_free(buf);
+        }
+        if (err_code != NULL) {
+            *err_code = faro_errno_to_io_err(saved_errno);
+        }
+        return false;
+    }
+    if (n == 0) {
+        if (heap_buf) {
+            faro_rt_free(buf);
+        }
+        if (out_data != NULL) {
+            *out_data = faro_str_static("", 0u);
+        }
+        return true;
+    }
+    if (out_data != NULL) {
+        *out_data = faro_str_from_bytes(buf, (size_t)n);
+    }
+    if (heap_buf) {
+        faro_rt_free(buf);
+    }
+    return true;
+#else
+    (void)fd;
+    (void)max_bytes;
+    (void)out_data;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
+
+bool faro_net_tcp_write(int32_t fd, FaroStr data, int64_t *out_written, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    if (fd < 0 || (data.len > 0u && data.data == NULL)) {
+        if (err_code != NULL) {
+            *err_code = 3; /* InvalidInput */
+        }
+        return false;
+    }
+    size_t written = 0u;
+    while (written < data.len) {
+        ssize_t n = write((int)fd, data.data + written, data.len - written);
+        if (n > 0) {
+            written += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            int saved_errno = (n < 0) ? errno : EPIPE;
+            if (err_code != NULL) {
+                *err_code = faro_errno_to_io_err(saved_errno);
+            }
+            return false;
+        }
+    }
+    if (out_written != NULL) {
+        *out_written = (int64_t)written;
+    }
+    return true;
+#else
+    (void)fd;
+    (void)data;
+    (void)out_written;
+    if (err_code != NULL) {
+        *err_code = 4; /* Other */
+    }
+    return false;
+#endif
+}
+
+void faro_net_tcp_close(int32_t fd) {
+#if FARO_HOST_POSIX
+    if (fd >= 0) {
+        (void)close((int)fd);
+    }
+#else
+    (void)fd;
 #endif
 }

@@ -213,3 +213,120 @@ fn test_freestanding_export_and_codegen() {
     assert(fs_c.as_str().contains("static int64_t faro_fn_helper("))
     assert(fs_c.as_str().contains("int64_t custom_entry("))
 }
+
+fn helper_read_dir_ok(path: str) -> Result<Vec<String>, IoErr> {
+    return Fs.read_dir(path)
+}
+
+@test
+fn test_os_primitives_smoke() {
+    assert(Fs.exists("Makefile"))
+    assert(!Fs.is_dir("Makefile"))
+    assert(Fs.is_dir("runtime"))
+
+    let tmp_base = Env.temp_dir()
+    assert(tmp_base.len() > 0)
+    let r_id = Rand.u64()
+    let mut dir_sb = StringBuilder.new()
+    dir_sb.push_str(tmp_base.as_str())
+    dir_sb.push_str("/faro_smoke_")
+    dir_sb.push_str(r_id.to_string().as_str())
+    let test_dir = dir_sb.finish()
+    let sub_dir = String.concat(test_dir.as_str(), "/nested")
+
+    match Fs.create_dir_all(sub_dir.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(Fs.is_dir(sub_dir.as_str()))
+
+    let f_b = String.concat(sub_dir.as_str(), "/b.txt")
+    let f_a = String.concat(sub_dir.as_str(), "/a.txt")
+    match Fs.write(f_b.as_str(), "bbb") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match Fs.write(f_a.as_str(), "aaa") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    match helper_read_dir_ok(sub_dir.as_str()) {
+        Ok(entries) => {
+            assert(entries.len() == 2)
+            assert(ast_str_eq(entries[0].as_str(), "a.txt"))
+            assert(ast_str_eq(entries[1].as_str(), "b.txt"))
+        },
+        Err(_) => assert(false),
+    }
+
+    match Fs.remove_file(f_a.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match Fs.remove_file(f_b.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match Fs.remove_dir(sub_dir.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match Fs.remove_dir(test_dir.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(!Fs.exists(test_dir.as_str()))
+
+    let t0 = Clock.monotonic_ns()
+    let unix_ms = Clock.now_unix_ms()
+    assert(unix_ms > 1700000000000)
+    Clock.sleep_ms(5)
+    let t1 = Clock.monotonic_ns()
+    assert(t1 > t0)
+
+    let rbytes = Rand.bytes(16)
+    assert(rbytes.len() == 16)
+    let r1 = Rand.u64()
+    let r2 = Rand.u64()
+    assert(r1 != r2 || r1 != 0)
+
+    let mut listen_fd: i32 = -1
+    match Net.tcp_listen("127.0.0.1", 0) {
+        Ok(fd) => { listen_fd = fd },
+        Err(_) => assert(false),
+    }
+    assert(listen_fd >= 0)
+    let port = Net.tcp_local_port(listen_fd)
+    assert(port > 0)
+
+    let mut client_fd: i32 = -1
+    match Net.tcp_connect("127.0.0.1", port) {
+        Ok(fd) => { client_fd = fd },
+        Err(_) => assert(false),
+    }
+    assert(client_fd >= 0)
+
+    let mut server_fd: i32 = -1
+    match Net.tcp_accept(listen_fd) {
+        Ok(fd) => { server_fd = fd },
+        Err(_) => assert(false),
+    }
+    assert(server_fd >= 0)
+
+    match Net.tcp_write(client_fd, "hello-faro") {
+        Ok(nw) => assert(nw == 10),
+        Err(_) => assert(false),
+    }
+    match Net.tcp_read(server_fd, 64) {
+        Ok(msg) => assert(ast_str_eq(msg.as_str(), "hello-faro")),
+        Err(_) => assert(false),
+    }
+    Net.tcp_close(client_fd)
+    match Net.tcp_read(server_fd, 64) {
+        Ok(eof_msg) => assert(eof_msg.len() == 0),
+        Err(_) => assert(false),
+    }
+    Net.tcp_close(server_fd)
+    Net.tcp_close(listen_fd)
+}

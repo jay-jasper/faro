@@ -246,6 +246,15 @@ fn cg_c_type(prog: Program, ty: TypeRef) -> String {
             if ty.elem_kind == TypeKind.TyNamed && ast_str_eq(ty.elem_name.as_str(), "ProcessOutput") {
                 return "FaroRes_Proc".to_string()
             }
+            if ty.elem_kind == TypeKind.TyVec {
+                return "FaroRes_VecStr".to_string()
+            }
+            if ty.elem_kind == TypeKind.TyI32 {
+                return "FaroRes_I32".to_string()
+            }
+            if ty.elem_kind == TypeKind.TyI64 {
+                return "FaroRes_I64".to_string()
+            }
             return "FaroRes_Unit".to_string()
         },
         TypeKind.TyNamed => {
@@ -288,6 +297,12 @@ fn cg_dup_expr_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) -
             sb.push_str("faro_sh_res_str_dup(")
         } else if ty.elem_kind == TypeKind.TyNamed && ast_str_eq(ty.elem_name.as_str(), "ProcessOutput") {
             sb.push_str("faro_sh_res_proc_dup(")
+        } else if ty.elem_kind == TypeKind.TyVec {
+            sb.push_str("faro_sh_res_vec_str_dup(")
+        } else if ty.elem_kind == TypeKind.TyI32 {
+            sb.push_str("faro_sh_res_i32_dup(")
+        } else if ty.elem_kind == TypeKind.TyI64 {
+            sb.push_str("faro_sh_res_i64_dup(")
         } else {
             sb.push_str("faro_sh_res_unit_dup(")
         }
@@ -327,6 +342,12 @@ fn cg_drop_stmt_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) 
             sb.push_str("faro_sh_res_str_drop(")
         } else if ty.elem_kind == TypeKind.TyNamed && ast_str_eq(ty.elem_name.as_str(), "ProcessOutput") {
             sb.push_str("faro_sh_res_proc_drop(")
+        } else if ty.elem_kind == TypeKind.TyVec {
+            sb.push_str("faro_sh_res_vec_str_drop(")
+        } else if ty.elem_kind == TypeKind.TyI32 {
+            sb.push_str("faro_sh_res_i32_drop(")
+        } else if ty.elem_kind == TypeKind.TyI64 {
+            sb.push_str("faro_sh_res_i64_drop(")
         } else {
             sb.push_str("faro_sh_res_unit_drop(")
         }
@@ -737,13 +758,18 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                 if ast_str_eq(rname, "StringBuilder") && ast_str_eq(mname, "new") {
                     return type_ref_simple(TypeKind.TyStringBuilder, "StringBuilder")
                 }
-                if ast_str_eq(rname, "Env") && ast_str_eq(mname, "args") {
-                    return TypeRef(
-                        kind: TypeKind.TyVec,
-                        name: "Vec".to_string(),
-                        elem_name: "String".to_string(),
-                        elem_kind: TypeKind.TyString,
-                    )
+                if ast_str_eq(rname, "Env") {
+                    if ast_str_eq(mname, "args") {
+                        return TypeRef(
+                            kind: TypeKind.TyVec,
+                            name: "Vec".to_string(),
+                            elem_name: "String".to_string(),
+                            elem_kind: TypeKind.TyString,
+                        )
+                    }
+                    if ast_str_eq(mname, "temp_dir") {
+                        return type_ref_simple(TypeKind.TyString, "String")
+                    }
                 }
                 if ast_str_eq(rname, "Fs") {
                     if ast_str_eq(mname, "read_to_string") {
@@ -754,7 +780,15 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                             elem_kind: TypeKind.TyString,
                         )
                     }
-                    if ast_str_eq(mname, "write") {
+                    if ast_str_eq(mname, "read_dir") {
+                        return TypeRef(
+                            kind: TypeKind.TyResult,
+                            name: "IoErr".to_string(),
+                            elem_name: "Vec".to_string(),
+                            elem_kind: TypeKind.TyVec,
+                        )
+                    }
+                    if ast_str_eq(mname, "write") || ast_str_eq(mname, "create_dir_all") || ast_str_eq(mname, "remove_file") || ast_str_eq(mname, "remove_dir") {
                         return TypeRef(
                             kind: TypeKind.TyResult,
                             name: "IoErr".to_string(),
@@ -776,6 +810,59 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                         elem_name: "ProcessOutput".to_string(),
                         elem_kind: TypeKind.TyNamed,
                     )
+                }
+                if ast_str_eq(rname, "Clock") {
+                    if ast_str_eq(mname, "now_unix_ms") || ast_str_eq(mname, "monotonic_ns") {
+                        return type_ref_simple(TypeKind.TyI64, "i64")
+                    }
+                    if ast_str_eq(mname, "sleep_ms") {
+                        return type_ref_unit()
+                    }
+                }
+                if ast_str_eq(rname, "Rand") {
+                    if ast_str_eq(mname, "bytes") {
+                        return TypeRef(
+                            kind: TypeKind.TyVec,
+                            name: "Vec".to_string(),
+                            elem_name: "u8".to_string(),
+                            elem_kind: TypeKind.TyU8,
+                        )
+                    }
+                    if ast_str_eq(mname, "u64") {
+                        return type_ref_simple(TypeKind.TyU64, "u64")
+                    }
+                }
+                if ast_str_eq(rname, "Net") {
+                    if ast_str_eq(mname, "tcp_listen") || ast_str_eq(mname, "tcp_accept") || ast_str_eq(mname, "tcp_connect") {
+                        return TypeRef(
+                            kind: TypeKind.TyResult,
+                            name: "IoErr".to_string(),
+                            elem_name: "i32".to_string(),
+                            elem_kind: TypeKind.TyI32,
+                        )
+                    }
+                    if ast_str_eq(mname, "tcp_local_port") {
+                        return type_ref_simple(TypeKind.TyI32, "i32")
+                    }
+                    if ast_str_eq(mname, "tcp_read") {
+                        return TypeRef(
+                            kind: TypeKind.TyResult,
+                            name: "IoErr".to_string(),
+                            elem_name: "String".to_string(),
+                            elem_kind: TypeKind.TyString,
+                        )
+                    }
+                    if ast_str_eq(mname, "tcp_write") {
+                        return TypeRef(
+                            kind: TypeKind.TyResult,
+                            name: "IoErr".to_string(),
+                            elem_name: "i64".to_string(),
+                            elem_kind: TypeKind.TyI64,
+                        )
+                    }
+                    if ast_str_eq(mname, "tcp_close") {
+                        return type_ref_unit()
+                    }
                 }
                 if ast_str_eq(rname, "i64") {
                     return type_ref_simple(TypeKind.TyI64, "i64")
@@ -1012,12 +1099,20 @@ fn cg_emit_match_binds(prog: Program, inout cg: Cg, arm: MatchArm, m_cname: str,
             }
         }
     } else if arm.pat_kind == 2 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
-        let ok_ty = TypeRef(
+        let mut ok_ty = TypeRef(
             kind: scrut_ty.elem_kind,
             name: scrut_ty.elem_name,
             elem_name: "".to_string(),
             elem_kind: TypeKind.TyUnit,
         )
+        if scrut_ty.elem_kind == TypeKind.TyVec {
+            ok_ty = TypeRef(
+                kind: TypeKind.TyVec,
+                name: "Vec".to_string(),
+                elem_name: "String".to_string(),
+                elem_kind: TypeKind.TyString,
+            )
+        }
         let bind_c = cg_alloc_var(inout cg, arm.pat_bind.as_str(), ok_ty, false)
         let ok_c_ty = cg_c_type(prog, ok_ty)
         let mut ok_acc = StringBuilder.new()
@@ -2022,21 +2117,31 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             out.push_str(" = faro_sb_new();\n")
             return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyStringBuilder, "StringBuilder"))
         }
-        if ast_str_eq(rname, "Env") && ast_str_eq(mname, "args") {
-            let tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str("FaroVec ")
-            out.push_str(tmp.as_str())
-            out.push_str(" = faro_env_args();\n")
-            return ExprRes(
-                c_expr: tmp,
-                ty: TypeRef(
-                    kind: TypeKind.TyVec,
-                    name: "Vec".to_string(),
-                    elem_name: "String".to_string(),
-                    elem_kind: TypeKind.TyString,
-                ),
-            )
+        if ast_str_eq(rname, "Env") {
+            if ast_str_eq(mname, "args") {
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroVec ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_env_args();\n")
+                return ExprRes(
+                    c_expr: tmp,
+                    ty: TypeRef(
+                        kind: TypeKind.TyVec,
+                        name: "Vec".to_string(),
+                        elem_name: "String".to_string(),
+                        elem_kind: TypeKind.TyString,
+                    ),
+                )
+            }
+            if ast_str_eq(mname, "temp_dir") && e.arg_len == 0 {
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroStr ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_env_temp_dir();\n")
+                return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyString, "String"))
+            }
         }
         if ast_str_eq(rname, "Fs") {
             if ast_str_eq(mname, "read_to_string") && e.arg_len == 1 {
@@ -2059,6 +2164,26 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     ),
                 )
             }
+            if ast_str_eq(mname, "read_dir") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroRes_VecStr ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_sh_fs_read_dir(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str(");\n")
+                return ExprRes(
+                    c_expr: tmp,
+                    ty: TypeRef(
+                        kind: TypeKind.TyResult,
+                        name: "IoErr".to_string(),
+                        elem_name: "Vec".to_string(),
+                        elem_kind: TypeKind.TyVec,
+                    ),
+                )
+            }
             if ast_str_eq(mname, "write") && e.arg_len == 2 {
                 let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
                 let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
@@ -2072,6 +2197,28 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(r0.c_expr.as_str())
                 out.push_str(", ")
                 out.push_str(r1.c_expr.as_str())
+                out.push_str(");\n")
+                return ExprRes(
+                    c_expr: tmp,
+                    ty: TypeRef(
+                        kind: TypeKind.TyResult,
+                        name: "IoErr".to_string(),
+                        elem_name: "()".to_string(),
+                        elem_kind: TypeKind.TyUnit,
+                    ),
+                )
+            }
+            if (ast_str_eq(mname, "create_dir_all") || ast_str_eq(mname, "remove_file") || ast_str_eq(mname, "remove_dir")) && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroRes_Unit ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_sh_fs_")
+                out.push_str(mname)
+                out.push_str("(")
+                out.push_str(r0.c_expr.as_str())
                 out.push_str(");\n")
                 return ExprRes(
                     c_expr: tmp,
@@ -2143,6 +2290,174 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     elem_kind: TypeKind.TyNamed,
                 ),
             )
+        }
+        if ast_str_eq(rname, "Clock") {
+            if (ast_str_eq(mname, "now_unix_ms") || ast_str_eq(mname, "monotonic_ns")) && e.arg_len == 0 {
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("int64_t ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_clock_")
+                out.push_str(mname)
+                out.push_str("();\n")
+                return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyI64, "i64"))
+            }
+            if ast_str_eq(mname, "sleep_ms") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+                cg_push_indent(inout out, indent)
+                out.push_str("faro_clock_sleep_ms((int64_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str("));\n")
+                return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+            }
+        }
+        if ast_str_eq(rname, "Rand") {
+            if ast_str_eq(mname, "bytes") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroVec ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_rand_bytes((size_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str("));\n")
+                return ExprRes(
+                    c_expr: tmp,
+                    ty: TypeRef(
+                        kind: TypeKind.TyVec,
+                        name: "Vec".to_string(),
+                        elem_name: "u8".to_string(),
+                        elem_kind: TypeKind.TyU8,
+                    ),
+                )
+            }
+            if ast_str_eq(mname, "u64") && e.arg_len == 0 {
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("uint64_t ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_rand_u64();\n")
+                return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyU64, "u64"))
+            }
+        }
+        if ast_str_eq(rname, "Net") {
+            if (ast_str_eq(mname, "tcp_listen") || ast_str_eq(mname, "tcp_connect")) && e.arg_len == 2 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+                let r1 = cg_gen_expr(prog, inout cg, a1, type_ref_simple(TypeKind.TyI32, "i32"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroRes_I32 ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_sh_net_")
+                out.push_str(mname)
+                out.push_str("(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str(", (int32_t)(")
+                out.push_str(r1.c_expr.as_str())
+                out.push_str("));\n")
+                return ExprRes(
+                    c_expr: tmp,
+                    ty: TypeRef(
+                        kind: TypeKind.TyResult,
+                        name: "IoErr".to_string(),
+                        elem_name: "i32".to_string(),
+                        elem_kind: TypeKind.TyI32,
+                    ),
+                )
+            }
+            if ast_str_eq(mname, "tcp_local_port") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI32, "i32"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("int32_t ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_net_tcp_local_port((int32_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str("));\n")
+                return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyI32, "i32"))
+            }
+            if ast_str_eq(mname, "tcp_accept") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI32, "i32"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroRes_I32 ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_sh_net_tcp_accept((int32_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str("));\n")
+                return ExprRes(
+                    c_expr: tmp,
+                    ty: TypeRef(
+                        kind: TypeKind.TyResult,
+                        name: "IoErr".to_string(),
+                        elem_name: "i32".to_string(),
+                        elem_kind: TypeKind.TyI32,
+                    ),
+                )
+            }
+            if ast_str_eq(mname, "tcp_read") && e.arg_len == 2 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI32, "i32"), inout out, indent)
+                let r1 = cg_gen_expr(prog, inout cg, a1, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroRes_Str ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_sh_net_tcp_read((int32_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str("), (size_t)(")
+                out.push_str(r1.c_expr.as_str())
+                out.push_str("));\n")
+                return ExprRes(
+                    c_expr: tmp,
+                    ty: TypeRef(
+                        kind: TypeKind.TyResult,
+                        name: "IoErr".to_string(),
+                        elem_name: "String".to_string(),
+                        elem_kind: TypeKind.TyString,
+                    ),
+                )
+            }
+            if ast_str_eq(mname, "tcp_write") && e.arg_len == 2 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI32, "i32"), inout out, indent)
+                let r1 = cg_gen_expr(prog, inout cg, a1, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroRes_I64 ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_sh_net_tcp_write((int32_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str("), ")
+                out.push_str(r1.c_expr.as_str())
+                out.push_str(");\n")
+                return ExprRes(
+                    c_expr: tmp,
+                    ty: TypeRef(
+                        kind: TypeKind.TyResult,
+                        name: "IoErr".to_string(),
+                        elem_name: "i64".to_string(),
+                        elem_kind: TypeKind.TyI64,
+                    ),
+                )
+            }
+            if ast_str_eq(mname, "tcp_close") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI32, "i32"), inout out, indent)
+                cg_push_indent(inout out, indent)
+                out.push_str("faro_net_tcp_close((int32_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str("));\n")
+                return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+            }
         }
         if (ast_str_eq(rname, "i64") || ast_str_eq(rname, "u64") || ast_str_eq(rname, "u32") || ast_str_eq(rname, "usize") || ast_str_eq(rname, "u8") || ast_str_eq(rname, "i32")) && e.arg_len == 1 {
             let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
@@ -3381,6 +3696,9 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
 
     sb.push_str("typedef struct FaroRes_Str {\n    bool is_ok;\n    FaroStr ok;\n    int32_t err;\n} FaroRes_Str;\n\n")
     sb.push_str("typedef struct FaroRes_Unit {\n    bool is_ok;\n    FaroUnit ok;\n    int32_t err;\n} FaroRes_Unit;\n\n")
+    sb.push_str("typedef struct FaroRes_VecStr {\n    bool is_ok;\n    FaroVec ok;\n    int32_t err;\n} FaroRes_VecStr;\n\n")
+    sb.push_str("typedef struct FaroRes_I32 {\n    bool is_ok;\n    int32_t ok;\n    int32_t err;\n} FaroRes_I32;\n\n")
+    sb.push_str("typedef struct FaroRes_I64 {\n    bool is_ok;\n    int64_t ok;\n    int32_t err;\n} FaroRes_I64;\n\n")
     sb.push_str("typedef struct FaroProcessOutput {\n    int32_t code;\n    FaroStr stdout_str;\n    FaroStr stderr_str;\n} FaroProcessOutput;\n\n")
     sb.push_str("typedef struct FaroRes_Proc {\n    bool is_ok;\n    FaroProcessOutput ok;\n    int32_t err;\n} FaroRes_Proc;\n\n")
 
@@ -3397,6 +3715,17 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
     sb.push_str("static inline FaroRes_Unit faro_sh_res_unit_dup(FaroRes_Unit r) { return r; }\n")
     sb.push_str("static inline void faro_sh_res_unit_drop(FaroRes_Unit r) { (void)r; }\n\n")
 
+    sb.push_str("static inline FaroRes_VecStr faro_sh_res_vec_str_dup(FaroRes_VecStr r) {\n")
+    sb.push_str("    if (r.is_ok) { r.ok = faro_vec_dup(r.ok); }\n    return r;\n}\n")
+    sb.push_str("static inline void faro_sh_res_vec_str_drop(FaroRes_VecStr r) {\n")
+    sb.push_str("    if (r.is_ok) { faro_vec_drop(r.ok); }\n}\n\n")
+
+    sb.push_str("static inline FaroRes_I32 faro_sh_res_i32_dup(FaroRes_I32 r) { return r; }\n")
+    sb.push_str("static inline void faro_sh_res_i32_drop(FaroRes_I32 r) { (void)r; }\n\n")
+
+    sb.push_str("static inline FaroRes_I64 faro_sh_res_i64_dup(FaroRes_I64 r) { return r; }\n")
+    sb.push_str("static inline void faro_sh_res_i64_drop(FaroRes_I64 r) { (void)r; }\n\n")
+
     sb.push_str("static inline FaroRes_Proc faro_sh_res_proc_dup(FaroRes_Proc r) {\n")
     sb.push_str("    if (r.is_ok) { r.ok = faro_dup_ProcessOutput(r.ok); }\n    return r;\n}\n")
     sb.push_str("static inline void faro_sh_res_proc_drop(FaroRes_Proc r) {\n")
@@ -3407,15 +3736,60 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
     sb.push_str("    if (faro_fs_read_to_string(path, &r.ok, &r.err)) { r.is_ok = true; }\n")
     sb.push_str("    faro_str_drop(path);\n    return r;\n}\n\n")
 
+    sb.push_str("static inline FaroRes_VecStr faro_sh_fs_read_dir(FaroStr path) {\n")
+    sb.push_str("    FaroRes_VecStr r;\n    r.is_ok = false;\n    r.ok.inner = NULL;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_fs_read_dir(path, &r.ok, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(path);\n    return r;\n}\n\n")
+
     sb.push_str("static inline FaroRes_Unit faro_sh_fs_write(FaroStr path, FaroStr content) {\n")
     sb.push_str("    FaroRes_Unit r;\n    r.is_ok = false;\n    r.ok._unused = 0;\n    r.err = 0;\n")
     sb.push_str("    if (faro_fs_write(path, content, &r.err)) { r.is_ok = true; }\n")
     sb.push_str("    faro_str_drop(path);\n    faro_str_drop(content);\n    return r;\n}\n\n")
 
+    sb.push_str("static inline FaroRes_Unit faro_sh_fs_create_dir_all(FaroStr path) {\n")
+    sb.push_str("    FaroRes_Unit r;\n    r.is_ok = false;\n    r.ok._unused = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_fs_create_dir_all(path, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(path);\n    return r;\n}\n\n")
+
+    sb.push_str("static inline FaroRes_Unit faro_sh_fs_remove_file(FaroStr path) {\n")
+    sb.push_str("    FaroRes_Unit r;\n    r.is_ok = false;\n    r.ok._unused = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_fs_remove_file(path, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(path);\n    return r;\n}\n\n")
+
+    sb.push_str("static inline FaroRes_Unit faro_sh_fs_remove_dir(FaroStr path) {\n")
+    sb.push_str("    FaroRes_Unit r;\n    r.is_ok = false;\n    r.ok._unused = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_fs_remove_dir(path, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(path);\n    return r;\n}\n\n")
+
     sb.push_str("static inline bool faro_sh_fs_exists(FaroStr path) {\n")
     sb.push_str("    bool ok = faro_fs_exists(path);\n    faro_str_drop(path);\n    return ok;\n}\n")
     sb.push_str("static inline bool faro_sh_fs_is_dir(FaroStr path) {\n")
     sb.push_str("    bool ok = faro_fs_is_dir(path);\n    faro_str_drop(path);\n    return ok;\n}\n\n")
+
+    sb.push_str("static inline FaroRes_I32 faro_sh_net_tcp_listen(FaroStr host, int32_t port) {\n")
+    sb.push_str("    FaroRes_I32 r;\n    r.is_ok = false;\n    r.ok = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_net_tcp_listen(host, port, &r.ok, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(host);\n    return r;\n}\n\n")
+
+    sb.push_str("static inline FaroRes_I32 faro_sh_net_tcp_accept(int32_t fd) {\n")
+    sb.push_str("    FaroRes_I32 r;\n    r.is_ok = false;\n    r.ok = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_net_tcp_accept(fd, &r.ok, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    return r;\n}\n\n")
+
+    sb.push_str("static inline FaroRes_I32 faro_sh_net_tcp_connect(FaroStr host, int32_t port) {\n")
+    sb.push_str("    FaroRes_I32 r;\n    r.is_ok = false;\n    r.ok = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_net_tcp_connect(host, port, &r.ok, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(host);\n    return r;\n}\n\n")
+
+    sb.push_str("static inline FaroRes_Str faro_sh_net_tcp_read(int32_t fd, size_t max_bytes) {\n")
+    sb.push_str("    FaroRes_Str r;\n    r.is_ok = false;\n    r.ok = faro_str_static(\"\", 0);\n    r.err = 0;\n")
+    sb.push_str("    if (faro_net_tcp_read(fd, max_bytes, &r.ok, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    return r;\n}\n\n")
+
+    sb.push_str("static inline FaroRes_I64 faro_sh_net_tcp_write(int32_t fd, FaroStr data) {\n")
+    sb.push_str("    FaroRes_I64 r;\n    r.is_ok = false;\n    r.ok = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_net_tcp_write(fd, data, &r.ok, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(data);\n    return r;\n}\n\n")
 
     sb.push_str("static inline FaroRes_Proc faro_sh_process_exec(FaroStr prog, FaroVec args) {\n")
     sb.push_str("    FaroRes_Proc r;\n    r.is_ok = false;\n    r.ok.code = 0;\n    r.ok.stdout_str = faro_str_static(\"\", 0);\n    r.ok.stderr_str = faro_str_static(\"\", 0);\n    r.err = 0;\n")
@@ -4231,12 +4605,27 @@ fn cg_emit_c11_impl(prog: Program, check_leaks: bool, test_mode: bool, freestand
     sb.push_str("    (void)faro_sh_res_str_drop;\n")
     sb.push_str("    (void)faro_sh_res_unit_dup;\n")
     sb.push_str("    (void)faro_sh_res_unit_drop;\n")
+    sb.push_str("    (void)faro_sh_res_vec_str_dup;\n")
+    sb.push_str("    (void)faro_sh_res_vec_str_drop;\n")
+    sb.push_str("    (void)faro_sh_res_i32_dup;\n")
+    sb.push_str("    (void)faro_sh_res_i32_drop;\n")
+    sb.push_str("    (void)faro_sh_res_i64_dup;\n")
+    sb.push_str("    (void)faro_sh_res_i64_drop;\n")
     sb.push_str("    (void)faro_sh_res_proc_dup;\n")
     sb.push_str("    (void)faro_sh_res_proc_drop;\n")
     sb.push_str("    (void)faro_sh_fs_read;\n")
+    sb.push_str("    (void)faro_sh_fs_read_dir;\n")
     sb.push_str("    (void)faro_sh_fs_write;\n")
+    sb.push_str("    (void)faro_sh_fs_create_dir_all;\n")
+    sb.push_str("    (void)faro_sh_fs_remove_file;\n")
+    sb.push_str("    (void)faro_sh_fs_remove_dir;\n")
     sb.push_str("    (void)faro_sh_fs_exists;\n")
     sb.push_str("    (void)faro_sh_fs_is_dir;\n")
+    sb.push_str("    (void)faro_sh_net_tcp_listen;\n")
+    sb.push_str("    (void)faro_sh_net_tcp_accept;\n")
+    sb.push_str("    (void)faro_sh_net_tcp_connect;\n")
+    sb.push_str("    (void)faro_sh_net_tcp_read;\n")
+    sb.push_str("    (void)faro_sh_net_tcp_write;\n")
     sb.push_str("    (void)faro_sh_process_exec;\n")
     sb.push_str("    (void)faro_sh_io_print;\n")
     sb.push_str("    (void)faro_sh_io_eprint;\n")

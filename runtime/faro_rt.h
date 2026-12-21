@@ -324,12 +324,35 @@ FaroStr faro_sb_finish(FaroStringBuilder sb);
 void faro_rt_set_args(int argc, char **argv);
 FaroVec faro_env_args(void);
 bool faro_env_var(FaroStr key, FaroStr *out);
+FaroStr faro_env_temp_dir(void);
 
 /* Fs capability (err_code matches IoErr: 0=NotFound, 1=PermissionDenied, 2=AlreadyExists, 3=InvalidInput, 4=Other) */
 bool faro_fs_read_to_string(FaroStr path, FaroStr *out, int32_t *err_code);
 bool faro_fs_write(FaroStr path, FaroStr content, int32_t *err_code);
 bool faro_fs_exists(FaroStr path);
 bool faro_fs_is_dir(FaroStr path);
+bool faro_fs_read_dir(FaroStr path, FaroVec *out_names, int32_t *err_code);
+bool faro_fs_create_dir_all(FaroStr path, int32_t *err_code);
+bool faro_fs_remove_file(FaroStr path, int32_t *err_code);
+bool faro_fs_remove_dir(FaroStr path, int32_t *err_code);
+
+/* Clock capability */
+int64_t faro_clock_now_unix_ms(void);
+int64_t faro_clock_monotonic_ns(void);
+void faro_clock_sleep_ms(int64_t ms);
+
+/* Rand capability (CSPRNG) */
+FaroVec faro_rand_bytes(size_t len);
+uint64_t faro_rand_u64(void);
+
+/* Net capability (POSIX TCP) */
+bool faro_net_tcp_listen(FaroStr host, int32_t port, int32_t *out_fd, int32_t *err_code);
+int32_t faro_net_tcp_local_port(int32_t fd);
+bool faro_net_tcp_accept(int32_t listener_fd, int32_t *out_fd, int32_t *err_code);
+bool faro_net_tcp_connect(FaroStr host, int32_t port, int32_t *out_fd, int32_t *err_code);
+bool faro_net_tcp_read(int32_t fd, size_t max_bytes, FaroStr *out_data, int32_t *err_code);
+bool faro_net_tcp_write(int32_t fd, FaroStr data, int64_t *out_written, int32_t *err_code);
+void faro_net_tcp_close(int32_t fd);
 
 /* Io capability */
 void faro_io_print(FaroStr s);
