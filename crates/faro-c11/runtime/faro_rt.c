@@ -832,12 +832,22 @@ uint64_t faro_str_elem_hash(const void *elem) {
     return faro_fnv1a64(s.data, s.len);
 }
 
+void faro_str_elem_mark_mt(void *elem) {
+    if (elem == NULL) {
+        return;
+    }
+    FaroStr s;
+    memcpy(&s, elem, sizeof(FaroStr));
+    faro_str_mark_mt(s);
+}
+
 const FaroElemOps FARO_ELEM_OPS_STR = {
     sizeof(FaroStr),
     faro_str_elem_dup,
     faro_str_elem_drop,
     faro_str_elem_eq,
-    faro_str_elem_hash
+    faro_str_elem_hash,
+    faro_str_elem_mark_mt
 };
 
 /* FaroVec: RC-managed dynamic array with FBIP unique-in-place / CoW mutation */
@@ -1144,6 +1154,21 @@ FaroSlice faro_vec_as_mut_slice(FaroVec *v) {
     FaroVec view;
     view.inner = vec;
     return faro_vec_as_slice(view);
+}
+
+void faro_vec_mark_mt(FaroVec v) {
+    if (v.inner == NULL) {
+        return;
+    }
+    faro_rc_mark_mt((void *)v.inner);
+    if (v.inner->ops.mark_mt_elem != NULL) {
+        for (size_t i = 0u; i < v.inner->len; i += 1u) {
+            void *slot = v.inner->ops.elem_size > 0u
+                ? (void *)(v.inner->data + i * v.inner->ops.elem_size)
+                : (void *)&v.inner->zero_dummy;
+            v.inner->ops.mark_mt_elem(slot);
+        }
+    }
 }
 
 /* FaroMap: RC-managed open-addressed hash table with linear probing and tombstones */
@@ -1503,6 +1528,26 @@ bool faro_map_remove(FaroMap *m, const void *key, void *out_val) {
     return true;
 }
 
+void faro_map_mark_mt(FaroMap m) {
+    if (m.inner == NULL) {
+        return;
+    }
+    faro_rc_mark_mt((void *)m.inner);
+    if (m.inner->states != NULL &&
+        (m.inner->key_ops.mark_mt_elem != NULL || m.inner->val_ops.mark_mt_elem != NULL)) {
+        for (size_t i = 0u; i < m.inner->cap; i += 1u) {
+            if (m.inner->states[i] == FARO_MAP_OCCUPIED) {
+                if (m.inner->key_ops.mark_mt_elem != NULL) {
+                    m.inner->key_ops.mark_mt_elem(faro_map_key_slot(m.inner, i));
+                }
+                if (m.inner->val_ops.mark_mt_elem != NULL) {
+                    m.inner->val_ops.mark_mt_elem(faro_map_val_slot(m.inner, i));
+                }
+            }
+        }
+    }
+}
+
 /* FaroStore: RC-managed generational arena */
 struct FaroStoreInner {
     FaroElemOps ops;
@@ -1736,6 +1781,23 @@ FaroStoreStats faro_store_stats(FaroStore s) {
         stats.total_removes = s.inner->total_removes;
     }
     return stats;
+}
+
+void faro_store_mark_mt(FaroStore s) {
+    if (s.inner == NULL) {
+        return;
+    }
+    faro_rc_mark_mt((void *)s.inner);
+    if (s.inner->ops.mark_mt_elem != NULL) {
+        for (size_t i = 0u; i < s.inner->total_slots; i += 1u) {
+            if (s.inner->occupied[i] != 0u) {
+                void *slot = s.inner->ops.elem_size > 0u
+                    ? (void *)(s.inner->elems + i * s.inner->ops.elem_size)
+                    : (void *)&s.inner->zero_dummy;
+                s.inner->ops.mark_mt_elem(slot);
+            }
+        }
+    }
 }
 
 /* Shared<T> heap payload helpers */

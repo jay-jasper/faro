@@ -83,7 +83,7 @@ int main(void) {
 
     const char *msg = "hello faro";
     size_t msg_len = strlen(msg);
-    FaroElemOps u8_ops = { sizeof(uint8_t), NULL, NULL, NULL, NULL };
+    FaroElemOps u8_ops = { sizeof(uint8_t), NULL, NULL, NULL, NULL, NULL };
     FaroVec write_vec = faro_vec_new(u8_ops);
     for (size_t i = 0u; i < msg_len; i += 1u) {
         uint8_t b = (uint8_t)msg[i];
@@ -722,6 +722,114 @@ pub fn make_heap_msg() -> String uses [Alloc] {
     );
 
     let out = compile_and_run("mir_task_scope_cancel", &emitted.c_source);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "native C11 binary failed (status {:?}):\nstdout: {}\nstderr: {}\n\nGenerated C:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        emitted.c_source
+    );
+}
+
+#[test]
+fn task_scope_spawn_parallel_nested_vec_string_and_indirect_closure() {
+    let src = r#"
+static SCORE: Atomic<u64> = Atomic.new(0)
+
+pub fn make_words(prefix: str) -> Vec<String> uses [Alloc] {
+    let mut words: Vec<String> = Vec.new()
+    words.push(String.concat([prefix, "-alpha"]))
+    words.push(String.concat([prefix, "-beta"]))
+    return words
+}
+
+pub fn run_parallel_indirect(flag: bool) -> u64 uses [Alloc, Async, Global] {
+    let words: Vec<String> = make_words("faro")
+    let bonus: String = String.concat(["indirect", "-ok"])
+    let done: u64 = task.scope(|s| {
+        // Direct parallel task capturing Vec<String> (inner FaroStrs must be marked MT)
+        s.spawn_parallel(|| {
+            if words.len() == 2 && words[0].as_str() == "faro-alpha" && words[1].as_str() == "faro-beta" {
+                let mut copied: Vec<String> = words.copy()
+                copied.push(String.concat(["local", "-item"]))
+                if copied.len() == 3 {
+                    let _ = SCORE.fetch_add(10, Ordering.Relaxed)
+                }
+            }
+        })
+
+        // Indirect closure routed through a conditional local binding before spawn_parallel
+        let task: fn() = if flag {
+            || {
+                if words.len() == 2 && bonus.as_str() == "indirect-ok" {
+                    let _ = SCORE.fetch_add(20, Ordering.Relaxed)
+                }
+            }
+        } else {
+            || {
+                let _ = SCORE.fetch_add(1, Ordering.Relaxed)
+            }
+        }
+        s.spawn_parallel(task)
+        return 1
+    }).await
+    return SCORE.load(Ordering.SeqCst) + done
+}
+
+@test
+fn test_spawn_parallel_nested_vec_string_and_indirect_closure() {
+    SCORE.store(0, Ordering.SeqCst)
+    let total: u64 = run_parallel_indirect(true).await
+    assert(total == 31)
+    assert(SCORE.load(Ordering.SeqCst) == 30)
+}
+"#;
+
+    let checked = check_workspace_detailed(&[SourceFile {
+        name: "task_scope_nested_indirect.faro".to_string(),
+        content: src.to_string(),
+    }]);
+    assert!(
+        checked.diagnostics.is_empty(),
+        "faro_check diagnostics: {:?}",
+        checked.diagnostics
+    );
+    let mir = lower_workspace(&checked).expect("lower_workspace");
+
+    let mut interp = Interpreter::new(mir.clone(), RuntimeConfig::default());
+    let report = interp.run_tests(None);
+    assert!(
+        report.passed == 1 && report.failed == 0 && report.ok,
+        "faro-mir @test suite failed: {report:#?}"
+    );
+
+    let emitted = emit_c11(
+        &mir,
+        &CodegenOptions {
+            emit_main: false,
+            emit_tests: true,
+            check_leaks: true,
+            contract_mode: ContractMode::All,
+            test_filter: None,
+            freestanding: false,
+            ..Default::default()
+        },
+    )
+    .expect("emit_c11");
+    assert!(
+        emitted.c_source.contains("faro_vec_mark_mt"),
+        "expected faro_vec_mark_mt in generated C:\n{}",
+        emitted.c_source
+    );
+    assert!(
+        emitted.c_source.contains(".mark_mt = faro_env_mark_mt_"),
+        "expected .mark_mt field populated on capturing FaroClosure:\n{}",
+        emitted.c_source
+    );
+
+    let out = compile_and_run("faro_task_scope_nested_indirect", &emitted.c_source);
     assert_eq!(
         out.status.code(),
         Some(0),

@@ -2324,7 +2324,7 @@ fn emit_closure_wrappers(
                 if !freestanding {
                     let _ = writeln!(
                         out,
-                        "FARO_MAYBE_UNUSED static inline void faro_env_mark_mt_{}(void *payload) {{",
+                        "FARO_MAYBE_UNUSED static void faro_env_mark_mt_{}(void *payload) {{",
                         fn_id.0
                     );
                     out.push_str("    if (payload == NULL) {\n        return;\n    }\n");
@@ -3298,7 +3298,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             MirConst::FnRef(id) => {
                 let tramp = self.tramp_name_for_fn(*id, expected_ty);
                 Ok(format!(
-                    "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = NULL }})"
+                    "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = NULL, .mark_mt = NULL }})"
                 ))
             }
         }
@@ -6016,7 +6016,7 @@ fn lower_rvalue_expr(
             let needs_old_ctx = ctx.old_ctx_plan.fn_old_owner.contains_key(fn_id);
             if captures.is_empty() && !needs_old_ctx {
                 return Ok(format!(
-                    "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = NULL }})"
+                    "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = NULL, .mark_mt = NULL }})"
                 ));
             }
             if ctx.freestanding {
@@ -6035,10 +6035,15 @@ fn lower_rvalue_expr(
                 cap_exprs.push(ctx.lower_operand_expr_cur(op, cap_ty, span, out, "    ")?);
             }
             let env_c = format!("FaroEnv_{}", fn_id.0);
-            let drop_fn = if !captures.is_empty()
-                && closure_env_needs_drop(closure_fn, captures.len(), ctx.types)
-            {
+            let needs_drop = !captures.is_empty()
+                && closure_env_needs_drop(closure_fn, captures.len(), ctx.types);
+            let drop_fn = if needs_drop {
                 format!("faro_env_drop_{}", fn_id.0)
+            } else {
+                "NULL".to_string()
+            };
+            let mark_mt_fn = if !ctx.freestanding && needs_drop {
+                format!("faro_env_mark_mt_{}", fn_id.0)
             } else {
                 "NULL".to_string()
             };
@@ -6054,7 +6059,7 @@ fn lower_rvalue_expr(
                 let _ = writeln!(out, "    {env_var}->old_ctx = faro_old_ctx;");
             }
             Ok(format!(
-                "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = {env_var} }})"
+                "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = {env_var}, .mark_mt = {mark_mt_fn} }})"
             ))
         }
         Rvalue::ReadOld(slot_name) => {

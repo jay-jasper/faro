@@ -237,3 +237,87 @@ contract {
         );
     }
 }
+
+#[test]
+fn disproves_unguarded_oob_in_loop_header_quantifier_and_violated_helper_require() {
+    // 1. Unguarded OOB in loop condition (`while xs[i] != 0`)
+    let oob_loop_cond_src = r#"
+@verify
+pub fn loop_cond_oob(xs: Slice<u32>) -> usize
+contract {
+    ensure result <= xs.len()
+} {
+    let mut i: usize = 0
+    while xs[i] != 0
+        invariant i <= xs.len()
+        decreases xs.len() - i
+    {
+        i = i + 1
+    }
+    return i
+}
+"#;
+    let prog1 = compile_src("loop_cond_oob.faro", oob_loop_cond_src);
+    let rep1 = prove_workspace_tier3(&prog1, 5_000);
+    assert_eq!(rep1.len(), 1);
+    if z3_available() {
+        assert!(
+            matches!(rep1[0].status, SmtStatus::Counterexample(_)),
+            "expected Counterexample for unguarded OOB in loop condition, got {:?}\nscript:\n{}",
+            rep1[0].status,
+            rep1[0].smt2_script
+        );
+    }
+
+    // 2. Unguarded OOB in quantifier (`ensure forall(0..n, |j| xs[j] != key)` with `n == 100`)
+    let oob_quant_src = r#"
+@verify
+pub fn quant_oob(xs: Slice<u32>, key: u32, n: usize) -> bool
+contract {
+    require n == 100
+    ensure forall(0..n, |j| xs[j] != key)
+} {
+    return true
+}
+"#;
+    let prog2 = compile_src("quant_oob.faro", oob_quant_src);
+    let rep2 = prove_workspace_tier3(&prog2, 5_000);
+    assert_eq!(rep2.len(), 1);
+    if z3_available() {
+        assert!(
+            matches!(rep2[0].status, SmtStatus::Counterexample(_)),
+            "expected Counterexample for unguarded OOB in quantifier, got {:?}\nscript:\n{}",
+            rep2[0].status,
+            rep2[0].smt2_script
+        );
+    }
+
+    // 3. Calling a helper whose `require` is violated
+    let violated_req_src = r#"
+pub fn require_pos(x: i64) -> i64
+contract {
+    require x > 0
+} {
+    return x - 1
+}
+
+@verify
+pub fn call_helper_bad(n: i64) -> i64
+contract {
+    ensure result >= -1
+} {
+    return require_pos(n)
+}
+"#;
+    let prog3 = compile_src("violated_req.faro", violated_req_src);
+    let rep3 = prove_workspace_tier3(&prog3, 5_000);
+    assert_eq!(rep3.len(), 1);
+    if z3_available() {
+        assert!(
+            matches!(rep3[0].status, SmtStatus::Counterexample(_)),
+            "expected Counterexample for violated helper require, got {:?}\nscript:\n{}",
+            rep3[0].status,
+            rep3[0].smt2_script
+        );
+    }
+}

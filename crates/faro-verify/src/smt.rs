@@ -782,29 +782,57 @@ fn build_function_vcs(
         entry_params.push(val);
     }
 
+    let mut old_safety = Vec::new();
     let mut old_env = BTreeMap::new();
     for cap in &func.old_captures {
         let Some(cap_fn) = program.get_fn(cap.eval_fn) else {
             return Err(format!("missing old capture fn {}", cap.eval_fn));
         };
-        let val = eval_pure_fn_value(&mut ctx, cap_fn, &entry_params, &old_env, 0)?;
+        let val = eval_pure_fn_value(
+            &mut ctx,
+            cap_fn,
+            &entry_params,
+            &old_env,
+            &SmtExpr::Bool(true),
+            true,
+            0,
+            &mut old_safety,
+        )?;
         old_env.insert(cap.slot_name.clone(), val);
     }
 
     let mut req_exprs = Vec::with_capacity(func.requires.len());
+    let mut req_safety = Vec::new();
     for req in &func.requires {
         let Some(req_fn) = program.get_fn(req.eval_fn) else {
             return Err(format!("missing require fn {}", req.eval_fn));
         };
+        let prev_reqs = SmtExpr::and(req_exprs.clone());
         req_exprs.push(eval_predicate_fn(
             &mut ctx,
             req_fn,
             &entry_params,
             &old_env,
+            &prev_reqs,
+            true,
             0,
+            &mut req_safety,
         )?);
     }
     let requires_expr = SmtExpr::and(req_exprs);
+
+    for (label, cond, safety_vc) in old_safety {
+        ctx.push_obligation(
+            format!("old capture {label}"),
+            SmtExpr::implies(SmtExpr::and(vec![requires_expr.clone(), cond]), safety_vc),
+        );
+    }
+    for (label, cond, safety_vc) in req_safety {
+        ctx.push_obligation(
+            format!("require {label}"),
+            SmtExpr::implies(cond, safety_vc),
+        );
+    }
 
     let cfg = analyze_cfg(func);
     if cfg.headers.is_empty() {
@@ -925,6 +953,47 @@ fn analyze_cfg(func: &MirFn) -> CfgAnalysis {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_ensure_obligations(
+    ctx: &mut SmtCtx<'_>,
+    func: &MirFn,
+    entry_params: &[SmtVal],
+    ret_val: &SmtVal,
+    old_env: &BTreeMap<String, SmtVal>,
+    guard: &SmtExpr,
+    path_desc: &str,
+) -> Result<(), String> {
+    for ens in &func.ensures {
+        let Some(ens_fn) = ctx.program.get_fn(ens.eval_fn) else {
+            return Err(format!("missing ensure fn {}", ens.eval_fn));
+        };
+        let mut ens_args = entry_params.to_vec();
+        ens_args.push(ret_val.clone());
+        let mut ens_safety = Vec::new();
+        let ens_cond = eval_predicate_fn(
+            ctx,
+            ens_fn,
+            &ens_args,
+            old_env,
+            guard,
+            true,
+            0,
+            &mut ens_safety,
+        )?;
+        for (label, cond, safety_vc) in ens_safety {
+            ctx.push_obligation(
+                format!("ensure `{}` {label} ({path_desc})", ens.label),
+                SmtExpr::implies(cond, safety_vc),
+            );
+        }
+        ctx.push_obligation(
+            format!("ensure `{}` ({path_desc})", ens.label),
+            SmtExpr::implies(guard.clone(), ens_cond),
+        );
+    }
+    Ok(())
+}
+
 fn prove_loop_free(
     ctx: &mut SmtCtx<'_>,
     func: &MirFn,
@@ -956,21 +1025,16 @@ fn prove_loop_free(
     }
 
     for (path_idx, (path_cond, _env, ret_val)) in dag_res.returns.iter().enumerate() {
-        for ens in &func.ensures {
-            let Some(ens_fn) = ctx.program.get_fn(ens.eval_fn) else {
-                return Err(format!("missing ensure fn {}", ens.eval_fn));
-            };
-            let mut ens_args = entry_params.to_vec();
-            ens_args.push(ret_val.clone());
-            let ens_cond = eval_predicate_fn(ctx, ens_fn, &ens_args, old_env, 0)?;
-            ctx.push_obligation(
-                format!("ensure `{}` (path #{path_idx})", ens.label),
-                SmtExpr::implies(
-                    SmtExpr::and(vec![requires_expr.clone(), path_cond.clone()]),
-                    ens_cond,
-                ),
-            );
-        }
+        let guard = SmtExpr::and(vec![requires_expr.clone(), path_cond.clone()]);
+        push_ensure_obligations(
+            ctx,
+            func,
+            entry_params,
+            ret_val,
+            old_env,
+            &guard,
+            &format!("path #{path_idx}"),
+        )?;
     }
 
     Ok(())
@@ -1121,6 +1185,7 @@ fn merge_envs(
 struct HeaderEval {
     invariants: Vec<(String, SmtExpr)>,
     loop_cond: SmtExpr,
+    safety: Vec<(String, SmtExpr, SmtExpr)>,
 }
 
 fn eval_loop_header(
@@ -1130,6 +1195,7 @@ fn eval_loop_header(
     hdr: BlockId,
     state: &SymEnv,
     old_env: &BTreeMap<String, SmtVal>,
+    check_safety: bool,
 ) -> Result<HeaderEval, String> {
     let mut dag_res = DagResult::default();
     let stop = StopCondition::AtTerminator {
@@ -1143,7 +1209,7 @@ fn eval_loop_header(
         state.clone(),
         SmtExpr::Bool(true),
         old_env,
-        false,
+        check_safety,
         &stop,
         0,
         &mut dag_res,
@@ -1172,7 +1238,18 @@ fn eval_loop_header(
             Terminator::Branch { cond, .. } => cond,
             _ => return Err("expected branch terminator at loop header exit".to_string()),
         };
-        let raw_cond = eval_operand_pure(ctx, func, &env, old_env, cond_op, 0)?.as_bool()?;
+        let raw_cond = eval_operand(
+            ctx,
+            func,
+            &env,
+            old_env,
+            cond_op,
+            &path_cond,
+            check_safety,
+            0,
+            &mut dag_res.safety,
+        )?
+        .as_bool()?;
         let loop_continues = if decomp.body_to_exit_is_then {
             raw_cond
         } else {
@@ -1184,20 +1261,24 @@ fn eval_loop_header(
     Ok(HeaderEval {
         invariants,
         loop_cond: SmtExpr::or(cond_branches),
+        safety: dag_res.safety,
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn eval_decreases_exprs(
     ctx: &mut SmtCtx<'_>,
     func: &MirFn,
     body_bb: BlockId,
     state: &SymEnv,
     old_env: &BTreeMap<String, SmtVal>,
-) -> Result<Vec<(String, SmtExpr)>, String> {
+    check_safety: bool,
+) -> Result<(Vec<(String, SmtExpr)>, Vec<(String, SmtExpr, SmtExpr)>), String> {
     let mut env = state.clone();
     let mut cur = body_bb;
     let mut visited = BTreeSet::new();
     let mut out = Vec::new();
+    let mut safety_out = Vec::new();
 
     while visited.insert(cur) {
         let bb = &func.blocks[cur.0];
@@ -1209,13 +1290,24 @@ fn eval_decreases_exprs(
                     cond,
                     ..
                 } => {
-                    let val = eval_operand_pure(ctx, func, &env, old_env, cond, 0)?.as_int()?;
+                    let val = eval_operand(
+                        ctx,
+                        func,
+                        &env,
+                        old_env,
+                        cond,
+                        &SmtExpr::Bool(true),
+                        check_safety,
+                        0,
+                        &mut safety_out,
+                    )?
+                    .as_int()?;
                     out.push((label.clone(), val));
                 }
                 MirStmt::ContractCheck { .. } | MirStmt::Nop | MirStmt::DiscardUnique { .. } => {}
                 MirStmt::Assign(place, rval) => {
                     if !out.is_empty() {
-                        return Ok(out);
+                        return Ok((out, safety_out));
                     }
                     let dst_ty = place_ty(func, place).ok();
                     let val = eval_rvalue(
@@ -1226,9 +1318,9 @@ fn eval_decreases_exprs(
                         rval,
                         dst_ty.as_ref(),
                         &SmtExpr::Bool(true),
-                        false,
+                        check_safety,
                         0,
-                        &mut Vec::new(),
+                        &mut safety_out,
                     )?;
                     assign_place(
                         ctx,
@@ -1237,12 +1329,12 @@ fn eval_decreases_exprs(
                         place,
                         val,
                         &SmtExpr::Bool(true),
-                        false,
+                        check_safety,
                         0,
-                        &mut Vec::new(),
+                        &mut safety_out,
                     )?;
                 }
-                _ => return Ok(out),
+                _ => return Ok((out, safety_out)),
             }
         }
         match &bb.terminator {
@@ -1262,9 +1354,9 @@ fn eval_decreases_exprs(
                     callee,
                     args,
                     &SmtExpr::Bool(true),
-                    false,
+                    check_safety,
                     0,
-                    &mut Vec::new(),
+                    &mut safety_out,
                 )?;
                 assign_place(
                     ctx,
@@ -1273,16 +1365,16 @@ fn eval_decreases_exprs(
                     dst,
                     res,
                     &SmtExpr::Bool(true),
-                    false,
+                    check_safety,
                     0,
-                    &mut Vec::new(),
+                    &mut safety_out,
                 )?;
                 cur = *next_bb;
             }
             _ => break,
         }
     }
-    Ok(out)
+    Ok((out, safety_out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1322,37 +1414,36 @@ fn prove_single_loop(
     }
 
     for (path_idx, (path_cond, _env, ret_val)) in pre_res.returns.iter().enumerate() {
-        for ens in &func.ensures {
-            let Some(ens_fn) = ctx.program.get_fn(ens.eval_fn) else {
-                return Err(format!("missing ensure fn {}", ens.eval_fn));
-            };
-            let mut ens_args = entry_params.to_vec();
-            ens_args.push(ret_val.clone());
-            let ens_cond = eval_predicate_fn(ctx, ens_fn, &ens_args, old_env, 0)?;
-            ctx.push_obligation(
-                format!("ensure `{}` (pre-loop path #{path_idx})", ens.label),
-                SmtExpr::implies(
-                    SmtExpr::and(vec![requires_expr.clone(), path_cond.clone()]),
-                    ens_cond,
-                ),
-            );
-        }
+        let guard = SmtExpr::and(vec![requires_expr.clone(), path_cond.clone()]);
+        push_ensure_obligations(
+            ctx,
+            func,
+            entry_params,
+            ret_val,
+            old_env,
+            &guard,
+            &format!("pre-loop path #{path_idx}"),
+        )?;
     }
 
     if pre_res.stopped.is_empty() {
         return Ok(());
     }
 
-    // 2. VC 1 (Loop Entry / Base Case): requires && pre_path => Inv(S_0)
+    // 2. VC 1 (Loop Entry / Base Case): requires && pre_path => Inv(S_0) and header safety
     for (pre_idx, (pre_cond, s0)) in pre_res.stopped.iter().enumerate() {
-        let hdr_s0 = eval_loop_header(ctx, func, &decomp, hdr, s0, old_env)?;
+        let hdr_s0 = eval_loop_header(ctx, func, &decomp, hdr, s0, old_env, true)?;
+        let entry_guard = SmtExpr::and(vec![requires_expr.clone(), pre_cond.clone()]);
+        for (label, cond, safety_vc) in hdr_s0.safety {
+            ctx.push_obligation(
+                format!("loop entry {label} (pre-path #{pre_idx})"),
+                SmtExpr::implies(SmtExpr::and(vec![entry_guard.clone(), cond]), safety_vc),
+            );
+        }
         for (inv_label, inv_expr) in hdr_s0.invariants {
             ctx.push_obligation(
                 format!("loop entry invariant `{inv_label}` (pre-path #{pre_idx})"),
-                SmtExpr::implies(
-                    SmtExpr::and(vec![requires_expr.clone(), pre_cond.clone()]),
-                    inv_expr,
-                ),
+                SmtExpr::implies(entry_guard.clone(), inv_expr),
             );
         }
     }
@@ -1378,8 +1469,20 @@ fn prove_single_loop(
     }
 
     let pre_reach_cond = SmtExpr::or(pre_res.stopped.iter().map(|(c, _)| c.clone()).collect());
-    let hdr_sh = eval_loop_header(ctx, func, &decomp, hdr, &s_h, old_env)?;
+    let hdr_sh = eval_loop_header(ctx, func, &decomp, hdr, &s_h, old_env, true)?;
     let inv_sh = SmtExpr::and(hdr_sh.invariants.iter().map(|(_, e)| e.clone()).collect());
+
+    let loop_head_hyp = SmtExpr::and(vec![
+        requires_expr.clone(),
+        pre_reach_cond.clone(),
+        inv_sh.clone(),
+    ]);
+    for (label, cond, safety_vc) in hdr_sh.safety {
+        ctx.push_obligation(
+            format!("loop header {label}"),
+            SmtExpr::implies(SmtExpr::and(vec![loop_head_hyp.clone(), cond]), safety_vc),
+        );
+    }
 
     let loop_body_hyp = SmtExpr::and(vec![
         requires_expr.clone(),
@@ -1394,7 +1497,14 @@ fn prove_single_loop(
         SmtExpr::not(hdr_sh.loop_cond),
     ]);
 
-    let dec_before = eval_decreases_exprs(ctx, func, decomp.body_bb, &s_h, old_env)?;
+    let (dec_before, dec_safety) =
+        eval_decreases_exprs(ctx, func, decomp.body_bb, &s_h, old_env, true)?;
+    for (label, cond, safety_vc) in dec_safety {
+        ctx.push_obligation(
+            format!("loop decreases {label}"),
+            SmtExpr::implies(SmtExpr::and(vec![loop_body_hyp.clone(), cond]), safety_vc),
+        );
+    }
 
     // 4. Execute loop body from `body_bb` stopping at back-edges (`Goto(hdr)`) or returns/exits.
     let mut body_res = DagResult::default();
@@ -1421,27 +1531,22 @@ fn prove_single_loop(
 
     // VC 2: Early returns inside the loop body (and any `break` exits continuing past loop).
     for (path_idx, (body_path, _env, ret_val)) in body_res.returns.iter().enumerate() {
-        for ens in &func.ensures {
-            let Some(ens_fn) = ctx.program.get_fn(ens.eval_fn) else {
-                return Err(format!("missing ensure fn {}", ens.eval_fn));
-            };
-            let mut ens_args = entry_params.to_vec();
-            ens_args.push(ret_val.clone());
-            let ens_cond = eval_predicate_fn(ctx, ens_fn, &ens_args, old_env, 0)?;
-            ctx.push_obligation(
-                format!("ensure `{}` (loop return path #{path_idx})", ens.label),
-                SmtExpr::implies(
-                    SmtExpr::and(vec![loop_body_hyp.clone(), body_path.clone()]),
-                    ens_cond,
-                ),
-            );
-        }
+        let guard = SmtExpr::and(vec![loop_body_hyp.clone(), body_path.clone()]);
+        push_ensure_obligations(
+            ctx,
+            func,
+            entry_params,
+            ret_val,
+            old_env,
+            &guard,
+            &format!("loop return path #{path_idx}"),
+        )?;
     }
 
     // VC 3: Back-edge paths -> preservation of invariants and decreases measure.
     for (path_idx, (body_path, s_next)) in body_res.stopped.iter().enumerate() {
         let step_hyp = SmtExpr::and(vec![loop_body_hyp.clone(), body_path.clone()]);
-        let hdr_next = eval_loop_header(ctx, func, &decomp, hdr, s_next, old_env)?;
+        let hdr_next = eval_loop_header(ctx, func, &decomp, hdr, s_next, old_env, false)?;
         for (inv_label, inv_expr) in hdr_next.invariants {
             ctx.push_obligation(
                 format!("loop preservation `{inv_label}` (path #{path_idx})"),
@@ -1449,7 +1554,8 @@ fn prove_single_loop(
             );
         }
         if !dec_before.is_empty() {
-            let dec_after = eval_decreases_exprs(ctx, func, decomp.body_bb, s_next, old_env)?;
+            let (dec_after, _) =
+                eval_decreases_exprs(ctx, func, decomp.body_bb, s_next, old_env, false)?;
             for ((dec_label, d_before), (_, d_after)) in dec_before.iter().zip(dec_after.iter()) {
                 ctx.push_obligation(
                     format!("loop decreases non-negative `{dec_label}` (path #{path_idx})"),
@@ -1493,21 +1599,16 @@ fn prove_single_loop(
     }
 
     for (path_idx, (exit_path, _env, ret_val)) in exit_res.returns.iter().enumerate() {
-        for ens in &func.ensures {
-            let Some(ens_fn) = ctx.program.get_fn(ens.eval_fn) else {
-                return Err(format!("missing ensure fn {}", ens.eval_fn));
-            };
-            let mut ens_args = entry_params.to_vec();
-            ens_args.push(ret_val.clone());
-            let ens_cond = eval_predicate_fn(ctx, ens_fn, &ens_args, old_env, 0)?;
-            ctx.push_obligation(
-                format!("ensure `{}` (loop exit path #{path_idx})", ens.label),
-                SmtExpr::implies(
-                    SmtExpr::and(vec![loop_exit_hyp.clone(), exit_path.clone()]),
-                    ens_cond,
-                ),
-            );
-        }
+        let guard = SmtExpr::and(vec![loop_exit_hyp.clone(), exit_path.clone()]);
+        push_ensure_obligations(
+            ctx,
+            func,
+            entry_params,
+            ret_val,
+            old_env,
+            &guard,
+            &format!("loop exit path #{path_idx}"),
+        )?;
     }
 
     Ok(())
@@ -1607,7 +1708,7 @@ fn exec_dag(
                     old_env,
                     cond,
                     &path_cond,
-                    false,
+                    check_safety,
                     inline_depth,
                     &mut out.safety,
                 )?
@@ -1831,12 +1932,16 @@ fn follow_edge(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_predicate_fn(
     ctx: &mut SmtCtx<'_>,
     pred_fn: &MirFn,
     args: &[SmtVal],
     old_env: &BTreeMap<String, SmtVal>,
+    path_cond: &SmtExpr,
+    check_safety: bool,
     inline_depth: usize,
+    safety_out: &mut Vec<(String, SmtExpr, SmtExpr)>,
 ) -> Result<SmtExpr, String> {
     if pred_fn.params.len() != args.len() {
         return Err(format!(
@@ -1859,31 +1964,54 @@ fn eval_predicate_fn(
         env,
         SmtExpr::Bool(true),
         old_env,
-        false,
+        check_safety,
         &stop,
         inline_depth,
         &mut res,
     )?;
+    let had_safety = !res.safety.is_empty();
+    if check_safety {
+        for (label, inner_cond, safety_vc) in res.safety {
+            safety_out.push((
+                label,
+                SmtExpr::and(vec![path_cond.clone(), inner_cond]),
+                safety_vc,
+            ));
+        }
+    }
     if res.returns.is_empty() {
+        if check_safety && had_safety {
+            return Ok(SmtExpr::Bool(true));
+        }
         return Err(format!("predicate `{}` has no return path", pred_fn.name));
     }
     let mut clauses = Vec::with_capacity(res.returns.len());
-    for (path_cond, _, ret_val) in res.returns {
-        clauses.push(SmtExpr::implies(path_cond, ret_val.as_bool()?));
+    for (ret_cond, _, ret_val) in res.returns {
+        clauses.push(SmtExpr::implies(ret_cond, ret_val.as_bool()?));
     }
     Ok(SmtExpr::and(clauses))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_pure_fn_value(
     ctx: &mut SmtCtx<'_>,
     target_fn: &MirFn,
     args: &[SmtVal],
     old_env: &BTreeMap<String, SmtVal>,
+    path_cond: &SmtExpr,
+    check_safety: bool,
     inline_depth: usize,
+    safety_out: &mut Vec<(String, SmtExpr, SmtExpr)>,
 ) -> Result<SmtVal, String> {
     if inline_depth >= MAX_INLINE_DEPTH {
         return Err(format!(
             "function `{}` exceeds Tier 3 inlining depth",
+            target_fn.name
+        ));
+    }
+    if target_fn.is_fallible || !target_fn.onfails.is_empty() {
+        return Err(format!(
+            "fallible helper `{}` is not supported in Tier 3 SMT",
             target_fn.name
         ));
     }
@@ -1902,6 +2030,33 @@ fn eval_pure_fn_value(
             args.len()
         ));
     }
+
+    if check_safety {
+        let mut prior_reqs = Vec::with_capacity(target_fn.requires.len());
+        for req in &target_fn.requires {
+            let Some(req_fn) = ctx.program.get_fn(req.eval_fn) else {
+                return Err(format!("missing require fn {}", req.eval_fn));
+            };
+            let req_guard = SmtExpr::and(vec![path_cond.clone(), SmtExpr::and(prior_reqs.clone())]);
+            let req_cond = eval_predicate_fn(
+                ctx,
+                req_fn,
+                args,
+                old_env,
+                &req_guard,
+                true,
+                inline_depth + 1,
+                safety_out,
+            )?;
+            safety_out.push((
+                format!("precondition `{}` of `{}`", req.label, target_fn.name),
+                req_guard,
+                req_cond.clone(),
+            ));
+            prior_reqs.push(req_cond);
+        }
+    }
+
     let mut env = SymEnv::new();
     for (p, val) in target_fn.params.iter().zip(args.iter()) {
         env.insert(p.local, val.clone());
@@ -1915,12 +2070,29 @@ fn eval_pure_fn_value(
         env,
         SmtExpr::Bool(true),
         old_env,
-        false,
+        check_safety,
         &stop,
         inline_depth + 1,
         &mut res,
     )?;
+    let had_safety = !res.safety.is_empty();
+    if check_safety {
+        for (label, helper_cond, safety_vc) in res.safety {
+            safety_out.push((
+                format!("inlined `{}` {label}", target_fn.name),
+                SmtExpr::and(vec![path_cond.clone(), helper_cond]),
+                safety_vc,
+            ));
+        }
+    }
     let Some((_, _, last_val)) = res.returns.pop() else {
+        if check_safety && had_safety {
+            if let Ok(sym) =
+                ctx.declare_sym_val(&format!("trap_{}", target_fn.name), &target_fn.ret_ty)
+            {
+                return Ok(sym);
+            }
+        }
         return Err(format!("helper `{}` has no return path", target_fn.name));
     };
     let mut acc = last_val;
@@ -1977,7 +2149,6 @@ fn eval_pure_call(
                 let qvar = ctx.fresh_quant_var();
                 let mut call_args: Vec<SmtVal> = captures.iter().map(|(_, v)| v.clone()).collect();
                 call_args.push(SmtVal::Int(SmtExpr::Var(qvar.clone())));
-                let body_pred = eval_predicate_fn(ctx, pred_fn, &call_args, old_env, inline_depth)?;
                 let in_range = SmtExpr::and(vec![
                     SmtExpr::Le(
                         Box::new(start.clone()),
@@ -1985,6 +2156,31 @@ fn eval_pure_call(
                     ),
                     SmtExpr::Lt(Box::new(SmtExpr::Var(qvar.clone())), Box::new(end.clone())),
                 ]);
+                let mut q_safety = Vec::new();
+                let body_pred = eval_predicate_fn(
+                    ctx,
+                    pred_fn,
+                    &call_args,
+                    old_env,
+                    &SmtExpr::Bool(true),
+                    check_safety,
+                    inline_depth,
+                    &mut q_safety,
+                )?;
+                if check_safety {
+                    for (s_label, s_cond, s_vc) in q_safety {
+                        let guarded_body =
+                            SmtExpr::implies(SmtExpr::and(vec![in_range.clone(), s_cond]), s_vc);
+                        safety_out.push((
+                            format!("{method} {s_label}"),
+                            path_cond.clone(),
+                            SmtExpr::Forall {
+                                var: qvar.clone(),
+                                body: Box::new(guarded_body),
+                            },
+                        ));
+                    }
+                }
                 let qexpr = if is_forall {
                     SmtExpr::Forall {
                         var: qvar,
@@ -2042,33 +2238,21 @@ fn eval_pure_call(
             let Some(target_fn) = ctx.program.get_fn(*fn_id) else {
                 return Err(format!("missing callee fn {fn_id}"));
             };
-            eval_pure_fn_value(ctx, target_fn, &eval_args, old_env, inline_depth)
+            eval_pure_fn_value(
+                ctx,
+                target_fn,
+                &eval_args,
+                old_env,
+                path_cond,
+                check_safety,
+                inline_depth,
+                safety_out,
+            )
         }
         MirCallee::Indirect(_) | MirCallee::CapOp { .. } => {
             Err("indirect/capability calls are not supported in Tier 3 SMT".to_string())
         }
     }
-}
-
-fn eval_operand_pure(
-    ctx: &mut SmtCtx<'_>,
-    func: &MirFn,
-    env: &SymEnv,
-    old_env: &BTreeMap<String, SmtVal>,
-    op: &Operand,
-    inline_depth: usize,
-) -> Result<SmtVal, String> {
-    eval_operand(
-        ctx,
-        func,
-        env,
-        old_env,
-        op,
-        &SmtExpr::Bool(true),
-        false,
-        inline_depth,
-        &mut Vec::new(),
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2597,7 +2781,16 @@ fn eval_rvalue(
             let Some(init_fn) = ctx.program.get_fn(init_fn_id) else {
                 return Err(format!("missing const init fn `{name}`"));
             };
-            eval_pure_fn_value(ctx, init_fn, &[], old_env, inline_depth)
+            eval_pure_fn_value(
+                ctx,
+                init_fn,
+                &[],
+                old_env,
+                path_cond,
+                check_safety,
+                inline_depth,
+                safety_out,
+            )
         }
         other => Err(format!("unsupported rvalue `{other}` in Tier 3 SMT")),
     }

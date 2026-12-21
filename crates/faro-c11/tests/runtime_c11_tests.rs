@@ -534,7 +534,7 @@ fn faro_vec_operations_fbip_cow_and_zero_leak() {
 
 int main(int argc, char **argv) {
     if (argc > 1) {
-        FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL };
+        FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL, NULL };
         FaroVec v = faro_vec_new(i64_ops);
         int64_t x = 42;
         faro_vec_push(&v, &x);
@@ -551,7 +551,7 @@ int main(int argc, char **argv) {
     assert(faro_rt_live_allocs() == 0);
 
     /* 1. Primitive int64_t vec: push, grow, FBIP pointer stability, get, set, pop, clear */
-    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL };
+    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL, NULL };
     FaroVec v = faro_vec_new(i64_ops);
     assert(faro_vec_is_empty(v));
     assert(faro_vec_len(v) == 0);
@@ -681,7 +681,7 @@ int main(int argc, char **argv) {
     assert(faro_rt_live_allocs() == 0);
 
     /* 4. Zero-sized elements & zero-initialized handle safety */
-    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL };
+    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL, NULL };
     FaroVec zv = faro_vec_new(z_ops);
     faro_vec_push(&zv, NULL);
     faro_vec_push(&zv, NULL);
@@ -755,7 +755,7 @@ int main(void) {
     assert(faro_rt_live_allocs() == 0);
 
     /* 1. Primitive int64_t -> int64_t: insert >80 keys (multiple rehashes), overwrite, remove, tombstones */
-    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL };
+    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL, NULL };
     FaroMap m = faro_map_new(i64_ops, i64_ops);
     assert(faro_map_len(m) == 0);
 
@@ -864,7 +864,7 @@ int main(void) {
     assert(faro_rt_live_allocs() == 0);
 
     /* 3. Constant-hash probe chain [K1, TOMBSTONE(K2), K3] & same-capacity tombstone rehash */
-    FaroElemOps const_key_ops = { sizeof(int64_t), NULL, NULL, NULL, const_hash_i64 };
+    FaroElemOps const_key_ops = { sizeof(int64_t), NULL, NULL, NULL, const_hash_i64, NULL };
     FaroMap cm = faro_map_new(const_key_ops, i64_ops);
     int64_t ck1 = 1, cv1 = 10;
     int64_t ck2 = 2, cv2 = 20;
@@ -904,7 +904,7 @@ int main(void) {
     assert(faro_rt_live_allocs() == 0);
 
     /* 4. Zero-sized key & value */
-    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL };
+    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL, NULL };
     FaroMap zm = faro_map_new(z_ops, z_ops);
     assert(faro_map_insert(&zm, NULL, NULL) == true);
     assert(faro_map_insert(&zm, NULL, NULL) == false);
@@ -940,7 +940,7 @@ int main(void) {
     assert(faro_rt_live_allocs() == 0);
 
     /* 1. Generational handles, get, get_mut, remove, slot reuse, stats */
-    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL };
+    FaroElemOps i64_ops = { sizeof(int64_t), NULL, NULL, NULL, NULL, NULL };
     FaroStore store = faro_store_new(i64_ops);
     assert(faro_store_len(store) == 0);
 
@@ -1045,7 +1045,7 @@ int main(void) {
     assert(faro_rt_live_allocs() == 0);
 
     /* 3. Zero-sized elements in FaroStore */
-    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL };
+    FaroElemOps z_ops = { 0, NULL, NULL, NULL, NULL, NULL };
     FaroStore zs = faro_store_new(z_ops);
     FaroHandle zh = faro_store_insert(&zs, NULL);
     assert(faro_store_get(zs, zh) != NULL);

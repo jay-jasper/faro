@@ -1,8 +1,8 @@
 //! Lowering for hosted Faro builtins (`MirCallee::Builtin`) and per-type `FaroElemOps` descriptors.
 
 use crate::codegen::{
-    c_string_literal, c_ty_str, closure_env_needs_drop, normalize_ty, ret_ty_for_fn_ty, FnEmitCtx,
-    HelperEmitter, PreparedCall,
+    c_string_literal, c_ty_str, normalize_ty, ret_ty_for_fn_ty, FnEmitCtx, HelperEmitter,
+    PreparedCall,
 };
 use crate::mangle::{mangle_field_name, mangle_ident};
 use crate::types::CTypeRegistry;
@@ -571,6 +571,21 @@ pub(crate) fn ensure_elem_ops(
         }
     };
 
+    let mark_mt_ptr = if let Some(mark_mt_fn) = helpers.types.mark_mt_fn_name(&norm) {
+        let fn_name = format!("faro_elem_mark_mt_{safe_id}");
+        let _ = writeln!(
+            helpers.decls,
+            "FARO_MAYBE_UNUSED static void {fn_name}(void *elem) {{\n\
+             \x20   {c_ty} v;\n\
+             \x20   memcpy(&v, elem, sizeof({c_ty}));\n\
+             \x20   {mark_mt_fn}(v);\n\
+             }}\n"
+        );
+        fn_name
+    } else {
+        "NULL".to_string()
+    };
+
     let _ = writeln!(
         helpers.decls,
         "FARO_MAYBE_UNUSED static const FaroElemOps {ops_name} = {{\n\
@@ -578,7 +593,8 @@ pub(crate) fn ensure_elem_ops(
          \x20   {dup_ptr},\n\
          \x20   {drop_ptr},\n\
          \x20   {eq_ptr},\n\
-         \x20   {hash_ptr}\n\
+         \x20   {hash_ptr},\n\
+         \x20   {mark_mt_ptr}\n\
          }};\n"
     );
 
@@ -3145,23 +3161,11 @@ fn lower_task_scope_builtin(
                 let _ = writeln!(out, "    {box_var}->caps = {cap_val};");
             }
             if method == "spawn_parallel" {
-                let mark_mt_env = match &task_arg.operand {
-                    Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
-                        trace_closure_fn_id(ctx.func, p.local).and_then(|fid| {
-                            let info = ctx.closure_wrappers.wrappers.get(&fid)?;
-                            let cf = ctx.program.get_fn(fid)?;
-                            (info.cap_count > 0
-                                && closure_env_needs_drop(cf, info.cap_count, ctx.types))
-                            .then_some(fid)
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(fid) = mark_mt_env {
-                    let _ = writeln!(out, "    faro_env_mark_mt_{}({box_var}->cl.env);", fid.0);
-                } else {
-                    let _ = writeln!(out, "    faro_rc_mark_mt({box_var}->cl.env);");
-                }
+                let _ = writeln!(
+                    out,
+                    "    if ({box_var}->cl.mark_mt != NULL) {{ {box_var}->cl.mark_mt({box_var}->cl.env); }} \
+                     else if ({box_var}->cl.env != NULL) {{ faro_rc_mark_mt({box_var}->cl.env); }}"
+                );
                 let _ = writeln!(
                     out,
                     "    faro_task_scope_spawn_parallel({sc_var}, {tramp_fn}, {box_var});"

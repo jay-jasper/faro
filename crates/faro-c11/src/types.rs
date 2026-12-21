@@ -1569,6 +1569,7 @@ impl CTypeRegistry {
                 let _ = writeln!(out, "typedef struct {c_name} {{");
                 let _ = writeln!(out, "    void (*fn_ptr)(void);");
                 let _ = writeln!(out, "    void *env;");
+                let _ = writeln!(out, "    void (*mark_mt)(void *);");
                 let _ = writeln!(out, "}} {c_name};\n");
             }
             TypeDeclKind::View { c_name } => {
@@ -1969,7 +1970,11 @@ impl CTypeRegistry {
                     let _ = writeln!(out, "    faro_rc_mark_mt(v.ptr);");
                 }
                 TypeDeclKind::Closure { .. } => {
-                    let _ = writeln!(out, "    faro_rc_mark_mt(v.env);");
+                    let _ = writeln!(out, "    if (v.mark_mt != NULL) {{");
+                    let _ = writeln!(out, "        v.mark_mt(v.env);");
+                    let _ = writeln!(out, "    }} else if (v.env != NULL) {{");
+                    let _ = writeln!(out, "        faro_rc_mark_mt(v.env);");
+                    let _ = writeln!(out, "    }}");
                 }
                 TypeDeclKind::UnitEnum { .. }
                 | TypeDeclKind::Atomic { .. }

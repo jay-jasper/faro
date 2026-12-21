@@ -137,6 +137,7 @@ void faro_slice_bounds_check(size_t idx, size_t len, const char *file, uint32_t 
  * - drop_elem == NULL: no-op
  * - eq_elem == NULL: memcmp(a, b, elem_size) == 0
  * - hash_elem == NULL: FNV-1a 64-bit hash over elem_size bytes
+ * - mark_mt_elem == NULL: no-op (for Copy element types)
  */
 typedef struct FaroElemOps {
     size_t elem_size;
@@ -144,12 +145,14 @@ typedef struct FaroElemOps {
     void (*drop_elem)(void *elem);
     bool (*eq_elem)(const void *a, const void *b);
     uint64_t (*hash_elem)(const void *elem);
+    void (*mark_mt_elem)(void *elem);
 } FaroElemOps;
 
 void faro_str_elem_dup(void *dst, const void *src);
 void faro_str_elem_drop(void *elem);
 bool faro_str_elem_eq(const void *a, const void *b);
 uint64_t faro_str_elem_hash(const void *elem);
+void faro_str_elem_mark_mt(void *elem);
 extern const FaroElemOps FARO_ELEM_OPS_STR;
 
 /* Dynamic array with Perceus RC and FBIP unique-in-place / CoW mutation */
@@ -261,23 +264,9 @@ static inline void faro_str_mark_mt(FaroStr s) {
     }
 }
 
-static inline void faro_vec_mark_mt(FaroVec v) {
-    if (v.inner != NULL) {
-        faro_rc_mark_mt((void *)v.inner);
-    }
-}
-
-static inline void faro_map_mark_mt(FaroMap m) {
-    if (m.inner != NULL) {
-        faro_rc_mark_mt((void *)m.inner);
-    }
-}
-
-static inline void faro_store_mark_mt(FaroStore s) {
-    if (s.inner != NULL) {
-        faro_rc_mark_mt((void *)s.inner);
-    }
-}
+void faro_vec_mark_mt(FaroVec v);
+void faro_map_mark_mt(FaroMap m);
+void faro_store_mark_mt(FaroStore s);
 
 /* Hosted structured concurrency: Reactor (kqueue/epoll), owned-buffer I/O, and TaskScope */
 typedef struct FaroReactor FaroReactor;
