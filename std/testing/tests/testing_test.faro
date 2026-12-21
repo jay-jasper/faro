@@ -1,0 +1,29 @@
+@test
+fn test_assert_booleans() {
+    assert_true(true)
+    assert_true(2 + 2 == 4)
+    assert_false(false)
+    assert_false(2 + 2 == 5)
+}
+
+@test
+fn test_assert_integers() {
+    assert_eq_i64(0, 0)
+    assert_eq_i64(-42, -42)
+    assert_ne_i64(10, 11)
+    assert_ne_i64(-1, 1)
+    assert_eq_u64(0, 0)
+    assert_eq_u64(18446744073709551615, 18446744073709551615)
+}
+
+@test
+fn test_assert_strings() {
+    assert_eq_str("", "")
+    assert_eq_str("hello faro", "hello faro")
+    assert_ne_str("abc", "abd")
+    assert_ne_str("", "a")
+    assert_str_contains("hello faro stdlib", "")
+    assert_str_contains("hello faro stdlib", "hello")
+    assert_str_contains("hello faro stdlib", "faro")
+    assert_str_contains("hello faro stdlib", "stdlib")
+}

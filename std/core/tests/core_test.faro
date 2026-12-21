@@ -1,0 +1,162 @@
+@test
+fn test_math_min_max_clamp_abs_signum() {
+    assert(min_i64(3, 7) == 3)
+    assert(min_i64(7, 3) == 3)
+    assert(min_i64(-10, -2) == -10)
+    assert(min_i64(5, 5) == 5)
+
+    assert(max_i64(3, 7) == 7)
+    assert(max_i64(7, 3) == 7)
+    assert(max_i64(-10, -2) == -2)
+    assert(max_i64(5, 5) == 5)
+
+    assert(clamp_i64(5, 0, 10) == 5)
+    assert(clamp_i64(-3, 0, 10) == 0)
+    assert(clamp_i64(25, 0, 10) == 10)
+    assert(clamp_i64(42, 42, 42) == 42)
+
+    assert(abs_i64(0) == 0)
+    assert(abs_i64(19) == 19)
+    assert(abs_i64(-19) == 19)
+    assert(abs_i64(-9223372036854775806) == 9223372036854775806)
+
+    assert(signum_i64(-100) == -1)
+    assert(signum_i64(0) == 0)
+    assert(signum_i64(100) == 1)
+}
+
+@test
+fn test_math_gcd_lcm_pow_pot() {
+    assert(gcd_i64(0, 0) == 0)
+    assert(gcd_i64(12, 0) == 12)
+    assert(gcd_i64(0, 18) == 18)
+    assert(gcd_i64(54, 24) == 6)
+    assert(gcd_i64(17, 31) == 1)
+
+    assert(lcm_i64(0, 5) == 0)
+    assert(lcm_i64(5, 0) == 0)
+    assert(lcm_i64(4, 6) == 12)
+    assert(lcm_i64(21, 6) == 42)
+    assert(lcm_i64(7, 13) == 91)
+
+    assert(pow_u64(2, 0) == 1)
+    assert(pow_u64(0, 0) == 1)
+    assert(pow_u64(0, 5) == 0)
+    assert(pow_u64(2, 10) == 1024)
+    assert(pow_u64(3, 7) == 2187)
+
+    assert(!is_power_of_two_u64(0))
+    assert(is_power_of_two_u64(1))
+    assert(is_power_of_two_u64(2))
+    assert(!is_power_of_two_u64(3))
+    assert(is_power_of_two_u64(64))
+    assert(!is_power_of_two_u64(65))
+    assert(is_power_of_two_u64(1024))
+}
+
+@test
+fn test_ascii_predicates_and_conversions() {
+    assert(is_ascii_digit(0x30))
+    assert(is_ascii_digit(0x39))
+    assert(!is_ascii_digit(0x2F))
+    assert(!is_ascii_digit(0x3A))
+
+    assert(is_ascii_upper(0x41))
+    assert(is_ascii_upper(0x5A))
+    assert(!is_ascii_upper(0x61))
+
+    assert(is_ascii_lower(0x61))
+    assert(is_ascii_lower(0x7A))
+    assert(!is_ascii_lower(0x41))
+
+    assert(is_ascii_alpha(0x41))
+    assert(is_ascii_alpha(0x7A))
+    assert(!is_ascii_alpha(0x35))
+
+    assert(is_ascii_alnum(0x30))
+    assert(is_ascii_alnum(0x42))
+    assert(is_ascii_alnum(0x63))
+    assert(!is_ascii_alnum(0x2D))
+
+    assert(is_ascii_hex(0x30))
+    assert(is_ascii_hex(0x46))
+    assert(is_ascii_hex(0x66))
+    assert(!is_ascii_hex(0x47))
+    assert(!is_ascii_hex(0x67))
+
+    assert(is_ascii_whitespace(0x20))
+    assert(is_ascii_whitespace(0x09))
+    assert(is_ascii_whitespace(0x0A))
+    assert(is_ascii_whitespace(0x0D))
+    assert(!is_ascii_whitespace(0x41))
+
+    assert(to_ascii_upper(0x61) == 0x41)
+    assert(to_ascii_upper(0x7A) == 0x5A)
+    assert(to_ascii_upper(0x41) == 0x41)
+    assert(to_ascii_upper(0x35) == 0x35)
+
+    assert(to_ascii_lower(0x41) == 0x61)
+    assert(to_ascii_lower(0x5A) == 0x7A)
+    assert(to_ascii_lower(0x61) == 0x61)
+    assert(to_ascii_lower(0x35) == 0x35)
+
+    assert(hex_digit_value(0x30) == 0)
+    assert(hex_digit_value(0x39) == 9)
+    assert(hex_digit_value(0x41) == 10)
+    assert(hex_digit_value(0x46) == 15)
+    assert(hex_digit_value(0x61) == 10)
+    assert(hex_digit_value(0x66) == 15)
+    assert(hex_digit_value(0x47) == -1)
+    assert(hex_digit_value(0x20) == -1)
+}
+
+@test
+fn test_search_empty_and_single() {
+    let empty: Slice<i64> = Slice.empty()
+    assert(is_sorted_i64(empty))
+    assert(binary_search_i64(empty, 5) == -1)
+    assert(lower_bound_i64(empty, 5) == 0)
+
+    let mut single: Vec<i64> = Vec.new()
+    single.push(10)
+    assert(is_sorted_i64(single.as_slice()))
+    assert(binary_search_i64(single.as_slice(), 10) == 0)
+    assert(binary_search_i64(single.as_slice(), 5) == -1)
+    assert(lower_bound_i64(single.as_slice(), 5) == 0)
+    assert(lower_bound_i64(single.as_slice(), 10) == 0)
+    assert(lower_bound_i64(single.as_slice(), 15) == 1)
+}
+
+@test
+fn test_search_sorted_unsorted_and_bounds() {
+    let mut xs: Vec<i64> = Vec.new()
+    xs.push(-5)
+    xs.push(1)
+    xs.push(3)
+    xs.push(3)
+    xs.push(7)
+    xs.push(12)
+    let sl = xs.as_slice()
+    assert(is_sorted_i64(sl))
+    assert(binary_search_i64(sl, -5) == 0)
+    assert(binary_search_i64(sl, 12) == 5)
+    assert(binary_search_i64(sl, 7) == 4)
+    let found_dup = binary_search_i64(sl, 3)
+    assert(found_dup == 2 || found_dup == 3)
+    assert(binary_search_i64(sl, 0) == -1)
+    assert(binary_search_i64(sl, 99) == -1)
+
+    assert(lower_bound_i64(sl, -10) == 0)
+    assert(lower_bound_i64(sl, -5) == 0)
+    assert(lower_bound_i64(sl, 2) == 2)
+    assert(lower_bound_i64(sl, 3) == 2)
+    assert(lower_bound_i64(sl, 4) == 4)
+    assert(lower_bound_i64(sl, 12) == 5)
+    assert(lower_bound_i64(sl, 13) == 6)
+
+    let mut bad: Vec<i64> = Vec.new()
+    bad.push(1)
+    bad.push(3)
+    bad.push(2)
+    assert(!is_sorted_i64(bad.as_slice()))
+}

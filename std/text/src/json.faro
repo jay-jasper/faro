@@ -1,0 +1,638 @@
+pub enum JsonKind {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+pub struct JsonVal {
+    pub kind: JsonKind,
+    pub bool_val: bool,
+    pub num_str: String,
+    pub str_val: String,
+    pub child_start: i64,
+    pub child_len: i64,
+}
+
+pub struct JsonDoc {
+    pub ok: bool,
+    pub error: String,
+    pub root: i64,
+    pub vals: Vec<JsonVal>,
+    pub child_ids: Vec<i64>,
+    pub obj_keys: Vec<String>,
+}
+
+struct JsonParser {
+    pos: usize,
+    depth: i64,
+    doc: JsonDoc,
+}
+
+fn json_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn json_push_escaped(inout sb: StringBuilder, s: str) {
+    sb.push_byte(0x22)
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            sb.push_str("\\\"")
+        } else if b == 0x5C {
+            sb.push_str("\\\\")
+        } else if b == 0x08 {
+            sb.push_str("\\b")
+        } else if b == 0x0C {
+            sb.push_str("\\f")
+        } else if b == 0x0A {
+            sb.push_str("\\n")
+        } else if b == 0x0D {
+            sb.push_str("\\r")
+        } else if b == 0x09 {
+            sb.push_str("\\t")
+        } else if b < 0x20 {
+            sb.push_str("\\u00")
+            sb.push_byte(json_hex_nibble(b / 16))
+            sb.push_byte(json_hex_nibble(b % 16))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_byte(0x22)
+}
+
+pub fn json_escape(s: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    json_push_escaped(inout sb, s)
+    return sb.finish()
+}
+
+fn json_is_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+}
+
+fn json_is_digit(b: u8) -> bool {
+    return b >= 0x30 && b <= 0x39
+}
+
+fn json_hex_digit(b: u8) -> i64 {
+    if b >= 0x30 && b <= 0x39 {
+        return i64.from_u8(b - 0x30)
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return i64.from_u8(b - 0x61) + 10
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return i64.from_u8(b - 0x41) + 10
+    }
+    return -1
+}
+
+fn json_skip_ws(src: str, inout p: JsonParser) {
+    let n = src.len()
+    while p.pos < n && json_is_ws(src.byte_at(p.pos)) {
+        p.pos = p.pos + 1
+    }
+}
+
+fn json_fail(inout p: JsonParser, msg: str) {
+    if p.doc.ok {
+        p.doc.ok = false
+        p.doc.error = msg.to_string()
+    }
+}
+
+fn json_add_val(inout p: JsonParser, take v: JsonVal) -> i64 {
+    let idx = i64.from_usize(p.doc.vals.len())
+    p.doc.vals.push(v)
+    return idx
+}
+
+fn json_parse_hex4(src: str, inout p: JsonParser) -> i64 {
+    if p.pos + 4 > src.len() {
+        json_fail(inout p, "incomplete unicode escape")
+        return -1
+    }
+    let mut acc: i64 = 0
+    let mut i: usize = 0
+    while i < 4 {
+        let d = json_hex_digit(src.byte_at(p.pos + i))
+        if d < 0 {
+            json_fail(inout p, "invalid hex digit in unicode escape")
+            return -1
+        }
+        acc = acc * 16 + d
+        i = i + 1
+    }
+    p.pos = p.pos + 4
+    return acc
+}
+
+fn json_push_utf8(inout sb: StringBuilder, cp: i64) {
+    if cp < 0x80 {
+        sb.push_byte(u8.from_i64(cp))
+    } else if cp < 0x800 {
+        sb.push_byte(u8.from_i64(0xC0 + (cp / 64)))
+        sb.push_byte(u8.from_i64(0x80 + (cp % 64)))
+    } else if cp < 0x10000 {
+        sb.push_byte(u8.from_i64(0xE0 + (cp / 4096)))
+        sb.push_byte(u8.from_i64(0x80 + ((cp / 64) % 64)))
+        sb.push_byte(u8.from_i64(0x80 + (cp % 64)))
+    } else {
+        sb.push_byte(u8.from_i64(0xF0 + (cp / 262144)))
+        sb.push_byte(u8.from_i64(0x80 + ((cp / 4096) % 64)))
+        sb.push_byte(u8.from_i64(0x80 + ((cp / 64) % 64)))
+        sb.push_byte(u8.from_i64(0x80 + (cp % 64)))
+    }
+}
+
+fn json_parse_string_raw(src: str, inout p: JsonParser) -> String {
+    let n = src.len()
+    if p.pos >= n || src.byte_at(p.pos) != 0x22 {
+        json_fail(inout p, "expected string")
+        return "".to_string()
+    }
+    p.pos = p.pos + 1
+    let mut sb = StringBuilder.new()
+    let mut closed = false
+    while p.pos < n {
+        let b = src.byte_at(p.pos)
+        if b == 0x22 {
+            p.pos = p.pos + 1
+            closed = true
+            break
+        }
+        if b < 0x20 {
+            json_fail(inout p, "unescaped control character in string")
+            break
+        }
+        if b == 0x5C {
+            p.pos = p.pos + 1
+            if p.pos >= n {
+                json_fail(inout p, "unterminated escape sequence")
+                break
+            }
+            let esc = src.byte_at(p.pos)
+            p.pos = p.pos + 1
+            if esc == 0x22 {
+                sb.push_byte(0x22)
+            } else if esc == 0x5C {
+                sb.push_byte(0x5C)
+            } else if esc == 0x2F {
+                sb.push_byte(0x2F)
+            } else if esc == 0x62 {
+                sb.push_byte(0x08)
+            } else if esc == 0x66 {
+                sb.push_byte(0x0C)
+            } else if esc == 0x6E {
+                sb.push_byte(0x0A)
+            } else if esc == 0x72 {
+                sb.push_byte(0x0D)
+            } else if esc == 0x74 {
+                sb.push_byte(0x09)
+            } else if esc == 0x75 {
+                let cp = json_parse_hex4(src, inout p)
+                if !p.doc.ok {
+                    break
+                }
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if p.pos + 2 > n || src.byte_at(p.pos) != 0x5C || src.byte_at(p.pos + 1) != 0x75 {
+                        json_fail(inout p, "expected low surrogate after high surrogate")
+                        break
+                    }
+                    p.pos = p.pos + 2
+                    let lo = json_parse_hex4(src, inout p)
+                    if !p.doc.ok {
+                        break
+                    }
+                    if lo < 0xDC00 || lo > 0xDFFF {
+                        json_fail(inout p, "invalid low surrogate")
+                        break
+                    }
+                    let full = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00)
+                    json_push_utf8(inout sb, full)
+                } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                    json_fail(inout p, "unexpected low surrogate")
+                    break
+                } else {
+                    json_push_utf8(inout sb, cp)
+                }
+            } else {
+                json_fail(inout p, "invalid escape sequence")
+                break
+            }
+        } else {
+            sb.push_byte(b)
+            p.pos = p.pos + 1
+        }
+    }
+    let out = sb.finish()
+    if !closed && p.doc.ok {
+        json_fail(inout p, "unterminated string")
+    }
+    if !p.doc.ok {
+        return "".to_string()
+    }
+    return out
+}
+
+fn json_match_kw(src: str, pos: usize, kw: str) -> bool {
+    let klen = kw.len()
+    if pos + klen > src.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < klen {
+        if src.byte_at(pos + i) != kw.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn json_parse_number(src: str, inout p: JsonParser) -> i64 {
+    let n = src.len()
+    let start = p.pos
+    if p.pos < n && src.byte_at(p.pos) == 0x2D {
+        p.pos = p.pos + 1
+    }
+    if p.pos >= n {
+        json_fail(inout p, "invalid number")
+        return -1
+    }
+    let first = src.byte_at(p.pos)
+    if first == 0x30 {
+        p.pos = p.pos + 1
+        if p.pos < n && json_is_digit(src.byte_at(p.pos)) {
+            json_fail(inout p, "leading zero in number")
+            return -1
+        }
+    } else if first >= 0x31 && first <= 0x39 {
+        p.pos = p.pos + 1
+        while p.pos < n && json_is_digit(src.byte_at(p.pos)) {
+            p.pos = p.pos + 1
+        }
+    } else {
+        json_fail(inout p, "invalid number")
+        return -1
+    }
+    if p.pos < n && src.byte_at(p.pos) == 0x2E {
+        p.pos = p.pos + 1
+        if p.pos >= n || !json_is_digit(src.byte_at(p.pos)) {
+            json_fail(inout p, "expected digits after decimal point")
+            return -1
+        }
+        while p.pos < n && json_is_digit(src.byte_at(p.pos)) {
+            p.pos = p.pos + 1
+        }
+    }
+    if p.pos < n && (src.byte_at(p.pos) == 0x65 || src.byte_at(p.pos) == 0x45) {
+        p.pos = p.pos + 1
+        if p.pos < n && (src.byte_at(p.pos) == 0x2B || src.byte_at(p.pos) == 0x2D) {
+            p.pos = p.pos + 1
+        }
+        if p.pos >= n || !json_is_digit(src.byte_at(p.pos)) {
+            json_fail(inout p, "expected digits in exponent")
+            return -1
+        }
+        while p.pos < n && json_is_digit(src.byte_at(p.pos)) {
+            p.pos = p.pos + 1
+        }
+    }
+    let num_s = src.slice(start, p.pos).to_string()
+    return json_add_val(inout p, JsonVal(
+        kind: JsonKind.Number,
+        bool_val: false,
+        num_str: num_s,
+        str_val: "".to_string(),
+        child_start: 0,
+        child_len: 0,
+    ))
+}
+
+fn json_parse_array(src: str, inout p: JsonParser) -> i64 {
+    p.pos = p.pos + 1
+    p.depth = p.depth + 1
+    if p.depth > 256 {
+        json_fail(inout p, "nesting depth exceeded")
+        return -1
+    }
+    let mut items: Vec<i64> = Vec.new()
+    json_skip_ws(src, inout p)
+    if p.pos < src.len() && src.byte_at(p.pos) == 0x5D {
+        p.pos = p.pos + 1
+        p.depth = p.depth - 1
+        return json_add_val(inout p, JsonVal(
+            kind: JsonKind.Array,
+            bool_val: false,
+            num_str: "".to_string(),
+            str_val: "".to_string(),
+            child_start: 0,
+            child_len: 0,
+        ))
+    }
+    while true {
+        let elem = json_parse_value(src, inout p)
+        if !p.doc.ok {
+            p.depth = p.depth - 1
+            return -1
+        }
+        items.push(elem)
+        json_skip_ws(src, inout p)
+        if p.pos >= src.len() {
+            p.depth = p.depth - 1
+            json_fail(inout p, "unterminated array")
+            return -1
+        }
+        let b = src.byte_at(p.pos)
+        if b == 0x5D {
+            p.pos = p.pos + 1
+            break
+        }
+        if b != 0x2C {
+            p.depth = p.depth - 1
+            json_fail(inout p, "expected ',' or ']' in array")
+            return -1
+        }
+        p.pos = p.pos + 1
+    }
+    p.depth = p.depth - 1
+    let cstart = i64.from_usize(p.doc.child_ids.len())
+    let clen = i64.from_usize(items.len())
+    let mut i: usize = 0
+    while i < items.len() {
+        p.doc.child_ids.push(items[i])
+        p.doc.obj_keys.push("".to_string())
+        i = i + 1
+    }
+    return json_add_val(inout p, JsonVal(
+        kind: JsonKind.Array,
+        bool_val: false,
+        num_str: "".to_string(),
+        str_val: "".to_string(),
+        child_start: cstart,
+        child_len: clen,
+    ))
+}
+
+fn json_parse_object(src: str, inout p: JsonParser) -> i64 {
+    p.pos = p.pos + 1
+    p.depth = p.depth + 1
+    if p.depth > 256 {
+        json_fail(inout p, "nesting depth exceeded")
+        return -1
+    }
+    let mut keys: Vec<String> = Vec.new()
+    let mut vals: Vec<i64> = Vec.new()
+    json_skip_ws(src, inout p)
+    if p.pos < src.len() && src.byte_at(p.pos) == 0x7D {
+        p.pos = p.pos + 1
+        p.depth = p.depth - 1
+        return json_add_val(inout p, JsonVal(
+            kind: JsonKind.Object,
+            bool_val: false,
+            num_str: "".to_string(),
+            str_val: "".to_string(),
+            child_start: 0,
+            child_len: 0,
+        ))
+    }
+    while true {
+        json_skip_ws(src, inout p)
+        if p.pos >= src.len() || src.byte_at(p.pos) != 0x22 {
+            p.depth = p.depth - 1
+            json_fail(inout p, "expected string key in object")
+            return -1
+        }
+        let k = json_parse_string_raw(src, inout p)
+        if !p.doc.ok {
+            p.depth = p.depth - 1
+            return -1
+        }
+        json_skip_ws(src, inout p)
+        if p.pos >= src.len() || src.byte_at(p.pos) != 0x3A {
+            p.depth = p.depth - 1
+            json_fail(inout p, "expected ':' after object key")
+            return -1
+        }
+        p.pos = p.pos + 1
+        let v = json_parse_value(src, inout p)
+        if !p.doc.ok {
+            p.depth = p.depth - 1
+            return -1
+        }
+        keys.push(k)
+        vals.push(v)
+        json_skip_ws(src, inout p)
+        if p.pos >= src.len() {
+            p.depth = p.depth - 1
+            json_fail(inout p, "unterminated object")
+            return -1
+        }
+        let b = src.byte_at(p.pos)
+        if b == 0x7D {
+            p.pos = p.pos + 1
+            break
+        }
+        if b != 0x2C {
+            p.depth = p.depth - 1
+            json_fail(inout p, "expected ',' or '}' in object")
+            return -1
+        }
+        p.pos = p.pos + 1
+    }
+    p.depth = p.depth - 1
+    let cstart = i64.from_usize(p.doc.child_ids.len())
+    let clen = i64.from_usize(vals.len())
+    let mut i: usize = 0
+    while i < vals.len() {
+        p.doc.child_ids.push(vals[i])
+        p.doc.obj_keys.push(keys[i])
+        i = i + 1
+    }
+    return json_add_val(inout p, JsonVal(
+        kind: JsonKind.Object,
+        bool_val: false,
+        num_str: "".to_string(),
+        str_val: "".to_string(),
+        child_start: cstart,
+        child_len: clen,
+    ))
+}
+
+fn json_parse_value(src: str, inout p: JsonParser) -> i64 {
+    json_skip_ws(src, inout p)
+    let n = src.len()
+    if p.pos >= n {
+        json_fail(inout p, "unexpected end of input")
+        return -1
+    }
+    let b = src.byte_at(p.pos)
+    if b == 0x6E {
+        if json_match_kw(src, p.pos, "null") {
+            p.pos = p.pos + 4
+            return json_add_val(inout p, JsonVal(
+                kind: JsonKind.Null,
+                bool_val: false,
+                num_str: "".to_string(),
+                str_val: "".to_string(),
+                child_start: 0,
+                child_len: 0,
+            ))
+        }
+        json_fail(inout p, "invalid token")
+        return -1
+    }
+    if b == 0x74 {
+        if json_match_kw(src, p.pos, "true") {
+            p.pos = p.pos + 4
+            return json_add_val(inout p, JsonVal(
+                kind: JsonKind.Bool,
+                bool_val: true,
+                num_str: "".to_string(),
+                str_val: "".to_string(),
+                child_start: 0,
+                child_len: 0,
+            ))
+        }
+        json_fail(inout p, "invalid token")
+        return -1
+    }
+    if b == 0x66 {
+        if json_match_kw(src, p.pos, "false") {
+            p.pos = p.pos + 5
+            return json_add_val(inout p, JsonVal(
+                kind: JsonKind.Bool,
+                bool_val: false,
+                num_str: "".to_string(),
+                str_val: "".to_string(),
+                child_start: 0,
+                child_len: 0,
+            ))
+        }
+        json_fail(inout p, "invalid token")
+        return -1
+    }
+    if b == 0x22 {
+        let s = json_parse_string_raw(src, inout p)
+        if !p.doc.ok {
+            return -1
+        }
+        return json_add_val(inout p, JsonVal(
+            kind: JsonKind.String,
+            bool_val: false,
+            num_str: "".to_string(),
+            str_val: s,
+            child_start: 0,
+            child_len: 0,
+        ))
+    }
+    if b == 0x5B {
+        return json_parse_array(src, inout p)
+    }
+    if b == 0x7B {
+        return json_parse_object(src, inout p)
+    }
+    if b == 0x2D || json_is_digit(b) {
+        return json_parse_number(src, inout p)
+    }
+    json_fail(inout p, "unexpected character")
+    return -1
+}
+
+pub fn json_parse(src: str) -> JsonDoc uses [Alloc] {
+    let mut p = JsonParser(
+        pos: 0,
+        depth: 0,
+        doc: JsonDoc(
+            ok: true,
+            error: "".to_string(),
+            root: -1,
+            vals: Vec.new(),
+            child_ids: Vec.new(),
+            obj_keys: Vec.new(),
+        ),
+    )
+    let root_id = json_parse_value(src, inout p)
+    if p.doc.ok {
+        json_skip_ws(src, inout p)
+        if p.pos < src.len() {
+            json_fail(inout p, "trailing characters after JSON value")
+        } else {
+            p.doc.root = root_id
+        }
+    }
+    if !p.doc.ok {
+        p.doc.root = -1
+    }
+    return p.doc
+}
+
+fn json_stringify_into(doc: JsonDoc, idx: i64, inout sb: StringBuilder) {
+    if idx < 0 || usize.from_i64(idx) >= doc.vals.len() {
+        return
+    }
+    let v = doc.vals[usize.from_i64(idx)]
+    match v.kind {
+        JsonKind.Null => {
+            sb.push_str("null")
+        },
+        JsonKind.Bool => {
+            if v.bool_val {
+                sb.push_str("true")
+            } else {
+                sb.push_str("false")
+            }
+        },
+        JsonKind.Number => {
+            sb.push_str(v.num_str.as_str())
+        },
+        JsonKind.String => {
+            json_push_escaped(inout sb, v.str_val.as_str())
+        },
+        JsonKind.Array => {
+            sb.push_byte(0x5B)
+            let mut i: i64 = 0
+            while i < v.child_len {
+                if i > 0 {
+                    sb.push_byte(0x2C)
+                }
+                let cid = doc.child_ids[usize.from_i64(v.child_start + i)]
+                json_stringify_into(doc, cid, inout sb)
+                i = i + 1
+            }
+            sb.push_byte(0x5D)
+        },
+        JsonKind.Object => {
+            sb.push_byte(0x7B)
+            let mut i: i64 = 0
+            while i < v.child_len {
+                if i > 0 {
+                    sb.push_byte(0x2C)
+                }
+                let slot = usize.from_i64(v.child_start + i)
+                json_push_escaped(inout sb, doc.obj_keys[slot].as_str())
+                sb.push_byte(0x3A)
+                json_stringify_into(doc, doc.child_ids[slot], inout sb)
+                i = i + 1
+            }
+            sb.push_byte(0x7D)
+        },
+    }
+}
+
+pub fn json_stringify(doc: JsonDoc, idx: i64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    json_stringify_into(doc, idx, inout sb)
+    return sb.finish()
+}

@@ -1,0 +1,209 @@
+@test
+fn test_str_starts_ends_contains_index() {
+    assert(str_starts_with("hello world", "hello"))
+    assert(str_starts_with("hello", ""))
+    assert(!str_starts_with("hi", "hello"))
+    assert(!str_starts_with("hello", "world"))
+
+    assert(str_ends_with("hello.faro", ".faro"))
+    assert(str_ends_with("hello", ""))
+    assert(!str_ends_with("hi", "hello"))
+    assert(!str_ends_with("hello", "world"))
+
+    assert(str_index_of("abracadabra", "cada") == 4)
+    assert(str_index_of("abracadabra", "abra") == 0)
+    assert(str_index_of("abracadabra", "xyz") == -1)
+    assert(str_index_of("", "") == 0)
+    assert(str_index_of("abc", "") == 0)
+    assert(str_index_of("", "a") == -1)
+
+    assert(str_contains("faro lang", "lang"))
+    assert(!str_contains("faro lang", "rust"))
+}
+
+@test
+fn test_str_trim_split_join_replace_repeat_case() {
+    assert(str_trim_ascii("  \t\nhello world \r\n ").as_str().eq("hello world"))
+    assert(str_trim_ascii("   ").as_str().eq(""))
+    assert(str_trim_ascii("").as_str().eq(""))
+
+    let parts = str_split("a,bb,,c,", ",")
+    assert(parts.len() == 5)
+    assert(parts[0].as_str().eq("a"))
+    assert(parts[1].as_str().eq("bb"))
+    assert(parts[2].as_str().eq(""))
+    assert(parts[3].as_str().eq("c"))
+    assert(parts[4].as_str().eq(""))
+
+    let joined = str_join(parts, "-")
+    assert(joined.as_str().eq("a-bb--c-"))
+
+    let single = str_split("only", ",")
+    assert(single.len() == 1)
+    assert(single[0].as_str().eq("only"))
+
+    let chars = str_split("abc", "")
+    assert(chars.len() == 3)
+    assert(chars[0].as_str().eq("a"))
+    assert(chars[1].as_str().eq("b"))
+    assert(chars[2].as_str().eq("c"))
+
+    assert(str_replace("foo bar foo baz foo", "foo", "qux").as_str().eq("qux bar qux baz qux"))
+    assert(str_replace("aaa", "aa", "b").as_str().eq("ba"))
+    assert(str_replace("abc", "", "x").as_str().eq("abc"))
+
+    assert(str_repeat("ab", 3).as_str().eq("ababab"))
+    assert(str_repeat("ab", 0).as_str().eq(""))
+    assert(str_repeat("ab", -2).as_str().eq(""))
+
+    assert(str_to_upper_ascii("Hello, Faro 123!").as_str().eq("HELLO, FARO 123!"))
+    assert(str_to_lower_ascii("Hello, FARO 123!").as_str().eq("hello, faro 123!"))
+}
+
+@test
+fn test_hex_encode_decode() {
+    assert(hex_encode("").as_str().eq(""))
+    assert(hex_encode("abc").as_str().eq("616263"))
+    assert(hex_encode("Faro\n").as_str().eq("4661726f0a"))
+
+    let d1 = match hex_decode("4661726f0A") {
+        Some(s) => s,
+        None => "".to_string(),
+    }
+    assert(d1.as_str().eq("Faro\n"))
+
+    let d_empty = match hex_decode("") {
+        Some(s) => s.as_str().eq(""),
+        None => false,
+    }
+    assert(d_empty)
+
+    let bad_odd = match hex_decode("abc") {
+        Some(_) => false,
+        None => true,
+    }
+    assert(bad_odd)
+
+    let bad_char = match hex_decode("61zz") {
+        Some(_) => false,
+        None => true,
+    }
+    assert(bad_char)
+}
+
+@test
+fn test_base64_encode_decode() {
+    assert(base64_encode("").as_str().eq(""))
+    assert(base64_encode("f").as_str().eq("Zg=="))
+    assert(base64_encode("fo").as_str().eq("Zm8="))
+    assert(base64_encode("foo").as_str().eq("Zm9v"))
+    assert(base64_encode("foob").as_str().eq("Zm9vYg=="))
+    assert(base64_encode("fooba").as_str().eq("Zm9vYmE="))
+    assert(base64_encode("foobar").as_str().eq("Zm9vYmFy"))
+
+    let dec1 = match base64_decode("Zm9vYmFy") {
+        Some(s) => s,
+        None => "".to_string(),
+    }
+    assert(dec1.as_str().eq("foobar"))
+
+    let dec2 = match base64_decode("Zm8=") {
+        Some(s) => s,
+        None => "".to_string(),
+    }
+    assert(dec2.as_str().eq("fo"))
+
+    let dec3 = match base64_decode("Zg==") {
+        Some(s) => s,
+        None => "".to_string(),
+    }
+    assert(dec3.as_str().eq("f"))
+
+    let dec_empty = match base64_decode("") {
+        Some(s) => s.as_str().eq(""),
+        None => false,
+    }
+    assert(dec_empty)
+
+    let bad_len = match base64_decode("abc") {
+        Some(_) => false,
+        None => true,
+    }
+    assert(bad_len)
+
+    let bad_pad = match base64_decode("Zg=a") {
+        Some(_) => false,
+        None => true,
+    }
+    assert(bad_pad)
+
+    let bad_mid_pad = match base64_decode("Zg==Zm9v") {
+        Some(_) => false,
+        None => true,
+    }
+    assert(bad_mid_pad)
+
+    let bad_sym = match base64_decode("Zm$v") {
+        Some(_) => false,
+        None => true,
+    }
+    assert(bad_sym)
+}
+
+@test
+fn test_json_escape_parse_and_stringify_roundtrip() {
+    let mut raw_sb = StringBuilder.new()
+    raw_sb.push_str("a\"b\\c\n\r\t")
+    raw_sb.push_byte(0x08)
+    raw_sb.push_byte(0x0C)
+    raw_sb.push_byte(0x01)
+    let raw = raw_sb.finish()
+    let esc = json_escape(raw.as_str())
+    assert(esc.as_str().eq("\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001\""))
+
+    let src = " { \"name\" : \"Faro\" , \"ok\" : true , \"bad\" : false , \"none\" : null , \"nums\" : [ 0 , -42 , 3.14e-2 ] , \"nested\" : { \"arr\" : [ \"x\\ny\" , \"\\u0041\\uD83D\\uDE00\" ] } } "
+    let doc = json_parse(src)
+    assert(doc.ok)
+    assert(doc.root >= 0)
+
+    let root_val = doc.vals[usize.from_i64(doc.root)]
+    assert(root_val.kind == JsonKind.Object)
+    assert(root_val.child_len == 6)
+    assert(doc.obj_keys[usize.from_i64(root_val.child_start)].as_str().eq("name"))
+
+    let out = json_stringify(doc, doc.root)
+    let mut exp_sb = StringBuilder.new()
+    exp_sb.push_str("{\"name\":\"Faro\",\"ok\":true,\"bad\":false,\"none\":null,\"nums\":[0,-42,3.14e-2],\"nested\":{\"arr\":[\"x\\ny\",\"A")
+    exp_sb.push_byte(0xF0)
+    exp_sb.push_byte(0x9F)
+    exp_sb.push_byte(0x98)
+    exp_sb.push_byte(0x80)
+    exp_sb.push_str("\"]}}")
+    let exp = exp_sb.finish()
+    assert(out.as_str().eq(exp.as_str()))
+
+    let doc2 = json_parse(out.as_str())
+    assert(doc2.ok)
+    let out2 = json_stringify(doc2, doc2.root)
+    assert(out2.as_str().eq(out.as_str()))
+
+    let d_empty = json_parse("{\"arr\":[],\"obj\":{},\"mat\":[[1,2],[3,4]]}")
+    assert(d_empty.ok)
+    assert(json_stringify(d_empty, d_empty.root).as_str().eq("{\"arr\":[],\"obj\":{},\"mat\":[[1,2],[3,4]]}"))
+
+    let d_prim = json_parse("null")
+    assert(d_prim.ok)
+    assert(json_stringify(d_prim, d_prim.root).as_str().eq("null"))
+}
+
+@test
+fn test_json_parse_errors() {
+    assert(!json_parse("").ok)
+    assert(!json_parse("   ").ok)
+    assert(!json_parse("01").ok)
+    assert(!json_parse("{\"a\":1} extra").ok)
+    assert(!json_parse("[1, 2,]").ok)
+    assert(!json_parse("{\"a\" 1}").ok)
+    assert(!json_parse("\"unterminated").ok)
+    assert(!json_parse("\"\\uD800\"").ok)
+}

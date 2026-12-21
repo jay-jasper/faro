@@ -1,0 +1,98 @@
+fn sort_str_cmp(a: str, b: str) -> i64 {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    let mut i: usize = 0
+    while i < n {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba < bb {
+            return -1
+        }
+        if ba > bb {
+            return 1
+        }
+        i = i + 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
+fn sift_down_i64(inout xs: Vec<i64>, start: usize, end: usize) {
+    let mut root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        let mut child = left
+        if left + 1 < end && xs[left] < xs[left + 1] {
+            child = left + 1
+        }
+        if xs[root] < xs[child] {
+            xs.swap(root, child)
+            root = child
+        } else {
+            return ()
+        }
+    }
+}
+
+pub fn sort_i64(xs: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let mut out = xs.copy()
+    let n = out.len()
+    if n <= 1 {
+        return out
+    }
+    let mut start = n / 2
+    while start > 0 {
+        start = start - 1
+        sift_down_i64(inout out, start, n)
+    }
+    let mut end = n
+    while end > 1 {
+        end = end - 1
+        out.swap(0, end)
+        sift_down_i64(inout out, 0, end)
+    }
+    return out
+}
+
+fn sift_down_str(inout xs: Vec<String>, start: usize, end: usize) {
+    let mut root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        let mut child = left
+        if left + 1 < end && sort_str_cmp(xs.at(left).as_str(), xs.at(left + 1).as_str()) < 0 {
+            child = left + 1
+        }
+        if sort_str_cmp(xs.at(root).as_str(), xs.at(child).as_str()) < 0 {
+            xs.swap(root, child)
+            root = child
+        } else {
+            return ()
+        }
+    }
+}
+
+pub fn sort_strings(xs: Vec<String>) -> Vec<String> uses [Alloc] {
+    let mut out = xs.copy()
+    let n = out.len()
+    if n <= 1 {
+        return out
+    }
+    let mut start = n / 2
+    while start > 0 {
+        start = start - 1
+        sift_down_str(inout out, start, n)
+    }
+    let mut end = n
+    while end > 1 {
+        end = end - 1
+        out.swap(0, end)
+        sift_down_str(inout out, 0, end)
+    }
+    return out
+}

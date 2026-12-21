@@ -1,0 +1,135 @@
+pub struct StringSet {
+    pub items: Vec<String>,
+}
+
+fn set_str_cmp(a: str, b: str) -> i64 {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    let mut i: usize = 0
+    while i < n {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba < bb {
+            return -1
+        }
+        if ba > bb {
+            return 1
+        }
+        i = i + 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
+fn set_lower_bound(s: StringSet, item: str) -> usize {
+    let mut lo: usize = 0
+    let mut hi: usize = s.items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if set_str_cmp(s.items.at(mid).as_str(), item) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+pub fn string_set_new() -> StringSet uses [Alloc] {
+    let items: Vec<String> = Vec.new()
+    return StringSet(items: items)
+}
+
+pub fn string_set_len(s: StringSet) -> usize {
+    return s.items.len()
+}
+
+pub fn string_set_insert(inout s: StringSet, item: str) -> bool uses [Alloc] {
+    let idx = set_lower_bound(s, item)
+    if idx < s.items.len() && s.items.at(idx).as_str().eq(item) {
+        return false
+    }
+    s.items.push(item.to_string())
+    let mut j = s.items.len() - 1
+    while j > idx {
+        s.items.swap(j, j - 1)
+        j = j - 1
+    }
+    return true
+}
+
+pub fn string_set_contains(s: StringSet, item: str) -> bool {
+    let idx = set_lower_bound(s, item)
+    return idx < s.items.len() && s.items.at(idx).as_str().eq(item)
+}
+
+pub fn string_set_remove(inout s: StringSet, item: str) -> bool {
+    let idx = set_lower_bound(s, item)
+    if idx < s.items.len() && s.items.at(idx).as_str().eq(item) {
+        let removed = s.items.take_at(idx)
+        return true
+    }
+    return false
+}
+
+pub fn string_set_union(a: StringSet, b: StringSet) -> StringSet uses [Alloc] {
+    let mut out: Vec<String> = Vec.with_capacity(a.items.len() + b.items.len())
+    let mut i: usize = 0
+    let mut j: usize = 0
+    let na = a.items.len()
+    let nb = b.items.len()
+    while i < na && j < nb {
+        let sa = a.items.at(i).as_str()
+        let sb = b.items.at(j).as_str()
+        let c = set_str_cmp(sa, sb)
+        if c < 0 {
+            out.push(sa.to_string())
+            i = i + 1
+        } else if c > 0 {
+            out.push(sb.to_string())
+            j = j + 1
+        } else {
+            out.push(sa.to_string())
+            i = i + 1
+            j = j + 1
+        }
+    }
+    while i < na {
+        out.push(a.items.at(i).as_str().to_string())
+        i = i + 1
+    }
+    while j < nb {
+        out.push(b.items.at(j).as_str().to_string())
+        j = j + 1
+    }
+    return StringSet(items: out)
+}
+
+pub fn string_set_intersection(a: StringSet, b: StringSet) -> StringSet uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    let mut j: usize = 0
+    let na = a.items.len()
+    let nb = b.items.len()
+    while i < na && j < nb {
+        let sa = a.items.at(i).as_str()
+        let sb = b.items.at(j).as_str()
+        let c = set_str_cmp(sa, sb)
+        if c < 0 {
+            i = i + 1
+        } else if c > 0 {
+            j = j + 1
+        } else {
+            out.push(sa.to_string())
+            i = i + 1
+            j = j + 1
+        }
+    }
+    return StringSet(items: out)
+}

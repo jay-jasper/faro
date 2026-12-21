@@ -88,6 +88,12 @@ cargo run -p faro-cli -- spec --ai
 
 ---
 
+## Standard Library (`std/`)
+
+Modular, 100%-Faro standard library packages with explicit capabilities (`uses []` vs `uses [Alloc]`): `std/core` (math, ASCII, binary search; bare-metal `--freestanding` safe), `std/collections` (`DequeI64`, `OrderedMap`, `StringSet`, sorting), `std/text` (string helpers, hex/base64, JSON), `std/path`, `std/cli`, and `std/testing`. See [std/README.md](std/README.md) for the package catalog and `faro.toml` dependency usage.
+
+---
+
 ## Self-Hosting (`selfhost/`) & Zero-Rust C11 Bootstrap (`bootstrap/`)
 
 Faro's compiler frontend, tooling, and native C11 compiler are implemented in Faro under `selfhost/` and verified differentially against the Rust workspace:

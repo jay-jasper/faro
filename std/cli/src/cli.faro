@@ -1,0 +1,178 @@
+pub struct CliOpt {
+    pub key: String,
+    pub val: String,
+}
+
+pub struct CliArgs {
+    pub flags: Vec<String>,
+    pub opts: Vec<CliOpt>,
+    pub positionals: Vec<String>,
+}
+
+fn cli_strip_dashes(s: str) -> str {
+    if s.len() >= 2 && s.byte_at(0) == 0x2D && s.byte_at(1) == 0x2D {
+        return s.slice(2, s.len())
+    }
+    if s.len() >= 1 && s.byte_at(0) == 0x2D {
+        return s.slice(1, s.len())
+    }
+    return s
+}
+
+fn cli_is_value_flag(value_flags: Vec<String>, name: str) -> bool {
+    let norm = cli_strip_dashes(name)
+    let mut i: usize = 0
+    while i < value_flags.len() {
+        let vf = cli_strip_dashes(value_flags[i].as_str())
+        if vf.eq(norm) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn cli_find_eq(s: str) -> i64 {
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        if s.byte_at(i) == 0x3D {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn cli_push_unique_flag(inout flags: Vec<String>, flag: str) {
+    let mut i: usize = 0
+    while i < flags.len() {
+        if flags[i].as_str().eq(flag) {
+            return
+        }
+        i = i + 1
+    }
+    flags.push(flag.to_string())
+}
+
+pub fn cli_parse(argv: Vec<String>, value_flags: Vec<String>) -> CliArgs uses [Alloc] {
+    let mut flags: Vec<String> = Vec.new()
+    let mut opts: Vec<CliOpt> = Vec.new()
+    let mut positionals: Vec<String> = Vec.new()
+
+    let mut after_sep = false
+    let mut i: usize = 0
+    let n = argv.len()
+    while i < n {
+        let arg = argv[i].as_str()
+        if after_sep {
+            positionals.push(arg.to_string())
+            i = i + 1
+            continue
+        }
+        if arg.eq("--") {
+            after_sep = true
+            i = i + 1
+            continue
+        }
+        if arg.len() > 2 && arg.byte_at(0) == 0x2D && arg.byte_at(1) == 0x2D {
+            let rest = arg.slice(2, arg.len())
+            let eq_idx = cli_find_eq(rest)
+            if eq_idx >= 0 {
+                let ueq = usize.from_i64(eq_idx)
+                let k = rest.slice(0, ueq)
+                let v = rest.slice(ueq + 1, rest.len())
+                opts.push(CliOpt(key: k.to_string(), val: v.to_string()))
+            } else if cli_is_value_flag(value_flags, rest) && i + 1 < n {
+                i = i + 1
+                let v = argv[i].as_str()
+                opts.push(CliOpt(key: rest.to_string(), val: v.to_string()))
+            } else {
+                cli_push_unique_flag(inout flags, rest)
+            }
+            i = i + 1
+            continue
+        }
+        if arg.len() >= 2 && arg.byte_at(0) == 0x2D {
+            let rest = arg.slice(1, arg.len())
+            let eq_idx = cli_find_eq(rest)
+            if eq_idx >= 0 {
+                let ueq = usize.from_i64(eq_idx)
+                let k = rest.slice(0, ueq)
+                let v = rest.slice(ueq + 1, rest.len())
+                opts.push(CliOpt(key: k.to_string(), val: v.to_string()))
+            } else if rest.len() == 1 {
+                if cli_is_value_flag(value_flags, rest) && i + 1 < n {
+                    i = i + 1
+                    let v = argv[i].as_str()
+                    opts.push(CliOpt(key: rest.to_string(), val: v.to_string()))
+                } else {
+                    cli_push_unique_flag(inout flags, rest)
+                }
+            } else if cli_is_value_flag(value_flags, rest) && i + 1 < n {
+                i = i + 1
+                let v = argv[i].as_str()
+                opts.push(CliOpt(key: rest.to_string(), val: v.to_string()))
+            } else {
+                let mut j: usize = 0
+                while j < rest.len() {
+                    let ch = rest.slice(j, j + 1)
+                    if cli_is_value_flag(value_flags, ch) && j + 1 == rest.len() && i + 1 < n {
+                        i = i + 1
+                        let v = argv[i].as_str()
+                        opts.push(CliOpt(key: ch.to_string(), val: v.to_string()))
+                    } else {
+                        cli_push_unique_flag(inout flags, ch)
+                    }
+                    j = j + 1
+                }
+            }
+            i = i + 1
+            continue
+        }
+        positionals.push(arg.to_string())
+        i = i + 1
+    }
+
+    return CliArgs(flags: flags, opts: opts, positionals: positionals)
+}
+
+pub fn cli_has_flag(args: CliArgs, name: str) -> bool {
+    let target = cli_strip_dashes(name)
+    let mut i: usize = 0
+    while i < args.flags.len() {
+        if args.flags[i].as_str().eq(target) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn cli_get_opt(args: CliArgs, key: str) -> Option<String> uses [Alloc] {
+    let target = cli_strip_dashes(key)
+    let mut i = i64.from_usize(args.opts.len()) - 1
+    while i >= 0 {
+        let opt = args.opts[usize.from_i64(i)]
+        if opt.key.as_str().eq(target) {
+            return Some(opt.val)
+        }
+        i = i - 1
+    }
+    return None
+}
+
+pub fn cli_positional_count(args: CliArgs) -> i64 {
+    return i64.from_usize(args.positionals.len())
+}
+
+pub fn cli_positional_at(args: CliArgs, idx: i64) -> Option<String> uses [Alloc] {
+    if idx < 0 {
+        return None
+    }
+    let uidx = usize.from_i64(idx)
+    if uidx >= args.positionals.len() {
+        return None
+    }
+    return Some(args.positionals[uidx])
+}

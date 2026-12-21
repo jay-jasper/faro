@@ -1,0 +1,54 @@
+pub fn is_ascii_digit(b: u8) -> bool {
+    return b >= 0x30 && b <= 0x39
+}
+
+pub fn is_ascii_upper(b: u8) -> bool {
+    return b >= 0x41 && b <= 0x5A
+}
+
+pub fn is_ascii_lower(b: u8) -> bool {
+    return b >= 0x61 && b <= 0x7A
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    return is_ascii_upper(b) || is_ascii_lower(b)
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    return is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn is_ascii_hex(b: u8) -> bool {
+    return is_ascii_digit(b) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+}
+
+pub fn is_ascii_whitespace(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+}
+
+pub fn to_ascii_upper(b: u8) -> u8 {
+    if is_ascii_lower(b) {
+        return b - 32
+    }
+    return b
+}
+
+pub fn to_ascii_lower(b: u8) -> u8 {
+    if is_ascii_upper(b) {
+        return b + 32
+    }
+    return b
+}
+
+pub fn hex_digit_value(b: u8) -> i64 {
+    if b >= 0x30 && b <= 0x39 {
+        return i64.from_u8(b - 0x30)
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return i64.from_u8(b - 0x41) + 10
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return i64.from_u8(b - 0x61) + 10
+    }
+    return -1
+}

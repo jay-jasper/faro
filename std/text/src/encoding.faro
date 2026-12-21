@@ -1,0 +1,185 @@
+fn enc_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn enc_hex_val(b: u8) -> i64 {
+    if b >= 0x30 && b <= 0x39 {
+        return i64.from_u8(b - 0x30)
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return i64.from_u8(b - 0x61) + 10
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return i64.from_u8(b - 0x41) + 10
+    }
+    return -1
+}
+
+pub fn hex_encode(s: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        sb.push_byte(enc_hex_nibble(b / 16))
+        sb.push_byte(enc_hex_nibble(b % 16))
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+pub fn hex_decode(hex: str) -> Option<String> uses [Alloc] {
+    let n = hex.len()
+    if n % 2 != 0 {
+        return None
+    }
+    let mut sb = StringBuilder.new()
+    let mut ok = true
+    let mut i: usize = 0
+    while i < n {
+        let hi = enc_hex_val(hex.byte_at(i))
+        let lo = enc_hex_val(hex.byte_at(i + 1))
+        if hi < 0 || lo < 0 {
+            ok = false
+            break
+        }
+        sb.push_byte(u8.from_i64(hi * 16 + lo))
+        i = i + 2
+    }
+    let out = sb.finish()
+    if !ok {
+        return None
+    }
+    return Some(out)
+}
+
+fn enc_b64_char(idx: i64) -> u8 {
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    return table.byte_at(usize.from_i64(idx))
+}
+
+fn enc_b64_val(b: u8) -> i64 {
+    if b >= 0x41 && b <= 0x5A {
+        return i64.from_u8(b - 0x41)
+    }
+    if b >= 0x61 && b <= 0x7A {
+        return i64.from_u8(b - 0x61) + 26
+    }
+    if b >= 0x30 && b <= 0x39 {
+        return i64.from_u8(b - 0x30) + 52
+    }
+    if b == 0x2B {
+        return 62
+    }
+    if b == 0x2F {
+        return 63
+    }
+    return -1
+}
+
+pub fn base64_encode(s: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b0 = i64.from_u8(s.byte_at(i))
+        let c0 = b0 / 4
+        sb.push_byte(enc_b64_char(c0))
+        if i + 1 >= n {
+            let c1 = (b0 % 4) * 16
+            sb.push_byte(enc_b64_char(c1))
+            sb.push_byte(0x3D)
+            sb.push_byte(0x3D)
+            break
+        }
+        let b1 = i64.from_u8(s.byte_at(i + 1))
+        let c1 = (b0 % 4) * 16 + (b1 / 16)
+        sb.push_byte(enc_b64_char(c1))
+        if i + 2 >= n {
+            let c2 = (b1 % 16) * 4
+            sb.push_byte(enc_b64_char(c2))
+            sb.push_byte(0x3D)
+            break
+        }
+        let b2 = i64.from_u8(s.byte_at(i + 2))
+        let c2 = (b1 % 16) * 4 + (b2 / 64)
+        let c3 = b2 % 64
+        sb.push_byte(enc_b64_char(c2))
+        sb.push_byte(enc_b64_char(c3))
+        i = i + 3
+    }
+    return sb.finish()
+}
+
+pub fn base64_decode(b64: str) -> Option<String> uses [Alloc] {
+    let n = b64.len()
+    if n == 0 {
+        return Some("".to_string())
+    }
+    if n % 4 != 0 {
+        return None
+    }
+    let mut sb = StringBuilder.new()
+    let mut ok = true
+    let mut i: usize = 0
+    while i < n {
+        let b0 = b64.byte_at(i)
+        let b1 = b64.byte_at(i + 1)
+        let b2 = b64.byte_at(i + 2)
+        let b3 = b64.byte_at(i + 3)
+
+        let v0 = enc_b64_val(b0)
+        let v1 = enc_b64_val(b1)
+        if v0 < 0 || v1 < 0 {
+            ok = false
+            break
+        }
+
+        let is_last = i + 4 == n
+        let pad2 = b2 == 0x3D
+        let pad3 = b3 == 0x3D
+
+        if pad2 && !pad3 {
+            ok = false
+            break
+        }
+        if (pad2 || pad3) && !is_last {
+            ok = false
+            break
+        }
+
+        let mut v2: i64 = 0
+        if !pad2 {
+            v2 = enc_b64_val(b2)
+            if v2 < 0 {
+                ok = false
+                break
+            }
+        }
+        let mut v3: i64 = 0
+        if !pad3 {
+            v3 = enc_b64_val(b3)
+            if v3 < 0 {
+                ok = false
+                break
+            }
+        }
+
+        sb.push_byte(u8.from_i64(v0 * 4 + (v1 / 16)))
+        if !pad2 {
+            sb.push_byte(u8.from_i64((v1 % 16) * 16 + (v2 / 4)))
+        }
+        if !pad3 {
+            sb.push_byte(u8.from_i64((v2 % 4) * 64 + v3))
+        }
+        i = i + 4
+    }
+    let out = sb.finish()
+    if !ok {
+        return None
+    }
+    return Some(out)
+}

@@ -1,0 +1,92 @@
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a <= b {
+        return a
+    }
+    return b
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a >= b {
+        return a
+    }
+    return b
+}
+
+pub fn clamp_i64(val: i64, lo: i64, hi: i64) -> i64
+contract {
+    require lo <= hi
+    ensure result >= lo && result <= hi
+} {
+    if val < lo {
+        return lo
+    }
+    if val > hi {
+        return hi
+    }
+    return val
+}
+
+pub fn abs_i64(x: i64) -> i64
+contract {
+    require x > -9223372036854775807
+    ensure result >= 0
+} {
+    if x < 0 {
+        return -x
+    }
+    return x
+}
+
+pub fn signum_i64(x: i64) -> i64 {
+    if x < 0 {
+        return -1
+    }
+    if x > 0 {
+        return 1
+    }
+    return 0
+}
+
+pub fn gcd_i64(a: i64, b: i64) -> i64
+contract {
+    require a >= 0 && b >= 0
+    ensure result >= 0
+} {
+    let mut x = a
+    let mut y = b
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+pub fn lcm_i64(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    let aa = abs_i64(a)
+    let bb = abs_i64(b)
+    return (aa / gcd_i64(aa, bb)) * bb
+}
+
+pub fn pow_u64(base: u64, exp: u32) -> u64 {
+    let mut res: u64 = 1
+    let mut b: u64 = base
+    let mut e: u32 = exp
+    while e > 0 {
+        if (e % 2) == 1 {
+            res = res * b
+        }
+        e = e / 2
+        if e > 0 {
+            b = b * b
+        }
+    }
+    return res
+}
+
+pub fn is_power_of_two_u64(x: u64) -> bool {
+    return x > 0 && (x & (x - 1)) == 0
+}

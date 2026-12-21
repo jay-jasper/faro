@@ -1,0 +1,187 @@
+fn path_trim_trailing_slashes(p: str) -> str {
+    let mut end = p.len()
+    while end > 1 && p.byte_at(end - 1) == 0x2F {
+        end = end - 1
+    }
+    return p.slice(0, end)
+}
+
+fn path_last_slash(s: str) -> i64 {
+    let mut i = i64.from_usize(s.len()) - 1
+    while i >= 0 {
+        if s.byte_at(usize.from_i64(i)) == 0x2F {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn path_ext_dot_idx(name: str) -> i64 {
+    let n = name.len()
+    if n <= 1 {
+        return -1
+    }
+    let mut i = i64.from_usize(n) - 1
+    while i >= 1 {
+        if name.byte_at(usize.from_i64(i)) == 0x2E {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    return p.len() > 0 && p.byte_at(0) == 0x2F
+}
+
+pub fn path_join(a: str, b: str) -> String uses [Alloc] {
+    if path_is_abs(b) {
+        return b.to_string()
+    }
+    if a.is_empty() {
+        return b.to_string()
+    }
+    if b.is_empty() {
+        return a.to_string()
+    }
+    if a.byte_at(a.len() - 1) == 0x2F {
+        return String.concat([a, b])
+    }
+    return String.concat([a, "/", b])
+}
+
+pub fn path_normalize(p: str) -> String uses [Alloc] {
+    let n = p.len()
+    let is_abs = path_is_abs(p)
+    let mut segs: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < n {
+        while i < n && p.byte_at(i) == 0x2F {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let seg_start = i
+        while i < n && p.byte_at(i) != 0x2F {
+            i = i + 1
+        }
+        let seg = p.slice(seg_start, i)
+        if seg.eq(".") {
+            continue
+        }
+        if seg.eq("..") {
+            let slen = segs.len()
+            if slen > 0 && !segs[slen - 1].as_str().eq("..") {
+                let _ = segs.pop()
+            } else if !is_abs {
+                segs.push("..".to_string())
+            }
+        } else {
+            segs.push(seg.to_string())
+        }
+    }
+
+    if !is_abs && segs.is_empty() {
+        return ".".to_string()
+    }
+
+    let mut sb = StringBuilder.new()
+    if is_abs {
+        sb.push_byte(0x2F)
+    }
+    let mut k: usize = 0
+    while k < segs.len() {
+        if k > 0 {
+            sb.push_byte(0x2F)
+        }
+        sb.push_str(segs[k].as_str())
+        k = k + 1
+    }
+    return sb.finish()
+}
+
+pub fn path_parent(p: str) -> String uses [Alloc] {
+    let trimmed = path_trim_trailing_slashes(p)
+    let n = trimmed.len()
+    if n == 0 || (n == 1 && trimmed.byte_at(0) == 0x2F) {
+        return "".to_string()
+    }
+    let slash = path_last_slash(trimmed)
+    if slash < 0 {
+        return "".to_string()
+    }
+    if slash == 0 {
+        return "/".to_string()
+    }
+    let prefix = path_trim_trailing_slashes(trimmed.slice(0, usize.from_i64(slash)))
+    return prefix.to_string()
+}
+
+pub fn path_file_name(p: str) -> String uses [Alloc] {
+    let trimmed = path_trim_trailing_slashes(p)
+    let n = trimmed.len()
+    if n == 0 || (n == 1 && trimmed.byte_at(0) == 0x2F) {
+        return "".to_string()
+    }
+    let slash = path_last_slash(trimmed)
+    let name = if slash < 0 {
+        trimmed
+    } else {
+        trimmed.slice(usize.from_i64(slash + 1), n)
+    }
+    if name.eq(".") || name.eq("..") {
+        return "".to_string()
+    }
+    return name.to_string()
+}
+
+pub fn path_extension(p: str) -> String uses [Alloc] {
+    let name_owned = path_file_name(p)
+    let name = name_owned.as_str()
+    if name.is_empty() {
+        return "".to_string()
+    }
+    let dot = path_ext_dot_idx(name)
+    if dot < 0 {
+        return "".to_string()
+    }
+    let udot = usize.from_i64(dot)
+    if udot + 1 >= name.len() {
+        return "".to_string()
+    }
+    return name.slice(udot + 1, name.len()).to_string()
+}
+
+pub fn path_stem(p: str) -> String uses [Alloc] {
+    let name_owned = path_file_name(p)
+    let name = name_owned.as_str()
+    if name.is_empty() {
+        return "".to_string()
+    }
+    let dot = path_ext_dot_idx(name)
+    if dot < 0 {
+        return name.to_string()
+    }
+    return name.slice(0, usize.from_i64(dot)).to_string()
+}
+
+pub fn path_with_extension(p: str, ext: str) -> String uses [Alloc] {
+    let name = path_file_name(p)
+    if name.is_empty() {
+        return p.to_string()
+    }
+    let stem = path_stem(p)
+    let parent = path_parent(p)
+    let new_name = if ext.is_empty() {
+        stem
+    } else {
+        String.concat([stem.as_str(), ".", ext])
+    }
+    if parent.is_empty() {
+        return new_name
+    }
+    return path_join(parent.as_str(), new_name.as_str())
+}

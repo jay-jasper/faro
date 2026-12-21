@@ -1,0 +1,214 @@
+@test
+fn test_ordered_map_crud_and_ordering() {
+    let mut m = ordered_map_new()
+    assert(ordered_map_is_empty(m))
+    assert(ordered_map_len(m) == 0)
+    assert(!ordered_map_contains(m, "alpha"))
+
+    ordered_map_set(inout m, "zebra", "1")
+    ordered_map_set(inout m, "alpha", "2")
+    ordered_map_set(inout m, "mango", "3")
+    ordered_map_set(inout m, "beta", "4")
+
+    assert(!ordered_map_is_empty(m))
+    assert(ordered_map_len(m) == 4)
+    assert(ordered_map_contains(m, "alpha"))
+    assert(ordered_map_contains(m, "mango"))
+    assert(!ordered_map_contains(m, "omega"))
+
+    match ordered_map_get(m, "mango") {
+        Some(v) => assert(v.as_str().eq("3")),
+        None => assert(false),
+    }
+    match ordered_map_get(m, "missing") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Update existing key
+    ordered_map_set(inout m, "alpha", "200")
+    assert(ordered_map_len(m) == 4)
+    match ordered_map_get(m, "alpha") {
+        Some(v) => assert(v.as_str().eq("200")),
+        None => assert(false),
+    }
+
+    // Keys must be in deterministic lexicographic order
+    let keys = ordered_map_keys(m)
+    assert(keys.len() == 4)
+    assert(keys.at(0).as_str().eq("alpha"))
+    assert(keys.at(1).as_str().eq("beta"))
+    assert(keys.at(2).as_str().eq("mango"))
+    assert(keys.at(3).as_str().eq("zebra"))
+
+    // Remove existing and missing keys
+    assert(ordered_map_remove(inout m, "beta"))
+    assert(!ordered_map_remove(inout m, "beta"))
+    assert(ordered_map_len(m) == 3)
+    assert(!ordered_map_contains(m, "beta"))
+
+    let keys2 = ordered_map_keys(m)
+    assert(keys2.len() == 3)
+    assert(keys2.at(0).as_str().eq("alpha"))
+    assert(keys2.at(1).as_str().eq("mango"))
+    assert(keys2.at(2).as_str().eq("zebra"))
+}
+
+@test
+fn test_string_set_ops_union_and_intersection() {
+    let mut a = string_set_new()
+    assert(string_set_len(a) == 0)
+    assert(string_set_insert(inout a, "charlie"))
+    assert(string_set_insert(inout a, "alpha"))
+    assert(string_set_insert(inout a, "bravo"))
+    assert(!string_set_insert(inout a, "alpha"))
+    assert(string_set_len(a) == 3)
+    assert(string_set_contains(a, "alpha"))
+    assert(string_set_contains(a, "bravo"))
+    assert(string_set_contains(a, "charlie"))
+    assert(!string_set_contains(a, "delta"))
+
+    // Sorted order invariant
+    assert(a.items.at(0).as_str().eq("alpha"))
+    assert(a.items.at(1).as_str().eq("bravo"))
+    assert(a.items.at(2).as_str().eq("charlie"))
+
+    let mut b = string_set_new()
+    assert(string_set_insert(inout b, "delta"))
+    assert(string_set_insert(inout b, "bravo"))
+    assert(string_set_insert(inout b, "alpha"))
+
+    let u = string_set_union(a, b)
+    assert(string_set_len(u) == 4)
+    assert(u.items.at(0).as_str().eq("alpha"))
+    assert(u.items.at(1).as_str().eq("bravo"))
+    assert(u.items.at(2).as_str().eq("charlie"))
+    assert(u.items.at(3).as_str().eq("delta"))
+
+    let inter = string_set_intersection(a, b)
+    assert(string_set_len(inter) == 2)
+    assert(inter.items.at(0).as_str().eq("alpha"))
+    assert(inter.items.at(1).as_str().eq("bravo"))
+
+    assert(string_set_remove(inout a, "bravo"))
+    assert(!string_set_remove(inout a, "bravo"))
+    assert(string_set_len(a) == 2)
+    assert(!string_set_contains(a, "bravo"))
+}
+
+@test
+fn test_deque_ring_buffer_and_growth() {
+    let mut d = deque_new()
+    assert(deque_is_empty(d))
+    assert(deque_len(d) == 0)
+    match deque_peek_front(d) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match deque_peek_back(d) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match deque_pop_front(inout d) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match deque_pop_back(inout d) {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Wrap around front and back, then trigger multiple resizes (> 8 elements)
+    deque_push_back(inout d, 10)
+    deque_push_front(inout d, 5)
+    deque_push_back(inout d, 20)
+    deque_push_front(inout d, 1)
+    assert(deque_len(d) == 4)
+    assert(!deque_is_empty(d))
+
+    match deque_peek_front(d) {
+        Some(v) => assert(v == 1),
+        None => assert(false),
+    }
+    match deque_peek_back(d) {
+        Some(v) => assert(v == 20),
+        None => assert(false),
+    }
+
+    let mut i: i64 = 100
+    while i < 112 {
+        deque_push_back(inout d, i)
+        i = i + 1
+    }
+    assert(deque_len(d) == 16)
+
+    match deque_pop_front(inout d) {
+        Some(v) => assert(v == 1),
+        None => assert(false),
+    }
+    match deque_pop_front(inout d) {
+        Some(v) => assert(v == 5),
+        None => assert(false),
+    }
+    match deque_pop_back(inout d) {
+        Some(v) => assert(v == 111),
+        None => assert(false),
+    }
+    match deque_pop_back(inout d) {
+        Some(v) => assert(v == 110),
+        None => assert(false),
+    }
+    assert(deque_len(d) == 12)
+
+    // Drain remaining
+    while !deque_is_empty(d) {
+        let _ = deque_pop_front(inout d)
+    }
+    assert(deque_is_empty(d))
+    assert(deque_len(d) == 0)
+}
+
+@test
+fn test_sort_i64_and_strings() {
+    let empty_nums: Vec<i64> = Vec.new()
+    let sorted_empty = sort_i64(empty_nums)
+    assert(sorted_empty.is_empty())
+
+    let mut nums: Vec<i64> = Vec.new()
+    nums.push(42)
+    nums.push(-7)
+    nums.push(0)
+    nums.push(42)
+    nums.push(13)
+    nums.push(-100)
+    nums.push(5)
+    let sorted = sort_i64(nums)
+    assert(sorted.len() == 7)
+    assert(sorted[0] == -100)
+    assert(sorted[1] == -7)
+    assert(sorted[2] == 0)
+    assert(sorted[3] == 5)
+    assert(sorted[4] == 13)
+    assert(sorted[5] == 42)
+    assert(sorted[6] == 42)
+
+    let empty_strs: Vec<String> = Vec.new()
+    let sorted_empty_s = sort_strings(empty_strs)
+    assert(sorted_empty_s.is_empty())
+
+    let mut strs: Vec<String> = Vec.new()
+    strs.push("pear".to_string())
+    strs.push("apple".to_string())
+    strs.push("apricot".to_string())
+    strs.push("banana".to_string())
+    strs.push("apple".to_string())
+    strs.push("".to_string())
+    let s_sorted = sort_strings(strs)
+    assert(s_sorted.len() == 6)
+    assert(s_sorted.at(0).as_str().eq(""))
+    assert(s_sorted.at(1).as_str().eq("apple"))
+    assert(s_sorted.at(2).as_str().eq("apple"))
+    assert(s_sorted.at(3).as_str().eq("apricot"))
+    assert(s_sorted.at(4).as_str().eq("banana"))
+    assert(s_sorted.at(5).as_str().eq("pear"))
+}

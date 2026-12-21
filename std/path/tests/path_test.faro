@@ -1,0 +1,84 @@
+@test
+fn test_path_is_abs_and_join() {
+    assert(path_is_abs("/"))
+    assert(path_is_abs("/usr/bin"))
+    assert(!path_is_abs(""))
+    assert(!path_is_abs("foo/bar"))
+    assert(!path_is_abs("./foo"))
+
+    assert(path_join("a", "b").as_str().eq("a/b"))
+    assert(path_join("a/", "b").as_str().eq("a/b"))
+    assert(path_join("/", "b").as_str().eq("/b"))
+    assert(path_join("", "b").as_str().eq("b"))
+    assert(path_join("a", "").as_str().eq("a"))
+    assert(path_join("/a/b", "/c/d").as_str().eq("/c/d"))
+    assert(path_join("a", "/b").as_str().eq("/b"))
+}
+
+@test
+fn test_path_normalize() {
+    assert(path_normalize("").as_str().eq("."))
+    assert(path_normalize(".").as_str().eq("."))
+    assert(path_normalize("./").as_str().eq("."))
+    assert(path_normalize("/").as_str().eq("/"))
+    assert(path_normalize("///").as_str().eq("/"))
+    assert(path_normalize("/a//b/./c/").as_str().eq("/a/b/c"))
+    assert(path_normalize("/a/b/../c").as_str().eq("/a/c"))
+    assert(path_normalize("/../..").as_str().eq("/"))
+    assert(path_normalize("/a/../../b").as_str().eq("/b"))
+    assert(path_normalize("a/b/..").as_str().eq("a"))
+    assert(path_normalize("a/..").as_str().eq("."))
+    assert(path_normalize("../a").as_str().eq("../a"))
+    assert(path_normalize("a/../../b").as_str().eq("../b"))
+    assert(path_normalize("./a/./b/").as_str().eq("a/b"))
+}
+
+@test
+fn test_path_parent_and_file_name() {
+    assert(path_parent("/a/b/c").as_str().eq("/a/b"))
+    assert(path_parent("/a/b/c/").as_str().eq("/a/b"))
+    assert(path_parent("/a//b/").as_str().eq("/a"))
+    assert(path_parent("/a").as_str().eq("/"))
+    assert(path_parent("/").as_str().eq(""))
+    assert(path_parent("///").as_str().eq(""))
+    assert(path_parent("a/b").as_str().eq("a"))
+    assert(path_parent("a").as_str().eq(""))
+    assert(path_parent("").as_str().eq(""))
+
+    assert(path_file_name("/a/b/c.faro").as_str().eq("c.faro"))
+    assert(path_file_name("/a/b/c/").as_str().eq("c"))
+    assert(path_file_name("file.txt").as_str().eq("file.txt"))
+    assert(path_file_name("/").as_str().eq(""))
+    assert(path_file_name(".").as_str().eq(""))
+    assert(path_file_name("..").as_str().eq(""))
+    assert(path_file_name("/a/.").as_str().eq(""))
+    assert(path_file_name("").as_str().eq(""))
+}
+
+@test
+fn test_path_extension_stem_and_with_extension() {
+    assert(path_extension("/a/b/main.faro").as_str().eq("faro"))
+    assert(path_extension("archive.tar.gz").as_str().eq("gz"))
+    assert(path_extension("README").as_str().eq(""))
+    assert(path_extension(".gitignore").as_str().eq(""))
+    assert(path_extension("/dir/.gitignore").as_str().eq(""))
+    assert(path_extension(".config.json").as_str().eq("json"))
+    assert(path_extension("foo.").as_str().eq(""))
+    assert(path_extension("/").as_str().eq(""))
+
+    assert(path_stem("/a/b/main.faro").as_str().eq("main"))
+    assert(path_stem("archive.tar.gz").as_str().eq("archive.tar"))
+    assert(path_stem("README").as_str().eq("README"))
+    assert(path_stem(".gitignore").as_str().eq(".gitignore"))
+    assert(path_stem("/dir/.gitignore").as_str().eq(".gitignore"))
+    assert(path_stem(".config.json").as_str().eq(".config"))
+
+    assert(path_with_extension("/a/b.txt", "md").as_str().eq("/a/b.md"))
+    assert(path_with_extension("/a/b.txt/", "md").as_str().eq("/a/b.md"))
+    assert(path_with_extension("/a/b", "md").as_str().eq("/a/b.md"))
+    assert(path_with_extension("/a/b.txt", "").as_str().eq("/a/b"))
+    assert(path_with_extension("main.faro", "c").as_str().eq("main.c"))
+    assert(path_with_extension("/a/.gitignore", "bak").as_str().eq("/a/.gitignore.bak"))
+    assert(path_with_extension("/", "md").as_str().eq("/"))
+    assert(path_with_extension("", "md").as_str().eq(""))
+}

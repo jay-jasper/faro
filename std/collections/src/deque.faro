@@ -1,0 +1,104 @@
+pub struct DequeI64 {
+    pub buf: Vec<i64>,
+    pub head: usize,
+    pub len: usize,
+}
+
+fn deque_grow(inout d: DequeI64) {
+    let old_cap = d.buf.len()
+    if old_cap == 0 {
+        let mut i: usize = 0
+        while i < 8 {
+            d.buf.push(0)
+            i = i + 1
+        }
+        d.head = 0
+        return ()
+    }
+    let new_cap = old_cap * 2
+    let mut next: Vec<i64> = Vec.with_capacity(new_cap)
+    let mut i: usize = 0
+    while i < d.len {
+        let idx = (d.head + i) % old_cap
+        next.push(d.buf[idx])
+        i = i + 1
+    }
+    while i < new_cap {
+        next.push(0)
+        i = i + 1
+    }
+    d.buf = next
+    d.head = 0
+}
+
+pub fn deque_new() -> DequeI64 uses [Alloc] {
+    let buf: Vec<i64> = Vec.new()
+    return DequeI64(buf: buf, head: 0, len: 0)
+}
+
+pub fn deque_len(d: DequeI64) -> usize {
+    return d.len
+}
+
+pub fn deque_is_empty(d: DequeI64) -> bool {
+    return d.len == 0
+}
+
+pub fn deque_push_back(inout d: DequeI64, val: i64) uses [Alloc] {
+    if d.len == d.buf.len() {
+        deque_grow(inout d)
+    }
+    let buf_cap = d.buf.len()
+    let tail = (d.head + d.len) % buf_cap
+    d.buf[tail] = val
+    d.len = d.len + 1
+}
+
+pub fn deque_push_front(inout d: DequeI64, val: i64) uses [Alloc] {
+    if d.len == d.buf.len() {
+        deque_grow(inout d)
+    }
+    let buf_cap = d.buf.len()
+    if d.head == 0 {
+        d.head = buf_cap - 1
+    } else {
+        d.head = d.head - 1
+    }
+    d.buf[d.head] = val
+    d.len = d.len + 1
+}
+
+pub fn deque_pop_front(inout d: DequeI64) -> Option<i64> {
+    if d.len == 0 {
+        return None
+    }
+    let val = d.buf[d.head]
+    d.head = (d.head + 1) % d.buf.len()
+    d.len = d.len - 1
+    return Some(val)
+}
+
+pub fn deque_pop_back(inout d: DequeI64) -> Option<i64> {
+    if d.len == 0 {
+        return None
+    }
+    let tail = (d.head + d.len - 1) % d.buf.len()
+    let val = d.buf[tail]
+    d.len = d.len - 1
+    return Some(val)
+}
+
+pub fn deque_peek_front(d: DequeI64) -> Option<i64> {
+    if d.len == 0 {
+        return None
+    }
+    return Some(d.buf[d.head])
+}
+
+pub fn deque_peek_back(d: DequeI64) -> Option<i64> {
+    if d.len == 0 {
+        return None
+    }
+    let tail = (d.head + d.len - 1) % d.buf.len()
+    return Some(d.buf[tail])
+}

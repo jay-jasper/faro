@@ -1,0 +1,185 @@
+fn str_is_ascii_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
+}
+
+fn str_match_at(hay: str, offset: usize, needle: str) -> bool {
+    let nlen = needle.len()
+    if offset + nlen > hay.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < nlen {
+        if hay.byte_at(offset + i) != needle.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn str_index_of_from(hay: str, needle: str, start: usize) -> i64 {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        if start <= hlen {
+            return i64.from_usize(start)
+        }
+        return -1
+    }
+    if start + nlen > hlen {
+        return -1
+    }
+    let limit = hlen - nlen
+    let mut i = start
+    while i <= limit {
+        if str_match_at(hay, i, needle) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if plen > s.len() {
+        return false
+    }
+    return str_match_at(s, 0, prefix)
+}
+
+pub fn str_ends_with(s: str, suffix: str) -> bool {
+    let slen = s.len()
+    let suflen = suffix.len()
+    if suflen > slen {
+        return false
+    }
+    return str_match_at(s, slen - suflen, suffix)
+}
+
+pub fn str_index_of(hay: str, needle: str) -> i64 {
+    return str_index_of_from(hay, needle, 0)
+}
+
+pub fn str_contains(hay: str, needle: str) -> bool {
+    return str_index_of(hay, needle) >= 0
+}
+
+pub fn str_trim_ascii(s: str) -> String uses [Alloc] {
+    let n = s.len()
+    let mut start: usize = 0
+    while start < n && str_is_ascii_ws(s.byte_at(start)) {
+        start = start + 1
+    }
+    let mut end = n
+    while end > start && str_is_ascii_ws(s.byte_at(end - 1)) {
+        end = end - 1
+    }
+    return s.slice(start, end).to_string()
+}
+
+pub fn str_split(s: str, sep: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let slen = s.len()
+    let seplen = sep.len()
+    if seplen == 0 {
+        let mut i: usize = 0
+        while i < slen {
+            out.push(s.slice(i, i + 1).to_string())
+            i = i + 1
+        }
+        return out
+    }
+    let mut pos: usize = 0
+    while true {
+        let idx = str_index_of_from(s, sep, pos)
+        if idx < 0 {
+            out.push(s.slice(pos, slen).to_string())
+            break
+        }
+        let uidx = usize.from_i64(idx)
+        out.push(s.slice(pos, uidx).to_string())
+        pos = uidx + seplen
+    }
+    return out
+}
+
+pub fn str_join(parts: Vec<String>, sep: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < parts.len() {
+        if i > 0 {
+            sb.push_str(sep)
+        }
+        sb.push_str(parts[i].as_str())
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+pub fn str_replace(s: str, from: str, to: str) -> String uses [Alloc] {
+    let flen = from.len()
+    if flen == 0 {
+        return s.to_string()
+    }
+    let mut sb = StringBuilder.new()
+    let slen = s.len()
+    let mut pos: usize = 0
+    while pos <= slen {
+        let idx = str_index_of_from(s, from, pos)
+        if idx < 0 {
+            sb.push_str(s.slice(pos, slen))
+            break
+        }
+        let uidx = usize.from_i64(idx)
+        sb.push_str(s.slice(pos, uidx))
+        sb.push_str(to)
+        pos = uidx + flen
+    }
+    return sb.finish()
+}
+
+pub fn str_repeat(s: str, count: i64) -> String uses [Alloc] {
+    if count <= 0 || s.is_empty() {
+        return "".to_string()
+    }
+    let mut sb = StringBuilder.new()
+    let mut i: i64 = 0
+    while i < count {
+        sb.push_str(s)
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+pub fn str_to_upper_ascii(s: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b >= 0x61 && b <= 0x7A {
+            sb.push_byte(b - 0x20)
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+pub fn str_to_lower_ascii(s: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b >= 0x41 && b <= 0x5A {
+            sb.push_byte(b + 0x20)
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    return sb.finish()
+}

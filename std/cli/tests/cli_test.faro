@@ -1,0 +1,123 @@
+@test
+fn test_cli_flags_opts_and_positionals() {
+    let mut argv: Vec<String> = Vec.new()
+    argv.push("--verbose".to_string())
+    argv.push("-f".to_string())
+    argv.push("--out=dist/app".to_string())
+    argv.push("--target".to_string())
+    argv.push("c11".to_string())
+    argv.push("src/main.faro".to_string())
+    argv.push("-o".to_string())
+    argv.push("a.out".to_string())
+
+    let mut vflags: Vec<String> = Vec.new()
+    vflags.push("target".to_string())
+    vflags.push("o".to_string())
+
+    let parsed = cli_parse(argv, vflags)
+    assert(cli_has_flag(parsed, "verbose"))
+    assert(cli_has_flag(parsed, "--verbose"))
+    assert(cli_has_flag(parsed, "f"))
+    assert(cli_has_flag(parsed, "-f"))
+    assert(!cli_has_flag(parsed, "quiet"))
+
+    let out_val = match cli_get_opt(parsed, "out") {
+        Some(v) => v,
+        None => "".to_string(),
+    }
+    assert(out_val.as_str().eq("dist/app"))
+
+    let target_val = match cli_get_opt(parsed, "--target") {
+        Some(v) => v,
+        None => "".to_string(),
+    }
+    assert(target_val.as_str().eq("c11"))
+
+    let o_val = match cli_get_opt(parsed, "o") {
+        Some(v) => v,
+        None => "".to_string(),
+    }
+    assert(o_val.as_str().eq("a.out"))
+
+    let missing = match cli_get_opt(parsed, "missing") {
+        Some(_) => false,
+        None => true,
+    }
+    assert(missing)
+
+    assert(cli_positional_count(parsed) == 1)
+    let p0 = match cli_positional_at(parsed, 0) {
+        Some(v) => v,
+        None => "".to_string(),
+    }
+    assert(p0.as_str().eq("src/main.faro"))
+
+    let p_neg = match cli_positional_at(parsed, -1) {
+        Some(_) => false,
+        None => true,
+    }
+    assert(p_neg)
+
+    let p_oob = match cli_positional_at(parsed, 5) {
+        Some(_) => false,
+        None => true,
+    }
+    assert(p_oob)
+}
+
+@test
+fn test_cli_double_dash_and_last_opt_wins() {
+    let mut argv: Vec<String> = Vec.new()
+    argv.push("-abc".to_string())
+    argv.push("--mode=debug".to_string())
+    argv.push("--mode".to_string())
+    argv.push("release".to_string())
+    argv.push("-".to_string())
+    argv.push("--".to_string())
+    argv.push("--not-a-flag".to_string())
+    argv.push("-x".to_string())
+
+    let mut vflags: Vec<String> = Vec.new()
+    vflags.push("--mode".to_string())
+
+    let parsed = cli_parse(argv, vflags)
+    assert(cli_has_flag(parsed, "a"))
+    assert(cli_has_flag(parsed, "b"))
+    assert(cli_has_flag(parsed, "c"))
+    assert(!cli_has_flag(parsed, "not-a-flag"))
+    assert(!cli_has_flag(parsed, "x"))
+
+    let mode = match cli_get_opt(parsed, "mode") {
+        Some(v) => v,
+        None => "".to_string(),
+    }
+    assert(mode.as_str().eq("release"))
+
+    assert(cli_positional_count(parsed) == 3)
+    assert(parsed.positionals[0].as_str().eq("-"))
+    assert(parsed.positionals[1].as_str().eq("--not-a-flag"))
+    assert(parsed.positionals[2].as_str().eq("-x"))
+}
+
+@test
+fn test_cli_empty_and_trailing_value_flag() {
+    let empty_argv: Vec<String> = Vec.new()
+    let empty_vflags: Vec<String> = Vec.new()
+    let r1 = cli_parse(empty_argv, empty_vflags)
+    assert(r1.flags.is_empty())
+    assert(r1.opts.is_empty())
+    assert(cli_positional_count(r1) == 0)
+
+    let mut argv2: Vec<String> = Vec.new()
+    argv2.push("--empty=".to_string())
+    argv2.push("--out".to_string())
+    let mut vflags2: Vec<String> = Vec.new()
+    vflags2.push("out".to_string())
+    let r2 = cli_parse(argv2, vflags2)
+    let ev = match cli_get_opt(r2, "empty") {
+        Some(v) => v.as_str().eq(""),
+        None => false,
+    }
+    assert(ev)
+    assert(cli_has_flag(r2, "out"))
+}
