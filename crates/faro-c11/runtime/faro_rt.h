@@ -92,6 +92,12 @@ typedef struct FaroStr {
     bool is_heap;
 } FaroStr;
 
+typedef struct FaroPanicInfo {
+    FaroStr message;
+    FaroStr file;
+    uint32_t line;
+} FaroPanicInfo;
+
 FaroStr faro_str_static(const char *lit, size_t len);
 FaroStr faro_str_from_bytes(const char *bytes, size_t len);
 FaroStr faro_str_dup(FaroStr s);

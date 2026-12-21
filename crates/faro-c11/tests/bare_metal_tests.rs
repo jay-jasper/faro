@@ -1,0 +1,267 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use faro_c11::{compile_c11_freestanding_obj, write_freestanding_runtime_header, CcConfig};
+use faro_check::{check_workspace_detailed, SourceFile};
+use faro_mir::{lower_workspace, MirProgram};
+use faro_syntax::ast::ParamMode;
+use faro_types::ty::{PrimTy, Ty};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn new(label: &str) -> Self {
+        let pid = std::process::id();
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("faro_c11_bm_{label}_{pid}_{seq}"));
+        fs::create_dir_all(&path).expect("create unique temp test dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn lower_faro(name: &str, src: &str) -> MirProgram {
+    let checked = check_workspace_detailed(&[SourceFile {
+        name: name.to_string(),
+        content: src.to_string(),
+    }]);
+    assert!(
+        checked.diagnostics.is_empty(),
+        "check diagnostics for {name}: {:?}",
+        checked.diagnostics
+    );
+    lower_workspace(&checked)
+        .unwrap_or_else(|err| panic!("lower_workspace failed for {name}: {err}"))
+}
+
+#[test]
+fn mir_preserves_systems_metadata_for_05_and_06_examples() {
+    let src_05 = include_str!("../../../spec/examples/valid/05_systems_static_ffi.faro");
+    let prog_05 = lower_faro("05_systems_static_ffi.faro", src_05);
+
+    assert_eq!(prog_05.extern_fns.len(), 1);
+    let ext = &prog_05.extern_fns[0];
+    assert_eq!(ext.name, "memcmp");
+    assert_eq!(ext.abi, "C");
+    assert_eq!(
+        ext.params,
+        vec![
+            (
+                "a".to_string(),
+                ParamMode::Borrow,
+                Ty::Named {
+                    name: "Ptr".to_string(),
+                    args: vec![Ty::Prim(PrimTy::U8)],
+                },
+            ),
+            (
+                "b".to_string(),
+                ParamMode::Borrow,
+                Ty::Named {
+                    name: "Ptr".to_string(),
+                    args: vec![Ty::Prim(PrimTy::U8)],
+                },
+            ),
+            ("n".to_string(), ParamMode::Borrow, Ty::Prim(PrimTy::Usize)),
+        ]
+    );
+    assert_eq!(ext.ret_ty, Ty::Prim(PrimTy::I32));
+
+    let debit_id = prog_05
+        .pub_fn_by_name
+        .get("faro_ledger_debit")
+        .copied()
+        .expect("faro_ledger_debit fn");
+    let debit_fn = prog_05.get_fn(debit_id).expect("faro_ledger_debit MirFn");
+    assert_eq!(debit_fn.export_abi.as_deref(), Some("C"));
+    assert_eq!(debit_fn.section, None);
+    assert!(!debit_fn.is_interrupt);
+    assert!(!debit_fn.is_panic_handler);
+
+    let isr_id = prog_05
+        .pub_fn_by_name
+        .get("timer_isr")
+        .copied()
+        .expect("timer_isr fn");
+    let isr_fn = prog_05.get_fn(isr_id).expect("timer_isr MirFn");
+    assert!(isr_fn.is_interrupt);
+    assert!(!isr_fn.is_panic_handler);
+
+    let panic_id = prog_05
+        .pub_fn_by_name
+        .get("on_panic")
+        .copied()
+        .expect("on_panic fn");
+    let panic_fn = prog_05.get_fn(panic_id).expect("on_panic MirFn");
+    assert!(panic_fn.is_panic_handler);
+    assert_eq!(prog_05.panic_handler, Some(panic_id));
+
+    let src_06 = include_str!("../../../spec/examples/valid/06_kernel_uart.faro");
+    let prog_06 = lower_faro("06_kernel_uart.faro", src_06);
+
+    let kmain_id = prog_06
+        .pub_fn_by_name
+        .get("kmain")
+        .copied()
+        .expect("kmain fn");
+    let kmain_fn = prog_06.get_fn(kmain_id).expect("kmain MirFn");
+    assert_eq!(kmain_fn.export_abi.as_deref(), Some("C"));
+    assert_eq!(kmain_fn.section.as_deref(), Some(".text.boot"));
+
+    let regs = prog_06
+        .structs
+        .get("Ns16550Regs")
+        .expect("Ns16550Regs struct");
+    assert!(regs.is_repr_c);
+    assert!(!regs.is_packed);
+    assert_eq!(regs.align, None);
+
+    assert_eq!(prog_06.comptime_asserts.len(), 1);
+    let ca = &prog_06.comptime_asserts[0];
+    assert_eq!(ca.type_name, "Ns16550Regs");
+    assert!(!ca.is_align);
+    assert_eq!(ca.expected, 6);
+
+    let layout_src = r#"
+@repr(C)
+@packed
+@align(16)
+pub struct AlignedHdr {
+    tag: u8,
+    val: u64,
+}
+
+comptime { assert(align_of(AlignedHdr) == 16) }
+"#;
+    let layout_prog = lower_faro("layout_attrs.faro", layout_src);
+    let hdr = layout_prog
+        .structs
+        .get("AlignedHdr")
+        .expect("AlignedHdr struct");
+    assert!(hdr.is_repr_c);
+    assert!(hdr.is_packed);
+    assert_eq!(hdr.align, Some(16));
+
+    assert_eq!(layout_prog.comptime_asserts.len(), 1);
+    let align_ca = &layout_prog.comptime_asserts[0];
+    assert_eq!(align_ca.type_name, "AlignedHdr");
+    assert!(align_ca.is_align);
+    assert_eq!(align_ca.expected, 16);
+}
+
+#[test]
+fn freestanding_runtime_header_compiles_cleanly_with_zero_libc_symbols() {
+    let dir = TempTestDir::new("rt_header");
+    write_freestanding_runtime_header(&dir.path).expect("write freestanding header");
+
+    let c_body = r#"
+typedef struct DummyRegs {
+    volatile uint8_t thr;
+} DummyRegs;
+
+uint64_t exercise_freestanding_rt(uint64_t x, uint64_t y, bool trigger_trap) {
+    FaroUnit u;
+    u._unused = 0u;
+    (void)u;
+
+    FaroStr s = faro_str_static("hello, faro", 11u);
+    FaroStr sub = faro_str_slice(s, 0u, 5u, "test.faro", 10u);
+    FaroStr expected = faro_str_static("hello", 5u);
+    if (!faro_str_eq(sub, expected) || faro_str_is_empty(sub) || faro_str_len(sub) != 5u) {
+        faro_trap("assert", "unexpected slice", "test.faro", 14u);
+    }
+    FaroSlice bytes = faro_str_as_bytes(sub);
+    faro_slice_bounds_check(0u, bytes.len, "test.faro", 17u);
+    uint8_t b0 = faro_str_byte_at(sub, 0u, "test.faro", 18u);
+
+    int8_t a8 = faro_add_i8(1, 2, "test.faro", 20u);
+    int16_t a16 = faro_sub_i16(10, 3, "test.faro", 21u);
+    int32_t a32 = faro_mul_i32(4, 5, "test.faro", 22u);
+    int64_t a64 = faro_div_i64(20, 4, "test.faro", 23u);
+    intptr_t ais = faro_rem_isize(17, 5, "test.faro", 24u);
+    int64_t neg64 = faro_neg_i64(-a64, "test.faro", 25u);
+
+    uint8_t u8v = faro_add_u8(b0, (uint8_t)a8, "test.faro", 27u);
+    uint16_t u16v = faro_sub_u16(20u, (uint16_t)a16, "test.faro", 28u);
+    uint32_t u32v = faro_mul_u32(2u, (uint32_t)a32, "test.faro", 29u);
+    uint64_t u64v = faro_div_u64(x + y, 2u, "test.faro", 30u);
+    size_t usz = faro_rem_usize((size_t)ais + 10u, 7u, "test.faro", 31u);
+
+    if (trigger_trap) {
+        faro_trap("manual", "forced trap", "test.faro", 34u);
+    }
+
+    FaroPanicInfo pi;
+    pi.message = sub;
+    pi.file = faro_str_static("test.faro", 9u);
+    pi.line = 40u;
+
+    return u64v + (uint64_t)u8v + (uint64_t)u16v + (uint64_t)u32v + (uint64_t)usz +
+           (uint64_t)neg64 + (uint64_t)pi.line;
+}
+"#;
+
+    let mut cfg = CcConfig::default();
+    cfg.flags.push("-Wpedantic".to_string());
+
+    // 1. Default mode (no FARO_HAS_PANIC_HANDLER -> __builtin_trap + infinite loop).
+    let c_default = dir.path.join("fs_default.c");
+    let obj_default = dir.path.join("fs_default.o");
+    fs::write(
+        &c_default,
+        format!("#include \"faro_rt_freestanding.h\"\n{c_body}"),
+    )
+    .expect("write fs_default.c");
+    compile_c11_freestanding_obj(&c_default, &obj_default, &cfg)
+        .expect("compile freestanding default object");
+
+    // 2. With FARO_HAS_PANIC_HANDLER defined -> routes faro_trap to faro_user_panic_handler.
+    let c_panic = dir.path.join("fs_panic.c");
+    let obj_panic = dir.path.join("fs_panic.o");
+    let panic_src = format!(
+        "#define FARO_HAS_PANIC_HANDLER 1\n#include \"faro_rt_freestanding.h\"\n\n\
+         _Noreturn void faro_user_panic_handler(FaroPanicInfo info) {{\n\
+             (void)info;\n\
+             for (;;) {{}}\n\
+         }}\n{c_body}"
+    );
+    fs::write(&c_panic, panic_src).expect("write fs_panic.c");
+    compile_c11_freestanding_obj(&c_panic, &obj_panic, &cfg)
+        .expect("compile freestanding panic-handler object");
+
+    let forbidden = [
+        "malloc", "free", "printf", "exit", "strlen", "memcmp", "faro_rc_",
+    ];
+    for obj in [&obj_default, &obj_panic] {
+        let nm_out = Command::new("nm")
+            .arg("-u")
+            .arg(obj)
+            .output()
+            .expect("invoke nm -u");
+        assert!(
+            nm_out.status.success(),
+            "nm -u failed for {}: {}",
+            obj.display(),
+            String::from_utf8_lossy(&nm_out.stderr)
+        );
+        let undefs = String::from_utf8_lossy(&nm_out.stdout);
+        for sym in forbidden {
+            assert!(
+                !undefs.contains(sym),
+                "unexpected undefined symbol `{sym}` in {}:\n{undefs}",
+                obj.display()
+            );
+        }
+    }
+}

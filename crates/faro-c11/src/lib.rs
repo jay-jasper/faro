@@ -22,6 +22,9 @@ pub const FARO_RT_H: &str = include_str!("../runtime/faro_rt.h");
 /// Embedded C11 implementation for the hosted Perceus runtime.
 pub const FARO_RT_C: &str = include_str!("../runtime/faro_rt.c");
 
+/// Embedded freestanding ISO C11 runtime header (zero libc, zero heap).
+pub const FARO_RT_FREESTANDING_H: &str = include_str!("../runtime/faro_rt_freestanding.h");
+
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for invoking the host C11 compiler.
@@ -72,6 +75,20 @@ pub fn write_runtime_files(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     fs::write(&source_path, FARO_RT_C)
         .map_err(|err| format!("failed to write {}: {err}", source_path.display()))?;
     Ok((header_path, source_path))
+}
+
+/// Writes `faro_rt_freestanding.h` into `dir`, returning its path.
+pub fn write_freestanding_runtime_header(dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|err| {
+        format!(
+            "failed to create runtime directory {}: {err}",
+            dir.display()
+        )
+    })?;
+    let header_path = dir.join("faro_rt_freestanding.h");
+    fs::write(&header_path, FARO_RT_FREESTANDING_H)
+        .map_err(|err| format!("failed to write {}: {err}", header_path.display()))?;
+    Ok(header_path)
 }
 
 struct TempDirGuard(PathBuf);
@@ -126,6 +143,25 @@ fn resolve_runtime_dir_for_source(
     }
 }
 
+fn resolve_freestanding_runtime_dir_for_source(
+    c_source: &Path,
+) -> Result<(Option<TempDirGuard>, PathBuf), String> {
+    let source_parent = c_source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let local_h = source_parent.join("faro_rt_freestanding.h");
+
+    if local_h.is_file() {
+        Ok((None, source_parent.to_path_buf()))
+    } else {
+        let guard = create_temp_dir("faro_c11_fs_rt")?;
+        let dir = guard.0.clone();
+        write_freestanding_runtime_header(&dir)?;
+        Ok((Some(guard), dir))
+    }
+}
+
 fn run_tool(cmd: &mut Command, label: &str) -> Result<(), String> {
     let output = cmd
         .output()
@@ -158,6 +194,27 @@ pub fn compile_c11_exe(
         .arg(&rt_c)
         .arg("-o")
         .arg(output_exe);
+    run_tool(&mut cmd, &format!("C11 compiler '{}'", config.compiler))
+}
+
+/// Compiles `c_source` in freestanding ISO C11 mode into an object file `output_obj`.
+pub fn compile_c11_freestanding_obj(
+    c_source: &Path,
+    output_obj: &Path,
+    config: &CcConfig,
+) -> Result<(), String> {
+    ensure_parent_dir(output_obj)?;
+    let (_rt_guard, rt_dir) = resolve_freestanding_runtime_dir_for_source(c_source)?;
+
+    let mut cmd = Command::new(&config.compiler);
+    cmd.args(&config.flags)
+        .arg("-ffreestanding")
+        .arg("-c")
+        .arg("-I")
+        .arg(&rt_dir)
+        .arg(c_source)
+        .arg("-o")
+        .arg(output_obj);
     run_tool(&mut cmd, &format!("C11 compiler '{}'", config.compiler))
 }
 

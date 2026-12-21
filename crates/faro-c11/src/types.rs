@@ -1793,6 +1793,8 @@ mod tests {
                 .collect(),
             is_unique: false,
             is_repr_c,
+            is_packed: false,
+            align: None,
             invariants: Vec::new(),
             discard_fn: None,
         }

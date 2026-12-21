@@ -1,14 +1,14 @@
 use crate::ir::{
-    BlockId, ContractKind, LocalId, MatchTestKind, MirArg, MirCallee, MirConst, MirContractClause,
-    MirFn, MirFnId, MirOldCapture, MirParam, MirProgram, MirStaticDef, MirStmt, MirStructDef,
-    Operand, Place, Projection, Rvalue, Terminator,
+    BlockId, ContractKind, LocalId, MatchTestKind, MirArg, MirCallee, MirComptimeSizeAssert,
+    MirConst, MirContractClause, MirExternFn, MirFn, MirFnId, MirOldCapture, MirParam, MirProgram,
+    MirStaticDef, MirStmt, MirStructDef, Operand, Place, Projection, Rvalue, Terminator,
 };
 use faro_check::CheckedWorkspace;
 use faro_diag::Span;
 use faro_syntax::ast::{
-    ArmBody, BinaryOp, Block, CallArg, Contract, ContractClause, Expr, ExprKind, FnDecl,
-    GenericParam, Item, ItemKind, LoopClause, MatchArm, ParamMode, Pattern, PatternKind, RetType,
-    Stmt, StmtKind, StructMember, StructMod, TypeExpr, UnaryOp,
+    ArmBody, Attr, AttrArg, BinaryOp, Block, CallArg, Contract, ContractClause, Expr, ExprKind,
+    FnDecl, GenericParam, Item, ItemKind, LoopClause, MatchArm, Param, ParamMode, Pattern,
+    PatternKind, RetType, Stmt, StmtKind, StructMember, StructMod, TypeExpr, UnaryOp,
 };
 use faro_types::symbols::{type_head_name, FnInfo, ParamInfo, SymbolTable};
 use faro_types::ty::{PrimTy, Ty, ValueForm};
@@ -158,6 +158,7 @@ impl<'a> Lowerer<'a> {
                     .map(|f| (f.name.clone(), default_ty(&f.ty)))
                     .collect();
                 let struct_tps = sinfo.type_params.clone();
+                let (is_packed, align) = parse_struct_attrs(&item.attrs);
                 self.program.structs.insert(
                     s.name.clone(),
                     MirStructDef {
@@ -167,6 +168,8 @@ impl<'a> Lowerer<'a> {
                         fields,
                         is_unique: s.modifier == StructMod::Unique,
                         is_repr_c: sinfo.is_repr_c,
+                        is_packed,
+                        align,
                         invariants: Vec::new(),
                         discard_fn: None,
                     },
@@ -248,7 +251,7 @@ impl<'a> Lowerer<'a> {
                 });
             }
             ItemKind::Fn(f) => {
-                let is_test = item.attrs.iter().any(|a| a.name == "test");
+                let fn_attrs = parse_fn_attrs(&item.attrs);
                 let finfo = if let Some(mname) = inline_mod {
                     self.symbols()
                         .mod_fns
@@ -259,16 +262,24 @@ impl<'a> Lowerer<'a> {
                 }
                 .ok_or_else(|| format!("missing FnInfo for `{}`", f.sig.name))?;
 
-                let func = self.build_mir_fn_shell(
+                let mut func = self.build_mir_fn_shell(
                     &finfo,
                     module_id,
                     None,
                     None,
                     item.is_pub,
-                    is_test,
+                    fn_attrs.is_test,
                     &f.span,
                 );
+                func.export_abi = fn_attrs.export_abi;
+                func.section = fn_attrs.section;
+                func.is_interrupt = fn_attrs.is_interrupt;
+                func.is_panic_handler = fn_attrs.is_panic_handler;
+                let is_panic_handler = func.is_panic_handler;
                 let fn_id = self.program.alloc_fn(func);
+                if is_panic_handler {
+                    self.program.panic_handler = Some(fn_id);
+                }
                 if let Some(mname) = inline_mod {
                     self.mod_fns
                         .insert((mname.to_string(), f.sig.name.clone()), fn_id);
@@ -330,7 +341,8 @@ impl<'a> Lowerer<'a> {
                         .ok_or_else(|| {
                             format!("missing ImplMethod FnInfo `{}.{}`", owner, m.func.sig.name)
                         })?;
-                    let func = self.build_mir_fn_shell(
+                    let fn_attrs = parse_fn_attrs(&m.attrs);
+                    let mut func = self.build_mir_fn_shell(
                         &minfo,
                         module_id,
                         Some(owner.clone()),
@@ -339,7 +351,15 @@ impl<'a> Lowerer<'a> {
                         false,
                         &m.func.span,
                     );
+                    func.export_abi = fn_attrs.export_abi;
+                    func.section = fn_attrs.section;
+                    func.is_interrupt = fn_attrs.is_interrupt;
+                    func.is_panic_handler = fn_attrs.is_panic_handler;
+                    let is_panic_handler = func.is_panic_handler;
                     let fn_id = self.program.alloc_fn(func);
+                    if is_panic_handler {
+                        self.program.panic_handler = Some(fn_id);
+                    }
                     if let Some(ref tname) = trait_name {
                         self.trait_methods.insert(
                             (tname.clone(), owner.clone(), m.func.sig.name.clone()),
@@ -395,12 +415,67 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            ItemKind::Trait(_)
-            | ItemKind::Cap(_)
-            | ItemKind::TypeAlias(_)
-            | ItemKind::Extern(_)
-            | ItemKind::Use(_)
-            | ItemKind::Comptime(_) => {}
+            ItemKind::Extern(ext) => {
+                let abi = unescape_str_lit(&ext.abi);
+                for sig in &ext.sigs {
+                    let (params, ret_ty) = if let Some(finfo) =
+                        self.symbols().fns.get(&sig.name).filter(|fi| fi.is_extern)
+                    {
+                        let params = finfo
+                            .params
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.name.clone().unwrap_or_else(|| "arg".to_string()),
+                                    p.mode,
+                                    default_ty(&p.ty),
+                                )
+                            })
+                            .collect();
+                        (params, default_ty(&finfo.ret.ty))
+                    } else {
+                        let mut tmp_diags = Vec::new();
+                        let params = sig
+                            .params
+                            .iter()
+                            .filter_map(|p| match p {
+                                Param::Named { mode, name, ty, .. } => Some((
+                                    name.clone(),
+                                    *mode,
+                                    default_ty(&self.symbols().resolve_type_expr(
+                                        ty,
+                                        &[],
+                                        &mut tmp_diags,
+                                    )),
+                                )),
+                                Param::SelfParam { .. } => None,
+                            })
+                            .collect();
+                        let ret = default_ty(
+                            &self
+                                .symbols()
+                                .resolve_ret_type(&sig.ret, &[], &mut tmp_diags)
+                                .ty,
+                        );
+                        (params, ret)
+                    };
+                    self.program.extern_fns.push(MirExternFn {
+                        name: sig.name.clone(),
+                        abi: abi.clone(),
+                        params,
+                        ret_ty,
+                        span: sig.span.clone(),
+                    });
+                }
+            }
+            ItemKind::Comptime(block) => {
+                for stmt in &block.stmts {
+                    if let Some(assert_item) = extract_comptime_size_assert(stmt) {
+                        self.program.comptime_asserts.push(assert_item);
+                    }
+                }
+            }
+            ItemKind::Trait(_) | ItemKind::Cap(_) | ItemKind::TypeAlias(_) | ItemKind::Use(_) => {}
         }
         Ok(())
     }
@@ -4997,6 +5072,116 @@ fn unescape_str_lit(raw: &str) -> String {
         raw
     };
     unescape_inner(inner)
+}
+
+struct ParsedFnAttrs {
+    is_test: bool,
+    export_abi: Option<String>,
+    section: Option<String>,
+    is_interrupt: bool,
+    is_panic_handler: bool,
+}
+
+fn parse_struct_attrs(attrs: &[Attr]) -> (bool, Option<usize>) {
+    let is_packed = attrs.iter().any(|a| a.name == "packed");
+    let align = attrs.iter().find(|a| a.name == "align").and_then(|a| {
+        a.args.first().and_then(|arg| match arg {
+            AttrArg::Int(raw) => parse_int_lit(raw)
+                .ok()
+                .and_then(|v| usize::try_from(v).ok()),
+            _ => None,
+        })
+    });
+    (is_packed, align)
+}
+
+fn parse_fn_attrs(attrs: &[Attr]) -> ParsedFnAttrs {
+    let mut out = ParsedFnAttrs {
+        is_test: false,
+        export_abi: None,
+        section: None,
+        is_interrupt: false,
+        is_panic_handler: false,
+    };
+    for attr in attrs {
+        match attr.name.as_str() {
+            "test" => out.is_test = true,
+            "interrupt" => out.is_interrupt = true,
+            "panic_handler" => out.is_panic_handler = true,
+            "export" => {
+                out.export_abi = attr.args.first().and_then(|arg| match arg {
+                    AttrArg::Str(s) => Some(unescape_str_lit(s)),
+                    AttrArg::Ident(s) => Some(s.clone()),
+                    _ => None,
+                });
+            }
+            "section" => {
+                out.section = attr.args.first().and_then(|arg| match arg {
+                    AttrArg::Str(s) => Some(unescape_str_lit(s)),
+                    AttrArg::Ident(s) => Some(s.clone()),
+                    _ => None,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_comptime_size_assert(stmt: &Stmt) -> Option<MirComptimeSizeAssert> {
+    let StmtKind::Expr(expr) = &stmt.kind else {
+        return None;
+    };
+    let ExprKind::Call { callee, args } = &unwrap_parens(expr).kind else {
+        return None;
+    };
+    let ExprKind::Ident(callee_name) = &unwrap_parens(callee).kind else {
+        return None;
+    };
+    if callee_name != "assert" || args.is_empty() {
+        return None;
+    }
+    let ExprKind::Binary {
+        op: BinaryOp::Eq,
+        lhs,
+        rhs,
+    } = &unwrap_parens(&args[0].value).kind
+    else {
+        return None;
+    };
+    let (type_name, is_align, expected) =
+        match_size_or_align_eq(lhs, rhs).or_else(|| match_size_or_align_eq(rhs, lhs))?;
+    Some(MirComptimeSizeAssert {
+        type_name,
+        is_align,
+        expected,
+        span: stmt.span.clone(),
+    })
+}
+
+fn match_size_or_align_eq(call_side: &Expr, int_side: &Expr) -> Option<(String, bool, usize)> {
+    let ExprKind::Call { callee, args } = &unwrap_parens(call_side).kind else {
+        return None;
+    };
+    let ExprKind::Ident(fn_name) = &unwrap_parens(callee).kind else {
+        return None;
+    };
+    let is_align = match fn_name.as_str() {
+        "size_of" => false,
+        "align_of" => true,
+        _ => return None,
+    };
+    if args.len() != 1 {
+        return None;
+    }
+    let type_name = type_arg_name(&args[0].value);
+    let ExprKind::Int(raw) = &unwrap_parens(int_side).kind else {
+        return None;
+    };
+    let expected = parse_int_lit(raw)
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())?;
+    Some((type_name, is_align, expected))
 }
 
 fn unescape_char_lit(raw: &str) -> Result<char, String> {

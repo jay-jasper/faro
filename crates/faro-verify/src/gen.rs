@@ -641,6 +641,8 @@ mod tests {
                 ],
                 is_unique: false,
                 is_repr_c: false,
+                is_packed: false,
+                align: None,
                 invariants: Vec::new(),
                 discard_fn: None,
             },

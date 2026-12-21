@@ -75,8 +75,11 @@ pub struct MirProgram {
     pub cap_impls: BTreeMap<(String, String), BTreeMap<String, MirFnId>>,
     pub consts: BTreeMap<String, MirFnId>,
     pub statics: Vec<MirStaticDef>,
+    pub extern_fns: Vec<MirExternFn>,
     pub tests: Vec<MirFnId>,
     pub entry_main: Option<MirFnId>,
+    pub panic_handler: Option<MirFnId>,
+    pub comptime_asserts: Vec<MirComptimeSizeAssert>,
 }
 
 impl Default for MirProgram {
@@ -98,8 +101,11 @@ impl MirProgram {
             cap_impls: BTreeMap::new(),
             consts: BTreeMap::new(),
             statics: Vec::new(),
+            extern_fns: Vec::new(),
             tests: Vec::new(),
             entry_main: None,
+            panic_handler: None,
+            comptime_asserts: Vec::new(),
         }
     }
 
@@ -177,8 +183,29 @@ pub struct MirStructDef {
     pub fields: Vec<(String, Ty)>,
     pub is_unique: bool,
     pub is_repr_c: bool,
+    pub is_packed: bool,
+    pub align: Option<usize>,
     pub invariants: Vec<MirContractClause>,
     pub discard_fn: Option<MirFnId>,
+}
+
+/// External C/FFI function declaration preserved in MIR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirExternFn {
+    pub name: String,
+    pub abi: String,
+    pub params: Vec<(String, ParamMode, Ty)>,
+    pub ret_ty: Ty,
+    pub span: Span,
+}
+
+/// Compile-time `size_of` or `align_of` assertion preserved in MIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirComptimeSizeAssert {
+    pub type_name: String,
+    pub is_align: bool,
+    pub expected: usize,
+    pub span: Span,
 }
 
 /// Lowered `static` global definition and its zero-arg initializer function.
@@ -214,6 +241,10 @@ pub struct MirFn {
     pub is_test: bool,
     pub is_fallible: bool,
     pub is_closure: bool,
+    pub export_abi: Option<String>,
+    pub section: Option<String>,
+    pub is_interrupt: bool,
+    pub is_panic_handler: bool,
     pub params: Vec<MirParam>,
     pub ret_ty: Ty,
     pub locals: Vec<MirLocal>,
@@ -243,6 +274,10 @@ impl MirFn {
             is_test: false,
             is_fallible: false,
             is_closure: false,
+            export_abi: None,
+            section: None,
+            is_interrupt: false,
+            is_panic_handler: false,
             params: Vec::new(),
             ret_ty,
             locals: Vec::new(),

@@ -808,6 +808,8 @@ mod tests {
                 ],
                 is_unique: false,
                 is_repr_c: true,
+                is_packed: false,
+                align: None,
                 invariants: vec![],
                 discard_fn: None,
             },
