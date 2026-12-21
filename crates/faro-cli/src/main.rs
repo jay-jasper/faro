@@ -627,10 +627,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let prefix = match prefix_opt {
         Some(p) => {
             let valid = !p.is_empty()
-                && p.bytes().enumerate().all(|(idx, b)| match (idx, b) {
-                    (0, b'a'..=b'z' | b'A'..=b'Z' | b'_') => true,
-                    (1.., b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_') => true,
-                    _ => false,
+                && p.bytes().enumerate().all(|(idx, b)| {
+                    matches!(
+                        (idx, b),
+                        (0, b'a'..=b'z' | b'A'..=b'Z' | b'_')
+                            | (1.., b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
+                    )
                 });
             if !valid {
                 eprintln!(
