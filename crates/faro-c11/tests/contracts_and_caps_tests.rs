@@ -102,6 +102,7 @@ fn assert_c11_trap_101(label: &str, src: &str, mode: ContractMode) {
             check_leaks: true,
             contract_mode: mode,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -295,6 +296,7 @@ pub fn main() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -569,6 +571,7 @@ pub fn main() {
             check_leaks: true,
             contract_mode: ContractMode::PubOnly,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -693,6 +696,7 @@ pub fn main() {
             check_leaks: true,
             contract_mode: ContractMode::None,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -803,6 +807,7 @@ fn test_ledger_debit_with_fake_clock() {{
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1036,6 +1041,7 @@ fn test_dynamic_poly_inout_nested_and_unwind() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1104,6 +1110,7 @@ fn test_s02_transfer() {{
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1167,6 +1174,7 @@ fn test_s03_rate_limiter() {{
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1249,6 +1257,7 @@ fn test_s07_circuit_breaker() {{
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1305,6 +1314,7 @@ fn test_s08_unique_lease_guard() {{
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1338,6 +1348,7 @@ pub fn get_time() -> u64 uses [Clock] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     )
     .expect("emit_c11 for builtin Clock.now()");
@@ -1523,6 +1534,7 @@ fn test_inout_liveness_dynamic_err_widening_and_loop_owned_cap() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1608,6 +1620,7 @@ pub fn main() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(

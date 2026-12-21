@@ -93,6 +93,7 @@ fn assert_differential_tests_pass(label: &str, faro_src: &str) -> String {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -474,6 +475,7 @@ fn test_overflow_trap() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -510,6 +512,7 @@ fn test_oob_trap() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -618,6 +621,7 @@ fn assert_trap_parity(label: &str, faro_src: &str) {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1180,6 +1184,7 @@ fn diff_static_mut_string_overwrite_and_result_matching_zero_leaks() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1326,6 +1331,7 @@ pub fn test_fallible_ok_and_fail_paths() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1362,6 +1368,7 @@ pub fn test_should_fail() -> () ! ErrT uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1470,6 +1477,7 @@ pub fn test_closures_and_indirect_calls() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1587,6 +1595,7 @@ pub fn main() uses [Alloc, Global, RawMem] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -1804,6 +1813,7 @@ pub fn test_reviewer_cases() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -2137,6 +2147,7 @@ fn diff_mir_unwind_none_auto_propagate_and_error_union_widening() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -2315,6 +2326,7 @@ pub fn test_prim_methods_and_layout() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -2637,6 +2649,7 @@ pub fn test_prim_methods_and_layout() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -3520,6 +3533,7 @@ pub fn test_prim_methods_and_layout() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -3778,6 +3792,7 @@ pub fn test_store_and_shared_cow() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -4261,6 +4276,7 @@ fn diff_reviewer_mut_slice_set_strings_zero_leaks() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -4300,6 +4316,7 @@ pub fn test_parse_i64_boundaries() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -4342,6 +4359,7 @@ pub fn test_utf8_trap() uses [Alloc] {{
                 check_leaks: true,
                 contract_mode: ContractMode::All,
                 test_filter: None,
+                freestanding: false,
             },
         );
         assert_eq!(
@@ -4866,6 +4884,7 @@ fn diff_reviewer_forall_exists_empty_reversed_and_string_capture() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -4934,6 +4953,7 @@ pub fn test_nested_vec_i64_and_string_same_program() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -4989,6 +5009,7 @@ fn assert_workspace_differential_tests_pass(
         check_leaks: true,
         contract_mode: ContractMode::All,
         test_filter: None,
+        freestanding: false,
     };
     let (c_src, out) = compile_and_run_c11_pedantic(label, &mir, &opts);
     assert_eq!(
@@ -5052,6 +5073,7 @@ pub fn test_vec_index_assign_rc_and_cow() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -5527,6 +5549,7 @@ fn diff_vec_drop_place_cow_detach_shared_static() {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -5588,6 +5611,7 @@ pub fn test_recursive_tree_structural_eq() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -5691,6 +5715,7 @@ pub fn test_projected_eval_order_fallible_and_sbuf_loop() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -6029,6 +6054,7 @@ pub fn test_projected_eval_order_fallible_and_sbuf_loop() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(
@@ -6165,6 +6191,7 @@ pub fn test_projected_eval_order_fallible_and_sbuf_loop() uses [Alloc] {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         },
     );
     assert_eq!(

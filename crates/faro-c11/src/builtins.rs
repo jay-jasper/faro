@@ -7,6 +7,7 @@ use crate::mangle::{mangle_field_name, mangle_ident};
 use crate::types::CTypeRegistry;
 use faro_diag::Span;
 use faro_mir::{MirArg, MirConst, MirProgram, Operand};
+use faro_syntax::ast::ParamMode;
 use faro_types::ty::{PrimTy, Ty};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -655,10 +656,41 @@ pub(crate) fn lower_builtin_call(
         "Slice" | "MutSlice" => {
             lower_slice_builtin(ctx, target, method, args, dst_expr, dst_ty, call_span, out)
         }
-        "Vec" => lower_vec_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
-        "Map" => lower_map_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
-        "Store" => lower_store_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
-        "Shared" => lower_shared_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
+        "Vec" => {
+            if ctx.freestanding {
+                return Err(format!(
+                    "Vec.{method} requires Alloc and is not available in freestanding mode"
+                ));
+            }
+            lower_vec_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out)
+        }
+        "Map" => {
+            if ctx.freestanding {
+                return Err(format!(
+                    "Map.{method} requires Alloc and is not available in freestanding mode"
+                ));
+            }
+            lower_map_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out)
+        }
+        "Store" => {
+            if ctx.freestanding {
+                return Err(format!(
+                    "Store.{method} requires Alloc and is not available in freestanding mode"
+                ));
+            }
+            lower_store_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out)
+        }
+        "Shared" => {
+            if ctx.freestanding {
+                return Err(format!(
+                    "Shared.{method} requires Alloc and is not available in freestanding mode"
+                ));
+            }
+            lower_shared_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out)
+        }
+        "Atomic" => lower_atomic_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
+        "Volatile" => lower_volatile_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
+        "extern" => lower_extern_builtin(ctx, method, args, dst_expr, dst_ty, call_span, out),
         prim if is_prim_target(prim) => {
             lower_prim_builtin(ctx, prim, method, args, dst_expr, call_span, out)
         }
@@ -789,6 +821,33 @@ fn lower_global_builtin(
     }
 }
 
+pub(crate) fn resolve_size_align_c_type(
+    types: &CTypeRegistry,
+    type_name: &str,
+) -> Result<Option<String>, String> {
+    match type_name {
+        "()" | "Never" => Ok(None),
+        "u8" | "i8" | "bool" | "u16" | "i16" | "u32" | "i32" | "f32" | "char" | "u64" | "i64"
+        | "f64" | "usize" | "isize" => {
+            let prim = prim_from_name(type_name).expect("matched prim");
+            Ok(Some(c_ty_str(types, &Ty::Prim(prim))?))
+        }
+        "PanicInfo" => Ok(Some("FaroPanicInfo".to_string())),
+        "String" | "Vec" | "Map" | "Shared" | "Store" | "Handle" | "Signal" | "View" | "Ref"
+        | "MutRef" | "Ptr" | "MutPtr" | "Mmio" => Ok(Some("void *".to_string())),
+        other => {
+            let nty = Ty::Named {
+                name: other.to_string(),
+                args: Vec::new(),
+            };
+            if let Some(c_ty) = types.c_type_of(&nty) {
+                return Ok(Some(c_ty));
+            }
+            Ok(Some("void *".to_string()))
+        }
+    }
+}
+
 fn c_size_or_align_expr(
     ctx: &FnEmitCtx<'_, '_>,
     type_name: &str,
@@ -801,28 +860,15 @@ fn c_size_or_align_expr(
         } else {
             "((size_t)1u)".to_string()
         }),
-        "u8" | "i8" | "bool" | "u16" | "i16" | "u32" | "i32" | "f32" | "char" | "u64" | "i64"
-        | "f64" | "usize" | "isize" => {
-            let prim = prim_from_name(type_name).expect("matched prim");
-            let c_ty = c_ty_str(ctx.types, &Ty::Prim(prim))?;
-            Ok(format!("((size_t){op}({c_ty}))"))
-        }
         "str" | "Slice" | "MutSlice" | "StaticSlice" => Ok(if is_size {
             "((size_t)(2u * sizeof(void *)))".to_string()
         } else {
             "((size_t)_Alignof(void *))".to_string()
         }),
-        "String" | "Vec" | "Map" | "Shared" | "Store" | "Handle" | "Signal" | "View" | "Ref"
-        | "MutRef" | "Ptr" | "MutPtr" | "Mmio" => Ok(format!("((size_t){op}(void *))")),
         other => {
-            let nty = Ty::Named {
-                name: other.to_string(),
-                args: Vec::new(),
-            };
-            if let Some(c_ty) = ctx.types.c_type_of(&nty) {
-                return Ok(format!("((size_t){op}({c_ty}))"));
-            }
-            Ok(format!("((size_t){op}(void *))"))
+            let c_ty = resolve_size_align_c_type(ctx.types, other)?
+                .unwrap_or_else(|| "void *".to_string());
+            Ok(format!("((size_t){op}({c_ty}))"))
         }
     }
 }
@@ -836,6 +882,37 @@ fn lower_str_builtin(
     call_span: &Span,
     out: &mut String,
 ) -> Result<Option<PreparedCall>, String> {
+    if ctx.freestanding {
+        if target == "String" {
+            return Err(format!(
+                "String.{method} requires Alloc and is not available in freestanding mode"
+            ));
+        }
+        if matches!(
+            method,
+            "new"
+                | "to_string"
+                | "as_str"
+                | "copy"
+                | "concat"
+                | "fmt"
+                | "from_i64"
+                | "from_u64"
+                | "from_bytes"
+        ) {
+            return Err(format!(
+                "{target}.{method} requires Alloc and is not available in freestanding mode"
+            ));
+        }
+        if matches!(
+            method,
+            "contains" | "starts_with" | "ends_with" | "trim" | "parse_u64" | "parse_i64"
+        ) {
+            return Err(format!(
+                "{target}.{method} is not available in freestanding mode"
+            ));
+        }
+    }
     let file_lit = c_string_literal(&call_span.file);
     let offset = call_span.start as u32;
     let eval_arg = |ctx: &mut FnEmitCtx<'_, '_>, idx: usize, out: &mut String| {
@@ -2415,6 +2492,11 @@ fn lower_prim_builtin(
         prim_from_name(target).ok_or_else(|| format!("unknown primitive target `{target}`"))?;
 
     if method == "to_string" {
+        if ctx.freestanding {
+            return Err(format!(
+                "{target}.to_string requires Alloc and is not available in freestanding mode"
+            ));
+        }
         let val = ctx.lower_operand_expr_cur(
             &args.first().ok_or("to_string missing self")?.operand,
             None,
@@ -2468,10 +2550,18 @@ fn lower_prim_builtin(
         )?;
         match prim {
             PrimTy::F32 => {
-                let _ = writeln!(out, "    {dst_expr} = fabsf({a});");
+                if ctx.freestanding {
+                    let _ = writeln!(out, "    {dst_expr} = (({a}) < 0.0f ? -({a}) : ({a}));");
+                } else {
+                    let _ = writeln!(out, "    {dst_expr} = fabsf({a});");
+                }
             }
             PrimTy::F64 => {
-                let _ = writeln!(out, "    {dst_expr} = fabs({a});");
+                if ctx.freestanding {
+                    let _ = writeln!(out, "    {dst_expr} = (({a}) < 0.0 ? -({a}) : ({a}));");
+                } else {
+                    let _ = writeln!(out, "    {dst_expr} = fabs({a});");
+                }
             }
             _ => {
                 let file_lit = c_string_literal(&call_span.file);
@@ -2509,4 +2599,300 @@ fn lower_prim_builtin(
         }
         _ => Err(format!("unknown primitive method `{target}.{method}`")),
     }
+}
+
+fn ensure_atomic_ordering_helper(helpers: &mut HelperEmitter<'_>) {
+    if !helpers.emitted_atomic_ordering {
+        helpers.emitted_atomic_ordering = true;
+        helpers.decls.push_str(
+            "FARO_MAYBE_UNUSED static inline memory_order faro_map_ordering(int ord) {\n\
+             \x20   switch (ord) {\n\
+             \x20       case 0: return memory_order_relaxed;\n\
+             \x20       case 1: return memory_order_acquire;\n\
+             \x20       case 2: return memory_order_release;\n\
+             \x20       case 3: return memory_order_acq_rel;\n\
+             \x20       default: return memory_order_seq_cst;\n\
+             \x20   }\n\
+             }\n\n",
+        );
+    }
+}
+
+fn lower_atomic_builtin(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    method: &str,
+    args: &[MirArg],
+    dst_expr: &str,
+    dst_ty: &Ty,
+    call_span: &Span,
+    out: &mut String,
+) -> Result<Option<PreparedCall>, String> {
+    match method {
+        "new" => {
+            let val_arg = args.first().ok_or("Atomic.new missing value")?;
+            let inner_ty = named_type_arg(dst_ty, 0).unwrap_or_else(|| {
+                ctx.resolve_operand_ty_cur(&val_arg.operand)
+                    .unwrap_or(Ty::Prim(PrimTy::U64))
+            });
+            let inner_c = c_ty_str(ctx.types, &inner_ty)?;
+            let val_expr = ctx.lower_operand_expr_cur(
+                &val_arg.operand,
+                Some(&inner_ty),
+                call_span,
+                out,
+                "    ",
+            )?;
+            let _ = writeln!(
+                out,
+                "    atomic_init(&({dst_expr}), ({inner_c})({val_expr}));"
+            );
+            Ok(None)
+        }
+        "load" => {
+            let self_arg = args.first().ok_or("Atomic.load missing self")?;
+            let ord_arg = args.get(1).ok_or("Atomic.load missing ordering")?;
+            let (ptr_expr, _) = ctx.lower_atomic_ptr_arg(self_arg, call_span, out)?;
+            ensure_atomic_ordering_helper(ctx.helpers);
+            let ord_expr =
+                ctx.lower_operand_expr_cur(&ord_arg.operand, None, call_span, out, "    ")?;
+            let _ = writeln!(
+                out,
+                "    {dst_expr} = atomic_load_explicit({ptr_expr}, faro_map_ordering((int)({ord_expr})));"
+            );
+            Ok(None)
+        }
+        "store" => {
+            let self_arg = args.first().ok_or("Atomic.store missing self")?;
+            let val_arg = args.get(1).ok_or("Atomic.store missing value")?;
+            let ord_arg = args.get(2).ok_or("Atomic.store missing ordering")?;
+            let (ptr_expr, recv_ty) = ctx.lower_atomic_ptr_arg(self_arg, call_span, out)?;
+            let inner_ty = named_type_arg(&recv_ty, 0).unwrap_or(Ty::Prim(PrimTy::U64));
+            let inner_c = c_ty_str(ctx.types, &inner_ty)?;
+            ensure_atomic_ordering_helper(ctx.helpers);
+            let val_expr = ctx.lower_operand_expr_cur(
+                &val_arg.operand,
+                Some(&inner_ty),
+                call_span,
+                out,
+                "    ",
+            )?;
+            let ord_expr =
+                ctx.lower_operand_expr_cur(&ord_arg.operand, None, call_span, out, "    ")?;
+            let _ = writeln!(
+                out,
+                "    atomic_store_explicit({ptr_expr}, ({inner_c})({val_expr}), faro_map_ordering((int)({ord_expr})));"
+            );
+            let _ = writeln!(out, "    {dst_expr} = ((FaroUnit){{0}});");
+            Ok(None)
+        }
+        "fetch_add" | "fetch_sub" | "swap" => {
+            let self_arg = args
+                .first()
+                .ok_or_else(|| format!("Atomic.{method} missing self"))?;
+            let val_arg = args
+                .get(1)
+                .ok_or_else(|| format!("Atomic.{method} missing value"))?;
+            let ord_arg = args
+                .get(2)
+                .ok_or_else(|| format!("Atomic.{method} missing ordering"))?;
+            let (ptr_expr, recv_ty) = ctx.lower_atomic_ptr_arg(self_arg, call_span, out)?;
+            let inner_ty = named_type_arg(&recv_ty, 0).unwrap_or(Ty::Prim(PrimTy::U64));
+            let inner_c = c_ty_str(ctx.types, &inner_ty)?;
+            ensure_atomic_ordering_helper(ctx.helpers);
+            let val_expr = ctx.lower_operand_expr_cur(
+                &val_arg.operand,
+                Some(&inner_ty),
+                call_span,
+                out,
+                "    ",
+            )?;
+            let ord_expr =
+                ctx.lower_operand_expr_cur(&ord_arg.operand, None, call_span, out, "    ")?;
+            let c_atomic_fn = match method {
+                "fetch_add" => "atomic_fetch_add_explicit",
+                "fetch_sub" => "atomic_fetch_sub_explicit",
+                "swap" => "atomic_exchange_explicit",
+                _ => unreachable!(),
+            };
+            let _ = writeln!(
+                out,
+                "    {dst_expr} = {c_atomic_fn}({ptr_expr}, ({inner_c})({val_expr}), faro_map_ordering((int)({ord_expr})));"
+            );
+            Ok(None)
+        }
+        "compare_exchange" => {
+            let self_arg = args.first().ok_or("Atomic.compare_exchange missing self")?;
+            let cur_arg = args
+                .get(1)
+                .ok_or("Atomic.compare_exchange missing current")?;
+            let new_arg = args.get(2).ok_or("Atomic.compare_exchange missing new")?;
+            let succ_arg = args
+                .get(3)
+                .ok_or("Atomic.compare_exchange missing success ordering")?;
+            let fail_arg = args
+                .get(4)
+                .ok_or("Atomic.compare_exchange missing failure ordering")?;
+            let (ptr_expr, recv_ty) = ctx.lower_atomic_ptr_arg(self_arg, call_span, out)?;
+            let inner_ty = named_type_arg(&recv_ty, 0).unwrap_or(Ty::Prim(PrimTy::U64));
+            let inner_c = c_ty_str(ctx.types, &inner_ty)?;
+            ensure_atomic_ordering_helper(ctx.helpers);
+            let cur_expr = ctx.lower_operand_expr_cur(
+                &cur_arg.operand,
+                Some(&inner_ty),
+                call_span,
+                out,
+                "    ",
+            )?;
+            let new_expr = ctx.lower_operand_expr_cur(
+                &new_arg.operand,
+                Some(&inner_ty),
+                call_span,
+                out,
+                "    ",
+            )?;
+            let succ_expr =
+                ctx.lower_operand_expr_cur(&succ_arg.operand, None, call_span, out, "    ")?;
+            let fail_expr =
+                ctx.lower_operand_expr_cur(&fail_arg.operand, None, call_span, out, "    ")?;
+            let exp_var = ctx.next_tmp("cas_exp");
+            let _ = writeln!(out, "    {inner_c} {exp_var} = ({inner_c})({cur_expr});");
+            let cas_call = format!(
+                "atomic_compare_exchange_strong_explicit({ptr_expr}, &{exp_var}, ({inner_c})({new_expr}), faro_map_ordering((int)({succ_expr})), faro_map_ordering((int)({fail_expr})))"
+            );
+            if matches!(normalize_ty(dst_ty), Ty::Named { name, .. } if name == "Result") {
+                let res_c = c_ty_str(ctx.types, dst_ty)?;
+                let ok_var = ctx.next_tmp("cas_ok");
+                let res_var = ctx.next_tmp("cas_res");
+                let _ = writeln!(out, "    bool {ok_var} = {cas_call};");
+                let _ = writeln!(out, "    {res_c} {res_var} = {{0}};");
+                let _ = writeln!(out, "    {res_var}.is_ok = {ok_var};");
+                let _ = writeln!(
+                    out,
+                    "    if ({ok_var}) {{ {res_var}.u.ok = {exp_var}; }} else {{ {res_var}.u.err = {exp_var}; }}"
+                );
+                let _ = writeln!(out, "    {dst_expr} = {res_var};");
+            } else {
+                let _ = writeln!(out, "    {dst_expr} = {cas_call};");
+            }
+            Ok(None)
+        }
+        _ => Err(format!("unknown Atomic method `{method}`")),
+    }
+}
+
+fn lower_volatile_builtin(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    method: &str,
+    args: &[MirArg],
+    dst_expr: &str,
+    dst_ty: &Ty,
+    call_span: &Span,
+    out: &mut String,
+) -> Result<Option<PreparedCall>, String> {
+    let self_arg = args
+        .first()
+        .ok_or_else(|| format!("Volatile.{method} missing self"))?;
+    let (place_expr, place_ty) = if let Some(p) = &self_arg.inout_place {
+        ctx.lower_place_expr_cur_mut(p, call_span, out, "    ")?
+    } else if let Operand::Copy(p) | Operand::Move(p) = &self_arg.operand {
+        ctx.lower_place_expr_cur_mut(p, call_span, out, "    ")?
+    } else {
+        return Err(format!(
+            "Volatile.{method} requires an addressable Volatile register place"
+        ));
+    };
+    let inner_ty = named_type_arg(&place_ty, 0).unwrap_or_else(|| dst_ty.clone());
+    let inner_c = c_ty_str(ctx.types, &inner_ty)?;
+    match method {
+        "read" => {
+            let _ = writeln!(
+                out,
+                "    {dst_expr} = (*(volatile {inner_c} *)&({place_expr}));"
+            );
+            Ok(None)
+        }
+        "write" => {
+            let val_arg = args.get(1).ok_or("Volatile.write missing value")?;
+            let val_expr = ctx.lower_operand_expr_cur(
+                &val_arg.operand,
+                Some(&inner_ty),
+                call_span,
+                out,
+                "    ",
+            )?;
+            let _ = writeln!(
+                out,
+                "    (*(volatile {inner_c} *)&({place_expr})) = ({inner_c})({val_expr});"
+            );
+            let _ = writeln!(out, "    {dst_expr} = ((FaroUnit){{0}});");
+            Ok(None)
+        }
+        _ => Err(format!("unknown Volatile method `{method}`")),
+    }
+}
+
+fn lower_extern_builtin(
+    ctx: &mut FnEmitCtx<'_, '_>,
+    method: &str,
+    args: &[MirArg],
+    dst_expr: &str,
+    dst_ty: &Ty,
+    call_span: &Span,
+    out: &mut String,
+) -> Result<Option<PreparedCall>, String> {
+    let ext = ctx
+        .program
+        .extern_fns
+        .iter()
+        .find(|e| e.name == method)
+        .cloned()
+        .ok_or_else(|| format!("undeclared extern function `{method}`"))?;
+    let mut c_args = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        let (mode, expected_ty) = ext
+            .params
+            .get(idx)
+            .map(|(_, m, t)| (*m, Some(t.clone())))
+            .unwrap_or((ParamMode::Borrow, None));
+        if let Some(inout_place) = &arg.inout_place {
+            let (p_expr, _) = ctx.lower_place_expr_cur_mut(inout_place, call_span, out, "    ")?;
+            c_args.push(format!("(&({p_expr}))"));
+        } else if mode == ParamMode::Inout {
+            let arg_expr = ctx.lower_operand_expr_cur(
+                &arg.operand,
+                expected_ty.as_ref(),
+                call_span,
+                out,
+                "    ",
+            )?;
+            let arg_ty = ctx.resolve_operand_ty_cur(&arg.operand)?;
+            let c_arg_ty = c_ty_str(ctx.types, &arg_ty)?;
+            let tmp = ctx.next_tmp("ext_inout");
+            let _ = writeln!(out, "    {c_arg_ty} {tmp} = {arg_expr};");
+            c_args.push(format!("(&{tmp})"));
+        } else {
+            let arg_expr = ctx.lower_operand_expr_cur(
+                &arg.operand,
+                expected_ty.as_ref(),
+                call_span,
+                out,
+                "    ",
+            )?;
+            c_args.push(arg_expr);
+        }
+    }
+    let call_expr = format!("{method}({})", c_args.join(", "));
+    if matches!(ext.ret_ty, Ty::Prim(PrimTy::Unit | PrimTy::Never))
+        || matches!(dst_ty, Ty::Prim(PrimTy::Unit | PrimTy::Never))
+    {
+        if matches!(ext.ret_ty, Ty::Prim(PrimTy::Unit | PrimTy::Never)) {
+            let _ = writeln!(out, "    {call_expr};");
+        } else {
+            let _ = writeln!(out, "    (void){call_expr};");
+        }
+        let _ = writeln!(out, "    {dst_expr} = ((FaroUnit){{0}});");
+    } else {
+        let _ = writeln!(out, "    {dst_expr} = {call_expr};");
+    }
+    Ok(None)
 }

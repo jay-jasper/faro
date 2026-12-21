@@ -685,6 +685,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     check_leaks: false,
                     contract_mode,
                     test_filter: None,
+                    freestanding: false,
                 },
             ) {
                 Ok(out) => out,
@@ -816,6 +817,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                         check_leaks: false,
                         contract_mode,
                         test_filter: None,
+                        freestanding: false,
                     },
                 ) {
                     Ok(out) => out,
@@ -1041,6 +1043,7 @@ fn run_c11_tests(
             check_leaks: true,
             contract_mode,
             test_filter: filter.map(str::to_string),
+            freestanding: false,
         },
     )?;
 

@@ -172,9 +172,9 @@ fn compute_cap_using_fns(program: &MirProgram, contract_mode: ContractMode) -> B
             if matches!(
                 &bb.terminator,
                 Terminator::Call {
-                    callee: MirCallee::CapOp { .. },
+                    callee: MirCallee::CapOp { cap_name, .. },
                     ..
-                }
+                } if cap_name != "Hardware"
             ) {
                 direct = true;
             }
@@ -275,9 +275,10 @@ fn compute_cap_using_fns(program: &MirProgram, contract_mode: ContractMode) -> B
                                     needs = true;
                                 }
                             }
-                            MirCallee::CapOp { .. } => {
+                            MirCallee::CapOp { cap_name, .. } if cap_name != "Hardware" => {
                                 needs = true;
                             }
+                            MirCallee::CapOp { .. } => {}
                         }
                     }
                     if needs {
@@ -453,6 +454,19 @@ fn resolve_place_ty_basic(program: &MirProgram, func: &MirFn, place: &Place) -> 
     for proj in &place.projections {
         ty = match proj {
             Projection::Field(fname) => match &ty {
+                Ty::Named { name, args } if name == "Mmio" => {
+                    let Some(Ty::Named { name: sname, .. }) = args.first() else {
+                        return None;
+                    };
+                    let sdef = program.structs.get(sname)?;
+                    sdef.fields
+                        .iter()
+                        .find(|(f, _)| f == fname)
+                        .map(|(_, fty)| fty.clone())?
+                }
+                Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
+                    Ty::Prim(PrimTy::Str)
+                }
                 Ty::Named { name, .. } => {
                     let sdef = program.structs.get(name)?;
                     sdef.fields

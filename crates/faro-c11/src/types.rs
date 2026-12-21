@@ -23,6 +23,8 @@ enum TypeDeclKind {
         c_name: String,
         fields: Vec<(String, Ty)>,
         rc_kind: RcKind,
+        is_packed: bool,
+        align: Option<usize>,
     },
     UnitEnum {
         c_name: String,
@@ -72,13 +74,6 @@ enum TypeDeclKind {
         c_name: String,
         inner: Ty,
     },
-    Volatile {
-        c_name: String,
-        inner: Ty,
-    },
-    Mmio {
-        c_name: String,
-    },
     Signal {
         c_name: String,
     },
@@ -107,8 +102,6 @@ impl TypeDeclKind {
             | TypeDeclKind::ErrorUnion { c_name, .. }
             | TypeDeclKind::Shared { c_name }
             | TypeDeclKind::Atomic { c_name, .. }
-            | TypeDeclKind::Volatile { c_name, .. }
-            | TypeDeclKind::Mmio { c_name }
             | TypeDeclKind::Signal { c_name }
             | TypeDeclKind::Closure { c_name }
             | TypeDeclKind::View { c_name }
@@ -131,8 +124,6 @@ impl TypeDeclKind {
             | TypeDeclKind::View { .. } => RcKind::Composite,
             TypeDeclKind::UnitEnum { .. }
             | TypeDeclKind::Atomic { .. }
-            | TypeDeclKind::Volatile { .. }
-            | TypeDeclKind::Mmio { .. }
             | TypeDeclKind::Signal { .. }
             | TypeDeclKind::TaskScope { .. } => RcKind::Copy,
         }
@@ -141,6 +132,13 @@ impl TypeDeclKind {
     fn is_unit_enum(&self) -> bool {
         matches!(self, TypeDeclKind::UnitEnum { .. })
     }
+
+    fn is_struct_backed(&self) -> bool {
+        !matches!(
+            self,
+            TypeDeclKind::UnitEnum { .. } | TypeDeclKind::Atomic { .. }
+        )
+    }
 }
 
 type EnumDef = (Vec<String>, BTreeMap<String, Vec<Ty>>);
@@ -148,6 +146,7 @@ type EnumDef = (Vec<String>, BTreeMap<String, Vec<Ty>>);
 /// Registry mapping Faro MIR types to deterministic C11 types, layouts, and RC helpers.
 #[derive(Debug, Clone)]
 pub struct CTypeRegistry {
+    freestanding: bool,
     repr_c_structs: BTreeSet<String>,
     user_structs: BTreeMap<String, MirStructDef>,
     user_enums: BTreeMap<String, EnumDef>,
@@ -167,8 +166,9 @@ impl CTypeRegistry {
         let mut named_rc_kinds = HashMap::new();
         named_rc_kinds.insert("AllocErr".to_string(), RcKind::Copy);
         named_rc_kinds.insert("Ordering".to_string(), RcKind::Copy);
-        named_rc_kinds.insert("PanicInfo".to_string(), RcKind::Composite);
+        named_rc_kinds.insert("PanicInfo".to_string(), RcKind::Copy);
         Self {
+            freestanding: false,
             repr_c_structs: BTreeSet::new(),
             user_structs: BTreeMap::new(),
             user_enums: BTreeMap::new(),
@@ -182,7 +182,17 @@ impl CTypeRegistry {
     ///
     /// Returns `Err` if any structs/enums form an illegal by-value recursive layout cycle.
     pub fn from_program(program: &MirProgram) -> Result<Self, String> {
+        Self::from_program_with_mode(program, false)
+    }
+
+    /// Scans `program` and constructs a validated [`CTypeRegistry`] configured for hosted or
+    /// freestanding (`freestanding = true`, static-only `str`) RC classification.
+    pub fn from_program_with_mode(
+        program: &MirProgram,
+        freestanding: bool,
+    ) -> Result<Self, String> {
         let mut reg = Self::new();
+        reg.freestanding = freestanding;
 
         for (name, sdef) in &program.structs {
             if sdef.is_repr_c {
@@ -463,10 +473,22 @@ impl CTypeRegistry {
     pub fn rc_kind(&self, ty: &Ty) -> RcKind {
         match ty {
             Ty::Prim(p) => match p {
-                PrimTy::String | PrimTy::Str | PrimTy::StaticStr => RcKind::RcHeap,
+                PrimTy::String | PrimTy::Str | PrimTy::StaticStr => {
+                    if self.freestanding {
+                        RcKind::Copy
+                    } else {
+                        RcKind::RcHeap
+                    }
+                }
                 _ => RcKind::Copy,
             },
-            Ty::StrLit => RcKind::RcHeap,
+            Ty::StrLit => {
+                if self.freestanding {
+                    RcKind::Copy
+                } else {
+                    RcKind::RcHeap
+                }
+            }
             Ty::IntVar | Ty::FloatVar | Ty::Error | Ty::TypeParam(_) => RcKind::Copy,
             Ty::Range(inner) => {
                 if self.rc_kind(inner) == RcKind::Copy {
@@ -504,11 +526,17 @@ impl CTypeRegistry {
                 }
             }
             Ty::Named { name, args } => match name.as_str() {
-                "String" | "str" | "Bytes" | "Vec" | "Map" | "Store" => RcKind::RcHeap,
-                "Slice" | "MutSlice" | "StaticSlice" | "Handle" | "Ref" | "MutRef" | "Ptr"
-                | "MutPtr" | "Atomic" | "Mmio" | "Volatile" | "Signal" | "TaskScope" => {
-                    RcKind::Copy
+                "String" | "str" => {
+                    if self.freestanding {
+                        RcKind::Copy
+                    } else {
+                        RcKind::RcHeap
+                    }
                 }
+                "Bytes" | "Vec" | "Map" | "Store" => RcKind::RcHeap,
+                "Slice" | "MutSlice" | "StaticSlice" | "Handle" | "Ref" | "MutRef" | "Ptr"
+                | "MutPtr" | "Atomic" | "Mmio" | "Volatile" | "PanicInfo" | "Signal"
+                | "TaskScope" => RcKind::Copy,
                 "Shared" | "View" => RcKind::Composite,
                 "Option" => match args.first() {
                     Some(inner) if self.rc_kind(inner) != RcKind::Copy => RcKind::Composite,
@@ -543,7 +571,11 @@ impl CTypeRegistry {
         if self.is_builtin_scalar_or_rt_key(&key)
             || matches!(
                 ty,
-                Ty::Named { name, .. } if matches!(name.as_str(), "Ref" | "MutRef" | "Ptr" | "MutPtr")
+                Ty::Named { name, .. }
+                    if matches!(
+                        name.as_str(),
+                        "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio" | "Volatile"
+                    )
             )
             || self.decls.contains_key(&key)
         {
@@ -681,6 +713,7 @@ impl CTypeRegistry {
                     Some(inner) => format!("signal:{}", self.canonical_key(inner)),
                     None => "signal:prim:unit".to_string(),
                 },
+                "PanicInfo" => "rt:panic_info".to_string(),
                 "View" => "decl:view".to_string(),
                 "TaskScope" => "decl:task_scope".to_string(),
                 _ => format!("user:{name}"),
@@ -857,9 +890,16 @@ impl CTypeRegistry {
                         mangle_type_name(&self.type_expr_label(ty))
                     }
                 }
-                "Shared" | "Atomic" | "Volatile" | "Mmio" | "Signal" => {
-                    mangle_type_name(&self.type_expr_label(ty))
-                }
+                "Shared" | "Atomic" | "Signal" => mangle_type_name(&self.type_expr_label(ty)),
+                "Volatile" => match args.first() {
+                    Some(inner) => format!("volatile {}", self.c_type_name(inner)),
+                    None => "volatile uint8_t".to_string(),
+                },
+                "Mmio" => match args.first() {
+                    Some(inner) => format!("{} *", self.c_type_name(inner)),
+                    None => "void *".to_string(),
+                },
+                "PanicInfo" => "FaroPanicInfo".to_string(),
                 "View" => "FaroView".to_string(),
                 "TaskScope" => "FaroTaskScope".to_string(),
                 _ => {
@@ -1000,17 +1040,11 @@ impl CTypeRegistry {
                     self.decls.insert(key, decl);
                 }
                 "Volatile" => {
-                    let inner = args.first().cloned().unwrap_or(Ty::Prim(PrimTy::U8));
-                    self.register_ty(&inner);
-                    let decl = TypeDeclKind::Volatile {
-                        c_name: self.c_type_name(ty),
-                        inner,
-                    };
-                    self.decls.insert(key, decl);
+                    if let Some(inner) = args.first() {
+                        self.register_ty(inner);
+                    }
                 }
                 "Mmio" => {
-                    let c_name = self.c_type_name(ty);
-                    self.decls.insert(key, TypeDeclKind::Mmio { c_name });
                     if let Some(inner) = args.first() {
                         self.register_ty(inner);
                     }
@@ -1048,6 +1082,8 @@ impl CTypeRegistry {
                                 c_name,
                                 fields: sdef.fields.clone(),
                                 rc_kind,
+                                is_packed: sdef.is_packed,
+                                align: sdef.align,
                             },
                         );
                         for (_, fty) in &sdef.fields {
@@ -1104,14 +1140,7 @@ impl CTypeRegistry {
                             },
                         );
                     } else if name == "PanicInfo" {
-                        self.decls.insert(
-                            key,
-                            TypeDeclKind::Struct {
-                                c_name: mangle_type_name("PanicInfo"),
-                                fields: vec![("message".to_string(), Ty::Prim(PrimTy::Str))],
-                                rc_kind: RcKind::Composite,
-                            },
-                        );
+                        // Defined in faro_rt.h and faro_rt_freestanding.h as FaroPanicInfo.
                     } else {
                         // Unknown opaque user type fallback
                         self.decls.insert(
@@ -1120,6 +1149,8 @@ impl CTypeRegistry {
                                 c_name: mangle_type_name(name),
                                 fields: Vec::new(),
                                 rc_kind: RcKind::Copy,
+                                is_packed: false,
+                                align: None,
                             },
                         );
                     }
@@ -1163,9 +1194,9 @@ impl CTypeRegistry {
                 push_ty(ok);
                 push_ty(err);
             }
-            TypeDeclKind::Range { inner, .. }
-            | TypeDeclKind::Atomic { inner, .. }
-            | TypeDeclKind::Volatile { inner, .. } => push_ty(inner),
+            TypeDeclKind::Range { inner, .. } | TypeDeclKind::Atomic { inner, .. } => {
+                push_ty(inner)
+            }
             TypeDeclKind::ErrorUnion { errs, .. } => {
                 for ename in errs {
                     let ety = Ty::Named {
@@ -1177,7 +1208,6 @@ impl CTypeRegistry {
             }
             TypeDeclKind::UnitEnum { .. }
             | TypeDeclKind::Shared { .. }
-            | TypeDeclKind::Mmio { .. }
             | TypeDeclKind::Signal { .. }
             | TypeDeclKind::Closure { .. }
             | TypeDeclKind::View { .. }
@@ -1194,9 +1224,11 @@ impl CTypeRegistry {
             Ty::Fn { .. } => Some("decl:closure".to_string()),
             Ty::Tuple(elems) if elems.is_empty() => None,
             Ty::ErrorUnion(errs) if errs.is_empty() => None,
-            Ty::Named { name, .. } => match name.as_str() {
+            Ty::Named { name, args } => match name.as_str() {
                 "String" | "str" | "Bytes" | "Vec" | "Map" | "Store" | "Handle" | "Slice"
-                | "MutSlice" | "StaticSlice" | "Ref" | "MutRef" | "Ptr" | "MutPtr" => None,
+                | "MutSlice" | "StaticSlice" | "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio"
+                | "PanicInfo" => None,
+                "Volatile" => args.first().and_then(|inner| self.by_value_dep_key(inner)),
                 _ => {
                     let k = self.canonical_key(ty);
                     self.decls.contains_key(&k).then_some(k)
@@ -1284,7 +1316,7 @@ impl CTypeRegistry {
         let mut emitted_fwd = false;
         for key in &order {
             if let Some(decl) = self.decls.get(key) {
-                if !decl.is_unit_enum() {
+                if decl.is_struct_backed() {
                     let c_name = decl.c_name();
                     let _ = writeln!(out, "typedef struct {c_name} {c_name};");
                     emitted_fwd = true;
@@ -1363,8 +1395,21 @@ impl CTypeRegistry {
     fn emit_decl_body(&self, out: &mut String, decl: &TypeDeclKind) {
         match decl {
             TypeDeclKind::UnitEnum { .. } => {}
-            TypeDeclKind::Struct { c_name, fields, .. } => {
-                let _ = writeln!(out, "typedef struct {c_name} {{");
+            TypeDeclKind::Struct {
+                c_name,
+                fields,
+                is_packed,
+                align,
+                ..
+            } => {
+                let mut attrs = String::new();
+                if *is_packed {
+                    attrs.push_str(" __attribute__((packed))");
+                }
+                if let Some(n) = align {
+                    let _ = write!(attrs, " __attribute__((aligned({n})))");
+                }
+                let _ = writeln!(out, "typedef struct{attrs} {c_name} {{");
                 if fields.is_empty() {
                     let _ = writeln!(out, "    uint8_t _empty;");
                 } else {
@@ -1485,20 +1530,7 @@ impl CTypeRegistry {
             }
             TypeDeclKind::Atomic { c_name, inner } => {
                 let c_inner = self.c_type_name(inner);
-                let _ = writeln!(out, "typedef struct {c_name} {{");
-                let _ = writeln!(out, "    _Atomic({c_inner}) value;");
-                let _ = writeln!(out, "}} {c_name};\n");
-            }
-            TypeDeclKind::Volatile { c_name, inner } => {
-                let c_inner = self.c_type_name(inner);
-                let _ = writeln!(out, "typedef struct {c_name} {{");
-                let _ = writeln!(out, "    volatile {c_inner} value;");
-                let _ = writeln!(out, "}} {c_name};\n");
-            }
-            TypeDeclKind::Mmio { c_name } => {
-                let _ = writeln!(out, "typedef struct {c_name} {{");
-                let _ = writeln!(out, "    volatile uint8_t *base;");
-                let _ = writeln!(out, "}} {c_name};\n");
+                let _ = writeln!(out, "typedef _Atomic({c_inner}) {c_name};\n");
             }
             TypeDeclKind::Signal { c_name } => {
                 let _ = writeln!(out, "typedef struct {c_name} {{");
@@ -1646,8 +1678,6 @@ impl CTypeRegistry {
             }
             TypeDeclKind::UnitEnum { .. }
             | TypeDeclKind::Atomic { .. }
-            | TypeDeclKind::Volatile { .. }
-            | TypeDeclKind::Mmio { .. }
             | TypeDeclKind::Signal { .. }
             | TypeDeclKind::TaskScope { .. } => {}
         }
@@ -1769,8 +1799,6 @@ impl CTypeRegistry {
             }
             TypeDeclKind::UnitEnum { .. }
             | TypeDeclKind::Atomic { .. }
-            | TypeDeclKind::Volatile { .. }
-            | TypeDeclKind::Mmio { .. }
             | TypeDeclKind::Signal { .. }
             | TypeDeclKind::TaskScope { .. } => {}
         }

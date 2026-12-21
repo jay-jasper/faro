@@ -3,9 +3,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use faro_c11::{compile_c11_freestanding_obj, write_freestanding_runtime_header, CcConfig};
+use faro_c11::{
+    compile_c11_freestanding_obj, emit_c11, write_freestanding_runtime_header, CcConfig,
+    CodegenOptions,
+};
 use faro_check::{check_workspace_detailed, SourceFile};
-use faro_mir::{lower_workspace, MirProgram};
+use faro_mir::{lower_workspace, ContractMode, MirProgram};
 use faro_syntax::ast::ParamMode;
 use faro_types::ty::{PrimTy, Ty};
 
@@ -264,4 +267,232 @@ uint64_t exercise_freestanding_rt(uint64_t x, uint64_t y, bool trigger_trap) {
             );
         }
     }
+}
+
+fn freestanding_opts() -> CodegenOptions {
+    CodegenOptions {
+        emit_main: false,
+        emit_tests: false,
+        check_leaks: false,
+        contract_mode: ContractMode::All,
+        test_filter: None,
+        freestanding: true,
+    }
+}
+
+fn nm_has_defined_symbol(nm_stdout: &str, sym: &str) -> bool {
+    let mac_sym = format!("_{sym}");
+    nm_stdout.lines().any(|line| {
+        let mut parts = line.split_whitespace().collect::<Vec<_>>();
+        if parts.is_empty() {
+            return false;
+        }
+        let name = parts.pop().unwrap_or("");
+        let kind = parts.pop().unwrap_or("");
+        kind != "U" && (name == sym || name == mac_sym)
+    })
+}
+
+fn nm_has_undefined_symbol(nm_undef_stdout: &str, sym: &str) -> bool {
+    let mac_sym = format!("_{sym}");
+    nm_undef_stdout.lines().any(|line| {
+        let name = line.split_whitespace().last().unwrap_or("");
+        name == sym || name == mac_sym
+    })
+}
+
+#[test]
+fn freestanding_05_systems_static_ffi_compiles_with_zero_libc_symbols() {
+    let src_05 = include_str!("../../../spec/examples/valid/05_systems_static_ffi.faro");
+    let prog_05 = lower_faro("05_systems_static_ffi.faro", src_05);
+
+    let out = emit_c11(&prog_05, &freestanding_opts()).expect("emit_c11 freestanding for 05");
+    assert!(
+        out.c_source.contains("#define FARO_HAS_PANIC_HANDLER 1"),
+        "expected FARO_HAS_PANIC_HANDLER in:\n{}",
+        out.c_source
+    );
+    assert!(
+        out.c_source.contains("#include \"faro_rt_freestanding.h\""),
+        "expected faro_rt_freestanding.h include"
+    );
+    assert!(
+        !out.c_source.contains("faro_init_globals"),
+        "freestanding static constant initializers must not emit faro_init_globals:\n{}",
+        out.c_source
+    );
+
+    let dir = TempTestDir::new("05_fs");
+    write_freestanding_runtime_header(&dir.path).expect("write freestanding header");
+    let c_path = dir.path.join("05.c");
+    let obj_path = dir.path.join("05.o");
+    fs::write(&c_path, &out.c_source).expect("write 05.c");
+
+    compile_c11_freestanding_obj(&c_path, &obj_path, &CcConfig::default())
+        .expect("compile 05_systems_static_ffi freestanding object");
+
+    let nm_all = Command::new("nm")
+        .arg(&obj_path)
+        .output()
+        .expect("invoke nm");
+    assert!(nm_all.status.success());
+    let all_syms = String::from_utf8_lossy(&nm_all.stdout);
+    for expected in [
+        "faro_ledger_debit",
+        "timer_isr",
+        "faro_user_panic_handler",
+        "on_panic",
+    ] {
+        assert!(
+            nm_has_defined_symbol(&all_syms, expected),
+            "expected defined symbol `{expected}` in 05.o:\n{all_syms}"
+        );
+    }
+
+    let nm_u = Command::new("nm")
+        .arg("-u")
+        .arg(&obj_path)
+        .output()
+        .expect("invoke nm -u");
+    assert!(nm_u.status.success());
+    let undef_syms = String::from_utf8_lossy(&nm_u.stdout);
+    assert!(
+        nm_has_undefined_symbol(&undef_syms, "memcmp"),
+        "expected extern `memcmp` in undefined symbols of 05.o:\n{undef_syms}"
+    );
+    for forbidden in ["malloc", "free", "printf", "exit", "faro_rc_"] {
+        assert!(
+            !undef_syms.contains(forbidden),
+            "unexpected forbidden symbol `{forbidden}` in 05.o:\n{undef_syms}"
+        );
+    }
+}
+
+#[test]
+fn freestanding_06_kernel_uart_compiles_with_zero_libc_symbols() {
+    let src_06 = include_str!("../../../spec/examples/valid/06_kernel_uart.faro");
+    let prog_06 = lower_faro("06_kernel_uart.faro", src_06);
+
+    let out = emit_c11(&prog_06, &freestanding_opts()).expect("emit_c11 freestanding for 06");
+    assert!(
+        out.c_source
+            .contains("_Static_assert(sizeof(Ns16550Regs) == 6"),
+        "expected _Static_assert(sizeof(Ns16550Regs) == 6 in:\n{}",
+        out.c_source
+    );
+
+    let dir = TempTestDir::new("06_fs");
+    write_freestanding_runtime_header(&dir.path).expect("write freestanding header");
+    let c_path = dir.path.join("06.c");
+    let obj_path = dir.path.join("06.o");
+    fs::write(&c_path, &out.c_source).expect("write 06.c");
+
+    compile_c11_freestanding_obj(&c_path, &obj_path, &CcConfig::default())
+        .expect("compile 06_kernel_uart freestanding object");
+
+    let nm_all = Command::new("nm")
+        .arg(&obj_path)
+        .output()
+        .expect("invoke nm");
+    assert!(nm_all.status.success());
+    let all_syms = String::from_utf8_lossy(&nm_all.stdout);
+    assert!(
+        nm_has_defined_symbol(&all_syms, "kmain"),
+        "expected defined symbol `kmain` in 06.o:\n{all_syms}"
+    );
+
+    let nm_u = Command::new("nm")
+        .arg("-u")
+        .arg(&obj_path)
+        .output()
+        .expect("invoke nm -u");
+    assert!(nm_u.status.success());
+    let undef_syms = String::from_utf8_lossy(&nm_u.stdout);
+    for forbidden in ["malloc", "free", "printf", "exit", "faro_rc_"] {
+        assert!(
+            !undef_syms.contains(forbidden),
+            "unexpected forbidden symbol `{forbidden}` in 06.o:\n{undef_syms}"
+        );
+    }
+}
+
+#[test]
+fn freestanding_rejects_alloc_collections_cleanly() {
+    let src = r#"
+pub fn use_vec() -> usize uses [Alloc] {
+    let v: Vec<u64> = Vec.new()
+    return v.len()
+}
+"#;
+    let prog = lower_faro("vec_fs.faro", src);
+    let err = emit_c11(&prog, &freestanding_opts()).unwrap_err();
+    assert!(
+        err.contains("Alloc") && err.contains("freestanding"),
+        "expected clean Alloc/freestanding error, got: {err}"
+    );
+
+    let closure_src = r#"
+pub fn use_closure(x: i64) -> i64 {
+    let f = |y| x + y
+    return f(1)
+}
+"#;
+    let closure_prog = lower_faro("closure_fs.faro", closure_src);
+    let cerr = emit_c11(&closure_prog, &freestanding_opts()).unwrap_err();
+    assert!(
+        cerr.contains("Alloc") && cerr.contains("freestanding"),
+        "expected clean closure Alloc/freestanding error, got: {cerr}"
+    );
+}
+
+#[test]
+fn freestanding_packed_align_and_atomic_ops_compile_with_pedantic() {
+    let src = r#"
+@repr(C)
+@packed
+@align(16)
+pub struct AlignedHdr {
+    tag: u8,
+    val: u64,
+}
+
+comptime {
+    assert(size_of(AlignedHdr) == 16)
+    assert(align_of(AlignedHdr) == 16)
+}
+
+static COUNTER: Atomic<u64> = Atomic.new(10)
+
+@export("C")
+pub fn step_counter(delta: u64) -> u64 uses [Global] {
+    let prev = COUNTER.fetch_add(delta, Ordering.AcqRel)
+    let cur = COUNTER.load(Ordering.Acquire)
+    COUNTER.store(cur + 1, Ordering.Release)
+    return prev
+}
+"#;
+    let prog = lower_faro("packed_align_atomic.faro", src);
+    let out = emit_c11(&prog, &freestanding_opts()).expect("emit_c11");
+    assert!(out.c_source.contains("__attribute__((packed))"));
+    assert!(out.c_source.contains("__attribute__((aligned(16)))"));
+    assert!(out
+        .c_source
+        .contains("_Static_assert(sizeof(AlignedHdr) == 16"));
+    assert!(out
+        .c_source
+        .contains("_Static_assert(_Alignof(AlignedHdr) == 16"));
+    assert!(out
+        .c_source
+        .contains("atomic_fetch_add_explicit(&faro_static_COUNTER"));
+
+    let dir = TempTestDir::new("packed_align");
+    write_freestanding_runtime_header(&dir.path).expect("write freestanding header");
+    let c_path = dir.path.join("packed.c");
+    let obj_path = dir.path.join("packed.o");
+    fs::write(&c_path, &out.c_source).expect("write packed.c");
+
+    let mut cfg = CcConfig::default();
+    cfg.flags.push("-Wpedantic".to_string());
+    compile_c11_freestanding_obj(&c_path, &obj_path, &cfg)
+        .expect("compile packed/aligned/atomic object with -Wpedantic");
 }

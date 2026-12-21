@@ -2596,6 +2596,19 @@ fn resolve_place_ty(
     for proj in &place.projections {
         ty = match proj {
             Projection::Field(fname) => match &ty {
+                Ty::Named { name, args } if name == "Mmio" => {
+                    let Some(Ty::Named { name: sname, .. }) = args.first() else {
+                        return None;
+                    };
+                    let sdef = program.structs.get(sname)?;
+                    sdef.fields
+                        .iter()
+                        .find(|(f, _)| f == fname)
+                        .map(|(_, fty)| fty.clone())?
+                }
+                Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
+                    Ty::Prim(PrimTy::Str)
+                }
                 Ty::Named { name, .. } => {
                     let sdef = program.structs.get(name)?;
                     sdef.fields

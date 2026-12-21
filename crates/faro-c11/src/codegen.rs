@@ -35,6 +35,8 @@ pub struct CodegenOptions {
     pub contract_mode: ContractMode,
     /// Optional substring filter applied to `@test` functions when `emit_tests` is `true`.
     pub test_filter: Option<String>,
+    /// Emit zero-libc, zero-heap freestanding C11 targeting `faro_rt_freestanding.h`.
+    pub freestanding: bool,
 }
 
 impl Default for CodegenOptions {
@@ -45,6 +47,7 @@ impl Default for CodegenOptions {
             check_leaks: true,
             contract_mode: ContractMode::All,
             test_filter: None,
+            freestanding: false,
         }
     }
 }
@@ -73,14 +76,28 @@ enum NarrowFact {
 
 /// Emits a self-contained ISO C11 translation unit for `program`.
 pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOutput, String> {
+    if opts.freestanding && (opts.emit_main || opts.emit_tests) {
+        return Err(
+            "freestanding mode does not support hosted `emit_main` or `emit_tests`".to_string(),
+        );
+    }
     let type_info = infer_program_type_info(program);
-    let mut types = CTypeRegistry::from_program(program)?;
+    let mut types = CTypeRegistry::from_program_with_mode(program, opts.freestanding)?;
     let cap_analysis = analyze_caps_with_mode(program, opts.contract_mode);
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
     let dynamic_ops = compute_dynamic_vtable_ops(program, &cap_analysis, &type_info);
     ensure_program_types_registered(program, &type_info, &dynamic_ops, &mut types);
 
-    let emitted_fns = collect_emitted_fns(program, opts.contract_mode);
+    let static_const_inits = collect_static_const_inits(program, &types, opts.freestanding)?;
+    let const_inits = collect_const_inits(program, &types, opts.freestanding)?;
+
+    let emitted_fns = collect_emitted_fns(
+        program,
+        opts.contract_mode,
+        opts.freestanding,
+        &static_const_inits,
+        &const_inits,
+    );
     let old_ctx_plan = compute_old_ctx_plan(program, &emitted_fns, opts.contract_mode);
     let closure_wrappers =
         collect_closure_wrappers(program, &emitted_fns, &old_ctx_plan, &type_info, &mut types);
@@ -89,10 +106,15 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
 
     let mut fn_names = BTreeMap::new();
     for func in &program.fns {
-        fn_names.insert(func.id, mangle_fn_name(program, func.id));
+        let name = if fn_has_external_c_abi(func) && !func.is_closure && func.owner.is_none() {
+            func.name.clone()
+        } else {
+            mangle_fn_name(program, func.id)
+        };
+        fn_names.insert(func.id, name);
     }
 
-    let mut helpers = HelperEmitter::new(&types);
+    let mut helpers = HelperEmitter::new(&types, opts.freestanding);
     let mut fn_bodies = String::new();
 
     for func in &program.fns {
@@ -104,6 +126,7 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
             program,
             func,
             opts.contract_mode,
+            opts.freestanding,
             &old_ctx_plan,
             &cap_analysis,
             &dynamic_ops,
@@ -115,6 +138,25 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
             &mut helpers,
             &mut fn_bodies,
         )?;
+    }
+    if let Some(panic_id) = program.panic_handler {
+        if let Some(panic_fn) = program.get_fn(panic_id) {
+            let panic_c_name = fn_names
+                .get(&panic_id)
+                .ok_or_else(|| format!("missing name for panic handler {panic_id}"))?;
+            if panic_c_name != "faro_user_panic_handler" {
+                let p_c = panic_fn
+                    .params
+                    .first()
+                    .map(|p| c_ty_str(&types, &p.ty))
+                    .transpose()?
+                    .unwrap_or_else(|| "FaroPanicInfo".to_string());
+                let _ = writeln!(
+                    fn_bodies,
+                    "_Noreturn void faro_user_panic_handler({p_c} info) {{\n    {panic_c_name}(info);\n}}\n"
+                );
+            }
+        }
     }
 
     let mut closure_decls = String::new();
@@ -144,11 +186,18 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     }
 
     let mut out = String::with_capacity(4096 + fn_bodies.len() + closure_decls.len());
-    out.push_str("#include \"faro_rt.h\"\n");
-    out.push_str("#include <inttypes.h>\n");
-    out.push_str("#include <math.h>\n");
-    out.push_str("#include <stdio.h>\n");
-    out.push_str("#include <string.h>\n\n");
+    if opts.freestanding {
+        if program.panic_handler.is_some() {
+            out.push_str("#define FARO_HAS_PANIC_HANDLER 1\n");
+        }
+        out.push_str("#include \"faro_rt_freestanding.h\"\n\n");
+    } else {
+        out.push_str("#include \"faro_rt.h\"\n");
+        out.push_str("#include <inttypes.h>\n");
+        out.push_str("#include <math.h>\n");
+        out.push_str("#include <stdio.h>\n");
+        out.push_str("#include <string.h>\n\n");
+    }
     out.push_str(
         "#ifndef FARO_MAYBE_UNUSED\n\
          #if defined(__GNUC__) || defined(__clang__)\n\
@@ -160,6 +209,8 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     );
 
     out.push_str(&types.emit_decls());
+    emit_comptime_static_asserts(program, &types, &mut out)?;
+    emit_extern_fn_decls(program, &types, &mut out)?;
 
     if !helpers.decls.is_empty() {
         out.push_str("/* Generated C11 runtime/equality/shift helpers */\n\n");
@@ -169,7 +220,15 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
     if emit_cap_ctx {
         emit_cap_type_decls(program, &cap_analysis, &dynamic_ops, &types, &mut out)?;
     }
-    emit_globals_decls(program, &types, &fn_names, &mut out)?;
+    emit_globals_decls(
+        program,
+        &types,
+        &fn_names,
+        opts.freestanding,
+        &static_const_inits,
+        &const_inits,
+        &mut out,
+    )?;
     emit_old_ctx_typedefs(program, &old_ctx_plan, &types, &mut out)?;
     emit_fn_forward_decls(
         program,
@@ -179,6 +238,8 @@ pub fn emit_c11(program: &MirProgram, opts: &CodegenOptions) -> Result<CodegenOu
         &type_info,
         &types,
         &fn_names,
+        opts.freestanding,
+        &const_inits,
         &mut out,
     )?;
     out.push_str(&cap_vtables_decls);
@@ -287,7 +348,26 @@ fn ensure_program_types_registered(
         }
     }
     for st in &program.statics {
+        let _ = types.c_type(&st.ty);
         register_nested_fn_ret_tys(&st.ty, types);
+    }
+    for ext in &program.extern_fns {
+        let _ = types.c_type(&ext.ret_ty);
+        register_nested_fn_ret_tys(&ext.ret_ty, types);
+        for (_, _, pty) in &ext.params {
+            let _ = types.c_type(pty);
+            register_nested_fn_ret_tys(pty, types);
+        }
+    }
+    for ca in &program.comptime_asserts {
+        let nty = Ty::Named {
+            name: ca.type_name.clone(),
+            args: Vec::new(),
+        };
+        if program.structs.contains_key(&ca.type_name) || program.enums.contains_key(&ca.type_name)
+        {
+            let _ = types.c_type(&nty);
+        }
     }
     for sdef in program.structs.values() {
         for (_, fty) in &sdef.fields {
@@ -451,7 +531,13 @@ fn zero_init_for_ty(
         Ty::IntVar => Ok("0".to_string()),
         Ty::FloatVar => Ok("0.0".to_string()),
         Ty::TypeParam(_) => Ok("NULL".to_string()),
-        Ty::Named { name, .. } if matches!(name.as_str(), "Ref" | "MutRef" | "Ptr" | "MutPtr") => {
+        Ty::Named { name, args } if matches!(name.as_str(), "Atomic" | "Volatile") => args
+            .first()
+            .map(|inner| zero_init_for_ty(program, types, inner))
+            .unwrap_or_else(|| Ok("0".to_string())),
+        Ty::Named { name, .. }
+            if matches!(name.as_str(), "Ref" | "MutRef" | "Ptr" | "MutPtr" | "Mmio") =>
+        {
             Ok("NULL".to_string())
         }
         Ty::Named { name, .. } if is_unit_enum(program, name) => {
@@ -493,10 +579,405 @@ fn const_getter_c_name(name: &str) -> String {
     format!("faro_get_const_{}", mangle_ident(name))
 }
 
+#[derive(Debug, Clone)]
+enum ConstInitVal {
+    Unit,
+    Bool(bool),
+    Char(char),
+    Int(i128, Ty),
+    Float(f64, Ty),
+    Str(String),
+    ZeroInitArray(usize),
+    Array(Vec<ConstInitVal>),
+    Tuple(Vec<ConstInitVal>),
+    Struct(String, Vec<(String, ConstInitVal)>),
+    Enum(String, String, Vec<ConstInitVal>),
+    Option(Option<Box<ConstInitVal>>),
+    Atomic(Box<ConstInitVal>),
+}
+
+fn const_init_is_zero(val: &ConstInitVal) -> bool {
+    match val {
+        ConstInitVal::Unit => true,
+        ConstInitVal::Bool(b) => !*b,
+        ConstInitVal::Char(c) => *c == '\0',
+        ConstInitVal::Int(v, _) => *v == 0,
+        ConstInitVal::Float(v, _) => *v == 0.0 && !v.is_sign_negative(),
+        ConstInitVal::ZeroInitArray(_) => true,
+        _ => false,
+    }
+}
+
+fn eval_const_init_op(op: &Operand, env: &BTreeMap<LocalId, ConstInitVal>) -> Option<ConstInitVal> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
+            env.get(&p.local).cloned()
+        }
+        Operand::Copy(_) | Operand::Move(_) => None,
+        Operand::Const(c) => match c {
+            MirConst::Unit => Some(ConstInitVal::Unit),
+            MirConst::Bool(b) => Some(ConstInitVal::Bool(*b)),
+            MirConst::Char(ch) => Some(ConstInitVal::Char(*ch)),
+            MirConst::Int(v, ty) => Some(ConstInitVal::Int(*v, ty.clone())),
+            MirConst::Float(v, ty) => Some(ConstInitVal::Float(*v, ty.clone())),
+            MirConst::Str(s) => Some(ConstInitVal::Str(s.clone())),
+            MirConst::FnRef(_) => None,
+        },
+    }
+}
+
+fn format_const_init_c_expr(
+    program: &MirProgram,
+    types: &CTypeRegistry,
+    val: &ConstInitVal,
+    ty: &Ty,
+) -> Option<String> {
+    let ty = normalize_ty(ty);
+    match val {
+        ConstInitVal::Unit => Some("{ 0 }".to_string()),
+        ConstInitVal::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        ConstInitVal::Char(ch) => Some(format!("UINT32_C({})", *ch as u32)),
+        ConstInitVal::Int(v, int_ty) => format_int_const(*v, int_ty).ok(),
+        ConstInitVal::Float(v, flt_ty) => {
+            if !v.is_finite() {
+                return None;
+            }
+            format_float_const(*v, flt_ty).ok()
+        }
+        ConstInitVal::Str(s) => {
+            let lit = c_string_literal(s);
+            Some(format!("{{ {lit}, {}u, false }}", s.len()))
+        }
+        ConstInitVal::ZeroInitArray(len) => {
+            if *len == 0 {
+                Some("{ 0 }".to_string())
+            } else {
+                Some("{ { 0 } }".to_string())
+            }
+        }
+        ConstInitVal::Array(elems) => {
+            let Ty::Array(elem_ty, len) = &ty else {
+                return None;
+            };
+            if *len == 0 || elems.is_empty() {
+                return Some("{ 0 }".to_string());
+            }
+            let mut parts = Vec::with_capacity(elems.len());
+            for el in elems {
+                parts.push(format_const_init_c_expr(program, types, el, elem_ty)?);
+            }
+            Some(format!("{{ {{ {} }} }}", parts.join(", ")))
+        }
+        ConstInitVal::Tuple(elems) => {
+            if elems.is_empty() {
+                return Some("{ 0 }".to_string());
+            }
+            let Ty::Tuple(elem_tys) = &ty else {
+                return None;
+            };
+            let mut parts = Vec::with_capacity(elems.len());
+            for (i, (el, ety)) in elems.iter().zip(elem_tys.iter()).enumerate() {
+                let expr = format_const_init_c_expr(program, types, el, ety)?;
+                parts.push(format!(".f{i} = {expr}"));
+            }
+            Some(format!("{{ {} }}", parts.join(", ")))
+        }
+        ConstInitVal::Struct(type_name, fields) => {
+            if fields.is_empty() {
+                return Some("{ 0 }".to_string());
+            }
+            let sdef = program.structs.get(type_name)?;
+            let mut parts = Vec::with_capacity(fields.len());
+            for (fname, fval) in fields {
+                let fty = sdef
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == fname)
+                    .map(|(_, t)| t)?;
+                let cf = mangle_field_name(fname);
+                let expr = format_const_init_c_expr(program, types, fval, fty)?;
+                parts.push(format!(".{cf} = {expr}"));
+            }
+            Some(format!("{{ {} }}", parts.join(", ")))
+        }
+        ConstInitVal::Enum(enum_name, variant, fields) => {
+            let ety = Ty::Named {
+                name: enum_name.clone(),
+                args: Vec::new(),
+            };
+            let c_ty = types.c_type_of(&ety)?;
+            let is_tagged = program
+                .enum_payloads
+                .get(enum_name)
+                .is_some_and(|m| m.values().any(|ts| !ts.is_empty()));
+            if !is_tagged {
+                let v_ident = mangle_ident(variant);
+                Some(format!("{c_ty}_V_{v_ident}"))
+            } else {
+                let v_tag = mangle_ident(variant);
+                if fields.is_empty() {
+                    Some(format!("{{ .tag = {c_ty}_TAG_{v_tag} }}"))
+                } else {
+                    let ptys = program.enum_payloads.get(enum_name)?.get(variant)?;
+                    let v_field = mangle_field_name(variant);
+                    let mut parts = Vec::with_capacity(fields.len());
+                    for (i, (fv, ft)) in fields.iter().zip(ptys.iter()).enumerate() {
+                        let expr = format_const_init_c_expr(program, types, fv, ft)?;
+                        parts.push(format!(".f{i} = {expr}"));
+                    }
+                    Some(format!(
+                        "{{ .tag = {c_ty}_TAG_{v_tag}, .u = {{ .{v_field} = {{ {} }} }} }}",
+                        parts.join(", ")
+                    ))
+                }
+            }
+        }
+        ConstInitVal::Option(inner_opt) => match inner_opt {
+            None => Some("{ .is_some = false }".to_string()),
+            Some(inner_val) => {
+                let Ty::Named { name, args } = &ty else {
+                    return None;
+                };
+                if name != "Option" {
+                    return None;
+                }
+                let inner_ty = args.first()?;
+                let inner_expr = format_const_init_c_expr(program, types, inner_val, inner_ty)?;
+                Some(format!("{{ .is_some = true, .value = {inner_expr} }}"))
+            }
+        },
+        ConstInitVal::Atomic(inner_val) => {
+            let inner_ty = match &ty {
+                Ty::Named { name, args } if name == "Atomic" => {
+                    args.first().cloned().unwrap_or(Ty::Prim(PrimTy::U64))
+                }
+                _ => ty.clone(),
+            };
+            format_const_init_c_expr(program, types, inner_val, &inner_ty)
+        }
+    }
+}
+
+fn try_const_init_c_expr(
+    program: &MirProgram,
+    types: &CTypeRegistry,
+    target_ty: &Ty,
+    init_fn_id: MirFnId,
+) -> Option<String> {
+    let func = program.get_fn(init_fn_id)?;
+    if !func.params.is_empty() || func.is_fallible {
+        return None;
+    }
+    let mut env: BTreeMap<LocalId, ConstInitVal> = BTreeMap::new();
+    let mut bb_id = BlockId(0);
+    let mut steps = 0usize;
+    while steps < 256 {
+        steps += 1;
+        let bb = func.blocks.get(bb_id.0)?;
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Assign(dst, rv) if dst.projections.is_empty() => {
+                    let val = match rv {
+                        Rvalue::Use(op) => eval_const_init_op(op, &env)?,
+                        Rvalue::ArrayRepeat { elem, count: _ } => {
+                            let ev = eval_const_init_op(elem, &env)?;
+                            if !const_init_is_zero(&ev) {
+                                return None;
+                            }
+                            let len = match normalize_ty(&func.locals[dst.local.0].ty) {
+                                Ty::Array(_, n) => n,
+                                _ => match normalize_ty(target_ty) {
+                                    Ty::Array(_, n) => n,
+                                    _ => return None,
+                                },
+                            };
+                            ConstInitVal::ZeroInitArray(len)
+                        }
+                        Rvalue::Array(ops) => {
+                            let mut elems = Vec::with_capacity(ops.len());
+                            for op in ops {
+                                elems.push(eval_const_init_op(op, &env)?);
+                            }
+                            ConstInitVal::Array(elems)
+                        }
+                        Rvalue::Tuple(ops) => {
+                            let mut elems = Vec::with_capacity(ops.len());
+                            for op in ops {
+                                elems.push(eval_const_init_op(op, &env)?);
+                            }
+                            ConstInitVal::Tuple(elems)
+                        }
+                        Rvalue::Struct { type_name, fields } => {
+                            let mut vals = Vec::with_capacity(fields.len());
+                            for (fname, op) in fields {
+                                vals.push((fname.clone(), eval_const_init_op(op, &env)?));
+                            }
+                            ConstInitVal::Struct(type_name.clone(), vals)
+                        }
+                        Rvalue::Enum {
+                            enum_name,
+                            variant,
+                            fields,
+                        } => {
+                            let mut vals = Vec::with_capacity(fields.len());
+                            for op in fields {
+                                vals.push(eval_const_init_op(op, &env)?);
+                            }
+                            ConstInitVal::Enum(enum_name.clone(), variant.clone(), vals)
+                        }
+                        Rvalue::WrapOption(opt_op) => match opt_op {
+                            None => ConstInitVal::Option(None),
+                            Some(op) => {
+                                ConstInitVal::Option(Some(Box::new(eval_const_init_op(op, &env)?)))
+                            }
+                        },
+                        _ => return None,
+                    };
+                    env.insert(dst.local, val);
+                }
+                MirStmt::Nop => {}
+                _ => return None,
+            }
+        }
+        match &bb.terminator {
+            Terminator::Goto(next) => bb_id = *next,
+            Terminator::Call {
+                callee: MirCallee::Builtin { target, method },
+                args,
+                dst,
+                next_bb,
+                unwind_fail_bb: None,
+                ..
+            } if target == "Atomic" && method == "new" && dst.projections.is_empty() => {
+                let val = eval_const_init_op(&args.first()?.operand, &env)?;
+                env.insert(dst.local, ConstInitVal::Atomic(Box::new(val)));
+                bb_id = *next_bb;
+            }
+            Terminator::Return(op) => {
+                let val = eval_const_init_op(op, &env)?;
+                return format_const_init_c_expr(program, types, &val, target_ty);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn collect_static_const_inits(
+    program: &MirProgram,
+    types: &CTypeRegistry,
+    freestanding: bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for st in &program.statics {
+        if let Some(expr) = try_const_init_c_expr(program, types, &st.ty, st.init_fn) {
+            out.insert(st.name.clone(), expr);
+        } else if freestanding {
+            return Err(format!(
+                "static `{}` requires a compile-time constant initializer in freestanding mode",
+                st.name
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn collect_const_inits(
+    program: &MirProgram,
+    types: &CTypeRegistry,
+    freestanding: bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (name, &init_fn_id) in &program.consts {
+        let init_fn = program
+            .get_fn(init_fn_id)
+            .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
+        if let Some(expr) = try_const_init_c_expr(program, types, &init_fn.ret_ty, init_fn_id) {
+            out.insert(name.clone(), expr);
+        } else if freestanding {
+            return Err(format!(
+                "const `{name}` requires a compile-time constant initializer in freestanding mode"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn emit_comptime_static_asserts(
+    program: &MirProgram,
+    types: &CTypeRegistry,
+    out: &mut String,
+) -> Result<(), String> {
+    if program.comptime_asserts.is_empty() {
+        return Ok(());
+    }
+    out.push_str("/* Compile-time size_of / align_of assertions */\n");
+    for ca in &program.comptime_asserts {
+        let op = if ca.is_align { "_Alignof" } else { "sizeof" };
+        let msg = if ca.is_align {
+            "comptime align_of assertion failed"
+        } else {
+            "comptime size_of assertion failed"
+        };
+        let c_ty = crate::builtins::resolve_size_align_c_type(types, &ca.type_name)?
+            .unwrap_or_else(|| "uint8_t".to_string());
+        let _ = writeln!(
+            out,
+            "_Static_assert({op}({c_ty}) == {}, \"{msg}\");",
+            ca.expected
+        );
+    }
+    out.push('\n');
+    Ok(())
+}
+
+fn emit_extern_fn_decls(
+    program: &MirProgram,
+    types: &CTypeRegistry,
+    out: &mut String,
+) -> Result<(), String> {
+    if program.extern_fns.is_empty() {
+        return Ok(());
+    }
+    out.push_str("/* External C FFI declarations */\n");
+    for ext in &program.extern_fns {
+        let (noreturn_prefix, ret_c) = match &ext.ret_ty {
+            Ty::Prim(PrimTy::Never) => ("_Noreturn ", "void".to_string()),
+            Ty::Prim(PrimTy::Unit) => ("", "void".to_string()),
+            other => ("", c_ty_str(types, other)?),
+        };
+        let params_c = if ext.params.is_empty() {
+            "void".to_string()
+        } else {
+            let mut parts = Vec::with_capacity(ext.params.len());
+            for (pname, pmode, pty) in &ext.params {
+                let p_c = c_ty_str(types, pty)?;
+                let safe_p = mangle_ident(pname);
+                if *pmode == ParamMode::Inout {
+                    parts.push(format!("{p_c} *{safe_p}"));
+                } else {
+                    parts.push(format!("{p_c} {safe_p}"));
+                }
+            }
+            parts.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "extern {noreturn_prefix}{ret_c} {}({params_c});",
+            ext.name
+        );
+    }
+    out.push('\n');
+    Ok(())
+}
+
 fn emit_globals_decls(
     program: &MirProgram,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
+    freestanding: bool,
+    static_const_inits: &BTreeMap<String, String>,
+    const_inits: &BTreeMap<String, String>,
     out: &mut String,
 ) -> Result<(), String> {
     if !program.consts.is_empty() || !program.statics.is_empty() {
@@ -509,6 +990,15 @@ fn emit_globals_decls(
             .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
         let c_ty = c_ty_str(types, &init_fn.ret_ty)?;
         let gname = const_global_c_name(name);
+        if freestanding {
+            if let Some(init_expr) = const_inits.get(name) {
+                let _ = writeln!(
+                    out,
+                    "FARO_MAYBE_UNUSED static const {c_ty} {gname} = {init_expr};"
+                );
+                continue;
+            }
+        }
         let inited = const_inited_c_name(name);
         let _ = writeln!(out, "FARO_MAYBE_UNUSED static {c_ty} {gname};");
         let _ = writeln!(out, "FARO_MAYBE_UNUSED static bool {inited} = false;");
@@ -517,6 +1007,15 @@ fn emit_globals_decls(
     for st in &program.statics {
         let c_ty = c_ty_str(types, &st.ty)?;
         let gname = static_global_c_name(&st.name);
+        if freestanding {
+            if let Some(init_expr) = static_const_inits.get(&st.name) {
+                let _ = writeln!(
+                    out,
+                    "FARO_MAYBE_UNUSED static {c_ty} {gname} = {init_expr};"
+                );
+                continue;
+            }
+        }
         let _ = writeln!(out, "FARO_MAYBE_UNUSED static {c_ty} {gname};");
     }
 
@@ -686,7 +1185,13 @@ fn emit_old_ctx_typedefs(
     Ok(())
 }
 
-fn collect_emitted_fns(program: &MirProgram, contract_mode: ContractMode) -> BTreeSet<MirFnId> {
+fn collect_emitted_fns(
+    program: &MirProgram,
+    contract_mode: ContractMode,
+    freestanding: bool,
+    static_const_inits: &BTreeMap<String, String>,
+    const_inits: &BTreeMap<String, String>,
+) -> BTreeSet<MirFnId> {
     let mut contract_eval_fns = BTreeSet::new();
     for func in &program.fns {
         for c in func
@@ -715,8 +1220,28 @@ fn collect_emitted_fns(program: &MirProgram, contract_mode: ContractMode) -> BTr
         }
     };
 
+    let skipped_inits: BTreeSet<MirFnId> = if freestanding {
+        let mut s = BTreeSet::new();
+        for st in &program.statics {
+            if static_const_inits.contains_key(&st.name) {
+                s.insert(st.init_fn);
+            }
+        }
+        for (name, &cid) in &program.consts {
+            if const_inits.contains_key(name) {
+                s.insert(cid);
+            }
+        }
+        s
+    } else {
+        BTreeSet::new()
+    };
+
     for func in &program.fns {
-        if !func.is_closure && !contract_eval_fns.contains(&func.id) {
+        if !func.is_closure
+            && !contract_eval_fns.contains(&func.id)
+            && !skipped_inits.contains(&func.id)
+        {
             enqueue(func.id);
         }
     }
@@ -726,11 +1251,15 @@ fn collect_emitted_fns(program: &MirProgram, contract_mode: ContractMode) -> BTr
     for &tid in &program.tests {
         enqueue(tid);
     }
-    for &cid in program.consts.values() {
-        enqueue(cid);
+    for (name, &cid) in &program.consts {
+        if !(freestanding && const_inits.contains_key(name)) {
+            enqueue(cid);
+        }
     }
     for st in &program.statics {
-        enqueue(st.init_fn);
+        if !(freestanding && static_const_inits.contains_key(&st.name)) {
+            enqueue(st.init_fn);
+        }
     }
     for sdef in program.structs.values() {
         if let Some(did) = sdef.discard_fn {
@@ -860,6 +1389,38 @@ fn collect_emitted_fns(program: &MirProgram, contract_mode: ContractMode) -> BTr
     emitted
 }
 
+fn fn_has_external_c_abi(func: &MirFn) -> bool {
+    func.export_abi.is_some() || func.is_interrupt || func.is_panic_handler
+}
+
+fn fn_returns_c_void(func: &MirFn) -> bool {
+    !func.is_fallible
+        && (matches!(func.ret_ty, Ty::Prim(PrimTy::Never))
+            || (fn_has_external_c_abi(func) && matches!(func.ret_ty, Ty::Prim(PrimTy::Unit))))
+}
+
+fn format_fn_attr_prefix(func: &MirFn) -> String {
+    let mut prefix = String::new();
+    if let Some(sec) = &func.section {
+        let sec_lit = c_string_literal(sec);
+        let _ = writeln!(
+            prefix,
+            "#if !defined(__APPLE__)\n__attribute__((section({sec_lit})))\n#endif"
+        );
+    }
+    if fn_has_external_c_abi(func) && !func.is_closure && func.owner.is_none() {
+        if func.is_interrupt {
+            prefix.push_str("__attribute__((used)) ");
+        }
+    } else {
+        prefix.push_str("FARO_MAYBE_UNUSED static ");
+    }
+    if !func.is_fallible && matches!(func.ret_ty, Ty::Prim(PrimTy::Never)) {
+        prefix.push_str("_Noreturn ");
+    }
+    prefix
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_fn_forward_decls(
     program: &MirProgram,
@@ -869,6 +1430,8 @@ fn emit_fn_forward_decls(
     type_info: &ProgramTypeInfo,
     types: &CTypeRegistry,
     fn_names: &BTreeMap<MirFnId, String>,
+    freestanding: bool,
+    const_inits: &BTreeMap<String, String>,
     out: &mut String,
 ) -> Result<(), String> {
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
@@ -877,32 +1440,63 @@ fn emit_fn_forward_decls(
         if !emitted_fns.contains(&func.id) {
             continue;
         }
-        let uses_caps = emit_cap_ctx && cap_analysis.cap_using_fns.contains(&func.id);
+        let takes_caps = emit_cap_ctx
+            && cap_analysis.cap_using_fns.contains(&func.id)
+            && !fn_has_external_c_abi(func);
         let sig = format_fn_signature(
             func,
             old_ctx_plan.fn_old_owner.get(&func.id).copied(),
-            uses_caps,
+            takes_caps,
             type_info,
             types,
             fn_names,
         )?;
-        let _ = writeln!(out, "FARO_MAYBE_UNUSED static {sig};");
+        let prefix = format_fn_attr_prefix(func);
+        let _ = writeln!(out, "{prefix}{sig};");
+    }
+    if let Some(panic_id) = program.panic_handler {
+        if let Some(panic_fn) = program.get_fn(panic_id) {
+            let panic_c_name = fn_names
+                .get(&panic_id)
+                .ok_or_else(|| format!("missing name for panic handler {panic_id}"))?;
+            if panic_c_name != "faro_user_panic_handler" {
+                let p_c = panic_fn
+                    .params
+                    .first()
+                    .map(|p| c_ty_str(types, &p.ty))
+                    .transpose()?
+                    .unwrap_or_else(|| "FaroPanicInfo".to_string());
+                let _ = writeln!(out, "_Noreturn void faro_user_panic_handler({p_c} info);");
+            }
+        }
     }
     out.push('\n');
 
-    // Lazy init-once const getters (so inter-const dependencies initialize in demand order)
+    // Lazy init-once const getters (or direct const getters in freestanding mode)
     for (name, &init_fn_id) in &program.consts {
         let init_fn = program
             .get_fn(init_fn_id)
             .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
         let c_ty = c_ty_str(types, &init_fn.ret_ty)?;
+        let gname = const_global_c_name(name);
+        let getter = const_getter_c_name(name);
+        if freestanding && const_inits.contains_key(name) {
+            let _ = writeln!(
+                out,
+                "FARO_MAYBE_UNUSED static inline {c_ty} {getter}(void) {{\n\
+                 \x20   return {gname};\n\
+                 }}\n"
+            );
+            continue;
+        }
         let c_fn = fn_names
             .get(&init_fn_id)
             .ok_or_else(|| format!("missing mangled name for {init_fn_id}"))?;
-        let gname = const_global_c_name(name);
         let inited = const_inited_c_name(name);
-        let getter = const_getter_c_name(name);
-        if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&init_fn_id) {
+        if emit_cap_ctx
+            && cap_analysis.cap_using_fns.contains(&init_fn_id)
+            && !fn_has_external_c_abi(init_fn)
+        {
             let _ = writeln!(
                 out,
                 "FARO_MAYBE_UNUSED static {c_ty} {getter}(void) {{\n\
@@ -928,67 +1522,76 @@ fn emit_fn_forward_decls(
         }
     }
 
-    // faro_init_globals
-    out.push_str("FARO_MAYBE_UNUSED static void faro_init_globals(void) {\n");
-    let any_static_uses_caps = emit_cap_ctx
-        && program
-            .statics
-            .iter()
-            .any(|st| cap_analysis.cap_using_fns.contains(&st.init_fn));
-    if any_static_uses_caps {
-        out.push_str("    FaroCapCtx faro_caps = {0};\n");
-    }
-    for name in program.consts.keys() {
-        let getter = const_getter_c_name(name);
-        let _ = writeln!(out, "    (void){getter}();");
-    }
-    for st in &program.statics {
-        let c_fn = fn_names
-            .get(&st.init_fn)
-            .ok_or_else(|| format!("missing mangled name for {}", st.init_fn))?;
-        let gname = static_global_c_name(&st.name);
-        let cap_arg = if emit_cap_ctx && cap_analysis.cap_using_fns.contains(&st.init_fn) {
-            "&faro_caps"
-        } else {
-            ""
-        };
-        let _ = writeln!(out, "    {gname} = {c_fn}({cap_arg});");
-    }
-    out.push_str("}\n\n");
-
-    // faro_drop_globals: drop statics in reverse order, then initialized consts in reverse order.
-    out.push_str("FARO_MAYBE_UNUSED static void faro_drop_globals(void) {\n");
-    for st in program.statics.iter().rev() {
-        if let Some(drop_fn) = types.drop_fn_name(&st.ty) {
+    if !freestanding {
+        // faro_init_globals
+        out.push_str("FARO_MAYBE_UNUSED static void faro_init_globals(void) {\n");
+        let any_static_uses_caps = emit_cap_ctx
+            && program.statics.iter().any(|st| {
+                cap_analysis.cap_using_fns.contains(&st.init_fn)
+                    && program
+                        .get_fn(st.init_fn)
+                        .is_some_and(|f| !fn_has_external_c_abi(f))
+            });
+        if any_static_uses_caps {
+            out.push_str("    FaroCapCtx faro_caps = {0};\n");
+        }
+        for name in program.consts.keys() {
+            let getter = const_getter_c_name(name);
+            let _ = writeln!(out, "    (void){getter}();");
+        }
+        for st in &program.statics {
+            let c_fn = fn_names
+                .get(&st.init_fn)
+                .ok_or_else(|| format!("missing mangled name for {}", st.init_fn))?;
             let gname = static_global_c_name(&st.name);
-            let zero = zero_init_for_ty(program, types, &st.ty)?;
-            let c_ty = c_ty_str(types, &st.ty)?;
-            let _ = writeln!(out, "    {drop_fn}({gname});");
-            let _ = writeln!(out, "    {gname} = ({c_ty}){zero};");
+            let cap_arg = if emit_cap_ctx
+                && cap_analysis.cap_using_fns.contains(&st.init_fn)
+                && program
+                    .get_fn(st.init_fn)
+                    .is_some_and(|f| !fn_has_external_c_abi(f))
+            {
+                "&faro_caps"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "    {gname} = {c_fn}({cap_arg});");
         }
-    }
-    for (name, &init_fn_id) in program.consts.iter().rev() {
-        let init_fn = program
-            .get_fn(init_fn_id)
-            .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
-        let inited = const_inited_c_name(name);
-        if let Some(drop_fn) = types.drop_fn_name(&init_fn.ret_ty) {
-            let gname = const_global_c_name(name);
-            let zero = zero_init_for_ty(program, types, &init_fn.ret_ty)?;
-            let c_ty = c_ty_str(types, &init_fn.ret_ty)?;
-            let _ = writeln!(
-                out,
-                "    if ({inited}) {{\n\
-                 \x20       {drop_fn}({gname});\n\
-                 \x20       {gname} = ({c_ty}){zero};\n\
-                 \x20       {inited} = false;\n\
-                 \x20   }}"
-            );
-        } else {
-            let _ = writeln!(out, "    {inited} = false;");
+        out.push_str("}\n\n");
+
+        // faro_drop_globals: drop statics in reverse order, then initialized consts in reverse order.
+        out.push_str("FARO_MAYBE_UNUSED static void faro_drop_globals(void) {\n");
+        for st in program.statics.iter().rev() {
+            if let Some(drop_fn) = types.drop_fn_name(&st.ty) {
+                let gname = static_global_c_name(&st.name);
+                let zero = zero_init_for_ty(program, types, &st.ty)?;
+                let c_ty = c_ty_str(types, &st.ty)?;
+                let _ = writeln!(out, "    {drop_fn}({gname});");
+                let _ = writeln!(out, "    {gname} = ({c_ty}){zero};");
+            }
         }
+        for (name, &init_fn_id) in program.consts.iter().rev() {
+            let init_fn = program
+                .get_fn(init_fn_id)
+                .ok_or_else(|| format!("missing const init function {init_fn_id} for `{name}`"))?;
+            let inited = const_inited_c_name(name);
+            if let Some(drop_fn) = types.drop_fn_name(&init_fn.ret_ty) {
+                let gname = const_global_c_name(name);
+                let zero = zero_init_for_ty(program, types, &init_fn.ret_ty)?;
+                let c_ty = c_ty_str(types, &init_fn.ret_ty)?;
+                let _ = writeln!(
+                    out,
+                    "    if ({inited}) {{\n\
+                     \x20       {drop_fn}({gname});\n\
+                     \x20       {gname} = ({c_ty}){zero};\n\
+                     \x20       {inited} = false;\n\
+                     \x20   }}"
+                );
+            } else {
+                let _ = writeln!(out, "    {inited} = false;");
+            }
+        }
+        out.push_str("}\n\n");
     }
-    out.push_str("}\n\n");
 
     Ok(())
 }
@@ -1004,8 +1607,12 @@ fn format_fn_signature(
     let c_name = fn_names
         .get(&func.id)
         .ok_or_else(|| format!("missing function name for {}", func.id))?;
-    let ret_ty = type_info.fn_c_ret_ty(func);
-    let ret_c = c_ty_str(types, &ret_ty)?;
+    let ret_c = if fn_returns_c_void(func) {
+        "void".to_string()
+    } else {
+        let ret_ty = type_info.fn_c_ret_ty(func);
+        c_ty_str(types, &ret_ty)?
+    };
     if func.params.is_empty() && old_owner.is_none() && !uses_caps {
         return Ok(format!("{ret_c} {c_name}(void)"));
     }
@@ -1060,6 +1667,21 @@ fn resolve_place_ty_static(
     for proj in &place.projections {
         ty = match proj {
             Projection::Field(fname) => match &ty {
+                Ty::Named { name, args } if name == "Mmio" => {
+                    let inner = args.first()?;
+                    if let Ty::Named { name: sname, .. } = inner {
+                        let sdef = program.structs.get(sname)?;
+                        sdef.fields
+                            .iter()
+                            .find(|(f, _)| f == fname)
+                            .map(|(_, fty)| fty.clone())?
+                    } else {
+                        return None;
+                    }
+                }
+                Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
+                    Ty::Prim(PrimTy::Str)
+                }
                 Ty::Named { name, .. } => {
                     let sdef = program.structs.get(name)?;
                     sdef.fields
@@ -1487,7 +2109,9 @@ fn emit_closure_wrappers(
             tramp_params.push("FaroCapCtx *faro_caps".to_string());
         }
 
-        let target_uses_caps = emit_cap_ctx && cap_analysis.cap_using_fns.contains(&fn_id);
+        let target_uses_caps = emit_cap_ctx
+            && cap_analysis.cap_using_fns.contains(&fn_id)
+            && !fn_has_external_c_abi(closure_fn);
         let _ = writeln!(
             out,
             "FARO_MAYBE_UNUSED static {ret_c} faro_tramp_{}({}) {{",
@@ -1529,7 +2153,12 @@ fn emit_closure_wrappers(
         if target_uses_caps {
             call_args.push("faro_caps".to_string());
         }
-        let _ = writeln!(out, "    return {c_fn}({});", call_args.join(", "));
+        if fn_returns_c_void(closure_fn) {
+            let _ = writeln!(out, "    {c_fn}({});", call_args.join(", "));
+            out.push_str("    return ((FaroUnit){0});\n");
+        } else {
+            let _ = writeln!(out, "    return {c_fn}({});", call_args.join(", "));
+        }
         out.push_str("}\n\n");
 
         for coerced in wrapper_plan.coerced.values().filter(|c| c.fn_id == fn_id) {
@@ -1598,6 +2227,7 @@ fn emit_closure_wrappers(
 
 pub(crate) struct HelperEmitter<'a> {
     pub(crate) types: &'a CTypeRegistry,
+    pub(crate) freestanding: bool,
     pub(crate) decls: String,
     emitted_str_cmp: bool,
     emitted_shifts: BTreeSet<(bool, String, String)>,
@@ -1607,12 +2237,14 @@ pub(crate) struct HelperEmitter<'a> {
     pub(crate) emitted_shared_drops: BTreeSet<String>,
     pub(crate) emitted_hash_mix: bool,
     pub(crate) emitted_int_methods: BTreeSet<(String, String)>,
+    pub(crate) emitted_atomic_ordering: bool,
 }
 
 impl<'a> HelperEmitter<'a> {
-    fn new(types: &'a CTypeRegistry) -> Self {
+    fn new(types: &'a CTypeRegistry, freestanding: bool) -> Self {
         Self {
             types,
+            freestanding,
             decls: String::new(),
             emitted_str_cmp: false,
             emitted_shifts: BTreeSet::new(),
@@ -1622,6 +2254,7 @@ impl<'a> HelperEmitter<'a> {
             emitted_shared_drops: BTreeSet::new(),
             emitted_hash_mix: false,
             emitted_int_methods: BTreeSet::new(),
+            emitted_atomic_ordering: false,
         }
     }
 
@@ -1664,20 +2297,37 @@ impl<'a> HelperEmitter<'a> {
     fn ensure_str_cmp(&mut self) -> &'static str {
         if !self.emitted_str_cmp {
             self.emitted_str_cmp = true;
-            self.decls.push_str(
-                "FARO_MAYBE_UNUSED static inline int faro_str_cmp(FaroStr a, FaroStr b) {\n\
-                 \x20   size_t min_len = a.len < b.len ? a.len : b.len;\n\
-                 \x20   if (min_len > 0u) {\n\
-                 \x20       int c = memcmp(a.data, b.data, min_len);\n\
-                 \x20       if (c != 0) {\n\
-                 \x20           return c;\n\
-                 \x20       }\n\
-                 \x20   }\n\
-                 \x20   if (a.len < b.len) { return -1; }\n\
-                 \x20   if (a.len > b.len) { return 1; }\n\
-                 \x20   return 0;\n\
-                 }\n\n",
-            );
+            if self.freestanding {
+                self.decls.push_str(
+                    "FARO_MAYBE_UNUSED static inline int faro_str_cmp(FaroStr a, FaroStr b) {\n\
+                     \x20   size_t min_len = a.len < b.len ? a.len : b.len;\n\
+                     \x20   for (size_t i = 0u; i < min_len; i += 1u) {\n\
+                     \x20       uint8_t ca = (uint8_t)a.data[i];\n\
+                     \x20       uint8_t cb = (uint8_t)b.data[i];\n\
+                     \x20       if (ca < cb) { return -1; }\n\
+                     \x20       if (ca > cb) { return 1; }\n\
+                     \x20   }\n\
+                     \x20   if (a.len < b.len) { return -1; }\n\
+                     \x20   if (a.len > b.len) { return 1; }\n\
+                     \x20   return 0;\n\
+                     }\n\n",
+                );
+            } else {
+                self.decls.push_str(
+                    "FARO_MAYBE_UNUSED static inline int faro_str_cmp(FaroStr a, FaroStr b) {\n\
+                     \x20   size_t min_len = a.len < b.len ? a.len : b.len;\n\
+                     \x20   if (min_len > 0u) {\n\
+                     \x20       int c = memcmp(a.data, b.data, min_len);\n\
+                     \x20       if (c != 0) {\n\
+                     \x20           return c;\n\
+                     \x20       }\n\
+                     \x20   }\n\
+                     \x20   if (a.len < b.len) { return -1; }\n\
+                     \x20   if (a.len > b.len) { return 1; }\n\
+                     \x20   return 0;\n\
+                     }\n\n",
+                );
+            }
         }
         "faro_str_cmp"
     }
@@ -2086,6 +2736,7 @@ pub(crate) struct DecreasesVar {
 pub(crate) struct FnEmitCtx<'a, 'b> {
     pub(crate) program: &'a MirProgram,
     pub(crate) func: &'a MirFn,
+    pub(crate) freestanding: bool,
     pub(crate) contract_mode: ContractMode,
     old_ctx_plan: &'a OldCtxPlan,
     pub(crate) cap_analysis: &'a CapAnalysis,
@@ -2100,6 +2751,10 @@ pub(crate) struct FnEmitCtx<'a, 'b> {
     narrow_at_block_entry: BTreeMap<BlockId, BTreeMap<String, NarrowFact>>,
     pub(crate) error_side_at_block_entry: BTreeMap<BlockId, BTreeSet<LocalId>>,
     pub(crate) cur_error_side: BTreeSet<LocalId>,
+    static_aliases_at_block_entry: BTreeMap<BlockId, BTreeMap<LocalId, String>>,
+    pub(crate) cur_static_aliases: BTreeMap<LocalId, String>,
+    const_strs_at_block_entry: BTreeMap<BlockId, BTreeMap<LocalId, String>>,
+    pub(crate) cur_const_strs: BTreeMap<LocalId, String>,
     pub(crate) eu_checked_locals: BTreeSet<LocalId>,
     pub(crate) slice_bufs: Vec<(String, Ty, usize, bool)>,
     decreases_vars: BTreeMap<(BlockId, usize), DecreasesVar>,
@@ -2115,7 +2770,57 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
     }
 
     pub(crate) fn fn_uses_caps(&self, fn_id: MirFnId) -> bool {
-        !self.cap_analysis.caps.is_empty() && self.cap_analysis.cap_using_fns.contains(&fn_id)
+        !self.cap_analysis.caps.is_empty()
+            && self.cap_analysis.cap_using_fns.contains(&fn_id)
+            && self
+                .program
+                .get_fn(fn_id)
+                .is_none_or(|f| !fn_has_external_c_abi(f))
+    }
+
+    pub(crate) fn lower_atomic_ptr_arg(
+        &mut self,
+        arg: &faro_mir::MirArg,
+        span: &Span,
+        out: &mut String,
+    ) -> Result<(String, Ty), String> {
+        if let Some(inout_place) = &arg.inout_place {
+            let (p_expr, p_ty) = self.lower_place_expr_cur_mut(inout_place, span, out, "    ")?;
+            return Ok((format!("(&({p_expr}))"), p_ty));
+        }
+        if let Operand::Copy(place) | Operand::Move(place) = &arg.operand {
+            if let Some(static_name) = self.cur_static_aliases.get(&place.local).cloned() {
+                let st_ty = self
+                    .program
+                    .statics
+                    .iter()
+                    .find(|s| s.name == static_name)
+                    .map(|s| s.ty.clone())
+                    .ok_or_else(|| format!("undefined static `{static_name}`"))?;
+                let gname = static_global_c_name(&static_name);
+                if place.projections.is_empty() {
+                    return Ok((format!("&{gname}"), st_ty));
+                }
+                let (p_expr, p_ty) = self.lower_place_projections(
+                    gname,
+                    st_ty,
+                    &place.projections,
+                    true,
+                    span,
+                    out,
+                    "    ",
+                )?;
+                return Ok((format!("(&({p_expr}))"), p_ty));
+            }
+            let (p_expr, p_ty) = self.lower_place_expr_cur_mut(place, span, out, "    ")?;
+            return Ok((format!("(&({p_expr}))"), p_ty));
+        }
+        let arg_ty = normalize_ty(&self.resolve_operand_ty_cur(&arg.operand)?);
+        let arg_expr = self.lower_operand_expr_cur(&arg.operand, None, span, out, "    ")?;
+        let c_ty = c_ty_str(self.types, &arg_ty)?;
+        let tmp = self.next_tmp("atomic_tmp");
+        let _ = writeln!(out, "    {c_ty} {tmp} = {arg_expr};");
+        Ok((format!("(&{tmp})"), arg_ty))
     }
 
     pub(crate) fn closure_extra_param_sig(&self) -> &'static str {
@@ -2172,6 +2877,28 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
         for proj in projections {
             ty = match proj {
                 Projection::Field(fname) => match &ty {
+                    Ty::Named { name, args } if name == "Mmio" => {
+                        let inner = args.first().ok_or_else(|| {
+                            format!("Mmio missing inner struct type in field `{fname}`")
+                        })?;
+                        let Ty::Named { name: sname, .. } = inner else {
+                            return Err(format!(
+                                "field `{fname}` on non-struct Mmio `{}`",
+                                inner.display()
+                            ));
+                        };
+                        let sdef = self.program.structs.get(sname).ok_or_else(|| {
+                            format!("unknown struct `{sname}` in field projection `{fname}`")
+                        })?;
+                        sdef.fields
+                            .iter()
+                            .find(|(f, _)| f == fname)
+                            .map(|(_, fty)| fty.clone())
+                            .ok_or_else(|| format!("missing field `{fname}` on struct `{sname}`"))?
+                    }
+                    Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
+                        Ty::Prim(PrimTy::Str)
+                    }
                     Ty::Named { name, .. } => {
                         let sdef = self.program.structs.get(name).ok_or_else(|| {
                             format!("unknown struct `{name}` in field projection `{fname}`")
@@ -2381,8 +3108,26 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
             match proj {
                 Projection::Field(fname) => {
                     let cf = mangle_field_name(fname);
-                    expr = format!("({expr}.{cf})");
-                    ty = match &ty {
+                    let is_mmio = matches!(&ty, Ty::Named { name, .. } if name == "Mmio");
+                    if is_mmio {
+                        expr = format!("({expr}->{cf})");
+                    } else {
+                        expr = format!("({expr}.{cf})");
+                    }
+                    let struct_ty = if is_mmio {
+                        match &ty {
+                            Ty::Named { args, .. } => args.first().cloned().ok_or_else(|| {
+                                format!("Mmio missing inner struct type in field `{fname}`")
+                            })?,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        ty
+                    };
+                    ty = match &struct_ty {
+                        Ty::Named { name, .. } if name == "PanicInfo" && fname == "message" => {
+                            Ty::Prim(PrimTy::Str)
+                        }
                         Ty::Named { name, .. } => {
                             let sdef = self.program.structs.get(name).ok_or_else(|| {
                                 format!("unknown struct `{name}` in field `{fname}`")
@@ -2396,7 +3141,7 @@ impl<'a, 'b> FnEmitCtx<'a, 'b> {
                         _ => {
                             return Err(format!(
                                 "field `{fname}` on non-struct `{}`",
-                                ty.display()
+                                struct_ty.display()
                             ));
                         }
                     };
@@ -2888,6 +3633,7 @@ fn emit_fn_def<'a>(
     program: &'a MirProgram,
     func: &'a MirFn,
     contract_mode: ContractMode,
+    freestanding: bool,
     old_ctx_plan: &'a OldCtxPlan,
     cap_analysis: &'a CapAnalysis,
     dynamic_ops: &'a BTreeMap<String, Vec<DynamicVtableOp>>,
@@ -2901,9 +3647,19 @@ fn emit_fn_def<'a>(
 ) -> Result<(), String> {
     let emit_cap_ctx = !cap_analysis.caps.is_empty();
     let uses_caps = emit_cap_ctx && cap_analysis.cap_using_fns.contains(&func.id);
+    let is_ext_abi = fn_has_external_c_abi(func);
+    let takes_caps_param = uses_caps && !is_ext_abi;
     let fn_old_owner = old_ctx_plan.fn_old_owner.get(&func.id).copied();
-    let sig = format_fn_signature(func, fn_old_owner, uses_caps, type_info, types, fn_names)?;
-    let _ = writeln!(out, "FARO_MAYBE_UNUSED static {sig} {{");
+    let sig = format_fn_signature(
+        func,
+        fn_old_owner,
+        takes_caps_param,
+        type_info,
+        types,
+        fn_names,
+    )?;
+    let prefix = format_fn_attr_prefix(func);
+    let _ = writeln!(out, "{prefix}{sig} {{");
 
     let mut param_map = BTreeMap::new();
     for p in &func.params {
@@ -2914,6 +3670,10 @@ fn emit_fn_def<'a>(
         out.push_str("    (void)faro_old_ctx;\n");
     }
     if uses_caps {
+        if is_ext_abi {
+            out.push_str("    FaroCapCtx faro_local_caps = {0};\n");
+            out.push_str("    FaroCapCtx *faro_caps = &faro_local_caps;\n");
+        }
         out.push_str("    (void)faro_caps;\n");
     }
 
@@ -3007,10 +3767,13 @@ fn emit_fn_def<'a>(
 
     let jump_targets = collect_jump_targets(func);
     let error_side_at_block_entry = compute_error_side_locals(func, type_info);
+    let (static_aliases_at_block_entry, const_strs_at_block_entry) =
+        compute_static_and_str_aliases(func);
 
     let mut ctx = FnEmitCtx {
         program,
         func,
+        freestanding,
         contract_mode,
         old_ctx_plan,
         cap_analysis,
@@ -3025,6 +3788,10 @@ fn emit_fn_def<'a>(
         narrow_at_block_entry,
         error_side_at_block_entry,
         cur_error_side: BTreeSet::new(),
+        static_aliases_at_block_entry,
+        cur_static_aliases: BTreeMap::new(),
+        const_strs_at_block_entry,
+        cur_const_strs: BTreeMap::new(),
         eu_checked_locals,
         slice_bufs: Vec::new(),
         decreases_vars,
@@ -3096,6 +3863,16 @@ fn emit_fn_def<'a>(
             .unwrap_or_default();
         ctx.cur_error_side = ctx
             .error_side_at_block_entry
+            .get(&bb.id)
+            .cloned()
+            .unwrap_or_default();
+        ctx.cur_static_aliases = ctx
+            .static_aliases_at_block_entry
+            .get(&bb.id)
+            .cloned()
+            .unwrap_or_default();
+        ctx.cur_const_strs = ctx
+            .const_strs_at_block_entry
             .get(&bb.id)
             .cloned()
             .unwrap_or_default();
@@ -3453,6 +4230,140 @@ fn compute_error_side_locals(
         .enumerate()
         .filter_map(|(i, s)| s.map(|set| (BlockId(i), set)))
         .collect()
+}
+
+fn update_alias_maps_for_stmt(
+    stmt: &MirStmt,
+    static_aliases: &mut BTreeMap<LocalId, String>,
+    const_strs: &mut BTreeMap<LocalId, String>,
+) {
+    if let MirStmt::Assign(dst, rv) = stmt {
+        if dst.projections.is_empty() {
+            static_aliases.remove(&dst.local);
+            const_strs.remove(&dst.local);
+            match rv {
+                Rvalue::ReadStatic(name) => {
+                    static_aliases.insert(dst.local, name.clone());
+                }
+                Rvalue::Use(Operand::Const(MirConst::Str(s))) => {
+                    const_strs.insert(dst.local, s.clone());
+                }
+                Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                    if src.projections.is_empty() =>
+                {
+                    if let Some(st) = static_aliases.get(&src.local).cloned() {
+                        static_aliases.insert(dst.local, st);
+                    }
+                    if let Some(s) = const_strs.get(&src.local).cloned() {
+                        const_strs.insert(dst.local, s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+type BlockAliasMap = BTreeMap<BlockId, BTreeMap<LocalId, String>>;
+
+fn compute_static_and_str_aliases(func: &MirFn) -> (BlockAliasMap, BlockAliasMap) {
+    let n = func.blocks.len();
+    let mut in_static: Vec<Option<BTreeMap<LocalId, String>>> = vec![None; n];
+    let mut in_str: Vec<Option<BTreeMap<LocalId, String>>> = vec![None; n];
+    if n > 0 {
+        in_static[0] = Some(BTreeMap::new());
+        in_str[0] = Some(BTreeMap::new());
+    }
+    let mut queue = VecDeque::new();
+    if n > 0 {
+        queue.push_back(0usize);
+    }
+    while let Some(bb_idx) = queue.pop_front() {
+        let (Some(mut st_map), Some(mut str_map)) =
+            (in_static[bb_idx].clone(), in_str[bb_idx].clone())
+        else {
+            continue;
+        };
+        let bb = &func.blocks[bb_idx];
+        for stmt in &bb.stmts {
+            update_alias_maps_for_stmt(stmt, &mut st_map, &mut str_map);
+        }
+        let mut succs = Vec::new();
+        match &bb.terminator {
+            Terminator::Goto(t) => succs.push(*t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                succs.push(*then_bb);
+                succs.push(*else_bb);
+            }
+            Terminator::Call {
+                dst,
+                next_bb,
+                unwind_fail_bb,
+                ..
+            } => {
+                if dst.projections.is_empty() {
+                    st_map.remove(&dst.local);
+                    str_map.remove(&dst.local);
+                }
+                succs.push(*next_bb);
+                if let Some(fb) = unwind_fail_bb {
+                    succs.push(*fb);
+                }
+            }
+            Terminator::Return(_)
+            | Terminator::Fail(_)
+            | Terminator::Trap { .. }
+            | Terminator::Unreachable => {}
+        }
+        for succ in succs {
+            if succ.0 >= n {
+                continue;
+            }
+            let mut changed = false;
+            match &mut in_static[succ.0] {
+                None => {
+                    in_static[succ.0] = Some(st_map.clone());
+                    changed = true;
+                }
+                Some(existing) => {
+                    let prev = existing.len();
+                    existing.retain(|k, v| st_map.get(k) == Some(v));
+                    if existing.len() != prev {
+                        changed = true;
+                    }
+                }
+            }
+            match &mut in_str[succ.0] {
+                None => {
+                    in_str[succ.0] = Some(str_map.clone());
+                    changed = true;
+                }
+                Some(existing) => {
+                    let prev = existing.len();
+                    existing.retain(|k, v| str_map.get(k) == Some(v));
+                    if existing.len() != prev {
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                queue.push_back(succ.0);
+            }
+        }
+    }
+    let st_out = in_static
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.map(|map| (BlockId(i), map)))
+        .collect();
+    let str_out = in_str
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.map(|map| (BlockId(i), map)))
+        .collect();
+    (st_out, str_out)
 }
 
 pub(crate) fn coerce_err_expr_with_helpers(
@@ -3813,6 +4724,7 @@ fn emit_stmt(
             if dst.projections.is_empty() {
                 ctx.cur_error_side.remove(&dst.local);
             }
+            update_alias_maps_for_stmt(stmt, &mut ctx.cur_static_aliases, &mut ctx.cur_const_strs);
             invalidate_narrowing_for_place(narrow_state, dst);
 
             if let Some(ops) = after_ops {
@@ -4279,6 +5191,12 @@ fn emit_rvalue_assign(
                 return Ok(());
             }
             Ty::Named { name, args } if name == "Vec" => {
+                if ctx.freestanding {
+                    return Err(
+                        "Vec literal requires Alloc and is not available in freestanding mode"
+                            .to_string(),
+                    );
+                }
                 let elem_ty = args
                     .first()
                     .cloned()
@@ -4850,6 +5768,12 @@ fn lower_rvalue_expr(
                     "((FaroClosure){{ .fn_ptr = (void (*)(void)){tramp}, .env = NULL }})"
                 ));
             }
+            if ctx.freestanding {
+                return Err(
+                    "capturing closure requires Alloc and is not available in freestanding mode"
+                        .to_string(),
+                );
+            }
             let closure_fn = ctx
                 .program
                 .get_fn(*fn_id)
@@ -4930,6 +5854,12 @@ fn lower_binary_expr(
                     BinaryOp::Mul => Ok(format!("(({lhs}) * ({rhs}))")),
                     BinaryOp::Div => Ok(format!("(({lhs}) / ({rhs}))")),
                     BinaryOp::Rem => {
+                        if ctx.freestanding {
+                            return Err(
+                                "floating-point remainder is not available in freestanding mode"
+                                    .to_string(),
+                            );
+                        }
                         if matches!(lhs_ty, Ty::Prim(PrimTy::F32)) {
                             Ok(format!("fmodf({lhs}, {rhs})"))
                         } else {
@@ -5312,7 +6242,16 @@ fn emit_terminator(
                 }
             }
             emit_rc_slice_buf_drops(ctx, out, "    ")?;
-            let _ = writeln!(out, "    return {ret_var};");
+            if fn_returns_c_void(ctx.func) {
+                let _ = writeln!(out, "    (void){ret_var};");
+                if matches!(ctx.func.ret_ty, Ty::Prim(PrimTy::Never)) {
+                    out.push_str("    for (;;) {}\n");
+                } else {
+                    out.push_str("    return;\n");
+                }
+            } else {
+                let _ = writeln!(out, "    return {ret_var};");
+            }
         }
         Terminator::Fail(op) => {
             emit_simple_before_term(ctx, out)?;
@@ -5445,19 +6384,29 @@ fn emit_terminator(
                     if ctx.fn_uses_caps(*fn_id) {
                         c_args.push("faro_caps".to_string());
                     }
-                    let ret_ty = ctx.type_info.fn_c_ret_ty(callee_fn);
-                    let err_ty = match &ret_ty {
-                        Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
-                            args[1].clone()
-                        }
-                        _ => Ty::Prim(PrimTy::Unit),
-                    };
-                    Some(PreparedCall {
-                        call_expr: format!("{c_fn}({})", c_args.join(", ")),
-                        ret_ty,
-                        is_fallible: callee_fn.is_fallible,
-                        err_ty,
-                    })
+                    if fn_returns_c_void(callee_fn) {
+                        let _ = writeln!(out, "    {c_fn}({});", c_args.join(", "));
+                        Some(PreparedCall {
+                            call_expr: "((FaroUnit){0})".to_string(),
+                            ret_ty: Ty::Prim(PrimTy::Unit),
+                            is_fallible: false,
+                            err_ty: Ty::Prim(PrimTy::Unit),
+                        })
+                    } else {
+                        let ret_ty = ctx.type_info.fn_c_ret_ty(callee_fn);
+                        let err_ty = match &ret_ty {
+                            Ty::Named { name, args } if name == "Result" && args.len() >= 2 => {
+                                args[1].clone()
+                            }
+                            _ => Ty::Prim(PrimTy::Unit),
+                        };
+                        Some(PreparedCall {
+                            call_expr: format!("{c_fn}({})", c_args.join(", ")),
+                            ret_ty,
+                            is_fallible: callee_fn.is_fallible,
+                            err_ty,
+                        })
+                    }
                 }
                 MirCallee::Indirect(op) => {
                     let (params, ret_ty, is_fallible) =
@@ -5541,6 +6490,61 @@ fn emit_terminator(
                     call_span,
                     out,
                 )?,
+                MirCallee::CapOp { cap_name, op_name } if cap_name == "Hardware" => {
+                    match op_name.as_str() {
+                        "map" => {
+                            let addr_arg =
+                                args.first().ok_or("Hardware.map missing addr argument")?;
+                            let addr_expr = ctx.lower_operand_expr_cur(
+                                &addr_arg.operand,
+                                None,
+                                call_span,
+                                out,
+                                "    ",
+                            )?;
+                            let dst_c = c_ty_str(ctx.types, &dst_ty)?;
+                            Some(PreparedCall {
+                                call_expr: format!("(({dst_c})(uintptr_t)({addr_expr}))"),
+                                ret_ty: dst_ty.clone(),
+                                is_fallible: false,
+                                err_ty: Ty::Prim(PrimTy::Unit),
+                            })
+                        }
+                        "asm" => {
+                            let instr_arg = args
+                                .first()
+                                .ok_or("Hardware.asm missing instruction argument")?;
+                            let instr = match &instr_arg.operand {
+                                Operand::Const(MirConst::Str(s)) => s.clone(),
+                                Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
+                                    ctx.cur_const_strs.get(&p.local).cloned().ok_or_else(|| {
+                                        "Hardware.asm requires a compile-time string literal"
+                                            .to_string()
+                                    })?
+                                }
+                                _ => {
+                                    return Err(
+                                        "Hardware.asm requires a compile-time string literal"
+                                            .to_string(),
+                                    );
+                                }
+                            };
+                            let instr_lit = c_string_literal(&instr);
+                            let _ = writeln!(out, "    __asm__ volatile({instr_lit});");
+                            Some(PreparedCall {
+                                call_expr: "((FaroUnit){0})".to_string(),
+                                ret_ty: Ty::Prim(PrimTy::Unit),
+                                is_fallible: false,
+                                err_ty: Ty::Prim(PrimTy::Unit),
+                            })
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported Hardware capability operation `Hardware.{op_name}`"
+                            ));
+                        }
+                    }
+                }
                 MirCallee::CapOp { cap_name, op_name } => {
                     let file_lit = c_string_literal(&call_span.file);
                     let offset = call_span.start as u32;
