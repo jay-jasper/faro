@@ -1,6 +1,7 @@
 pub mod gen;
 pub mod mutate;
 pub mod prop;
+pub mod smt;
 
 use faro_check::{check_workspace_detailed, SourceFile};
 use faro_diag::{Diagnostic, Span};
@@ -12,6 +13,7 @@ pub use gen::{generate_args, generate_value, is_generatable_ty, Rng};
 pub use mutate::{run_mutation_tests, MutantKind, MutantSummary, MutationReport};
 use prop::run_property_tests_detailed;
 pub use prop::{run_property_tests, Counterexample, PropertyTestResult, VerifyConfig};
+pub use smt::{prove_fn_tier3, prove_workspace_tier3, z3_available, SmtFnReport, SmtStatus};
 
 /// Overall verification status for a single target function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

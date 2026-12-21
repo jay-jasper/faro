@@ -275,6 +275,7 @@ impl<'a> Lowerer<'a> {
                 func.section = fn_attrs.section;
                 func.is_interrupt = fn_attrs.is_interrupt;
                 func.is_panic_handler = fn_attrs.is_panic_handler;
+                func.is_verify = fn_attrs.is_verify;
                 let is_panic_handler = func.is_panic_handler;
                 let fn_id = self.program.alloc_fn(func);
                 if is_panic_handler {
@@ -355,6 +356,7 @@ impl<'a> Lowerer<'a> {
                     func.section = fn_attrs.section;
                     func.is_interrupt = fn_attrs.is_interrupt;
                     func.is_panic_handler = fn_attrs.is_panic_handler;
+                    func.is_verify = fn_attrs.is_verify;
                     let is_panic_handler = func.is_panic_handler;
                     let fn_id = self.program.alloc_fn(func);
                     if is_panic_handler {
@@ -5076,6 +5078,7 @@ fn unescape_str_lit(raw: &str) -> String {
 
 struct ParsedFnAttrs {
     is_test: bool,
+    is_verify: bool,
     export_abi: Option<String>,
     section: Option<String>,
     is_interrupt: bool,
@@ -5098,6 +5101,7 @@ fn parse_struct_attrs(attrs: &[Attr]) -> (bool, Option<usize>) {
 fn parse_fn_attrs(attrs: &[Attr]) -> ParsedFnAttrs {
     let mut out = ParsedFnAttrs {
         is_test: false,
+        is_verify: false,
         export_abi: None,
         section: None,
         is_interrupt: false,
@@ -5106,6 +5110,7 @@ fn parse_fn_attrs(attrs: &[Attr]) -> ParsedFnAttrs {
     for attr in attrs {
         match attr.name.as_str() {
             "test" => out.is_test = true,
+            "verify" => out.is_verify = true,
             "interrupt" => out.is_interrupt = true,
             "panic_handler" => out.is_panic_handler = true,
             "export" => {
