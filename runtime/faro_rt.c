@@ -2347,6 +2347,453 @@ void faro_task_scope_end(FaroTaskScope *scope) {
 #endif /* FARO_HOST_POSIX */
 
 /* ======================================================================== */
+/* Synchronization Primitives: AtomicI64, MutexI64, ChanI64                 */
+/* ======================================================================== */
+
+struct FaroAtomicI64Inner {
+    _Atomic int64_t value;
+};
+
+FaroAtomicI64 faro_atomic_i64_new(int64_t val) {
+    FaroAtomicI64Inner *inner = (FaroAtomicI64Inner *)faro_rc_alloc(
+        sizeof(FaroAtomicI64Inner), FARO_TAG_ATOMIC_I64, NULL);
+    atomic_init(&inner->value, val);
+    faro_rc_mark_mt((void *)inner);
+    FaroAtomicI64 a;
+    a.inner = inner;
+    return a;
+}
+
+FaroAtomicI64 faro_atomic_i64_dup(FaroAtomicI64 a) {
+    faro_rc_inc(a.inner);
+    return a;
+}
+
+void faro_atomic_i64_drop(FaroAtomicI64 a) {
+    faro_rc_dec(a.inner);
+}
+
+int64_t faro_atomic_i64_load(FaroAtomicI64 a) {
+    if (a.inner == NULL) {
+        faro_trap("null", "null FaroAtomicI64", __FILE__, (uint32_t)__LINE__);
+    }
+    return atomic_load_explicit(&a.inner->value, memory_order_seq_cst);
+}
+
+void faro_atomic_i64_store(FaroAtomicI64 a, int64_t val) {
+    if (a.inner == NULL) {
+        faro_trap("null", "null FaroAtomicI64", __FILE__, (uint32_t)__LINE__);
+    }
+    atomic_store_explicit(&a.inner->value, val, memory_order_seq_cst);
+}
+
+int64_t faro_atomic_i64_fetch_add(FaroAtomicI64 a, int64_t delta) {
+    if (a.inner == NULL) {
+        faro_trap("null", "null FaroAtomicI64", __FILE__, (uint32_t)__LINE__);
+    }
+    return atomic_fetch_add_explicit(&a.inner->value, delta, memory_order_seq_cst);
+}
+
+bool faro_atomic_i64_cas(FaroAtomicI64 a, int64_t expected, int64_t desired) {
+    if (a.inner == NULL) {
+        faro_trap("null", "null FaroAtomicI64", __FILE__, (uint32_t)__LINE__);
+    }
+    int64_t exp = expected;
+    return atomic_compare_exchange_strong_explicit(
+        &a.inner->value, &exp, desired, memory_order_seq_cst, memory_order_seq_cst);
+}
+
+#if FARO_HOST_POSIX
+
+struct FaroMutexI64Inner {
+    pthread_mutex_t mu;
+    int64_t value;
+};
+
+static void faro_mutex_i64_inner_drop(void *payload) {
+    FaroMutexI64Inner *inner = (FaroMutexI64Inner *)payload;
+    pthread_mutex_destroy(&inner->mu);
+}
+
+FaroMutexI64 faro_mutex_i64_new(int64_t val) {
+    FaroMutexI64Inner *inner = (FaroMutexI64Inner *)faro_rc_alloc(
+        sizeof(FaroMutexI64Inner), FARO_TAG_MUTEX_I64, faro_mutex_i64_inner_drop);
+    if (pthread_mutex_init(&inner->mu, NULL) != 0) {
+        faro_rc_hdr_mut(inner)->drop_fn = NULL;
+        faro_rc_dec(inner);
+        faro_trap("thread", "pthread_mutex_init failed in faro_mutex_i64_new", __FILE__, (uint32_t)__LINE__);
+    }
+    inner->value = val;
+    faro_rc_mark_mt((void *)inner);
+    FaroMutexI64 m;
+    m.inner = inner;
+    return m;
+}
+
+FaroMutexI64 faro_mutex_i64_dup(FaroMutexI64 m) {
+    faro_rc_inc(m.inner);
+    return m;
+}
+
+void faro_mutex_i64_drop(FaroMutexI64 m) {
+    faro_rc_dec(m.inner);
+}
+
+int64_t faro_mutex_i64_get(FaroMutexI64 m) {
+    if (m.inner == NULL) {
+        faro_trap("null", "null FaroMutexI64", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&m.inner->mu);
+    int64_t val = m.inner->value;
+    pthread_mutex_unlock(&m.inner->mu);
+    return val;
+}
+
+void faro_mutex_i64_set(FaroMutexI64 m, int64_t val) {
+    if (m.inner == NULL) {
+        faro_trap("null", "null FaroMutexI64", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&m.inner->mu);
+    m.inner->value = val;
+    pthread_mutex_unlock(&m.inner->mu);
+}
+
+int64_t faro_mutex_i64_add(FaroMutexI64 m, int64_t delta) {
+    if (m.inner == NULL) {
+        faro_trap("null", "null FaroMutexI64", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&m.inner->mu);
+    int64_t cur = m.inner->value;
+    if ((delta > 0 && cur > INT64_MAX - delta) || (delta < 0 && cur < INT64_MIN - delta)) {
+        pthread_mutex_unlock(&m.inner->mu);
+        faro_trap("overflow", "integer addition overflow in faro_mutex_i64_add", __FILE__, (uint32_t)__LINE__);
+    }
+    int64_t next = cur + delta;
+    m.inner->value = next;
+    pthread_mutex_unlock(&m.inner->mu);
+    return next;
+}
+
+struct FaroChanI64Inner {
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    int64_t *buf;
+    size_t head;
+    size_t tail;
+    size_t len;
+    size_t cap;
+    bool closed;
+};
+
+static void faro_chan_i64_inner_drop(void *payload) {
+    FaroChanI64Inner *inner = (FaroChanI64Inner *)payload;
+    faro_rt_free(inner->buf);
+    inner->buf = NULL;
+    inner->head = 0u;
+    inner->tail = 0u;
+    inner->len = 0u;
+    inner->cap = 0u;
+    pthread_cond_destroy(&inner->not_empty);
+    pthread_mutex_destroy(&inner->mu);
+}
+
+FaroChanI64 faro_chan_i64_new(void) {
+    FaroChanI64Inner *inner = (FaroChanI64Inner *)faro_rc_alloc(
+        sizeof(FaroChanI64Inner), FARO_TAG_CHAN_I64, faro_chan_i64_inner_drop);
+    if (pthread_mutex_init(&inner->mu, NULL) != 0) {
+        faro_rc_hdr_mut(inner)->drop_fn = NULL;
+        faro_rc_dec(inner);
+        faro_trap("thread", "pthread_mutex_init failed in faro_chan_i64_new", __FILE__, (uint32_t)__LINE__);
+    }
+    if (pthread_cond_init(&inner->not_empty, NULL) != 0) {
+        pthread_mutex_destroy(&inner->mu);
+        faro_rc_hdr_mut(inner)->drop_fn = NULL;
+        faro_rc_dec(inner);
+        faro_trap("thread", "pthread_cond_init failed in faro_chan_i64_new", __FILE__, (uint32_t)__LINE__);
+    }
+    inner->buf = NULL;
+    inner->head = 0u;
+    inner->tail = 0u;
+    inner->len = 0u;
+    inner->cap = 0u;
+    inner->closed = false;
+    faro_rc_mark_mt((void *)inner);
+    FaroChanI64 c;
+    c.inner = inner;
+    return c;
+}
+
+FaroChanI64 faro_chan_i64_dup(FaroChanI64 c) {
+    faro_rc_inc(c.inner);
+    return c;
+}
+
+void faro_chan_i64_drop(FaroChanI64 c) {
+    faro_rc_dec(c.inner);
+}
+
+bool faro_chan_i64_send(FaroChanI64 c, int64_t val) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&c.inner->mu);
+    if (c.inner->closed) {
+        pthread_mutex_unlock(&c.inner->mu);
+        return false;
+    }
+    if (c.inner->len == c.inner->cap) {
+        size_t new_cap = 0u;
+        if (c.inner->cap == 0u) {
+            new_cap = 8u;
+        } else if (c.inner->cap > SIZE_MAX / 2u) {
+            pthread_mutex_unlock(&c.inner->mu);
+            faro_trap("overflow", "channel capacity overflow", __FILE__, (uint32_t)__LINE__);
+        } else {
+            new_cap = c.inner->cap * 2u;
+        }
+        int64_t *new_buf = (int64_t *)faro_rt_malloc(faro_rt_mul_size(new_cap, sizeof(int64_t)));
+        for (size_t i = 0u; i < c.inner->len; i += 1u) {
+            size_t idx = (c.inner->head + i) % c.inner->cap;
+            new_buf[i] = c.inner->buf[idx];
+        }
+        faro_rt_free(c.inner->buf);
+        c.inner->buf = new_buf;
+        c.inner->head = 0u;
+        c.inner->tail = c.inner->len;
+        c.inner->cap = new_cap;
+    }
+    c.inner->buf[c.inner->tail] = val;
+    c.inner->tail = (c.inner->tail + 1u) % c.inner->cap;
+    c.inner->len += 1u;
+    pthread_cond_signal(&c.inner->not_empty);
+    pthread_mutex_unlock(&c.inner->mu);
+    return true;
+}
+
+bool faro_chan_i64_try_recv(FaroChanI64 c, int64_t *out) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&c.inner->mu);
+    if (c.inner->len == 0u) {
+        pthread_mutex_unlock(&c.inner->mu);
+        return false;
+    }
+    int64_t val = c.inner->buf[c.inner->head];
+    c.inner->head = (c.inner->head + 1u) % c.inner->cap;
+    c.inner->len -= 1u;
+    pthread_mutex_unlock(&c.inner->mu);
+    if (out != NULL) {
+        *out = val;
+    }
+    return true;
+}
+
+bool faro_chan_i64_recv(FaroChanI64 c, int64_t *out) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&c.inner->mu);
+    while (c.inner->len == 0u && !c.inner->closed) {
+        pthread_cond_wait(&c.inner->not_empty, &c.inner->mu);
+    }
+    if (c.inner->len == 0u) {
+        pthread_mutex_unlock(&c.inner->mu);
+        return false;
+    }
+    int64_t val = c.inner->buf[c.inner->head];
+    c.inner->head = (c.inner->head + 1u) % c.inner->cap;
+    c.inner->len -= 1u;
+    pthread_mutex_unlock(&c.inner->mu);
+    if (out != NULL) {
+        *out = val;
+    }
+    return true;
+}
+
+void faro_chan_i64_close(FaroChanI64 c) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&c.inner->mu);
+    c.inner->closed = true;
+    pthread_cond_broadcast(&c.inner->not_empty);
+    pthread_mutex_unlock(&c.inner->mu);
+}
+
+size_t faro_chan_i64_len(FaroChanI64 c) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    pthread_mutex_lock(&c.inner->mu);
+    size_t n = c.inner->len;
+    pthread_mutex_unlock(&c.inner->mu);
+    return n;
+}
+
+#else /* !FARO_HOST_POSIX */
+
+struct FaroMutexI64Inner {
+    int64_t value;
+};
+
+FaroMutexI64 faro_mutex_i64_new(int64_t val) {
+    FaroMutexI64Inner *inner = (FaroMutexI64Inner *)faro_rc_alloc(
+        sizeof(FaroMutexI64Inner), FARO_TAG_MUTEX_I64, NULL);
+    inner->value = val;
+    faro_rc_mark_mt((void *)inner);
+    FaroMutexI64 m;
+    m.inner = inner;
+    return m;
+}
+
+FaroMutexI64 faro_mutex_i64_dup(FaroMutexI64 m) {
+    faro_rc_inc(m.inner);
+    return m;
+}
+
+void faro_mutex_i64_drop(FaroMutexI64 m) {
+    faro_rc_dec(m.inner);
+}
+
+int64_t faro_mutex_i64_get(FaroMutexI64 m) {
+    if (m.inner == NULL) {
+        faro_trap("null", "null FaroMutexI64", __FILE__, (uint32_t)__LINE__);
+    }
+    return m.inner->value;
+}
+
+void faro_mutex_i64_set(FaroMutexI64 m, int64_t val) {
+    if (m.inner == NULL) {
+        faro_trap("null", "null FaroMutexI64", __FILE__, (uint32_t)__LINE__);
+    }
+    m.inner->value = val;
+}
+
+int64_t faro_mutex_i64_add(FaroMutexI64 m, int64_t delta) {
+    if (m.inner == NULL) {
+        faro_trap("null", "null FaroMutexI64", __FILE__, (uint32_t)__LINE__);
+    }
+    int64_t cur = m.inner->value;
+    if ((delta > 0 && cur > INT64_MAX - delta) || (delta < 0 && cur < INT64_MIN - delta)) {
+        faro_trap("overflow", "integer addition overflow in faro_mutex_i64_add", __FILE__, (uint32_t)__LINE__);
+    }
+    m.inner->value = cur + delta;
+    return m.inner->value;
+}
+
+struct FaroChanI64Inner {
+    int64_t *buf;
+    size_t head;
+    size_t tail;
+    size_t len;
+    size_t cap;
+    bool closed;
+};
+
+static void faro_chan_i64_inner_drop(void *payload) {
+    FaroChanI64Inner *inner = (FaroChanI64Inner *)payload;
+    faro_rt_free(inner->buf);
+    inner->buf = NULL;
+    inner->head = 0u;
+    inner->tail = 0u;
+    inner->len = 0u;
+    inner->cap = 0u;
+}
+
+FaroChanI64 faro_chan_i64_new(void) {
+    FaroChanI64Inner *inner = (FaroChanI64Inner *)faro_rc_alloc(
+        sizeof(FaroChanI64Inner), FARO_TAG_CHAN_I64, faro_chan_i64_inner_drop);
+    inner->buf = NULL;
+    inner->head = 0u;
+    inner->tail = 0u;
+    inner->len = 0u;
+    inner->cap = 0u;
+    inner->closed = false;
+    faro_rc_mark_mt((void *)inner);
+    FaroChanI64 c;
+    c.inner = inner;
+    return c;
+}
+
+FaroChanI64 faro_chan_i64_dup(FaroChanI64 c) {
+    faro_rc_inc(c.inner);
+    return c;
+}
+
+void faro_chan_i64_drop(FaroChanI64 c) {
+    faro_rc_dec(c.inner);
+}
+
+bool faro_chan_i64_send(FaroChanI64 c, int64_t val) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    if (c.inner->closed) {
+        return false;
+    }
+    if (c.inner->len == c.inner->cap) {
+        size_t new_cap = (c.inner->cap == 0u) ? 8u : (c.inner->cap * 2u);
+        int64_t *new_buf = (int64_t *)faro_rt_malloc(faro_rt_mul_size(new_cap, sizeof(int64_t)));
+        for (size_t i = 0u; i < c.inner->len; i += 1u) {
+            size_t idx = (c.inner->head + i) % c.inner->cap;
+            new_buf[i] = c.inner->buf[idx];
+        }
+        faro_rt_free(c.inner->buf);
+        c.inner->buf = new_buf;
+        c.inner->head = 0u;
+        c.inner->tail = c.inner->len;
+        c.inner->cap = new_cap;
+    }
+    c.inner->buf[c.inner->tail] = val;
+    c.inner->tail = (c.inner->tail + 1u) % c.inner->cap;
+    c.inner->len += 1u;
+    return true;
+}
+
+bool faro_chan_i64_try_recv(FaroChanI64 c, int64_t *out) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    if (c.inner->len == 0u) {
+        return false;
+    }
+    int64_t val = c.inner->buf[c.inner->head];
+    c.inner->head = (c.inner->head + 1u) % c.inner->cap;
+    c.inner->len -= 1u;
+    if (out != NULL) {
+        *out = val;
+    }
+    return true;
+}
+
+bool faro_chan_i64_recv(FaroChanI64 c, int64_t *out) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    if (c.inner->len == 0u) {
+        return false;
+    }
+    return faro_chan_i64_try_recv(c, out);
+}
+
+void faro_chan_i64_close(FaroChanI64 c) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    c.inner->closed = true;
+}
+
+size_t faro_chan_i64_len(FaroChanI64 c) {
+    if (c.inner == NULL) {
+        faro_trap("null", "null FaroChanI64", __FILE__, (uint32_t)__LINE__);
+    }
+    return c.inner->len;
+}
+
+#endif
+
+/* ======================================================================== */
 /* FaroStringBuilder                                                        */
 /* ======================================================================== */
 

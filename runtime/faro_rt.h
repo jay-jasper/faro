@@ -23,6 +23,9 @@ typedef void (*FaroDropFn)(void *payload);
 #define FARO_TAG_STORE 4u
 #define FARO_TAG_CLOSURE 5u
 #define FARO_TAG_SHARED 6u
+#define FARO_TAG_ATOMIC_I64 7u
+#define FARO_TAG_MUTEX_I64 8u
+#define FARO_TAG_CHAN_I64 9u
 
 typedef struct FaroRcHeader {
     _Alignas(16) _Alignas(max_align_t) union {
@@ -358,6 +361,49 @@ void faro_net_tcp_close(int32_t fd);
 void faro_io_print(FaroStr s);
 void faro_io_eprint(FaroStr s);
 _Noreturn void faro_io_exit(int32_t code);
+
+/* Synchronization primitives (thread-safe RC + ISO C11 atomics / POSIX pthreads) */
+typedef struct FaroAtomicI64Inner FaroAtomicI64Inner;
+
+typedef struct FaroAtomicI64 {
+    FaroAtomicI64Inner *inner;
+} FaroAtomicI64;
+
+FaroAtomicI64 faro_atomic_i64_new(int64_t val);
+FaroAtomicI64 faro_atomic_i64_dup(FaroAtomicI64 a);
+void faro_atomic_i64_drop(FaroAtomicI64 a);
+int64_t faro_atomic_i64_load(FaroAtomicI64 a);
+void faro_atomic_i64_store(FaroAtomicI64 a, int64_t val);
+int64_t faro_atomic_i64_fetch_add(FaroAtomicI64 a, int64_t delta);
+bool faro_atomic_i64_cas(FaroAtomicI64 a, int64_t expected, int64_t desired);
+
+typedef struct FaroMutexI64Inner FaroMutexI64Inner;
+
+typedef struct FaroMutexI64 {
+    FaroMutexI64Inner *inner;
+} FaroMutexI64;
+
+FaroMutexI64 faro_mutex_i64_new(int64_t val);
+FaroMutexI64 faro_mutex_i64_dup(FaroMutexI64 m);
+void faro_mutex_i64_drop(FaroMutexI64 m);
+int64_t faro_mutex_i64_get(FaroMutexI64 m);
+void faro_mutex_i64_set(FaroMutexI64 m, int64_t val);
+int64_t faro_mutex_i64_add(FaroMutexI64 m, int64_t delta);
+
+typedef struct FaroChanI64Inner FaroChanI64Inner;
+
+typedef struct FaroChanI64 {
+    FaroChanI64Inner *inner;
+} FaroChanI64;
+
+FaroChanI64 faro_chan_i64_new(void);
+FaroChanI64 faro_chan_i64_dup(FaroChanI64 c);
+void faro_chan_i64_drop(FaroChanI64 c);
+bool faro_chan_i64_send(FaroChanI64 c, int64_t val);
+bool faro_chan_i64_try_recv(FaroChanI64 c, int64_t *out);
+bool faro_chan_i64_recv(FaroChanI64 c, int64_t *out);
+void faro_chan_i64_close(FaroChanI64 c);
+size_t faro_chan_i64_len(FaroChanI64 c);
 
 /* Process capability */
 bool faro_process_exec(

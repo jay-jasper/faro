@@ -48,6 +48,7 @@ test-std: build/faroc
 	./build/faroc test --rt runtime -o build/test_log std/log
 	./build/faroc test --rt runtime -o build/test_fs std/fs
 	./build/faroc test --rt runtime -o build/test_net std/net
+	./build/faroc test --rt runtime -o build/test_sync std/sync
 	./build/faroc emit-c --freestanding -o build/std_core_fs.c std/core
 	$(CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/std_core_fs.c -o build/std_core_fs.o
 

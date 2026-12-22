@@ -213,6 +213,15 @@ fn p_type_kind_from_name(name: str) -> TypeKind {
     if ast_str_eq(name, "Map") {
         return TypeKind.TyMap
     }
+    if ast_str_eq(name, "AtomicI64") {
+        return TypeKind.TyAtomicI64
+    }
+    if ast_str_eq(name, "MutexI64") {
+        return TypeKind.TyMutexI64
+    }
+    if ast_str_eq(name, "ChanI64") {
+        return TypeKind.TyChanI64
+    }
     if ast_str_eq(name, "Slice") {
         return TypeKind.TySlice
     }

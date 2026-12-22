@@ -1,0 +1,78 @@
+pub fn atomic_counter_new(initial: i64) -> AtomicI64 uses [Alloc] {
+    return AtomicI64.new(initial)
+}
+
+pub fn atomic_load(a: AtomicI64) -> i64 {
+    return a.load()
+}
+
+pub fn atomic_store(a: AtomicI64, val: i64) {
+    a.store(val)
+}
+
+pub fn atomic_inc(a: AtomicI64) -> i64 {
+    return a.fetch_add(1) + 1
+}
+
+pub fn atomic_dec(a: AtomicI64) -> i64 {
+    return a.fetch_add(-1) - 1
+}
+
+pub fn atomic_add(a: AtomicI64, delta: i64) -> i64 {
+    return a.fetch_add(delta) + delta
+}
+
+pub fn atomic_cas(a: AtomicI64, expected: i64, desired: i64) -> bool {
+    return a.cas(expected, desired)
+}
+
+pub fn mutex_counter_new(initial: i64) -> MutexI64 uses [Alloc] {
+    return MutexI64.new(initial)
+}
+
+pub fn mutex_get(m: MutexI64) -> i64 {
+    return m.get()
+}
+
+pub fn mutex_set(m: MutexI64, val: i64) {
+    m.set(val)
+}
+
+pub fn mutex_add(m: MutexI64, delta: i64) -> i64 {
+    return m.add(delta)
+}
+
+pub fn chan_new() -> ChanI64 uses [Alloc] {
+    return ChanI64.new()
+}
+
+pub fn chan_send(c: ChanI64, val: i64) -> bool {
+    return c.send(val)
+}
+
+pub fn chan_try_recv(c: ChanI64) -> Option<i64> {
+    return c.try_recv()
+}
+
+pub fn chan_recv(c: ChanI64) -> Option<i64> {
+    return c.recv()
+}
+
+pub fn chan_close(c: ChanI64) {
+    c.close()
+}
+
+pub fn chan_len(c: ChanI64) -> usize {
+    return c.len()
+}
+
+pub fn chan_drain_all(c: ChanI64) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    while true {
+        match c.try_recv() {
+            Some(v) => out.push(v),
+            None => return out,
+        }
+    }
+    return out
+}

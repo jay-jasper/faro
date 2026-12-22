@@ -195,6 +195,9 @@ fn cg_is_copy_type(prog: Program, ty: TypeRef) -> bool {
         TypeKind.TyStringBuilder => return false,
         TypeKind.TyVec => return false,
         TypeKind.TyMap => return false,
+        TypeKind.TyAtomicI64 => return false,
+        TypeKind.TyMutexI64 => return false,
+        TypeKind.TyChanI64 => return false,
         TypeKind.TyResult => return false,
         TypeKind.TyNamed => {
             if ast_str_eq(ty.name.as_str(), "IoErr") {
@@ -241,6 +244,9 @@ fn cg_c_type(prog: Program, ty: TypeRef) -> String {
         TypeKind.TyStringBuilder => return "FaroStringBuilder".to_string(),
         TypeKind.TyVec => return "FaroVec".to_string(),
         TypeKind.TyMap => return "FaroMap".to_string(),
+        TypeKind.TyAtomicI64 => return "FaroAtomicI64".to_string(),
+        TypeKind.TyMutexI64 => return "FaroMutexI64".to_string(),
+        TypeKind.TyChanI64 => return "FaroChanI64".to_string(),
         TypeKind.TySlice => return "FaroSlice".to_string(),
         TypeKind.TyOption => {
             let tag = cg_opt_tag_name(ty.elem_kind, ty.elem_name.as_str())
@@ -302,6 +308,12 @@ fn cg_dup_expr_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) -
         sb.push_str("faro_vec_dup(")
     } else if ty.kind == TypeKind.TyMap {
         sb.push_str("faro_map_dup(")
+    } else if ty.kind == TypeKind.TyAtomicI64 {
+        sb.push_str("faro_atomic_i64_dup(")
+    } else if ty.kind == TypeKind.TyMutexI64 {
+        sb.push_str("faro_mutex_i64_dup(")
+    } else if ty.kind == TypeKind.TyChanI64 {
+        sb.push_str("faro_chan_i64_dup(")
     } else if ty.kind == TypeKind.TyOption {
         let tag = cg_opt_tag_name(ty.elem_kind, ty.elem_name.as_str())
         sb.push_str("faro_dup_opt_")
@@ -349,6 +361,12 @@ fn cg_drop_stmt_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) 
         sb.push_str("faro_vec_drop(")
     } else if ty.kind == TypeKind.TyMap {
         sb.push_str("faro_map_drop(")
+    } else if ty.kind == TypeKind.TyAtomicI64 {
+        sb.push_str("faro_atomic_i64_drop(")
+    } else if ty.kind == TypeKind.TyMutexI64 {
+        sb.push_str("faro_mutex_i64_drop(")
+    } else if ty.kind == TypeKind.TyChanI64 {
+        sb.push_str("faro_chan_i64_drop(")
     } else if ty.kind == TypeKind.TyOption {
         let tag = cg_opt_tag_name(ty.elem_kind, ty.elem_name.as_str())
         sb.push_str("faro_drop_opt_")
@@ -405,6 +423,9 @@ fn cg_elem_ops_name(kind: TypeKind, name: str) -> String {
         TypeKind.TyStringBuilder => return "FARO_OPS_StringBuilder".to_string(),
         TypeKind.TyVec => return "FARO_OPS_Vec".to_string(),
         TypeKind.TyMap => return "FARO_OPS_Map".to_string(),
+        TypeKind.TyAtomicI64 => return "FARO_OPS_AtomicI64".to_string(),
+        TypeKind.TyMutexI64 => return "FARO_OPS_MutexI64".to_string(),
+        TypeKind.TyChanI64 => return "FARO_OPS_ChanI64".to_string(),
         TypeKind.TySlice => return "FARO_OPS_Slice".to_string(),
         TypeKind.TyOption => return "FARO_OPS_u8".to_string(),
         TypeKind.TyResult => return "FARO_OPS_u8".to_string(),
@@ -885,6 +906,15 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                         elem_kind: TypeKind.TyString,
                     )
                 }
+                if ast_str_eq(rname, "AtomicI64") && ast_str_eq(mname, "new") {
+                    return type_ref_simple(TypeKind.TyAtomicI64, "AtomicI64")
+                }
+                if ast_str_eq(rname, "MutexI64") && ast_str_eq(mname, "new") {
+                    return type_ref_simple(TypeKind.TyMutexI64, "MutexI64")
+                }
+                if ast_str_eq(rname, "ChanI64") && ast_str_eq(mname, "new") {
+                    return type_ref_simple(TypeKind.TyChanI64, "ChanI64")
+                }
                 if ast_str_eq(rname, "Env") {
                     if ast_str_eq(mname, "args") {
                         return TypeRef(
@@ -1094,6 +1124,38 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     elem_name: rty.elem_name,
                     elem_kind: rty.elem_kind,
                 )
+            }
+            return type_ref_unit()
+        }
+        if rty.kind == TypeKind.TyAtomicI64 {
+            if ast_str_eq(mname, "load") || ast_str_eq(mname, "fetch_add") {
+                return type_ref_simple(TypeKind.TyI64, "i64")
+            }
+            if ast_str_eq(mname, "cas") {
+                return type_ref_simple(TypeKind.TyBool, "bool")
+            }
+            return type_ref_unit()
+        }
+        if rty.kind == TypeKind.TyMutexI64 {
+            if ast_str_eq(mname, "get") || ast_str_eq(mname, "add") {
+                return type_ref_simple(TypeKind.TyI64, "i64")
+            }
+            return type_ref_unit()
+        }
+        if rty.kind == TypeKind.TyChanI64 {
+            if ast_str_eq(mname, "send") {
+                return type_ref_simple(TypeKind.TyBool, "bool")
+            }
+            if ast_str_eq(mname, "try_recv") || ast_str_eq(mname, "recv") {
+                return TypeRef(
+                    kind: TypeKind.TyOption,
+                    name: "Option".to_string(),
+                    elem_name: "i64".to_string(),
+                    elem_kind: TypeKind.TyI64,
+                )
+            }
+            if ast_str_eq(mname, "len") {
+                return type_ref_simple(TypeKind.TyUsize, "usize")
             }
             return type_ref_unit()
         }
@@ -2461,6 +2523,38 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             out.push_str(");\n")
             return ExprRes(c_expr: tmp, ty: map_ty)
         }
+        if ast_str_eq(rname, "AtomicI64") && ast_str_eq(mname, "new") && e.arg_len == 1 {
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroAtomicI64 ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_atomic_i64_new((int64_t)(")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str("));\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyAtomicI64, "AtomicI64"))
+        }
+        if ast_str_eq(rname, "MutexI64") && ast_str_eq(mname, "new") && e.arg_len == 1 {
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroMutexI64 ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_mutex_i64_new((int64_t)(")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str("));\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyMutexI64, "MutexI64"))
+        }
+        if ast_str_eq(rname, "ChanI64") && ast_str_eq(mname, "new") && e.arg_len == 0 {
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroChanI64 ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_chan_i64_new();\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyChanI64, "ChanI64"))
+        }
         if ast_str_eq(rname, "Env") {
             if ast_str_eq(mname, "args") {
                 let tmp = cg_next_tmp(inout cg)
@@ -3572,6 +3666,215 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         }
     }
 
+    if rk == TypeKind.TyAtomicI64 {
+        if ast_str_eq(mname, "load") && e.arg_len == 0 {
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("int64_t ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_sh_atomic_i64_load(")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyI64, "i64"))
+        }
+        if ast_str_eq(mname, "store") && e.arg_len == 1 {
+            let atmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroAtomicI64 ")
+            out.push_str(atmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            cg_push_indent(inout out, indent)
+            out.push_str("faro_sh_atomic_i64_store(")
+            out.push_str(atmp.as_str())
+            out.push_str(", (int64_t)(")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str("));\n")
+            return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+        }
+        if ast_str_eq(mname, "fetch_add") && e.arg_len == 1 {
+            let atmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroAtomicI64 ")
+            out.push_str(atmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("int64_t ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_sh_atomic_i64_fetch_add(")
+            out.push_str(atmp.as_str())
+            out.push_str(", (int64_t)(")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str("));\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyI64, "i64"))
+        }
+        if ast_str_eq(mname, "cas") && e.arg_len == 2 {
+            let atmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroAtomicI64 ")
+            out.push_str(atmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            let r1 = cg_gen_expr(prog, inout cg, a1, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("bool ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_sh_atomic_i64_cas(")
+            out.push_str(atmp.as_str())
+            out.push_str(", (int64_t)(")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str("), (int64_t)(")
+            out.push_str(r1.c_expr.as_str())
+            out.push_str("));\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
+        }
+    }
+
+    if rk == TypeKind.TyMutexI64 {
+        if ast_str_eq(mname, "get") && e.arg_len == 0 {
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("int64_t ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_sh_mutex_i64_get(")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyI64, "i64"))
+        }
+        if ast_str_eq(mname, "set") && e.arg_len == 1 {
+            let mtmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroMutexI64 ")
+            out.push_str(mtmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            cg_push_indent(inout out, indent)
+            out.push_str("faro_sh_mutex_i64_set(")
+            out.push_str(mtmp.as_str())
+            out.push_str(", (int64_t)(")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str("));\n")
+            return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+        }
+        if ast_str_eq(mname, "add") && e.arg_len == 1 {
+            let mtmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroMutexI64 ")
+            out.push_str(mtmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("int64_t ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_sh_mutex_i64_add(")
+            out.push_str(mtmp.as_str())
+            out.push_str(", (int64_t)(")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str("));\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyI64, "i64"))
+        }
+    }
+
+    if rk == TypeKind.TyChanI64 {
+        if ast_str_eq(mname, "send") && e.arg_len == 1 {
+            let ctmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroChanI64 ")
+            out.push_str(ctmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("bool ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_sh_chan_i64_send(")
+            out.push_str(ctmp.as_str())
+            out.push_str(", (int64_t)(")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str("));\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
+        }
+        if (ast_str_eq(mname, "try_recv") || ast_str_eq(mname, "recv")) && e.arg_len == 0 {
+            let ctmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroChanI64 ")
+            out.push_str(ctmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let opt_ty = TypeRef(
+                kind: TypeKind.TyOption,
+                name: "Option".to_string(),
+                elem_name: "i64".to_string(),
+                elem_kind: TypeKind.TyI64,
+            )
+            let oc = cg_c_type(prog, opt_ty)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(oc.as_str())
+            out.push_str(" ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = {0};\n")
+            cg_push_indent(inout out, indent)
+            if ast_str_eq(mname, "try_recv") {
+                out.push_str("if (faro_chan_i64_try_recv(")
+            } else {
+                out.push_str("if (faro_chan_i64_recv(")
+            }
+            out.push_str(ctmp.as_str())
+            out.push_str(", &")
+            out.push_str(tmp.as_str())
+            out.push_str(".val)) { ")
+            out.push_str(tmp.as_str())
+            out.push_str(".is_some = true; }\n")
+            cg_push_indent(inout out, indent)
+            out.push_str("faro_chan_i64_drop(")
+            out.push_str(ctmp.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: tmp, ty: opt_ty)
+        }
+        if ast_str_eq(mname, "close") && e.arg_len == 0 {
+            cg_push_indent(inout out, indent)
+            out.push_str("faro_sh_chan_i64_close(")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+        }
+        if ast_str_eq(mname, "len") && e.arg_len == 0 {
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("size_t ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_sh_chan_i64_len(")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyUsize, "usize"))
+        }
+    }
+
     if rk == TypeKind.TyStr || rk == TypeKind.TyString {
         if ast_str_eq(mname, "as_str") {
             return ExprRes(c_expr: recv.c_expr, ty: type_ref_simple(TypeKind.TyStr, "str"))
@@ -4396,7 +4699,16 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_String = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n")
     sb.push_str("FARO_MAYBE_UNUSED static void faro_map_elem_dup(void *dst, const void *src) {\n    FaroMap tmp;\n    memcpy(&tmp, src, sizeof(FaroMap));\n    tmp = faro_map_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroMap));\n}\n")
     sb.push_str("FARO_MAYBE_UNUSED static void faro_map_elem_drop(void *elem) {\n    FaroMap tmp;\n    memcpy(&tmp, elem, sizeof(FaroMap));\n    faro_map_drop(tmp);\n}\n")
-    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_Map = { sizeof(FaroMap), faro_map_elem_dup, faro_map_elem_drop, NULL, NULL, NULL };\n\n")
+    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_Map = { sizeof(FaroMap), faro_map_elem_dup, faro_map_elem_drop, NULL, NULL, NULL };\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_atomic_i64_elem_dup(void *dst, const void *src) {\n    FaroAtomicI64 tmp;\n    memcpy(&tmp, src, sizeof(FaroAtomicI64));\n    tmp = faro_atomic_i64_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroAtomicI64));\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_atomic_i64_elem_drop(void *elem) {\n    FaroAtomicI64 tmp;\n    memcpy(&tmp, elem, sizeof(FaroAtomicI64));\n    faro_atomic_i64_drop(tmp);\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_AtomicI64 = { sizeof(FaroAtomicI64), faro_atomic_i64_elem_dup, faro_atomic_i64_elem_drop, NULL, NULL, NULL };\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_mutex_i64_elem_dup(void *dst, const void *src) {\n    FaroMutexI64 tmp;\n    memcpy(&tmp, src, sizeof(FaroMutexI64));\n    tmp = faro_mutex_i64_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroMutexI64));\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_mutex_i64_elem_drop(void *elem) {\n    FaroMutexI64 tmp;\n    memcpy(&tmp, elem, sizeof(FaroMutexI64));\n    faro_mutex_i64_drop(tmp);\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_MutexI64 = { sizeof(FaroMutexI64), faro_mutex_i64_elem_dup, faro_mutex_i64_elem_drop, NULL, NULL, NULL };\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_chan_i64_elem_dup(void *dst, const void *src) {\n    FaroChanI64 tmp;\n    memcpy(&tmp, src, sizeof(FaroChanI64));\n    tmp = faro_chan_i64_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroChanI64));\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_chan_i64_elem_drop(void *elem) {\n    FaroChanI64 tmp;\n    memcpy(&tmp, elem, sizeof(FaroChanI64));\n    faro_chan_i64_drop(tmp);\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_ChanI64 = { sizeof(FaroChanI64), faro_chan_i64_elem_dup, faro_chan_i64_elem_drop, NULL, NULL, NULL };\n\n")
 
     sb.push_str("typedef int32_t Faro_IoErr;\n")
     sb.push_str("#define Faro_IoErr_NotFound 0\n")
@@ -4529,7 +4841,17 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
     sb.push_str("FARO_MAYBE_UNUSED static inline FaroSlice faro_sh_vec_as_slice(FaroVec v) { FaroSlice s = faro_vec_as_slice(v); faro_vec_drop(v); return s; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline FaroVec faro_sh_vec_copy(FaroVec v) { FaroVec c = faro_vec_copy(v); faro_vec_drop(v); return c; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline size_t faro_sh_sb_len(FaroStringBuilder sb) { size_t n = faro_sb_len(sb); faro_sb_drop(sb); return n; }\n")
-    sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_sb_is_empty(FaroStringBuilder sb) { bool r = faro_sb_is_empty(sb); faro_sb_drop(sb); return r; }\n\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_sb_is_empty(FaroStringBuilder sb) { bool r = faro_sb_is_empty(sb); faro_sb_drop(sb); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline int64_t faro_sh_atomic_i64_load(FaroAtomicI64 a) { int64_t r = faro_atomic_i64_load(a); faro_atomic_i64_drop(a); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline void faro_sh_atomic_i64_store(FaroAtomicI64 a, int64_t v) { faro_atomic_i64_store(a, v); faro_atomic_i64_drop(a); }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline int64_t faro_sh_atomic_i64_fetch_add(FaroAtomicI64 a, int64_t d) { int64_t r = faro_atomic_i64_fetch_add(a, d); faro_atomic_i64_drop(a); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_atomic_i64_cas(FaroAtomicI64 a, int64_t e, int64_t d) { bool r = faro_atomic_i64_cas(a, e, d); faro_atomic_i64_drop(a); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline int64_t faro_sh_mutex_i64_get(FaroMutexI64 m) { int64_t r = faro_mutex_i64_get(m); faro_mutex_i64_drop(m); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline void faro_sh_mutex_i64_set(FaroMutexI64 m, int64_t v) { faro_mutex_i64_set(m, v); faro_mutex_i64_drop(m); }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline int64_t faro_sh_mutex_i64_add(FaroMutexI64 m, int64_t d) { int64_t r = faro_mutex_i64_add(m, d); faro_mutex_i64_drop(m); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_chan_i64_send(FaroChanI64 c, int64_t v) { bool r = faro_chan_i64_send(c, v); faro_chan_i64_drop(c); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline void faro_sh_chan_i64_close(FaroChanI64 c) { faro_chan_i64_close(c); faro_chan_i64_drop(c); }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline size_t faro_sh_chan_i64_len(FaroChanI64 c) { size_t n = faro_chan_i64_len(c); faro_chan_i64_drop(c); return n; }\n\n")
 }
 
 fn cg_named_type_emitted(prog: Program, ty: TypeRef, struct_emitted: Vec<bool>, enum_emitted: Vec<bool>) -> bool {
@@ -4740,6 +5062,7 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
     }
     let mut has_pop = false
     let mut has_get = false
+    let mut has_chan_recv = false
     oi = 0
     while oi < prog.exprs.len() {
         let ex = prog.exprs[oi]
@@ -4750,9 +5073,19 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
                 has_pop = true
             } else if ast_str_eq(ex.name.as_str(), "get") {
                 has_get = true
+            } else if ast_str_eq(ex.name.as_str(), "recv") || ast_str_eq(ex.name.as_str(), "try_recv") {
+                has_chan_recv = true
             }
         }
         oi = oi + 1
+    }
+    if has_chan_recv {
+        cg_collect_opt_add(inout opt_inners, TypeRef(
+            kind: TypeKind.TyOption,
+            name: "Option".to_string(),
+            elem_name: "i64".to_string(),
+            elem_kind: TypeKind.TyI64,
+        ))
     }
     if has_pop || has_get {
         oi = 0
@@ -5380,6 +5713,16 @@ fn cg_emit_c11_impl(prog: Program, check_leaks: bool, test_mode: bool, freestand
     sb.push_str("    (void)faro_sh_vec_copy;\n")
     sb.push_str("    (void)faro_sh_sb_len;\n")
     sb.push_str("    (void)faro_sh_sb_is_empty;\n")
+    sb.push_str("    (void)faro_sh_atomic_i64_load;\n")
+    sb.push_str("    (void)faro_sh_atomic_i64_store;\n")
+    sb.push_str("    (void)faro_sh_atomic_i64_fetch_add;\n")
+    sb.push_str("    (void)faro_sh_atomic_i64_cas;\n")
+    sb.push_str("    (void)faro_sh_mutex_i64_get;\n")
+    sb.push_str("    (void)faro_sh_mutex_i64_set;\n")
+    sb.push_str("    (void)faro_sh_mutex_i64_add;\n")
+    sb.push_str("    (void)faro_sh_chan_i64_send;\n")
+    sb.push_str("    (void)faro_sh_chan_i64_close;\n")
+    sb.push_str("    (void)faro_sh_chan_i64_len;\n")
     sb.push_str("    (void)FARO_OPS_i64;\n")
     sb.push_str("    (void)FARO_OPS_i32;\n")
     sb.push_str("    (void)FARO_OPS_u64;\n")
@@ -5393,6 +5736,9 @@ fn cg_emit_c11_impl(prog: Program, check_leaks: bool, test_mode: bool, freestand
     sb.push_str("    (void)FARO_OPS_str;\n")
     sb.push_str("    (void)FARO_OPS_String;\n")
     sb.push_str("    (void)FARO_OPS_Map;\n")
+    sb.push_str("    (void)FARO_OPS_AtomicI64;\n")
+    sb.push_str("    (void)FARO_OPS_MutexI64;\n")
+    sb.push_str("    (void)FARO_OPS_ChanI64;\n")
     i = 0
     while i < prog.enums.len() {
         sb.push_str("    (void)FARO_OPS_")

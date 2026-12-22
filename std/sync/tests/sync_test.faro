@@ -1,0 +1,125 @@
+@test
+fn test_atomic_i64_ops() {
+    let a = AtomicI64.new(10)
+    assert(a.load() == 10)
+    a.store(25)
+    assert(a.load() == 25)
+
+    let prev1 = a.fetch_add(5)
+    assert(prev1 == 25)
+    assert(a.load() == 30)
+
+    let prev2 = a.fetch_add(-3)
+    assert(prev2 == 30)
+    assert(a.load() == 27)
+
+    assert(!a.cas(26, 99))
+    assert(a.load() == 27)
+    assert(a.cas(27, 99))
+    assert(a.load() == 99)
+
+    let c = atomic_counter_new(0)
+    assert(atomic_inc(c) == 1)
+    assert(atomic_inc(c) == 2)
+    assert(atomic_add(c, 8) == 10)
+    assert(atomic_dec(c) == 9)
+    assert(!atomic_cas(c, 8, 50))
+    assert(atomic_cas(c, 9, 50))
+    atomic_store(c, atomic_load(c) + 1)
+    assert(c.load() == 51)
+
+    let mut vec: Vec<AtomicI64> = Vec.new()
+    vec.push(a)
+    vec.push(c)
+    assert(vec[0].load() == 99)
+    assert(vec[1].load() == 51)
+}
+
+@test
+fn test_mutex_i64_ops() {
+    let m = MutexI64.new(100)
+    assert(m.get() == 100)
+    m.set(42)
+    assert(m.get() == 42)
+    assert(m.add(8) == 50)
+    assert(m.add(-15) == 35)
+    assert(m.get() == 35)
+
+    let m2 = mutex_counter_new(-10)
+    assert(mutex_get(m2) == -10)
+    assert(mutex_add(m2, 25) == 15)
+    mutex_set(m2, 77)
+    assert(mutex_get(m2) == 77)
+
+    let mut vec: Vec<MutexI64> = Vec.new()
+    vec.push(m)
+    vec.push(m2)
+    assert(vec[0].get() == 35)
+    assert(vec[1].get() == 77)
+}
+
+@test
+fn test_chan_i64_fifo_growth_and_close() {
+    let ch = ChanI64.new()
+    assert(ch.len() == 0)
+    assert(ch.try_recv().is_none())
+
+    let mut i: i64 = 0
+    while i < 64 {
+        assert(ch.send(i))
+        i = i + 1
+    }
+    assert(ch.len() == 64)
+
+    i = 0
+    while i < 10 {
+        match ch.try_recv() {
+            Some(v) => assert(v == i),
+            None => assert(false),
+        }
+        i = i + 1
+    }
+    assert(ch.len() == 54)
+
+    // Send more items while head != 0 to exercise wrap-around + growth
+    i = 64
+    while i < 96 {
+        assert(ch.send(i))
+        i = i + 1
+    }
+    assert(ch.len() == 86)
+
+    ch.close()
+    assert(!ch.send(999))
+
+    i = 10
+    while i < 96 {
+        match ch.recv() {
+            Some(v) => assert(v == i),
+            None => assert(false),
+        }
+        i = i + 1
+    }
+    assert(ch.len() == 0)
+    assert(ch.recv().is_none())
+    assert(ch.try_recv().is_none())
+
+    let ch2 = chan_new()
+    assert(chan_send(ch2, 101))
+    assert(chan_send(ch2, 202))
+    assert(chan_send(ch2, 303))
+    assert(chan_len(ch2) == 3)
+    chan_close(ch2)
+    assert(!chan_send(ch2, 404))
+    let drained = chan_drain_all(ch2)
+    assert(drained.len() == 3)
+    assert(drained[0] == 101)
+    assert(drained[1] == 202)
+    assert(drained[2] == 303)
+    assert(chan_recv(ch2).is_none())
+
+    let mut vec: Vec<ChanI64> = Vec.new()
+    vec.push(ch)
+    vec.push(ch2)
+    assert(vec.len() == 2)
+}

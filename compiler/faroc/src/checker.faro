@@ -25,6 +25,9 @@ fn chk_is_builtin_type_name(name: str) -> bool {
         ast_str_eq(name, "StringBuilder") ||
         ast_str_eq(name, "Vec") ||
         ast_str_eq(name, "Map") ||
+        ast_str_eq(name, "AtomicI64") ||
+        ast_str_eq(name, "MutexI64") ||
+        ast_str_eq(name, "ChanI64") ||
         ast_str_eq(name, "Slice") ||
         ast_str_eq(name, "Option") ||
         ast_str_eq(name, "Result") ||
