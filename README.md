@@ -11,29 +11,36 @@
 
 ---
 
-## Quick Start (Pure C11, Zero Rust Required)
+## Quick Start (`faroc 0.3.0`, Pure C11, Zero Rust Required)
 
 ```bash
-# Bootstrap build/faroc, verify 3-stage fixed point, and run all std/ + compiler/ tests
+# Bootstrap build/faroc, verify 3-stage fixed point, and run all std/, compiler/, C ABI, and LSP tests
 make check-all
 
 # Individual targets
 make bootstrap          # cc -std=c11 bootstrap/faroc.c runtime/faro_rt.c -> build/faroc
 make verify-fixed-point # diff -u bootstrap/faroc.c build/faroc_next.c (byte-for-byte identical)
-make test-std           # runs all 11 std/* packages (40 @tests, 0 leaks) + freestanding std/core
-make test-compiler      # runs compiler/faroc unit tests (15 @tests, 0 leaks)
+make test-std           # runs all 14 std/* packages (54 @tests, 0 leaks) + freestanding std/core
+make test-compiler      # runs compiler/faroc unit tests (19 @tests, 0 leaks)
+make test-c-abi         # builds --emit=lib static library + C11 host embed test
+make test-lsp           # runs pure-Faro faroc lsp JSON-RPC stdio smoke test (0 leaks)
+make install            # installs faroc, runtime/, and std/ into $(PREFIX) (/usr/local)
+make dist               # creates build/faro-0.3.0-dist.tar.gz release bundle
 make clean              # removes build/
 ```
 
-### Using `build/faroc`
+### Using `faroc`
 
 ```bash
 ./build/faroc --version
+./build/faroc init [--lib] <dir>
+./build/faroc fmt [--check] <files...>
 ./build/faroc check <files...>
 ./build/faroc audit <files...>
 ./build/faroc emit-c [--check-leaks | --freestanding] -o <out.c> <files...>
-./build/faroc build [--check-leaks] --rt runtime -o <out_bin> <files...>
+./build/faroc build [--emit=bin|lib] [--check-leaks] [--rt runtime] [--header <out.h>] [--prefix <name>] -o <out> <files...>
 ./build/faroc test --rt runtime [-o <out_bin>] <files...>
+./build/faroc lsp
 ```
 
 ---
@@ -44,11 +51,11 @@ make clean              # removes build/
 | --- | --- |
 | `bootstrap/` | Frozen pure-ISO-C11 self-hosted seed (`bootstrap/faroc.c`) & bootstrap guide ([bootstrap/README.md](bootstrap/README.md)) |
 | `runtime/` | Zero-dependency ISO C11 hosted Perceus/FBIP runtime (`faro_rt.{h,c}`) & zero-libc freestanding header (`faro_rt_freestanding.h`) |
-| `compiler/` | 100%-Faro self-hosted compiler & tools (`faroc`, `faro_diag`, `faro_syntax`, `faro_check`, `faro_pkg`, `faro_audit`, `faro_fmt`) |
-| `std/` | Modular 100%-Faro standard library packages (`std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, `std/testing`, `std/crypto`, `std/time`, `std/log`, `std/fs`, `std/net`; see [std/README.md](std/README.md)) |
+| `compiler/` | 100%-Faro self-hosted compiler & tools (`faroc` with `init`/`fmt`/`check`/`audit`/`emit-c`/`build`/`test`/`lsp`, plus `faro_diag`, `faro_syntax`, `faro_check`, `faro_pkg`, `faro_audit`, `faro_fmt`) |
+| `std/` | Modular 100%-Faro standard library across 14 packages (`std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, `std/testing`, `std/crypto`, `std/time`, `std/log`, `std/fs`, `std/net`, `std/sync`, `std/http`, `std/csv`; see [std/README.md](std/README.md)) |
 | `spec/` | Language specification, LL(1) EBNF grammar (`spec/grammar/faro.ebnf`), AI primer, prelude, and valid/invalid examples |
-| `examples/` | Bare-metal QEMU ARM64 PL011 UART kernel template (`examples/baremetal_qemu_arm64/`) |
-| `editors/` | VS Code extension (`editors/vscode-faro/`) with Faro TextMate grammar and LSP client |
+| `examples/` | Bare-metal QEMU ARM64 PL011 UART kernel (`examples/baremetal_qemu_arm64/`) & `--emit=lib` C ABI embedding host (`examples/c_abi_embed/`) |
+| `editors/` | VS Code extension (`editors/vscode-faro/`) with Faro TextMate grammar and `faroc lsp` stdio client |
 | `bench/` & `tools/` | Phase 0a/0b benchmark suites, Human Audit study kit, LL(1) checker, and baseline report generator (`tools/bench_report.py`) |
 
 ---
@@ -59,8 +66,8 @@ make clean              # removes build/
 # Strict pedantic C11 runtime check
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
-# Full zero-Rust bootstrap, 3-stage fixed point, all 11 std/* packages, freestanding std/core, and compiler tests
-make check-all && make clean
+# Full zero-Rust bootstrap, 3-stage fixed point, all 14 std/* packages, freestanding std/core, compiler, C ABI, and LSP tests
+make check-all && make dist && make clean
 
 # Grammar LL(1), primer budget, and Python tool tests
 python3 -B tools/ll1_check.py spec/grammar/faro.ebnf

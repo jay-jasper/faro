@@ -1,7 +1,7 @@
 {
   "name": "vscode-faro",
   "displayName": "Faro Language Support",
-  "description": "Syntax highlighting and Language Server Protocol (faro lsp) support for the Faro programming language.",
+  "description": "Syntax highlighting and Language Server Protocol (faroc lsp) support for the Faro programming language.",
   "version": "0.1.0",
   "publisher": "faro-lang",
   "license": "MIT",
@@ -42,8 +42,8 @@
       "properties": {
         "faro.serverPath": {
           "type": "string",
-          "default": "faro",
-          "description": "Path to the `faro` CLI executable used to start `faro lsp`."
+          "default": "faroc",
+          "description": "Path to the `faroc` CLI executable used to start `faroc lsp`."
         }
       }
     }

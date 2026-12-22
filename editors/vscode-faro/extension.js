@@ -4,7 +4,7 @@ const vscode = require("vscode");
 const { spawn } = require("child_process");
 
 /**
- * Zero-dependency VS Code client for `faro lsp` over stdio (`Content-Length` framing).
+ * Zero-dependency VS Code client for `faroc lsp` over stdio (`Content-Length` framing).
  *
  * If you prefer `vscode-languageclient`, you can replace `FaroLspClient` with:
  *   const { LanguageClient } = require("vscode-languageclient/node");
@@ -29,9 +29,9 @@ class FaroLspClient {
     this.proc.stdout.on("data", (chunk) => this.onData(chunk));
     this.proc.stderr.on("data", (chunk) => this.output.append(chunk.toString("utf8")));
     this.proc.on("exit", (code) => {
-      this.output.appendLine(`faro lsp exited with code ${code}`);
+      this.output.appendLine(`faroc lsp exited with code ${code}`);
       for (const { reject } of this.pending.values()) {
-        reject(new Error("faro lsp process exited"));
+        reject(new Error("faroc lsp process exited"));
       }
       this.pending.clear();
       this.ready = false;
@@ -63,7 +63,7 @@ class FaroLspClient {
 
   request(method, params) {
     if (!this.proc || !this.proc.stdin.writable) {
-      return Promise.reject(new Error("faro lsp is not running"));
+      return Promise.reject(new Error("faroc lsp is not running"));
     }
     const id = this.nextId++;
     const payload = { jsonrpc: "2.0", id, method, params };
@@ -158,7 +158,7 @@ async function activate(context) {
   const output = vscode.window.createOutputChannel("Faro LSP");
   const diagnostics = vscode.languages.createDiagnosticCollection("faro");
   const config = vscode.workspace.getConfiguration("faro");
-  const serverPath = config.get("serverPath") || "faro";
+  const serverPath = config.get("serverPath") || "faroc";
 
   client = new FaroLspClient(serverPath, diagnostics, output);
   context.subscriptions.push(output, diagnostics);

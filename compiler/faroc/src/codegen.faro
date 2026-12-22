@@ -958,6 +958,14 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     }
                 }
                 if ast_str_eq(rname, "Io") {
+                    if ast_str_eq(mname, "read_line") || ast_str_eq(mname, "read_exact") {
+                        return TypeRef(
+                            kind: TypeKind.TyOption,
+                            name: "Option".to_string(),
+                            elem_name: "String".to_string(),
+                            elem_kind: TypeKind.TyString,
+                        )
+                    }
                     return type_ref_unit()
                 }
                 if ast_str_eq(rname, "Process") && ast_str_eq(mname, "exec") {
@@ -2694,6 +2702,63 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(r0.c_expr.as_str())
                 out.push_str(");\n")
                 return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+            }
+            if ast_str_eq(mname, "read_line") && e.arg_len == 0 {
+                let opt_ty = TypeRef(
+                    kind: TypeKind.TyOption,
+                    name: "Option".to_string(),
+                    elem_name: "String".to_string(),
+                    elem_kind: TypeKind.TyString,
+                )
+                let oc = cg_c_type(prog, opt_ty)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str(oc.as_str())
+                out.push_str(" ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = {0};\n")
+                cg_push_indent(inout out, indent)
+                out.push_str("if (faro_io_read_line(&")
+                out.push_str(tmp.as_str())
+                out.push_str(".val)) { ")
+                out.push_str(tmp.as_str())
+                out.push_str(".is_some = true; }\n")
+                return ExprRes(c_expr: tmp, ty: opt_ty)
+            }
+            if ast_str_eq(mname, "read_exact") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+                let ntmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("int64_t ")
+                out.push_str(ntmp.as_str())
+                out.push_str(" = (int64_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str(");\n")
+                let opt_ty = TypeRef(
+                    kind: TypeKind.TyOption,
+                    name: "Option".to_string(),
+                    elem_name: "String".to_string(),
+                    elem_kind: TypeKind.TyString,
+                )
+                let oc = cg_c_type(prog, opt_ty)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str(oc.as_str())
+                out.push_str(" ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = {0};\n")
+                cg_push_indent(inout out, indent)
+                out.push_str("if (")
+                out.push_str(ntmp.as_str())
+                out.push_str(" >= 0 && faro_io_read_exact((size_t)")
+                out.push_str(ntmp.as_str())
+                out.push_str(", &")
+                out.push_str(tmp.as_str())
+                out.push_str(".val)) { ")
+                out.push_str(tmp.as_str())
+                out.push_str(".is_some = true; }\n")
+                return ExprRes(c_expr: tmp, ty: opt_ty)
             }
             if ast_str_eq(mname, "exit") && e.arg_len == 1 {
                 let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
@@ -5063,6 +5128,7 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
     let mut has_pop = false
     let mut has_get = false
     let mut has_chan_recv = false
+    let mut has_io_read = false
     oi = 0
     while oi < prog.exprs.len() {
         let ex = prog.exprs[oi]
@@ -5075,9 +5141,19 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
                 has_get = true
             } else if ast_str_eq(ex.name.as_str(), "recv") || ast_str_eq(ex.name.as_str(), "try_recv") {
                 has_chan_recv = true
+            } else if ast_str_eq(ex.name.as_str(), "read_line") || ast_str_eq(ex.name.as_str(), "read_exact") {
+                has_io_read = true
             }
         }
         oi = oi + 1
+    }
+    if has_io_read {
+        cg_collect_opt_add(inout opt_inners, TypeRef(
+            kind: TypeKind.TyOption,
+            name: "Option".to_string(),
+            elem_name: "String".to_string(),
+            elem_kind: TypeKind.TyString,
+        ))
     }
     if has_chan_recv {
         cg_collect_opt_add(inout opt_inners, TypeRef(

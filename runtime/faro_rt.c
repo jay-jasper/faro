@@ -3399,6 +3399,89 @@ void faro_io_eprint(FaroStr s) {
     (void)fflush(stderr);
 }
 
+bool faro_io_read_line(FaroStr *out) {
+    size_t cap = 256u;
+    size_t len = 0u;
+    char *buf = (char *)faro_rt_malloc(cap);
+    int ch;
+    for (;;) {
+        ch = fgetc(stdin);
+        if (ch == EOF && ferror(stdin) && errno == EINTR) {
+            clearerr(stdin);
+            continue;
+        }
+        break;
+    }
+    if (ch == EOF) {
+        faro_rt_free(buf);
+        if (out != NULL) {
+            *out = faro_str_static("", 0u);
+        }
+        return false;
+    }
+    while (ch != EOF) {
+        if (ch == '\n') {
+            break;
+        }
+        if (len >= cap) {
+            if (cap > SIZE_MAX / 2u) {
+                faro_rt_free(buf);
+                faro_trap("overflow", "stdin line length overflow", __FILE__, (uint32_t)__LINE__);
+            }
+            cap *= 2u;
+            buf = (char *)faro_rt_realloc(buf, cap);
+        }
+        buf[len++] = (char)(unsigned char)ch;
+        for (;;) {
+            ch = fgetc(stdin);
+            if (ch == EOF && ferror(stdin) && errno == EINTR) {
+                clearerr(stdin);
+                continue;
+            }
+            break;
+        }
+    }
+    if (len > 0u && buf[len - 1u] == '\r') {
+        len -= 1u;
+    }
+    if (out != NULL) {
+        *out = faro_str_from_bytes(buf, len);
+    }
+    faro_rt_free(buf);
+    return true;
+}
+
+bool faro_io_read_exact(size_t n, FaroStr *out) {
+    if (n == 0u) {
+        if (out != NULL) {
+            *out = faro_str_from_bytes("", 0u);
+        }
+        return true;
+    }
+    char *buf = (char *)faro_rt_malloc(n);
+    size_t total = 0u;
+    while (total < n) {
+        size_t got = fread(buf + total, 1u, n - total, stdin);
+        if (got == 0u) {
+            if (ferror(stdin) && errno == EINTR) {
+                clearerr(stdin);
+                continue;
+            }
+            faro_rt_free(buf);
+            if (out != NULL) {
+                *out = faro_str_static("", 0u);
+            }
+            return false;
+        }
+        total += got;
+    }
+    if (out != NULL) {
+        *out = faro_str_from_bytes(buf, n);
+    }
+    faro_rt_free(buf);
+    return true;
+}
+
 _Noreturn void faro_io_exit(int32_t code) {
     exit((int)code);
 }

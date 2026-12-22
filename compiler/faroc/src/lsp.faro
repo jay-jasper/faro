@@ -1,0 +1,384 @@
+fn lsp_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn lsp_push_json_str(inout sb: StringBuilder, s: str) {
+    sb.push_byte(0x22)
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            sb.push_str("\\\"")
+        } else if b == 0x5C {
+            sb.push_str("\\\\")
+        } else if b == 0x0A {
+            sb.push_str("\\n")
+        } else if b == 0x0D {
+            sb.push_str("\\r")
+        } else if b == 0x09 {
+            sb.push_str("\\t")
+        } else if b < 0x20 {
+            sb.push_str("\\u00")
+            sb.push_byte(lsp_hex_nibble(b / 16))
+            sb.push_byte(lsp_hex_nibble(b % 16))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_byte(0x22)
+}
+
+fn lsp_send(body: str) uses [Alloc, Io] {
+    let len_i = i64.from_usize(body.len())
+    let mut sb = StringBuilder.new()
+    sb.push_str("Content-Length: ")
+    sb.push_str(len_i.to_string().as_str())
+    sb.push_str("\r\n\r\n")
+    sb.push_str(body)
+    let msg = sb.finish()
+    Io.print(msg.as_str())
+}
+
+fn lsp_starts_with_ci(s: str, prefix_lower: str) -> bool {
+    if s.len() < prefix_lower.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < prefix_lower.len() {
+        let mut b = s.byte_at(i)
+        if b >= 0x41 && b <= 0x5A {
+            b = b + 0x20
+        }
+        if b != prefix_lower.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn lsp_parse_content_length(line: str) -> i64 {
+    if !lsp_starts_with_ci(line, "content-length:") {
+        return -1
+    }
+    let rest = line.slice(15, line.len()).trim()
+    if rest.len() == 0 {
+        return -1
+    }
+    let mut acc: i64 = 0
+    let mut i: usize = 0
+    while i < rest.len() {
+        let b = rest.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            return -1
+        }
+        acc = acc * 10 + i64.from_u8(b - 0x30)
+        i = i + 1
+    }
+    return acc
+}
+
+fn lsp_skip_ws(s: str, start: usize) -> usize {
+    let n = s.len()
+    let mut i = start
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+fn lsp_hex_val(b: u8) -> i64 {
+    if b >= 0x30 && b <= 0x39 {
+        return i64.from_u8(b - 0x30)
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return i64.from_u8(b - 0x61) + 10
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return i64.from_u8(b - 0x41) + 10
+    }
+    return -1
+}
+
+fn lsp_scan_json_str(s: str, start: usize, inout next_pos: usize) -> String uses [Alloc] {
+    let n = s.len()
+    if start >= n || s.byte_at(start) != 0x22 {
+        next_pos = start
+        return "".to_string()
+    }
+    let mut sb = StringBuilder.new()
+    let mut i = start + 1
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            next_pos = i + 1
+            return sb.finish()
+        }
+        if b == 0x5C {
+            if i + 1 >= n {
+                i = n
+                break
+            }
+            let esc = s.byte_at(i + 1)
+            if esc == 0x22 {
+                sb.push_byte(0x22)
+                i = i + 2
+            } else if esc == 0x5C {
+                sb.push_byte(0x5C)
+                i = i + 2
+            } else if esc == 0x2F {
+                sb.push_byte(0x2F)
+                i = i + 2
+            } else if esc == 0x6E {
+                sb.push_byte(0x0A)
+                i = i + 2
+            } else if esc == 0x72 {
+                sb.push_byte(0x0D)
+                i = i + 2
+            } else if esc == 0x74 {
+                sb.push_byte(0x09)
+                i = i + 2
+            } else if esc == 0x62 {
+                sb.push_byte(0x08)
+                i = i + 2
+            } else if esc == 0x66 {
+                sb.push_byte(0x0C)
+                i = i + 2
+            } else if esc == 0x75 && i + 5 < n {
+                let d0 = lsp_hex_val(s.byte_at(i + 2))
+                let d1 = lsp_hex_val(s.byte_at(i + 3))
+                let d2 = lsp_hex_val(s.byte_at(i + 4))
+                let d3 = lsp_hex_val(s.byte_at(i + 5))
+                if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 {
+                    let cp = ((d0 * 16 + d1) * 16 + d2) * 16 + d3
+                    if cp < 0x80 {
+                        sb.push_byte(u8.from_i64(cp))
+                    } else if cp < 0x800 {
+                        sb.push_byte(u8.from_i64(0xC0 + (cp / 64)))
+                        sb.push_byte(u8.from_i64(0x80 + (cp % 64)))
+                    } else {
+                        sb.push_byte(u8.from_i64(0xE0 + (cp / 4096)))
+                        sb.push_byte(u8.from_i64(0x80 + ((cp / 64) % 64)))
+                        sb.push_byte(u8.from_i64(0x80 + (cp % 64)))
+                    }
+                    i = i + 6
+                } else {
+                    sb.push_byte(esc)
+                    i = i + 2
+                }
+            } else {
+                sb.push_byte(esc)
+                i = i + 2
+            }
+        } else {
+            sb.push_byte(b)
+            i = i + 1
+        }
+    }
+    next_pos = n
+    return sb.finish()
+}
+
+fn lsp_find_json_val_pos(json: str, key: str) -> i64 uses [Alloc] {
+    let n = json.len()
+    let mut pos: usize = 0
+    while pos < n {
+        if json.byte_at(pos) == 0x22 {
+            let mut after_str: usize = pos
+            let k = lsp_scan_json_str(json, pos, inout after_str)
+            let colon_pos = lsp_skip_ws(json, after_str)
+            if colon_pos < n && json.byte_at(colon_pos) == 0x3A {
+                if ast_str_eq(k.as_str(), key) {
+                    return i64.from_usize(lsp_skip_ws(json, colon_pos + 1))
+                }
+                pos = colon_pos + 1
+            } else {
+                pos = after_str
+            }
+        } else {
+            pos = pos + 1
+        }
+    }
+    return -1
+}
+
+pub fn lsp_extract_str(json: str, key: str) -> String uses [Alloc] {
+    let vpos_i = lsp_find_json_val_pos(json, key)
+    if vpos_i < 0 {
+        return "".to_string()
+    }
+    let vpos = usize.from_i64(vpos_i)
+    if vpos < json.len() && json.byte_at(vpos) == 0x22 {
+        let mut next_pos: usize = vpos
+        return lsp_scan_json_str(json, vpos, inout next_pos)
+    }
+    return "".to_string()
+}
+
+pub fn lsp_extract_id(json: str) -> String uses [Alloc] {
+    let vpos_i = lsp_find_json_val_pos(json, "id")
+    if vpos_i < 0 {
+        return "".to_string()
+    }
+    let vpos = usize.from_i64(vpos_i)
+    let n = json.len()
+    if vpos >= n {
+        return "".to_string()
+    }
+    let b = json.byte_at(vpos)
+    if b == 0x22 {
+        let mut end_pos = vpos + 1
+        while end_pos < n {
+            let cur = json.byte_at(end_pos)
+            if cur == 0x5C && end_pos + 1 < n {
+                end_pos = end_pos + 2
+            } else if cur == 0x22 {
+                end_pos = end_pos + 1
+                break
+            } else {
+                end_pos = end_pos + 1
+            }
+        }
+        return json.slice(vpos, end_pos).to_string()
+    }
+    if b == 0x2D || (b >= 0x30 && b <= 0x39) {
+        let mut end_pos = vpos + 1
+        while end_pos < n {
+            let cur = json.byte_at(end_pos)
+            if cur >= 0x30 && cur <= 0x39 {
+                end_pos = end_pos + 1
+            } else {
+                break
+            }
+        }
+        return json.slice(vpos, end_pos).to_string()
+    }
+    if vpos + 4 <= n && ast_str_eq(json.slice(vpos, vpos + 4), "null") {
+        return "null".to_string()
+    }
+    return "".to_string()
+}
+
+fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Io] {
+    let mut prog = program_new()
+    parse_into_program(text, inout prog)
+    let mut diag_msg = "".to_string()
+    if prog.error_msg.len() > 0 {
+        diag_msg = prog.error_msg
+    } else {
+        diag_msg = check_program_semantics(prog)
+    }
+
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    lsp_push_json_str(inout sb, uri)
+    sb.push_str(",\"diagnostics\":[")
+    if diag_msg.len() > 0 {
+        sb.push_str("{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"source\":\"faroc\",\"message\":")
+        lsp_push_json_str(inout sb, diag_msg.as_str())
+        sb.push_str("}")
+    }
+    sb.push_str("]}}")
+    let body = sb.finish()
+    lsp_send(body.as_str())
+}
+
+fn lsp_send_null_result(id_str: str) uses [Alloc, Io] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_str(id_str)
+    sb.push_str(",\"result\":null}")
+    let body = sb.finish()
+    lsp_send(body.as_str())
+}
+
+pub fn run_lsp_server() -> i32 uses [Alloc, Io] {
+    let mut running = true
+    while running {
+        let mut content_length: i64 = -1
+        let mut got_eof = false
+        while true {
+            match Io.read_line() {
+                Some(line) => {
+                    if line.len() == 0 {
+                        break
+                    }
+                    let cl = lsp_parse_content_length(line.as_str())
+                    if cl >= 0 {
+                        content_length = cl
+                    }
+                },
+                None => {
+                    got_eof = true
+                    break
+                },
+            }
+        }
+        if got_eof {
+            break
+        }
+        if content_length < 0 {
+            continue
+        }
+        let mut body = "".to_string()
+        let mut read_ok = false
+        match Io.read_exact(content_length) {
+            Some(payload) => {
+                body = payload
+                read_ok = true
+            },
+            None => {
+                read_ok = false
+            },
+        }
+        if !read_ok {
+            break
+        }
+
+        let method = lsp_extract_str(body.as_str(), "method")
+        let id_str = lsp_extract_id(body.as_str())
+
+        if ast_str_eq(method.as_str(), "initialize") {
+            let mut rid = "null".to_string()
+            if id_str.len() > 0 {
+                rid = id_str
+            }
+            let mut sb = StringBuilder.new()
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            sb.push_str(rid.as_str())
+            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.3.0\"}}}")
+            let resp = sb.finish()
+            lsp_send(resp.as_str())
+        } else if ast_str_eq(method.as_str(), "initialized") {
+            let _ = 0
+        } else if ast_str_eq(method.as_str(), "textDocument/didOpen") || ast_str_eq(method.as_str(), "textDocument/didChange") {
+            let uri = lsp_extract_str(body.as_str(), "uri")
+            let text = lsp_extract_str(body.as_str(), "text")
+            if uri.len() > 0 {
+                lsp_publish_diagnostics(uri.as_str(), text.as_str())
+            }
+        } else if ast_str_eq(method.as_str(), "shutdown") {
+            let mut rid = "null".to_string()
+            if id_str.len() > 0 {
+                rid = id_str
+            }
+            lsp_send_null_result(rid.as_str())
+        } else if ast_str_eq(method.as_str(), "exit") {
+            running = false
+            break
+        } else if id_str.len() > 0 {
+            lsp_send_null_result(id_str.as_str())
+        }
+    }
+    return 0
+}

@@ -745,3 +745,20 @@ fn test_builtin_map_str_and_i64() {
     assert(mi.remove("beta"))
     assert(mi.len() == 2)
 }
+
+@test
+fn test_lsp_json_extract() {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.faro\",\"text\":\"fn main() {\\n    let s = \\\"hi\\\\t\\\\\\\"faro\\\\\\\"\\\"\\n}\\n\"}}}"
+    assert(ast_str_eq(lsp_extract_id(req).as_str(), "42"))
+    assert(ast_str_eq(lsp_extract_str(req, "method").as_str(), "textDocument/didOpen"))
+    assert(ast_str_eq(lsp_extract_str(req, "uri").as_str(), "file:///a.faro"))
+    let txt = lsp_extract_str(req, "text")
+    assert(txt.as_str().contains("fn main()"))
+    assert(txt.as_str().contains("faro"))
+
+    let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.faro\"},\"contentChanges\":[{\"text\":\"fn x() { let id = 1 }\"}]}}"
+    assert(ast_str_eq(lsp_extract_id(notif).as_str(), ""))
+    assert(ast_str_eq(lsp_extract_str(notif, "method").as_str(), "textDocument/didChange"))
+    assert(ast_str_eq(lsp_extract_str(notif, "uri").as_str(), "file:///b.faro"))
+    assert(ast_str_eq(lsp_extract_str(notif, "text").as_str(), "fn x() { let id = 1 }"))
+}

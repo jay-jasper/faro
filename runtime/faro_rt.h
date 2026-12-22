@@ -360,6 +360,8 @@ void faro_net_tcp_close(int32_t fd);
 /* Io capability */
 void faro_io_print(FaroStr s);
 void faro_io_eprint(FaroStr s);
+bool faro_io_read_line(FaroStr *out);
+bool faro_io_read_exact(size_t n, FaroStr *out);
 _Noreturn void faro_io_exit(int32_t code);
 
 /* Synchronization primitives (thread-safe RC + ISO C11 atomics / POSIX pthreads) */
