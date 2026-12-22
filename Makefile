@@ -72,6 +72,8 @@ test-std: build/faroc
 	./build/faroc test --rt runtime -o build/test_kv std/kv
 	./build/faroc test --rt runtime -o build/test_compress std/compress
 	./build/faroc test --rt runtime -o build/test_db std/db
+	./build/faroc test --rt runtime -o build/test_tls std/tls
+	./build/faroc test --rt runtime -o build/test_ui std/ui
 	./build/faroc emit-c --freestanding -o build/std_core_fs.c std/core
 	$(CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/std_core_fs.c -o build/std_core_fs.o
 
@@ -96,6 +98,7 @@ test-examples: build/faroc
 	./build/faroc test --rt runtime -o build/test_api_server examples/api_server
 	./build/faroc test --rt runtime -o build/test_csv_cli examples/csv_cli
 	./build/faroc test --rt runtime -o build/test_production_service examples/production_service
+	./build/faroc test --rt runtime -o build/test_gui_demo examples/gui_demo
 	./build/faroc build --rt runtime -o build/production_service examples/production_service
 	./build/production_service --help >/dev/null
 

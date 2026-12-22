@@ -1,0 +1,87 @@
+@test
+fn test_signals_i64_and_str() {
+    let mut counter = signal_i64_new(10)
+    assert(signal_i64_get(counter) == 10)
+    assert(counter.version == 0)
+
+    // Setting same value must NOT bump version
+    signal_i64_set(inout counter, 10)
+    assert(signal_i64_get(counter) == 10)
+    assert(counter.version == 0)
+
+    // Setting different value bumps version
+    signal_i64_set(inout counter, 15)
+    assert(signal_i64_get(counter) == 15)
+    assert(counter.version == 1)
+
+    // Capturing closure with signal_i64_update
+    let step: i64 = 5
+    signal_i64_update(inout counter, |v: i64| v + step)
+    assert(signal_i64_get(counter) == 20)
+    assert(counter.version == 2)
+
+    // No-op closure must NOT bump version
+    signal_i64_update(inout counter, |v: i64| v)
+    assert(counter.version == 2)
+
+    let mut status = signal_str_new("idle")
+    assert(signal_str_get(status).as_str().eq("idle"))
+    assert(status.version == 0)
+
+    signal_str_set(inout status, "idle")
+    assert(status.version == 0)
+
+    signal_str_set(inout status, "active")
+    assert(signal_str_get(status).as_str().eq("active"))
+    assert(status.version == 1)
+}
+
+@test
+fn test_ui_tree_html_escaping_and_ansi_render() {
+    let mut tree = ui_tree_new()
+
+    let h = ui_heading(inout tree, "Faro <UI> & \"Demo\"")
+    let t = ui_text(inout tree, "Status: 1 < 2 & 'ok'")
+    let b = ui_badge(inout tree, "v1.0")
+    let btn_inc = ui_button(inout tree, "Inc & Go", "inc")
+    let btn_rst = ui_button(inout tree, "Reset", "/action/reset")
+
+    let mut row: Vec<i64> = Vec.new()
+    row.push(btn_inc)
+    row.push(btn_rst)
+    let hstack = ui_hstack(inout tree, row)
+
+    let mut card_kids: Vec<i64> = Vec.new()
+    card_kids.push(t)
+    card_kids.push(b)
+    card_kids.push(hstack)
+    let card = ui_card(inout tree, "Panel <Main>", card_kids)
+
+    let mut root_kids: Vec<i64> = Vec.new()
+    root_kids.push(h)
+    root_kids.push(card)
+    let root = ui_vstack(inout tree, root_kids)
+
+    let html = ui_render_html(tree, root)
+    let hs = html.as_str()
+    assert(hs.contains("Faro &lt;UI&gt; &amp; &quot;Demo&quot;"))
+    assert(hs.contains("Status: 1 &lt; 2 &amp; &#39;ok&#39;"))
+    assert(hs.contains("Panel &lt;Main&gt;"))
+    assert(hs.contains("Inc &amp; Go"))
+    assert(hs.contains("data-action=\"inc\""))
+    assert(hs.contains("action=\"/action/inc\""))
+    assert(hs.contains("data-action=\"/action/reset\""))
+    assert(hs.contains("action=\"/action/reset\""))
+    assert(!hs.contains("<UI>"))
+    assert(!hs.contains("<Main>"))
+
+    let ansi = ui_render_ansi(tree, root)
+    let ans = ansi.as_str()
+    assert(ans.contains("Faro <UI> & \"Demo\""))
+    assert(ans.contains("Panel <Main>"))
+    assert(ans.contains("[v1.0]"))
+    assert(ans.contains("[ Inc & Go ]"))
+    assert(ans.contains("┌─"))
+    assert(ans.contains("│"))
+    assert(ans.contains("└"))
+}

@@ -1,0 +1,224 @@
+pub struct HttpsResponse {
+    pub ok: bool,
+    pub status: i64,
+    pub body: String,
+    pub error: String,
+}
+
+fn tls_err_response(msg: str) -> HttpsResponse uses [Alloc] {
+    return HttpsResponse(
+        ok: false,
+        status: 0,
+        body: "".to_string(),
+        error: msg.to_string(),
+    )
+}
+
+fn tls_is_ws_or_ctl(b: u8) -> bool {
+    return b <= 0x20 || b == 0x7F
+}
+
+fn tls_trim_ascii(s: str) -> str {
+    let n = s.len()
+    let mut start: usize = 0
+    while start < n && (s.byte_at(start) == 0x20 || s.byte_at(start) == 0x09 || s.byte_at(start) == 0x0D || s.byte_at(start) == 0x0A) {
+        start = start + 1
+    }
+    let mut end = n
+    while end > start && (s.byte_at(end - 1) == 0x20 || s.byte_at(end - 1) == 0x09 || s.byte_at(end - 1) == 0x0D || s.byte_at(end - 1) == 0x0A) {
+        end = end - 1
+    }
+    return s.slice(start, end)
+}
+
+fn tls_parse_http_status(s: str) -> i64 {
+    let trimmed = tls_trim_ascii(s)
+    if trimmed.len() != 3 {
+        return -1
+    }
+    let mut val: i64 = 0
+    let mut i: usize = 0
+    while i < 3 {
+        let b = trimmed.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            return -1
+        }
+        val = val * 10 + i64.from_u8(b - 0x30)
+        i = i + 1
+    }
+    if val < 100 || val > 599 {
+        return -1
+    }
+    return val
+}
+
+pub fn tls_is_https_url(url: str) -> bool {
+    let prefix = "https://"
+    let plen = prefix.len()
+    let n = url.len()
+    if n <= plen {
+        return false
+    }
+    if !url.starts_with(prefix) {
+        return false
+    }
+    let mut i: usize = 0
+    while i < n {
+        if tls_is_ws_or_ctl(url.byte_at(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    let mut host_end = plen
+    while host_end < n {
+        let b = url.byte_at(host_end)
+        if b == 0x2F || b == 0x3F || b == 0x23 || b == 0x3A {
+            break
+        }
+        host_end = host_end + 1
+    }
+    return host_end > plen
+}
+
+fn tls_parse_curl_output(stdout_str: str) -> HttpsResponse uses [Alloc] {
+    let mut end = stdout_str.len()
+    while end > 0 && (stdout_str.byte_at(end - 1) == 0x0A || stdout_str.byte_at(end - 1) == 0x0D) {
+        end = end - 1
+    }
+    let trimmed = stdout_str.slice(0, end)
+    let mut last_nl: i64 = -1
+    let mut i: usize = 0
+    while i < end {
+        if trimmed.byte_at(i) == 0x0A {
+            last_nl = i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    if last_nl < 0 {
+        let st_only = tls_parse_http_status(trimmed)
+        if st_only >= 100 {
+            return HttpsResponse(
+                ok: true,
+                status: st_only,
+                body: "".to_string(),
+                error: "".to_string(),
+            )
+        }
+        return tls_err_response("malformed curl output: missing status separator")
+    }
+    let split_idx = usize.from_i64(last_nl)
+    let body_slice = trimmed.slice(0, split_idx)
+    let code_slice = trimmed.slice(split_idx + 1, end)
+    let status = tls_parse_http_status(code_slice)
+    if status < 0 {
+        return tls_err_response("invalid HTTP status code returned by curl")
+    }
+    return HttpsResponse(
+        ok: true,
+        status: status,
+        body: body_slice.to_string(),
+        error: "".to_string(),
+    )
+}
+
+fn tls_exec_curl(args: Vec<String>) -> HttpsResponse uses [Alloc, Process] {
+    match Process.exec("curl", args) {
+        Ok(out) => {
+            if out.code != 0 {
+                let err_msg = tls_trim_ascii(out.stderr.as_str())
+                if err_msg.len() > 0 {
+                    return tls_err_response(err_msg)
+                }
+                return tls_err_response("curl exited with non-zero status")
+            }
+            return tls_parse_curl_output(out.stdout.as_str())
+        },
+        Err(_) => return tls_err_response("failed to execute curl"),
+    }
+}
+
+pub fn https_get(url: str) -> HttpsResponse uses [Alloc, Process] {
+    if !tls_is_https_url(url) {
+        return tls_err_response("URL must use https:// with a non-empty host")
+    }
+    let mut args: Vec<String> = Vec.new()
+    args.push("-sS".to_string())
+    args.push("-w".to_string())
+    args.push("\n%{http_code}".to_string())
+    args.push(url.to_string())
+    return tls_exec_curl(args)
+}
+
+pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse uses [Alloc, Process] {
+    if !tls_is_https_url(url) {
+        return tls_err_response("URL must use https:// with a non-empty host")
+    }
+    let mut args: Vec<String> = Vec.new()
+    args.push("-sS".to_string())
+    args.push("-X".to_string())
+    args.push("POST".to_string())
+    if content_type.len() > 0 {
+        let mut hdr = StringBuilder.new()
+        hdr.push_str("Content-Type: ")
+        hdr.push_str(content_type)
+        args.push("-H".to_string())
+        args.push(hdr.finish())
+    }
+    args.push("--data-raw".to_string())
+    args.push(body.to_string())
+    args.push("-w".to_string())
+    args.push("\n%{http_code}".to_string())
+    args.push(url.to_string())
+    return tls_exec_curl(args)
+}
+
+pub fn tls_generate_self_signed_cert(cert_path: str, key_path: str, common_name: str) -> bool uses [Alloc, Process] {
+    if cert_path.len() == 0 || key_path.len() == 0 || common_name.len() == 0 {
+        return false
+    }
+    let mut subj = StringBuilder.new()
+    subj.push_str("/CN=")
+    subj.push_str(common_name)
+
+    let mut args: Vec<String> = Vec.new()
+    args.push("req".to_string())
+    args.push("-x509".to_string())
+    args.push("-newkey".to_string())
+    args.push("rsa:2048".to_string())
+    args.push("-nodes".to_string())
+    args.push("-keyout".to_string())
+    args.push(key_path.to_string())
+    args.push("-out".to_string())
+    args.push(cert_path.to_string())
+    args.push("-days".to_string())
+    args.push("1".to_string())
+    args.push("-subj".to_string())
+    args.push(subj.finish())
+
+    match Process.exec("openssl", args) {
+        Ok(out) => return out.code == 0,
+        Err(_) => return false,
+    }
+}
+
+pub fn tls_inspect_cert_subject(cert_path: str) -> String uses [Alloc, Process] {
+    if cert_path.len() == 0 {
+        return "".to_string()
+    }
+    let mut args: Vec<String> = Vec.new()
+    args.push("x509".to_string())
+    args.push("-in".to_string())
+    args.push(cert_path.to_string())
+    args.push("-noout".to_string())
+    args.push("-subject".to_string())
+
+    match Process.exec("openssl", args) {
+        Ok(out) => {
+            if out.code != 0 {
+                return "".to_string()
+            }
+            return tls_trim_ascii(out.stdout.as_str()).to_string()
+        },
+        Err(_) => return "".to_string(),
+    }
+}

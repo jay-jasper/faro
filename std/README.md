@@ -27,6 +27,8 @@ Modular, 100%-Faro standard library packages with explicit capability annotation
 | [`std/kv`](kv/faro.toml) | `std_kv` | `uses [Alloc, Fs]`, `uses [Alloc]`, `uses []` | **Persistent WAL KV Store**: `KvStore`, `kv_open`, `kv_put`, `kv_get`, `kv_delete`, `kv_len`, `kv_compact` (SHA-256 checksums + crash recovery) |
 | [`std/compress`](compress/faro.toml) | `std_compress` | `uses [Alloc]`, `uses []` | **Compression & Checksum**: `adler32` (RFC 1950), `compress_lz77`, `decompress_lz77` (binary-safe LZ77) |
 | [`std/db`](db/faro.toml) | `std_db` | `uses [Alloc, Fs]`, `uses [Alloc]` | **Embedded Document DB**: `Db`, `DbRecord`, `db_open`, `db_put`, `db_get`, `db_delete`, `db_list_collection`, `db_find_containing`, `db_count`, `db_compact` |
+| [`std/tls`](tls/faro.toml) | `std_tls` | `uses [Alloc, Process]`, `uses []` | **HTTPS & X.509 TLS**: `HttpsResponse`, `tls_is_https_url`, `https_get`, `https_post`, `tls_generate_self_signed_cert`, `tls_inspect_cert_subject` |
+| [`std/ui`](ui/faro.toml) | `std_ui` | `uses [Alloc]`, `uses []` | **Reactive UI & TUI**: `SignalI64`, `SignalStr`, `UiTree`, `ui_vstack`/`ui_hstack`/`ui_card`/`ui_button`/`ui_badge`, `ui_render_html`, `ui_render_ansi` |
 
 ## Depending on `std/` Packages in `faro.toml`
 

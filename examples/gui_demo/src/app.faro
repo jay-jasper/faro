@@ -1,0 +1,182 @@
+pub struct GuiState {
+    pub count: SignalI64,
+    pub status: SignalStr,
+}
+
+pub fn gui_state_new() -> GuiState uses [Alloc] {
+    return GuiState(
+        count: signal_i64_new(0),
+        status: signal_str_new("Ready"),
+    )
+}
+
+pub fn gui_dispatch_action(inout state: GuiState, action: str) uses [Alloc] {
+    if action.eq("inc") {
+        signal_i64_update(inout state.count, |v: i64| v + 1)
+        signal_str_set(inout state.status, "Incremented")
+    } else if action.eq("dec") {
+        signal_i64_update(inout state.count, |v: i64| v - 1)
+        signal_str_set(inout state.status, "Decremented")
+    } else if action.eq("reset") {
+        signal_i64_set(inout state.count, 0)
+        signal_str_set(inout state.status, "Reset")
+    } else {
+        signal_str_set(inout state.status, "Unknown action")
+    }
+}
+
+fn gui_build_tree(state: GuiState, inout out_root: i64) -> UiTree uses [Alloc] {
+    let mut tree = ui_tree_new()
+
+    let count_val = signal_i64_get(state.count)
+    let status_val = signal_str_get(state.status)
+
+    let count_badge_lbl = String.concat(["Count: ", count_val.to_string().as_str()])
+    let count_ver_lbl = String.concat(["Signal v", state.count.version.to_string().as_str()])
+    let status_badge_lbl = String.concat(["Status: ", status_val.as_str()])
+
+    let title = ui_heading(inout tree, "Faro Reactive GUI Demo")
+    let badge_count = ui_badge(inout tree, count_badge_lbl.as_str())
+    let badge_ver = ui_badge(inout tree, count_ver_lbl.as_str())
+    let badge_status = ui_badge(inout tree, status_badge_lbl.as_str())
+
+    let mut badges: Vec<i64> = Vec.new()
+    badges.push(badge_count)
+    badges.push(badge_ver)
+    badges.push(badge_status)
+    let status_row = ui_hstack(inout tree, badges)
+
+    let desc = ui_text(inout tree, "Interactive reactive state powered by std/ui SignalI64 & SignalStr over std/http.")
+
+    let btn_inc = ui_button(inout tree, "+ Increment", "/action/inc")
+    let btn_dec = ui_button(inout tree, "- Decrement", "/action/dec")
+    let btn_reset = ui_button(inout tree, "Reset", "/action/reset")
+
+    let mut actions: Vec<i64> = Vec.new()
+    actions.push(btn_inc)
+    actions.push(btn_dec)
+    actions.push(btn_reset)
+    let action_row = ui_hstack(inout tree, actions)
+
+    let mut counter_kids: Vec<i64> = Vec.new()
+    counter_kids.push(status_row)
+    counter_kids.push(desc)
+    counter_kids.push(action_row)
+    let counter_card = ui_card(inout tree, "Reactive Counter", counter_kids)
+
+    let task1_str = String.concat(["[x] Counter signal synced (value=", count_val.to_string().as_str(), ", v", state.count.version.to_string().as_str(), ")"])
+    let task2_str = String.concat(["[x] Status signal synced (state=", status_val.as_str(), ", v", state.status.version.to_string().as_str(), ")"])
+    let task3_str = if count_val > 0 {
+        "[*] Positive count milestone reached".to_string()
+    } else if count_val < 0 {
+        "[*] Negative count mode active".to_string()
+    } else {
+        "[ ] Click + Increment or - Decrement to mutate signals".to_string()
+    }
+
+    let t1 = ui_text(inout tree, task1_str.as_str())
+    let t2 = ui_text(inout tree, task2_str.as_str())
+    let t3 = ui_text(inout tree, task3_str.as_str())
+
+    let mut board_kids: Vec<i64> = Vec.new()
+    board_kids.push(t1)
+    board_kids.push(t2)
+    board_kids.push(t3)
+    let board_card = ui_card(inout tree, "Task Board", board_kids)
+
+    let mut root_kids: Vec<i64> = Vec.new()
+    root_kids.push(title)
+    root_kids.push(counter_card)
+    root_kids.push(board_card)
+    out_root = ui_vstack(inout tree, root_kids)
+
+    return tree
+}
+
+pub fn gui_render_page(state: GuiState) -> String uses [Alloc] {
+    let mut root: i64 = 0
+    let tree = gui_build_tree(state, inout root)
+    let body = ui_render_html(tree, root)
+
+    let mut sb = StringBuilder.new()
+    sb.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    sb.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    sb.push_str("<title>Faro Reactive GUI Demo</title>")
+    sb.push_str("<style>body{margin:0;padding:2rem;background:#f8fafc;}main{max-width:720px;margin:0 auto;}</style>")
+    sb.push_str("</head><body><main>")
+    sb.push_str(body.as_str())
+    sb.push_str("</main></body></html>")
+    return sb.finish()
+}
+
+pub fn gui_render_ansi(state: GuiState) -> String uses [Alloc] {
+    let mut root: i64 = 0
+    let tree = gui_build_tree(state, inout root)
+    return ui_render_ansi(tree, root)
+}
+
+pub fn gui_handle_request(inout state: GuiState, req: HttpRequest) -> String uses [Alloc] {
+    if !req.ok {
+        return http_format_response(400, "text/plain", "Bad Request")
+    }
+    let target = split_path_and_query(req.path.as_str())
+    let path = target.path.as_str()
+    let method = req.method.as_str()
+
+    if method.eq("GET") && path.eq("/") {
+        let html = gui_render_page(state)
+        return http_format_response(200, "text/html; charset=utf-8", html.as_str())
+    }
+
+    if method.eq("GET") && path.eq("/health") {
+        return http_format_response(200, "application/json", "{\"status\":\"ok\"}")
+    }
+
+    if method.eq("POST") || method.eq("GET") {
+        let rm = route_match("/action/:act", path)
+        if rm.matched {
+            let mut act = "".to_string()
+            match rm.params.get("act") {
+                Some(v) => { act = v },
+                None => {},
+            }
+            if act.as_str().eq("inc") || act.as_str().eq("dec") || act.as_str().eq("reset") {
+                gui_dispatch_action(inout state, act.as_str())
+                let html = gui_render_page(state)
+                return http_format_response(200, "text/html; charset=utf-8", html.as_str())
+            }
+            return http_format_response(404, "text/plain", "Unknown action")
+        }
+    }
+
+    return http_format_response(404, "text/plain", "Not Found")
+}
+
+pub fn gui_serve_one(listener_fd: i32, inout state: GuiState) uses [Alloc, Net] {
+    let mut client_fd: i32 = -1
+    match tcp_accept(listener_fd) {
+        Ok(fd) => { client_fd = fd },
+        Err(_) => return,
+    }
+    defer tcp_close(client_fd)
+
+    let mut raw_req = "".to_string()
+    while true {
+        match tcp_read_chunk(client_fd, 4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break
+                }
+                raw_req = String.concat([raw_req.as_str(), chunk.as_str()])
+                if raw_req.as_str().contains("\r\n\r\n") {
+                    break
+                }
+            },
+            Err(_) => break,
+        }
+    }
+
+    let req = http_parse_request(raw_req.as_str())
+    let resp_wire = gui_handle_request(inout state, req)
+    let _ = tcp_write_all(client_fd, resp_wire.as_str())
+}

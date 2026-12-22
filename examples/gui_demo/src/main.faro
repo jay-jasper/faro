@@ -1,0 +1,30 @@
+pub fn main() uses [Alloc, Env, Io, Net] {
+    let args = Env.args()
+    let mut i: usize = 1
+    while i < args.len() {
+        let arg = args[i].as_str()
+        if arg.eq("--help") || arg.eq("-h") {
+            Io.print("Usage: faro_gui_demo [--help]\n")
+            Io.print("Starts an interactive reactive Faro GUI server at http://127.0.0.1:8787\n")
+            return
+        }
+        i = i + 1
+    }
+
+    let mut listen_fd: i32 = -1
+    match Net.tcp_listen("127.0.0.1", 8787) {
+        Ok(fd) => { listen_fd = fd },
+        Err(_) => {
+            Io.eprint("error: failed to listen on 127.0.0.1:8787\n")
+            Io.exit(1)
+        },
+    }
+    defer tcp_close(listen_fd)
+
+    Io.print("Open http://127.0.0.1:8787 in your browser\n")
+
+    let mut state = gui_state_new()
+    while true {
+        gui_serve_one(listen_fd, inout state)
+    }
+}

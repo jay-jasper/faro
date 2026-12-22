@@ -1,4 +1,4 @@
-# Faro Standard Library API Reference (v1.0.0)
+# Faro Standard Library API Reference (23 Packages)
 
 ## Structs
 
@@ -147,6 +147,34 @@
 - `id: String`
 - `doc: String`
 
+### `pub struct HttpsResponse`
+
+- `ok: bool`
+- `status: i64`
+- `body: String`
+- `error: String`
+
+### `pub struct SignalI64`
+
+- `value: i64`
+- `version: i64`
+
+### `pub struct SignalStr`
+
+- `value: String`
+- `version: i64`
+
+### `pub struct UiNode`
+
+- `kind: UiNodeKind`
+- `text: String`
+- `action: String`
+- `children: Vec<i64>`
+
+### `pub struct UiTree`
+
+- `nodes: Vec<UiNode>`
+
 ## Enums
 
 ### `pub enum JsonKind`
@@ -170,6 +198,16 @@
 - `TStr`
 - `TInt`
 - `TBool`
+
+### `pub enum UiNodeKind`
+
+- `VStack`
+- `HStack`
+- `Text`
+- `Heading`
+- `Button`
+- `Badge`
+- `Card`
 
 ## Functions
 
@@ -1019,4 +1057,92 @@
 ### `pub fn db_compact(inout db: Db) -> Result<(), IoErr>`
 
 - Effects: `uses [Alloc, Fs]`
+
+### `pub fn tls_is_https_url(url: str) -> bool`
+
+- Effects: `pure`
+
+### `pub fn https_get(url: str) -> HttpsResponse`
+
+- Effects: `uses [Alloc, Process]`
+
+### `pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse`
+
+- Effects: `uses [Alloc, Process]`
+
+### `pub fn tls_generate_self_signed_cert(cert_path: str, key_path: str, common_name: str) -> bool`
+
+- Effects: `uses [Alloc, Process]`
+
+### `pub fn tls_inspect_cert_subject(cert_path: str) -> String`
+
+- Effects: `uses [Alloc, Process]`
+
+### `pub fn signal_i64_new(v: i64) -> SignalI64`
+
+- Effects: `pure`
+
+### `pub fn signal_i64_get(s: SignalI64) -> i64`
+
+- Effects: `pure`
+
+### `pub fn signal_i64_set(inout s: SignalI64, v: i64)`
+
+- Effects: `pure`
+
+### `pub fn signal_i64_update(inout s: SignalI64, f: fn(i64) -> i64)`
+
+- Effects: `pure`
+
+### `pub fn signal_str_new(v: str) -> SignalStr`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn signal_str_get(s: SignalStr) -> String`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn signal_str_set(inout s: SignalStr, v: str)`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_tree_new() -> UiTree`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_text(inout t: UiTree, text: str) -> i64`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_heading(inout t: UiTree, text: str) -> i64`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_badge(inout t: UiTree, label: str) -> i64`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_button(inout t: UiTree, label: str, action: str) -> i64`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_vstack(inout t: UiTree, children: Vec<i64>) -> i64`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_hstack(inout t: UiTree, children: Vec<i64>) -> i64`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_card(inout t: UiTree, title: str, children: Vec<i64>) -> i64`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_render_html(t: UiTree, root: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn ui_render_ansi(t: UiTree, root: i64) -> String`
+
+- Effects: `uses [Alloc]`
 
