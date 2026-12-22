@@ -275,7 +275,7 @@ loop_clause_list
     | EMPTY
     ;
 
-for_stmt = 'for' inout_opt pattern 'in' expr block ;
+for_stmt = 'for' inout_opt pattern 'in' expr loop_clause_list block ;
 
 inout_opt = 'inout' | EMPTY ;
 

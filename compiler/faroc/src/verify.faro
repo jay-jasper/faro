@@ -88,6 +88,13 @@ fn vfy_is_const_int(prog: Program, expr_id: i64) -> bool {
     return false
 }
 
+fn vfy_uncast(prog: Program, expr_id: i64) -> i64 {
+    if expr_id >= 0 && prog.exprs[usize.from_i64(expr_id)].kind == ExprKind.ExprCast {
+        return prog.exprs[usize.from_i64(expr_id)].left
+    }
+    return expr_id
+}
+
 fn vfy_is_linear_expr(prog: Program, expr_id: i64) -> bool {
     if expr_id < 0 {
         return false
@@ -145,7 +152,7 @@ pub fn vfy_fnv1a_hex(s: str) -> String uses [Alloc] {
     let n = s.len()
     let mut i: usize = 0
     while i < n {
-        h = (h ^ u64.from_u8(s.byte_at(i))) * 0x100000001b3
+        h = u64.wrapping_mul(h ^ u64.from_u8(s.byte_at(i)), 0x100000001b3)
         i = i + 1
     }
     let mut sb = StringBuilder.new()
@@ -223,6 +230,7 @@ struct VfyLoop {
     inv_len: i64,
     dec_expr: i64,
     dec_smt: String,
+    range_var: VfyVar,
 }
 
 struct VfyCtx {
@@ -590,7 +598,7 @@ fn vfy_cmp(ctx: VfyCtx, op: str, l: str, r: str, k: TypeKind) -> String uses [Al
     return vfy_wrap_binary(sb.finish().as_str(), l, r)
 }
 
-// Reduces an out-of-range result to the type, as unsigned arithmetic and casts do.
+// Reduces an out-of-range result to the type, as wrapping arithmetic and casts do.
 fn vfy_wrap_to(ctx: VfyCtx, t: str, k: TypeKind) -> String uses [Alloc] {
     if ctx.bitvec {
         if k == TypeKind.TyU8 {
@@ -661,23 +669,23 @@ fn vfy_arith(inout ctx: VfyCtx, op: str, l: str, r: str, k: TypeKind, eid: i64) 
     }
 
     let mut bv_op = "bvadd"
-    let mut bv_ovf = "bvsaddo"
-    if ast_str_eq(op, "-") {
+    let mut bv_ovf = if signed { "bvsaddo" } else { "bvuaddo" }
+    if op.byte_at(0) == 0x2D {
         bv_op = "bvsub"
-        bv_ovf = "bvssubo"
-    } else if ast_str_eq(op, "*") {
+        bv_ovf = if signed { "bvssubo" } else { "bvusubo" }
+    } else if op.byte_at(0) == 0x2A {
         bv_op = "bvmul"
-        bv_ovf = "bvsmulo"
+        bv_ovf = if signed { "bvsmulo" } else { "bvumulo" }
     }
-    let mut t = vfy_wrap_binary(op, l, r)
+    let mut t = vfy_wrap_binary(op.slice(0, 1), l, r)
     if ctx.bitvec {
         t = vfy_wrap_binary(bv_op, l, r)
     }
-    if !signed {
+    if ast_op_wraps(op) {
         return vfy_wrap_to(ctx, t.as_str(), k)
     }
     let mut fits = vfy_range(ctx, t.as_str(), k)
-    if ctx.bitvec && k != TypeKind.TyI32 {
+    if ctx.bitvec && k != TypeKind.TyI32 && k != TypeKind.TyU32 && k != TypeKind.TyU8 {
         fits = vfy_wrap_unary("not", vfy_wrap_binary(bv_ovf, l, r).as_str())
     }
     vfy_ob(inout ctx, 2, vfy_wrap_unary("not", fits.as_str()).as_str(), eid, -1)
@@ -967,7 +975,7 @@ fn vfy_binary(inout ctx: VfyCtx, expr_id: i64, e: ExprNode, want: TypeKind) -> V
     let op = e.op.as_str()
     let is_and = ast_str_eq(op, "&&")
     let is_or = ast_str_eq(op, "||")
-    let is_arith = ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*") || ast_str_eq(op, "/") || ast_str_eq(op, "%")
+    let is_arith = ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*") || ast_str_eq(op, "/") || ast_str_eq(op, "%") || ast_op_wraps(op)
     let is_eq = ast_str_eq(op, "==") || ast_str_eq(op, "!=")
     let is_cmp = ast_str_eq(op, "<") || ast_str_eq(op, "<=") || ast_str_eq(op, ">") || ast_str_eq(op, ">=")
     if !is_and && !is_or && !is_arith && !is_eq && !is_cmp {
@@ -1027,7 +1035,7 @@ fn vfy_binary(inout ctx: VfyCtx, expr_id: i64, e: ExprNode, want: TypeKind) -> V
         k = TypeKind.TyI64
     }
     if !ctx.bitvec {
-        if ast_str_eq(op, "*") && !vfy_is_const_int(ctx.prog, e.left) && !vfy_is_const_int(ctx.prog, e.right) {
+        if op.byte_at(0) == 0x2A && !vfy_is_const_int(ctx.prog, vfy_uncast(ctx.prog, e.left)) && !vfy_is_const_int(ctx.prog, vfy_uncast(ctx.prog, e.right)) {
             return vfy_bad()
         }
         if (ast_str_eq(op, "/") || ast_str_eq(op, "%")) && !vfy_is_linear_expr(ctx.prog, e.right) {
@@ -1298,7 +1306,11 @@ fn vfy_loop_next(inout ctx: VfyCtx) uses [Alloc] {
         let lp = ctx.loops[ctx.loops.len() - 1]
         let full = ctx.env
         vfy_cut_env(inout ctx, lp.env_len)
-        let env = ctx.env
+        let mut env = ctx.env
+        if lp.inv_len > 0 && lp.range_var.name.len() > 0 {
+            let next = if ctx.bitvec { vfy_wrap_binary("bvadd", lp.range_var.smt.as_str(), "(_ bv1 64)") } else { vfy_wrap_binary("+", lp.range_var.smt.as_str(), "1") }
+            env.push(VfyVar(name: lp.range_var.name, smt: next, kind: lp.range_var.kind, arr_len: -1))
+        }
         vfy_check_invariants(inout ctx, 5, lp.inv_start, lp.inv_len, env)
         if lp.dec_smt.len() > 0 {
             let d = vfy_spec(inout ctx, lp.dec_expr, TypeKind.TyUnit, env)
@@ -1342,6 +1354,7 @@ fn vfy_loop_body(inout ctx: VfyCtx, s: StmtNode, head: VfyPath, enter: str, done
         inv_len: s.arm_len,
         dec_expr: s.idx_expr,
         dec_smt: dec_smt,
+        range_var: if s.kind == StmtKind.StmtForRange { ctx.env[ctx.env.len() - 1] } else { VfyVar(name: "".to_string(), smt: "".to_string(), kind: TypeKind.TyUnit, arr_len: -1) },
     ))
     vfy_stmts(inout ctx, s.then_start, s.then_len)
     ctx.line = s.line
@@ -1401,13 +1414,13 @@ fn vfy_while(inout ctx: VfyCtx, s: StmtNode) uses [Alloc] {
     vfy_loop_body(inout ctx, s, head, c.smt.as_str(), vfy_wrap_unary("not", c.smt.as_str()).as_str(), dec_smt)
 }
 
-// shortcut: `for` has no invariant clause, so after it only the variables it does not write
-// are known; add the clause if proofs about `for` loops are needed.
+// Without an invariant, only the variables the loop does not write are known after it.
 fn vfy_for(inout ctx: VfyCtx, s: StmtNode) uses [Alloc] {
     ctx.has_loop = true
     let is_range = s.kind == StmtKind.StmtForRange
     let mut k = TypeKind.TyUnit
     let mut enter = "true".to_string()
+    let mut done = "".to_string()
     let mut var_smt = "".to_string()
     let a = vfy_eval(inout ctx, s.expr, TypeKind.TyUnit)
     if is_range {
@@ -1417,13 +1430,22 @@ fn vfy_for(inout ctx: VfyCtx, s: StmtNode) uses [Alloc] {
             ctx.unsupported = true
             return
         }
+        if s.arm_len > 0 {
+            let mut entry_env = ctx.env
+            entry_env.push(VfyVar(name: s.name, smt: a.smt, kind: k, arr_len: -1))
+            vfy_check_invariants(inout ctx, 4, s.arm_start, s.arm_len, entry_env)
+        }
         var_smt = vfy_fresh(inout ctx, k, -1)
         let mut upto = "<"
         if s.is_mut {
             upto = "<="
         }
         let lo = vfy_cmp(ctx, "<=", a.smt.as_str(), var_smt.as_str(), k)
-        enter = vfy_wrap_binary("and", lo.as_str(), vfy_cmp(ctx, upto, var_smt.as_str(), b.smt.as_str(), k).as_str())
+        enter = vfy_cmp(ctx, upto, var_smt.as_str(), b.smt.as_str(), k)
+        // The variable climbs from `a` to `b` in steps of one, or stays at `a` if the range is empty.
+        let upper = vfy_wrap_binary("or", vfy_wrap_binary("=", var_smt.as_str(), a.smt.as_str()).as_str(), vfy_cmp(ctx, "<=", var_smt.as_str(), b.smt.as_str(), k).as_str())
+        vfy_assume(inout ctx, vfy_wrap_binary("and", lo.as_str(), upper.as_str()).as_str())
+        done = vfy_wrap_unary("not", enter.as_str())
     } else if ctx.is_total {
         ctx.unsupported = true
         return
@@ -1431,8 +1453,15 @@ fn vfy_for(inout ctx: VfyCtx, s: StmtNode) uses [Alloc] {
         // Lets the state after the loop differ from the state inside it.
         enter = vfy_fresh(inout ctx, TypeKind.TyBool, -1)
     }
-    ctx.imprecise = true
     vfy_havoc(inout ctx, s)
+    if s.arm_len > 0 {
+        let mut head_env = ctx.env
+        head_env.push(VfyVar(name: s.name, smt: var_smt, kind: k, arr_len: -1))
+        vfy_check_invariants(inout ctx, 0, s.arm_start, s.arm_len, head_env)
+    } else {
+        ctx.imprecise = true
+        done = "".to_string()
+    }
     let head = vfy_path(ctx)
     ctx.pc.push(enter)
     ctx.env.push(VfyVar(name: s.name, smt: var_smt, kind: k, arr_len: -1))
@@ -1450,11 +1479,11 @@ fn vfy_for(inout ctx: VfyCtx, s: StmtNode) uses [Alloc] {
         then_len: s.then_len,
         else_start: 0,
         else_len: 0,
-        arm_start: 0,
-        arm_len: 0,
+        arm_start: s.arm_start,
+        arm_len: s.arm_len,
         line: s.line,
     )
-    vfy_loop_body(inout ctx, body, head, enter.as_str(), "", "".to_string())
+    vfy_loop_body(inout ctx, body, head, enter.as_str(), done.as_str(), "".to_string())
 }
 
 fn vfy_let(inout ctx: VfyCtx, s: StmtNode) uses [Alloc] {
@@ -2123,11 +2152,11 @@ fn vfy_c11_parse_primary(inout cp: C11Parser) -> String uses [Alloc] {
             cp.pos = cp.pos + 1
             return t.text
         }
-        if (ast_str_eq(t.text.as_str(), "faro_add_i64") ||
-            ast_str_eq(t.text.as_str(), "faro_sub_i64") ||
-            ast_str_eq(t.text.as_str(), "faro_mul_i64") ||
-            ast_str_eq(t.text.as_str(), "faro_div_i64") ||
-            ast_str_eq(t.text.as_str(), "faro_rem_i64")) && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "(") {
+        if (t.text.as_str().starts_with("faro_add_") ||
+            t.text.as_str().starts_with("faro_sub_") ||
+            t.text.as_str().starts_with("faro_mul_") ||
+            t.text.as_str().starts_with("faro_div_") ||
+            t.text.as_str().starts_with("faro_rem_")) && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "(") {
             cp.pos = cp.pos + 2
             let lhs = vfy_c11_parse_expr(inout cp)
             if !cp.ok || !vfy_c11_eat(inout cp, ",") {
@@ -2156,16 +2185,16 @@ fn vfy_c11_parse_primary(inout cp: C11Parser) -> String uses [Alloc] {
                 cp.ok = false
                 return "".to_string()
             }
-            if ast_str_eq(t.text.as_str(), "faro_add_i64") {
+            if t.text.as_str().starts_with("faro_add_") {
                 return vfy_wrap_binary("+", lhs.as_str(), rhs.as_str())
             }
-            if ast_str_eq(t.text.as_str(), "faro_sub_i64") {
+            if t.text.as_str().starts_with("faro_sub_") {
                 return vfy_wrap_binary("-", lhs.as_str(), rhs.as_str())
             }
-            if ast_str_eq(t.text.as_str(), "faro_mul_i64") {
+            if t.text.as_str().starts_with("faro_mul_") {
                 return vfy_wrap_binary("*", lhs.as_str(), rhs.as_str())
             }
-            if ast_str_eq(t.text.as_str(), "faro_div_i64") {
+            if t.text.as_str().starts_with("faro_div_") {
                 return vfy_tdiv("div", lhs.as_str(), rhs.as_str())
             }
             return vfy_tdiv("mod", lhs.as_str(), rhs.as_str())

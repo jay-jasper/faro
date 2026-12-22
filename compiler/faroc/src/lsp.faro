@@ -391,7 +391,7 @@ pub fn cli_format_faro_source(src: str) -> String {
     let mut lines: Vec<String> = Vec.new()
     let mut indent_level: i64 = 0
     let mut comment_depth: i64 = 0
-    let mut in_while_head = false
+    let mut in_loop_head = false
     let mut pos: usize = 0
 
     while pos < n {
@@ -499,13 +499,13 @@ pub fn cli_format_faro_source(src: str) -> String {
                 line_indent = 0
             }
             let line = src.slice(trim_start, trim_end)
-            if line.starts_with("while ") {
-                in_while_head = true
-            } else if in_while_head && (line.starts_with("invariant ") || line.starts_with("decreases ")) {
+            if line.starts_with("while ") || line.starts_with("for ") {
+                in_loop_head = true
+            } else if in_loop_head && (line.starts_with("invariant ") || line.starts_with("decreases ")) {
                 line_indent = line_indent + 1
             }
             if delta > 0 || line.ends_with("}") {
-                in_while_head = false
+                in_loop_head = false
             }
             let mut lsb = StringBuilder.new()
             let mut sp: i64 = 0
@@ -935,7 +935,7 @@ fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Fs, Io] {
     } else {
         let diag = check_program_diag(prog)
         diag_msg = diag.msg
-        diag_line = diag.line
+        diag_line = check_diag_line0(diag)
         diag_col = diag.col
     }
     if diag_line < 0 {

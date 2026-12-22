@@ -490,6 +490,11 @@ pub fn ast_count_unsafe_blocks(prog: Program) -> i64 {
     return count
 }
 
+// `+%`, `-%` and `*%` are what the parser makes of `T.wrapping_add(a, b)` and its siblings.
+pub fn ast_op_wraps(op: str) -> bool {
+    return op.len() == 2 && op.byte_at(1) == 0x25
+}
+
 pub fn ast_str_eq(a: str, b: str) -> bool {
     let n = a.len()
     if n != b.len() {

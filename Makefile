@@ -43,7 +43,7 @@ COMPILER_TEST_SRCS := \
 
 check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg
 
-build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
+build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc
 
@@ -114,6 +114,8 @@ test-examples: build/faroc
 	@mkdir -p build
 	./build/faroc check examples/verified_ai
 	./build/faroc check examples/verified_loops
+	./build/faroc emit-c --freestanding -o build/uart_demo.c examples/baremetal_qemu_arm64/uart_demo.faro
+	$(CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/uart_demo.c -o build/uart_demo.o
 	./build/faroc test --rt runtime -o build/test_api_server examples/api_server
 	./build/faroc test --rt runtime -o build/test_csv_cli examples/csv_cli
 	./build/faroc test --rt runtime -o build/test_production_service examples/production_service
@@ -167,9 +169,9 @@ test-rattle-verify: build/faroc
 		grep -q "translation-check safe_div ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check table_get ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		./build/faroc verify --no-cache examples/verified_loops/verified_loops.faro | tee build/verify_loops.out; \
-		grep -q "verify result: 4 proved; 0 failed; 0 skipped" build/verify_loops.out; \
+		grep -q "verify result: 5 proved; 0 failed; 0 skipped" build/verify_loops.out; \
 		./build/faroc build --verify-elide --check-leaks --rt runtime -o build/verified_loops_bin examples/verified_loops/verified_loops.faro; \
-		test "$$(./build/verified_loops_bin | tr '\n' ' ')" = "9 3 7 21 "; \
+		test "$$(./build/verified_loops_bin | tr '\n' ' ')" = "9 3 7 21 1 "; \
 		printf 'pub fn add_small(a: i64, b: i64) -> i64\ncontract {\n    require a >= 0 && a <= 1000 && b >= 0 && b <= 1000\n    ensure result >= 0\n} {\n    return a + b\n}\n' > build/bv_safe.faro; \
 		./build/faroc verify --no-cache --bitvec build/bv_safe.faro | tee build/verify_bv_safe.out; \
 		grep -q "verify add_small ... PROVED (Z3, QF_BV)" build/verify_bv_safe.out; \
@@ -303,10 +305,12 @@ test-arm64: build/faroc
 	fi
 
 # The C11, ARM64 and Wasm backends must agree on results and traps.
-# Seeds that catch planted verifier bugs: forgotten loop writes, swapped branches, missing wrap-around.
+# Seeds that catch planted verifier bugs: forgotten loop writes, swapped branches, missing wrap-around,
+# a `for` variable that stands still between iterations or skips the empty range.
 test-verify-sound: build/faroc
-	python3 tools/fuzz/verify_sound.py --faroc ./build/faroc --cc $(CC) --seed 2
 	python3 tools/fuzz/verify_sound.py --faroc ./build/faroc --cc $(CC) --seed 6
+	python3 tools/fuzz/verify_sound.py --faroc ./build/faroc --cc $(CC) --seed 7
+	python3 tools/fuzz/verify_sound.py --faroc ./build/faroc --cc $(CC) --seed 8
 
 test-properties: build/faroc
 	@mkdir -p build
@@ -370,7 +374,7 @@ test-pkg: build/faroc
 	@printf '[package]\nname = "fw_app"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\nevil = { path = "../evil", allow_caps = ["Net"] }\n' > build/pkg_test/fw_app/faro.toml
 	./build/faroc check build/pkg_test/fw_app
 
-build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
+build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
 	@mkdir -p build
 	$(CC) $(SAN_CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc_san
 

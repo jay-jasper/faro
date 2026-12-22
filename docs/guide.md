@@ -65,6 +65,7 @@ faroc build --debug -o build/app .
 ### Types & Mutability
 - **Primitives**: `i8`..`i64`, `isize`, `u8`..`u64`, `usize`, `f32`, `f64`, `bool`, `char`, `str` (borrowed slice), `String` (heap-owned RC string).
 - **Bindings**: `let x = 10` (immutable by default), `let mut y = 20` (mutable). No implicit numeric conversions (`i64.from_usize(n)`).
+- **Integer overflow** traps for `+`, `-`, `*` and unary `-`, signed and unsigned, as do division by zero and shifts by at least the bit width. Where wrap-around is wanted, say so: `u32.wrapping_add(a, b)`, `wrapping_sub`, `wrapping_mul`.
 - **Built-in collections**: `Vec<T>`, `Map<K, V>`, `StringBuilder`, `Option<T>` (`Some(v)` / `None`), `Result<T, E>` (`Ok(v)` / `Err(e)`).
 
 ### Structs, Enums, and `impl` Methods
@@ -205,7 +206,11 @@ pub fn count_up(n: i64) -> i64 contract {
 }
 ```
 
-After a loop the verifier knows only the invariants and that the condition is false, so a proof about a loop needs invariants strong enough to imply the `ensure`. Invariants are also checked at run time and trap with `loop invariant failed`. `decreases` is used only by the verifier. `for` loops cannot carry invariants yet. More examples: [examples/verified_loops/verified_loops.faro](../examples/verified_loops/verified_loops.faro).
+After a loop the verifier knows only the invariants and that the condition is false, so a proof about a loop needs invariants strong enough to imply the `ensure`. Invariants are also checked at run time and trap with `loop invariant failed`. `decreases` is used only by the verifier.
+
+`for i in a..b` takes `invariant` too. It holds before every pass and once more when the loop ends, with `i` equal to `b` (or to `a` if the range is empty). A `for` loop always ends, so it has no `decreases`. `a..=b` and `for x in list` cannot carry invariants.
+
+More examples: [examples/verified_loops/verified_loops.faro](../examples/verified_loops/verified_loops.faro).
 
 ### Leaving out proved checks (`--verify-elide`)
 

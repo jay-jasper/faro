@@ -1311,6 +1311,28 @@ fn test_checker_match_exhaustiveness() {
 }
 
 @test
+fn test_checker_undefined_reads_and_calls() {
+    let bad: Vec<String> = [
+        "fn f() -> i64 {\n    return nope\n}\n".to_string(),
+        "fn f() -> i64 {\n    return nope(1)\n}\n".to_string(),
+        "fn f() -> i64 {\n    return nope.len()\n}\n".to_string(),
+        "fn f() -> i64 {\n    return nope.x\n}\n".to_string(),
+        "fn f() -> i64 {\n    return 1 + g(nope)\n}\nfn g(a: i64) -> i64 { return a }\n".to_string(),
+        "fn f() -> i64 {\n    for i in 0..3 { let _ = i }\n    return nope + i\n}\n".to_string(),
+        "fn f() {\n    for i in 0..3 invariant nope > i { }\n}\n".to_string(),
+        "fn f() {\n    let g = |a: i64| a + nope\n}\n".to_string(),
+    ]
+    let mut i: usize = 0
+    while i < bad.len() {
+        let msg = helper_check_src(bad[i].as_str())
+        assert(msg.as_str().contains("E_UNDEFINED_IDENT"))
+        assert(msg.as_str().contains("'nope'"))
+        i = i + 1
+    }
+    assert(helper_check_src("struct P { a: i64 }\nenum E { A }\nstatic K: i64 = 4\nfn h(x: i64) -> i64 { return x }\nfn f(p: P, q: fn(i64) -> i64) -> i64 {\n    let g = h\n    let o: Option<i64> = None\n    let e = E.A\n    let _ = Vec.with_capacity(1).len() + String.new().len()\n    assert(o.is_none())\n    return g(K) + q(p.a) + i64.from_u8(1)\n}\n").len() == 0)
+}
+
+@test
 fn test_checker_undefined_ident_and_scopes() {
     let mut undef_prog = program_new()
     parse_into_program("fn f() -> i64 {\n    if true {\n        let mut scoped = 1\n        scoped = 2\n    }\n    scoped = 3\n    return 0\n}\n", inout undef_prog)
@@ -1319,6 +1341,7 @@ fn test_checker_undefined_ident_and_scopes() {
     assert(undef_diag.msg.as_str().contains("E_UNDEFINED_IDENT"))
     assert(undef_diag.msg.as_str().contains("'scoped'"))
     assert(undef_diag.line == 6)
+    assert(check_diag_line0(undef_diag) == 5)
 
     let mut match_bind_prog = program_new()
     parse_into_program("fn f(o: Option<i64>) -> i64 {\n    match o {\n        Some(v) => {\n            v = 10\n            return v\n        },\n        None => return 0,\n    }\n}\n", inout match_bind_prog)
@@ -1900,6 +1923,20 @@ fn test_phase3a_loop_clauses_in_every_backend() {
     assert(emit_arm64_macho_obj(a, inout skipped).len() > emit_arm64_macho_obj(b, inout skipped).len())
     assert(skipped.len() == 0)
 
+    let ranged = "pub fn up<T>(n: i64, x: T) -> i64 {\n    let mut s: i64 = 0\n    for i in 0..n\n        invariant s == i\n    {\n        s = s + 1\n    }\n    let run = |k: i64| { for j in 0..k invariant j <= n { } }\n    run(n)\n    return s\n}\npub fn g() -> i64 { return up(3, true) }\n"
+    let mut r = program_new()
+    parse_into_program(ranged, inout r)
+    assert(r.error_msg.len() == 0)
+    assert(check_program_semantics(r).len() == 0)
+    let rc = emit_c11_program(r, false)
+    assert(helper_replace(rc.as_str(), "loop invariant failed", "").len() + 2 * "loop invariant failed".len() == rc.len())
+    let mut incl = program_new()
+    parse_into_program("fn f() {\n    for i in 0..=3 invariant i > 0 { }\n}\n", inout incl)
+    assert(incl.error_msg.as_str().contains("only 'for i in a..b'"))
+    let mut dec = program_new()
+    parse_into_program("fn f() {\n    for i in 0..3 decreases i { }\n}\n", inout dec)
+    assert(dec.error_msg.as_str().contains("only for 'while'"))
+
     let mut twice = program_new()
     parse_into_program("fn f() {\n    let mut i: i64 = 1\n    while i > 0 decreases i decreases i { i = i - 1 }\n}\n", inout twice)
     assert(twice.error_msg.as_str().contains("only one 'decreases'"))
@@ -1915,6 +1952,11 @@ fn test_phase3a_verifier_proves_loops_and_rejects_false_contracts() {
     assert(helper_verify(good, false).as_str().contains("verify f ... PROVED (Z3, @total"))
     assert(helper_verify(good, true).as_str().contains("verify f ... PROVED (Z3, QF_BV, @total"))
 
+    let ranged = "@total\npub fn f(n: i64) -> i64 contract {\n    require n >= 0\n    ensure result == n\n} {\n    let mut s: i64 = 0\n    for i in 0..n invariant s == i { s = s + 1 }\n    return s\n}\npub fn up_to_max() -> u8 contract { ensure result == 255 } {\n    let hi: u8 = 255\n    let mut s: u8 = 0\n    for i in 0..hi invariant s == i { s = s + 1 }\n    return s\n}\n"
+    assert(helper_verify(ranged, false).as_str().contains("verify f ... PROVED (Z3, @total"))
+    assert(helper_verify(ranged, true).as_str().contains("verify f ... PROVED (Z3, QF_BV, @total"))
+    assert(helper_verify(ranged, false).as_str().contains("verify up_to_max ... PROVED"))
+
     // Each of these returned PROVED once, or would if the loop rules were wrong.
     let sig = "pub fn f(a: i64, c: bool) -> i64 contract { ensure result == 0 } {\n    let mut x: i64 = 0\n"
     let bodies: Vec<String> = [
@@ -1924,8 +1966,12 @@ fn test_phase3a_verifier_proves_loops_and_rejects_false_contracts() {
         "    while x < 5 invariant x == 0 { x = x + 1 }\n    return x\n}\n".to_string(),
         "    while x < 5 invariant x == 1 { x = 1 }\n    return 0\n}\n".to_string(),
         "    for i in 0..3 { x = i }\n    return x\n}\n".to_string(),
+        "    for i in 0..3 invariant x == 0 { x = i }\n    return x\n}\n".to_string(),
+        "    for i in 5..a invariant i >= 5 { x = 1 }\n    return x\n}\n".to_string(),
+        "    for i in 0..5 invariant i <= 3 { }\n    return 0\n}\n".to_string(),
+        "    for i in 5..3 invariant i <= 3 { }\n    return 0\n}\n".to_string(),
         "    let mut t: [i64; 2] = [0, 1]\n    t[0] = 5\n    return t[0]\n}\n".to_string(),
-        "    let y: u8 = 255\n    let z = y + 1\n    if z == 0 { return 1 }\n    return 0\n}\n".to_string(),
+        "    let y: u8 = 255\n    let z = u8.wrapping_add(y, 1)\n    if z == 0 { return 1 }\n    return 0\n}\n".to_string(),
         "    if a == -7 && a / 2 == -3 { return 1 }\n    return 0\n}\n".to_string(),
         "    let y: u64 = 18446744073709551615\n    if y > 5 { return 1 }\n    return 0\n}\n".to_string(),
     ]
@@ -1953,6 +1999,16 @@ fn test_phase3a_verifier_proves_loops_and_rejects_false_contracts() {
     assert(c.as_str().contains("faro_add_i64("))
     assert(c.as_str().contains("/* bounds elided: Z3 PROVED */"))
     assert(!c.as_str().contains("ensure failed"))
+
+    // Proved, because it never runs. The C compiler still rejects an unchecked overflow here.
+    let mut dead = program_new()
+    parse_into_program("pub fn f(a: i32) -> i32 contract {\n    require a > 0\n    ensure result == 0\n} {\n    let z = a - 1\n    if a < 0 {\n        let x = i32.wrapping_sub(2147483646, 7) + 4102\n        let y = a / i32.from_i64(0)\n        return x + y\n    }\n    return 0\n}\n", inout dead)
+    let dead_names = verify_mark_proved(inout dead)
+    assert(dead_names.len() == 1)
+    let dc = emit_c11_program_opts(dead, false, false, dead_names)
+    assert(dc.as_str().contains("faro_add_i32("))
+    assert(dc.as_str().contains("faro_div_i32("))
+    assert(dc.as_str().contains("/* arith elided: Z3 PROVED */"))
 }
 
 // Traps if `ensure` reads the local `a` instead of the parameter.
@@ -2089,6 +2145,16 @@ fn test_phase2a_unique_linear_checks() {
     sb4.push_str(tok)
     sb4.push_str("fn f(flag: bool) -> i64 {\n    let t = Tok(id: 1)\n    if flag {\n        return consume(t)\n    }\n    return consume(t)\n}\n")
     assert(helper_check_src(sb4.finish().as_str()).len() == 0)
+
+    // `?` may leave the function while `t` is still owed.
+    let mut sb5 = StringBuilder.new()
+    sb5.push_str(tok)
+    sb5.push_str("fn g() -> Result<i64, String> { return Ok(1) }\nfn f() -> Result<i64, String> {\n    let t = Tok(id: 1)\n    let x = g()?\n    return Ok(x + consume(t))\n}\n")
+    assert(helper_check_src(sb5.finish().as_str()).as_str().contains("E_UNIQUE_NOT_CONSUMED"))
+    let mut sb6 = StringBuilder.new()
+    sb6.push_str(tok)
+    sb6.push_str("fn g(a: i64) -> Result<i64, String> { return Ok(a) }\nfn f() -> Result<i64, String> {\n    let t = Tok(id: 1)\n    let x = g(consume(t))?\n    let u = Tok(id: 2)\n    defer { let _ = consume(u) }\n    return Ok(x + g(1)?)\n}\n")
+    assert(helper_check_src(sb6.finish().as_str()).len() == 0)
 
     let plain_vec = "fn take_vec(v: Vec<i64>) -> usize {\n    return v.len()\n}\nfn f() -> usize uses [Alloc] {\n    let v: Vec<i64> = Vec.new()\n    let a = take_vec(v)\n    return a + take_vec(v)\n}\n"
     assert(helper_check_src(plain_vec).len() == 0)

@@ -111,20 +111,6 @@ fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc
     return prog
 }
 
-fn cli_diag_zero_based_line(diag: CheckDiag) -> i64 {
-    let m = diag.msg.as_str()
-    let mut line = diag.line
-    if m.starts_with("E_NON_EXHAUSTIVE_MATCH:") || m.starts_with("E_UNDEFINED_IDENT:") || m.starts_with("E_IMMUTABLE_ASSIGN:") || m.starts_with("E_INOUT_ALIAS:") || m.starts_with("E_USE_AFTER_MOVE:") {
-        if line > 0 {
-            line = line - 1
-        }
-    }
-    if line < 0 {
-        line = 0
-    }
-    return line
-}
-
 fn cli_verify_frozen_inputs(raw_files: Vec<String>, json_errors: bool) uses [Alloc, Fs, Process, Io] {
     let mut verified_dir = false
     let mut i: usize = 0
@@ -202,7 +188,7 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
     prog.dep_policies = policies
     let diag = check_program_diag(prog)
     if diag.msg.len() > 0 {
-        let err_line = cli_diag_zero_based_line(diag)
+        let err_line = check_diag_line0(diag)
         cli_print_error_at(diag.msg.as_str(), err_line, diag.col)
         Io.exit(1)
     }
@@ -608,7 +594,10 @@ fn cli_compile_c11_opts(
     inc_sb.push_str(rt_dir)
     let inc_flag = inc_sb.finish()
     let rt_c = cli_join_path(rt_dir, "faro_rt.c")
-    let header = cli_read_or_empty(cli_join_path(rt_dir, "faro_rt.h").as_str())
+    let mut hdr_sb = StringBuilder.new()
+    hdr_sb.push_str(cli_read_or_empty(cli_join_path(rt_dir, "faro_rt.h").as_str()).as_str())
+    hdr_sb.push_str(cli_read_or_empty(cli_join_path(rt_dir, "faro_arith.h").as_str()).as_str())
+    let header = hdr_sb.finish()
     let cc_version = cli_cc_version()
 
     let mut use_lto = release_mode

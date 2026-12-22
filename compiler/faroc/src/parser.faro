@@ -1089,6 +1089,22 @@ fn p_make_expr_call_typed(inout prog: Program, kind: ExprKind, recv: i64, name: 
     ))
 }
 
+fn p_wrapping_op(prog: Program, recv: i64, member: str) -> str {
+    if recv < 0 || prog.exprs[usize.from_i64(recv)].kind != ExprKind.ExprIdent || !cg_is_int_kind(cg_type_kind_from_name(prog.exprs[usize.from_i64(recv)].name.as_str())) {
+        return ""
+    }
+    if ast_str_eq(member, "wrapping_add") {
+        return "+%"
+    }
+    if ast_str_eq(member, "wrapping_sub") {
+        return "-%"
+    }
+    if ast_str_eq(member, "wrapping_mul") {
+        return "*%"
+    }
+    return ""
+}
+
 fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> i64 {
     let mut expr_id = p_parse_primary(inout p, inout prog)
     while !p.has_error {
@@ -1098,7 +1114,17 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
             let member = p_expect_ident(inout p, "field or method name")
             if p_eat(inout p, TokKind.LParen) {
                 let args_range = p_parse_call_args(inout p, inout prog)
-                expr_id = p_make_expr_call(inout prog, ExprKind.ExprMethod, expr_id, member, args_range)
+                let wrap_op = p_wrapping_op(prog, expr_id, member.as_str())
+                if wrap_op.len() == 0 {
+                    expr_id = p_make_expr_call(inout prog, ExprKind.ExprMethod, expr_id, member, args_range)
+                } else if args_range.len != 2 {
+                    p_fail(inout p, p_peek(p, 0), "wrapping arithmetic takes two arguments")
+                } else {
+                    let ty = type_ref_simple(cg_type_kind_from_name(prog.exprs[usize.from_i64(expr_id)].name.as_str()), prog.exprs[usize.from_i64(expr_id)].name.as_str())
+                    let a = p_make_expr_cast(inout prog, prog.expr_ids[usize.from_i64(args_range.start)], ty)
+                    let b = p_make_expr_cast(inout prog, prog.expr_ids[usize.from_i64(args_range.start + 1)], ty)
+                    expr_id = p_make_expr_binary(inout prog, wrap_op, a, b)
+                }
             } else {
                 let mut is_enum_lit = false
                 let mut enum_name = "".to_string()
@@ -1811,6 +1837,34 @@ fn p_at_loop_clause(p: Parser) -> bool {
     return t.kind == TokKind.Ident && (ast_str_eq(t.text.as_str(), "invariant") || ast_str_eq(t.text.as_str(), "decreases"))
 }
 
+// `for_kind` is empty for `while`, else the form of the `for` loop. An inclusive range has no value
+// for its variable after the last pass, so an invariant would have nothing to speak about there.
+fn p_parse_loop_clauses(inout p: Parser, inout prog: Program, for_kind: str, inout dec_expr: i64) -> IdRange {
+    let mut inv_ids: Vec<i64> = Vec.new()
+    while !p.has_error && p_at_loop_clause(p) {
+        p_skip_semis(inout p)
+        let clause = p_bump(inout p)
+        let is_invariant = ast_str_eq(clause.text.as_str(), "invariant")
+        if for_kind.len() > 0 && !is_invariant {
+            p_fail(inout p, clause, "a 'for' loop always ends; 'decreases' is only for 'while'")
+        } else if for_kind.len() > 0 && !ast_str_eq(for_kind, "a..b") {
+            p_fail(inout p, clause, "among 'for' loops only 'for i in a..b' can have an 'invariant'")
+        }
+        let clause_expr = p_parse_expr(inout p, inout prog, false)
+        if is_invariant {
+            inv_ids.push(clause_expr)
+        } else if dec_expr >= 0 {
+            p_fail(inout p, clause, "a loop can have only one 'decreases' clause")
+        } else {
+            dec_expr = clause_expr
+        }
+        if !p_at_loop_clause(p) {
+            p_skip_semis(inout p)
+        }
+    }
+    return p_append_expr_ids(inout prog, inv_ids)
+}
+
 fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
     if !p_enter_depth(inout p) {
         return -1
@@ -1861,24 +1915,8 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.KwWhile {
         let _ = p_bump(inout p)
         let cond = p_parse_expr(inout p, inout prog, false)
-        let mut inv_ids: Vec<i64> = Vec.new()
         let mut dec_expr: i64 = -1
-        while !p.has_error && p_at_loop_clause(p) {
-            p_skip_semis(inout p)
-            let clause = p_bump(inout p)
-            let clause_expr = p_parse_expr(inout p, inout prog, false)
-            if ast_str_eq(clause.text.as_str(), "invariant") {
-                inv_ids.push(clause_expr)
-            } else if dec_expr >= 0 {
-                p_fail(inout p, clause, "a loop can have only one 'decreases' clause")
-            } else {
-                dec_expr = clause_expr
-            }
-            if !p_at_loop_clause(p) {
-                p_skip_semis(inout p)
-            }
-        }
-        let inv_range = p_append_expr_ids(inout prog, inv_ids)
+        let inv_range = p_parse_loop_clauses(inout p, inout prog, "", inout dec_expr)
         let body = p_parse_block(inout p, inout prog)
         return ast_add_stmt(inout prog, StmtNode(
             kind: StmtKind.StmtWhile,
@@ -1912,6 +1950,8 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
                 let _ = p_expect(inout p, TokKind.DotDot, "'..' or '..='")
             }
             let end_expr = p_parse_expr(inout p, inout prog, false)
+            let mut dec_expr: i64 = -1
+            let inv_range = p_parse_loop_clauses(inout p, inout prog, if inclusive { "a..=b" } else { "a..b" }, inout dec_expr)
             let body = p_parse_block(inout p, inout prog)
             return ast_add_stmt(inout prog, StmtNode(
                 kind: StmtKind.StmtForRange,
@@ -1927,11 +1967,13 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
                 then_len: body.len,
                 else_start: 0,
                 else_len: 0,
-                arm_start: 0,
-                arm_len: 0,
+                arm_start: inv_range.start,
+                arm_len: inv_range.len,
                 line: stmt_line,
             ))
         }
+        let mut dec_expr: i64 = -1
+        let _ = p_parse_loop_clauses(inout p, inout prog, "in", inout dec_expr)
         let body = p_parse_block(inout p, inout prog)
         return ast_add_stmt(inout prog, StmtNode(
             kind: StmtKind.StmtForEach,

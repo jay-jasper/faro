@@ -75,9 +75,24 @@ pub fn triple(n: i64) -> i64 contract {
     return acc
 }
 
+@total
+pub fn count_negative(t: [i64; 8]) -> i64 contract {
+    ensure result >= 0 && result <= 8
+} {
+    let mut n: i64 = 0
+    for i in 0..8
+        invariant n >= 0 && n <= i
+    {
+        if t[i] < 0 {
+            n = n + 1
+        }
+    }
+    return n
+}
+
 pub fn main() uses [Alloc, Io] {
     let t: [i64; 8] = [1, 2, -3, 4, 5, 6, 7, 8]
-    let vals: Vec<i64> = [count_up(9), div_by_subtraction(17, 5), count_nonneg(t), triple(7)]
+    let vals: Vec<i64> = [count_up(9), div_by_subtraction(17, 5), count_nonneg(t), triple(7), count_negative(t)]
     let mut i: usize = 0
     while i < vals.len() {
         Io.print(vals[i].to_string().as_str())

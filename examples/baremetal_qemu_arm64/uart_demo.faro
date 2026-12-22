@@ -1,58 +1,35 @@
-@repr(C)
-pub struct Pl011Regs {
-    dr: Volatile<u32>,
-    _reserved: [u32; 5],
-    fr: Volatile<u32>,
-}
+// PL011 UART of QEMU's `virt` machine.
+static UART_BASE: usize = 0x09000000
+static UART_DATA: usize = 0x00
+static UART_FLAGS: usize = 0x18
+static TX_FIFO_FULL: u32 = 0x20
 
-comptime { assert(size_of(Pl011Regs) == 28) }
-
-pub cap Uart {
-    fn write_byte(inout self, b: u8)
-}
-
-pub unique struct Pl011Uart {
-    regs: Mmio<Pl011Regs>,
-}
-
-impl Pl011Uart {
-    pub fn new(take regs: Mmio<Pl011Regs>) -> Pl011Uart {
-        return Pl011Uart(regs: regs)
+fn uart_write_byte(b: u8) uses [Hardware] {
+    while (unsafe { Hardware.mmio_read_u32(UART_BASE + UART_FLAGS) } & TX_FIFO_FULL) != 0 {
+        Hardware.pause()
     }
+    unsafe { Hardware.mmio_write_u32(UART_BASE + UART_DATA, u32.from_u8(b)) }
+}
 
-    pub fn discard(take self) {
+fn uart_print(s: str) uses [Hardware] {
+    for i in 0..s.len() {
+        uart_write_byte(s.byte_at(i))
     }
 }
 
-impl Uart for Pl011Uart uses [Hardware] {
-    fn write_byte(inout self, b: u8) {
-        while (self.regs.fr.read() & 0x20) != 0 {}
-        self.regs.dr.write(u32.from_u8(b))
-    }
-}
-
-fn uart_print(s: str) {
-    for b in s.bytes() {
-        Uart.write_byte(b)
+fn halt() uses [Hardware] {
+    while true {
+        unsafe { Hardware.asm("wfe") }
     }
 }
 
 @panic_handler
-pub fn kernel_panic(info: PanicInfo) -> Never uses [Hardware] {
-    while true {
-        unsafe { Hardware.asm("wfe") }
-    }
+fn kernel_panic() uses [Hardware] {
+    halt()
 }
 
 @export("kernel_main")
-pub fn kernel_main() -> Never uses [Hardware] {
-    let regs: Mmio<Pl011Regs> = unsafe { Hardware.map(0x0900_0000) }
-    let mut uart0 = Pl011Uart.new(regs)
-    with { Uart: inout uart0 } {
-        uart_print("FARO ARM64 OK\n")
-    }
-    uart0.discard()
-    while true {
-        unsafe { Hardware.asm("wfe") }
-    }
+pub fn kernel_main() uses [Hardware] {
+    uart_print("FARO ARM64 OK\n")
+    halt()
 }

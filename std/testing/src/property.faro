@@ -8,10 +8,10 @@ pub struct I64Pair {
 
 // SplitMix64. The state must not leave this file: it is no source of secure randomness.
 fn prop_next(inout state: u64) -> u64 {
-    state = state + 0x9e3779b97f4a7c15
+    state = u64.wrapping_add(state, 0x9e3779b97f4a7c15)
     let mut z = state
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z = u64.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9)
+    z = u64.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb)
     return z ^ (z >> 31)
 }
 

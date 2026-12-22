@@ -1,15 +1,15 @@
 # Speed before and after the safety and optimization work
 
-- **Old:** `faroc` built from commit `52e2afa`, before the work. **New:** `faroc` with all changes up to property testing and SBOM.
+- **Old:** `faroc` built from commit `52e2afa`, before the work. **New:** `faroc` with all changes up to inlined overflow checks.
 - **Date:** 2026-12-22, `Darwin 27.3.0 arm64`, Apple clang, `-O2` (`--release`: `-O3` with link-time optimization).
-- **Method:** least CPU time (user and system) of 5 rounds; runs of the versions alternate. The machine was under other load, so small differences (a few percent) mean nothing.
+- **Method:** least CPU time (user and system) of 4 rounds; runs of the versions alternate. The machine was under other load, so small differences (a few percent) mean nothing.
 
 ## Compiler
 
 | | old | new |
 | --- | ---: | ---: |
-| Translate the 13 old compiler sources to C | 1.50 s | 0.31 s |
-| `faroc` binary | 1,897,432 bytes | 2,168,344 bytes |
+| Translate the 13 old compiler sources to C | 1.47 s | 0.32 s |
+| `faroc` binary | 1,897,432 bytes | 2,223,224 bytes |
 
 `faroc build` also reuses C objects now. For `examples/verified_ai/verified_math.faro`, a build took 2.85 s with an empty cache and 0.17 s when repeated (one measurement each, wall time).
 
@@ -17,14 +17,14 @@
 
 | Workload | old | new | new `--release` | new / old |
 | --- | ---: | ---: | ---: | ---: |
-| integer loop (100M steps) | 0.357 s | 0.401 s | 0.369 s | 1.12 |
-| recursion (fib 38) | 0.110 s | 0.279 s | 0.173 s | 2.53 |
-| sieve (5M, 4 rounds) | 0.400 s | 0.394 s | 0.250 s | 0.98 |
-| structs in a vector (40M reads) | 0.306 s | 0.101 s | 0.036 s | 0.33 |
-| strings (3M short ones) | 0.368 s | 0.381 s | 0.339 s | 1.03 |
+| integer loop (100M steps) | 0.337 s | 0.325 s | 0.325 s | 0.96 |
+| recursion (fib 38) | 0.107 s | 0.130 s | 0.130 s | 1.21 |
+| sieve (5M, 4 rounds) | 0.365 s | 0.332 s | 0.279 s | 0.91 |
+| structs in a vector (40M reads) | 0.310 s | 0.063 s | 0.023 s | 0.20 |
+| strings (3M short ones) | 0.334 s | 0.347 s | 0.314 s | 1.04 |
 
-- Reading structs out of a vector is three times as fast, because reads that only borrow no longer touch reference counts.
-- Signed `+`, `-` and `*` now trap on overflow, which the old compiler left unchecked. Integer loops pay about 12% for it. Recursion that does nothing but add is the worst case: 2.5 times slower.
+- Reading structs out of a vector is five times as fast, because reads that only borrow no longer touch reference counts.
+- `+`, `-` and `*` now trap on overflow, signed and unsigned, which the old compiler left unchecked. The checks are inlined, so loops do not get slower. Recursion that does little but add pays about 20%.
 - Where `faroc verify` proves that a check cannot fail, `--verify-elide` removes it.
 
 ## Run it again

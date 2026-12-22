@@ -2790,6 +2790,29 @@ fn cg_gen_logical_expr(prog: Program, inout cg: Cg, e: ExprNode, is_and: bool, i
     return ExprRes(c_expr: res_tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
 }
 
+// No local variable or call in it, so the C compiler may know its value.
+fn cg_is_constant_tree(prog: Program, expr_id: i64) -> bool {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    match e.kind {
+        ExprKind.ExprInt => return true,
+        ExprKind.ExprCast => return cg_is_constant_tree(prog, e.left),
+        ExprKind.ExprUnary => return cg_is_constant_tree(prog, e.left),
+        ExprKind.ExprBinary => return cg_is_constant_tree(prog, e.left) && cg_is_constant_tree(prog, e.right),
+        ExprKind.ExprMethod => return e.name.as_str().starts_with("from_") && e.arg_len == 1 && cg_is_constant_tree(prog, prog.expr_ids[usize.from_i64(e.arg_start)]),
+        ExprKind.ExprIdent => {
+            let mut i: usize = 0
+            while i < prog.statics.len() {
+                if !prog.statics[i].is_mut && ast_str_eq(prog.statics[i].name.as_str(), e.name.as_str()) {
+                    return true
+                }
+                i = i + 1
+            }
+            return false
+        },
+        _ => return false,
+    }
+}
+
 fn cg_gen_binary_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
     let mut folded = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
     if cg_try_fold_const(prog, expr_id, expected_ty, inout folded) {
@@ -2855,8 +2878,10 @@ fn cg_gen_binary_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ex
         res_ty = type_ref_simple(TypeKind.TyBool, "bool")
     }
     if !is_cmp && cg_is_int_kind(res_ty.kind) {
-        // Two constants keep the check: C compilers reject an overflow they can see, even in dead code.
-        let proved = e.bool_val && !(cg_const_int_as(prog, e.left, res_ty.kind).ok && cg_const_int_as(prog, e.right, res_ty.kind).ok)
+        // Constant operands keep the check: C compilers reject an overflow or a division by zero
+        // they can see, even in dead code.
+        let is_div = ast_str_eq(op, "/") || ast_str_eq(op, "%")
+        let proved = e.bool_val && !(cg_is_constant_tree(prog, e.right) && (is_div || cg_is_constant_tree(prog, e.left)))
         return ExprRes(c_expr: cg_int_arith_expr(prog, op, e.right, proved, res_ty, lhs.c_expr.as_str(), rhs.c_expr.as_str()), ty: res_ty)
     }
     let mut sb = StringBuilder.new()
@@ -2895,31 +2920,33 @@ fn cg_int_suffix(k: TypeKind) -> str {
     }
 }
 
-// Signed + - * / % and negation trap on overflow; unsigned + - * wrap. Division by zero and
-// shifts by at least the bit width always trap. The ARM64 and Wasm backends follow this too.
-// shortcut: the spec also wants unsigned overflow to trap; needs `wrapping_*` methods for the hash code in std first.
+// + - * / % and negation trap on overflow; +% -% *% wrap. Division by zero and shifts by at
+// least the bit width always trap. The ARM64 and Wasm backends follow this too.
 fn cg_int_arith_expr(prog: Program, op: str, rhs_id: i64, proved: bool, ty: TypeRef, l: str, r: str) -> String {
     let c_ty = cg_c_type(prog, ty)
     let is_signed = ty.kind == TypeKind.TyI64 || ty.kind == TypeKind.TyI32
     let is_div = ast_str_eq(op, "/") || ast_str_eq(op, "%")
     let is_shift = ast_str_eq(op, "<<") || ast_str_eq(op, ">>")
     let is_arith = is_div || ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*")
+    let wraps = ast_op_wraps(op)
     let rc = cg_const_int_as(prog, rhs_id, ty.kind)
     let mut sb = StringBuilder.new()
 
-    if ty.kind == TypeKind.TyI64 && is_arith && proved {
+    if is_arith && proved {
         sb.push_str("/* arith elided: Z3 PROVED */ ((")
+        sb.push_str(c_ty.as_str())
+        sb.push_str(")((")
         sb.push_str(l)
         sb.push_str(") ")
         sb.push_str(op)
         sb.push_str(" (")
         sb.push_str(r)
-        sb.push_str("))")
+        sb.push_str(")))")
         return sb.finish()
     }
 
     let safe_div = is_div && rc.ok && rc.val != 0 && rc.val != -1
-    if (is_div && !safe_div) || (is_signed && is_arith && !is_div) {
+    if is_arith && !safe_div {
         if ast_str_eq(op, "+") {
             sb.push_str("faro_add_")
         } else if ast_str_eq(op, "-") {
@@ -2940,11 +2967,11 @@ fn cg_int_arith_expr(prog: Program, op: str, rhs_id: i64, proved: bool, ty: Type
         return sb.finish()
     }
 
-    // Shift left through the unsigned type: C leaves signed left shifts undefined.
+    // Shift left and wrap through the unsigned type: C leaves the signed operations undefined.
     sb.push_str("((")
     sb.push_str(c_ty.as_str())
     sb.push_str(")((")
-    if is_signed && ast_str_eq(op, "<<") {
+    if is_signed && (wraps || ast_str_eq(op, "<<")) {
         sb.push_str("(u")
         sb.push_str(c_ty.as_str())
         sb.push_str(")(")
@@ -2954,7 +2981,7 @@ fn cg_int_arith_expr(prog: Program, op: str, rhs_id: i64, proved: bool, ty: Type
         sb.push_str(l)
     }
     sb.push_str(") ")
-    sb.push_str(op)
+    sb.push_str(if wraps { op.slice(0, 1) } else { op })
     sb.push_str(" (")
     if is_shift && !(rc.ok && rc.val >= 0 && rc.val < cg_int_bits(ty.kind)) {
         sb.push_str("faro_shift_amt((uint64_t)(")
@@ -2962,6 +2989,12 @@ fn cg_int_arith_expr(prog: Program, op: str, rhs_id: i64, proved: bool, ty: Type
         sb.push_str("), ")
         sb.push_str(cg_int_bits(ty.kind).to_string().as_str())
         sb.push_str("u, __FILE__, (uint32_t)__LINE__)")
+    } else if is_signed && wraps {
+        sb.push_str("(u")
+        sb.push_str(c_ty.as_str())
+        sb.push_str(")(")
+        sb.push_str(r)
+        sb.push_str(")")
     } else {
         sb.push_str(r)
     }
@@ -3116,7 +3149,7 @@ fn cg_scan_mutated_range(prog: Program, reads_pure: bool, start: i64, len: i64, 
         cg_scan_mutated_range(prog, reads_pure, s.else_start, s.else_len, inout names)
         if s.kind == StmtKind.StmtMatch {
             cg_scan_mutated_arms(prog, reads_pure, s.arm_start, s.arm_len, inout names)
-        } else if s.kind == StmtKind.StmtWhile {
+        } else if s.kind == StmtKind.StmtWhile || s.kind == StmtKind.StmtForRange {
             let mut ii: i64 = 0
             while ii < s.arm_len {
                 cg_scan_mutated_expr(prog, reads_pure, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout names)
@@ -4304,7 +4337,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
         let sub = cg_gen_expr(prog, inout cg, e.left, expected_ty, inout out, indent)
         let mut sb = StringBuilder.new()
         if sub.ty.kind == TypeKind.TyI64 {
-            if e.bool_val {
+            if e.bool_val && !cg_is_constant_tree(prog, e.left) {
                 sb.push_str("/* arith elided: Z3 PROVED */ (-(")
                 sb.push_str(sub.c_expr.as_str())
                 sb.push_str("))")
@@ -4317,6 +4350,8 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
             sb.push_str("faro_neg_i32((")
             sb.push_str(sub.c_expr.as_str())
             sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+        } else if cg_is_int_kind(sub.ty.kind) {
+            return ExprRes(c_expr: cg_int_arith_expr(prog, "-", e.left, e.bool_val, sub.ty, "0", sub.c_expr.as_str()), ty: sub.ty)
         } else {
             let c_ty = cg_c_type(prog, sub.ty)
             sb.push_str("((")
@@ -7513,9 +7548,11 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str(more.as_str())
         } else {
             out.push_str("; ")
-            out.push_str(ivar.as_str())
-            out.push_str(" < ")
-            out.push_str(end_tmp.as_str())
+            if s.arm_len == 0 {
+                out.push_str(ivar.as_str())
+                out.push_str(" < ")
+                out.push_str(end_tmp.as_str())
+            }
             out.push_str("; ")
             out.push_str(ivar.as_str())
             out.push_str("++")
@@ -7525,6 +7562,16 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         out.push_str("(void)")
         out.push_str(ivar.as_str())
         out.push_str(";\n")
+        if s.arm_len > 0 {
+            // As in `while`, invariants also hold when the loop ends, with the variable at `b`.
+            cg_emit_invariant_checks(prog, inout cg, s, inout out, indent + 4)
+            cg_push_indent(inout out, indent + 4)
+            out.push_str("if (")
+            out.push_str(ivar.as_str())
+            out.push_str(" >= ")
+            out.push_str(end_tmp.as_str())
+            out.push_str(") { break; }\n")
+        }
 
         let body_term = cg_gen_stmt_range(prog, inout cg, s.then_start, s.then_len, inout out, indent + 4)
         if !body_term {
@@ -10221,6 +10268,13 @@ fn cg_collect_free_stmts(prog: Program, start: i64, len: i64, outer_vars: Vec<Va
             if s.name.len() > 0 && !ast_str_eq(s.name.as_str(), "_") {
                 inner_vars.push(s.name)
             }
+            if s.kind == StmtKind.StmtForRange {
+                let mut ii: i64 = 0
+                while ii < s.arm_len {
+                    cg_collect_free_expr(prog, prog.expr_ids[usize.from_i64(s.arm_start + ii)], outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
+                    ii = ii + 1
+                }
+            }
             cg_collect_free_stmts(prog, s.then_start, s.then_len, outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
             cg_pop_str_vec_to(inout inner_vars, saved)
         } else if s.kind == StmtKind.StmtDefer || s.kind == StmtKind.StmtUnsafe {
@@ -10549,6 +10603,11 @@ fn cg_resolve_stmts(inout prog: Program, inout cg: Cg, start: i64, len: i64, ino
             let saved = cg.vars.len()
             if s.name.len() > 0 && !ast_str_eq(s.name.as_str(), "_") {
                 cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: lty, is_inout: false, is_borrowed: false, scope_depth: 0))
+            }
+            let mut ii: i64 = 0
+            while ii < s.arm_len {
+                cg_resolve_expr(inout prog, inout cg, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout resolved)
+                ii = ii + 1
             }
             cg_resolve_stmts(inout prog, inout cg, s.then_start, s.then_len, inout resolved)
             cg_pop_vars_to(inout cg, saved)
@@ -11770,6 +11829,13 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
         let lty = cg_infer_expr_ty(ms.dst, cg, new_start)
         let saved = cg.vars.len()
         cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: lty, is_inout: false, is_borrowed: false, scope_depth: 0))
+        let mut inv_ids: Vec<i64> = Vec.new()
+        let mut ii: i64 = 0
+        while ii < s.arm_len {
+            inv_ids.push(mono_clone_expr(src, inout ms, inout cg, src.expr_ids[usize.from_i64(s.arm_start + ii)], type_ref_simple(TypeKind.TyBool, "bool"), tp_names, tp_args))
+            ii = ii + 1
+        }
+        let inv_start = mono_append_expr_ids(inout ms.dst, inv_ids)
         let tstart = mono_clone_stmt_range(src, inout ms, inout cg, s.then_start, s.then_len, tp_names, tp_args)
         cg_pop_vars_to(inout cg, saved)
         return ast_add_stmt(inout ms.dst, StmtNode(
@@ -11786,8 +11852,8 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
             then_len: s.then_len,
             else_start: 0,
             else_len: 0,
-            arm_start: 0,
-            arm_len: 0,
+            arm_start: inv_start,
+            arm_len: s.arm_len,
             line: s.line,
         ))
     }

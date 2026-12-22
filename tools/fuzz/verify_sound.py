@@ -39,6 +39,8 @@ class ContractGen(Gen):
                 return f"({self.expr('bool', env, d)} {r.choice(['&&', '||'])} {self.expr('bool', env, d)})"
             return f"!{self.expr('bool', env, d)}"
         if k < 0.5:
+            if r.random() < (0.2 if TYPES[ty][1] else 0.6):
+                return f"{ty}.wrapping_{r.choice(['add', 'sub'])}({self.expr(ty, env, d)}, {self.expr(ty, env, d)})"
             return f"({self.expr(ty, env, d, typed)} {r.choice('+-')} {self.expr(ty, env, d)})"
         if k < 0.66:
             return f"({self.expr(ty, env, d, typed)} {r.choice('*/%')} {r.choice([1, 2, 3, 7, 10])})"
@@ -84,7 +86,14 @@ class ContractGen(Gen):
             elif k < 0.84 and self.ret:
                 out.append(f"{pad}if {self.expr('bool', env, 1)} {{ return {self.expr(self.ret, env, 1)} }}")
             elif k < 0.89 and depth > 0:
-                out.append(f"{pad}for i{self.n} in {r.randint(0, 2)}{r.choice(['..', '..='])}{r.randint(0, 4)} {{")
+                i, lo, hi, dots = f"i{self.n}", r.randint(0, 2), r.randint(0, 4), r.choice(["..", "..", "..="])
+                out.append(f"{pad}for {i} in {lo}{dots}{hi}")
+                if dots == "..":
+                    out.append(f"\t invariant {i} >= {lo} && {i} <= {max(lo, hi) - r.choice([0, 0, 0, 1])}")
+                    for name, ty in r.sample(muts, min(len(muts), r.randint(0, 2))):
+                        if ty != "bool":
+                            out.append(f"\t invariant {name} {r.choice(['>=', '<=', '!=', '<', '>'])} {r.choice([0, 0, 1, 100] + [i] * (ty == 'i64'))}")
+                out.append(f"{pad}{{")
                 out += self.block(env + [(f"i{self.n}", "i64")], muts, depth - 1, "for", ind + 1)
                 out.append(f"{pad}}}")
             elif k < 0.96 and depth > 0:

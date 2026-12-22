@@ -596,7 +596,7 @@ fn chk_scan_stmt_range_firewall(
             if de.msg.len() > 0 {
                 return de
             }
-            if s.kind == StmtKind.StmtWhile {
+            if s.kind == StmtKind.StmtWhile || s.kind == StmtKind.StmtForRange {
                 let dv = chk_scan_expr_ids_firewall(prog, pol, local_vars, s.arm_start, s.arm_len, s.line)
                 if dv.msg.len() > 0 {
                     return dv
@@ -1259,11 +1259,48 @@ fn chk_check_call_aliasing(prog: Program, inout ctx: ChkCtx, e: ExprNode, is_met
     }
 }
 
+// Functions the code generator provides.
+fn chk_is_builtin_fn(name: str) -> bool {
+    return ast_str_eq(name, "Some") || ast_str_eq(name, "Ok") || ast_str_eq(name, "Err") || ast_str_eq(name, "println") ||
+        ast_str_eq(name, "assert") || ast_str_eq(name, "assert_eq") || ast_str_eq(name, "panic")
+}
+
+// `role`: 0 for a value, 1 for the receiver of a method or field, 2 for a callee.
+fn chk_check_name(prog: Program, inout ctx: ChkCtx, name: str, role: i64, line: i64) uses [Alloc] {
+    if chk_find_var(ctx, name) >= 0 || chk_find_static_idx(prog, name) >= 0 || chk_find_fn_idx(prog, name) >= 0 || chk_find_extern_fn_idx(prog, name) >= 0 {
+        return
+    }
+    if role == 0 && ast_str_eq(name, "None") {
+        return
+    }
+    if role == 1 && (chk_is_known_named_type(prog, name) || chk_is_cap_namespace(name) || ast_str_eq(name, "Task") || cg_type_kind_from_name(name) != TypeKind.TyNamed) {
+        return
+    }
+    if role == 2 && (chk_is_builtin_fn(name) || chk_is_known_named_type(prog, name)) {
+        return
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("E_UNDEFINED_IDENT: undefined ")
+    sb.push_str(if role == 2 { "function" } else { "name" })
+    sb.push_str(" '")
+    sb.push_str(name)
+    sb.push_str("'")
+    chk_set_err(inout ctx, sb.finish(), line, 0)
+}
+
+fn chk_ident_name(prog: Program, expr_id: i64) -> String uses [Alloc] {
+    if expr_id >= 0 && prog.exprs[usize.from_i64(expr_id)].kind == ExprKind.ExprIdent && !prog.exprs[usize.from_i64(expr_id)].name.as_str().starts_with("__closure_") {
+        return prog.exprs[usize.from_i64(expr_id)].name
+    }
+    return "".to_string()
+}
+
 fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i64, move_ident: bool) uses [Alloc] {
     if expr_id < 0 || chk_has_err(ctx) {
         return
     }
     let e = prog.exprs[usize.from_i64(expr_id)]
+    let mut left_ok = false
     if e.kind == ExprKind.ExprIdent {
         if e.name.as_str().starts_with("__closure_") {
             let mut fi: usize = 0
@@ -1300,12 +1337,30 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
                     }
                     chk_mark_var_moved(inout ctx, e.name.as_str())
                 }
+            } else {
+                chk_check_name(prog, inout ctx, e.name.as_str(), 0, cur_line)
             }
         }
         return
     }
+    if e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprMethod || e.kind == ExprKind.ExprCall {
+        let target = chk_ident_name(prog, e.left)
+        if target.len() > 0 && chk_find_var(ctx, target.as_str()) < 0 {
+            chk_check_name(prog, inout ctx, target.as_str(), if e.kind == ExprKind.ExprCall { 2 } else { 1 }, cur_line)
+            if chk_has_err(ctx) {
+                return
+            }
+            left_ok = true
+        }
+    }
     if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprCast || e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprInoutArg || e.kind == ExprKind.ExprTry {
-        chk_check_expr_mode(prog, inout ctx, e.left, cur_line, false)
+        if !left_ok {
+            chk_check_expr_mode(prog, inout ctx, e.left, cur_line, false)
+        }
+        if e.kind == ExprKind.ExprTry {
+            // `?` may return right here.
+            chk_check_unconsumed_from(inout ctx, 0, cur_line, 0)
+        }
         return
     }
     if e.kind == ExprKind.ExprBinary || e.kind == ExprKind.ExprIndex {
@@ -1336,7 +1391,9 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
             if chk_has_err(ctx) {
                 return
             }
-            chk_check_expr_mode(prog, inout ctx, e.left, cur_line, false)
+            if !left_ok {
+                chk_check_expr_mode(prog, inout ctx, e.left, cur_line, false)
+            }
         }
         let mut i: i64 = 0
         while i < e.arg_len && !chk_has_err(ctx) {
@@ -1405,7 +1462,9 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
         if chk_has_err(ctx) {
             return
         }
-        chk_check_expr_mode(prog, inout ctx, e.left, cur_line, recv_move)
+        if !left_ok {
+            chk_check_expr_mode(prog, inout ctx, e.left, cur_line, recv_move)
+        }
         let mut i: i64 = 0
         while i < e.arg_len && !chk_has_err(ctx) {
             let arg_id = prog.expr_ids[usize.from_i64(e.arg_start + i)]
@@ -1661,6 +1720,14 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
     if s.kind == StmtKind.StmtForRange {
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
         chk_check_expr_mode(prog, inout ctx, s.idx_expr, s.line, false)
+        let n_vars = ctx.vars.len()
+        chk_push_var(inout ctx, s.name.as_str(), false)
+        let mut ii: i64 = 0
+        while ii < s.arm_len {
+            chk_check_expr_mode(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + ii)], s.line, false)
+            ii = ii + 1
+        }
+        chk_pop_vars_to(inout ctx.vars, n_vars)
         chk_check_loop_body(prog, inout ctx, s, s.name.as_str(), false)
         return
     }
@@ -1818,7 +1885,7 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef) -> CheckDiag uses [Alloc] {
     }
     chk_check_stmt_range(prog, inout ctx, fdef.body_stmt_start, fdef.body_stmt_len)
     if !chk_has_err(ctx) && !chk_stmt_range_always_returns(prog, fdef.body_stmt_start, fdef.body_stmt_len) {
-        chk_check_unconsumed_from(inout ctx, 0, fdef.decl_line, fdef.decl_col)
+        chk_check_unconsumed_from(inout ctx, 0, fdef.decl_line + 1, fdef.decl_col)
     }
     return CheckDiag(
         msg: ctx.err_msg,
@@ -2174,4 +2241,19 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
 
 pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
     return check_program_diag(prog).msg
+}
+
+// Statements number lines from 1 and declarations from 0; editors and the JSON output start at 0.
+pub fn check_diag_line0(diag: CheckDiag) -> i64 {
+    let m = diag.msg.as_str()
+    let mut line = diag.line
+    if m.starts_with("E_NON_EXHAUSTIVE_MATCH:") || m.starts_with("E_UNDEFINED_IDENT:") || m.starts_with("E_IMMUTABLE_ASSIGN:") || m.starts_with("E_INOUT_ALIAS:") || m.starts_with("E_USE_AFTER_MOVE:") || m.starts_with("E_UNIQUE_NOT_CONSUMED:") || m.starts_with("E_UNSAFE_REQUIRED:") {
+        if line > 0 {
+            line = line - 1
+        }
+    }
+    if line < 0 {
+        line = 0
+    }
+    return line
 }

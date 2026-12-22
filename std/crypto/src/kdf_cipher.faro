@@ -165,13 +165,13 @@ fn chacha20_le_u32(b: Vec<u8>, off: usize) -> u32 {
 }
 
 fn chacha20_qr(inout x: Vec<u32>, a: usize, b: usize, c: usize, d: usize) {
-    x[a] = x[a] + x[b]
+    x[a] = u32.wrapping_add(x[a], x[b])
     x[d] = chacha20_rotl(x[d] ^ x[a], 16)
-    x[c] = x[c] + x[d]
+    x[c] = u32.wrapping_add(x[c], x[d])
     x[b] = chacha20_rotl(x[b] ^ x[c], 12)
-    x[a] = x[a] + x[b]
+    x[a] = u32.wrapping_add(x[a], x[b])
     x[d] = chacha20_rotl(x[d] ^ x[a], 8)
-    x[c] = x[c] + x[d]
+    x[c] = u32.wrapping_add(x[c], x[d])
     x[b] = chacha20_rotl(x[b] ^ x[c], 7)
 }
 
@@ -211,7 +211,7 @@ fn chacha20_block(key: Vec<u8>, counter: u32, nonce: Vec<u8>) -> Vec<u8> uses [A
     let mut out: Vec<u8> = Vec.with_capacity(64)
     i = 0
     while i < 16 {
-        let w = x[i] + state[i]
+        let w = u32.wrapping_add(x[i], state[i])
         out.push(u8.from_u32(w & 0xFF))
         out.push(u8.from_u32((w >> 8) & 0xFF))
         out.push(u8.from_u32((w >> 16) & 0xFF))
@@ -237,7 +237,10 @@ pub fn chacha20_xor(key: Vec<u8>, counter: u32, nonce: Vec<u8>, input: str) -> S
             j = j + 1
         }
         offset = offset + 64
-        blk_counter = blk_counter + 1
+        // Traps rather than reuse key stream when the block counter runs out.
+        if offset < n {
+            blk_counter = blk_counter + 1
+        }
     }
     return sb.finish()
 }

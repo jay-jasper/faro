@@ -153,7 +153,7 @@ fn mcp_tool_check(id_str: str, code: str) -> String uses [Alloc] {
     } else {
         let diag = check_program_diag(prog)
         err_msg = diag.msg
-        err_line = diag.line
+        err_line = check_diag_line0(diag)
         err_col = diag.col
     }
 

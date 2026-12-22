@@ -432,9 +432,9 @@ fn wasm_arith_offset(op: str, uns: bool) -> i64 {
     if uns {
         u = 1
     }
-    if ast_str_eq(op, "+") { return 0 }
-    if ast_str_eq(op, "-") { return 1 }
-    if ast_str_eq(op, "*") { return 2 }
+    if op.byte_at(0) == 0x2B { return 0 }
+    if op.byte_at(0) == 0x2D { return 1 }
+    if op.byte_at(0) == 0x2A { return 2 }
     if ast_str_eq(op, "/") { return 3 + u }
     if ast_str_eq(op, "%") { return 5 + u }
     if ast_str_eq(op, "&") { return 7 }
@@ -457,11 +457,29 @@ fn wasm_emit_int_arith(prog: Program, inout ctx: WasmCtx, op: str, k: TypeKind, 
     if is_64 {
         opcode = opcode + 0x12
     }
-    let checked = off < 3 && (k == TypeKind.TyI64 || k == TypeKind.TyI32)
+    let checked = off < 3 && !ast_op_wraps(op)
+    let uns = wasm_is_unsigned(k)
     let rc = cg_const_int_as(prog, rhs_id, k)
     let saved = ctx.local_names.len()
 
-    if checked && k == TypeKind.TyI32 {
+    if checked && !is_64 && uns {
+        // Compute in 64 bits; a borrow gives a huge unsigned value, so one comparison is enough.
+        let b = wasm_alloc_local(inout ctx, "", TypeKind.TyI32)
+        let r = wasm_alloc_local(inout ctx, "", TypeKind.TyI64)
+        wasm_set(b, inout out)
+        out.push_byte(0xAD)
+        wasm_get(b, inout out)
+        out.push_byte(0xAD)
+        out.push_byte(opcode + 0x12)
+        wasm_set(r, inout out)
+        wasm_get(r, inout out)
+        out.push_byte(0x42)
+        wasm_push_i64(inout out, if k == TypeKind.TyU8 { 255 } else { 4294967295 })
+        out.push_byte(0x56)
+        wasm_trap_if(inout out)
+        wasm_get(r, inout out)
+        out.push_byte(0xA7)
+    } else if checked && !is_64 {
         // Compute in 64 bits, then require the result to fit.
         let b = wasm_alloc_local(inout ctx, "", TypeKind.TyI32)
         let r = wasm_alloc_local(inout ctx, "", TypeKind.TyI64)
@@ -489,7 +507,37 @@ fn wasm_emit_int_arith(prog: Program, inout ctx: WasmCtx, op: str, k: TypeKind, 
         wasm_get(b, inout out)
         out.push_byte(opcode)
         wasm_set(r, inout out)
-        if off == 2 {
+        if uns && off == 2 {
+            wasm_get(a, inout out)
+            wasm_get(b, inout out)
+            out.push_byte(0x84)
+            out.push_byte(0x42)
+            out.push_byte(0x20)
+            out.push_byte(0x88)
+            out.push_byte(0x50)
+            out.push_byte(0x45)
+            out.push_byte(0x04)
+            out.push_byte(0x40)
+            wasm_get(a, inout out)
+            out.push_byte(0x50)
+            out.push_byte(0x45)
+            out.push_byte(0x04)
+            out.push_byte(0x40)
+            wasm_get(r, inout out)
+            wasm_get(a, inout out)
+            out.push_byte(0x80)
+            wasm_get(b, inout out)
+            out.push_byte(0x52)
+            wasm_trap_if(inout out)
+            out.push_byte(0x0B)
+            out.push_byte(0x0B)
+        } else if uns {
+            // add: r < a; sub: a < b
+            wasm_get(if off == 0 { r } else { a }, inout out)
+            wasm_get(if off == 0 { a } else { b }, inout out)
+            out.push_byte(0x54)
+            wasm_trap_if(inout out)
+        } else if off == 2 {
             // Skip the division when both factors fit in 32 bits.
             wasm_get(a, inout out)
             out.push_byte(0xA7)
@@ -883,6 +931,16 @@ fn wasm_emit_ensures(prog: Program, inout ctx: WasmCtx, inout out: StringBuilder
     ctx.local_names = saved_names
 }
 
+fn wasm_emit_invariants(prog: Program, inout ctx: WasmCtx, s: StmtNode, inout out: StringBuilder) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < s.arm_len {
+        let _ = wasm_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + i)], TypeKind.TyBool, inout out)
+        out.push_byte(0x45)
+        wasm_trap_if(inout out)
+        i = i + 1
+    }
+}
+
 fn wasm_emit_for_range(prog: Program, inout ctx: WasmCtx, s: StmtNode, inout out: StringBuilder) uses [Alloc] {
     let saved = ctx.local_names.len()
     let mut exp_k = TypeKind.TyUnit
@@ -916,6 +974,7 @@ fn wasm_emit_for_range(prog: Program, inout ctx: WasmCtx, s: StmtNode, inout out
     }
     let brk = wasm_open(inout ctx, 0x02, inout out)
     let head = wasm_open(inout ctx, 0x03, inout out)
+    wasm_emit_invariants(prog, inout ctx, s, inout out)
     wasm_get(iv, inout out)
     wasm_get(end, inout out)
     out.push_byte(leave)
@@ -1070,13 +1129,7 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         ctx.loop_break_depths.push(break_abs)
         ctx.loop_cont_depths.push(cont_abs)
 
-        let mut ii: i64 = 0
-        while ii < s.arm_len {
-            let _ = wasm_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + ii)], TypeKind.TyBool, inout out)
-            out.push_byte(0x45)
-            wasm_trap_if(inout out)
-            ii = ii + 1
-        }
+        wasm_emit_invariants(prog, inout ctx, s, inout out)
         let _ = wasm_emit_expr(prog, inout ctx, s.expr, TypeKind.TyBool, inout out)
         out.push_byte(0x45)
         out.push_byte(0x0D)

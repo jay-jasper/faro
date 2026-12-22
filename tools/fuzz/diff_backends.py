@@ -34,6 +34,18 @@ pub fn for_incl_u8(a: u8) -> i64 {
     for i in a..=255 { s = s + i64.from_u8(i) }
     return s
 }
+pub fn for_invariant(a: i64, b: u8) -> i64 {
+    let mut s: i64 = 0
+    for i in a..5
+        invariant i != 3 && s < 40
+    {
+        if i == -4 { continue }
+        if i == -9 { break }
+        s = s + 7
+    }
+    for j in b..100 invariant j != 50 { s = s + 1 }
+    return s
+}
 pub fn pick(n: i64) -> i64 {
     match n {
         1 => { return 10 },
@@ -89,6 +101,24 @@ pub fn eight(a: i64, b: u8, c: i32, d: u32, e: u64, f: bool, g: i64, h: u8) -> i
 }
 """
 
+# Every checked and wrapping operation on every type, with known answers.
+ARITH = {"add": ("+", int.__add__), "sub": ("-", int.__sub__), "mul": ("*", int.__mul__)}
+FIXED += "".join(
+    f"pub fn chk_{op}_{t}(a: {t}, b: {t}) -> {t} {{ return a {sym} b }}\n"
+    f"pub fn wrap_{op}_{t}(a: {t}, b: {t}) -> {t} {{ return {t}.wrapping_{op}(a, b) }}\n"
+    for t in INTS for op, (sym, _) in ARITH.items())
+
+
+def arith_answer(name, args):
+    kind, op, ty = name.split("_")
+    bits, signed = TYPES[ty]
+    lo = -(2 ** (bits - 1)) if signed else 0
+    v = ARITH[op][1](*args)
+    if kind == "chk" and not lo <= v < lo + 2**bits:
+        return "trap"
+    v = (v - lo) % 2**bits + lo
+    return str(v - 2**64 if v >= 2**63 else v)
+
 
 class Gen:
     def __init__(self, rng):
@@ -128,6 +158,8 @@ class Gen:
             return f"!{self.expr('bool', env, d)}"
         if k < 0.55:
             op = r.choice(["+", "-", "+", "-", "*", "/", "%", "&", "|", "^", "&", "^"])
+            if op in "+-*" and r.random() < (0.3 if TYPES[ty][1] else 0.8):
+                return f"{ty}.wrapping_{ {'+': 'add', '-': 'sub', '*': 'mul'}[op]}({self.expr(ty, env, d)}, {self.expr(ty, env, d)})"
             # Mostly small right-hand sides: a program that always traps compares nothing.
             if op in "*/%" and r.random() < 0.85:
                 return f"({self.expr(ty, env, d, typed)} {op} {r.choice([1, 2, 3, 7, 10, 64])})"
@@ -330,9 +362,10 @@ def main():
     src = work / "gen.faro"
     src.write_text(FIXED + "".join(gen.function() for _ in range(a.functions)))
     i64 = "i64"
-    sigs = [("for_sum", [i64], i64), ("for_incl_u8", ["u8"], i64), ("pick", [i64], i64), ("pick_bool", ["bool"], i64),
+    sigs = [("for_sum", [i64], i64), ("for_incl_u8", ["u8"], i64), ("for_invariant", [i64, "u8"], i64), ("pick", [i64], i64), ("pick_bool", ["bool"], i64),
             ("guarded", [i64, i64], i64), ("trap_only", [i64, i64], i64), ("hidden_param", [i64], i64), ("fold_i32", ["i32"], "i32"), ("fold_u8", ["u8"], "u8"), ("fold_u32", ["u32"], "u32"), ("asserted", ["i32"], "i32"), ("fact", [i64], i64), ("many_locals", [i64, i64], i64),
             ("eight", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8"], i64)] + gen.fns
+    sigs += [(f"{kind}_{op}_{t}", [t, t], t) for kind in ("chk", "wrap") for op in ARITH for t in INTS]
     cases = [(n, [edge(t, rng) for t in ps], ps, r) for n, ps, r in sigs for _ in range(a.calls)]
 
     results = {}
@@ -358,6 +391,8 @@ def main():
     bad = 0
     for i, (n, args, _, _) in enumerate(cases):
         got = {b: r[i] for b, r in results.items()}
+        if n.startswith(("chk_", "wrap_")):
+            got["expected"] = arith_answer(n, args)
         if len(set(got.values())) != 1:
             bad += 1
             if bad <= 10:

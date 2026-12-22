@@ -533,13 +533,15 @@ fn arm64_emit_trap_if_false(prog: Program, inout ctx: Arm64Ctx, expr_id: i64, in
 // x0 = rn op rm, with the same traps and wrapping as the C11 backend (see cg_int_arith_expr).
 fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_kind: TypeKind, inout code: Vec<u32>) -> TypeKind uses [Alloc] {
     let op = e.op.as_str()
-    let is_add = ast_str_eq(op, "+")
-    let is_sub = ast_str_eq(op, "-")
+    let is_add = op.byte_at(0) == 0x2B
+    let is_sub = op.byte_at(0) == 0x2D
+    let is_mul = op.byte_at(0) == 0x2A
+    let checked = (is_add || is_sub || is_mul) && !ast_op_wraps(op)
     let ops = arm64_emit_operands(prog, inout ctx, e, expected_kind, is_add || is_sub, inout code)
     let k = ops.kind
     let rn = ops.rn
     let rm = ops.rm
-    let i64_checked = k == TypeKind.TyI64
+    let u64_checked = checked && (k == TypeKind.TyU64 || k == TypeKind.TyUsize)
     let rc = cg_const_int_as(prog, e.right, k)
 
     if is_add || is_sub {
@@ -552,24 +554,33 @@ fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_ki
         } else {
             code.push(arm64_rrr(w, 0, rn, rm))
         }
-        if i64_checked {
+        if checked && k == TypeKind.TyI64 {
             arm64_trap_unless(7, inout code)
+        } else if u64_checked && is_add {
+            arm64_trap_unless(3, inout code)
+        } else if u64_checked {
+            arm64_trap_unless(2, inout code)
         }
-    } else if ast_str_eq(op, "*") {
-        if i64_checked {
+    } else if is_mul {
+        if checked && k == TypeKind.TyI64 {
             code.push(arm64_rrr(0x9B407C00, 2, rn, rm)) // SMULH x2
+        } else if u64_checked {
+            code.push(arm64_rrr(0x9BC07C00, 2, rn, rm)) // UMULH x2
         }
         code.push(arm64_rrr(0x9B007C00, 0, rn, rm)) // MUL
-        if i64_checked {
+        if checked && k == TypeKind.TyI64 {
             code.push(0xEB80FC5F) // CMP x2, x0, ASR #63
             arm64_trap_unless(0, inout code)
+        } else if u64_checked {
+            code.push(0xB4000042) // CBZ x2, +2
+            code.push(0xD4200020)
         }
     } else if ast_str_eq(op, "/") || ast_str_eq(op, "%") {
         if !(rc.ok && rc.val != 0) {
             code.push(0xB5000040 | rm) // CBNZ rm, +2
             code.push(0xD4200020)
         }
-        if i64_checked && !(rc.ok && rc.val != -1) {
+        if k == TypeKind.TyI64 && !(rc.ok && rc.val != -1) {
             code.push(0xB100041F | (rm << 5)) // CMN rm, #1
             code.push(0xFA410800 | (rn << 5)) // CCMP rn, #1, #0, EQ: V only for MIN / -1
             arm64_trap_unless(7, inout code)
@@ -615,10 +626,16 @@ fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_ki
         arm64_fail(inout ctx, "uses an unsupported operator")
     }
 
-    if k == TypeKind.TyI32 && (is_add || is_sub || ast_str_eq(op, "*")) {
+    if checked && k == TypeKind.TyI32 {
         code.push(0xEB20C01F) // CMP x0, w0, SXTW
         arm64_trap_unless(0, inout code)
-    } else if k == TypeKind.TyU32 || k == TypeKind.TyU8 {
+    } else if checked && k == TypeKind.TyU32 {
+        code.push(0xEB20401F) // CMP x0, w0, UXTW
+        arm64_trap_unless(0, inout code)
+    } else if checked && k == TypeKind.TyU8 {
+        code.push(0xEB20001F) // CMP x0, w0, UXTB
+        arm64_trap_unless(0, inout code)
+    } else if k == TypeKind.TyU32 || k == TypeKind.TyU8 || (k == TypeKind.TyI32 && ast_op_wraps(op)) {
         arm64_emit_norm(k, 0, 0, inout code)
     }
     return k
@@ -725,7 +742,7 @@ fn arm64_emit_expr(prog: Program, inout ctx: Arm64Ctx, expr_id: i64, expected_ki
             code.push(0xEB20C01F) // CMP x0, w0, SXTW
             arm64_trap_unless(0, inout code)
         } else {
-            arm64_emit_norm(lk, 0, 0, inout code)
+            arm64_trap_unless(0, inout code) // Only 0 has an unsigned negation.
         }
         return lk
     }
@@ -854,6 +871,14 @@ fn arm64_emit_ensures(prog: Program, inout ctx: Arm64Ctx, inout code: Vec<u32>) 
     ctx.local_names = saved_names
 }
 
+fn arm64_emit_invariants(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout code: Vec<u32>) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < s.arm_len {
+        arm64_emit_trap_if_false(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + i)], inout code)
+        i = i + 1
+    }
+}
+
 fn arm64_emit_for_range(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout code: Vec<u32>) uses [Alloc] {
     let saved = ctx.local_names.len()
     let mut exp_k = TypeKind.TyUnit
@@ -881,6 +906,7 @@ fn arm64_emit_for_range(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout c
     }
     ctx.loop_depth = ctx.loop_depth + 1
     let head = code.len()
+    arm64_emit_invariants(prog, inout ctx, s, inout code)
     let a = arm64_read_slot(slot, 0, inout code)
     let b = arm64_read_slot(end_slot, 1, inout code)
     code.push(arm64_rrr(0xEB000000, 31, a, b))
@@ -1004,11 +1030,7 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
     if s.kind == StmtKind.StmtWhile {
         let head = code.len()
         ctx.loop_depth = ctx.loop_depth + 1
-        let mut ii: i64 = 0
-        while ii < s.arm_len {
-            arm64_emit_trap_if_false(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout code)
-            ii = ii + 1
-        }
+        arm64_emit_invariants(prog, inout ctx, s, inout code)
         let exits = arm64_emit_branch_false(prog, inout ctx, s.expr, inout code)
         arm64_emit_scope(prog, inout ctx, s.then_start, s.then_len, inout code)
         arm64_emit_b_to(inout ctx, inout code, head)

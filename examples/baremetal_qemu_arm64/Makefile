@@ -1,9 +1,10 @@
-FARO ?= cargo run --manifest-path ../../Cargo.toml -p faro-cli --
+FAROC ?= ../../build/faroc
+RUNTIME ?= ../../runtime
 CC ?= aarch64-linux-gnu-gcc
 QEMU ?= qemu-system-aarch64
 
 BUILD_DIR ?= build
-CFLAGS = -std=c11 -ffreestanding -fno-builtin -nostdlib -mgeneral-regs-only -O2 -Wall -Wextra -Werror -I$(BUILD_DIR)
+CFLAGS = -std=c11 -ffreestanding -fno-builtin -nostdlib -mgeneral-regs-only -O2 -Wall -Wextra -Werror -I$(RUNTIME)
 LDFLAGS = -nostdlib -ffreestanding -static -Wl,-T,linker.ld -Wl,--build-id=none
 
 .PHONY: all c check run clean
@@ -11,11 +12,11 @@ LDFLAGS = -nostdlib -ffreestanding -static -Wl,-T,linker.ld -Wl,--build-id=none
 all: $(BUILD_DIR)/kernel.elf
 
 check:
-	$(FARO) check uart_demo.faro
+	$(FAROC) check uart_demo.faro
 
 $(BUILD_DIR)/uart_demo.c: uart_demo.faro
 	@mkdir -p $(BUILD_DIR)
-	$(FARO) build --freestanding --emit=c uart_demo.faro -o $(BUILD_DIR)/uart_demo.c
+	$(FAROC) emit-c --freestanding -o $(BUILD_DIR)/uart_demo.c uart_demo.faro
 
 $(BUILD_DIR)/kernel.elf: $(BUILD_DIR)/uart_demo.c boot.S linker.ld
 	$(CC) $(CFLAGS) -c boot.S -o $(BUILD_DIR)/boot.o

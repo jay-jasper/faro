@@ -109,36 +109,7 @@ static inline uint32_t faro_shift_amt(uint64_t n, uint32_t bits, const char *fil
     return (uint32_t)n;
 }
 
-/* Checked integer arithmetic */
-#define FARO_DECL_SIGNED_ARITH(SUFFIX, T)                                           \
-    T faro_add_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_sub_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_mul_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_div_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_rem_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_neg_##SUFFIX(T a, const char *file, uint32_t offset);
-
-#define FARO_DECL_UNSIGNED_ARITH(SUFFIX, T)                                         \
-    T faro_add_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_sub_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_mul_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_div_##SUFFIX(T a, T b, const char *file, uint32_t offset);               \
-    T faro_rem_##SUFFIX(T a, T b, const char *file, uint32_t offset);
-
-FARO_DECL_SIGNED_ARITH(i8, int8_t)
-FARO_DECL_SIGNED_ARITH(i16, int16_t)
-FARO_DECL_SIGNED_ARITH(i32, int32_t)
-FARO_DECL_SIGNED_ARITH(i64, int64_t)
-FARO_DECL_SIGNED_ARITH(isize, intptr_t)
-
-FARO_DECL_UNSIGNED_ARITH(u8, uint8_t)
-FARO_DECL_UNSIGNED_ARITH(u16, uint16_t)
-FARO_DECL_UNSIGNED_ARITH(u32, uint32_t)
-FARO_DECL_UNSIGNED_ARITH(u64, uint64_t)
-FARO_DECL_UNSIGNED_ARITH(usize, size_t)
-
-#undef FARO_DECL_SIGNED_ARITH
-#undef FARO_DECL_UNSIGNED_ARITH
+#include "faro_arith.h"
 
 /* Strings */
 typedef struct FaroStr {
