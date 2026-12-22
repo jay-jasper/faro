@@ -1,0 +1,9 @@
+[package]
+name = "std_db"
+version = "0.1.0"
+kind = "lib"
+contracts = "pub"
+
+[dependencies]
+std_kv = { path = "../kv" }
+std_fs = { path = "../fs" }

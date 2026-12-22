@@ -1,0 +1,213 @@
+fn db_test_temp_path(tag: str) -> String uses [Alloc, Env, Rand] {
+    let tmp_base = Env.temp_dir()
+    let rid = Rand.u64()
+    let mut sb = StringBuilder.new()
+    sb.push_str(tmp_base.as_str())
+    if tmp_base.len() > 0 && tmp_base.as_str().byte_at(tmp_base.len() - 1) != 0x2F {
+        sb.push_byte(0x2F)
+    }
+    sb.push_str("faro_std_db_")
+    sb.push_str(tag)
+    sb.push_byte(0x5F)
+    sb.push_str(rid.to_string().as_str())
+    sb.push_str(".db")
+    return sb.finish()
+}
+
+@test
+fn test_db_collection_isolation_crud_and_count() {
+    let path = db_test_temp_path("crud")
+    if fs_exists(path.as_str()) {
+        let _ = fs_remove_file(path.as_str())
+    }
+
+    let mut db = db_open(path.as_str())
+    assert(db_count(db, "users") == 0)
+    assert(db_count(db, "orders") == 0)
+
+    match db_put(inout db, "users", "u2", "{\"name\":\"bob\",\"role\":\"viewer\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_put(inout db, "users", "u1", "{\"name\":\"alice\",\"role\":\"admin\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_put(inout db, "orders", "u1", "{\"total\":99,\"role\":\"admin\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_put(inout db, "users_archive", "u1", "{\"name\":\"old\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    assert(db_count(db, "users") == 2)
+    assert(db_count(db, "orders") == 1)
+    assert(db_count(db, "users_archive") == 1)
+
+    match db_get(db, "users", "u1") {
+        Some(v) => assert(v.as_str().eq("{\"name\":\"alice\",\"role\":\"admin\"}")),
+        None => assert(false),
+    }
+    match db_get(db, "orders", "u1") {
+        Some(v) => assert(v.as_str().eq("{\"total\":99,\"role\":\"admin\"}")),
+        None => assert(false),
+    }
+    match db_get(db, "users", "missing") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Deterministic order by id: u1, u2
+    let users = db_list_collection(db, "users")
+    assert(users.len() == 2)
+    assert(users[0].collection.as_str().eq("users"))
+    assert(users[0].id.as_str().eq("u1"))
+    assert(users[1].id.as_str().eq("u2"))
+
+    // Overwrite and delete
+    match db_put(inout db, "users", "u2", "{\"name\":\"bob\",\"role\":\"admin\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_delete(inout db, "orders", "u1") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(db_count(db, "users") == 2)
+    assert(db_count(db, "orders") == 0)
+    match db_get(db, "orders", "u1") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Empty collection & missing needle checks
+    assert(db_list_collection(db, "empty_col").len() == 0)
+    assert(db_find_containing(db, "users", "nonexistent").len() == 0)
+
+    // Colon inside id is preserved cleanly
+    match db_put(inout db, "users", "ns:u3", "{\"name\":\"carol\",\"role\":\"viewer\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_get(db, "users", "ns:u3") {
+        Some(v) => assert(v.as_str().eq("{\"name\":\"carol\",\"role\":\"viewer\"}")),
+        None => assert(false),
+    }
+    let users_with_colon = db_list_collection(db, "users")
+    assert(users_with_colon.len() == 3)
+    assert(users_with_colon[0].id.as_str().eq("ns:u3"))
+
+    let _ = fs_remove_file(path.as_str())
+}
+
+@test
+fn test_db_find_containing_and_persistence_reopen() {
+    let path = db_test_temp_path("find_reopen")
+    if fs_exists(path.as_str()) {
+        let _ = fs_remove_file(path.as_str())
+    }
+
+    let mut db1 = db_open(path.as_str())
+    match db_put(inout db1, "users", "u3", "{\"id\":\"u3\",\"role\":\"viewer\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_put(inout db1, "users", "u1", "{\"id\":\"u1\",\"role\":\"admin\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_put(inout db1, "users", "u2", "{\"id\":\"u2\",\"role\":\"admin\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_put(inout db1, "orders", "o1", "{\"id\":\"o1\",\"role\":\"admin\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    // Reopen from disk
+    let mut db2 = db_open(path.as_str())
+    assert(db_count(db2, "users") == 3)
+    assert(db_count(db2, "orders") == 1)
+
+    let admins = db_find_containing(db2, "users", "\"role\":\"admin\"")
+    assert(admins.len() == 2)
+    assert(admins[0].id.as_str().eq("u1"))
+    assert(admins[1].id.as_str().eq("u2"))
+
+    match db_delete(inout db2, "users", "u2") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let db3 = db_open(path.as_str())
+    let admins_after = db_find_containing(db3, "users", "\"role\":\"admin\"")
+    assert(admins_after.len() == 1)
+    assert(admins_after[0].id.as_str().eq("u1"))
+
+    let _ = fs_remove_file(path.as_str())
+}
+
+@test
+fn test_db_compact_preserves_live_records() {
+    let path = db_test_temp_path("compact")
+    if fs_exists(path.as_str()) {
+        let _ = fs_remove_file(path.as_str())
+    }
+
+    let mut db = db_open(path.as_str())
+    let mut i: i64 = 0
+    while i < 8 {
+        match db_put(inout db, "sessions", "s1", i.to_string().as_str()) {
+            Ok(_) => {},
+            Err(_) => assert(false),
+        }
+        i = i + 1
+    }
+    match db_put(inout db, "sessions", "s2", "temp") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_delete(inout db, "sessions", "s2") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match db_put(inout db, "users", "u1", "{\"role\":\"admin\"}") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let mut before_size: usize = 0
+    match fs_read_text(path.as_str()) {
+        Ok(raw) => { before_size = raw.len() },
+        Err(_) => assert(false),
+    }
+
+    match db_compact(inout db) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let mut after_size: usize = 0
+    match fs_read_text(path.as_str()) {
+        Ok(raw) => { after_size = raw.len() },
+        Err(_) => assert(false),
+    }
+    assert(after_size > 0 && after_size < before_size)
+
+    let db2 = db_open(path.as_str())
+    assert(db_count(db2, "sessions") == 1)
+    assert(db_count(db2, "users") == 1)
+    match db_get(db2, "sessions", "s1") {
+        Some(v) => assert(v.as_str().eq("7")),
+        None => assert(false),
+    }
+    match db_get(db2, "sessions", "s2") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    let _ = fs_remove_file(path.as_str())
+}

@@ -212,3 +212,53 @@ fn test_sort_i64_and_strings() {
     assert(s_sorted.at(4).as_str().eq("banana"))
     assert(s_sorted.at(5).as_str().eq("pear"))
 }
+
+@test
+fn test_higher_order_vec_with_capturing_closures() {
+    let mut xs: Vec<i64> = Vec.new()
+    xs.push(1)
+    xs.push(2)
+    xs.push(3)
+    xs.push(4)
+    xs.push(5)
+
+    let scale: i64 = 3
+    let bias: i64 = 1
+    let mapped = vec_map_i64(xs, |x: i64| -> i64 { return x * scale + bias })
+    assert(mapped.len() == 5)
+    assert(mapped[0] == 4)
+    assert(mapped[1] == 7)
+    assert(mapped[2] == 10)
+    assert(mapped[3] == 13)
+    assert(mapped[4] == 16)
+
+    let threshold: i64 = 9
+    let filtered = vec_filter_i64(mapped, |v: i64| -> bool { return v >= threshold })
+    assert(filtered.len() == 3)
+    assert(filtered[0] == 10)
+    assert(filtered[1] == 13)
+    assert(filtered[2] == 16)
+
+    let factor: i64 = 2
+    let folded = vec_fold_i64(filtered, 5, |acc: i64, x: i64| -> i64 { return acc + x * factor })
+    // 5 + 10*2 + 13*2 + 16*2 = 5 + 20 + 26 + 32 = 83
+    assert(folded == 83)
+
+    let target: i64 = 13
+    let missing: i64 = 99
+    assert(vec_any_i64(mapped, |v: i64| -> bool { return v == target }))
+    assert(!vec_any_i64(mapped, |v: i64| -> bool { return v == missing }))
+
+    let lo: i64 = 4
+    let hi: i64 = 16
+    assert(vec_all_i64(mapped, |v: i64| -> bool { return v >= lo && v <= hi }))
+    assert(!vec_all_i64(mapped, |v: i64| -> bool { return v > lo }))
+
+    // Empty vector boundary cases
+    let empty: Vec<i64> = Vec.new()
+    assert(vec_map_i64(empty, |x: i64| -> i64 { return x + scale }).is_empty())
+    assert(vec_filter_i64(empty, |x: i64| -> bool { return x > lo }).is_empty())
+    assert(vec_fold_i64(empty, 42, |acc: i64, x: i64| -> i64 { return acc + x * factor }) == 42)
+    assert(!vec_any_i64(empty, |x: i64| -> bool { return x == target }))
+    assert(vec_all_i64(empty, |x: i64| -> bool { return x == target }))
+}

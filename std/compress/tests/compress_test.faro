@@ -1,0 +1,197 @@
+@test
+fn test_adler32_rfc1950_vectors() {
+    assert(adler32("") == 1)
+    assert(adler32("Wikipedia") == 0x11E60398)
+}
+
+@test
+fn test_lz77_empty_and_short_roundtrip() {
+    let c_empty = compress_lz77("")
+    assert(c_empty.len() == 0)
+    match decompress_lz77(c_empty.as_str()) {
+        Some(d) => assert(d.as_str().eq("")),
+        None => assert(false),
+    }
+
+    let short = "abc"
+    let c_short = compress_lz77(short)
+    match decompress_lz77(c_short.as_str()) {
+        Some(d) => assert(d.as_str().eq(short)),
+        None => assert(false),
+    }
+}
+
+@test
+fn test_lz77_repetitive_json_and_logs_compress_and_roundtrip() {
+    let mut sb = StringBuilder.new()
+    let mut i: i64 = 0
+    while i < 12 {
+        sb.push_str("{\"service\":\"auth\",\"level\":\"info\",\"region\":\"us-east-1\",\"ok\":true}\n")
+        i = i + 1
+    }
+    let payload = sb.finish()
+    let compressed = compress_lz77(payload.as_str())
+    assert(compressed.len() < payload.len())
+
+    match decompress_lz77(compressed.as_str()) {
+        Some(decompressed) => {
+            assert(decompressed.as_str().eq(payload.as_str()))
+            assert(adler32(decompressed.as_str()) == adler32(payload.as_str()))
+        },
+        None => assert(false),
+    }
+}
+
+@test
+fn test_lz77_binary_bytes_and_overlapping_runs() {
+    let mut sb = StringBuilder.new()
+    sb.push_byte(0x00)
+    sb.push_byte(0x01)
+    sb.push_byte(0xFF)
+    sb.push_byte(0x00)
+    sb.push_byte(0x01)
+    sb.push_byte(0x00)
+    sb.push_byte(0x01)
+    let mut i: i64 = 0
+    while i < 20 {
+        sb.push_byte(0x00)
+        sb.push_byte(0x01)
+        i = i + 1
+    }
+    let mut j: i64 = 0
+    while j < 16 {
+        sb.push_byte(0x41)
+        j = j + 1
+    }
+    sb.push_byte(0x02)
+    sb.push_byte(0xFE)
+    let raw = sb.finish()
+
+    let compressed = compress_lz77(raw.as_str())
+    assert(compressed.len() < raw.len())
+
+    match decompress_lz77(compressed.as_str()) {
+        Some(out) => {
+            assert(out.len() == raw.len())
+            let mut idx: usize = 0
+            while idx < raw.len() {
+                assert(out.as_str().byte_at(idx) == raw.as_str().byte_at(idx))
+                idx = idx + 1
+            }
+        },
+        None => assert(false),
+    }
+}
+
+@test
+fn test_lz77_rejects_malformed_streams() {
+    // Truncated literal
+    let mut sb1 = StringBuilder.new()
+    sb1.push_byte(0x00)
+    let bad_lit = sb1.finish()
+    match decompress_lz77(bad_lit.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Invalid tag byte
+    let mut sb2 = StringBuilder.new()
+    sb2.push_byte(0x02)
+    sb2.push_byte(0x41)
+    let bad_tag = sb2.finish()
+    match decompress_lz77(bad_tag.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Truncated back-reference
+    let mut sb3 = StringBuilder.new()
+    sb3.push_byte(0x01)
+    sb3.push_byte(0x00)
+    sb3.push_byte(0x01)
+    let bad_trunc_ref = sb3.finish()
+    match decompress_lz77(bad_trunc_ref.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Distance zero
+    let mut sb4 = StringBuilder.new()
+    sb4.push_byte(0x00)
+    sb4.push_byte(0x41)
+    sb4.push_byte(0x01)
+    sb4.push_byte(0x00)
+    sb4.push_byte(0x00)
+    sb4.push_byte(0x04)
+    let bad_dist_zero = sb4.finish()
+    match decompress_lz77(bad_dist_zero.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Distance exceeds output length
+    let mut sb5 = StringBuilder.new()
+    sb5.push_byte(0x00)
+    sb5.push_byte(0x41)
+    sb5.push_byte(0x01)
+    sb5.push_byte(0x00)
+    sb5.push_byte(0x02)
+    sb5.push_byte(0x04)
+    let bad_dist_oob = sb5.finish()
+    match decompress_lz77(bad_dist_oob.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Distance > 4095
+    let mut sb6 = StringBuilder.new()
+    sb6.push_byte(0x00)
+    sb6.push_byte(0x41)
+    sb6.push_byte(0x01)
+    sb6.push_byte(0x10)
+    sb6.push_byte(0x00)
+    sb6.push_byte(0x04)
+    let bad_dist_max = sb6.finish()
+    match decompress_lz77(bad_dist_max.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Length < 4
+    let mut sb7 = StringBuilder.new()
+    sb7.push_byte(0x00)
+    sb7.push_byte(0x41)
+    sb7.push_byte(0x01)
+    sb7.push_byte(0x00)
+    sb7.push_byte(0x01)
+    sb7.push_byte(0x03)
+    let bad_len_short = sb7.finish()
+    match decompress_lz77(bad_len_short.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+}
+
+@test
+fn test_lz77_large_window_beyond_4095_and_adler32_wrap() {
+    let mut sb = StringBuilder.new()
+    let mut i: i64 = 0
+    while i < 100 {
+        sb.push_str("2026-12-22T09:00:00Z INFO worker=04 status=ok msg=\"heartbeat\"\n")
+        i = i + 1
+    }
+    let big = sb.finish()
+    assert(big.len() > 5000)
+    let csum = adler32(big.as_str())
+    assert(csum != 0)
+
+    let compressed = compress_lz77(big.as_str())
+    assert(compressed.len() < big.len())
+    match decompress_lz77(compressed.as_str()) {
+        Some(out) => {
+            assert(out.as_str().eq(big.as_str()))
+            assert(adler32(out.as_str()) == csum)
+        },
+        None => assert(false),
+    }
+}

@@ -1,0 +1,243 @@
+fn kdf_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn kdf_bytes_to_hex(bytes: Vec<u8>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = bytes.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = bytes[i]
+        sb.push_byte(kdf_hex_nibble(b / 16))
+        sb.push_byte(kdf_hex_nibble(b % 16))
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+fn kdf_bytes_to_str(bytes: Vec<u8>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = bytes.len()
+    let mut i: usize = 0
+    while i < n {
+        sb.push_byte(bytes[i])
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+pub fn crc32(s: str) -> u32 {
+    let mut crc: u32 = 0xFFFFFFFF
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = u32.from_u8(s.byte_at(i))
+        crc = crc ^ b
+        let mut bit: usize = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+fn kdf_hmac_sha256_with_pads(k_ipad: Vec<u8>, k_opad: Vec<u8>, msg: str) -> Vec<u8> uses [Alloc] {
+    let mut inner_sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < 64 {
+        inner_sb.push_byte(k_ipad[i])
+        i = i + 1
+    }
+    inner_sb.push_str(msg)
+    let inner_str = inner_sb.finish()
+    let inner_hash = sha256_bytes(inner_str.as_str())
+
+    let mut outer_sb = StringBuilder.new()
+    i = 0
+    while i < 64 {
+        outer_sb.push_byte(k_opad[i])
+        i = i + 1
+    }
+    i = 0
+    while i < inner_hash.len() {
+        outer_sb.push_byte(inner_hash[i])
+        i = i + 1
+    }
+    let outer_str = outer_sb.finish()
+    return sha256_bytes(outer_str.as_str())
+}
+
+pub fn pbkdf2_hmac_sha256_hex(password: str, salt: str, iterations: i64, dk_len: i64) -> String uses [Alloc] {
+    if iterations <= 0 || dk_len <= 0 {
+        return "".to_string()
+    }
+
+    let mut k_block: Vec<u8> = Vec.with_capacity(64)
+    let klen = password.len()
+    if klen > 64 {
+        let hashed = sha256_bytes(password)
+        let mut i: usize = 0
+        while i < hashed.len() {
+            k_block.push(hashed[i])
+            i = i + 1
+        }
+        while k_block.len() < 64 {
+            k_block.push(0x00)
+        }
+    } else {
+        let mut i: usize = 0
+        while i < klen {
+            k_block.push(password.byte_at(i))
+            i = i + 1
+        }
+        while k_block.len() < 64 {
+            k_block.push(0x00)
+        }
+    }
+
+    let mut k_ipad: Vec<u8> = Vec.with_capacity(64)
+    let mut k_opad: Vec<u8> = Vec.with_capacity(64)
+    let mut pi: usize = 0
+    while pi < 64 {
+        k_ipad.push(k_block[pi] ^ 0x36)
+        k_opad.push(k_block[pi] ^ 0x5C)
+        pi = pi + 1
+    }
+
+    let u_dk_len = usize.from_i64(dk_len)
+    let mut dk: Vec<u8> = Vec.with_capacity(u_dk_len)
+    let mut block_idx: u32 = 1
+
+    while dk.len() < u_dk_len {
+        let mut salt_blk = StringBuilder.new()
+        salt_blk.push_str(salt)
+        salt_blk.push_byte(u8.from_u32((block_idx >> 24) & 0xFF))
+        salt_blk.push_byte(u8.from_u32((block_idx >> 16) & 0xFF))
+        salt_blk.push_byte(u8.from_u32((block_idx >> 8) & 0xFF))
+        salt_blk.push_byte(u8.from_u32(block_idx & 0xFF))
+        let salt_blk_str = salt_blk.finish()
+
+        let mut u = kdf_hmac_sha256_with_pads(k_ipad, k_opad, salt_blk_str.as_str())
+        let mut t = u.copy()
+
+        let mut iter: i64 = 1
+        while iter < iterations {
+            let u_str = kdf_bytes_to_str(u)
+            u = kdf_hmac_sha256_with_pads(k_ipad, k_opad, u_str.as_str())
+            let mut j: usize = 0
+            while j < 32 {
+                t[j] = t[j] ^ u[j]
+                j = j + 1
+            }
+            iter = iter + 1
+        }
+
+        let mut j: usize = 0
+        while j < 32 && dk.len() < u_dk_len {
+            dk.push(t[j])
+            j = j + 1
+        }
+        block_idx = block_idx + 1
+    }
+
+    return kdf_bytes_to_hex(dk)
+}
+
+fn chacha20_rotl(v: u32, n: u32) -> u32 {
+    return (v << n) | (v >> (32 - n))
+}
+
+fn chacha20_le_u32(b: Vec<u8>, off: usize) -> u32 {
+    let b0 = u32.from_u8(b[off])
+    let b1 = u32.from_u8(b[off + 1])
+    let b2 = u32.from_u8(b[off + 2])
+    let b3 = u32.from_u8(b[off + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn chacha20_qr(inout x: Vec<u32>, a: usize, b: usize, c: usize, d: usize) {
+    x[a] = x[a] + x[b]
+    x[d] = chacha20_rotl(x[d] ^ x[a], 16)
+    x[c] = x[c] + x[d]
+    x[b] = chacha20_rotl(x[b] ^ x[c], 12)
+    x[a] = x[a] + x[b]
+    x[d] = chacha20_rotl(x[d] ^ x[a], 8)
+    x[c] = x[c] + x[d]
+    x[b] = chacha20_rotl(x[b] ^ x[c], 7)
+}
+
+fn chacha20_block(key: Vec<u8>, counter: u32, nonce: Vec<u8>) -> Vec<u8> uses [Alloc] {
+    let mut state: Vec<u32> = Vec.with_capacity(16)
+    state.push(0x61707865)
+    state.push(0x3320646e)
+    state.push(0x79622d32)
+    state.push(0x6b206574)
+
+    let mut i: usize = 0
+    while i < 8 {
+        state.push(chacha20_le_u32(key, i * 4))
+        i = i + 1
+    }
+    state.push(counter)
+    i = 0
+    while i < 3 {
+        state.push(chacha20_le_u32(nonce, i * 4))
+        i = i + 1
+    }
+
+    let mut x = state.copy()
+    let mut round: usize = 0
+    while round < 10 {
+        chacha20_qr(inout x, 0, 4, 8, 12)
+        chacha20_qr(inout x, 1, 5, 9, 13)
+        chacha20_qr(inout x, 2, 6, 10, 14)
+        chacha20_qr(inout x, 3, 7, 11, 15)
+        chacha20_qr(inout x, 0, 5, 10, 15)
+        chacha20_qr(inout x, 1, 6, 11, 12)
+        chacha20_qr(inout x, 2, 7, 8, 13)
+        chacha20_qr(inout x, 3, 4, 9, 14)
+        round = round + 1
+    }
+
+    let mut out: Vec<u8> = Vec.with_capacity(64)
+    i = 0
+    while i < 16 {
+        let w = x[i] + state[i]
+        out.push(u8.from_u32(w & 0xFF))
+        out.push(u8.from_u32((w >> 8) & 0xFF))
+        out.push(u8.from_u32((w >> 16) & 0xFF))
+        out.push(u8.from_u32((w >> 24) & 0xFF))
+        i = i + 1
+    }
+    return out
+}
+
+pub fn chacha20_xor(key: Vec<u8>, counter: u32, nonce: Vec<u8>, input: str) -> String uses [Alloc] {
+    if key.len() != 32 || nonce.len() != 12 {
+        return "".to_string()
+    }
+    let n = input.len()
+    let mut sb = StringBuilder.new()
+    let mut offset: usize = 0
+    let mut blk_counter = counter
+    while offset < n {
+        let ks = chacha20_block(key, blk_counter, nonce)
+        let mut j: usize = 0
+        while j < 64 && offset + j < n {
+            sb.push_byte(input.byte_at(offset + j) ^ ks[j])
+            j = j + 1
+        }
+        offset = offset + 64
+        blk_counter = blk_counter + 1
+    }
+    return sb.finish()
+}

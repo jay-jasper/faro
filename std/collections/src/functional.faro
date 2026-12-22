@@ -1,0 +1,59 @@
+pub fn vec_map_i64(xs: Vec<i64>, f: fn(i64) -> i64) -> Vec<i64> uses [Alloc] {
+    let n = xs.len()
+    let mut out: Vec<i64> = Vec.with_capacity(n)
+    let mut i: usize = 0
+    while i < n {
+        out.push(f(xs[i]))
+        i = i + 1
+    }
+    return out
+}
+
+pub fn vec_filter_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> Vec<i64> uses [Alloc] {
+    let n = xs.len()
+    let mut out: Vec<i64> = Vec.new()
+    let mut i: usize = 0
+    while i < n {
+        let v = xs[i]
+        if pred(v) {
+            out.push(v)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn vec_fold_i64(xs: Vec<i64>, init: i64, f: fn(i64, i64) -> i64) -> i64 {
+    let n = xs.len()
+    let mut acc = init
+    let mut i: usize = 0
+    while i < n {
+        acc = f(acc, xs[i])
+        i = i + 1
+    }
+    return acc
+}
+
+pub fn vec_any_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool {
+    let n = xs.len()
+    let mut i: usize = 0
+    while i < n {
+        if pred(xs[i]) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn vec_all_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool {
+    let n = xs.len()
+    let mut i: usize = 0
+    while i < n {
+        if !pred(xs[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

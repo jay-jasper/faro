@@ -1,0 +1,206 @@
+pub struct Db {
+    pub kv: KvStore,
+}
+
+pub struct DbRecord {
+    pub collection: String,
+    pub id: String,
+    pub doc: String,
+}
+
+fn db_composite_key(collection: str, id: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(collection)
+    sb.push_byte(0x3A)
+    sb.push_str(id)
+    return sb.finish()
+}
+
+fn db_key_in_collection(key: str, collection: str) -> bool {
+    let clen = collection.len()
+    if key.len() < clen + 1 {
+        return false
+    }
+    if key.byte_at(clen) != 0x3A {
+        return false
+    }
+    let mut i: usize = 0
+    while i < clen {
+        if key.byte_at(i) != collection.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn db_str_cmp(a: str, b: str) -> i64 {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    let mut i: usize = 0
+    while i < n {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba < bb {
+            return -1
+        }
+        if ba > bb {
+            return 1
+        }
+        i = i + 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
+fn db_str_contains(hay: str, needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    let hlen = hay.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen
+    let mut i: usize = 0
+    while i <= limit {
+        let mut j: usize = 0
+        let mut ok = true
+        while j < nlen {
+            if hay.byte_at(i + j) != needle.byte_at(j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn db_sorted_collection_indices(db: Db, collection: str) -> Vec<usize> uses [Alloc] {
+    let mut idxs: Vec<usize> = Vec.new()
+    let n = db.kv.keys.len()
+    let mut i: usize = 0
+    while i < n {
+        if db_key_in_collection(db.kv.keys.at(i).as_str(), collection) {
+            idxs.push(i)
+        }
+        i = i + 1
+    }
+
+    let clen = collection.len()
+    let m = idxs.len()
+    let mut a: usize = 1
+    while a < m {
+        let mut b = a
+        while b > 0 {
+            let k_prev = db.kv.keys.at(idxs[b - 1]).as_str()
+            let k_cur = db.kv.keys.at(idxs[b]).as_str()
+            let id_prev = k_prev.slice(clen + 1, k_prev.len())
+            let id_cur = k_cur.slice(clen + 1, k_cur.len())
+            if db_str_cmp(id_cur, id_prev) < 0 {
+                idxs.swap(b - 1, b)
+                b = b - 1
+            } else {
+                break
+            }
+        }
+        a = a + 1
+    }
+    return idxs
+}
+
+pub fn db_open(path: str) -> Db uses [Alloc, Fs] {
+    return Db(kv: kv_open(path))
+}
+
+pub fn db_put(inout db: Db, collection: str, id: str, doc: str) -> Result<(), IoErr> uses [Alloc, Fs] {
+    let key = db_composite_key(collection, id)
+    return kv_put(inout db.kv, key.as_str(), doc)
+}
+
+pub fn db_get(db: Db, collection: str, id: str) -> Option<String> uses [Alloc] {
+    let key = db_composite_key(collection, id)
+    return kv_get(db.kv, key.as_str())
+}
+
+pub fn db_delete(inout db: Db, collection: str, id: str) -> Result<(), IoErr> uses [Alloc, Fs] {
+    let key = db_composite_key(collection, id)
+    return kv_delete(inout db.kv, key.as_str())
+}
+
+pub fn db_list_collection(db: Db, collection: str) -> Vec<DbRecord> uses [Alloc] {
+    let idxs = db_sorted_collection_indices(db, collection)
+    let clen = collection.len()
+    let mut out: Vec<DbRecord> = Vec.with_capacity(idxs.len())
+    let mut i: usize = 0
+    while i < idxs.len() {
+        let k = db.kv.keys.at(idxs[i]).as_str()
+        match kv_get(db.kv, k) {
+            Some(doc) => {
+                let id_slice = k.slice(clen + 1, k.len())
+                out.push(DbRecord(
+                    collection: collection.to_string(),
+                    id: id_slice.to_string(),
+                    doc: doc,
+                ))
+            },
+            None => {},
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn db_find_containing(db: Db, collection: str, needle: str) -> Vec<DbRecord> uses [Alloc] {
+    let idxs = db_sorted_collection_indices(db, collection)
+    let clen = collection.len()
+    let mut out: Vec<DbRecord> = Vec.new()
+    let mut i: usize = 0
+    while i < idxs.len() {
+        let k = db.kv.keys.at(idxs[i]).as_str()
+        match kv_get(db.kv, k) {
+            Some(doc) => {
+                if db_str_contains(doc.as_str(), needle) {
+                    let id_slice = k.slice(clen + 1, k.len())
+                    out.push(DbRecord(
+                        collection: collection.to_string(),
+                        id: id_slice.to_string(),
+                        doc: doc,
+                    ))
+                }
+            },
+            None => {},
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn db_count(db: Db, collection: str) -> i64 uses [Alloc] {
+    let mut count: i64 = 0
+    let n = db.kv.keys.len()
+    let mut i: usize = 0
+    while i < n {
+        if db_key_in_collection(db.kv.keys.at(i).as_str(), collection) {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+pub fn db_compact(inout db: Db) -> Result<(), IoErr> uses [Alloc, Fs] {
+    return kv_compact(inout db.kv)
+}

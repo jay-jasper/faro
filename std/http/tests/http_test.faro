@@ -199,3 +199,134 @@ fn test_http_client_loopback_and_error() {
     assert(resp.status == 200)
     assert(resp.body.as_str().eq("{\"id\":\"42\",\"role\":\"admin\"}"))
 }
+
+fn http_test_parse_dec_usize(s: str) -> usize {
+    let mut val: usize = 0
+    let mut i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            return 0
+        }
+        val = val * 10 + usize.from_u8(b - 0x30)
+        i = i + 1
+    }
+    return val
+}
+
+fn http_test_post_worker(listener_fd: i32) uses [Alloc, Net] {
+    let mut server_fd: i32 = -1
+    match tcp_accept(listener_fd) {
+        Ok(fd) => { server_fd = fd },
+        Err(_) => return,
+    }
+    defer tcp_close(server_fd)
+
+    let mut raw_req = "".to_string()
+    let mut expected_len: usize = 0
+    let mut got_headers = false
+    while true {
+        match tcp_read_chunk(server_fd, 4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break
+                }
+                raw_req = String.concat([raw_req.as_str(), chunk.as_str()])
+                if raw_req.as_str().contains("\r\n\r\n") {
+                    let parsed = http_parse_request(raw_req.as_str())
+                    if parsed.ok {
+                        if !got_headers {
+                            got_headers = true
+                            match http_get_header(parsed.headers, "Content-Length") {
+                                Some(cl) => { expected_len = http_test_parse_dec_usize(cl.as_str()) },
+                                None => { expected_len = 0 },
+                            }
+                        }
+                        if parsed.body.len() >= expected_len {
+                            break
+                        }
+                    }
+                }
+            },
+            Err(_) => break,
+        }
+    }
+
+    let req = http_parse_request(raw_req.as_str())
+    assert(req.ok)
+    assert(req.method.as_str().eq("POST"))
+    assert(req.path.as_str().eq("/api/items"))
+    match http_get_header(req.headers, "Content-Type") {
+        Some(ct) => assert(ct.as_str().eq("application/json")),
+        None => assert(false),
+    }
+    assert(req.body.as_str().eq("{\"name\":\"widget\",\"qty\":3}"))
+
+    let resp_wire = http_format_cors_response(201, "application/json", "{\"created\":true}", "https://app.example")
+    let _ = tcp_write_all(server_fd, resp_wire.as_str())
+}
+
+@test
+fn test_http_post_and_cors() {
+    // 1. Unit check for http_format_request and http_format_cors_response
+    let formatted_req = http_format_request("POST", "api.example", "", "application/json", "{\"ok\":1}")
+    let parsed_req = http_parse_request(formatted_req.as_str())
+    assert(parsed_req.ok)
+    assert(parsed_req.method.as_str().eq("POST"))
+    assert(parsed_req.path.as_str().eq("/"))
+    assert(parsed_req.body.as_str().eq("{\"ok\":1}"))
+    match http_get_header(parsed_req.headers, "Host") {
+        Some(h) => assert(h.as_str().eq("api.example")),
+        None => assert(false),
+    }
+    match http_get_header(parsed_req.headers, "Content-Type") {
+        Some(ct) => assert(ct.as_str().eq("application/json")),
+        None => assert(false),
+    }
+    match http_get_header(parsed_req.headers, "Content-Length") {
+        Some(cl) => assert(cl.as_str().eq("8")),
+        None => assert(false),
+    }
+
+    let cors_wire = http_format_cors_response(200, "text/plain", "pong", "")
+    let cors_resp = http_parse_response(cors_wire.as_str())
+    assert(cors_resp.ok)
+    assert(cors_resp.status == 200)
+    assert(cors_resp.body.as_str().eq("pong"))
+    match http_get_header(cors_resp.headers, "Access-Control-Allow-Origin") {
+        Some(orig) => assert(orig.as_str().eq("*")),
+        None => assert(false),
+    }
+    match http_get_header(cors_resp.headers, "Access-Control-Allow-Methods") {
+        Some(m) => assert(m.as_str().contains("POST")),
+        None => assert(false),
+    }
+    match http_get_header(cors_resp.headers, "Access-Control-Allow-Headers") {
+        Some(h) => assert(h.as_str().contains("Content-Type")),
+        None => assert(false),
+    }
+
+    // 2. Live multi-threaded http_post loopback
+    let mut listen_fd: i32 = -1
+    match tcp_listen_ephemeral("127.0.0.1") {
+        Ok(fd) => { listen_fd = fd },
+        Err(_) => assert(false),
+    }
+    defer tcp_close(listen_fd)
+    let port = tcp_local_port(listen_fd)
+    assert(port > 0)
+
+    let sc = Task.scope_begin()
+    Task.spawn_parallel(sc, http_test_post_worker, listen_fd)
+
+    let resp = http_post("127.0.0.1", port, "/api/items", "application/json", "{\"name\":\"widget\",\"qty\":3}")
+    assert(resp.ok)
+    assert(resp.status == 201)
+    assert(resp.body.as_str().eq("{\"created\":true}"))
+    match http_get_header(resp.headers, "Access-Control-Allow-Origin") {
+        Some(orig) => assert(orig.as_str().eq("https://app.example")),
+        None => assert(false),
+    }
+
+    Task.scope_end(sc)
+}

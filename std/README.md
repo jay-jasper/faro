@@ -25,6 +25,8 @@ Modular, 100%-Faro standard library packages with explicit capability annotation
 | [`std/uuid`](uuid/faro.toml) | `std_uuid` | `uses [Alloc, Rand]`, `uses [Alloc]`, `uses []` | **RFC 4122 UUID v4**: `uuid_v4` (`uses [Alloc, Rand]`), `uuid_v4_from_bytes` (`uses [Alloc]`), `uuid_is_valid`, `uuid_is_v4` (`uses []`) |
 | [`std/jwt`](jwt/faro.toml) | `std_jwt` | `uses [Alloc]` | **JWT (HS256) & Base64URL**: `JwtVerifyResult`, `base64url_encode_bytes`, `base64url_encode_str`, `base64url_decode_str`, `jwt_sign_hs256`, `jwt_verify_hs256` |
 | [`std/kv`](kv/faro.toml) | `std_kv` | `uses [Alloc, Fs]`, `uses [Alloc]`, `uses []` | **Persistent WAL KV Store**: `KvStore`, `kv_open`, `kv_put`, `kv_get`, `kv_delete`, `kv_len`, `kv_compact` (SHA-256 checksums + crash recovery) |
+| [`std/compress`](compress/faro.toml) | `std_compress` | `uses [Alloc]`, `uses []` | **Compression & Checksum**: `adler32` (RFC 1950), `compress_lz77`, `decompress_lz77` (binary-safe LZ77) |
+| [`std/db`](db/faro.toml) | `std_db` | `uses [Alloc, Fs]`, `uses [Alloc]` | **Embedded Document DB**: `Db`, `DbRecord`, `db_open`, `db_put`, `db_get`, `db_delete`, `db_list_collection`, `db_find_containing`, `db_count`, `db_compact` |
 
 ## Depending on `std/` Packages in `faro.toml`
 

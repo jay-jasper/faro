@@ -1,0 +1,156 @@
+pub fn adler32(s: str) -> u32 {
+    let mod_adler: u32 = 65521
+    let mut a: u32 = 1
+    let mut b: u32 = 0
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        a = (a + u32.from_u8(s.byte_at(i))) % mod_adler
+        b = (b + a) % mod_adler
+        i = i + 1
+    }
+    return (b << 16) | a
+}
+
+fn lz77_hash4(s: str, pos: usize) -> usize {
+    let b0 = usize.from_u8(s.byte_at(pos))
+    let b1 = usize.from_u8(s.byte_at(pos + 1))
+    let b2 = usize.from_u8(s.byte_at(pos + 2))
+    let b3 = usize.from_u8(s.byte_at(pos + 3))
+    let h = (b0 << 18) ^ (b1 << 12) ^ (b2 << 6) ^ b3 ^ (b0 << 3) ^ (b1 << 1)
+    return (h ^ (h >> 12)) & 4095
+}
+
+fn lz77_insert_pos(s: str, pos: usize, inout head: Vec<i64>, inout prev: Vec<i64>) {
+    if pos + 4 <= s.len() {
+        let h = lz77_hash4(s, pos)
+        prev[pos] = head[h]
+        head[h] = i64.from_usize(pos)
+    }
+}
+
+pub fn compress_lz77(input: str) -> String uses [Alloc] {
+    let n = input.len()
+    if n == 0 {
+        return "".to_string()
+    }
+
+    let mut head: Vec<i64> = Vec.with_capacity(4096)
+    let mut hi: usize = 0
+    while hi < 4096 {
+        head.push(-1)
+        hi = hi + 1
+    }
+
+    let mut prev: Vec<i64> = Vec.with_capacity(n)
+    let mut pi: usize = 0
+    while pi < n {
+        prev.push(-1)
+        pi = pi + 1
+    }
+
+    let mut sb = StringBuilder.new()
+    let mut pos: usize = 0
+    while pos < n {
+        let mut best_len: usize = 0
+        let mut best_dist: usize = 0
+
+        if pos + 4 <= n {
+            let max_len = if n - pos < 255 { n - pos } else { 255 }
+            let h = lz77_hash4(input, pos)
+            let mut cand = head[h]
+            let mut steps: i64 = 0
+            while cand >= 0 && steps < 32 {
+                let ucand = usize.from_i64(cand)
+                let dist = pos - ucand
+                if dist > 4095 {
+                    break
+                }
+                if input.byte_at(ucand) == input.byte_at(pos) &&
+                    input.byte_at(ucand + 1) == input.byte_at(pos + 1) &&
+                    input.byte_at(ucand + 2) == input.byte_at(pos + 2) &&
+                    input.byte_at(ucand + 3) == input.byte_at(pos + 3) {
+                    let mut mlen: usize = 4
+                    while mlen < max_len && input.byte_at(ucand + mlen) == input.byte_at(pos + mlen) {
+                        mlen = mlen + 1
+                    }
+                    if mlen > best_len {
+                        best_len = mlen
+                        best_dist = dist
+                        if best_len == max_len {
+                            break
+                        }
+                    }
+                }
+                cand = prev[ucand]
+                steps = steps + 1
+            }
+        }
+
+        if best_len >= 4 {
+            sb.push_byte(0x01)
+            sb.push_byte(u8.from_usize((best_dist >> 8) & 0xFF))
+            sb.push_byte(u8.from_usize(best_dist & 0xFF))
+            sb.push_byte(u8.from_usize(best_len))
+
+            let mut k: usize = 0
+            while k < best_len {
+                lz77_insert_pos(input, pos + k, inout head, inout prev)
+                k = k + 1
+            }
+            pos = pos + best_len
+        } else {
+            sb.push_byte(0x00)
+            sb.push_byte(input.byte_at(pos))
+            lz77_insert_pos(input, pos, inout head, inout prev)
+            pos = pos + 1
+        }
+    }
+
+    return sb.finish()
+}
+
+pub fn decompress_lz77(compressed: str) -> Option<String> uses [Alloc] {
+    let n = compressed.len()
+    let mut out: Vec<u8> = Vec.new()
+    let mut i: usize = 0
+
+    while i < n {
+        let tag = compressed.byte_at(i)
+        if tag == 0x00 {
+            if i + 1 >= n {
+                return None
+            }
+            out.push(compressed.byte_at(i + 1))
+            i = i + 2
+        } else if tag == 0x01 {
+            if i + 3 >= n {
+                return None
+            }
+            let dist_hi = usize.from_u8(compressed.byte_at(i + 1))
+            let dist_lo = usize.from_u8(compressed.byte_at(i + 2))
+            let dist = (dist_hi << 8) | dist_lo
+            let mlen = usize.from_u8(compressed.byte_at(i + 3))
+            if dist == 0 || dist > 4095 || dist > out.len() || mlen < 4 {
+                return None
+            }
+            let mut k: usize = 0
+            while k < mlen {
+                let idx = out.len() - dist
+                out.push(out[idx])
+                k = k + 1
+            }
+            i = i + 4
+        } else {
+            return None
+        }
+    }
+
+    let mut sb = StringBuilder.new()
+    let mut j: usize = 0
+    while j < out.len() {
+        sb.push_byte(out[j])
+        j = j + 1
+    }
+    return Some(sb.finish())
+}

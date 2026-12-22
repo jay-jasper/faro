@@ -19,6 +19,49 @@ pub fn http_format_get_request(host: str, path: str) -> String uses [Alloc] {
     return sb.finish()
 }
 
+pub fn http_format_request(method: str, host: str, path: str, content_type: str, body: str) -> String uses [Alloc] {
+    let target = if path.len() == 0 { "/" } else { path }
+    let len_str = i64.from_usize(body.len()).to_string()
+    let mut sb = StringBuilder.new()
+    sb.push_str(method)
+    sb.push_str(" ")
+    sb.push_str(target)
+    sb.push_str(" HTTP/1.1\r\nHost: ")
+    sb.push_str(host)
+    if content_type.len() > 0 {
+        sb.push_str("\r\nContent-Type: ")
+        sb.push_str(content_type)
+    }
+    sb.push_str("\r\nContent-Length: ")
+    sb.push_str(len_str.as_str())
+    sb.push_str("\r\nConnection: close\r\n\r\n")
+    sb.push_str(body)
+    return sb.finish()
+}
+
+pub fn http_format_cors_response(status: i64, content_type: str, body: str, allow_origin: str) -> String uses [Alloc] {
+    let reason = http_status_reason(status)
+    let status_str = status.to_string()
+    let len_str = i64.from_usize(body.len()).to_string()
+    let origin = if allow_origin.len() == 0 { "*" } else { allow_origin }
+    let mut sb = StringBuilder.new()
+    sb.push_str("HTTP/1.1 ")
+    sb.push_str(status_str.as_str())
+    sb.push_str(" ")
+    sb.push_str(reason.as_str())
+    sb.push_str("\r\nContent-Type: ")
+    sb.push_str(content_type)
+    sb.push_str("\r\nContent-Length: ")
+    sb.push_str(len_str.as_str())
+    sb.push_str("\r\nAccess-Control-Allow-Origin: ")
+    sb.push_str(origin)
+    sb.push_str("\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS")
+    sb.push_str("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization")
+    sb.push_str("\r\nConnection: close\r\n\r\n")
+    sb.push_str(body)
+    return sb.finish()
+}
+
 fn http_read_fd_raw(fd: i32) -> Result<String, IoErr> uses [Alloc, Net] {
     let mut sb = StringBuilder.new()
     while true {
@@ -38,16 +81,24 @@ pub fn http_read_response(fd: i32) -> HttpResponse uses [Alloc, Net] {
     }
 }
 
-fn http_get_raw(host: str, port: i32, path: str) -> Result<String, IoErr> uses [Alloc, Net] {
+fn http_send_raw(host: str, port: i32, req: str) -> Result<String, IoErr> uses [Alloc, Net] {
     let fd = tcp_connect(host, port)?
     defer tcp_close(fd)
-    let req = http_format_get_request(host, path)
-    let _nw = tcp_write_all(fd, req.as_str())?
+    let _nw = tcp_write_all(fd, req)?
     return http_read_fd_raw(fd)
 }
 
 pub fn http_get(host: str, port: i32, path: str) -> HttpResponse uses [Alloc, Net] {
-    match http_get_raw(host, port, path) {
+    let req = http_format_get_request(host, path)
+    match http_send_raw(host, port, req.as_str()) {
+        Ok(raw) => return http_parse_response(raw.as_str()),
+        Err(_) => return http_client_err_response(),
+    }
+}
+
+pub fn http_post(host: str, port: i32, path: str, content_type: str, body: str) -> HttpResponse uses [Alloc, Net] {
+    let req = http_format_request("POST", host, path, content_type, body)
+    match http_send_raw(host, port, req.as_str()) {
         Ok(raw) => return http_parse_response(raw.as_str()),
         Err(_) => return http_client_err_response(),
     }

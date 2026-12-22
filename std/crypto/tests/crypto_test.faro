@@ -72,3 +72,69 @@ fn test_ct_eq_and_random_hex() {
 
     assert(random_hex(0).len() == 0)
 }
+
+@test
+fn test_crc32_ieee() {
+    assert(crc32("") == 0x00000000)
+    assert(crc32("123456789") == 0xCBF43926)
+}
+
+@test
+fn test_pbkdf2_hmac_sha256() {
+    let dk1 = pbkdf2_hmac_sha256_hex("password", "salt", 1, 32)
+    assert(dk1.as_str().eq("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"))
+
+    let dk2 = pbkdf2_hmac_sha256_hex("password", "salt", 2, 32)
+    assert(dk2.as_str().eq("ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"))
+
+    let dk40 = pbkdf2_hmac_sha256_hex("password", "salt", 1, 40)
+    assert(dk40.as_str().eq("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b4dbf3a2f3dad3377"))
+
+    assert(pbkdf2_hmac_sha256_hex("password", "salt", 0, 32).len() == 0)
+    assert(pbkdf2_hmac_sha256_hex("password", "salt", 1, 0).len() == 0)
+}
+
+@test
+fn test_chacha20_rfc8439() {
+    let mut key: Vec<u8> = Vec.with_capacity(32)
+    let mut i: usize = 0
+    while i < 32 {
+        key.push(u8.from_usize(i))
+        i = i + 1
+    }
+
+    let mut nonce: Vec<u8> = Vec.with_capacity(12)
+    i = 0
+    while i < 12 {
+        nonce.push(0)
+        i = i + 1
+    }
+    nonce[7] = 0x4a
+
+    let plaintext = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let ct = chacha20_xor(key, 1, nonce, plaintext)
+    assert(ct.len() == plaintext.len())
+    assert(!ct.as_str().eq(plaintext))
+
+    // RFC 8439 section 2.4.2 first 4 ciphertext bytes: 6e 2e 35 9a
+    assert(ct.as_str().byte_at(0) == 0x6e)
+    assert(ct.as_str().byte_at(1) == 0x2e)
+    assert(ct.as_str().byte_at(2) == 0x35)
+    assert(ct.as_str().byte_at(3) == 0x9a)
+
+    let decrypted = chacha20_xor(key, 1, nonce, ct.as_str())
+    assert(decrypted.as_str().eq(plaintext))
+
+    assert(chacha20_xor(key, 1, nonce, "").len() == 0)
+}
+
+@bench
+fn bench_sha256() {
+    let mut last = "".to_string()
+    let mut i: i64 = 0
+    while i < 64 {
+        last = sha256_hex("The quick brown fox jumps over the lazy dog")
+        i = i + 1
+    }
+    assert(last.as_str().eq("d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"))
+}
