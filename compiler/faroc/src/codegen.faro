@@ -6,8 +6,15 @@ struct VarEntry {
     scope_depth: i64,
 }
 
+struct DeferEntry {
+    stmt_start: i64,
+    stmt_len: i64,
+    scope_depth: i64,
+}
+
 struct Cg {
     vars: Vec<VarEntry>,
+    defers: Vec<DeferEntry>,
     loop_depths: Vec<i64>,
     scope_depth: i64,
     next_id: i64,
@@ -187,6 +194,7 @@ fn cg_is_copy_type(prog: Program, ty: TypeRef) -> bool {
         TypeKind.TyString => return false,
         TypeKind.TyStringBuilder => return false,
         TypeKind.TyVec => return false,
+        TypeKind.TyMap => return false,
         TypeKind.TyResult => return false,
         TypeKind.TyNamed => {
             if ast_str_eq(ty.name.as_str(), "IoErr") {
@@ -232,6 +240,7 @@ fn cg_c_type(prog: Program, ty: TypeRef) -> String {
         TypeKind.TyString => return "FaroStr".to_string(),
         TypeKind.TyStringBuilder => return "FaroStringBuilder".to_string(),
         TypeKind.TyVec => return "FaroVec".to_string(),
+        TypeKind.TyMap => return "FaroMap".to_string(),
         TypeKind.TySlice => return "FaroSlice".to_string(),
         TypeKind.TyOption => {
             let tag = cg_opt_tag_name(ty.elem_kind, ty.elem_name.as_str())
@@ -291,6 +300,8 @@ fn cg_dup_expr_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) -
         sb.push_str("faro_sb_dup(")
     } else if ty.kind == TypeKind.TyVec {
         sb.push_str("faro_vec_dup(")
+    } else if ty.kind == TypeKind.TyMap {
+        sb.push_str("faro_map_dup(")
     } else if ty.kind == TypeKind.TyOption {
         let tag = cg_opt_tag_name(ty.elem_kind, ty.elem_name.as_str())
         sb.push_str("faro_dup_opt_")
@@ -336,6 +347,8 @@ fn cg_drop_stmt_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) 
         sb.push_str("faro_sb_drop(")
     } else if ty.kind == TypeKind.TyVec {
         sb.push_str("faro_vec_drop(")
+    } else if ty.kind == TypeKind.TyMap {
+        sb.push_str("faro_map_drop(")
     } else if ty.kind == TypeKind.TyOption {
         let tag = cg_opt_tag_name(ty.elem_kind, ty.elem_name.as_str())
         sb.push_str("faro_drop_opt_")
@@ -391,6 +404,7 @@ fn cg_elem_ops_name(kind: TypeKind, name: str) -> String {
         TypeKind.TyString => return "FARO_OPS_String".to_string(),
         TypeKind.TyStringBuilder => return "FARO_OPS_StringBuilder".to_string(),
         TypeKind.TyVec => return "FARO_OPS_Vec".to_string(),
+        TypeKind.TyMap => return "FARO_OPS_Map".to_string(),
         TypeKind.TySlice => return "FARO_OPS_Slice".to_string(),
         TypeKind.TyOption => return "FARO_OPS_u8".to_string(),
         TypeKind.TyResult => return "FARO_OPS_u8".to_string(),
@@ -458,47 +472,100 @@ fn cg_emit_c_str_lit(inout sb: StringBuilder, s: str) {
     sb.push_str(")")
 }
 
-fn cg_emit_drops_range_mode(prog: Program, vars: Vec<VarEntry>, from_idx: i64, to_idx_excl: i64, freestanding: bool, inout out: StringBuilder, indent: i64) {
-    let mut i = from_idx
-    while i >= to_idx_excl {
-        let entry = vars[usize.from_i64(i)]
-        if !entry.is_inout {
-            let drop_s = cg_drop_stmt_mode(prog, entry.ty, entry.c_name.as_str(), freestanding)
-            if drop_s.len() > 0 {
-                cg_push_indent(inout out, indent)
-                out.push_str(drop_s.as_str())
-                out.push_str("\n")
-            }
-        }
-        i = i - 1
+fn cg_map_key_ops_name(name: str) -> String {
+    if ast_str_eq(name, "i64") {
+        return "FARO_OPS_i64".to_string()
     }
-}
-
-fn cg_emit_drops_range(prog: Program, vars: Vec<VarEntry>, from_idx: i64, to_idx_excl: i64, inout out: StringBuilder, indent: i64) {
-    cg_emit_drops_range_mode(prog, vars, from_idx, to_idx_excl, false, inout out, indent)
-}
-
-fn cg_emit_drops_above_depth_mode(prog: Program, vars: Vec<VarEntry>, min_depth: i64, freestanding: bool, inout out: StringBuilder, indent: i64) {
-    let mut i = i64.from_usize(vars.len()) - 1
-    while i >= 0 {
-        let entry = vars[usize.from_i64(i)]
-        if entry.scope_depth < min_depth {
-            break
-        }
-        if !entry.is_inout {
-            let drop_s = cg_drop_stmt_mode(prog, entry.ty, entry.c_name.as_str(), freestanding)
-            if drop_s.len() > 0 {
-                cg_push_indent(inout out, indent)
-                out.push_str(drop_s.as_str())
-                out.push_str("\n")
-            }
-        }
-        i = i - 1
+    if ast_str_eq(name, "i32") {
+        return "FARO_OPS_i32".to_string()
     }
+    if ast_str_eq(name, "u64") {
+        return "FARO_OPS_u64".to_string()
+    }
+    if ast_str_eq(name, "u32") {
+        return "FARO_OPS_u32".to_string()
+    }
+    return "FARO_ELEM_OPS_STR".to_string()
 }
 
-fn cg_emit_drops_above_depth(prog: Program, vars: Vec<VarEntry>, min_depth: i64, inout out: StringBuilder, indent: i64) {
-    cg_emit_drops_above_depth_mode(prog, vars, min_depth, false, inout out, indent)
+fn cg_map_key_ty(map_ty: TypeRef) -> TypeRef {
+    if ast_str_eq(map_ty.name.as_str(), "i64") {
+        return type_ref_simple(TypeKind.TyI64, "i64")
+    }
+    if ast_str_eq(map_ty.name.as_str(), "i32") {
+        return type_ref_simple(TypeKind.TyI32, "i32")
+    }
+    if ast_str_eq(map_ty.name.as_str(), "u64") {
+        return type_ref_simple(TypeKind.TyU64, "u64")
+    }
+    if ast_str_eq(map_ty.name.as_str(), "u32") {
+        return type_ref_simple(TypeKind.TyU32, "u32")
+    }
+    if ast_str_eq(map_ty.name.as_str(), "str") {
+        return type_ref_simple(TypeKind.TyStr, "str")
+    }
+    return type_ref_simple(TypeKind.TyString, "String")
+}
+
+fn cg_pop_defers_to(inout cg: Cg, target_len: usize) {
+    let mut dummy: Vec<DeferEntry> = Vec.new()
+    let mut i: usize = 0
+    while i < target_len {
+        dummy.push(cg.defers[i])
+        i = i + 1
+    }
+    cg.defers = dummy
+}
+
+fn cg_emit_cleanup_to_depth(prog: Program, inout cg: Cg, min_depth: i64, inout out: StringBuilder, indent: i64) {
+    let mut d = cg.scope_depth
+    while d >= min_depth {
+        let saved_defers = cg.defers
+        let mut matching: Vec<DeferEntry> = Vec.new()
+        let mut di = i64.from_usize(saved_defers.len()) - 1
+        while di >= 0 {
+            let de = saved_defers[usize.from_i64(di)]
+            if de.scope_depth == d {
+                matching.push(de)
+            } else if de.scope_depth < d {
+                break
+            }
+            di = di - 1
+        }
+        let mut mi: usize = 0
+        while mi < matching.len() {
+            let de = matching[mi]
+            cg.defers = Vec.new()
+            let inner_saved_vars = cg.vars.len()
+            cg.scope_depth = cg.scope_depth + 1
+            let d_term = cg_gen_stmt_range(prog, inout cg, de.stmt_start, de.stmt_len, inout out, indent)
+            if !d_term {
+                cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
+            }
+            cg.scope_depth = cg.scope_depth - 1
+            cg_pop_vars_to(inout cg, inner_saved_vars)
+            cg.defers = saved_defers
+            mi = mi + 1
+        }
+
+        let mut vi = i64.from_usize(cg.vars.len()) - 1
+        while vi >= 0 {
+            let entry = cg.vars[usize.from_i64(vi)]
+            if entry.scope_depth < d {
+                break
+            }
+            if entry.scope_depth == d && !entry.is_inout {
+                let drop_s = cg_drop_stmt_mode(prog, entry.ty, entry.c_name.as_str(), cg.freestanding)
+                if drop_s.len() > 0 {
+                    cg_push_indent(inout out, indent)
+                    out.push_str(drop_s.as_str())
+                    out.push_str("\n")
+                }
+            }
+            vi = vi - 1
+        }
+        d = d - 1
+    }
 }
 
 fn cg_pop_vars_to(inout cg: Cg, target_len: usize) {
@@ -668,6 +735,13 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
     if e.kind == ExprKind.ExprCast {
         return e.cast_ty
     }
+    if e.kind == ExprKind.ExprTry {
+        let inner_ty = cg_infer_expr_ty(prog, cg, e.left)
+        if inner_ty.kind == TypeKind.TyResult {
+            return cg_result_ok_ty(inner_ty)
+        }
+        return inner_ty
+    }
     if e.kind == ExprKind.ExprInoutArg {
         return cg_infer_expr_ty(prog, cg, e.left)
     }
@@ -802,6 +876,14 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                 }
                 if ast_str_eq(rname, "StringBuilder") && ast_str_eq(mname, "new") {
                     return type_ref_simple(TypeKind.TyStringBuilder, "StringBuilder")
+                }
+                if ast_str_eq(rname, "Map") && ast_str_eq(mname, "new") {
+                    return TypeRef(
+                        kind: TypeKind.TyMap,
+                        name: "String".to_string(),
+                        elem_name: "String".to_string(),
+                        elem_kind: TypeKind.TyString,
+                    )
                 }
                 if ast_str_eq(rname, "Env") {
                     if ast_str_eq(mname, "args") {
@@ -994,6 +1076,23 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     name: rty.elem_name,
                     elem_name: "".to_string(),
                     elem_kind: TypeKind.TyUnit,
+                )
+            }
+            return type_ref_unit()
+        }
+        if rty.kind == TypeKind.TyMap {
+            if ast_str_eq(mname, "len") {
+                return type_ref_simple(TypeKind.TyUsize, "usize")
+            }
+            if ast_str_eq(mname, "is_empty") || ast_str_eq(mname, "contains") || ast_str_eq(mname, "insert") || ast_str_eq(mname, "remove") {
+                return type_ref_simple(TypeKind.TyBool, "bool")
+            }
+            if ast_str_eq(mname, "get") {
+                return TypeRef(
+                    kind: TypeKind.TyOption,
+                    name: "Option".to_string(),
+                    elem_name: rty.elem_name,
+                    elem_kind: rty.elem_kind,
                 )
             }
             return type_ref_unit()
@@ -1374,6 +1473,97 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
         sb.push_str(sub.c_expr.as_str())
         sb.push_str("))")
         return ExprRes(c_expr: sb.finish(), ty: e.cast_ty)
+    }
+
+    if e.kind == ExprKind.ExprTry {
+        let mut res_exp = type_ref_unit()
+        if expected_ty.kind != TypeKind.TyUnit {
+            res_exp = TypeRef(
+                kind: TypeKind.TyResult,
+                name: "IoErr".to_string(),
+                elem_name: expected_ty.name,
+                elem_kind: expected_ty.kind,
+            )
+        }
+        let inner = cg_gen_expr(prog, inout cg, e.left, res_exp, inout out, indent)
+        let try_tmp = cg_next_tmp(inout cg)
+        let res_c = cg_c_type(prog, inner.ty)
+        cg_push_indent(inout out, indent)
+        out.push_str(res_c.as_str())
+        out.push_str(" ")
+        out.push_str(try_tmp.as_str())
+        out.push_str(" = ")
+        out.push_str(inner.c_expr.as_str())
+        out.push_str(";\n")
+
+        cg_push_indent(inout out, indent)
+        out.push_str("if (!")
+        out.push_str(try_tmp.as_str())
+        out.push_str(".is_ok) {\n")
+
+        let err_id = cg_next_id(inout cg)
+        cg_push_indent(inout out, indent + 4)
+        out.push_str("int32_t _try_err_")
+        out.push_str(err_id.to_string().as_str())
+        out.push_str(" = ")
+        out.push_str(try_tmp.as_str())
+        out.push_str(".err;\n")
+
+        let drop_try_err = cg_drop_stmt_mode(prog, inner.ty, try_tmp.as_str(), cg.freestanding)
+        if drop_try_err.len() > 0 {
+            cg_push_indent(inout out, indent + 4)
+            out.push_str(drop_try_err.as_str())
+            out.push_str("\n")
+        }
+
+        cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent + 4)
+
+        let ret_c = cg_c_type(prog, cg.ret_ty)
+        let ret_tmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent + 4)
+        out.push_str(ret_c.as_str())
+        out.push_str(" ")
+        out.push_str(ret_tmp.as_str())
+        out.push_str(" = {0};\n")
+        cg_push_indent(inout out, indent + 4)
+        out.push_str(ret_tmp.as_str())
+        out.push_str(".is_ok = false;\n")
+        cg_push_indent(inout out, indent + 4)
+        out.push_str(ret_tmp.as_str())
+        out.push_str(".err = _try_err_")
+        out.push_str(err_id.to_string().as_str())
+        out.push_str(";\n")
+        cg_push_indent(inout out, indent + 4)
+        out.push_str("return ")
+        out.push_str(ret_tmp.as_str())
+        out.push_str(";\n")
+
+        cg_push_indent(inout out, indent)
+        out.push_str("}\n")
+
+        let ok_ty = cg_result_ok_ty(inner.ty)
+        let ok_c = cg_c_type(prog, ok_ty)
+        let ok_tmp = cg_next_tmp(inout cg)
+        let mut ok_acc = StringBuilder.new()
+        ok_acc.push_str(try_tmp.as_str())
+        ok_acc.push_str(".ok")
+        let ok_acc_s = ok_acc.finish()
+        let dup_ok = cg_dup_expr_mode(prog, ok_ty, ok_acc_s.as_str(), cg.freestanding)
+        cg_push_indent(inout out, indent)
+        out.push_str(ok_c.as_str())
+        out.push_str(" ")
+        out.push_str(ok_tmp.as_str())
+        out.push_str(" = ")
+        out.push_str(dup_ok.as_str())
+        out.push_str(";\n")
+
+        let drop_try_ok = cg_drop_stmt_mode(prog, inner.ty, try_tmp.as_str(), cg.freestanding)
+        if drop_try_ok.len() > 0 {
+            cg_push_indent(inout out, indent)
+            out.push_str(drop_try_ok.as_str())
+            out.push_str("\n")
+        }
+        return ExprRes(c_expr: ok_tmp, ty: ok_ty)
     }
 
     if e.kind == ExprKind.ExprBinary {
@@ -1982,6 +2172,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
 
     if e.kind == ExprKind.ExprBlock {
         let saved_len = cg.vars.len()
+        let saved_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let blk_term = cg_gen_stmt_range(prog, inout cg, e.arg_start, e.arg_len, inout out, indent)
         let mut res_tmp = "((FaroUnit){0})".to_string()
@@ -2002,11 +2193,11 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
             }
         }
         if !blk_term {
-            let from_b = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_b, i64.from_usize(saved_len), cg.freestanding, inout out, indent)
+            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
         }
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, saved_len)
+        cg_pop_defers_to(inout cg, saved_defers)
         return ExprRes(c_expr: res_tmp, ty: res_ty)
     }
 
@@ -2040,6 +2231,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
         out.push_str(cond_tmp.as_str())
         out.push_str(") {\n")
         let saved_then = cg.vars.len()
+        let saved_then_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let then_r = cg_gen_expr(prog, inout cg, e.right, res_ty, inout out, indent + 4)
         if res_ty.kind != TypeKind.TyUnit {
@@ -2049,15 +2241,16 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
             out.push_str(then_r.c_expr.as_str())
             out.push_str(";\n")
         }
-        let from_t = i64.from_usize(cg.vars.len()) - 1
-        cg_emit_drops_range_mode(prog, cg.vars, from_t, i64.from_usize(saved_then), cg.freestanding, inout out, indent + 4)
+        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, saved_then)
+        cg_pop_defers_to(inout cg, saved_then_defers)
 
         if e.arg_start >= 0 {
             cg_push_indent(inout out, indent)
             out.push_str("} else {\n")
             let saved_else = cg.vars.len()
+            let saved_else_defers = cg.defers.len()
             cg.scope_depth = cg.scope_depth + 1
             let else_r = cg_gen_expr(prog, inout cg, e.arg_start, res_ty, inout out, indent + 4)
             if res_ty.kind != TypeKind.TyUnit {
@@ -2067,10 +2260,10 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
                 out.push_str(else_r.c_expr.as_str())
                 out.push_str(";\n")
             }
-            let from_e = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_e, i64.from_usize(saved_else), cg.freestanding, inout out, indent + 4)
+            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
             cg.scope_depth = cg.scope_depth - 1
             cg_pop_vars_to(inout cg, saved_else)
+            cg_pop_defers_to(inout cg, saved_else_defers)
         }
         cg_push_indent(inout out, indent)
         out.push_str("}\n")
@@ -2084,6 +2277,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
         }
         let scrut = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
         let match_saved_len = cg.vars.len()
+        let match_saved_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let m_cname = cg_alloc_var(inout cg, "", scrut.ty, false)
         let m_c_ty = cg_c_type(prog, scrut.ty)
@@ -2115,6 +2309,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
             let arm = prog.match_arms[usize.from_i64(e.arg_start + ai)]
             let _ = cg_emit_match_cond(prog, arm, m_cname.as_str(), ai == 0, inout out, indent)
             let arm_saved_len = cg.vars.len()
+            let arm_saved_defers = cg.defers.len()
             cg.scope_depth = cg.scope_depth + 1
             cg_emit_match_binds(prog, inout cg, arm, m_cname.as_str(), scrut.ty, inout out, indent)
             if arm.tail_expr >= 0 {
@@ -2127,10 +2322,10 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
                     out.push_str(";\n")
                 }
             }
-            let from_a = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_a, i64.from_usize(arm_saved_len), cg.freestanding, inout out, indent + 4)
+            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
             cg.scope_depth = cg.scope_depth - 1
             cg_pop_vars_to(inout cg, arm_saved_len)
+            cg_pop_defers_to(inout cg, arm_saved_defers)
             ai = ai + 1
         }
         if e.arg_len > 0 {
@@ -2138,10 +2333,10 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
             out.push_str("}\n")
         }
 
-        let from_m = i64.from_usize(cg.vars.len()) - 1
-        cg_emit_drops_range_mode(prog, cg.vars, from_m, i64.from_usize(match_saved_len), cg.freestanding, inout out, indent)
+        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, match_saved_len)
+        cg_pop_defers_to(inout cg, match_saved_defers)
         return ExprRes(c_expr: res_tmp, ty: res_ty)
     }
 
@@ -2242,6 +2437,29 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             out.push_str(tmp.as_str())
             out.push_str(" = faro_sb_new();\n")
             return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyStringBuilder, "StringBuilder"))
+        }
+        if ast_str_eq(rname, "Map") && ast_str_eq(mname, "new") && e.arg_len == 0 {
+            let mut map_ty = expected_ty
+            if map_ty.kind != TypeKind.TyMap {
+                map_ty = TypeRef(
+                    kind: TypeKind.TyMap,
+                    name: "String".to_string(),
+                    elem_name: "String".to_string(),
+                    elem_kind: TypeKind.TyString,
+                )
+            }
+            let key_ops = cg_map_key_ops_name(map_ty.name.as_str())
+            let val_ops = cg_elem_ops_name(map_ty.elem_kind, map_ty.elem_name.as_str())
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroMap ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = faro_map_new(")
+            out.push_str(key_ops.as_str())
+            out.push_str(", ")
+            out.push_str(val_ops.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: tmp, ty: map_ty)
         }
         if ast_str_eq(rname, "Env") {
             if ast_str_eq(mname, "args") {
@@ -2826,6 +3044,85 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         }
     }
 
+    // Mutating receiver methods on Map
+    if inferred_recv_ty.kind == TypeKind.TyMap {
+        if ast_str_eq(mname, "insert") && e.arg_len == 2 {
+            let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
+            let key_ty = cg_map_key_ty(ptr_res.ty)
+            let val_ty = TypeRef(
+                kind: ptr_res.ty.elem_kind,
+                name: ptr_res.ty.elem_name,
+                elem_name: "".to_string(),
+                elem_kind: TypeKind.TyUnit,
+            )
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, key_ty, inout out, indent)
+            let ktmp = cg_next_tmp(inout cg)
+            let kc = cg_c_type(prog, key_ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(kc.as_str())
+            out.push_str(" ")
+            out.push_str(ktmp.as_str())
+            out.push_str(" = ")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str(";\n")
+            let r1 = cg_gen_expr(prog, inout cg, a1, val_ty, inout out, indent)
+            let vtmp = cg_next_tmp(inout cg)
+            let vc = cg_c_type(prog, val_ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(vc.as_str())
+            out.push_str(" ")
+            out.push_str(vtmp.as_str())
+            out.push_str(" = ")
+            out.push_str(r1.c_expr.as_str())
+            out.push_str(";\n")
+            let res_tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("bool ")
+            out.push_str(res_tmp.as_str())
+            out.push_str(" = faro_map_insert(")
+            out.push_str(ptr_res.c_expr.as_str())
+            out.push_str(", &")
+            out.push_str(ktmp.as_str())
+            out.push_str(", &")
+            out.push_str(vtmp.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: res_tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
+        }
+        if ast_str_eq(mname, "remove") && e.arg_len == 1 {
+            let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
+            let key_ty = cg_map_key_ty(ptr_res.ty)
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, key_ty, inout out, indent)
+            let ktmp = cg_next_tmp(inout cg)
+            let kc = cg_c_type(prog, key_ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(kc.as_str())
+            out.push_str(" ")
+            out.push_str(ktmp.as_str())
+            out.push_str(" = ")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str(";\n")
+            let res_tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("bool ")
+            out.push_str(res_tmp.as_str())
+            out.push_str(" = faro_map_remove(")
+            out.push_str(ptr_res.c_expr.as_str())
+            out.push_str(", &")
+            out.push_str(ktmp.as_str())
+            out.push_str(", NULL);\n")
+            let drop_k = cg_drop_stmt_mode(prog, key_ty, ktmp.as_str(), cg.freestanding)
+            if drop_k.len() > 0 {
+                cg_push_indent(inout out, indent)
+                out.push_str(drop_k.as_str())
+                out.push_str("\n")
+            }
+            return ExprRes(c_expr: res_tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
+        }
+    }
+
     // Mutating receiver methods on Vec and StringBuilder
     if ast_str_eq(mname, "push") && e.arg_len == 1 {
         let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
@@ -3053,6 +3350,147 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             out.push_str(vec_tmp.as_str())
             out.push_str(");\n")
             return ExprRes(c_expr: elem_tmp, ty: elem_ty)
+        }
+    }
+
+    if rk == TypeKind.TyMap {
+        if ast_str_eq(mname, "len") {
+            let mut sb = StringBuilder.new()
+            sb.push_str("faro_sh_map_len(")
+            sb.push_str(recv.c_expr.as_str())
+            sb.push_str(")")
+            return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyUsize, "usize"))
+        }
+        if ast_str_eq(mname, "is_empty") {
+            let mut sb = StringBuilder.new()
+            sb.push_str("(faro_sh_map_len(")
+            sb.push_str(recv.c_expr.as_str())
+            sb.push_str(") == (size_t)0)")
+            return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyBool, "bool"))
+        }
+        if ast_str_eq(mname, "contains") && e.arg_len == 1 {
+            let mtmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroMap ")
+            out.push_str(mtmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let key_ty = cg_map_key_ty(recv.ty)
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, key_ty, inout out, indent)
+            let ktmp = cg_next_tmp(inout cg)
+            let kc = cg_c_type(prog, key_ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(kc.as_str())
+            out.push_str(" ")
+            out.push_str(ktmp.as_str())
+            out.push_str(" = ")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str(";\n")
+            let btmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("bool ")
+            out.push_str(btmp.as_str())
+            out.push_str(" = faro_map_contains(")
+            out.push_str(mtmp.as_str())
+            out.push_str(", &")
+            out.push_str(ktmp.as_str())
+            out.push_str(");\n")
+            let drop_k = cg_drop_stmt_mode(prog, key_ty, ktmp.as_str(), cg.freestanding)
+            if drop_k.len() > 0 {
+                cg_push_indent(inout out, indent)
+                out.push_str(drop_k.as_str())
+                out.push_str("\n")
+            }
+            cg_push_indent(inout out, indent)
+            out.push_str("faro_map_drop(")
+            out.push_str(mtmp.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: btmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
+        }
+        if ast_str_eq(mname, "get") && e.arg_len == 1 {
+            let mtmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("FaroMap ")
+            out.push_str(mtmp.as_str())
+            out.push_str(" = ")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str(";\n")
+            let key_ty = cg_map_key_ty(recv.ty)
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, key_ty, inout out, indent)
+            let ktmp = cg_next_tmp(inout cg)
+            let kc = cg_c_type(prog, key_ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(kc.as_str())
+            out.push_str(" ")
+            out.push_str(ktmp.as_str())
+            out.push_str(" = ")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str(";\n")
+            let val_ty = TypeRef(
+                kind: recv.ty.elem_kind,
+                name: recv.ty.elem_name,
+                elem_name: "".to_string(),
+                elem_kind: TypeKind.TyUnit,
+            )
+            let val_c = cg_c_type(prog, val_ty)
+            let opt_ty = TypeRef(
+                kind: TypeKind.TyOption,
+                name: "Option".to_string(),
+                elem_name: recv.ty.elem_name,
+                elem_kind: recv.ty.elem_kind,
+            )
+            let opt_c = cg_c_type(prog, opt_ty)
+            let ptr_tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str("const void *")
+            out.push_str(ptr_tmp.as_str())
+            out.push_str(" = faro_map_get(")
+            out.push_str(mtmp.as_str())
+            out.push_str(", &")
+            out.push_str(ktmp.as_str())
+            out.push_str(");\n")
+            let opt_tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(opt_c.as_str())
+            out.push_str(" ")
+            out.push_str(opt_tmp.as_str())
+            out.push_str(" = {0};\n")
+            cg_push_indent(inout out, indent)
+            out.push_str("if (")
+            out.push_str(ptr_tmp.as_str())
+            out.push_str(" != NULL) {\n")
+            cg_push_indent(inout out, indent + 4)
+            out.push_str(opt_tmp.as_str())
+            out.push_str(".is_some = true;\n")
+            let mut deref_sb = StringBuilder.new()
+            deref_sb.push_str("(*(const ")
+            deref_sb.push_str(val_c.as_str())
+            deref_sb.push_str(" *)")
+            deref_sb.push_str(ptr_tmp.as_str())
+            deref_sb.push_str(")")
+            let deref_s = deref_sb.finish()
+            let dup_v = cg_dup_expr_mode(prog, val_ty, deref_s.as_str(), cg.freestanding)
+            cg_push_indent(inout out, indent + 4)
+            out.push_str(opt_tmp.as_str())
+            out.push_str(".val = ")
+            out.push_str(dup_v.as_str())
+            out.push_str(";\n")
+            cg_push_indent(inout out, indent)
+            out.push_str("}\n")
+            let drop_k = cg_drop_stmt_mode(prog, key_ty, ktmp.as_str(), cg.freestanding)
+            if drop_k.len() > 0 {
+                cg_push_indent(inout out, indent)
+                out.push_str(drop_k.as_str())
+                out.push_str("\n")
+            }
+            cg_push_indent(inout out, indent)
+            out.push_str("faro_map_drop(")
+            out.push_str(mtmp.as_str())
+            out.push_str(");\n")
+            return ExprRes(c_expr: opt_tmp, ty: opt_ty)
         }
     }
 
@@ -3514,28 +3952,30 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         out.push_str(") {\n")
 
         let saved_len = cg.vars.len()
+        let saved_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let then_term = cg_gen_stmt_range(prog, inout cg, s.then_start, s.then_len, inout out, indent + 4)
         if !then_term {
-            let from_i = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_i, i64.from_usize(saved_len), cg.freestanding, inout out, indent + 4)
+            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
         }
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, saved_len)
+        cg_pop_defers_to(inout cg, saved_defers)
 
         let mut else_term = false
         if s.else_len > 0 {
             cg_push_indent(inout out, indent)
             out.push_str("} else {\n")
             let saved_else = cg.vars.len()
+            let saved_else_defers = cg.defers.len()
             cg.scope_depth = cg.scope_depth + 1
             else_term = cg_gen_stmt_range(prog, inout cg, s.else_start, s.else_len, inout out, indent + 4)
             if !else_term {
-                let from_e = i64.from_usize(cg.vars.len()) - 1
-                cg_emit_drops_range_mode(prog, cg.vars, from_e, i64.from_usize(saved_else), cg.freestanding, inout out, indent + 4)
+                cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
             }
             cg.scope_depth = cg.scope_depth - 1
             cg_pop_vars_to(inout cg, saved_else)
+            cg_pop_defers_to(inout cg, saved_else_defers)
         }
 
         cg_push_indent(inout out, indent)
@@ -3564,13 +4004,13 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         out.push_str("}\n")
 
         let saved_len = cg.vars.len()
+        let saved_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let loop_d = cg.scope_depth
         cg.loop_depths.push(loop_d)
         let body_term = cg_gen_stmt_range(prog, inout cg, s.then_start, s.then_len, inout out, indent + 4)
         if !body_term {
-            let from_b = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_b, i64.from_usize(saved_len), cg.freestanding, inout out, indent + 4)
+            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
         }
         let mut new_ld: Vec<i64> = Vec.new()
         let mut li: usize = 0
@@ -3581,6 +4021,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         cg.loop_depths = new_ld
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, saved_len)
+        cg_pop_defers_to(inout cg, saved_defers)
 
         cg_push_indent(inout out, indent)
         out.push_str("}\n")
@@ -3618,6 +4059,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         out.push_str(";\n")
 
         let saved_len = cg.vars.len()
+        let saved_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let loop_d = cg.scope_depth
         cg.loop_depths.push(loop_d)
@@ -3647,8 +4089,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
 
         let body_term = cg_gen_stmt_range(prog, inout cg, s.then_start, s.then_len, inout out, indent + 4)
         if !body_term {
-            let from_b = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_b, i64.from_usize(saved_len), cg.freestanding, inout out, indent + 4)
+            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
         }
         let mut new_ld: Vec<i64> = Vec.new()
         let mut li: usize = 0
@@ -3659,6 +4100,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         cg.loop_depths = new_ld
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, saved_len)
+        cg_pop_defers_to(inout cg, saved_defers)
 
         cg_push_indent(inout out, indent)
         out.push_str("}\n")
@@ -3667,6 +4109,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
 
     if s.kind == StmtKind.StmtForEach {
         let outer_saved_len = cg.vars.len()
+        let outer_saved_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let coll = cg_gen_expr(prog, inout cg, s.expr, type_ref_unit(), inout out, indent)
         let coll_var = cg_alloc_var(inout cg, "", coll.ty, false)
@@ -3693,6 +4136,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         let idx_var = cg_next_tmp(inout cg)
 
         let loop_saved_len = cg.vars.len()
+        let loop_saved_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let loop_d = cg.scope_depth
         cg.loop_depths.push(loop_d)
@@ -3754,8 +4198,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
 
         let body_term = cg_gen_stmt_range(prog, inout cg, s.then_start, s.then_len, inout out, indent + 4)
         if !body_term {
-            let from_b = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_b, i64.from_usize(loop_saved_len), cg.freestanding, inout out, indent + 4)
+            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
         }
         let mut new_ld: Vec<i64> = Vec.new()
         let mut li: usize = 0
@@ -3766,14 +4209,15 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         cg.loop_depths = new_ld
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, loop_saved_len)
+        cg_pop_defers_to(inout cg, loop_saved_defers)
 
         cg_push_indent(inout out, indent)
         out.push_str("}\n")
 
-        let from_o = i64.from_usize(cg.vars.len()) - 1
-        cg_emit_drops_range_mode(prog, cg.vars, from_o, i64.from_usize(outer_saved_len), cg.freestanding, inout out, indent)
+        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, outer_saved_len)
+        cg_pop_defers_to(inout cg, outer_saved_defers)
         return false
     }
 
@@ -3791,16 +4235,14 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str(r.c_expr.as_str())
             out.push_str(";\n")
             cg_emit_ensure_checks(prog, inout cg, true, rtmp.as_str(), r.ty, inout out, indent)
-            let from_r = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_r, 0, cg.freestanding, inout out, indent)
+            cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent)
             cg_push_indent(inout out, indent)
             out.push_str("return ")
             out.push_str(rtmp.as_str())
             out.push_str(";\n")
         } else {
             cg_emit_ensure_checks(prog, inout cg, false, "", type_ref_unit(), inout out, indent)
-            let from_r = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_r, 0, cg.freestanding, inout out, indent)
+            cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent)
             cg_push_indent(inout out, indent)
             out.push_str("return ((FaroUnit){0});\n")
         }
@@ -3810,7 +4252,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
     if s.kind == StmtKind.StmtBreak || s.kind == StmtKind.StmtContinue {
         if cg.loop_depths.len() > 0 {
             let min_d = cg.loop_depths[cg.loop_depths.len() - 1]
-            cg_emit_drops_above_depth_mode(prog, cg.vars, min_d, cg.freestanding, inout out, indent)
+            cg_emit_cleanup_to_depth(prog, inout cg, min_d, inout out, indent)
         }
         cg_push_indent(inout out, indent)
         if s.kind == StmtKind.StmtBreak {
@@ -3821,9 +4263,19 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         return true
     }
 
+    if s.kind == StmtKind.StmtDefer {
+        cg.defers.push(DeferEntry(
+            stmt_start: s.then_start,
+            stmt_len: s.then_len,
+            scope_depth: cg.scope_depth,
+        ))
+        return false
+    }
+
     if s.kind == StmtKind.StmtMatch {
         let scrut = cg_gen_expr(prog, inout cg, s.expr, type_ref_unit(), inout out, indent)
         let match_saved_len = cg.vars.len()
+        let match_saved_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let m_cname = cg_alloc_var(inout cg, "", scrut.ty, false)
         let m_c_ty = cg_c_type(prog, scrut.ty)
@@ -3849,17 +4301,18 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             }
 
             let arm_saved_len = cg.vars.len()
+            let arm_saved_defers = cg.defers.len()
             cg.scope_depth = cg.scope_depth + 1
             cg_emit_match_binds(prog, inout cg, arm, m_cname.as_str(), scrut.ty, inout out, indent)
 
             let arm_term = cg_gen_stmt_range(prog, inout cg, arm.body_start, arm.body_len, inout out, indent + 4)
             if !arm_term {
                 all_term = false
-                let from_a = i64.from_usize(cg.vars.len()) - 1
-                cg_emit_drops_range_mode(prog, cg.vars, from_a, i64.from_usize(arm_saved_len), cg.freestanding, inout out, indent + 4)
+                cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
             }
             cg.scope_depth = cg.scope_depth - 1
             cg_pop_vars_to(inout cg, arm_saved_len)
+            cg_pop_defers_to(inout cg, arm_saved_defers)
 
             i = i + 1
         }
@@ -3868,10 +4321,10 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str("}\n")
         }
 
-        let from_m = i64.from_usize(cg.vars.len()) - 1
-        cg_emit_drops_range_mode(prog, cg.vars, from_m, i64.from_usize(match_saved_len), cg.freestanding, inout out, indent)
+        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, match_saved_len)
+        cg_pop_defers_to(inout cg, match_saved_defers)
         return s.arm_len > 0 && has_else && all_term
     }
 
@@ -3909,7 +4362,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
 
 fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
     if freestanding {
-        sb.push_str("/* Generated by faroc 0.2.0 (Faro C11 compiler, freestanding) */\n")
+        sb.push_str("/* Generated by faroc 0.3.0 (Faro C11 compiler, freestanding) */\n")
         sb.push_str("#include \"faro_rt_freestanding.h\"\n\n")
         sb.push_str("#ifndef FARO_MAYBE_UNUSED\n")
         sb.push_str("#if defined(__GNUC__) || defined(__clang__)\n")
@@ -3920,7 +4373,7 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
         sb.push_str("#endif\n\n")
         return
     }
-    sb.push_str("/* Generated by faroc 0.2.0 (Faro C11 compiler) */\n")
+    sb.push_str("/* Generated by faroc 0.3.0 (Faro C11 compiler) */\n")
     sb.push_str("#include \"faro_rt.h\"\n")
     sb.push_str("#include <stdio.h>\n")
     sb.push_str("#include <stdlib.h>\n")
@@ -3937,7 +4390,10 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
     sb.push_str("static const FaroElemOps FARO_OPS_bool = { sizeof(bool), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("static const FaroElemOps FARO_OPS_Slice = { sizeof(FaroSlice), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("static const FaroElemOps FARO_OPS_str = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n")
-    sb.push_str("static const FaroElemOps FARO_OPS_String = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n\n")
+    sb.push_str("static const FaroElemOps FARO_OPS_String = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n")
+    sb.push_str("static void faro_map_elem_dup(void *dst, const void *src) {\n    FaroMap tmp;\n    memcpy(&tmp, src, sizeof(FaroMap));\n    tmp = faro_map_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroMap));\n}\n")
+    sb.push_str("static void faro_map_elem_drop(void *elem) {\n    FaroMap tmp;\n    memcpy(&tmp, elem, sizeof(FaroMap));\n    faro_map_drop(tmp);\n}\n")
+    sb.push_str("static const FaroElemOps FARO_OPS_Map = { sizeof(FaroMap), faro_map_elem_dup, faro_map_elem_drop, NULL, NULL, NULL };\n\n")
 
     sb.push_str("typedef int32_t Faro_IoErr;\n")
     sb.push_str("#define Faro_IoErr_NotFound 0\n")
@@ -4066,6 +4522,7 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
     sb.push_str("static inline FaroStr faro_sh_str_concat(FaroStr a, FaroStr b) { FaroStr r = faro_str_concat(a, b); faro_str_drop(a); faro_str_drop(b); return r; }\n")
     sb.push_str("static inline FaroStr faro_sh_str_concat_vec(FaroVec v) { FaroSlice sl = faro_vec_as_slice(v); FaroStr r = faro_str_concat_slice(sl); faro_vec_drop(v); return r; }\n\n")
     sb.push_str("static inline size_t faro_sh_vec_len(FaroVec v) { size_t n = faro_vec_len(v); faro_vec_drop(v); return n; }\n")
+    sb.push_str("static inline size_t faro_sh_map_len(FaroMap m) { size_t n = faro_map_len(m); faro_map_drop(m); return n; }\n")
     sb.push_str("static inline FaroSlice faro_sh_vec_as_slice(FaroVec v) { FaroSlice s = faro_vec_as_slice(v); faro_vec_drop(v); return s; }\n")
     sb.push_str("static inline FaroVec faro_sh_vec_copy(FaroVec v) { FaroVec c = faro_vec_copy(v); faro_vec_drop(v); return c; }\n")
     sb.push_str("static inline size_t faro_sh_sb_len(FaroStringBuilder sb) { size_t n = faro_sb_len(sb); faro_sb_drop(sb); return n; }\n")
@@ -4279,21 +4736,26 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
         oi = oi + 1
     }
     let mut has_pop = false
+    let mut has_get = false
     oi = 0
     while oi < prog.exprs.len() {
         let ex = prog.exprs[oi]
         if ex.kind == ExprKind.ExprCast {
             cg_collect_opt_add(inout opt_inners, ex.cast_ty)
-        } else if ex.kind == ExprKind.ExprMethod && ast_str_eq(ex.name.as_str(), "pop") {
-            has_pop = true
+        } else if ex.kind == ExprKind.ExprMethod {
+            if ast_str_eq(ex.name.as_str(), "pop") {
+                has_pop = true
+            } else if ast_str_eq(ex.name.as_str(), "get") {
+                has_get = true
+            }
         }
         oi = oi + 1
     }
-    if has_pop {
+    if has_pop || has_get {
         oi = 0
         while oi < prog.fields.len() {
             let ft = prog.fields[oi].ty
-            if ft.kind == TypeKind.TyVec {
+            if (has_pop && ft.kind == TypeKind.TyVec) || (has_get && ft.kind == TypeKind.TyMap) {
                 cg_collect_opt_add(inout opt_inners, TypeRef(
                     kind: TypeKind.TyOption,
                     name: "Option".to_string(),
@@ -4306,7 +4768,7 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
         oi = 0
         while oi < prog.params.len() {
             let pt = prog.params[oi].ty
-            if pt.kind == TypeKind.TyVec {
+            if (has_pop && pt.kind == TypeKind.TyVec) || (has_get && pt.kind == TypeKind.TyMap) {
                 cg_collect_opt_add(inout opt_inners, TypeRef(
                     kind: TypeKind.TyOption,
                     name: "Option".to_string(),
@@ -4317,15 +4779,30 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
             oi = oi + 1
         }
         oi = 0
-        while oi < prog.stmts.len() {
-            if prog.stmts[oi].has_ty && prog.stmts[oi].ty.kind == TypeKind.TyVec {
-                let st = prog.stmts[oi].ty
+        while oi < prog.fns.len() {
+            let rt = prog.fns[oi].ret_ty
+            if (has_pop && rt.kind == TypeKind.TyVec) || (has_get && rt.kind == TypeKind.TyMap) {
                 cg_collect_opt_add(inout opt_inners, TypeRef(
                     kind: TypeKind.TyOption,
                     name: "Option".to_string(),
-                    elem_name: st.elem_name,
-                    elem_kind: st.elem_kind,
+                    elem_name: rt.elem_name,
+                    elem_kind: rt.elem_kind,
                 ))
+            }
+            oi = oi + 1
+        }
+        oi = 0
+        while oi < prog.stmts.len() {
+            if prog.stmts[oi].has_ty {
+                let st = prog.stmts[oi].ty
+                if (has_pop && st.kind == TypeKind.TyVec) || (has_get && st.kind == TypeKind.TyMap) {
+                    cg_collect_opt_add(inout opt_inners, TypeRef(
+                        kind: TypeKind.TyOption,
+                        name: "Option".to_string(),
+                        elem_name: st.elem_name,
+                        elem_kind: st.elem_kind,
+                    ))
+                }
             }
             oi = oi + 1
         }
@@ -4746,6 +5223,7 @@ fn cg_emit_fn_sig(prog: Program, fdef: FnDef, freestanding: bool, inout sb: Stri
 
 fn cg_emit_fn_body(prog: Program, inout cg: Cg, fdef: FnDef, inout sb: StringBuilder) {
     cg.vars = Vec.new()
+    cg.defers = Vec.new()
     cg.loop_depths = Vec.new()
     cg.scope_depth = 0
     cg.ret_ty = fdef.ret_ty
@@ -4794,8 +5272,7 @@ fn cg_emit_fn_body(prog: Program, inout cg: Cg, fdef: FnDef, inout sb: StringBui
     if !terminated {
         if fdef.ret_ty.kind == TypeKind.TyUnit {
             cg_emit_ensure_checks(prog, inout cg, false, "", type_ref_unit(), inout sb, 4)
-            let from_f = i64.from_usize(cg.vars.len()) - 1
-            cg_emit_drops_range_mode(prog, cg.vars, from_f, 0, cg.freestanding, inout sb, 4)
+            cg_emit_cleanup_to_depth(prog, inout cg, 0, inout sb, 4)
             sb.push_str("    return ((FaroUnit){0});\n")
         } else {
             sb.push_str("    faro_trap(\"unreachable\", \"reached end of non-void function\", \"\", 0u);\n")
@@ -4824,6 +5301,7 @@ fn cg_emit_c11_impl(prog: Program, check_leaks: bool, test_mode: bool, freestand
 
     let mut cg = Cg(
         vars: Vec.new(),
+        defers: Vec.new(),
         loop_depths: Vec.new(),
         scope_depth: 0,
         next_id: 0,
@@ -4894,6 +5372,7 @@ fn cg_emit_c11_impl(prog: Program, check_leaks: bool, test_mode: bool, freestand
     sb.push_str("    (void)faro_sh_str_concat;\n")
     sb.push_str("    (void)faro_sh_str_concat_vec;\n")
     sb.push_str("    (void)faro_sh_vec_len;\n")
+    sb.push_str("    (void)faro_sh_map_len;\n")
     sb.push_str("    (void)faro_sh_vec_as_slice;\n")
     sb.push_str("    (void)faro_sh_vec_copy;\n")
     sb.push_str("    (void)faro_sh_sb_len;\n")
@@ -4910,6 +5389,7 @@ fn cg_emit_c11_impl(prog: Program, check_leaks: bool, test_mode: bool, freestand
     sb.push_str("    (void)FARO_OPS_Slice;\n")
     sb.push_str("    (void)FARO_OPS_str;\n")
     sb.push_str("    (void)FARO_OPS_String;\n")
+    sb.push_str("    (void)FARO_OPS_Map;\n")
     i = 0
     while i < prog.enums.len() {
         sb.push_str("    (void)FARO_OPS_")

@@ -14,6 +14,7 @@ pub enum TokKind {
     KwReturn,
     KwBreak,
     KwContinue,
+    KwDefer,
     KwMatch,
     KwInout,
     KwTake,
@@ -41,6 +42,7 @@ pub enum TokKind {
     Comma,
     Colon,
     Semi,
+    Question,
     Dot,
     DotDot,
     DotDotEq,
@@ -181,6 +183,9 @@ fn lex_keyword_kind(s: str) -> TokKind {
     if ast_str_eq(s, "continue") {
         return TokKind.KwContinue
     }
+    if ast_str_eq(s, "defer") {
+        return TokKind.KwDefer
+    }
     if ast_str_eq(s, "match") {
         return TokKind.KwMatch
     }
@@ -240,6 +245,7 @@ fn lex_can_end_stmt(kind: TokKind) -> bool {
         TokKind.KwBreak => return true,
         TokKind.KwContinue => return true,
         TokKind.KwReturn => return true,
+        TokKind.Question => return true,
         _ => return false,
     }
 }
@@ -706,6 +712,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
             one_kind = TokKind.Colon
         } else if b == 0x3B {
             one_kind = TokKind.Semi
+        } else if b == 0x3F {
+            one_kind = TokKind.Question
         } else if b == 0x2E {
             one_kind = TokKind.Dot
         } else if b == 0x40 {

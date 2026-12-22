@@ -13,6 +13,7 @@ pub enum TypeKind {
     TyString,
     TyStringBuilder,
     TyVec,
+    TyMap,
     TySlice,
     TyOption,
     TyNamed,
@@ -84,6 +85,7 @@ pub enum StmtKind {
     StmtBreak,
     StmtContinue,
     StmtMatch,
+    StmtDefer,
     StmtExpr,
 }
 
@@ -139,6 +141,7 @@ pub enum ExprKind {
     ExprIf,
     ExprMatch,
     ExprBlock,
+    ExprTry,
 }
 
 pub struct ExprNode {

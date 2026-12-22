@@ -210,6 +210,9 @@ fn p_type_kind_from_name(name: str) -> TypeKind {
     if ast_str_eq(name, "Vec") {
         return TypeKind.TyVec
     }
+    if ast_str_eq(name, "Map") {
+        return TypeKind.TyMap
+    }
     if ast_str_eq(name, "Slice") {
         return TypeKind.TySlice
     }
@@ -251,6 +254,19 @@ fn p_parse_type_ref(inout p: Parser) -> TypeRef {
             name: err_ty.name,
             elem_name: ok_ty.name,
             elem_kind: ok_ty.kind,
+        )
+    }
+    if kind == TypeKind.TyMap {
+        let _ = p_expect(inout p, TokKind.Lt, "'<'")
+        let key_ty = p_parse_type_ref(inout p)
+        let _ = p_expect(inout p, TokKind.Comma, "','")
+        let val_ty = p_parse_type_ref(inout p)
+        let _ = p_expect(inout p, TokKind.Gt, "'>'")
+        return TypeRef(
+            kind: TypeKind.TyMap,
+            name: key_ty.name,
+            elem_name: val_ty.name,
+            elem_kind: val_ty.kind,
         )
     }
     if p_at(p, TokKind.Lt) {
@@ -745,6 +761,9 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
                 let args_range = p_parse_call_args(inout p, inout prog)
                 expr_id = p_make_expr_call(inout prog, ExprKind.ExprCall, expr_id, struct_name, args_range)
             }
+        } else if k == TokKind.Question {
+            let _ = p_bump(inout p)
+            expr_id = p_make_expr_node(inout prog, ExprKind.ExprTry, expr_id, -1, 0, 0)
         } else if k == TokKind.LBrace && allow_struct_lit {
             let mut is_brace_struct = false
             let mut struct_name = "".to_string()
@@ -955,7 +974,7 @@ fn p_parse_block_expr(inout p: Parser, inout prog: Program) -> i64 {
     let mut tail_expr: i64 = -1
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
         let k = p_kind(p)
-        if k == TokKind.KwLet || k == TokKind.KwWhile || k == TokKind.KwFor || k == TokKind.KwReturn || k == TokKind.KwBreak || k == TokKind.KwContinue {
+        if k == TokKind.KwLet || k == TokKind.KwWhile || k == TokKind.KwFor || k == TokKind.KwReturn || k == TokKind.KwBreak || k == TokKind.KwContinue || k == TokKind.KwDefer {
             ids.push(p_parse_stmt(inout p, inout prog))
             if p_at(p, TokKind.Semi) {
                 p_skip_semis(inout p)
@@ -1449,6 +1468,35 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.KwContinue {
         let _ = p_bump(inout p)
         return p_make_stmt_simple(inout prog, StmtKind.StmtContinue, -1)
+    }
+    if k == TokKind.KwDefer {
+        let _ = p_bump(inout p)
+        let mut body = IdRange(start: 0, len: 0)
+        if p_at(p, TokKind.LBrace) {
+            body = p_parse_block(inout p, inout prog)
+        } else {
+            let sid = p_parse_stmt(inout p, inout prog)
+            let mut single: Vec<i64> = Vec.new()
+            single.push(sid)
+            body = p_append_stmt_ids(inout prog, single)
+        }
+        return ast_add_stmt(inout prog, StmtNode(
+            kind: StmtKind.StmtDefer,
+            name: "".to_string(),
+            field_name: "".to_string(),
+            is_mut: false,
+            has_ty: false,
+            ty: type_ref_unit(),
+            expr: -1,
+            idx_expr: -1,
+            target_expr: -1,
+            then_start: body.start,
+            then_len: body.len,
+            else_start: 0,
+            else_len: 0,
+            arm_start: 0,
+            arm_len: 0,
+        ))
     }
     if k == TokKind.KwMatch {
         return p_parse_match_stmt(inout p, inout prog)

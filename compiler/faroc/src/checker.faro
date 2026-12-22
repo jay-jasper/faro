@@ -24,6 +24,7 @@ fn chk_is_builtin_type_name(name: str) -> bool {
         ast_str_eq(name, "String") ||
         ast_str_eq(name, "StringBuilder") ||
         ast_str_eq(name, "Vec") ||
+        ast_str_eq(name, "Map") ||
         ast_str_eq(name, "Slice") ||
         ast_str_eq(name, "Option") ||
         ast_str_eq(name, "Result") ||
@@ -75,7 +76,7 @@ fn chk_check_type_ref(prog: Program, ty: TypeRef) -> String uses [Alloc] {
         }
         return "".to_string()
     }
-    if ty.kind == TypeKind.TyResult {
+    if ty.kind == TypeKind.TyResult || ty.kind == TypeKind.TyMap {
         if ty.elem_kind == TypeKind.TyNamed && !chk_is_known_named_type(prog, ty.elem_name.as_str()) {
             return chk_err_msg("E_UNKNOWN_TYPE", "unknown type", ty.elem_name.as_str())
         }

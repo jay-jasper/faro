@@ -557,3 +557,158 @@ fn test_ok_err_result_codegen() {
     assert(c_src.as_str().contains(".is_ok = true;"))
     assert(c_src.as_str().contains(".is_ok = false;"))
 }
+
+fn helper_defer_normal(inout log: Vec<String>) uses [Alloc] {
+    let local_s = "alive".to_string()
+    defer log.push(local_s)
+    defer {
+        log.push("b".to_string())
+        log.push("c".to_string())
+    }
+    log.push("body".to_string())
+}
+
+fn helper_defer_early_return(inout log: Vec<String>, early: bool) -> Result<i64, IoErr> uses [Alloc] {
+    let s1 = "outer-s".to_string()
+    defer log.push(s1)
+    if early {
+        let s2 = "inner-s".to_string()
+        defer log.push(s2)
+        return Ok(7)
+    }
+    return Ok(99)
+}
+
+fn helper_try_and_defer(inout log: Vec<String>, ok: bool) -> Result<String, IoErr> uses [Alloc] {
+    let a = "outer-cleanup".to_string()
+    defer log.push(a)
+    if true {
+        let b = "inner-cleanup".to_string()
+        defer log.push(b)
+        let s = helper_res_str(ok)?
+        let n = helper_res_str(ok)?.len()
+        let mut sb = StringBuilder.new()
+        sb.push_str(s.as_str())
+        sb.push_str(":")
+        sb.push_str(n.to_string().as_str())
+        return Ok(sb.finish())
+    }
+    return Ok("unreachable".to_string())
+}
+
+fn helper_defer_loop(inout log: Vec<String>) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < 4 {
+        defer log.push(i.to_string())
+        i = i + 1
+        if i == 2 {
+            continue
+        }
+        if i == 3 {
+            break
+        }
+    }
+}
+
+@test
+fn test_try_error_propagation_and_defer() {
+    let mut log1: Vec<String> = Vec.new()
+    helper_defer_normal(inout log1)
+    assert(log1.len() == 4)
+    assert(ast_str_eq(log1[0].as_str(), "body"))
+    assert(ast_str_eq(log1[1].as_str(), "b"))
+    assert(ast_str_eq(log1[2].as_str(), "c"))
+    assert(ast_str_eq(log1[3].as_str(), "alive"))
+
+    let mut log2: Vec<String> = Vec.new()
+    match helper_defer_early_return(inout log2, true) {
+        Ok(v) => assert(v == 7),
+        Err(_) => assert(false),
+    }
+    assert(log2.len() == 2)
+    assert(ast_str_eq(log2[0].as_str(), "inner-s"))
+    assert(ast_str_eq(log2[1].as_str(), "outer-s"))
+
+    let mut log3: Vec<String> = Vec.new()
+    match helper_try_and_defer(inout log3, true) {
+        Ok(s) => assert(ast_str_eq(s.as_str(), "hello-ok:8")),
+        Err(_) => assert(false),
+    }
+    assert(log3.len() == 2)
+    assert(ast_str_eq(log3[0].as_str(), "inner-cleanup"))
+    assert(ast_str_eq(log3[1].as_str(), "outer-cleanup"))
+
+    let mut log4: Vec<String> = Vec.new()
+    match helper_try_and_defer(inout log4, false) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e == IoErr.NotFound),
+    }
+    assert(log4.len() == 2)
+    assert(ast_str_eq(log4[0].as_str(), "inner-cleanup"))
+    assert(ast_str_eq(log4[1].as_str(), "outer-cleanup"))
+
+    let mut log5: Vec<String> = Vec.new()
+    helper_defer_loop(inout log5)
+    assert(log5.len() == 3)
+    assert(ast_str_eq(log5[0].as_str(), "1"))
+    assert(ast_str_eq(log5[1].as_str(), "2"))
+    assert(ast_str_eq(log5[2].as_str(), "3"))
+}
+
+fn helper_map_len_by_val(m: Map<String, i64>) -> usize {
+    return m.len()
+}
+
+fn helper_map_insert_inout(inout m: Map<String, i64>, k: str, v: i64) {
+    m.insert(k, v)
+}
+
+@test
+fn test_builtin_map_str_and_i64() {
+    let mut ms: Map<String, String> = Map.new()
+    assert(ms.is_empty())
+    assert(ms.len() == 0)
+    assert(ms.insert("k1", "v1".to_string()))
+    assert(ms.insert("k2".to_string(), "v2".to_string()))
+    assert(!ms.is_empty())
+    assert(ms.len() == 2)
+    assert(ms.contains("k1"))
+    assert(!ms.contains("missing"))
+    assert(!ms.insert("k1", "v1_new".to_string()))
+    assert(ms.len() == 2)
+    match ms.get("k1") {
+        Some(v) => assert(ast_str_eq(v.as_str(), "v1_new")),
+        None => assert(false),
+    }
+    match ms.get("missing") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    assert(ms.remove("k1"))
+    assert(!ms.remove("k1"))
+    assert(ms.len() == 1)
+    assert(!ms.contains("k1"))
+
+    let mut mi: Map<String, i64> = Map.new()
+    mi.insert("alpha", 10)
+    mi.insert("beta".to_string(), 20)
+    mi.insert("alpha", 42)
+    helper_map_insert_inout(inout mi, "gamma", 99)
+    assert(mi.len() == 3)
+    assert(helper_map_len_by_val(mi) == 3)
+    assert(mi.contains("alpha"))
+    match mi.get("alpha") {
+        Some(n) => assert(n == 42),
+        None => assert(false),
+    }
+    match mi.get("gamma") {
+        Some(n) => assert(n == 99),
+        None => assert(false),
+    }
+    match mi.get("nope") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    assert(mi.remove("beta"))
+    assert(mi.len() == 2)
+}
