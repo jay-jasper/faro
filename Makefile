@@ -112,6 +112,8 @@ test-mcp: build/faroc
 
 test-examples: build/faroc
 	@mkdir -p build
+	./build/faroc check examples/verified_ai
+	./build/faroc check examples/verified_loops
 	./build/faroc test --rt runtime -o build/test_api_server examples/api_server
 	./build/faroc test --rt runtime -o build/test_csv_cli examples/csv_cli
 	./build/faroc test --rt runtime -o build/test_production_service examples/production_service
@@ -164,9 +166,9 @@ test-rattle-verify: build/faroc
 		grep -q "translation-check sum_down ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check safe_div ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check table_get ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
-		./build/faroc verify --no-cache examples/verified_ai/verified_loops.faro | tee build/verify_loops.out; \
+		./build/faroc verify --no-cache examples/verified_loops/verified_loops.faro | tee build/verify_loops.out; \
 		grep -q "verify result: 4 proved; 0 failed; 0 skipped" build/verify_loops.out; \
-		./build/faroc build --verify-elide --check-leaks --rt runtime -o build/verified_loops_bin examples/verified_ai/verified_loops.faro; \
+		./build/faroc build --verify-elide --check-leaks --rt runtime -o build/verified_loops_bin examples/verified_loops/verified_loops.faro; \
 		test "$$(./build/verified_loops_bin | tr '\n' ' ')" = "9 3 7 21 "; \
 		printf 'pub fn add_small(a: i64, b: i64) -> i64\ncontract {\n    require a >= 0 && a <= 1000 && b >= 0 && b <= 1000\n    ensure result >= 0\n} {\n    return a + b\n}\n' > build/bv_safe.faro; \
 		./build/faroc verify --no-cache --bitvec build/bv_safe.faro | tee build/verify_bv_safe.out; \
@@ -243,7 +245,7 @@ test-wasm: build/faroc
 
 test-arm64: build/faroc
 	@mkdir -p build
-	@if [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ]; then \
+	@set -e; if [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ]; then \
 		printf '%s\n' \
 			'pub fn add(a: i64, b: i64) -> i64 {' \
 			'    return a + b' \

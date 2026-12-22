@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Dependencies can be limited with `allow_caps` in `faro.toml`. `faro.lock` records a SHA-256 per package, and `--frozen` refuses to build when it does not match.
 - `faroc verify --bitvec` also proves that arithmetic does not overflow.
 - `make test-sanitizers`, `make test-fuzz` and `make test-diff` (the C11, ARM64 and Wasm backends must agree on random programs).
-- `while` loops accept `invariant` and `decreases` clauses. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_ai/verified_loops.faro)).
+- `while` loops accept `invariant` and `decreases` clauses. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_loops/verified_loops.faro)).
 - `faroc audit --baseline` and the MCP tool `faro_audit_diff` compare contracts by meaning with Z3 instead of counting clauses, and report changed functions that contracts call (`CONTRACT_HELPER_CHANGED`).
 - `faroc build`, `run`, `test` and `bench` reuse C objects from `.faro-cache/obj`, keyed by the SHA-256 of the C source, runtime header, flags and C compiler version. With `--debug` on macOS the debug info stays in those objects; run `dsymutil` on the binary to keep a copy.
 - `std/testing` has property tests: `prop_check_i64`, `prop_check_i64_pair`, `prop_check_vec_i64` and `prop_check_str` try boundary values and random ones, and report a shrunk input on failure. `make test-properties` applies them to std packages.

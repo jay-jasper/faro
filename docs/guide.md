@@ -205,7 +205,7 @@ pub fn count_up(n: i64) -> i64 contract {
 }
 ```
 
-After a loop the verifier knows only the invariants and that the condition is false, so a proof about a loop needs invariants strong enough to imply the `ensure`. Invariants are also checked at run time and trap with `loop invariant failed`. `decreases` is used only by the verifier. `for` loops cannot carry invariants yet. More examples: [examples/verified_ai/verified_loops.faro](../examples/verified_ai/verified_loops.faro).
+After a loop the verifier knows only the invariants and that the condition is false, so a proof about a loop needs invariants strong enough to imply the `ensure`. Invariants are also checked at run time and trap with `loop invariant failed`. `decreases` is used only by the verifier. `for` loops cannot carry invariants yet. More examples: [examples/verified_loops/verified_loops.faro](../examples/verified_loops/verified_loops.faro).
 
 ### Leaving out proved checks (`--verify-elide`)
 
