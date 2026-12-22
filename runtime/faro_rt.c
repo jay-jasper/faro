@@ -228,11 +228,22 @@ void *faro_rc_alloc(size_t payload_size, uint32_t tag, FaroDropFn drop_fn) {
     return (void *)((char *)hdr + sizeof(FaroRcHeader));
 }
 
+static void faro_rc_free(void *payload) {
+    FaroRcHeader *hdr = faro_rc_hdr_mut(payload);
+    size_t total = sizeof(FaroRcHeader) + hdr->alloc_size;
+    if (hdr->drop_fn != NULL) {
+        hdr->drop_fn(payload);
+    }
+    atomic_fetch_sub_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
+    faro_heap_release(total);
+    free(hdr);
+}
+
 void faro_rc_inc(void *payload) {
     if (payload == NULL) {
         return;
     }
-    FaroRcHeader *hdr = faro_rc_hdr_mut(payload);
+    FaroRcHeader *hdr = (FaroRcHeader *)((char *)payload - sizeof(FaroRcHeader));
     if ((hdr->flags & FARO_RC_MT) == 0u) {
         hdr->rc += 1;
     } else {
@@ -244,26 +255,16 @@ void faro_rc_dec(void *payload) {
     if (payload == NULL) {
         return;
     }
-    FaroRcHeader *hdr = faro_rc_hdr_mut(payload);
-    bool should_free = false;
+    FaroRcHeader *hdr = (FaroRcHeader *)((char *)payload - sizeof(FaroRcHeader));
     if ((hdr->flags & FARO_RC_MT) == 0u) {
-        int64_t next = hdr->rc - 1;
-        hdr->rc = next;
-        should_free = (next == 0);
-    } else {
-        int64_t prev = atomic_fetch_sub_explicit(&hdr->atomic_rc, 1, memory_order_acq_rel);
-        should_free = (prev == 1);
-    }
-    if (should_free) {
-        size_t total = sizeof(FaroRcHeader) + hdr->alloc_size;
-        FaroDropFn drop_fn = hdr->drop_fn;
-        if (drop_fn != NULL) {
-            drop_fn(payload);
+        hdr->rc -= 1;
+        if (hdr->rc != 0) {
+            return;
         }
-        atomic_fetch_sub_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
-        faro_heap_release(total);
-        free(hdr);
+    } else if (atomic_fetch_sub_explicit(&hdr->atomic_rc, 1, memory_order_acq_rel) != 1) {
+        return;
     }
+    faro_rc_free(payload);
 }
 
 bool faro_rc_is_unique(const void *payload) {
@@ -470,19 +471,6 @@ FaroStr faro_str_from_bytes(const char *bytes, size_t len) {
     return s;
 }
 
-FaroStr faro_str_dup(FaroStr s) {
-    if (s.is_heap && s.data != NULL) {
-        faro_rc_inc((void *)s.data);
-    }
-    return s;
-}
-
-void faro_str_drop(FaroStr s) {
-    if (s.is_heap && s.data != NULL) {
-        faro_rc_dec((void *)s.data);
-    }
-}
-
 bool faro_str_eq(FaroStr a, FaroStr b) {
     if (a.len != b.len) {
         return false;
@@ -522,10 +510,6 @@ FaroStr faro_str_slice(FaroStr s, size_t start, size_t end, const char *file, ui
     size_t slice_len = end - start;
     const char *src = slice_len == 0u ? "" : (s.data + start);
     return faro_str_from_bytes(src, slice_len);
-}
-
-size_t faro_str_len(FaroStr s) {
-    return s.len;
 }
 
 bool faro_str_is_empty(FaroStr s) {

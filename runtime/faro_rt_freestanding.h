@@ -47,14 +47,6 @@ extern _Noreturn void faro_user_panic_handler(FaroPanicInfo info);
 #endif
 
 /* Optimization hints */
-#ifndef FARO_PURE
-#if defined(__GNUC__) || defined(__clang__)
-#define FARO_PURE __attribute__((pure))
-#else
-#define FARO_PURE
-#endif
-#endif
-
 #ifndef FARO_COLD_NORETURN
 #if defined(__GNUC__) || defined(__clang__)
 #define FARO_COLD_NORETURN _Noreturn __attribute__((cold))
@@ -133,6 +125,14 @@ static inline uint8_t faro_u8_from_i64(int64_t val) {
         faro_trap("overflow", "i64 to u8 conversion out of range", __FILE__, (uint32_t)__LINE__);
     }
     return (uint8_t)val;
+}
+
+/* Shift amount check: C leaves shifts by at least the bit width undefined. */
+static inline uint32_t faro_shift_amt(uint64_t n, uint32_t bits, const char *file, uint32_t offset) {
+    if (n >= bits) {
+        faro_trap("overflow", "shift amount out of range", file, offset);
+    }
+    return (uint32_t)n;
 }
 
 /* Checked signed arithmetic (no C signed-overflow UB) */

@@ -3,6 +3,7 @@ struct VarEntry {
     c_name: String,
     ty: TypeRef,
     is_inout: bool,
+    is_borrowed: bool,
     scope_depth: i64,
 }
 
@@ -25,6 +26,7 @@ struct Cg {
     cur_file_name: String,
     elide_fns: Vec<String>,
     used_tco: bool,
+    mutated: Vec<String>,
     extra_decls: StringBuilder,
 }
 
@@ -73,6 +75,7 @@ fn cg_alloc_var(inout cg: Cg, name: str, ty: TypeRef, is_inout: bool) -> String 
         c_name: cname.as_str().to_string(),
         ty: ty,
         is_inout: is_inout,
+        is_borrowed: false,
         scope_depth: depth,
     ))
     return cname
@@ -1067,7 +1070,7 @@ fn cg_emit_cleanup_to_depth(prog: Program, inout cg: Cg, min_depth: i64, inout o
             if entry.scope_depth < d {
                 break
             }
-            if entry.scope_depth == d && !entry.is_inout {
+            if entry.scope_depth == d && !entry.is_inout && !entry.is_borrowed {
                 let drop_s = cg_drop_stmt_mode(prog, entry.ty, entry.c_name.as_str(), cg.freestanding)
                 if drop_s.len() > 0 {
                     cg_push_indent(inout out, indent)
@@ -2313,6 +2316,42 @@ fn cg_try_eval_const_int(prog: Program, expr_id: i64) -> ConstIntRes {
     return ConstIntRes(ok: false, val: 0)
 }
 
+fn cg_const_in_range(prog: Program, expr_id: i64, lo: i64, hi: i64) -> bool {
+    let r = cg_try_eval_const_int(prog, expr_id)
+    if !r.ok || r.val < lo || r.val > hi {
+        return false
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprBinary {
+        return cg_const_in_range(prog, e.left, lo, hi) && cg_const_in_range(prog, e.right, lo, hi)
+    }
+    if e.kind == ExprKind.ExprUnary && prog.exprs[usize.from_i64(e.left)].kind != ExprKind.ExprInt {
+        return cg_const_in_range(prog, e.left, lo, hi)
+    }
+    return true
+}
+
+// Constant value of an expression computed in type `k`. Every intermediate must fit, or the
+// 64-bit evaluation would hide an overflow trap or a wrap-around that happens at run time.
+pub fn cg_const_int_as(prog: Program, expr_id: i64, k: TypeKind) -> ConstIntRes {
+    let mut lo: i64 = 0
+    let mut hi: i64 = 9223372036854775807
+    if k == TypeKind.TyI64 || k == TypeKind.TyUnit {
+        lo = -9223372036854775807 - 1
+    } else if k == TypeKind.TyI32 {
+        lo = -2147483648
+        hi = 2147483647
+    } else if k == TypeKind.TyU32 {
+        hi = 4294967295
+    } else if k == TypeKind.TyU8 {
+        hi = 255
+    }
+    if cg_const_in_range(prog, expr_id, lo, hi) {
+        return cg_try_eval_const_int(prog, expr_id)
+    }
+    return ConstIntRes(ok: false, val: 0)
+}
+
 fn cg_try_eval_const_bool(prog: Program, expr_id: i64) -> ConstBoolRes {
     if expr_id < 0 {
         return ConstBoolRes(ok: false, val: false)
@@ -2390,7 +2429,7 @@ fn cg_try_fold_const(prog: Program, expr_id: i64, expected_ty: TypeRef, inout ou
         }
         return true
     }
-    let ci = cg_try_eval_const_int(prog, expr_id)
+    let ci = cg_const_int_as(prog, expr_id, expected_ty.kind)
     if !ci.ok {
         return false
     }
@@ -2825,54 +2864,393 @@ fn cg_gen_binary_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ex
     if is_cmp {
         res_ty = type_ref_simple(TypeKind.TyBool, "bool")
     }
-    let mut sb = StringBuilder.new()
-    if !is_cmp && res_ty.kind == TypeKind.TyU8 {
-        sb.push_str("((uint8_t)((")
-        sb.push_str(lhs.c_expr.as_str())
-        sb.push_str(") ")
-        sb.push_str(op)
-        sb.push_str(" (")
-        sb.push_str(rhs.c_expr.as_str())
-        sb.push_str(")))")
-    } else if !is_cmp && res_ty.kind == TypeKind.TyI64 && (ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*") || ast_str_eq(op, "/") || ast_str_eq(op, "%")) {
-        if cg_is_elided(prog, cg) {
-            sb.push_str("/* arith elided: Z3 PROVED */ ((")
-            sb.push_str(lhs.c_expr.as_str())
-            sb.push_str(") ")
-            sb.push_str(op)
-            sb.push_str(" (")
-            sb.push_str(rhs.c_expr.as_str())
-            sb.push_str("))")
-        } else {
-            if ast_str_eq(op, "+") {
-                sb.push_str("faro_add_i64((")
-            } else if ast_str_eq(op, "-") {
-                sb.push_str("faro_sub_i64((")
-            } else if ast_str_eq(op, "*") {
-                sb.push_str("faro_mul_i64((")
-            } else if ast_str_eq(op, "/") {
-                sb.push_str("faro_div_i64((")
-            } else {
-                sb.push_str("faro_rem_i64((")
-            }
-            sb.push_str(lhs.c_expr.as_str())
-            sb.push_str("), (")
-            sb.push_str(rhs.c_expr.as_str())
-            sb.push_str("), __FILE__, (uint32_t)__LINE__)")
-        }
-    } else {
-        sb.push_str("((")
-        sb.push_str(lhs.c_expr.as_str())
-        sb.push_str(") ")
-        sb.push_str(op)
-        sb.push_str(" (")
-        sb.push_str(rhs.c_expr.as_str())
-        sb.push_str("))")
+    if !is_cmp && cg_is_int_kind(res_ty.kind) {
+        return ExprRes(c_expr: cg_int_arith_expr(prog, cg, op, e.right, res_ty, lhs.c_expr.as_str(), rhs.c_expr.as_str()), ty: res_ty)
     }
+    let mut sb = StringBuilder.new()
+    sb.push_str("((")
+    sb.push_str(lhs.c_expr.as_str())
+    sb.push_str(") ")
+    sb.push_str(op)
+    sb.push_str(" (")
+    sb.push_str(rhs.c_expr.as_str())
+    sb.push_str("))")
     return ExprRes(c_expr: sb.finish(), ty: res_ty)
 }
 
-fn cg_gen_field_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
+pub fn cg_is_int_kind(k: TypeKind) -> bool {
+    return k == TypeKind.TyI64 || k == TypeKind.TyU64 || k == TypeKind.TyUsize || k == TypeKind.TyI32 || k == TypeKind.TyU32 || k == TypeKind.TyU8
+}
+
+pub fn cg_int_bits(k: TypeKind) -> i64 {
+    if k == TypeKind.TyI32 || k == TypeKind.TyU32 {
+        return 32
+    }
+    if k == TypeKind.TyU8 {
+        return 8
+    }
+    return 64
+}
+
+fn cg_int_suffix(k: TypeKind) -> str {
+    match k {
+        TypeKind.TyU64 => return "u64",
+        TypeKind.TyUsize => return "usize",
+        TypeKind.TyI32 => return "i32",
+        TypeKind.TyU32 => return "u32",
+        TypeKind.TyU8 => return "u8",
+        _ => return "i64",
+    }
+}
+
+// Signed + - * / % and negation trap on overflow; unsigned + - * wrap. Division by zero and
+// shifts by at least the bit width always trap. The ARM64 and Wasm backends follow this too.
+// shortcut: the spec also wants unsigned overflow to trap; needs `wrapping_*` methods for the hash code in std first.
+fn cg_int_arith_expr(prog: Program, cg: Cg, op: str, rhs_id: i64, ty: TypeRef, l: str, r: str) -> String {
+    let c_ty = cg_c_type(prog, ty)
+    let is_signed = ty.kind == TypeKind.TyI64 || ty.kind == TypeKind.TyI32
+    let is_div = ast_str_eq(op, "/") || ast_str_eq(op, "%")
+    let is_shift = ast_str_eq(op, "<<") || ast_str_eq(op, ">>")
+    let is_arith = is_div || ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*")
+    let rc = cg_const_int_as(prog, rhs_id, ty.kind)
+    let mut sb = StringBuilder.new()
+
+    if ty.kind == TypeKind.TyI64 && is_arith && cg_is_elided(prog, cg) {
+        sb.push_str("/* arith elided: Z3 PROVED */ ((")
+        sb.push_str(l)
+        sb.push_str(") ")
+        sb.push_str(op)
+        sb.push_str(" (")
+        sb.push_str(r)
+        sb.push_str("))")
+        return sb.finish()
+    }
+
+    let safe_div = is_div && rc.ok && rc.val != 0 && rc.val != -1
+    if (is_div && !safe_div) || (is_signed && is_arith && !is_div) {
+        if ast_str_eq(op, "+") {
+            sb.push_str("faro_add_")
+        } else if ast_str_eq(op, "-") {
+            sb.push_str("faro_sub_")
+        } else if ast_str_eq(op, "*") {
+            sb.push_str("faro_mul_")
+        } else if ast_str_eq(op, "/") {
+            sb.push_str("faro_div_")
+        } else {
+            sb.push_str("faro_rem_")
+        }
+        sb.push_str(cg_int_suffix(ty.kind))
+        sb.push_str("((")
+        sb.push_str(l)
+        sb.push_str("), (")
+        sb.push_str(r)
+        sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+        return sb.finish()
+    }
+
+    // Shift left through the unsigned type: C leaves signed left shifts undefined.
+    sb.push_str("((")
+    sb.push_str(c_ty.as_str())
+    sb.push_str(")((")
+    if is_signed && ast_str_eq(op, "<<") {
+        sb.push_str("(u")
+        sb.push_str(c_ty.as_str())
+        sb.push_str(")(")
+        sb.push_str(l)
+        sb.push_str(")")
+    } else {
+        sb.push_str(l)
+    }
+    sb.push_str(") ")
+    sb.push_str(op)
+    sb.push_str(" (")
+    if is_shift && !(rc.ok && rc.val >= 0 && rc.val < cg_int_bits(ty.kind)) {
+        sb.push_str("faro_shift_amt((uint64_t)(")
+        sb.push_str(r)
+        sb.push_str("), ")
+        sb.push_str(cg_int_bits(ty.kind).to_string().as_str())
+        sb.push_str("u, __FILE__, (uint32_t)__LINE__)")
+    } else {
+        sb.push_str(r)
+    }
+    sb.push_str(")))")
+    return sb.finish()
+}
+
+// Root variable of an ident / field / index chain, or "" for any other expression.
+fn cg_root_name(prog: Program, expr_id: i64) -> String {
+    let mut cur = expr_id
+    while cur >= 0 {
+        let e = prog.exprs[usize.from_i64(cur)]
+        if e.kind == ExprKind.ExprIdent {
+            return e.name
+        }
+        if e.kind != ExprKind.ExprField && e.kind != ExprKind.ExprIndex && e.kind != ExprKind.ExprInoutArg {
+            return "".to_string()
+        }
+        cur = e.left
+    }
+    return "".to_string()
+}
+
+fn cg_is_read_method(name: str) -> bool {
+    return ast_str_eq(name, "len") || ast_str_eq(name, "is_empty") || ast_str_eq(name, "as_str") ||
+        ast_str_eq(name, "byte_at") || ast_str_eq(name, "slice") || ast_str_eq(name, "trim") ||
+        ast_str_eq(name, "eq") || ast_str_eq(name, "contains") || ast_str_eq(name, "starts_with") ||
+        ast_str_eq(name, "ends_with") || ast_str_eq(name, "to_string")
+}
+
+fn cg_note_mutated(prog: Program, expr_id: i64, inout names: Vec<String>) {
+    let root = cg_root_name(prog, expr_id)
+    if root.len() > 0 && cg_find_str_in(names, root.as_str()) < 0 {
+        names.push(root)
+    }
+}
+
+// Collects every name that may be written in a body. The checker lets `let` bindings be
+// mutated through fields and methods, so borrows rely on this scan and not on `mut`.
+// False when some user method shares a read method's name but takes `inout self`.
+fn cg_read_methods_are_pure(prog: Program) -> bool {
+    let mut i: usize = 0
+    while i < prog.fns.len() {
+        let fdef = prog.fns[i]
+        if fdef.param_len > 0 && prog.params[usize.from_i64(fdef.param_start)].is_inout {
+            let n = fdef.name.as_str()
+            let mut j: usize = 0
+            while j + 2 < n.len() {
+                if n.byte_at(j) == 0x5F && n.byte_at(j + 1) == 0x5F && cg_is_read_method(n.slice(j + 2, n.len())) {
+                    return false
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn cg_scan_mutated_expr(prog: Program, reads_pure: bool, expr_id: i64, inout names: Vec<String>) {
+    if expr_id < 0 {
+        return
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInoutArg {
+        cg_note_mutated(prog, e.left, inout names)
+    }
+    if e.kind == ExprKind.ExprMethod && !(reads_pure && cg_is_read_method(e.name.as_str())) {
+        cg_note_mutated(prog, e.left, inout names)
+    }
+    if e.kind == ExprKind.ExprMatch {
+        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
+        cg_scan_mutated_arms(prog, reads_pure, e.arg_start, e.arg_len, inout names)
+        return
+    }
+    if e.kind == ExprKind.ExprBlock {
+        cg_scan_mutated_range(prog, reads_pure, e.arg_start, e.arg_len, inout names)
+        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
+        return
+    }
+    if e.kind == ExprKind.ExprIf {
+        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
+        cg_scan_mutated_expr(prog, reads_pure, e.right, inout names)
+        cg_scan_mutated_expr(prog, reads_pure, e.arg_start, inout names)
+        return
+    }
+    if e.kind == ExprKind.ExprStructLit {
+        let mut fi: i64 = 0
+        while fi < e.field_init_len {
+            cg_scan_mutated_expr(prog, reads_pure, prog.field_inits[usize.from_i64(e.field_init_start + fi)].expr, inout names)
+            fi = fi + 1
+        }
+        return
+    }
+    // Unused child slots hold 0, not -1, so only follow the ones this kind defines.
+    if e.kind == ExprKind.ExprBinary || e.kind == ExprKind.ExprIndex {
+        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
+        cg_scan_mutated_expr(prog, reads_pure, e.right, inout names)
+        return
+    }
+    if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprCast || e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprInoutArg || e.kind == ExprKind.ExprTry || e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprMethod {
+        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
+    }
+    if e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprMethod || e.kind == ExprKind.ExprArray || e.kind == ExprKind.ExprEnumLit {
+        let mut ai: i64 = 0
+        while ai < e.arg_len {
+            cg_scan_mutated_expr(prog, reads_pure, prog.expr_ids[usize.from_i64(e.arg_start + ai)], inout names)
+            ai = ai + 1
+        }
+    }
+}
+
+fn cg_scan_mutated_arms(prog: Program, reads_pure: bool, start: i64, len: i64, inout names: Vec<String>) {
+    let mut ai: i64 = 0
+    while ai < len {
+        let arm = prog.match_arms[usize.from_i64(start + ai)]
+        cg_scan_mutated_range(prog, reads_pure, arm.body_start, arm.body_len, inout names)
+        cg_scan_mutated_expr(prog, reads_pure, arm.tail_expr, inout names)
+        ai = ai + 1
+    }
+}
+
+fn cg_scan_mutated_range(prog: Program, reads_pure: bool, start: i64, len: i64, inout names: Vec<String>) {
+    let mut i: i64 = 0
+    while i < len {
+        let sid = prog.stmt_ids[usize.from_i64(start + i)]
+        i = i + 1
+        if sid < 0 {
+            continue
+        }
+        let s = prog.stmts[usize.from_i64(sid)]
+        if s.kind == StmtKind.StmtAssign || s.kind == StmtKind.StmtFieldAssign || s.kind == StmtKind.StmtIndexAssign {
+            if s.name.len() > 0 && cg_find_str_in(names, s.name.as_str()) < 0 {
+                names.push(s.name)
+            }
+            if s.kind == StmtKind.StmtFieldAssign {
+                cg_note_mutated(prog, s.idx_expr, inout names)
+            } else if s.kind == StmtKind.StmtIndexAssign {
+                cg_note_mutated(prog, s.target_expr, inout names)
+            }
+        }
+        if s.kind != StmtKind.StmtBreak && s.kind != StmtKind.StmtContinue && s.kind != StmtKind.StmtDefer && s.kind != StmtKind.StmtUnsafe {
+            cg_scan_mutated_expr(prog, reads_pure, s.expr, inout names)
+        }
+        if s.kind == StmtKind.StmtForRange || s.kind == StmtKind.StmtFieldAssign || s.kind == StmtKind.StmtIndexAssign {
+            cg_scan_mutated_expr(prog, reads_pure, s.idx_expr, inout names)
+        }
+        if s.kind == StmtKind.StmtIndexAssign {
+            cg_scan_mutated_expr(prog, reads_pure, s.target_expr, inout names)
+        }
+        cg_scan_mutated_range(prog, reads_pure, s.then_start, s.then_len, inout names)
+        cg_scan_mutated_range(prog, reads_pure, s.else_start, s.else_len, inout names)
+        cg_scan_mutated_arms(prog, reads_pure, s.arm_start, s.arm_len, inout names)
+    }
+}
+
+// Evaluating it runs no user code, so it cannot write to a place being borrowed.
+fn cg_is_simple_expr(prog: Program, cg: Cg, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return false
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInt || e.kind == ExprKind.ExprBool {
+        return true
+    }
+    if e.kind == ExprKind.ExprIdent || e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprIndex {
+        return cg_is_borrow_place(prog, cg, expr_id)
+    }
+    if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprCast {
+        return cg_is_simple_expr(prog, cg, e.left)
+    }
+    if e.kind == ExprKind.ExprBinary {
+        return cg_is_simple_expr(prog, cg, e.left) && cg_is_simple_expr(prog, cg, e.right)
+    }
+    if e.kind == ExprKind.ExprMethod && e.left >= 0 {
+        if ast_str_eq(e.name.as_str(), "len") && e.arg_len == 0 {
+            return cg_is_borrow_place(prog, cg, e.left)
+        }
+        let recv = prog.exprs[usize.from_i64(e.left)]
+        if recv.kind == ExprKind.ExprIdent && e.arg_len == 1 && cg_find_var_idx(cg, recv.name.as_str()) < 0 {
+            let rn = recv.name.as_str()
+            if ast_str_eq(rn, "usize") || ast_str_eq(rn, "i64") || ast_str_eq(rn, "i32") || ast_str_eq(rn, "u64") || ast_str_eq(rn, "u32") || ast_str_eq(rn, "u8") {
+                return cg_is_simple_expr(prog, cg, prog.expr_ids[usize.from_i64(e.arg_start)])
+            }
+        }
+    }
+    return false
+}
+
+// An ident / struct field / Vec element chain that can be read in place, without a dup.
+fn cg_is_borrow_place(prog: Program, cg: Cg, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return false
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprIdent {
+        return cg_find_var_idx(cg, e.name.as_str()) >= 0 || cg_find_static_idx(prog, e.name.as_str()) >= 0
+    }
+    if e.kind == ExprKind.ExprField {
+        return cg_is_borrow_place(prog, cg, e.left)
+    }
+    if e.kind == ExprKind.ExprIndex {
+        return !cg.freestanding && cg_is_borrow_place(prog, cg, e.left) &&
+            cg_infer_expr_ty(prog, cg, e.left).kind == TypeKind.TyVec && cg_is_simple_expr(prog, cg, e.right)
+    }
+    return false
+}
+
+// C lvalue for a borrow place. Nothing is retained: read it before emitting any other code.
+fn cg_borrow_place_expr(prog: Program, inout cg: Cg, expr_id: i64, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprIdent {
+        return cg_place_expr(prog, cg, expr_id)
+    }
+    let base = cg_borrow_place_expr(prog, inout cg, e.left, inout out, indent)
+    let mut sb = StringBuilder.new()
+    if e.kind == ExprKind.ExprField {
+        let fty = cg_find_struct_field_ty(prog, base.ty.name.as_str(), e.name.as_str())
+        let c_fname = cg_c_field_name(base.ty.name.as_str(), e.name.as_str())
+        sb.push_str(base.c_expr.as_str())
+        sb.push_str(".")
+        sb.push_str(c_fname.as_str())
+        return ExprRes(c_expr: sb.finish(), ty: fty)
+    }
+    let elem_ty = cg_elem_ty_of(prog, base.ty)
+    let elem_c = cg_c_type(prog, elem_ty)
+    let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+    let ptr_tmp = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent)
+    out.push_str("const ")
+    out.push_str(elem_c.as_str())
+    out.push_str(" *")
+    out.push_str(ptr_tmp.as_str())
+    out.push_str(" = (const ")
+    out.push_str(elem_c.as_str())
+    out.push_str(" *)faro_vec_get(")
+    out.push_str(base.c_expr.as_str())
+    out.push_str(", (size_t)(")
+    out.push_str(idx_res.c_expr.as_str())
+    out.push_str("), \"\", 0u);\n")
+    sb.push_str("(*")
+    sb.push_str(ptr_tmp.as_str())
+    sb.push_str(")")
+    return ExprRes(c_expr: sb.finish(), ty: elem_ty)
+}
+
+// Reads a borrow place into an owned temporary.
+fn cg_read_borrow_place(prog: Program, inout cg: Cg, expr_id: i64, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let place = cg_borrow_place_expr(prog, inout cg, expr_id, inout out, indent)
+    let tmp = cg_next_tmp(inout cg)
+    let c_ty = cg_c_type(prog, place.ty)
+    let dup_s = cg_dup_expr_mode(prog, place.ty, place.c_expr.as_str(), cg.freestanding)
+    cg_push_indent(inout out, indent)
+    out.push_str(c_ty.as_str())
+    out.push_str(" ")
+    out.push_str(tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(dup_s.as_str())
+    out.push_str(";\n")
+    return ExprRes(c_expr: tmp, ty: place.ty)
+}
+
+// `let name = place` may alias the place when neither side is written in this function:
+// the root keeps the only reference it needs for as long as `name` is in scope.
+fn cg_can_borrow_let(prog: Program, cg: Cg, s: StmtNode) -> bool {
+    if cg.freestanding || s.is_mut || s.has_ty || s.expr < 0 || !cg_is_borrow_place(prog, cg, s.expr) {
+        return false
+    }
+    let root = cg_root_name(prog, s.expr)
+    let vidx = cg_find_var_idx(cg, root.as_str())
+    if vidx < 0 || cg.vars[usize.from_i64(vidx)].is_inout {
+        return false
+    }
+    if cg_find_str_in(cg.mutated, root.as_str()) >= 0 || cg_find_str_in(cg.mutated, s.name.as_str()) >= 0 {
+        return false
+    }
+    let ty = cg_infer_expr_ty(prog, cg, s.expr)
+    return ty.kind != TypeKind.TyArray && !cg_is_copy_type(prog, ty)
+}
+
+fn cg_gen_field_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
     if cg_is_plain_place(prog, e.left) {
         let base = cg_place_expr(prog, cg, e.left)
         let fty = cg_find_struct_field_ty(prog, base.ty.name.as_str(), e.name.as_str())
@@ -2884,6 +3262,9 @@ fn cg_gen_field_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: String
         let acc_str = access.finish()
         let dup_s = cg_dup_expr_mode(prog, fty, acc_str.as_str(), cg.freestanding)
         return ExprRes(c_expr: dup_s, ty: fty)
+    }
+    if cg_is_borrow_place(prog, cg, e.left) {
+        return cg_read_borrow_place(prog, inout cg, expr_id, inout out, indent)
     }
     let base_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
     let base_tmp = cg_next_tmp(inout cg)
@@ -2921,7 +3302,7 @@ fn cg_gen_field_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: String
     return ExprRes(c_expr: field_tmp, ty: fty)
 }
 
-fn cg_gen_index_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
+fn cg_gen_index_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
     let inferred_left_ty = cg_infer_expr_ty(prog, cg, e.left)
     if inferred_left_ty.kind == TypeKind.TyArray {
         let mut arr_expr = "".to_string()
@@ -2963,6 +3344,9 @@ fn cg_gen_index_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: String
         out.push_str(dup_s.as_str())
         out.push_str(";\n")
         return ExprRes(c_expr: elem_tmp, ty: elem_ty)
+    }
+    if cg_is_borrow_place(prog, cg, expr_id) {
+        return cg_read_borrow_place(prog, inout cg, expr_id, inout out, indent)
     }
     let left_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
     let elem_ty = cg_elem_ty_of(prog, left_res.ty)
@@ -3929,10 +4313,17 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
                 sb.push_str(sub.c_expr.as_str())
                 sb.push_str("), __FILE__, (uint32_t)__LINE__)")
             }
-        } else {
-            sb.push_str("(-(")
+        } else if sub.ty.kind == TypeKind.TyI32 {
+            sb.push_str("faro_neg_i32((")
             sb.push_str(sub.c_expr.as_str())
-            sb.push_str("))")
+            sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+        } else {
+            let c_ty = cg_c_type(prog, sub.ty)
+            sb.push_str("((")
+            sb.push_str(c_ty.as_str())
+            sb.push_str(")(-(")
+            sb.push_str(sub.c_expr.as_str())
+            sb.push_str(")))")
         }
         return ExprRes(c_expr: sb.finish(), ty: sub.ty)
     }
@@ -3958,11 +4349,11 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
     }
 
     if e.kind == ExprKind.ExprField {
-        return cg_gen_field_expr(prog, inout cg, e, inout out, indent)
+        return cg_gen_field_expr(prog, inout cg, expr_id, e, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprIndex {
-        return cg_gen_index_expr(prog, inout cg, e, inout out, indent)
+        return cg_gen_index_expr(prog, inout cg, expr_id, e, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprStructLit {
@@ -5784,6 +6175,55 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         return ExprRes(c_expr: lsb.finish(), ty: type_ref_simple(TypeKind.TyUsize, "usize"))
     }
 
+    // Length and byte reads look at the receiver in place.
+    if !cg.freestanding && (ast_str_eq(mname, "len") || ast_str_eq(mname, "is_empty") || ast_str_eq(mname, "byte_at")) {
+        let mut place_id = e.left
+        let recv_e = prog.exprs[usize.from_i64(e.left)]
+        if recv_e.kind == ExprKind.ExprMethod && ast_str_eq(recv_e.name.as_str(), "as_str") && recv_e.arg_len == 0 {
+            place_id = recv_e.left
+        }
+        if cg_is_borrow_place(prog, cg, place_id) {
+            let pk = cg_infer_expr_ty(prog, cg, place_id).kind
+            let is_str = pk == TypeKind.TyStr || pk == TypeKind.TyString
+            if e.arg_len == 0 && (is_str || pk == TypeKind.TyVec) {
+                let place = cg_borrow_place_expr(prog, inout cg, place_id, inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("size_t ")
+                out.push_str(tmp.as_str())
+                if is_str {
+                    out.push_str(" = faro_str_len(")
+                } else {
+                    out.push_str(" = faro_vec_len(")
+                }
+                out.push_str(place.c_expr.as_str())
+                out.push_str(");\n")
+                if ast_str_eq(mname, "len") {
+                    return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyUsize, "usize"))
+                }
+                let mut esb = StringBuilder.new()
+                esb.push_str("(")
+                esb.push_str(tmp.as_str())
+                esb.push_str(" == (size_t)0)")
+                return ExprRes(c_expr: esb.finish(), ty: type_ref_simple(TypeKind.TyBool, "bool"))
+            }
+            if is_str && ast_str_eq(mname, "byte_at") && e.arg_len == 1 && cg_is_simple_expr(prog, cg, prog.expr_ids[usize.from_i64(e.arg_start)]) {
+                let r0 = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start)], type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+                let place = cg_borrow_place_expr(prog, inout cg, place_id, inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("uint8_t ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = faro_str_byte_at(")
+                out.push_str(place.c_expr.as_str())
+                out.push_str(", (size_t)(")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str("), \"\", 0u);\n")
+                return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyU8, "u8"))
+            }
+        }
+    }
+
     // Value/read methods
     let recv = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
     let rk = recv.ty.kind
@@ -6553,6 +6993,7 @@ fn cg_emit_ensure_checks(prog: Program, inout cg: Cg, has_ret: bool, ret_tmp: st
             c_name: ret_tmp.to_string(),
             ty: ret_ty,
             is_inout: false,
+            is_borrowed: false,
             scope_depth: cg.scope_depth,
         ))
     }
@@ -6626,12 +7067,20 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str(";\n")
             return false
         }
-        let val = cg_gen_expr(prog, inout cg, s.expr, exp_ty, inout out, indent)
+        let borrowed = cg_can_borrow_let(prog, cg, s)
+        let val = if borrowed {
+            cg_borrow_place_expr(prog, inout cg, s.expr, inout out, indent)
+        } else {
+            cg_gen_expr(prog, inout cg, s.expr, exp_ty, inout out, indent)
+        }
         let mut var_ty = val.ty
         if s.has_ty {
             var_ty = s.ty
         }
         let cname = cg_alloc_var(inout cg, s.name.as_str(), var_ty, false)
+        if borrowed {
+            cg.vars[cg.vars.len() - 1].is_borrowed = true
+        }
         let c_ty = cg_c_type(prog, var_ty)
         cg_push_indent(inout out, indent)
         out.push_str(c_ty.as_str())
@@ -7017,17 +7466,37 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         out.push_str(ivar.as_str())
         out.push_str(" = ")
         out.push_str(start_tmp.as_str())
-        out.push_str("; ")
-        out.push_str(ivar.as_str())
         if s.is_mut {
+            // `a..=b` must not step past b: b may be the largest value of the type.
+            let more = cg_next_tmp(inout cg)
+            out.push_str(", ")
+            out.push_str(more.as_str())
+            out.push_str(" = (")
+            out.push_str(start_tmp.as_str())
             out.push_str(" <= ")
-        } else {
+            out.push_str(end_tmp.as_str())
+            out.push_str("); ")
+            out.push_str(more.as_str())
+            out.push_str("; ")
+            out.push_str(more.as_str())
+            out.push_str(" = (")
+            out.push_str(ivar.as_str())
             out.push_str(" < ")
+            out.push_str(end_tmp.as_str())
+            out.push_str("), ")
+            out.push_str(ivar.as_str())
+            out.push_str(" += ")
+            out.push_str(more.as_str())
+        } else {
+            out.push_str("; ")
+            out.push_str(ivar.as_str())
+            out.push_str(" < ")
+            out.push_str(end_tmp.as_str())
+            out.push_str("; ")
+            out.push_str(ivar.as_str())
+            out.push_str("++")
         }
-        out.push_str(end_tmp.as_str())
-        out.push_str("; ")
-        out.push_str(ivar.as_str())
-        out.push_str("++) {\n")
+        out.push_str(") {\n")
         cg_push_indent(inout out, indent + 4)
         out.push_str("(void)")
         out.push_str(ivar.as_str())
@@ -7385,13 +7854,11 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("#define FARO_MAYBE_UNUSED\n")
     sb.push_str("#endif\n")
     sb.push_str("#endif\n")
-    sb.push_str("#ifndef FARO_PURE\n")
+    // Generated code may compare a value with itself; that is legal Faro.
     sb.push_str("#if defined(__GNUC__) || defined(__clang__)\n")
-    sb.push_str("#define FARO_PURE __attribute__((pure))\n")
-    sb.push_str("#else\n")
-    sb.push_str("#define FARO_PURE\n")
+    sb.push_str("#pragma GCC diagnostic ignored \"-Wtautological-compare\"\n")
     sb.push_str("#endif\n")
-    sb.push_str("#endif\n\n")
+    sb.push_str("\n")
     if freestanding {
         return
     }
@@ -7612,7 +8079,27 @@ fn cg_named_type_emitted(prog: Program, ty: TypeRef, struct_emitted: Vec<bool>, 
     return true
 }
 
-fn cg_emit_struct_body(prog: Program, sdef: StructDef, inout sb: StringBuilder) {
+// Alignment estimate used only to order fields; a wrong guess costs padding, not correctness.
+fn cg_field_align(prog: Program, ty: TypeRef) -> i64 {
+    if ty.kind == TypeKind.TyU8 || ty.kind == TypeKind.TyBool || ty.kind == TypeKind.TyUnit {
+        return 1
+    }
+    if ty.kind == TypeKind.TyI32 || ty.kind == TypeKind.TyU32 || ty.kind == TypeKind.TyF32 {
+        return 4
+    }
+    if ty.kind == TypeKind.TyArray {
+        return cg_field_align(prog, cg_elem_ty_of(prog, ty))
+    }
+    if ty.kind == TypeKind.TyNamed {
+        let eidx = cg_find_enum_idx(prog, ty.name.as_str())
+        if eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload {
+            return 4
+        }
+    }
+    return 8
+}
+
+fn cg_emit_struct_body(prog: Program, sdef: StructDef, freestanding: bool, inout sb: StringBuilder) {
     sb.push_str("struct ")
     if sdef.is_packed {
         sb.push_str("__attribute__((packed)) ")
@@ -7628,18 +8115,28 @@ fn cg_emit_struct_body(prog: Program, sdef: StructDef, inout sb: StringBuilder) 
     if sdef.field_len == 0 {
         sb.push_str("    uint8_t _unused;\n")
     } else {
-        let mut j: i64 = 0
-        while j < sdef.field_len {
-            let f = prog.fields[usize.from_i64(sdef.field_start + j)]
-            let mut fname_sb = StringBuilder.new()
-            fname_sb.push_str("f_")
-            fname_sb.push_str(f.name.as_str())
-            let fname_c = fname_sb.finish()
-            let decl = cg_c_var_decl(prog, f.ty, fname_c.as_str())
-            sb.push_str("    ")
-            sb.push_str(decl.as_str())
-            sb.push_str(";\n")
-            j = j + 1
+        // Widest first leaves no holes. Layouts that C, the ABI or a device can observe keep source order.
+        let reorder = !freestanding && !sdef.is_repr_c && !sdef.is_packed && sdef.align_bytes == 0
+        for align in [8, 4, 1] {
+            let mut j: i64 = 0
+            while j < sdef.field_len {
+                let f = prog.fields[usize.from_i64(sdef.field_start + j)]
+                j = j + 1
+                if reorder && cg_field_align(prog, f.ty) != align {
+                    continue
+                }
+                let mut fname_sb = StringBuilder.new()
+                fname_sb.push_str("f_")
+                fname_sb.push_str(f.name.as_str())
+                let fname_c = fname_sb.finish()
+                let decl = cg_c_var_decl(prog, f.ty, fname_c.as_str())
+                sb.push_str("    ")
+                sb.push_str(decl.as_str())
+                sb.push_str(";\n")
+            }
+            if !reorder {
+                break
+            }
         }
     }
     sb.push_str("};\n\n")
@@ -8582,7 +9079,7 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
                     j = j + 1
                 }
                 if ready {
-                    cg_emit_struct_body(prog, sdef, inout sb)
+                    cg_emit_struct_body(prog, sdef, freestanding, inout sb)
                     struct_emitted[i] = true
                     progressed = true
                 }
@@ -8649,7 +9146,7 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
     i = 0
     while i < prog.structs.len() {
         if !struct_emitted[i] {
-            cg_emit_struct_body(prog, prog.structs[i], inout sb)
+            cg_emit_struct_body(prog, prog.structs[i], freestanding, inout sb)
             struct_emitted[i] = true
         }
         i = i + 1
@@ -8993,18 +9490,6 @@ fn cg_emit_param_decl(prog: Program, p: ParamDef, inout sb: StringBuilder) {
     sb.push_str(p.name.as_str())
 }
 
-fn cg_is_pure_scalar_ty(ty: TypeRef) -> bool {
-    return ty.kind == TypeKind.TyI64 ||
-        ty.kind == TypeKind.TyI32 ||
-        ty.kind == TypeKind.TyU64 ||
-        ty.kind == TypeKind.TyU32 ||
-        ty.kind == TypeKind.TyU8 ||
-        ty.kind == TypeKind.TyUsize ||
-        ty.kind == TypeKind.TyF64 ||
-        ty.kind == TypeKind.TyF32 ||
-        ty.kind == TypeKind.TyBool
-}
-
 fn cg_fn_has_inout(prog: Program, fdef: FnDef) -> bool {
     let mut i: i64 = 0
     while i < fdef.param_len {
@@ -9104,54 +9589,7 @@ fn cg_fn_is_tco_eligible(prog: Program, fdef: FnDef) -> bool {
     return true
 }
 
-fn cg_program_has_mut_static_or_extern(prog: Program) -> bool {
-    if prog.extern_fns.len() > 0 {
-        return true
-    }
-    let mut i: usize = 0
-    while i < prog.statics.len() {
-        if prog.statics[i].is_mut {
-            return true
-        }
-        i = i + 1
-    }
-    return false
-}
-
-fn cg_fn_is_pure_scalar(prog: Program, fdef: FnDef) -> bool {
-    if fdef.is_closure || fdef.is_test || fdef.is_bench || fdef.is_interrupt || fdef.is_panic_handler {
-        return false
-    }
-    if ast_str_eq(fdef.name.as_str(), "main") {
-        return false
-    }
-    if fdef.uses_caps.as_str().trim().len() > 0 {
-        return false
-    }
-    if fdef.ret_ty.kind == TypeKind.TyUnit || !cg_is_pure_scalar_ty(fdef.ret_ty) {
-        return false
-    }
-    if cg_fn_has_inout(prog, fdef) {
-        return false
-    }
-    let mut pi: i64 = 0
-    while pi < fdef.param_len {
-        let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-        if !cg_is_pure_scalar_ty(p.ty) {
-            return false
-        }
-        pi = pi + 1
-    }
-    if cg_program_has_mut_static_or_extern(prog) {
-        return false
-    }
-    return true
-}
-
 fn cg_emit_fn_sig(prog: Program, fdef: FnDef, freestanding: bool, lib_mode: bool, inout sb: StringBuilder) {
-    if cg_fn_is_pure_scalar(prog, fdef) {
-        sb.push_str("FARO_PURE ")
-    }
     if (freestanding && fdef.export_name.len() == 0 && !fdef.is_interrupt) || lib_mode || fdef.is_closure {
         sb.push_str("FARO_MAYBE_UNUSED static ")
     }
@@ -9251,6 +9689,7 @@ fn cg_emit_fn_body(prog: Program, inout cg: Cg, fdef: FnDef, inout sb: StringBui
             c_name: cname,
             ty: p.ty,
             is_inout: p.is_inout,
+            is_borrowed: false,
             scope_depth: 0,
         ))
         i = i + 1
@@ -9368,6 +9807,7 @@ fn cg_scan_infer_ret(prog: Program, inout cg: Cg, start: i64, len: i64, inout fo
                 c_name: st.name,
                 ty: vty,
                 is_inout: false,
+                is_borrowed: false,
                 scope_depth: cg.scope_depth,
             ))
         } else if st.kind == StmtKind.StmtReturn {
@@ -9393,11 +9833,11 @@ fn cg_scan_infer_ret(prog: Program, inout cg: Cg, start: i64, len: i64, inout fo
             let saved = cg.vars.len()
             if st.kind == StmtKind.StmtForRange {
                 let lty = cg_infer_expr_ty(prog, cg, st.expr)
-                cg.vars.push(VarEntry(name: st.name, c_name: st.name, ty: lty, is_inout: false, scope_depth: cg.scope_depth))
+                cg.vars.push(VarEntry(name: st.name, c_name: st.name, ty: lty, is_inout: false, is_borrowed: false, scope_depth: cg.scope_depth))
             } else if st.kind == StmtKind.StmtForEach {
                 let cty = cg_infer_expr_ty(prog, cg, st.expr)
                 let ety = cg_elem_ty_of(prog, cty)
-                cg.vars.push(VarEntry(name: st.name, c_name: st.name, ty: ety, is_inout: false, scope_depth: cg.scope_depth))
+                cg.vars.push(VarEntry(name: st.name, c_name: st.name, ty: ety, is_inout: false, is_borrowed: false, scope_depth: cg.scope_depth))
             }
             cg_scan_infer_ret(prog, inout cg, st.then_start, st.then_len, inout found_ret, inout ret_ty)
             cg_pop_vars_to(inout cg, saved)
@@ -9409,13 +9849,13 @@ fn cg_scan_infer_ret(prog: Program, inout cg: Cg, start: i64, len: i64, inout fo
                 let saved = cg.vars.len()
                 if arm.pat_kind == 2 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                     let ok_ty = cg_result_ok_ty(prog, scrut_ty)
-                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: ok_ty, is_inout: false, scope_depth: cg.scope_depth))
+                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: ok_ty, is_inout: false, is_borrowed: false, scope_depth: cg.scope_depth))
                 } else if arm.pat_kind == 3 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                     let err_ty = cg_result_err_ty(prog, scrut_ty)
-                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: err_ty, is_inout: false, scope_depth: cg.scope_depth))
+                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: err_ty, is_inout: false, is_borrowed: false, scope_depth: cg.scope_depth))
                 } else if arm.pat_kind == 6 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                     let val_ty = cg_elem_ty_of(prog, scrut_ty)
-                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: val_ty, is_inout: false, scope_depth: cg.scope_depth))
+                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: val_ty, is_inout: false, is_borrowed: false, scope_depth: cg.scope_depth))
                 }
                 cg_scan_infer_ret(prog, inout cg, arm.body_start, arm.body_len, inout found_ret, inout ret_ty)
                 cg_pop_vars_to(inout cg, saved)
@@ -9445,6 +9885,7 @@ fn cg_infer_closure_ret_types(inout prog: Program) {
                 cur_file_name: "".to_string(),
                 elide_fns: Vec.new(),
                 used_tco: false,
+        mutated: Vec.new(),
                 extra_decls: StringBuilder.new(),
             )
             let mut pi: i64 = 0
@@ -9455,6 +9896,7 @@ fn cg_infer_closure_ret_types(inout prog: Program) {
                     c_name: p.name,
                     ty: p.ty,
                     is_inout: p.is_inout,
+                    is_borrowed: false,
                     scope_depth: 0,
                 ))
                 pi = pi + 1
@@ -9826,6 +10268,7 @@ fn cg_resolve_closure_at(inout prog: Program, fidx: usize, outer_vars: Vec<VarEn
         cur_file_name: "".to_string(),
         elide_fns: Vec.new(),
         used_tco: false,
+        mutated: Vec.new(),
         extra_decls: StringBuilder.new(),
     )
     ci = 0
@@ -9835,6 +10278,7 @@ fn cg_resolve_closure_at(inout prog: Program, fidx: usize, outer_vars: Vec<VarEn
             c_name: cap_names[ci],
             ty: cap_tys[ci],
             is_inout: false,
+            is_borrowed: false,
             scope_depth: 0,
         ))
         ci = ci + 1
@@ -9847,6 +10291,7 @@ fn cg_resolve_closure_at(inout prog: Program, fidx: usize, outer_vars: Vec<VarEn
             c_name: p.name,
             ty: p.ty,
             is_inout: p.is_inout,
+            is_borrowed: false,
             scope_depth: 0,
         ))
         pi = pi + 1
@@ -10011,18 +10456,18 @@ fn cg_resolve_expr(inout prog: Program, inout cg: Cg, expr_id: i64, inout resolv
                         let pvdef = prog.enum_variants[usize.from_i64(pvidx)]
                         if bi < pvdef.field_len {
                             let fty = prog.fields[usize.from_i64(pvdef.field_start + bi)].ty
-                            cg.vars.push(VarEntry(name: bname, c_name: bname, ty: fty, is_inout: false, scope_depth: 0))
+                            cg.vars.push(VarEntry(name: bname, c_name: bname, ty: fty, is_inout: false, is_borrowed: false, scope_depth: 0))
                         }
                     }
                 }
                 bi = bi + 1
             }
             if arm.pat_kind == 2 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_result_ok_ty(prog, scrut_ty), is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_result_ok_ty(prog, scrut_ty), is_inout: false, is_borrowed: false, scope_depth: 0))
             } else if arm.pat_kind == 3 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_result_err_ty(prog, scrut_ty), is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_result_err_ty(prog, scrut_ty), is_inout: false, is_borrowed: false, scope_depth: 0))
             } else if arm.pat_kind == 6 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_elem_ty_of(prog, scrut_ty), is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_elem_ty_of(prog, scrut_ty), is_inout: false, is_borrowed: false, scope_depth: 0))
             }
             cg_resolve_expr(inout prog, inout cg, arm.tail_expr, inout resolved)
             cg_pop_vars_to(inout cg, saved)
@@ -10044,7 +10489,7 @@ fn cg_resolve_stmts(inout prog: Program, inout cg: Cg, start: i64, len: i64, ino
                 vty = cg_infer_expr_ty(prog, cg, s.expr)
             }
             if s.name.len() > 0 && !ast_str_eq(s.name.as_str(), "_") {
-                cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: vty, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: vty, is_inout: false, is_borrowed: false, scope_depth: 0))
             }
         } else if s.kind == StmtKind.StmtAssign || s.kind == StmtKind.StmtReturn || s.kind == StmtKind.StmtExpr {
             cg_resolve_expr(inout prog, inout cg, s.expr, inout resolved)
@@ -10075,7 +10520,7 @@ fn cg_resolve_stmts(inout prog: Program, inout cg: Cg, start: i64, len: i64, ino
             let lty = cg_infer_expr_ty(prog, cg, s.expr)
             let saved = cg.vars.len()
             if s.name.len() > 0 && !ast_str_eq(s.name.as_str(), "_") {
-                cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: lty, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: lty, is_inout: false, is_borrowed: false, scope_depth: 0))
             }
             cg_resolve_stmts(inout prog, inout cg, s.then_start, s.then_len, inout resolved)
             cg_pop_vars_to(inout cg, saved)
@@ -10085,7 +10530,7 @@ fn cg_resolve_stmts(inout prog: Program, inout cg: Cg, start: i64, len: i64, ino
             let ety = cg_elem_ty_of(prog, cty)
             let saved = cg.vars.len()
             if s.name.len() > 0 && !ast_str_eq(s.name.as_str(), "_") {
-                cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: ety, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: ety, is_inout: false, is_borrowed: false, scope_depth: 0))
             }
             cg_resolve_stmts(inout prog, inout cg, s.then_start, s.then_len, inout resolved)
             cg_pop_vars_to(inout cg, saved)
@@ -10110,18 +10555,18 @@ fn cg_resolve_stmts(inout prog: Program, inout cg: Cg, start: i64, len: i64, ino
                             let pvdef = prog.enum_variants[usize.from_i64(pvidx)]
                             if bi < pvdef.field_len {
                                 let fty = prog.fields[usize.from_i64(pvdef.field_start + bi)].ty
-                                cg.vars.push(VarEntry(name: bname, c_name: bname, ty: fty, is_inout: false, scope_depth: 0))
+                                cg.vars.push(VarEntry(name: bname, c_name: bname, ty: fty, is_inout: false, is_borrowed: false, scope_depth: 0))
                             }
                         }
                     }
                     bi = bi + 1
                 }
                 if arm.pat_kind == 2 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
-                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_result_ok_ty(prog, scrut_ty), is_inout: false, scope_depth: 0))
+                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_result_ok_ty(prog, scrut_ty), is_inout: false, is_borrowed: false, scope_depth: 0))
                 } else if arm.pat_kind == 3 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
-                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_result_err_ty(prog, scrut_ty), is_inout: false, scope_depth: 0))
+                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_result_err_ty(prog, scrut_ty), is_inout: false, is_borrowed: false, scope_depth: 0))
                 } else if arm.pat_kind == 6 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
-                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_elem_ty_of(prog, scrut_ty), is_inout: false, scope_depth: 0))
+                    cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: cg_elem_ty_of(prog, scrut_ty), is_inout: false, is_borrowed: false, scope_depth: 0))
                 }
                 cg_resolve_stmts(inout prog, inout cg, arm.body_start, arm.body_len, inout resolved)
                 cg_pop_vars_to(inout cg, saved)
@@ -10157,6 +10602,7 @@ fn cg_resolve_closures(inout prog: Program) {
                 cur_file_name: "".to_string(),
                 elide_fns: Vec.new(),
                 used_tco: false,
+        mutated: Vec.new(),
                 extra_decls: StringBuilder.new(),
             )
             let mut pi: i64 = 0
@@ -10167,6 +10613,7 @@ fn cg_resolve_closures(inout prog: Program) {
                     c_name: p.name,
                     ty: p.ty,
                     is_inout: p.is_inout,
+                    is_borrowed: false,
                     scope_depth: 0,
                 ))
                 pi = pi + 1
@@ -10178,7 +10625,7 @@ fn cg_resolve_closures(inout prog: Program) {
             }
             cg_resolve_stmts(inout prog, inout cg, fdef.body_stmt_start, fdef.body_stmt_len, inout resolved)
             let saved_ens = cg.vars.len()
-            cg.vars.push(VarEntry(name: "result".to_string(), c_name: "result".to_string(), ty: fdef.ret_ty, is_inout: false, scope_depth: 0))
+            cg.vars.push(VarEntry(name: "result".to_string(), c_name: "result".to_string(), ty: fdef.ret_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
             let mut ei: i64 = 0
             while ei < fdef.ens_len {
                 cg_resolve_expr(inout prog, inout cg, prog.expr_ids[usize.from_i64(fdef.ens_start + ei)], inout resolved)
@@ -11049,7 +11496,7 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
                         let pvdef = ms.dst.enum_variants[usize.from_i64(pvidx)]
                         if bi < pvdef.field_len {
                             let fty = ms.dst.fields[usize.from_i64(pvdef.field_start + bi)].ty
-                            cg.vars.push(VarEntry(name: bname, c_name: bname, ty: fty, is_inout: false, scope_depth: 0))
+                            cg.vars.push(VarEntry(name: bname, c_name: bname, ty: fty, is_inout: false, is_borrowed: false, scope_depth: 0))
                         }
                     }
                 }
@@ -11057,13 +11504,13 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
             }
             if arm.pat_kind == 2 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                 let ok_ty = cg_result_ok_ty(ms.dst, scrut_ty)
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: ok_ty, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: ok_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
             } else if arm.pat_kind == 3 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                 let err_ty = cg_result_err_ty(ms.dst, scrut_ty)
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: err_ty, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: err_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
             } else if arm.pat_kind == 6 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                 let val_ty = cg_elem_ty_of(ms.dst, scrut_ty)
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: val_ty, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: val_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
             }
             let new_tail = mono_clone_expr(src, inout ms, inout cg, arm.tail_expr, expected_ty, tp_names, tp_args)
             cg_pop_vars_to(inout cg, saved)
@@ -11130,7 +11577,7 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
         if !s.has_ty {
             var_ty = cg_infer_expr_ty(ms.dst, cg, new_expr)
         }
-        cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: var_ty, is_inout: false, scope_depth: 0))
+        cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: var_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
         return ast_add_stmt(inout ms.dst, StmtNode(
             kind: StmtKind.StmtLet,
             name: s.name,
@@ -11286,7 +11733,7 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
         let new_end = mono_clone_expr(src, inout ms, inout cg, s.idx_expr, type_ref_unit(), tp_names, tp_args)
         let lty = cg_infer_expr_ty(ms.dst, cg, new_start)
         let saved = cg.vars.len()
-        cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: lty, is_inout: false, scope_depth: 0))
+        cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: lty, is_inout: false, is_borrowed: false, scope_depth: 0))
         let tstart = mono_clone_stmt_range(src, inout ms, inout cg, s.then_start, s.then_len, tp_names, tp_args)
         cg_pop_vars_to(inout cg, saved)
         return ast_add_stmt(inout ms.dst, StmtNode(
@@ -11314,7 +11761,7 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
         let ety = cg_elem_ty_of(ms.dst, cty)
         let saved = cg.vars.len()
         if !ast_str_eq(s.name.as_str(), "_") {
-            cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: ety, is_inout: false, scope_depth: 0))
+            cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: ety, is_inout: false, is_borrowed: false, scope_depth: 0))
         }
         let tstart = mono_clone_stmt_range(src, inout ms, inout cg, s.then_start, s.then_len, tp_names, tp_args)
         cg_pop_vars_to(inout cg, saved)
@@ -11380,7 +11827,7 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
                         let pvdef = ms.dst.enum_variants[usize.from_i64(pvidx)]
                         if bi < pvdef.field_len {
                             let fty = ms.dst.fields[usize.from_i64(pvdef.field_start + bi)].ty
-                            cg.vars.push(VarEntry(name: bname, c_name: bname, ty: fty, is_inout: false, scope_depth: 0))
+                            cg.vars.push(VarEntry(name: bname, c_name: bname, ty: fty, is_inout: false, is_borrowed: false, scope_depth: 0))
                         }
                     }
                 }
@@ -11388,13 +11835,13 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
             }
             if arm.pat_kind == 2 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                 let ok_ty = cg_result_ok_ty(ms.dst, scrut_ty)
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: ok_ty, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: ok_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
             } else if arm.pat_kind == 3 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                 let err_ty = cg_result_err_ty(ms.dst, scrut_ty)
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: err_ty, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: err_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
             } else if arm.pat_kind == 6 && !ast_str_eq(arm.pat_bind.as_str(), "_") {
                 let val_ty = cg_elem_ty_of(ms.dst, scrut_ty)
-                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: val_ty, is_inout: false, scope_depth: 0))
+                cg.vars.push(VarEntry(name: arm.pat_bind, c_name: arm.pat_bind, ty: val_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
             }
             let b_start = mono_clone_stmt_range(src, inout ms, inout cg, arm.body_start, arm.body_len, tp_names, tp_args)
             cg_pop_vars_to(inout cg, saved)
@@ -11456,6 +11903,7 @@ fn mono_finish_fn_body(src: Program, inout ms: MonoState, orig_idx: usize, dst_i
         cur_file_name: "".to_string(),
         elide_fns: Vec.new(),
         used_tco: false,
+        mutated: Vec.new(),
         extra_decls: StringBuilder.new(),
     )
     let mut pi: i64 = 0
@@ -11466,6 +11914,7 @@ fn mono_finish_fn_body(src: Program, inout ms: MonoState, orig_idx: usize, dst_i
             c_name: p.name,
             ty: p.ty,
             is_inout: p.is_inout,
+            is_borrowed: false,
             scope_depth: 0,
         ))
         pi = pi + 1
@@ -11481,7 +11930,7 @@ fn mono_finish_fn_body(src: Program, inout ms: MonoState, orig_idx: usize, dst_i
     let bstart = mono_clone_stmt_range(src, inout ms, inout cg, orig_f.body_stmt_start, orig_f.body_stmt_len, tp_names, tp_args)
     let mut ens_ids: Vec<i64> = Vec.new()
     let saved_ens = cg.vars.len()
-    cg.vars.push(VarEntry(name: "result".to_string(), c_name: "result".to_string(), ty: dst_f.ret_ty, is_inout: false, scope_depth: 0))
+    cg.vars.push(VarEntry(name: "result".to_string(), c_name: "result".to_string(), ty: dst_f.ret_ty, is_inout: false, is_borrowed: false, scope_depth: 0))
     let mut ei: i64 = 0
     while ei < orig_f.ens_len {
         let eid = src.expr_ids[usize.from_i64(orig_f.ens_start + ei)]
@@ -11640,6 +12089,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
         cur_file_name: "".to_string(),
         elide_fns: Vec.new(),
         used_tco: false,
+        mutated: Vec.new(),
         extra_decls: StringBuilder.new(),
     )
     let mut sti: usize = 0
@@ -11911,15 +12361,20 @@ fn cg_emit_c11_impl(
         cur_file_name: "".to_string(),
         elide_fns: elide_fns,
         used_tco: false,
+        mutated: Vec.new(),
         extra_decls: StringBuilder.new(),
     )
 
     let mut bodies_sb = StringBuilder.new()
     i = 0
+    let reads_pure = cg_read_methods_are_pure(prog)
     while i < prog.fns.len() {
         let fdef = prog.fns[i]
         if !((freestanding || lib_mode) && (fdef.is_test || fdef.is_bench)) {
             cg.cur_fn_idx = i64.from_usize(i)
+            let mut mutated: Vec<String> = Vec.new()
+            cg_scan_mutated_range(prog, reads_pure, fdef.body_stmt_start, fdef.body_stmt_len, inout mutated)
+            cg.mutated = mutated
             cg.cur_file_name = fdef.file_name
             if debug_lines && fdef.file_name.len() > 0 {
                 cg_emit_line_directive(inout bodies_sb, fdef.decl_line + 1, fdef.file_name.as_str())

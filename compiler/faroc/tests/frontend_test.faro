@@ -1539,7 +1539,9 @@ fn test_wasm_elide_bench_and_test_filter_codegen() {
     assert(prog.error_msg.len() == 0)
     assert(prog.fns[2].is_bench)
 
-    let wasm = emit_wasm_binary(prog)
+    let mut skipped: Vec<String> = Vec.new()
+    let wasm = emit_wasm_binary(prog, inout skipped)
+    assert(skipped.len() == 0)
     assert(wasm.len() > 8)
     assert(wasm.as_str().byte_at(0) == 0x00)
     assert(wasm.as_str().byte_at(1) == 0x61)
@@ -1570,7 +1572,9 @@ fn test_arm64_macho_obj_emit() {
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
 
-    let obj = emit_arm64_macho_obj(prog)
+    let mut skipped: Vec<String> = Vec.new()
+    let obj = emit_arm64_macho_obj(prog, inout skipped)
+    assert(skipped.len() == 0)
     assert(obj.len() > 208)
     // MH_MAGIC_64 = 0xFEEDFACF (little-endian)
     assert(obj.as_str().byte_at(0) == 0xCF)
@@ -1750,7 +1754,7 @@ fn test_phase1b_unsafe_constfold_tco_restrict_recursion_and_mcp() {
     assert(check_program_semantics(ok_unsafe).len() == 0)
     assert(ast_count_unsafe_blocks(ok_unsafe) == 2)
 
-    // 2. AST constant folding, checked i64 math, TCO, restrict, FARO_PURE, and arith elision
+    // 2. AST constant folding, checked i64 math, TCO, restrict, and arith elision
     let opt_src = "@total\npub fn tail_sum(n: i64, acc: i64) -> i64\ncontract {\n    require n >= 0\n    decreases n\n    ensure result >= 0\n} {\n    if n <= 0 {\n        return acc\n    }\n    return tail_sum(n - 1, acc + n)\n}\npub fn bump(inout x: i64) {\n    x = x + 1\n}\npub fn folded() -> i64 {\n    let ok = !false\n    if ok {\n        return 2 + 3 * 4\n    }\n    return 0\n}\npub fn idx_conv(n: i64) -> usize {\n    return usize.from_i64(n)\n}\n"
     let mut opt_prog = program_new()
     parse_into_program(opt_src, inout opt_prog)
@@ -1764,7 +1768,8 @@ fn test_phase1b_unsafe_constfold_tco_restrict_recursion_and_mcp() {
     assert(opt_c.as_str().contains("goto faro_tco_start;"))
     assert(opt_c.as_str().contains("faro_tco_start:;"))
     assert(opt_c.as_str().contains("int64_t * restrict v_x"))
-    assert(opt_c.as_str().contains("FARO_PURE "))
+    // `pure` would let the C compiler delete a call whose trap is its only effect.
+    assert(!opt_c.as_str().contains("PURE"))
     assert(opt_c.as_str().contains("faro_add_i64("))
     assert(opt_c.as_str().contains("faro_sub_i64("))
     assert(opt_c.as_str().contains("faro_usize_from_i64("))
@@ -1969,4 +1974,135 @@ fn test_phase2a_linear_flow_through_loops_and_exits() {
     assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let t = Tok(id: 1)\n    defer {\n        let _ = consume(t)\n    }\n    return t.id\n}\n").len() == 0)
     assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    while true {\n        if b {\n            return 1\n        }\n    }\n}\n").len() == 0)
     assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    if b {\n        return 1\n    } else {\n        panic(\"no\")\n    }\n}\n").len() == 0)
+}
+
+struct BorrowItem {
+    name: String,
+    tags: Vec<String>,
+    n: i64,
+}
+
+struct BorrowBox {
+    items: Vec<BorrowItem>,
+}
+
+fn helper_borrow_box() -> BorrowBox uses [Alloc] {
+    let mut items: Vec<BorrowItem> = Vec.new()
+    let mut i: i64 = 0
+    while i < 3 {
+        let mut tags: Vec<String> = Vec.new()
+        tags.push(i.to_string().as_str().to_string())
+        let mut sb = StringBuilder.new()
+        sb.push_str("item-")
+        sb.push_str(i.to_string().as_str())
+        items.push(BorrowItem(name: sb.finish(), tags: tags, n: i))
+        i = i + 1
+    }
+    return BorrowBox(items: items)
+}
+
+fn helper_borrow_return(b: BorrowBox) -> String {
+    let it = b.items[1]
+    let nm = it.name
+    return nm
+}
+
+fn helper_borrow_clear(inout b: BorrowBox, name: str) -> usize uses [Alloc] {
+    b.items.clear()
+    return name.len()
+}
+
+fn helper_borrow_root_written() -> String uses [Alloc] {
+    let mut b = helper_borrow_box()
+    let it = b.items[0]
+    b.items.clear()
+    return it.name
+}
+
+fn helper_borrow_immutable_root_written() -> String uses [Alloc] {
+    let b = helper_borrow_box()
+    let it = b.items[0]
+    b.items = Vec.new()
+    return it.name
+}
+
+fn helper_borrow_binding_written(b: BorrowBox) -> String uses [Alloc] {
+    let it = b.items[2]
+    it.name = "changed".to_string()
+    it.tags.push("x".to_string())
+    assert(b.items[2].tags.len() == 1)
+    return it.name
+}
+
+fn helper_borrow_shadow(b: BorrowBox) -> String {
+    let it = b.items[0]
+    let mut out = it.name
+    let mut i: usize = 0
+    while i < b.items.len() {
+        let it = b.items[i]
+        if it.n == 2 {
+            out = it.name
+        }
+        i = i + 1
+    }
+    return out
+}
+
+@test
+fn test_phase2b_borrowed_lets_stay_sound() {
+    let b = helper_borrow_box()
+    assert(ast_str_eq(helper_borrow_return(b).as_str(), "item-1"))
+    assert(ast_str_eq(helper_borrow_root_written().as_str(), "item-0"))
+    assert(ast_str_eq(helper_borrow_immutable_root_written().as_str(), "item-0"))
+    assert(ast_str_eq(helper_borrow_binding_written(b).as_str(), "changed"))
+    assert(ast_str_eq(b.items[2].name.as_str(), "item-2"))
+    assert(ast_str_eq(helper_borrow_shadow(b).as_str(), "item-2"))
+
+    let mut m = helper_borrow_box()
+    assert(helper_borrow_clear(inout m, m.items[0].name.as_str()) == 6)
+    assert(m.items.len() == 0)
+
+    let it = b.items[1]
+    let f = |k: i64| it.name
+    let mut kept: Vec<BorrowItem> = Vec.new()
+    kept.push(it)
+    kept[0].name = "kept".to_string()
+    assert(ast_str_eq(f(0).as_str(), "item-1"))
+    assert(ast_str_eq(it.name.as_str(), "item-1"))
+    assert(it.tags[0].as_str().byte_at(0) == 0x31)
+}
+
+@test
+fn test_phase2b_borrow_elision_codegen() {
+    let src = "struct Item {\n    name: String,\n    n: i64,\n}\nfn total(xs: Vec<Item>) -> i64 {\n    let mut s: i64 = 0\n    let mut i: usize = 0\n    while i < xs.len() {\n        let it = xs[i]\n        s = s + it.n + xs[i].n\n        i = i + 1\n    }\n    return s\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    let c = emit_c11_program_opts(prog, false, false, Vec.new())
+    assert(!c.as_str().contains("= faro_dup_Item((*"))
+    assert(!c.as_str().contains("= faro_vec_dup(v_xs)"))
+}
+
+@test
+fn test_phase2b_field_order_and_backend_notes() {
+    let src = "struct Loose {\n    a: bool,\n    b: i64,\n    c: i32,\n    d: String,\n}\n@repr(C)\nstruct Fixed {\n    a: bool,\n    b: i64,\n}\npub fn mk() -> Loose {\n    return Loose(a: true, b: 1, c: 2, d: \"x\".to_string())\n}\npub fn fx(n: i64) -> Fixed {\n    return Fixed(a: true, b: n)\n}\npub fn len_of(n: i64) -> i64 {\n    let s = \"abc\"\n    return n\n}\npub fn calls_len(n: i64) -> i64 {\n    return len_of(n)\n}\npub fn ok(n: i64) -> i64 {\n    return n\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    let c = emit_c11_program_opts(prog, false, false, Vec.new())
+    assert(c.as_str().contains("struct Faro_Loose {\n    int64_t f_b;\n    FaroStr f_d;\n    int32_t f_c;\n    bool f_a;\n};"))
+    assert(c.as_str().contains("struct Faro_Fixed {\n    bool f_a;\n    int64_t f_b;\n};"))
+
+    // Unsupported bodies, and their callers, are left out and reported.
+    let mut notes: Vec<String> = Vec.new()
+    let wasm = emit_wasm_binary(prog, inout notes)
+    assert(wasm.as_str().contains("ok"))
+    assert(!wasm.as_str().contains("len_of"))
+    assert(!wasm.as_str().contains("calls_len"))
+    assert(notes.len() == 4)
+    let mut notes2: Vec<String> = Vec.new()
+    let obj = emit_arm64_macho_obj(prog, inout notes2)
+    assert(obj.as_str().contains("_ok"))
+    assert(!obj.as_str().contains("len_of"))
+    assert(notes2.len() == 4)
 }

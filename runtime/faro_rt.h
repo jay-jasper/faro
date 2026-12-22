@@ -42,6 +42,7 @@ typedef struct FaroRcHeader {
 void *faro_rc_alloc(size_t payload_size, uint32_t tag, FaroDropFn drop_fn);
 void faro_rc_inc(void *payload);
 void faro_rc_dec(void *payload);
+
 bool faro_rc_is_unique(const void *payload);
 /* Resets a uniquely owned RC allocation for in-place reuse if `alloc_size >= new_size`,
  * otherwise decrements `payload` and allocates a fresh `new_size` block.
@@ -60,14 +61,6 @@ void faro_rt_reset_stats(void);
 void faro_secure_zero(void *ptr, size_t len);
 
 /* Optimization hints */
-#ifndef FARO_PURE
-#if defined(__GNUC__) || defined(__clang__)
-#define FARO_PURE __attribute__((pure))
-#else
-#define FARO_PURE
-#endif
-#endif
-
 #ifndef FARO_COLD_NORETURN
 #if defined(__GNUC__) || defined(__clang__)
 #define FARO_COLD_NORETURN _Noreturn __attribute__((cold))
@@ -106,6 +99,14 @@ static inline uint8_t faro_u8_from_i64(int64_t val) {
         faro_trap("overflow", "i64 to u8 conversion out of range", __FILE__, (uint32_t)__LINE__);
     }
     return (uint8_t)val;
+}
+
+/* Shift amount check: C leaves shifts by at least the bit width undefined. */
+static inline uint32_t faro_shift_amt(uint64_t n, uint32_t bits, const char *file, uint32_t offset) {
+    if (n >= bits) {
+        faro_trap("overflow", "shift amount out of range", file, offset);
+    }
+    return (uint32_t)n;
 }
 
 /* Checked integer arithmetic */
@@ -154,12 +155,23 @@ typedef struct FaroPanicInfo {
 
 FaroStr faro_str_static(const char *lit, size_t len);
 FaroStr faro_str_from_bytes(const char *bytes, size_t len);
-FaroStr faro_str_dup(FaroStr s);
-void faro_str_drop(FaroStr s);
+static inline FaroStr faro_str_dup(FaroStr s) {
+    if (s.is_heap) {
+        faro_rc_inc((void *)(uintptr_t)s.data);
+    }
+    return s;
+}
+static inline void faro_str_drop(FaroStr s) {
+    if (s.is_heap) {
+        faro_rc_dec((void *)(uintptr_t)s.data);
+    }
+}
 bool faro_str_eq(FaroStr a, FaroStr b);
 FaroStr faro_str_concat(FaroStr a, FaroStr b);
 FaroStr faro_str_slice(FaroStr s, size_t start, size_t end, const char *file, uint32_t offset);
-size_t faro_str_len(FaroStr s);
+static inline size_t faro_str_len(FaroStr s) {
+    return s.len;
+}
 bool faro_str_is_empty(FaroStr s);
 uint8_t faro_str_byte_at(FaroStr s, size_t idx, const char *file, uint32_t offset);
 bool faro_str_contains(FaroStr hay, FaroStr needle);

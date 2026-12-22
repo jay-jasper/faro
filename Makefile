@@ -39,9 +39,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-pkg test-sanitizers test-fuzz install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-pkg test-sanitizers test-fuzz install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -295,6 +295,11 @@ test-arm64: build/faroc
 		echo "skipping test-arm64 (requires Darwin arm64)"; \
 	fi
 
+# The C11, ARM64 and Wasm backends must agree on results and traps.
+test-diff: build/faroc
+	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 1
+	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 2
+
 test-pkg: build/faroc
 	@rm -rf build/pkg_test
 	@mkdir -p build/pkg_test/dep_repo/src build/pkg_test/app/src
@@ -335,24 +340,29 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
 	$(CC) $(SAN_CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc_san
 
-test-sanitizers: build/faroc_san
+# Independent parts, so `make -j` runs them side by side.
+SAN_STD := $(addprefix san-std-,core collections text http crypto kv compress sync)
+.PHONY: $(SAN_STD) san-c-abi san-os-primitives san-compiler
+test-sanitizers: $(SAN_STD) san-c-abi san-os-primitives san-compiler
+
+$(SAN_STD): san-std-%: build/faroc_san
+	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_$*.c std/$*
+	$(CC) $(SAN_CFLAGS) -Iruntime build/san_test_$*.c runtime/faro_rt.c -pthread -o build/san_test_$*
+	$(SAN_ENV) ./build/san_test_$*
+
+san-c-abi: build/faroc_san
 	@mkdir -p build/c_abi_san
-	@set -e; for mod in core collections text http crypto kv compress sync; do \
-		echo "=== [ASan/UBSan] std/$$mod ==="; \
-		$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_$$mod.c std/$$mod; \
-		$(CC) $(SAN_CFLAGS) -Iruntime build/san_test_$$mod.c runtime/faro_rt.c -pthread -o build/san_test_$$mod; \
-		$(SAN_ENV) ./build/san_test_$$mod; \
-	done
-	@echo "=== [ASan/UBSan] test-c-abi ==="
 	$(SAN_ENV) ./build/faroc_san build --emit=lib --rt runtime --prefix faro_core --header build/c_abi_san/faro_core_api.h -o build/c_abi_san/libfaro_core.a std/core
 	$(CC) $(SAN_CFLAGS) -Ibuild/c_abi_san -Iruntime examples/c_abi_embed/host.c build/c_abi_san/libfaro_core.a.c runtime/faro_rt.c -pthread -o build/c_abi_host_san
 	$(SAN_ENV) ./build/c_abi_host_san
-	@echo "=== [ASan/UBSan] test-os-primitives ==="
+
+san-os-primitives: build/faroc_san
 	$(SAN_ENV) ./build/faroc_san emit-c --freestanding -o build/os_kernel_san.c examples/os_kernel_primitives/kernel.faro
 	$(CC) -std=c11 -ffreestanding -fno-builtin $(SAN_CFLAGS) -Iruntime -c build/os_kernel_san.c -o build/os_kernel_san.o
 	$(CC) $(SAN_CFLAGS) -Iruntime examples/os_kernel_primitives/sim_host.c build/os_kernel_san.o -o build/os_kernel_sim_san
 	$(SAN_ENV) ./build/os_kernel_sim_san
-	@echo "=== [ASan/UBSan] compiler frontend_test ==="
+
+san-compiler: build/faroc_san
 	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_faroc.c $(COMPILER_TEST_SRCS)
 	$(CC) $(SAN_CFLAGS) -Iruntime build/san_test_faroc.c runtime/faro_rt.c -pthread -o build/san_test_faroc
 	$(SAN_ENV) ./build/san_test_faroc

@@ -639,6 +639,19 @@ fn cli_default_rt_dir() -> String uses [Alloc, Env, Fs] {
     return "runtime".to_string()
 }
 
+// Functions a scalar-only backend left out: never drop one silently.
+fn cli_note_skipped(skipped: Vec<String>) uses [Alloc, Io] {
+    let mut i: usize = 0
+    while i < skipped.len() {
+        let mut sb = StringBuilder.new()
+        sb.push_str("faroc: note: not emitted: ")
+        sb.push_str(skipped[i].as_str())
+        sb.push_str("\n")
+        Io.eprint(sb.finish().as_str())
+        i = i + 1
+    }
+}
+
 fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Process, Io] {
     let mut check_leaks = false
     let mut debug_lines = false
@@ -766,12 +779,16 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
     }
 
     if emit_wasm {
-        let wasm_bytes = emit_wasm_binary(prog)
+        let mut skipped: Vec<String> = Vec.new()
+        let wasm_bytes = emit_wasm_binary(prog, inout skipped)
+        cli_note_skipped(skipped)
         cli_write_file(out_bin.as_str(), wasm_bytes.as_str())
         return
     }
     if emit_arm64_obj {
-        let obj_bytes = emit_arm64_macho_obj(prog)
+        let mut skipped: Vec<String> = Vec.new()
+        let obj_bytes = emit_arm64_macho_obj(prog, inout skipped)
+        cli_note_skipped(skipped)
         cli_write_file(out_bin.as_str(), obj_bytes.as_str())
         return
     }
