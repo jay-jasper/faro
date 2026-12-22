@@ -1,0 +1,285 @@
+pub struct KvStore {
+    pub path: String,
+    pub data: Map<String, String>,
+    pub keys: Vec<String>,
+    pub recovered_corrupt: i64,
+}
+
+fn kv_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn kv_hex_val(b: u8) -> i64 {
+    if b >= 0x30 && b <= 0x39 {
+        return i64.from_u8(b - 0x30)
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return i64.from_u8(b - 0x61) + 10
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return i64.from_u8(b - 0x41) + 10
+    }
+    return -1
+}
+
+fn kv_hex_encode(s: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        sb.push_byte(kv_hex_nibble(b / 16))
+        sb.push_byte(kv_hex_nibble(b % 16))
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+fn kv_hex_decode(hex: str) -> Option<String> uses [Alloc] {
+    let n = hex.len()
+    if n % 2 != 0 {
+        return None
+    }
+    let mut sb = StringBuilder.new()
+    let mut ok = true
+    let mut i: usize = 0
+    while i < n {
+        let hi = kv_hex_val(hex.byte_at(i))
+        let lo = kv_hex_val(hex.byte_at(i + 1))
+        if hi < 0 || lo < 0 {
+            ok = false
+            break
+        }
+        sb.push_byte(u8.from_i64(hi * 16 + lo))
+        i = i + 2
+    }
+    let out = sb.finish()
+    if !ok {
+        return None
+    }
+    return Some(out)
+}
+
+fn kv_record_checksum(payload: str) -> String uses [Alloc] {
+    let digest = sha256_hex(payload)
+    return digest.as_str().slice(0, 16).to_string()
+}
+
+fn kv_format_record(op: str, key: str, val: str) -> String uses [Alloc] {
+    let hk = kv_hex_encode(key)
+    let hv = kv_hex_encode(val)
+
+    let mut body_sb = StringBuilder.new()
+    body_sb.push_str(op)
+    body_sb.push_byte(0x09)
+    body_sb.push_str(hk.as_str())
+    body_sb.push_byte(0x09)
+    body_sb.push_str(hv.as_str())
+    let body = body_sb.finish()
+
+    let csum = kv_record_checksum(body.as_str())
+
+    let mut rec_sb = StringBuilder.new()
+    rec_sb.push_str(body.as_str())
+    rec_sb.push_byte(0x09)
+    rec_sb.push_str(csum.as_str())
+    rec_sb.push_byte(0x0A)
+    return rec_sb.finish()
+}
+
+fn kv_keys_add(inout keys: Vec<String>, key: str) uses [Alloc] {
+    let n = keys.len()
+    let mut i: usize = 0
+    while i < n {
+        if keys.at(i).as_str().eq(key) {
+            return ()
+        }
+        i = i + 1
+    }
+    keys.push(key.to_string())
+}
+
+fn kv_keys_remove(inout keys: Vec<String>, key: str) {
+    let n = keys.len()
+    let mut i: usize = 0
+    while i < n {
+        if keys.at(i).as_str().eq(key) {
+            let _ = keys.take_at(i)
+            return ()
+        }
+        i = i + 1
+    }
+}
+
+fn kv_apply_wal_line(inout data: Map<String, String>, inout keys: Vec<String>, line: str) -> bool uses [Alloc] {
+    let n = line.len()
+    let mut tab1: usize = n
+    let mut tab2: usize = n
+    let mut tab3: usize = n
+    let mut tabs: i64 = 0
+    let mut i: usize = 0
+    while i < n {
+        if line.byte_at(i) == 0x09 {
+            if tabs == 0 {
+                tab1 = i
+            } else if tabs == 1 {
+                tab2 = i
+            } else if tabs == 2 {
+                tab3 = i
+            }
+            tabs = tabs + 1
+        }
+        i = i + 1
+    }
+    if tabs != 3 {
+        return false
+    }
+
+    let op = line.slice(0, tab1)
+    let hk = line.slice(tab1 + 1, tab2)
+    let hv = line.slice(tab2 + 1, tab3)
+    let csum = line.slice(tab3 + 1, n)
+
+    if csum.len() != 16 {
+        return false
+    }
+
+    let body = line.slice(0, tab3)
+    let expected = kv_record_checksum(body)
+    if !ct_eq_str(csum, expected.as_str()) {
+        return false
+    }
+
+    if op.eq("P") {
+        let mut key_str = "".to_string()
+        match kv_hex_decode(hk) {
+            Some(k) => { key_str = k },
+            None => return false,
+        }
+        let mut val_str = "".to_string()
+        match kv_hex_decode(hv) {
+            Some(v) => { val_str = v },
+            None => return false,
+        }
+        match data.get(key_str.as_str().to_string()) {
+            None => kv_keys_add(inout keys, key_str.as_str()),
+            Some(_) => {},
+        }
+        let _ = data.insert(key_str, val_str)
+        return true
+    }
+
+    if op.eq("D") {
+        if hv.len() != 0 {
+            return false
+        }
+        let mut key_str = "".to_string()
+        match kv_hex_decode(hk) {
+            Some(k) => { key_str = k },
+            None => return false,
+        }
+        let _ = data.remove(key_str.as_str().to_string())
+        kv_keys_remove(inout keys, key_str.as_str())
+        return true
+    }
+
+    return false
+}
+
+fn kv_append_record(path: str, rec: str) -> Result<(), IoErr> uses [Alloc, Fs] {
+    if !fs_exists(path) {
+        return fs_write_text(path, rec)
+    }
+    let prev = fs_read_text(path)?
+    let mut sb = StringBuilder.new()
+    sb.push_str(prev.as_str())
+    if prev.len() > 0 && prev.as_str().byte_at(prev.len() - 1) != 0x0A {
+        sb.push_byte(0x0A)
+    }
+    sb.push_str(rec)
+    let next = sb.finish()
+    return fs_write_text(path, next.as_str())
+}
+
+pub fn kv_open(path: str) -> KvStore uses [Alloc, Fs] {
+    let mut data: Map<String, String> = Map.new()
+    let mut keys: Vec<String> = Vec.new()
+    let mut recovered_corrupt: i64 = 0
+
+    if fs_exists(path) {
+        match fs_read_lines(path) {
+            Ok(lines) => {
+                let mut i: usize = 0
+                while i < lines.len() {
+                    let line = lines.at(i).as_str()
+                    if line.len() > 0 {
+                        if !kv_apply_wal_line(inout data, inout keys, line) {
+                            recovered_corrupt = recovered_corrupt + 1
+                        }
+                    }
+                    i = i + 1
+                }
+            },
+            Err(_) => {},
+        }
+    }
+
+    return KvStore(
+        path: path.to_string(),
+        data: data,
+        keys: keys,
+        recovered_corrupt: recovered_corrupt,
+    )
+}
+
+pub fn kv_put(inout db: KvStore, key: str, val: str) -> Result<(), IoErr> uses [Alloc, Fs] {
+    let rec = kv_format_record("P", key, val)
+    kv_append_record(db.path.as_str(), rec.as_str())?
+
+    match db.data.get(key.to_string()) {
+        None => kv_keys_add(inout db.keys, key),
+        Some(_) => {},
+    }
+    let _ = db.data.insert(key.to_string(), val.to_string())
+    return Ok(())
+}
+
+pub fn kv_get(db: KvStore, key: str) -> Option<String> uses [Alloc] {
+    return db.data.get(key.to_string())
+}
+
+pub fn kv_delete(inout db: KvStore, key: str) -> Result<(), IoErr> uses [Alloc, Fs] {
+    let rec = kv_format_record("D", key, "")
+    kv_append_record(db.path.as_str(), rec.as_str())?
+
+    let _ = db.data.remove(key.to_string())
+    kv_keys_remove(inout db.keys, key)
+    return Ok(())
+}
+
+pub fn kv_len(db: KvStore) -> i64 {
+    return i64.from_usize(db.data.len())
+}
+
+pub fn kv_compact(inout db: KvStore) -> Result<(), IoErr> uses [Alloc, Fs] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < db.keys.len() {
+        let k = db.keys.at(i).as_str()
+        match db.data.get(k.to_string()) {
+            Some(v) => {
+                let rec = kv_format_record("P", k, v.as_str())
+                sb.push_str(rec.as_str())
+            },
+            None => {},
+        }
+        i = i + 1
+    }
+    let compacted = sb.finish()
+    fs_write_text(db.path.as_str(), compacted.as_str())?
+    db.recovered_corrupt = 0
+    return Ok(())
+}

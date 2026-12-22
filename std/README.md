@@ -24,6 +24,7 @@ Modular, 100%-Faro standard library packages with explicit capability annotation
 | [`std/toml`](toml/faro.toml) | `std_toml` | `uses [Alloc]`, `uses []` | **TOML Parser & Serializer**: `TomlKind`, `TomlEntry`, `TomlDoc`, `toml_parse`, `toml_get_str`, `toml_stringify` (`uses [Alloc]`), `toml_get_int`, `toml_get_bool` (`uses []`) |
 | [`std/uuid`](uuid/faro.toml) | `std_uuid` | `uses [Alloc, Rand]`, `uses [Alloc]`, `uses []` | **RFC 4122 UUID v4**: `uuid_v4` (`uses [Alloc, Rand]`), `uuid_v4_from_bytes` (`uses [Alloc]`), `uuid_is_valid`, `uuid_is_v4` (`uses []`) |
 | [`std/jwt`](jwt/faro.toml) | `std_jwt` | `uses [Alloc]` | **JWT (HS256) & Base64URL**: `JwtVerifyResult`, `base64url_encode_bytes`, `base64url_encode_str`, `base64url_decode_str`, `jwt_sign_hs256`, `jwt_verify_hs256` |
+| [`std/kv`](kv/faro.toml) | `std_kv` | `uses [Alloc, Fs]`, `uses [Alloc]`, `uses []` | **Persistent WAL KV Store**: `KvStore`, `kv_open`, `kv_put`, `kv_get`, `kv_delete`, `kv_len`, `kv_compact` (SHA-256 checksums + crash recovery) |
 
 ## Depending on `std/` Packages in `faro.toml`
 

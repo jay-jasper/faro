@@ -10,3 +10,5 @@ std_http = { path = "../../std/http" }
 std_crypto = { path = "../../std/crypto" }
 std_time = { path = "../../std/time" }
 std_log = { path = "../../std/log" }
+std_jwt = { path = "../../std/jwt" }
+std_kv = { path = "../../std/kv" }

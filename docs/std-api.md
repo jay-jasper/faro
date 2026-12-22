@@ -1,4 +1,4 @@
-# Faro Standard Library API Reference (v0.5.0)
+# Faro Standard Library API Reference (v0.6.0)
 
 ## Structs
 
@@ -129,6 +129,13 @@
 - `header_json: String`
 - `payload_json: String`
 - `error: String`
+
+### `pub struct KvStore`
+
+- `path: String`
+- `data: Map<String, String>`
+- `keys: Vec<String>`
+- `recovered_corrupt: i64`
 
 ## Enums
 
@@ -862,4 +869,28 @@
 ### `pub fn jwt_verify_hs256(token: str, secret: str) -> JwtVerifyResult`
 
 - Effects: `uses [Alloc]`
+
+### `pub fn kv_open(path: str) -> KvStore`
+
+- Effects: `uses [Alloc, Fs]`
+
+### `pub fn kv_put(inout db: KvStore, key: str, val: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+### `pub fn kv_get(db: KvStore, key: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn kv_delete(inout db: KvStore, key: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+### `pub fn kv_len(db: KvStore) -> i64`
+
+- Effects: `pure`
+
+### `pub fn kv_compact(inout db: KvStore) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
 

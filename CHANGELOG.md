@@ -4,6 +4,16 @@ All notable changes to the Faro programming language and `faroc` toolchain are d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- **Arbitrary-type `Result<T, E>` monomorphization**: dynamically emits `FaroRes_<Ok>__<Err>` structs with Perceus dup/drop, `Ok`/`Err` constructors, `match`, and postfix `?` propagation for any user or built-in payload and error types.
+- **`trait` & `impl Trait for Type`**: static trait dispatch with compile-time method completeness checks (`E_MISSING_TRAIT_METHOD`).
+- **Capturing closures**: fat RC-managed `FaroClosure_<Sig>` closures capturing outer primitive and heap (`String`/`Vec`) locals with `faro_rt_live_allocs() == 0`.
+- **Pure-Faro `faroc mcp`**: zero-dependency stdio JSON-RPC 2.0 MCP server (NDJSON & `Content-Length`) exposing `faro_check`, `faro_audit`, `faro_verify` (live Z3), `faro_doc`, and `faro_std_list`, gated by `make test-mcp`.
+- **`std/kv`** (19th std package): zero-dependency persistent Write-Ahead Log (WAL) key-value store with SHA-256 per-record integrity checks, crash recovery, corrupted tail resilience, and compaction.
+- **`examples/api_server` JWT + KV**: added `/auth/token`, `/auth/me` (`Authorization: Bearer <jwt>`), and `std/kv` persistence verification.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

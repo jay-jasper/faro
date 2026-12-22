@@ -103,6 +103,50 @@ pub fn api_handle_request(req: HttpRequest) -> String uses [Alloc, Clock] {
         }
     }
 
+    if path.eq("/auth/token") {
+        let qs = parse_query_string(target.query.as_str())
+        match qs.get("sub") {
+            Some(sub) => {
+                if sub.is_empty() {
+                    return http_format_response(400, "application/json", "{\"error\":\"missing_sub\"}")
+                }
+                let mut payload_sb = StringBuilder.new()
+                payload_sb.push_str("{\"sub\":")
+                api_push_json_str(inout payload_sb, sub.as_str())
+                payload_sb.push_byte(0x7D)
+                let payload = payload_sb.finish()
+
+                let token = jwt_sign_hs256(payload.as_str(), "faro-demo-secret")
+                let mut resp_sb = StringBuilder.new()
+                resp_sb.push_str("{\"token\":")
+                api_push_json_str(inout resp_sb, token.as_str())
+                resp_sb.push_byte(0x7D)
+                let body = resp_sb.finish()
+                return http_format_response(200, "application/json", body.as_str())
+            },
+            None => {
+                return http_format_response(400, "application/json", "{\"error\":\"missing_sub\"}")
+            },
+        }
+    }
+
+    if path.eq("/auth/me") {
+        match http_get_header(req.headers, "authorization") {
+            Some(auth) => {
+                let auth_s = auth.as_str()
+                if auth_s.starts_with("Bearer ") && auth_s.len() > 7 {
+                    let token = auth_s.slice(7, auth_s.len())
+                    let vr = jwt_verify_hs256(token, "faro-demo-secret")
+                    if vr.valid {
+                        return http_format_response(200, "application/json", vr.payload_json.as_str())
+                    }
+                }
+            },
+            None => {},
+        }
+        return http_format_response(401, "application/json", "{\"error\":\"unauthorized\"}")
+    }
+
     return http_format_response(404, "application/json", "{\"error\":\"not_found\"}")
 }
 

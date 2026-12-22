@@ -64,3 +64,93 @@ fn test_api_live_multithreaded_http_get() {
     Task.scope_end(sc)
     tcp_close(listener_fd)
 }
+
+fn api_test_extract_token(body: str) -> String uses [Alloc] {
+    let prefix = "{\"token\":\""
+    if !body.starts_with(prefix) || body.len() < prefix.len() + 2 {
+        return "".to_string()
+    }
+    let start = prefix.len()
+    let mut end = start
+    while end < body.len() && body.byte_at(end) != 0x22 {
+        end = end + 1
+    }
+    return body.slice(start, end).to_string()
+}
+
+@test
+fn test_api_jwt_auth_and_kv_persistence() {
+    let req_tok = http_parse_request("GET /auth/token?sub=alice HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert(req_tok.ok)
+    let resp_tok = http_parse_response(api_handle_request(req_tok).as_str())
+    assert(resp_tok.ok)
+    assert(resp_tok.status == 200)
+    let token = api_test_extract_token(resp_tok.body.as_str())
+    assert(token.len() > 0)
+
+    let mut me_req_sb = StringBuilder.new()
+    me_req_sb.push_str("GET /auth/me HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ")
+    me_req_sb.push_str(token.as_str())
+    me_req_sb.push_str("\r\n\r\n")
+    let me_raw = me_req_sb.finish()
+    let req_me = http_parse_request(me_raw.as_str())
+    assert(req_me.ok)
+    let resp_me = http_parse_response(api_handle_request(req_me).as_str())
+    assert(resp_me.ok)
+    assert(resp_me.status == 200)
+    assert(resp_me.body.as_str().contains("alice"))
+
+    // Reject invalid token and missing Authorization header
+    let req_bad = http_parse_request("GET /auth/me HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer invalid.token.sig\r\n\r\n")
+    let resp_bad = http_parse_response(api_handle_request(req_bad).as_str())
+    assert(resp_bad.ok)
+    assert(resp_bad.status == 401)
+    assert(resp_bad.body.as_str().eq("{\"error\":\"unauthorized\"}"))
+
+    let req_missing = http_parse_request("GET /auth/me HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let resp_missing = http_parse_response(api_handle_request(req_missing).as_str())
+    assert(resp_missing.ok)
+    assert(resp_missing.status == 401)
+
+    // Persist and reopen user session record in std/kv
+    let tmp_base = Env.temp_dir()
+    let rid = Rand.u64()
+    let mut wal_sb = StringBuilder.new()
+    wal_sb.push_str(tmp_base.as_str())
+    if tmp_base.len() > 0 && tmp_base.as_str().byte_at(tmp_base.len() - 1) != 0x2F {
+        wal_sb.push_byte(0x2F)
+    }
+    wal_sb.push_str("faro_api_session_")
+    wal_sb.push_str(rid.to_string().as_str())
+    wal_sb.push_str(".wal")
+    let wal_path = wal_sb.finish()
+
+    if Fs.exists(wal_path.as_str()) {
+        let _ = Fs.remove_file(wal_path.as_str())
+    }
+
+    let mut db1 = kv_open(wal_path.as_str())
+    match kv_put(inout db1, "session:alice", token.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(kv_len(db1) == 1)
+
+    let db2 = kv_open(wal_path.as_str())
+    assert(db2.recovered_corrupt == 0)
+    assert(kv_len(db2) == 1)
+    match kv_get(db2, "session:alice") {
+        Some(saved_tok) => {
+            assert(saved_tok.as_str().eq(token.as_str()))
+            let vr = jwt_verify_hs256(saved_tok.as_str(), "faro-demo-secret")
+            assert(vr.valid)
+            assert(vr.payload_json.as_str().contains("alice"))
+        },
+        None => assert(false),
+    }
+
+    match Fs.remove_file(wal_path.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}

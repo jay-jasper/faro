@@ -1,0 +1,9 @@
+[package]
+name = "std_kv"
+version = "0.1.0"
+kind = "lib"
+contracts = "pub"
+
+[dependencies]
+std_fs = { path = "../fs" }
+std_crypto = { path = "../crypto" }

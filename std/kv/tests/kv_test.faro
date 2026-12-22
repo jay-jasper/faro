@@ -1,0 +1,273 @@
+fn kv_test_temp_path(tag: str) -> String uses [Alloc, Env, Rand] {
+    let tmp_base = Env.temp_dir()
+    let rid = Rand.u64()
+    let mut sb = StringBuilder.new()
+    sb.push_str(tmp_base.as_str())
+    if tmp_base.len() > 0 && tmp_base.as_str().byte_at(tmp_base.len() - 1) != 0x2F {
+        sb.push_byte(0x2F)
+    }
+    sb.push_str("faro_std_kv_")
+    sb.push_str(tag)
+    sb.push_byte(0x5F)
+    sb.push_str(rid.to_string().as_str())
+    sb.push_str(".wal")
+    return sb.finish()
+}
+
+@test
+fn test_kv_put_get_delete_len_and_special_bytes() {
+    let wal_path = kv_test_temp_path("crud")
+    if fs_exists(wal_path.as_str()) {
+        let _ = fs_remove_file(wal_path.as_str())
+    }
+
+    let mut db = kv_open(wal_path.as_str())
+    assert(kv_len(db) == 0)
+    assert(db.recovered_corrupt == 0)
+
+    match kv_put(inout db, "user:1", "alice") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_put(inout db, "multiline\tkey\n", "line1\nline2\t\"quoted\"") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_put(inout db, "empty_val", "") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(kv_len(db) == 3)
+
+    match kv_get(db, "user:1") {
+        Some(v) => assert(v.as_str().eq("alice")),
+        None => assert(false),
+    }
+    match kv_get(db, "multiline\tkey\n") {
+        Some(v) => assert(v.as_str().eq("line1\nline2\t\"quoted\"")),
+        None => assert(false),
+    }
+    match kv_get(db, "empty_val") {
+        Some(v) => assert(v.as_str().eq("")),
+        None => assert(false),
+    }
+    match kv_get(db, "missing") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Overwrite existing key
+    match kv_put(inout db, "user:1", "alice-v2") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(kv_len(db) == 3)
+    match kv_get(db, "user:1") {
+        Some(v) => assert(v.as_str().eq("alice-v2")),
+        None => assert(false),
+    }
+
+    // Delete key
+    match kv_delete(inout db, "empty_val") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(kv_len(db) == 2)
+    match kv_get(db, "empty_val") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    match fs_remove_file(wal_path.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}
+
+@test
+fn test_kv_crash_recovery_reopen() {
+    let wal_path = kv_test_temp_path("reopen")
+    if fs_exists(wal_path.as_str()) {
+        let _ = fs_remove_file(wal_path.as_str())
+    }
+
+    let mut db1 = kv_open(wal_path.as_str())
+    match kv_put(inout db1, "k1", "v1") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_put(inout db1, "k2", "v2") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_put(inout db1, "k1", "v1_updated") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_delete(inout db1, "k2") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_put(inout db1, "k3", "v3") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(kv_len(db1) == 2)
+
+    // Reopen from WAL on disk
+    let db2 = kv_open(wal_path.as_str())
+    assert(db2.recovered_corrupt == 0)
+    assert(kv_len(db2) == 2)
+    match kv_get(db2, "k1") {
+        Some(v) => assert(v.as_str().eq("v1_updated")),
+        None => assert(false),
+    }
+    match kv_get(db2, "k2") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match kv_get(db2, "k3") {
+        Some(v) => assert(v.as_str().eq("v3")),
+        None => assert(false),
+    }
+
+    match fs_remove_file(wal_path.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}
+
+@test
+fn test_kv_corrupted_tail_resilience() {
+    let wal_path = kv_test_temp_path("corrupt")
+    if fs_exists(wal_path.as_str()) {
+        let _ = fs_remove_file(wal_path.as_str())
+    }
+
+    let mut db1 = kv_open(wal_path.as_str())
+    match kv_put(inout db1, "session:1", "valid-1") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_put(inout db1, "session:2", "valid-2") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    // Append a corrupted/truncated tail line
+    match fs_read_text(wal_path.as_str()) {
+        Ok(raw) => {
+            let mut sb = StringBuilder.new()
+            sb.push_str(raw.as_str())
+            sb.push_str("P\t73657373\t626164\t00000000")
+            let broken = sb.finish()
+            match fs_write_text(wal_path.as_str(), broken.as_str()) {
+                Ok(_) => {},
+                Err(_) => assert(false),
+            }
+        },
+        Err(_) => assert(false),
+    }
+
+    let mut db2 = kv_open(wal_path.as_str())
+    assert(db2.recovered_corrupt == 1)
+    assert(kv_len(db2) == 2)
+    match kv_get(db2, "session:1") {
+        Some(v) => assert(v.as_str().eq("valid-1")),
+        None => assert(false),
+    }
+    match kv_get(db2, "session:2") {
+        Some(v) => assert(v.as_str().eq("valid-2")),
+        None => assert(false),
+    }
+
+    // Subsequent put still appends cleanly after truncated tail
+    match kv_put(inout db2, "session:3", "valid-3") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    let db3 = kv_open(wal_path.as_str())
+    assert(db3.recovered_corrupt == 1)
+    assert(kv_len(db3) == 3)
+    match kv_get(db3, "session:3") {
+        Some(v) => assert(v.as_str().eq("valid-3")),
+        None => assert(false),
+    }
+
+    match fs_remove_file(wal_path.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}
+
+@test
+fn test_kv_compact_reduces_wal_and_preserves_live_keys() {
+    let wal_path = kv_test_temp_path("compact")
+    if fs_exists(wal_path.as_str()) {
+        let _ = fs_remove_file(wal_path.as_str())
+    }
+
+    let mut db = kv_open(wal_path.as_str())
+    let mut i: i64 = 0
+    while i < 10 {
+        match kv_put(inout db, "hot", i.to_string().as_str()) {
+            Ok(_) => {},
+            Err(_) => assert(false),
+        }
+        i = i + 1
+    }
+    match kv_put(inout db, "ephemeral", "to-delete") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_delete(inout db, "ephemeral") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_put(inout db, "keep", "stay") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let mut before_size: usize = 0
+    match fs_read_text(wal_path.as_str()) {
+        Ok(raw) => { before_size = raw.len() },
+        Err(_) => assert(false),
+    }
+    assert(before_size > 0)
+
+    match kv_compact(inout db) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let mut after_size: usize = 0
+    match fs_read_text(wal_path.as_str()) {
+        Ok(raw) => { after_size = raw.len() },
+        Err(_) => assert(false),
+    }
+    assert(after_size > 0)
+    assert(after_size < before_size)
+
+    // Reopen compacted WAL
+    let db2 = kv_open(wal_path.as_str())
+    assert(db2.recovered_corrupt == 0)
+    assert(kv_len(db2) == 2)
+    match kv_get(db2, "hot") {
+        Some(v) => assert(v.as_str().eq("9")),
+        None => assert(false),
+    }
+    match kv_get(db2, "keep") {
+        Some(v) => assert(v.as_str().eq("stay")),
+        None => assert(false),
+    }
+    match kv_get(db2, "ephemeral") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    match fs_remove_file(wal_path.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}
