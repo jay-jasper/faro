@@ -1,0 +1,42 @@
+@total
+pub fn sum_down(n: i64) -> i64
+contract {
+    require n >= 0
+    decreases n
+    ensure result >= 0
+} {
+    if n <= 0 {
+        return 0
+    }
+    return n + sum_down(n - 1)
+}
+
+@total
+pub fn safe_div(a: i64, b: i64) -> i64
+contract {
+    require b > 0
+} {
+    return a / b
+}
+
+@total
+pub fn table_get(tbl: [i64; 4], idx: i64) -> i64
+contract {
+    require idx >= 0
+    require idx < 4
+} {
+    return tbl[idx]
+}
+
+pub fn main() uses [Alloc, Io] {
+    let tbl: [i64; 4] = [10, 20, 30, 40]
+    let s = sum_down(5)
+    let q = safe_div(84, 2)
+    let v = table_get(tbl, 2)
+    Io.print(s.to_string().as_str())
+    Io.print(" ")
+    Io.print(q.to_string().as_str())
+    Io.print(" ")
+    Io.print(v.to_string().as_str())
+    Io.print("\n")
+}

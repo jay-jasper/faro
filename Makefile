@@ -33,9 +33,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-wasm test-arm64 test-pkg install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-pkg install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-wasm test-arm64 test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -102,7 +102,7 @@ test-lsp: build/faroc
 	python3 -c 'import json, subprocess; frame=lambda o: (lambda b: f"Content-Length: {len(b)}\r\n\r\n".encode("ascii")+b)(json.dumps(o).encode("utf-8")); doc="struct Point { x: i64 }\nenum Mode { Fast, Safe }\ntrait Measurable { fn size(self) -> i64 }\npub fn add(a: i64, b: i64) -> i64 uses [Alloc] contract { require a >= 0 } {\nreturn a + b\n}\nfn caller() -> i64 uses [Alloc] {\n    return add(1, 2)\n}\n"; comp_doc="fn f() {\n    Fs.\n}\n"; cap_doc="fn pure_bad() {\n    Io.print(\"hi\")\n}\nfn fs_bad() uses [Alloc] {\n    let _ = Fs.exists(\"Makefile\")\n}\n"; cap_doc2="fn fs_bad() uses [Alloc] {\n    let _ = Fs.exists(\"Makefile\")\n}\n"; msgs=b"".join([frame({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),frame({"jsonrpc":"2.0","method":"initialized","params":{}}),frame({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ok.faro","languageId":"faro","version":1,"text":doc}}}),frame({"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ok.faro"},"position":{"line":7,"character":12}}}),frame({"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ok.faro"},"position":{"line":7,"character":12}}}),frame({"jsonrpc":"2.0","id":4,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///ok.faro"}}}),frame({"jsonrpc":"2.0","id":8,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///ok.faro"},"range":{"start":{"line":0,"character":0},"end":{"line":9,"character":0}}}}),frame({"jsonrpc":"2.0","id":9,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///ok.faro"}}}),frame({"jsonrpc":"2.0","id":10,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///ok.faro"},"position":{"line":7,"character":12},"context":{"includeDeclaration":True}}}),frame({"jsonrpc":"2.0","id":11,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///ok.faro"},"position":{"line":7,"character":12},"newName":"sum2"}}),frame({"jsonrpc":"2.0","id":12,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///ok.faro"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}},"context":{"diagnostics":[]}}}),frame({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///comp.faro","languageId":"faro","version":1,"text":comp_doc}}}),frame({"jsonrpc":"2.0","id":7,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///comp.faro"},"position":{"line":1,"character":7}}}),frame({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///cap1.faro","languageId":"faro","version":1,"text":cap_doc}}}),frame({"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///cap1.faro"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}},"context":{"diagnostics":[]}}}),frame({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///cap2.faro","languageId":"faro","version":1,"text":cap_doc2}}}),frame({"jsonrpc":"2.0","id":14,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///cap2.faro"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}},"context":{"diagnostics":[]}}}),frame({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///ok.faro","version":2},"contentChanges":[{"text":"fn dup() {}\nfn dup() {}\n"}]}}),frame({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///ok.faro"}}}),frame({"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ok.faro"},"position":{"line":0,"character":4}}}),frame({"jsonrpc":"2.0","id":6,"method":"shutdown","params":None}),frame({"jsonrpc":"2.0","method":"exit","params":None})]); p=subprocess.run(["./build/faroc","lsp"],input=msgs,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out=p.stdout.decode("utf-8"); assert p.returncode==0, f"lsp exit {p.returncode}: {p.stderr.decode()}"; assert "faroc-lsp" in out and "\"1.0.0\"" in out, out; assert all(k in out for k in ("hoverProvider","definitionProvider","documentFormattingProvider","completionProvider","inlayHintProvider","documentSymbolProvider","referencesProvider","renameProvider","codeActionProvider")), out; assert "\"diagnostics\":[]" in out, out; assert "pub fn add(a: i64, b: i64) -> i64" in out, out; assert "\"line\":3,\"character\":7" in out, out; assert "    return a + b" in out, out; assert "contract" in out, out; assert "\"name\":\"Point\",\"kind\":23" in out and "\"name\":\"Mode\",\"kind\":10" in out and "\"name\":\"Measurable\",\"kind\":11" in out and "\"name\":\"add\",\"kind\":12" in out, out; assert out.count("\"uri\":\"file:///ok.faro\",\"range\"")>=2, out; assert "\"newText\":\"sum2\"" in out, out; assert "Format Document" in out, out; assert "Add '\''Io'\'' to uses [...]" in out and " uses [Io]" in out, out; assert "Add '\''Fs'\'' to uses [...]" in out and "\", Fs\"" in out, out; assert "read_to_string" in out, out; assert "E_DUPLICATE_DEF" in out and "\"line\":1" in out, out; assert "\"id\":5,\"result\":null" in out, out; print("faroc lsp smoke test ok")'
 
 test-mcp: build/faroc
-	python3 -c 'import json, subprocess; msgs="\n".join([json.dumps(o) for o in [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"tools/list"},{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"faro_check","arguments":{"code":"pub fn ok(x: i64) -> i64 { return x + 1 }"}}},{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"faro_check","arguments":{"code":"fn dup() {}\nfn dup() {}\n"}}},{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"faro_audit","arguments":{"code":"struct Item { id: i64 }\npub fn save(it: Item) -> i64 uses [Alloc, Fs] contract { require it.id >= 0 ensure result >= 0 } { return it.id }\n"}}},{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"faro_doc","arguments":{"code":"pub fn greet(n: i64) -> i64 { return n }"}}},{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"faro_std_list","arguments":{}}}]]).encode("utf-8")+b"\n"; p=subprocess.run(["./build/faroc","mcp"],input=msgs,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out=p.stdout.decode("utf-8"); assert p.returncode==0, f"mcp exit {p.returncode}: {p.stderr.decode()}"; lines=[json.loads(l) for l in out.strip().splitlines()]; assert len(lines)==8, len(lines); assert "faroc-mcp" in out, out; assert "faro_verify" in out, out; assert "E_DUPLICATE_DEF" in out, out; assert "contracted_fns" in out and "Fs" in out, out; assert "pub fn greet" in out, out; assert "std/kv" in out, out; frame=lambda o: (lambda b: f"Content-Length: {len(b)}\r\n\r\n".encode("ascii")+b)(json.dumps(o).encode("utf-8")); cl_in=frame({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+frame({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"faro_std_list","arguments":{}}}); p2=subprocess.run(["./build/faroc","mcp"],input=cl_in,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out2=p2.stdout.decode("utf-8"); assert p2.returncode==0, f"mcp cl exit {p2.returncode}: {p2.stderr.decode()}"; assert out2.startswith("Content-Length: ") and "faroc-mcp" in out2 and "std/kv" in out2, out2; print("faroc mcp smoke test ok")'
+	python3 -c 'import json, subprocess; msgs="\n".join([json.dumps(o) for o in [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"tools/list"},{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"faro_check","arguments":{"code":"pub fn ok(x: i64) -> i64 { return x + 1 }"}}},{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"faro_check","arguments":{"code":"fn dup() {}\nfn dup() {}\n"}}},{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"faro_audit","arguments":{"code":"struct Item { id: i64 }\npub fn save(it: Item) -> i64 uses [Alloc, Fs] contract { require it.id >= 0 ensure result >= 0 } { return it.id }\n"}}},{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"faro_doc","arguments":{"code":"pub fn greet(n: i64) -> i64 { return n }"}}},{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"faro_std_list","arguments":{}}},{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"faro_audit_diff","arguments":{"baseline_code":"@total\npub fn f(n: i64) -> i64 contract { require n >= 0 ensure result >= 0 } { return n }\n","code":"pub fn f(n: i64) -> i64 uses [Io] { return n }\n"}}}]]).encode("utf-8")+b"\n"; p=subprocess.run(["./build/faroc","mcp"],input=msgs,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out=p.stdout.decode("utf-8"); assert p.returncode==0, f"mcp exit {p.returncode}: {p.stderr.decode()}"; lines=[json.loads(l) for l in out.strip().splitlines()]; assert len(lines)==9, len(lines); assert "faroc-mcp" in out, out; assert "faro_verify" in out and "faro_audit_diff" in out, out; assert "E_DUPLICATE_DEF" in out, out; assert "contracted_fns" in out and "Fs" in out, out; assert "pub fn greet" in out, out; assert "std/kv" in out, out; assert "TOTAL_REMOVED" in out and "ENSURE_WEAKENED" in out and "CAPABILITY_EXPANDED" in out, out; frame=lambda o: (lambda b: f"Content-Length: {len(b)}\r\n\r\n".encode("ascii")+b)(json.dumps(o).encode("utf-8")); cl_in=frame({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+frame({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"faro_std_list","arguments":{}}}); p2=subprocess.run(["./build/faroc","mcp"],input=cl_in,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out2=p2.stdout.decode("utf-8"); assert p2.returncode==0, f"mcp cl exit {p2.returncode}: {p2.stderr.decode()}"; assert out2.startswith("Content-Length: ") and "faroc-mcp" in out2 and "std/kv" in out2, out2; print("faroc mcp smoke test ok")'
 
 test-examples: build/faroc
 	@mkdir -p build
@@ -134,6 +134,51 @@ test-verify-doc: build/faroc
 	grep -q "bench bench_clamp_and_gcd ... " build/bench_core.out
 	./build/faroc test --rt runtime --filter math --json -o build/test_core_math_json std/core | tee build/test_math.json
 	grep -q '"ok":true,"passed":2,"failed":0' build/test_math.json
+
+test-rattle-verify: build/faroc
+	@mkdir -p build
+	@if command -v z3 >/dev/null 2>&1 || [ -x /opt/homebrew/bin/z3 ]; then \
+		rm -rf .faro-cache/verify; \
+		./build/faroc verify --no-cache examples/verified_ai/verified_math.faro | tee build/verify_rattle_1.out; \
+		grep -q "verify sum_down ... PROVED (Z3, @total)" build/verify_rattle_1.out; \
+		grep -q "verify safe_div ... PROVED (Z3, @total)" build/verify_rattle_1.out; \
+		grep -q "verify table_get ... PROVED (Z3, @total)" build/verify_rattle_1.out; \
+		./build/faroc verify examples/verified_ai/verified_math.faro | tee build/verify_rattle_2.out; \
+		grep -q "verify sum_down ... PROVED (Z3, @total, cached)" build/verify_rattle_2.out; \
+		grep -q "verify safe_div ... PROVED (Z3, @total, cached)" build/verify_rattle_2.out; \
+		grep -q "verify table_get ... PROVED (Z3, @total, cached)" build/verify_rattle_2.out; \
+		./build/faroc emit-c --verify-elide -o build/verified_elided.c examples/verified_ai/verified_math.faro; \
+		grep -q "bounds elided: Z3 PROVED" build/verified_elided.c; \
+		./build/faroc emit-c --freestanding --verify-elide -o build/verified_elided_fs.c examples/verified_ai/verified_math.faro; \
+		grep -q "bounds elided: Z3 PROVED" build/verified_elided_fs.c; \
+		./build/faroc verify --no-cache --translation-check examples/verified_ai/verified_math.faro | tee build/verify_tcheck.out; \
+		grep -q "translation-check sum_down ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
+		grep -q "translation-check safe_div ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
+		grep -q "translation-check table_get ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
+		./build/faroc build --verify-elide --check-leaks --rt runtime -o build/verified_math_bin examples/verified_ai/verified_math.faro; \
+		test "$$(./build/verified_math_bin)" = "15 42 30"; \
+		printf '@total\npub fn bad_div(a: i64, b: i64) -> i64 {\n    return a / b\n}\n' > build/bad_div.faro; \
+		if ./build/faroc verify --no-cache build/bad_div.faro >build/bad_div.out 2>&1; then \
+			echo "ERROR: expected bad_div verify to fail" >&2; \
+			exit 1; \
+		fi; \
+		printf '@total\npub fn bad_rec(n: i64) -> i64\ncontract {\n    require n >= 0\n    decreases n\n} {\n    if n <= 0 {\n        return 0\n    }\n    return bad_rec(n)\n}\n' > build/bad_rec.faro; \
+		if ./build/faroc verify --no-cache build/bad_rec.faro >build/bad_rec.out 2>&1; then \
+			echo "ERROR: expected bad_rec verify to fail" >&2; \
+			exit 1; \
+		fi; \
+	else \
+		echo "z3 not found; skipping live Z3 rattle-verify assertions"; \
+	fi
+	./build/faroc audit --baseline examples/verified_ai/verified_math.faro examples/verified_ai/verified_math.faro | grep -q "audit baseline diff: OK"
+	@printf 'pub fn sum_down(n: i64) -> i64 uses [Io] {\n    return n\n}\n' > build/weak_math.faro
+	@if ./build/faroc audit --baseline examples/verified_ai/verified_math.faro build/weak_math.faro >build/weak_audit.out 2>&1; then \
+		echo "ERROR: expected audit --baseline to fail on weakened variant" >&2; \
+		exit 1; \
+	fi
+	grep -q "TOTAL_REMOVED" build/weak_audit.out
+	grep -q "ENSURE_WEAKENED" build/weak_audit.out
+	grep -q "CAPABILITY_EXPANDED" build/weak_audit.out
 
 test-wasm: build/faroc
 	@mkdir -p build
@@ -263,4 +308,4 @@ dist: build/faroc
 	@rm -rf build/faro-$(DIST_VERSION)-dist
 
 clean:
-	rm -rf build
+	rm -rf build .faro-cache

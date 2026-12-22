@@ -8,3 +8,4 @@ __pycache__/
 /editors/zed-faro/extension.wasm
 results/
 .faro_cache/
+.faro-cache/

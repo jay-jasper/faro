@@ -271,6 +271,42 @@ fn mcp_tool_audit(id_str: str, code: str) -> String uses [Alloc] {
     return mcp_wrap_tool_text(id_str, payload.as_str(), false)
 }
 
+fn mcp_tool_audit_diff(id_str: str, baseline_code: str, code: str) -> String uses [Alloc] {
+    let old_prog = mcp_parse_code(baseline_code)
+    if old_prog.error_msg.len() > 0 {
+        let mut esb = StringBuilder.new()
+        esb.push_str("{\"ok\":false,\"error\":")
+        lsp_push_json_str(inout esb, old_prog.error_msg.as_str())
+        esb.push_str(",\"regressions\":[]}")
+        let epayload = esb.finish()
+        return mcp_wrap_tool_text(id_str, epayload.as_str(), false)
+    }
+    let new_prog = mcp_parse_code(code)
+    if new_prog.error_msg.len() > 0 {
+        let mut esb = StringBuilder.new()
+        esb.push_str("{\"ok\":false,\"error\":")
+        lsp_push_json_str(inout esb, new_prog.error_msg.as_str())
+        esb.push_str(",\"regressions\":[]}")
+        let epayload = esb.finish()
+        return mcp_wrap_tool_text(id_str, epayload.as_str(), false)
+    }
+    let mut regs: Vec<String> = Vec.new()
+    let mut report = "".to_string()
+    let diff_code = audit_compare_programs_list(old_prog, new_prog, inout regs, inout report)
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":")
+    if diff_code == 0 {
+        sb.push_str("true")
+    } else {
+        sb.push_str("false")
+    }
+    sb.push_str(",\"regressions\":")
+    mcp_push_str_array(inout sb, regs)
+    sb.push_str("}")
+    let payload = sb.finish()
+    return mcp_wrap_tool_text(id_str, payload.as_str(), false)
+}
+
 fn mcp_tool_verify(id_str: str, code: str) -> String uses [Alloc, Env, Fs, Process] {
     let prog = mcp_parse_code(code)
     if prog.error_msg.len() > 0 {
@@ -316,7 +352,7 @@ fn mcp_push_std_pkg(inout sb: StringBuilder, pkg: str, caps: str, desc: str, fir
 
 fn mcp_tool_std_list(id_str: str) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
-    sb.push_str("{\"count\":21,\"packages\":[")
+    sb.push_str("{\"count\":23,\"packages\":[")
     mcp_push_std_pkg(inout sb, "std/core", "uses [] (pure, freestanding-safe)", "Math, ASCII predicates/conversions, and binary search over slices", true)
     mcp_push_std_pkg(inout sb, "std/collections", "uses [Alloc] (queries uses [])", "DequeI64, OrderedMap, StringSet, sort_i64, sort_strings", false)
     mcp_push_std_pkg(inout sb, "std/text", "uses [Alloc] (predicates uses [])", "String helpers, hex/base64 codecs, JSON parser and serializer", false)
@@ -338,13 +374,15 @@ fn mcp_tool_std_list(id_str: str) -> String uses [Alloc] {
     mcp_push_std_pkg(inout sb, "std/kv", "uses [Alloc, Fs], uses [Alloc], uses []", "Embedded persistent/in-memory key-value store with WAL/snapshot", false)
     mcp_push_std_pkg(inout sb, "std/compress", "uses [Alloc], uses []", "Adler-32 checksum and LZ77 compression/decompression", false)
     mcp_push_std_pkg(inout sb, "std/db", "uses [Alloc, Fs], uses [Alloc]", "Embedded document database over std/kv with collections and queries", false)
+    mcp_push_std_pkg(inout sb, "std/tls", "uses [Alloc, Net], uses [Alloc]", "TLS transport wrapper and certificate/socket helpers", false)
+    mcp_push_std_pkg(inout sb, "std/ui", "uses [Alloc, Ui], uses [Alloc]", "Declarative native GUI widgets, layout, and reactive state", false)
     sb.push_str("]}")
     let payload = sb.finish()
     return mcp_wrap_tool_text(id_str, payload.as_str(), false)
 }
 
 fn mcp_tools_list_json() -> str {
-    return "{\"tools\":[{\"name\":\"faro_check\",\"description\":\"Check Faro source code for syntax and semantic errors with exact line and column diagnostics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to check\"}},\"required\":[\"code\"]}},{\"name\":\"faro_audit\",\"description\":\"Audit Faro source code, returning structs, enums, functions, contracts, and capabilities summary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to audit\"}},\"required\":[\"code\"]}},{\"name\":\"faro_verify\",\"description\":\"Run Tier 3 Z3 mathematical proof on contract require/ensure clauses in Faro source code.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code containing contracts to verify\"}},\"required\":[\"code\"]}},{\"name\":\"faro_doc\",\"description\":\"Generate Markdown API documentation for Faro source code or a file/package path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to document\"},\"path\":{\"type\":\"string\",\"description\":\"Path to a .faro file or package directory\"}},\"required\":[]}},{\"name\":\"faro_std_list\",\"description\":\"List all 21 std/* standard library packages and their required capabilities.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}]}"
+    return "{\"tools\":[{\"name\":\"faro_check\",\"description\":\"Check Faro source code for syntax and semantic errors with exact line and column diagnostics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to check\"}},\"required\":[\"code\"]}},{\"name\":\"faro_audit\",\"description\":\"Audit Faro source code, returning structs, enums, functions, contracts, and capabilities summary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to audit\"}},\"required\":[\"code\"]}},{\"name\":\"faro_audit_diff\",\"description\":\"Compare baseline and updated Faro source code to detect weakened contracts (@total, ensure, decreases, require) or expanded capabilities (uses [...]).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"baseline_code\":{\"type\":\"string\",\"description\":\"Baseline Faro source code\"},\"code\":{\"type\":\"string\",\"description\":\"Updated Faro source code\"}},\"required\":[\"baseline_code\",\"code\"]}},{\"name\":\"faro_verify\",\"description\":\"Run Tier 3 Z3 mathematical proof on contract require/ensure clauses in Faro source code.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code containing contracts to verify\"}},\"required\":[\"code\"]}},{\"name\":\"faro_doc\",\"description\":\"Generate Markdown API documentation for Faro source code or a file/package path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to document\"},\"path\":{\"type\":\"string\",\"description\":\"Path to a .faro file or package directory\"}},\"required\":[]}},{\"name\":\"faro_std_list\",\"description\":\"List all 23 std/* standard library packages and their required capabilities.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}]}"
 }
 
 pub fn mcp_handle_message(body: str) -> String uses [Alloc, Env, Fs, Process] {
@@ -369,12 +407,16 @@ pub fn mcp_handle_message(body: str) -> String uses [Alloc, Env, Fs, Process] {
     if ast_str_eq(method.as_str(), "tools/call") {
         let tname = lsp_extract_str(body, "name")
         let code = lsp_extract_str(body, "code")
+        let baseline_code = lsp_extract_str(body, "baseline_code")
         let path = lsp_extract_str(body, "path")
         if ast_str_eq(tname.as_str(), "faro_check") {
             return mcp_tool_check(id_str.as_str(), code.as_str())
         }
         if ast_str_eq(tname.as_str(), "faro_audit") {
             return mcp_tool_audit(id_str.as_str(), code.as_str())
+        }
+        if ast_str_eq(tname.as_str(), "faro_audit_diff") {
+            return mcp_tool_audit_diff(id_str.as_str(), baseline_code.as_str(), code.as_str())
         }
         if ast_str_eq(tname.as_str(), "faro_verify") {
             return mcp_tool_verify(id_str.as_str(), code.as_str())

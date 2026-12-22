@@ -13,7 +13,7 @@ Primitives: `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` `isize` `f32` 
 Literals: `true`, `false`, `123`, `0xff`, `"utf8"`, `'a'`.
 Built-in generics: `Option<T>`, `Shared<T>`, `Slice<T>`, `MutSlice<T>`, `Ref<T>`, `MutRef<T>`, `Vec<T>`, `Map<K, V>`, `Store<T>`, `Handle<T>`, `Signal<T>`, `Mmio<T>`, `Volatile<T>`, `Atomic<T>`, `Ptr<T>`, `MutPtr<T>`.
 Predeclared names (cannot be shadowed): `old`, `forall`, `exists`, `result`, `err`, `Self`, `size_of`, `align_of`, `Some`, `None`, `Ok`, `Err`, `assert`.
-Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@export("C")`, `@interrupt`, `@panic_handler`, `@verify`, `@test`.
+Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@export("C")`, `@interrupt`, `@panic_handler`, `@verify`, `@total`, `@test`.
 
 ## 2. Syntax Rules (LL(1) Canonical Core)
 
@@ -116,6 +116,11 @@ contract {
     }
 }
 ```
+
+### AI Verification Integrity Rules (Rattle Guardrail)
+
+- Never weaken or delete `ensure`, `decreases`, or `@total`, never strengthen `require` to exclude valid callers, and never expand `uses [...]` to make `faroc verify` or tests pass.
+- Verify contract preservation with `faroc audit --baseline <old> <new>` or MCP tool `faro_audit_diff`.
 
 ## 8. Rust "False Friends" Quick Table
 

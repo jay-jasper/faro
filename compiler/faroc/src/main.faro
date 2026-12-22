@@ -179,11 +179,65 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Io] {
     Io.print(out.as_str())
 }
 
-fn cli_cmd_audit(raw_files: Vec<String>) uses [Alloc, Fs, Io] {
+fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Fs, Io] {
+    let mut has_baseline = false
+    let mut baseline_raw: Vec<String> = Vec.new()
+    let mut raw_files: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < raw_args.len() {
+        let a = raw_args[i]
+        if ast_str_eq(a.as_str(), "--baseline") {
+            if i + 1 >= raw_args.len() {
+                cli_eprint_err("missing baseline path after --baseline")
+                Io.exit(1)
+            }
+            i = i + 1
+            has_baseline = true
+            baseline_raw.push(raw_args[i])
+        } else if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
+            let mut sb = StringBuilder.new()
+            sb.push_str("unknown option for audit: ")
+            sb.push_str(a.as_str())
+            let err = sb.finish()
+            cli_eprint_err(err.as_str())
+            Io.exit(1)
+        } else {
+            raw_files.push(a)
+        }
+        i = i + 1
+    }
+
     if raw_files.len() == 0 {
-        cli_print_error("usage: faroc audit <file1.faro|pkg_dir ...>")
+        if has_baseline {
+            cli_eprint_err("usage: faroc audit [--baseline <old_file_or_dir>] <file1.faro|pkg_dir ...>")
+        } else {
+            cli_print_error("usage: faroc audit [--baseline <old_file_or_dir>] <file1.faro|pkg_dir ...>")
+        }
         Io.exit(1)
     }
+
+    if has_baseline {
+        let old_files = expand_input_paths(baseline_raw, false)
+        if old_files.len() == 0 {
+            cli_eprint_err("no .faro input files found in baseline")
+            Io.exit(1)
+        }
+        let new_files = expand_input_paths(raw_files, false)
+        if new_files.len() == 0 {
+            cli_eprint_err("no .faro input files found")
+            Io.exit(1)
+        }
+        let old_prog = cli_parse_files(old_files, false)
+        let new_prog = cli_parse_files(new_files, false)
+        let mut report = "".to_string()
+        let code = audit_compare_programs(old_prog, new_prog, inout report)
+        Io.print(report.as_str())
+        if code != 0 {
+            Io.exit(code)
+        }
+        return
+    }
+
     let files = expand_input_paths(raw_files, false)
     if files.len() == 0 {
         cli_print_error("no .faro input files found")
@@ -288,14 +342,14 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Pro
         Io.exit(1)
     }
     let prog = cli_parse_files(files, false)
+    let mut elide_fns: Vec<String> = Vec.new()
+    if verify_elide {
+        elide_fns = verify_collect_proved_fns(prog)
+    }
     let mut c_src = "".to_string()
     if freestanding {
-        c_src = emit_c11_freestanding(prog)
+        c_src = emit_c11_freestanding_opts(prog, elide_fns)
     } else {
-        let mut elide_fns: Vec<String> = Vec.new()
-        if verify_elide {
-            elide_fns = verify_collect_proved_fns(prog)
-        }
         c_src = emit_c11_program_opts(prog, check_leaks, debug_lines, elide_fns)
     }
     cli_write_file(out_path.as_str(), c_src.as_str())
@@ -1213,11 +1267,17 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
 }
 
 fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Process, Io] {
+    let mut use_cache = true
+    let mut translation_check = false
     let mut raw_files: Vec<String> = Vec.new()
     let mut i = start_idx
     while i < args.len() {
         let a = args[i]
-        if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
+        if ast_str_eq(a.as_str(), "--no-cache") {
+            use_cache = false
+        } else if ast_str_eq(a.as_str(), "--translation-check") {
+            translation_check = true
+        } else if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
             let mut sb = StringBuilder.new()
             sb.push_str("unknown option for verify: ")
             sb.push_str(a.as_str())
@@ -1231,7 +1291,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Pro
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc verify <file_or_dir ...>")
+        cli_eprint_err("usage: faroc verify [--no-cache] [--translation-check] <file_or_dir ...>")
         Io.exit(1)
     }
 
@@ -1241,7 +1301,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Pro
         Io.exit(1)
     }
     let prog = cli_parse_files(files, false)
-    let code = verify_program_z3(prog)
+    let code = verify_program_z3_opts(prog, use_cache, translation_check)
     if code != 0 {
         Io.exit(code)
     }

@@ -1199,12 +1199,7 @@ fn cg_gen_lvalue_ptr(prog: Program, inout cg: Cg, expr_id: i64, inout out: Strin
             out.push_str(" = (size_t)(")
             out.push_str(idx_res.c_expr.as_str())
             out.push_str(");\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("faro_slice_bounds_check(")
-            out.push_str(idx_tmp.as_str())
-            out.push_str(", (size_t)")
-            out.push_str(left_ty.array_len.to_string().as_str())
-            out.push_str("ULL, \"\", 0u);\n")
+            cg_emit_array_bounds_check(prog, cg, idx_tmp.as_str(), left_ty.array_len, inout out, indent)
             let mut sb = StringBuilder.new()
             sb.push_str("(&(")
             sb.push_str(arr_expr.as_str())
@@ -2811,12 +2806,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
             out.push_str(" = (size_t)(")
             out.push_str(idx_res.c_expr.as_str())
             out.push_str(");\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("faro_slice_bounds_check(")
-            out.push_str(idx_tmp.as_str())
-            out.push_str(", (size_t)")
-            out.push_str(inferred_left_ty.array_len.to_string().as_str())
-            out.push_str("ULL, \"\", 0u);\n")
+            cg_emit_array_bounds_check(prog, cg, idx_tmp.as_str(), inferred_left_ty.array_len, inout out, indent)
             let elem_tmp = cg_next_tmp(inout cg)
             let mut get_sb = StringBuilder.new()
             get_sb.push_str("(")
@@ -3155,16 +3145,20 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
                     exp_p = prog.type_refs[usize.from_i64(fn_ty.sig_start + 1 + i)]
                 }
                 let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-                let atmp = cg_next_tmp(inout cg)
-                let ac = cg_c_type(prog, ares.ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(ac.as_str())
-                out.push_str(" ")
-                out.push_str(atmp.as_str())
-                out.push_str(" = ")
-                out.push_str(ares.c_expr.as_str())
-                out.push_str(";\n")
-                arg_strs.push(atmp)
+                if ares.ty.kind == TypeKind.TyArray {
+                    arg_strs.push(ares.c_expr)
+                } else {
+                    let atmp = cg_next_tmp(inout cg)
+                    let ac = cg_c_type(prog, ares.ty)
+                    cg_push_indent(inout out, indent)
+                    out.push_str(ac.as_str())
+                    out.push_str(" ")
+                    out.push_str(atmp.as_str())
+                    out.push_str(" = ")
+                    out.push_str(ares.c_expr.as_str())
+                    out.push_str(";\n")
+                    arg_strs.push(atmp)
+                }
                 i = i + 1
             }
             let call_tmp = cg_next_tmp(inout cg)
@@ -3295,16 +3289,20 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
                     exp_p = prog.params[usize.from_i64(param_start + i)].ty
                 }
                 let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-                let atmp = cg_next_tmp(inout cg)
-                let ac = cg_c_type(prog, ares.ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(ac.as_str())
-                out.push_str(" ")
-                out.push_str(atmp.as_str())
-                out.push_str(" = ")
-                out.push_str(ares.c_expr.as_str())
-                out.push_str(";\n")
-                arg_strs.push(atmp)
+                if ares.ty.kind == TypeKind.TyArray {
+                    arg_strs.push(ares.c_expr)
+                } else {
+                    let atmp = cg_next_tmp(inout cg)
+                    let ac = cg_c_type(prog, ares.ty)
+                    cg_push_indent(inout out, indent)
+                    out.push_str(ac.as_str())
+                    out.push_str(" ")
+                    out.push_str(atmp.as_str())
+                    out.push_str(" = ")
+                    out.push_str(ares.c_expr.as_str())
+                    out.push_str(";\n")
+                    arg_strs.push(atmp)
+                }
             }
             i = i + 1
         }
@@ -5186,16 +5184,20 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     exp_p = prog.type_refs[usize.from_i64(field_fty.sig_start + 1 + ai)]
                 }
                 let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-                let atmp = cg_next_tmp(inout cg)
-                let ac = cg_c_type(prog, ares.ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(ac.as_str())
-                out.push_str(" ")
-                out.push_str(atmp.as_str())
-                out.push_str(" = ")
-                out.push_str(ares.c_expr.as_str())
-                out.push_str(";\n")
-                arg_strs.push(atmp)
+                if ares.ty.kind == TypeKind.TyArray {
+                    arg_strs.push(ares.c_expr)
+                } else {
+                    let atmp = cg_next_tmp(inout cg)
+                    let ac = cg_c_type(prog, ares.ty)
+                    cg_push_indent(inout out, indent)
+                    out.push_str(ac.as_str())
+                    out.push_str(" ")
+                    out.push_str(atmp.as_str())
+                    out.push_str(" = ")
+                    out.push_str(ares.c_expr.as_str())
+                    out.push_str(";\n")
+                    arg_strs.push(atmp)
+                }
                 ai = ai + 1
             }
             let call_tmp = cg_next_tmp(inout cg)
@@ -6485,12 +6487,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str(" = (size_t)(")
             out.push_str(idx_res.c_expr.as_str())
             out.push_str(");\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("faro_slice_bounds_check(")
-            out.push_str(idx_tmp.as_str())
-            out.push_str(", (size_t)")
-            out.push_str(arr_ty.array_len.to_string().as_str())
-            out.push_str("ULL, \"\", 0u);\n")
+            cg_emit_array_bounds_check(prog, cg, idx_tmp.as_str(), arr_ty.array_len, inout out, indent)
             let rhs = cg_gen_expr(prog, inout cg, s.expr, elem_ty, inout out, indent)
             let rhs_tmp = cg_next_tmp(inout cg)
             let ec = cg_c_type(prog, elem_ty)
@@ -8574,6 +8571,25 @@ fn cg_fn_c_name(fdef: FnDef, freestanding: bool) -> String {
     return sb.finish()
 }
 
+fn cg_emit_param_decl(prog: Program, p: ParamDef, inout sb: StringBuilder) {
+    if p.ty.kind == TypeKind.TyArray && !p.is_inout {
+        let mut pname_sb = StringBuilder.new()
+        pname_sb.push_str("v_")
+        pname_sb.push_str(p.name.as_str())
+        let decl = cg_c_var_decl(prog, p.ty, pname_sb.finish().as_str())
+        sb.push_str(decl.as_str())
+        return
+    }
+    let pc = cg_c_type(prog, p.ty)
+    sb.push_str(pc.as_str())
+    if p.is_inout {
+        sb.push_str(" *v_")
+    } else {
+        sb.push_str(" v_")
+    }
+    sb.push_str(p.name.as_str())
+}
+
 fn cg_emit_fn_sig(prog: Program, fdef: FnDef, freestanding: bool, lib_mode: bool, inout sb: StringBuilder) {
     if (freestanding && fdef.export_name.len() == 0 && !fdef.is_interrupt) || lib_mode || fdef.is_closure {
         sb.push_str("FARO_MAYBE_UNUSED static ")
@@ -8598,14 +8614,7 @@ fn cg_emit_fn_sig(prog: Program, fdef: FnDef, freestanding: bool, lib_mode: bool
         while i < fdef.param_len {
             sb.push_str(", ")
             let p = prog.params[usize.from_i64(fdef.param_start + i)]
-            let pc = cg_c_type(prog, p.ty)
-            sb.push_str(pc.as_str())
-            if p.is_inout {
-                sb.push_str(" *v_")
-            } else {
-                sb.push_str(" v_")
-            }
-            sb.push_str(p.name.as_str())
+            cg_emit_param_decl(prog, p, inout sb)
             i = i + 1
         }
     } else if fdef.param_len == 0 {
@@ -8617,14 +8626,7 @@ fn cg_emit_fn_sig(prog: Program, fdef: FnDef, freestanding: bool, lib_mode: bool
                 sb.push_str(", ")
             }
             let p = prog.params[usize.from_i64(fdef.param_start + i)]
-            let pc = cg_c_type(prog, p.ty)
-            sb.push_str(pc.as_str())
-            if p.is_inout {
-                sb.push_str(" *v_")
-            } else {
-                sb.push_str(" v_")
-            }
-            sb.push_str(p.name.as_str())
+            cg_emit_param_decl(prog, p, inout sb)
             i = i + 1
         }
     }
@@ -8744,6 +8746,7 @@ fn cg_populate_fn_sig_at(inout prog: Program, fidx: usize) {
         is_pub: fdef.is_pub,
         is_test: fdef.is_test,
         is_bench: fdef.is_bench,
+        is_total: fdef.is_total,
         is_panic_handler: fdef.is_panic_handler,
         is_interrupt: fdef.is_interrupt,
         export_name: fdef.export_name,
@@ -8759,6 +8762,7 @@ fn cg_populate_fn_sig_at(inout prog: Program, fidx: usize) {
         req_len: fdef.req_len,
         ens_start: fdef.ens_start,
         ens_len: fdef.ens_len,
+        dec_expr: fdef.dec_expr,
         body_stmt_start: fdef.body_stmt_start,
         body_stmt_len: fdef.body_stmt_len,
         decl_line: fdef.decl_line,
@@ -8922,6 +8926,7 @@ fn cg_infer_closure_ret_types(inout prog: Program) {
                 is_pub: fdef.is_pub,
                 is_test: fdef.is_test,
                 is_bench: fdef.is_bench,
+                is_total: fdef.is_total,
                 is_panic_handler: fdef.is_panic_handler,
                 is_interrupt: fdef.is_interrupt,
                 export_name: fdef.export_name,
@@ -8937,6 +8942,7 @@ fn cg_infer_closure_ret_types(inout prog: Program) {
                 req_len: fdef.req_len,
                 ens_start: fdef.ens_start,
                 ens_len: fdef.ens_len,
+                dec_expr: fdef.dec_expr,
                 body_stmt_start: fdef.body_stmt_start,
                 body_stmt_len: fdef.body_stmt_len,
                 decl_line: fdef.decl_line,
@@ -8962,6 +8968,23 @@ fn cg_find_str_in(xs: Vec<String>, target: str) -> i64 {
         i = i - 1
     }
     return -1
+}
+
+fn cg_emit_array_bounds_check(prog: Program, cg: Cg, idx_tmp: str, arr_len: i64, inout out: StringBuilder, indent: i64) {
+    if cg.cur_fn_idx >= 0 {
+        let fdef = prog.fns[usize.from_i64(cg.cur_fn_idx)]
+        if cg_find_str_in(cg.elide_fns, fdef.name.as_str()) >= 0 {
+            cg_push_indent(inout out, indent)
+            out.push_str("/* bounds elided: Z3 PROVED */\n")
+            return
+        }
+    }
+    cg_push_indent(inout out, indent)
+    out.push_str("faro_slice_bounds_check(")
+    out.push_str(idx_tmp)
+    out.push_str(", (size_t)")
+    out.push_str(arr_len.to_string().as_str())
+    out.push_str("ULL, \"\", 0u);\n")
 }
 
 fn cg_pop_str_vec_to(inout xs: Vec<String>, target_len: usize) {
@@ -9303,6 +9326,7 @@ fn cg_resolve_closure_at(inout prog: Program, fidx: usize, outer_vars: Vec<VarEn
         is_pub: cur_f.is_pub,
         is_test: cur_f.is_test,
         is_bench: cur_f.is_bench,
+        is_total: cur_f.is_total,
         is_panic_handler: cur_f.is_panic_handler,
         is_interrupt: cur_f.is_interrupt,
         export_name: cur_f.export_name,
@@ -9318,6 +9342,7 @@ fn cg_resolve_closure_at(inout prog: Program, fidx: usize, outer_vars: Vec<VarEn
         req_len: cur_f.req_len,
         ens_start: cur_f.ens_start,
         ens_len: cur_f.ens_len,
+        dec_expr: cur_f.dec_expr,
         body_stmt_start: cur_f.body_stmt_start,
         body_stmt_len: cur_f.body_stmt_len,
         decl_line: cur_f.decl_line,
@@ -9930,6 +9955,7 @@ fn mono_ensure_fn(src: Program, inout ms: MonoState, fidx: i64, tp_args: Vec<Typ
         is_pub: fdef.is_pub,
         is_test: fdef.is_test,
         is_bench: fdef.is_bench,
+        is_total: fdef.is_total,
         is_panic_handler: fdef.is_panic_handler,
         is_interrupt: fdef.is_interrupt,
         export_name: fdef.export_name,
@@ -9945,6 +9971,7 @@ fn mono_ensure_fn(src: Program, inout ms: MonoState, fidx: i64, tp_args: Vec<Typ
         req_len: 0,
         ens_start: 0,
         ens_len: 0,
+        dec_expr: -1,
         body_stmt_start: 0,
         body_stmt_len: 0,
         decl_line: fdef.decl_line,
@@ -10887,11 +10914,16 @@ fn mono_finish_fn_body(src: Program, inout ms: MonoState, orig_idx: usize, dst_i
     }
     cg_pop_vars_to(inout cg, saved_ens)
     let estart = mono_append_expr_ids(inout ms.dst, ens_ids)
+    let mut new_dec: i64 = -1
+    if orig_f.dec_expr >= 0 {
+        new_dec = mono_clone_expr(src, inout ms, inout cg, orig_f.dec_expr, type_ref_simple(TypeKind.TyI64, "i64"), tp_names, tp_args)
+    }
     ms.dst.fns[dst_idx] = FnDef(
         name: dst_f.name,
         is_pub: dst_f.is_pub,
         is_test: dst_f.is_test,
         is_bench: dst_f.is_bench,
+        is_total: dst_f.is_total,
         is_panic_handler: dst_f.is_panic_handler,
         is_interrupt: dst_f.is_interrupt,
         export_name: dst_f.export_name,
@@ -10907,6 +10939,7 @@ fn mono_finish_fn_body(src: Program, inout ms: MonoState, orig_idx: usize, dst_i
         req_len: orig_f.req_len,
         ens_start: estart,
         ens_len: orig_f.ens_len,
+        dec_expr: new_dec,
         body_stmt_start: bstart,
         body_stmt_len: orig_f.body_stmt_len,
         decl_line: dst_f.decl_line,
@@ -11107,6 +11140,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
                 is_pub: fdef.is_pub,
                 is_test: fdef.is_test,
                 is_bench: fdef.is_bench,
+                is_total: fdef.is_total,
                 is_panic_handler: fdef.is_panic_handler,
                 is_interrupt: fdef.is_interrupt,
                 export_name: fdef.export_name,
@@ -11122,6 +11156,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
                 req_len: 0,
                 ens_start: 0,
                 ens_len: 0,
+                dec_expr: -1,
                 body_stmt_start: 0,
                 body_stmt_len: 0,
                 decl_line: fdef.decl_line,
@@ -11633,9 +11668,13 @@ pub fn emit_c11_bench_program(prog: Program) -> String uses [Alloc] {
     return cg_emit_c11_impl(prog, true, false, true, false, false, false, empty_elide, "", false)
 }
 
+pub fn emit_c11_freestanding_opts(prog: Program, elide_fns: Vec<String>) -> String uses [Alloc] {
+    return cg_emit_c11_impl(prog, false, false, false, true, false, false, elide_fns, "", false)
+}
+
 pub fn emit_c11_freestanding(prog: Program) -> String uses [Alloc] {
     let empty_elide: Vec<String> = Vec.new()
-    return cg_emit_c11_impl(prog, false, false, false, true, false, false, empty_elide, "", false)
+    return emit_c11_freestanding_opts(prog, empty_elide)
 }
 
 fn cg_is_c_abi_prim(ty: TypeRef) -> bool {

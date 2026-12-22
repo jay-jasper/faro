@@ -3,8 +3,34 @@ struct SmtRes {
     smt: String,
 }
 
+fn vfy_is_int_type(ty: TypeRef) -> bool {
+    return ty.kind == TypeKind.TyI64 ||
+        ty.kind == TypeKind.TyI32 ||
+        ty.kind == TypeKind.TyU64 ||
+        ty.kind == TypeKind.TyU32 ||
+        ty.kind == TypeKind.TyU8 ||
+        ty.kind == TypeKind.TyUsize
+}
+
+fn vfy_is_unsigned_type(ty: TypeRef) -> bool {
+    return ty.kind == TypeKind.TyU64 ||
+        ty.kind == TypeKind.TyU32 ||
+        ty.kind == TypeKind.TyU8 ||
+        ty.kind == TypeKind.TyUsize
+}
+
 fn vfy_is_smt_type(ty: TypeRef) -> bool {
-    return ty.kind == TypeKind.TyI64 || ty.kind == TypeKind.TyBool
+    return vfy_is_int_type(ty) || ty.kind == TypeKind.TyBool
+}
+
+fn vfy_is_param_supported(ty: TypeRef) -> bool {
+    if vfy_is_smt_type(ty) {
+        return true
+    }
+    if ty.kind == TypeKind.TyArray && ty.array_len > 0 {
+        return true
+    }
+    return false
 }
 
 fn vfy_smt_sort(ty: TypeRef) -> str {
@@ -54,6 +80,17 @@ fn vfy_env_lookup(env_names: Vec<String>, env_vals: Vec<String>, name: str) -> S
     return "".to_string()
 }
 
+fn vfy_has_str(xs: Vec<String>, target: str) -> bool {
+    let mut i: usize = 0
+    while i < xs.len() {
+        if ast_str_eq(xs[i].as_str(), target) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 fn vfy_is_const_int(prog: Program, expr_id: i64) -> bool {
     if expr_id < 0 {
         return false
@@ -68,6 +105,29 @@ fn vfy_is_const_int(prog: Program, expr_id: i64) -> bool {
     if e.kind == ExprKind.ExprBinary {
         if ast_str_eq(e.op.as_str(), "+") || ast_str_eq(e.op.as_str(), "-") || ast_str_eq(e.op.as_str(), "*") {
             return vfy_is_const_int(prog, e.left) && vfy_is_const_int(prog, e.right)
+        }
+    }
+    return false
+}
+
+fn vfy_is_linear_expr(prog: Program, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return false
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInt || e.kind == ExprKind.ExprIdent {
+        return true
+    }
+    if e.kind == ExprKind.ExprUnary && ast_str_eq(e.op.as_str(), "-") {
+        return vfy_is_linear_expr(prog, e.left)
+    }
+    if e.kind == ExprKind.ExprBinary {
+        if ast_str_eq(e.op.as_str(), "+") || ast_str_eq(e.op.as_str(), "-") {
+            return vfy_is_linear_expr(prog, e.left) && vfy_is_linear_expr(prog, e.right)
+        }
+        if ast_str_eq(e.op.as_str(), "*") {
+            return (vfy_is_const_int(prog, e.left) && vfy_is_linear_expr(prog, e.right)) ||
+                (vfy_is_linear_expr(prog, e.left) && vfy_is_const_int(prog, e.right))
         }
     }
     return false
@@ -95,17 +155,248 @@ fn vfy_wrap_binary(op: str, left: str, right: str) -> String uses [Alloc] {
     return sb.finish()
 }
 
-fn vfy_expr_to_smt(
+fn vfy_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+pub fn vfy_fnv1a_hex(s: str) -> String uses [Alloc] {
+    let mut h: u64 = 0xcbf29ce484222325
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        h = (h ^ u64.from_u8(s.byte_at(i))) * 0x100000001b3
+        i = i + 1
+    }
+    let mut sb = StringBuilder.new()
+    let mut k: i64 = 15
+    while k >= 0 {
+        let shift = u64.from_i64(k * 4)
+        let nib = u8.from_u64((h >> shift) & 0xF)
+        sb.push_byte(vfy_hex_nibble(nib))
+        k = k - 1
+    }
+    return sb.finish()
+}
+
+struct VfyCtx {
     prog: Program,
-    expr_id: i64,
+    cur_fn_idx: usize,
     env_names: Vec<String>,
     env_vals: Vec<String>,
+    param_names: Vec<String>,
+    param_vals: Vec<String>,
+    arr_names: Vec<String>,
+    arr_lens: Vec<i64>,
+    arr_elem_sorts: Vec<String>,
+    arr_declared: Vec<String>,
+    fn_decls: Vec<String>,
+    fn_declared: Vec<String>,
+    called_fns: Vec<String>,
+    pc_stack: Vec<String>,
+    obs: Vec<String>,
+    ob_is_term: Vec<bool>,
+    extra_decls: Vec<String>,
+    extra_assumes: Vec<String>,
+    next_id: i64,
+    has_loop: bool,
+    has_rec_call: bool,
+    rec_dec_failed: bool,
+    unsupported: bool,
+}
+
+fn vfy_build_pc_conj(pc_stack: Vec<String>) -> String uses [Alloc] {
+    if pc_stack.len() == 0 {
+        return "true".to_string()
+    }
+    if pc_stack.len() == 1 {
+        return pc_stack[0]
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("(and")
+    let mut i: usize = 0
+    while i < pc_stack.len() {
+        sb.push_str(" ")
+        sb.push_str(pc_stack[i].as_str())
+        i = i + 1
+    }
+    sb.push_str(")")
+    return sb.finish()
+}
+
+fn vfy_push_ob(inout ctx: VfyCtx, bad_cond: str, is_term: bool) uses [Alloc] {
+    if ctx.pc_stack.len() == 0 {
+        ctx.obs.push(bad_cond.to_string())
+    } else {
+        let mut sb = StringBuilder.new()
+        sb.push_str("(and")
+        let mut i: usize = 0
+        while i < ctx.pc_stack.len() {
+            sb.push_str(" ")
+            sb.push_str(ctx.pc_stack[i].as_str())
+            i = i + 1
+        }
+        sb.push_str(" ")
+        sb.push_str(bad_cond)
+        sb.push_str(")")
+        ctx.obs.push(sb.finish())
+    }
+    ctx.ob_is_term.push(is_term)
+}
+
+fn vfy_push_assume(inout ctx: VfyCtx, pred: str) uses [Alloc] {
+    if ctx.pc_stack.len() == 0 {
+        ctx.extra_assumes.push(pred.to_string())
+        return
+    }
+    let pc = vfy_build_pc_conj(ctx.pc_stack)
+    let mut sb = StringBuilder.new()
+    sb.push_str("(=> ")
+    sb.push_str(pc.as_str())
+    sb.push_str(" ")
+    sb.push_str(pred)
+    sb.push_str(")")
+    ctx.extra_assumes.push(sb.finish())
+}
+
+fn vfy_find_fn_idx(prog: Program, name: str) -> i64 {
+    let mut i: usize = 0
+    while i < prog.fns.len() {
+        if !prog.fns[i].is_closure && ast_str_eq(prog.fns[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn vfy_array_elem_sort(prog: Program, arr_ty: TypeRef) -> String uses [Alloc] {
+    if arr_ty.sig_len >= 1 {
+        let inner = prog.type_refs[usize.from_i64(arr_ty.sig_start)]
+        if inner.kind == TypeKind.TyBool {
+            return "Bool".to_string()
+        }
+    } else if arr_ty.elem_kind == TypeKind.TyBool {
+        return "Bool".to_string()
+    }
+    return "Int".to_string()
+}
+
+fn vfy_find_arr_info(ctx: VfyCtx, expr_id: i64, inout out_name: String, inout out_sort: String) -> i64 uses [Alloc] {
+    if expr_id < 0 {
+        return -1
+    }
+    let e = ctx.prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprIdent {
+        let mut i = ctx.arr_names.len()
+        while i > 0 {
+            i = i - 1
+            if ast_str_eq(ctx.arr_names[i].as_str(), e.name.as_str()) {
+                out_name = e.name
+                out_sort = ctx.arr_elem_sorts[i]
+                return ctx.arr_lens[i]
+            }
+        }
+        let mut si: usize = 0
+        while si < ctx.prog.statics.len() {
+            let st = ctx.prog.statics[si]
+            if ast_str_eq(st.name.as_str(), e.name.as_str()) && st.ty.kind == TypeKind.TyArray && st.ty.array_len > 0 {
+                out_name = st.name
+                out_sort = vfy_array_elem_sort(ctx.prog, st.ty)
+                return st.ty.array_len
+            }
+            si = si + 1
+        }
+        return -1
+    }
+    if e.kind == ExprKind.ExprArray {
+        out_name = "_lit_arr".to_string()
+        out_sort = "Int".to_string()
+        if e.int_val > 0 {
+            return e.int_val
+        }
+        return e.arg_len
+    }
+    return -1
+}
+
+fn vfy_ensure_arr_decl(inout ctx: VfyCtx, arr_name: str, elem_sort: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("_arr_")
+    sb.push_str(arr_name)
+    let fn_sym = sb.finish()
+    if !vfy_has_str(ctx.arr_declared, fn_sym.as_str()) {
+        ctx.arr_declared.push(fn_sym.as_str().to_string())
+        let mut dsb = StringBuilder.new()
+        dsb.push_str("(declare-fun ")
+        dsb.push_str(fn_sym.as_str())
+        dsb.push_str(" (Int) ")
+        dsb.push_str(elem_sort)
+        dsb.push_str(")")
+        ctx.fn_decls.push(dsb.finish())
+    }
+    return fn_sym
+}
+
+fn vfy_ensure_fn_decl(inout ctx: VfyCtx, cfn: FnDef) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("_fn_")
+    sb.push_str(cfn.name.as_str())
+    let fn_sym = sb.finish()
+    if !vfy_has_str(ctx.fn_declared, fn_sym.as_str()) {
+        ctx.fn_declared.push(fn_sym.as_str().to_string())
+        let mut dsb = StringBuilder.new()
+        dsb.push_str("(declare-fun ")
+        dsb.push_str(fn_sym.as_str())
+        dsb.push_str(" (")
+        let mut pi: i64 = 0
+        while pi < cfn.param_len {
+            if pi > 0 {
+                dsb.push_str(" ")
+            }
+            let p = ctx.prog.params[usize.from_i64(cfn.param_start + pi)]
+            dsb.push_str(vfy_smt_sort(p.ty))
+            pi = pi + 1
+        }
+        dsb.push_str(") ")
+        dsb.push_str(vfy_smt_sort(cfn.ret_ty))
+        dsb.push_str(")")
+        ctx.fn_decls.push(dsb.finish())
+    }
+    return fn_sym
+}
+
+fn vfy_expr_with_env(
+    inout ctx: VfyCtx,
+    expr_id: i64,
+    tmp_names: Vec<String>,
+    tmp_vals: Vec<String>,
     allow_result: bool,
+    result_sym: str,
+) -> SmtRes uses [Alloc] {
+    let saved_names = ctx.env_names
+    let saved_vals = ctx.env_vals
+    ctx.env_names = tmp_names
+    ctx.env_vals = tmp_vals
+    let res = vfy_expr_to_smt_inner(inout ctx, expr_id, allow_result, result_sym, false)
+    ctx.env_names = saved_names
+    ctx.env_vals = saved_vals
+    return res
+}
+
+fn vfy_expr_to_smt_inner(
+    inout ctx: VfyCtx,
+    expr_id: i64,
+    allow_result: bool,
+    result_sym: str,
+    collect_obs: bool,
 ) -> SmtRes uses [Alloc] {
     if expr_id < 0 {
         return SmtRes(ok: false, smt: "".to_string())
     }
-    let e = prog.exprs[usize.from_i64(expr_id)]
+    let e = ctx.prog.exprs[usize.from_i64(expr_id)]
     if e.kind == ExprKind.ExprInt {
         if e.int_val >= 0 {
             return SmtRes(ok: true, smt: e.int_val.to_string())
@@ -120,16 +411,16 @@ fn vfy_expr_to_smt(
     }
     if e.kind == ExprKind.ExprIdent {
         if allow_result && ast_str_eq(e.name.as_str(), "result") {
-            return SmtRes(ok: true, smt: "result".to_string())
+            return SmtRes(ok: true, smt: result_sym.to_string())
         }
-        let mapped = vfy_env_lookup(env_names, env_vals, e.name.as_str())
+        let mapped = vfy_env_lookup(ctx.env_names, ctx.env_vals, e.name.as_str())
         if mapped.len() > 0 {
             return SmtRes(ok: true, smt: mapped)
         }
         return SmtRes(ok: false, smt: "".to_string())
     }
     if e.kind == ExprKind.ExprUnary {
-        let sub = vfy_expr_to_smt(prog, e.left, env_names, env_vals, allow_result)
+        let sub = vfy_expr_to_smt_inner(inout ctx, e.left, allow_result, result_sym, collect_obs)
         if !sub.ok {
             return sub
         }
@@ -142,20 +433,44 @@ fn vfy_expr_to_smt(
         return SmtRes(ok: false, smt: "".to_string())
     }
     if e.kind == ExprKind.ExprBinary {
-        let l = vfy_expr_to_smt(prog, e.left, env_names, env_vals, allow_result)
+        let op = e.op.as_str()
+        let l = vfy_expr_to_smt_inner(inout ctx, e.left, allow_result, result_sym, collect_obs)
         if !l.ok {
             return l
         }
-        let r = vfy_expr_to_smt(prog, e.right, env_names, env_vals, allow_result)
+        let mut pushed_pc = false
+        if collect_obs && ast_str_eq(op, "&&") {
+            ctx.pc_stack.push(l.smt)
+            pushed_pc = true
+        } else if collect_obs && ast_str_eq(op, "||") {
+            ctx.pc_stack.push(vfy_wrap_unary("not", l.smt.as_str()))
+            pushed_pc = true
+        }
+        let r = vfy_expr_to_smt_inner(inout ctx, e.right, allow_result, result_sym, collect_obs)
+        if pushed_pc {
+            let _ = ctx.pc_stack.pop()
+        }
         if !r.ok {
             return r
         }
-        let op = e.op.as_str()
         if ast_str_eq(op, "*") {
-            if !vfy_is_const_int(prog, e.left) && !vfy_is_const_int(prog, e.right) {
+            if !vfy_is_const_int(ctx.prog, e.left) && !vfy_is_const_int(ctx.prog, e.right) {
                 return SmtRes(ok: false, smt: "".to_string())
             }
             return SmtRes(ok: true, smt: vfy_wrap_binary("*", l.smt.as_str(), r.smt.as_str()))
+        }
+        if ast_str_eq(op, "/") || ast_str_eq(op, "%") {
+            if !vfy_is_linear_expr(ctx.prog, e.right) {
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            if collect_obs {
+                let zero_eq = vfy_wrap_binary("=", r.smt.as_str(), "0")
+                vfy_push_ob(inout ctx, zero_eq.as_str(), false)
+            }
+            if ast_str_eq(op, "/") {
+                return SmtRes(ok: true, smt: vfy_wrap_binary("div", l.smt.as_str(), r.smt.as_str()))
+            }
+            return SmtRes(ok: true, smt: vfy_wrap_binary("mod", l.smt.as_str(), r.smt.as_str()))
         }
         if ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "<") || ast_str_eq(op, "<=") || ast_str_eq(op, ">") || ast_str_eq(op, ">=") {
             return SmtRes(ok: true, smt: vfy_wrap_binary(op, l.smt.as_str(), r.smt.as_str()))
@@ -175,18 +490,164 @@ fn vfy_expr_to_smt(
         }
         return SmtRes(ok: false, smt: "".to_string())
     }
+    if e.kind == ExprKind.ExprIndex {
+        let idx_res = vfy_expr_to_smt_inner(inout ctx, e.right, allow_result, result_sym, collect_obs)
+        if !idx_res.ok {
+            return idx_res
+        }
+        let mut arr_name = "".to_string()
+        let mut elem_sort = "Int".to_string()
+        let arr_len = vfy_find_arr_info(ctx, e.left, inout arr_name, inout elem_sort)
+        if arr_len <= 0 {
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+        if collect_obs {
+            let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
+            let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), arr_len.to_string().as_str())
+            let oob = vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str())
+            vfy_push_ob(inout ctx, oob.as_str(), false)
+        }
+        let fn_sym = vfy_ensure_arr_decl(inout ctx, arr_name.as_str(), elem_sort.as_str())
+        return SmtRes(ok: true, smt: vfy_wrap_unary(fn_sym.as_str(), idx_res.smt.as_str()))
+    }
+    if e.kind == ExprKind.ExprCall {
+        if e.left < 0 {
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+        let callee_expr = ctx.prog.exprs[usize.from_i64(e.left)]
+        if callee_expr.kind != ExprKind.ExprIdent {
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+        let cname = callee_expr.name.as_str()
+        if ast_str_eq(cname, "assert") && e.arg_len == 1 {
+            let arg_res = vfy_expr_to_smt_inner(inout ctx, ctx.prog.expr_ids[usize.from_i64(e.arg_start)], allow_result, result_sym, collect_obs)
+            if !arg_res.ok {
+                return arg_res
+            }
+            if collect_obs && ctx.prog.fns[ctx.cur_fn_idx].is_total {
+                vfy_push_ob(inout ctx, vfy_wrap_unary("not", arg_res.smt.as_str()).as_str(), false)
+            }
+            return SmtRes(ok: true, smt: "0".to_string())
+        }
+        let cidx = vfy_find_fn_idx(ctx.prog, cname)
+        if cidx < 0 {
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+        let cfn = ctx.prog.fns[usize.from_i64(cidx)]
+        if !vfy_is_smt_type(cfn.ret_ty) {
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+        if !vfy_has_str(ctx.called_fns, cname) {
+            ctx.called_fns.push(cname.to_string())
+        }
+
+        let mut arg_smts: Vec<String> = Vec.new()
+        let mut ai: i64 = 0
+        while ai < e.arg_len {
+            let aid = ctx.prog.expr_ids[usize.from_i64(e.arg_start + ai)]
+            let ares = vfy_expr_to_smt_inner(inout ctx, aid, allow_result, result_sym, collect_obs)
+            if !ares.ok {
+                return ares
+            }
+            arg_smts.push(ares.smt)
+            ai = ai + 1
+        }
+        if i64.from_usize(arg_smts.len()) != cfn.param_len {
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+
+        let cur_f = ctx.prog.fns[ctx.cur_fn_idx]
+        if collect_obs && ast_str_eq(cname, cur_f.name.as_str()) {
+            ctx.has_rec_call = true
+            if cur_f.is_total {
+                if cur_f.dec_expr < 0 {
+                    ctx.rec_dec_failed = true
+                } else {
+                    let dec_cur = vfy_expr_with_env(inout ctx, cur_f.dec_expr, ctx.param_names, ctx.param_vals, false, "result")
+                    let mut rec_names: Vec<String> = Vec.new()
+                    let mut pi: i64 = 0
+                    while pi < cur_f.param_len {
+                        rec_names.push(ctx.prog.params[usize.from_i64(cur_f.param_start + pi)].name)
+                        pi = pi + 1
+                    }
+                    let dec_next = vfy_expr_with_env(inout ctx, cur_f.dec_expr, rec_names, arg_smts, false, "result")
+                    if !dec_cur.ok || !dec_next.ok {
+                        ctx.rec_dec_failed = true
+                    } else {
+                        let neg_ob = vfy_wrap_binary("<", dec_cur.smt.as_str(), "0")
+                        vfy_push_ob(inout ctx, neg_ob.as_str(), true)
+                        let nondec_ob = vfy_wrap_binary(">=", dec_next.smt.as_str(), dec_cur.smt.as_str())
+                        vfy_push_ob(inout ctx, nondec_ob.as_str(), true)
+                    }
+                }
+            }
+        }
+
+        let fn_sym = vfy_ensure_fn_decl(inout ctx, cfn)
+        let mut call_sb = StringBuilder.new()
+        if arg_smts.len() == 0 {
+            call_sb.push_str(fn_sym.as_str())
+        } else {
+            call_sb.push_str("(")
+            call_sb.push_str(fn_sym.as_str())
+            let mut si: usize = 0
+            while si < arg_smts.len() {
+                call_sb.push_str(" ")
+                call_sb.push_str(arg_smts[si].as_str())
+                si = si + 1
+            }
+            call_sb.push_str(")")
+        }
+        let call_term = call_sb.finish()
+
+        if collect_obs {
+            let mut c_pnames: Vec<String> = Vec.new()
+            let mut pi: i64 = 0
+            while pi < cfn.param_len {
+                c_pnames.push(ctx.prog.params[usize.from_i64(cfn.param_start + pi)].name)
+                pi = pi + 1
+            }
+            let mut ri: i64 = 0
+            while ri < cfn.req_len {
+                let rid = ctx.prog.expr_ids[usize.from_i64(cfn.req_start + ri)]
+                let rres = vfy_expr_with_env(inout ctx, rid, c_pnames, arg_smts, false, "result")
+                if rres.ok {
+                    vfy_push_ob(inout ctx, vfy_wrap_unary("not", rres.smt.as_str()).as_str(), false)
+                }
+                ri = ri + 1
+            }
+            let mut ei: i64 = 0
+            while ei < cfn.ens_len {
+                let eid = ctx.prog.expr_ids[usize.from_i64(cfn.ens_start + ei)]
+                let eres = vfy_expr_with_env(inout ctx, eid, c_pnames, arg_smts, true, call_term.as_str())
+                if eres.ok {
+                    vfy_push_assume(inout ctx, eres.smt.as_str())
+                }
+                ei = ei + 1
+            }
+        }
+
+        return SmtRes(ok: true, smt: call_term)
+    }
     if e.kind == ExprKind.ExprIf {
-        let cond = vfy_expr_to_smt(prog, e.left, env_names, env_vals, allow_result)
+        let cond = vfy_expr_to_smt_inner(inout ctx, e.left, allow_result, result_sym, collect_obs)
         if !cond.ok {
             return cond
         }
-        let then_e = vfy_expr_to_smt(prog, e.right, env_names, env_vals, allow_result)
-        if !then_e.ok {
-            return then_e
+        if collect_obs {
+            ctx.pc_stack.push(cond.smt)
         }
-        let else_e = vfy_expr_to_smt(prog, e.arg_start, env_names, env_vals, allow_result)
-        if !else_e.ok {
-            return else_e
+        let then_e = vfy_expr_to_smt_inner(inout ctx, e.right, allow_result, result_sym, collect_obs)
+        if collect_obs {
+            let _ = ctx.pc_stack.pop()
+            ctx.pc_stack.push(vfy_wrap_unary("not", cond.smt.as_str()))
+        }
+        let else_e = vfy_expr_to_smt_inner(inout ctx, e.arg_start, allow_result, result_sym, collect_obs)
+        if collect_obs {
+            let _ = ctx.pc_stack.pop()
+        }
+        if !then_e.ok || !else_e.ok {
+            return SmtRes(ok: false, smt: "".to_string())
         }
         let mut sb = StringBuilder.new()
         sb.push_str("(ite ")
@@ -199,91 +660,341 @@ fn vfy_expr_to_smt(
         return SmtRes(ok: true, smt: sb.finish())
     }
     if e.kind == ExprKind.ExprBlock {
-        let mut en = env_names
-        let mut ev = env_vals
-        let mut lid: i64 = 1000
-        return vfy_stmts_to_smt(prog, e.arg_start, e.arg_len, 0, inout en, inout ev, inout lid, e.left)
+        let saved_names = ctx.env_names
+        let saved_vals = ctx.env_vals
+        let saved_anames = ctx.arr_names
+        let saved_alens = ctx.arr_lens
+        let saved_asorts = ctx.arr_elem_sorts
+        let res = vfy_stmts_to_smt(inout ctx, e.arg_start, e.arg_len, 0, e.left)
+        ctx.env_names = saved_names
+        ctx.env_vals = saved_vals
+        ctx.arr_names = saved_anames
+        ctx.arr_lens = saved_alens
+        ctx.arr_elem_sorts = saved_asorts
+        return res
     }
     return SmtRes(ok: false, smt: "".to_string())
 }
 
+fn vfy_stmts_always_return(prog: Program, start: i64, len: i64) -> bool {
+    let mut i: i64 = 0
+    while i < len {
+        let sid = prog.stmt_ids[usize.from_i64(start + i)]
+        let s = prog.stmts[usize.from_i64(sid)]
+        if s.kind == StmtKind.StmtReturn {
+            return true
+        }
+        if s.kind == StmtKind.StmtIf && s.else_len > 0 {
+            if vfy_stmts_always_return(prog, s.then_start, s.then_len) &&
+                vfy_stmts_always_return(prog, s.else_start, s.else_len) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn vfy_walk_stmt_obs_only(inout ctx: VfyCtx, start: i64, len: i64) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < len {
+        let sid = ctx.prog.stmt_ids[usize.from_i64(start + i)]
+        let s = ctx.prog.stmts[usize.from_i64(sid)]
+        if s.kind == StmtKind.StmtWhile {
+            ctx.has_loop = true
+            let _ = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
+            vfy_walk_stmt_obs_only(inout ctx, s.then_start, s.then_len)
+        } else if s.kind == StmtKind.StmtIf {
+            let cond = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
+            if cond.ok {
+                ctx.pc_stack.push(cond.smt)
+                vfy_walk_stmt_obs_only(inout ctx, s.then_start, s.then_len)
+                let _ = ctx.pc_stack.pop()
+                if s.else_len > 0 {
+                    ctx.pc_stack.push(vfy_wrap_unary("not", cond.smt.as_str()))
+                    vfy_walk_stmt_obs_only(inout ctx, s.else_start, s.else_len)
+                    let _ = ctx.pc_stack.pop()
+                }
+            } else {
+                vfy_walk_stmt_obs_only(inout ctx, s.then_start, s.then_len)
+                if s.else_len > 0 {
+                    vfy_walk_stmt_obs_only(inout ctx, s.else_start, s.else_len)
+                }
+            }
+        } else if s.kind == StmtKind.StmtLet || s.kind == StmtKind.StmtAssign || s.kind == StmtKind.StmtReturn || s.kind == StmtKind.StmtExpr {
+            if s.expr >= 0 {
+                let _ = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
+            }
+        } else if s.kind == StmtKind.StmtIndexAssign {
+            let idx_res = vfy_expr_to_smt_inner(inout ctx, s.idx_expr, false, "result", true)
+            let _ = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
+            if idx_res.ok && s.target_expr >= 0 {
+                let mut aname = "".to_string()
+                let mut esort = "Int".to_string()
+                let alen = vfy_find_arr_info(ctx, s.target_expr, inout aname, inout esort)
+                if alen > 0 {
+                    let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
+                    let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), alen.to_string().as_str())
+                    vfy_push_ob(inout ctx, vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str()).as_str(), false)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
 fn vfy_stmts_to_smt(
-    prog: Program,
+    inout ctx: VfyCtx,
     start: i64,
     len: i64,
     idx: i64,
-    inout env_names: Vec<String>,
-    inout env_vals: Vec<String>,
-    inout next_let: i64,
     tail_expr: i64,
 ) -> SmtRes uses [Alloc] {
     if idx >= len {
         if tail_expr >= 0 {
-            return vfy_expr_to_smt(prog, tail_expr, env_names, env_vals, false)
+            return vfy_expr_to_smt_inner(inout ctx, tail_expr, false, "result", true)
         }
         return SmtRes(ok: false, smt: "".to_string())
     }
-    let sid = prog.stmt_ids[usize.from_i64(start + idx)]
-    let s = prog.stmts[usize.from_i64(sid)]
+    let sid = ctx.prog.stmt_ids[usize.from_i64(start + idx)]
+    let s = ctx.prog.stmts[usize.from_i64(sid)]
+
+    if s.kind == StmtKind.StmtWhile {
+        ctx.has_loop = true
+        let _ = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
+        vfy_walk_stmt_obs_only(inout ctx, s.then_start, s.then_len)
+        vfy_walk_stmt_obs_only(inout ctx, start, len)
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+
+    if s.kind == StmtKind.StmtForRange || s.kind == StmtKind.StmtForEach {
+        ctx.unsupported = true
+        vfy_walk_stmt_obs_only(inout ctx, s.then_start, s.then_len)
+        return SmtRes(ok: false, smt: "".to_string())
+    }
 
     if s.kind == StmtKind.StmtReturn {
         if s.expr < 0 {
             return SmtRes(ok: false, smt: "".to_string())
         }
-        return vfy_expr_to_smt(prog, s.expr, env_names, env_vals, false)
+        return vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
+    }
+
+    if s.kind == StmtKind.StmtExpr {
+        if s.expr >= 0 {
+            let eres = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
+            if !eres.ok {
+                ctx.unsupported = true
+            }
+        }
+        return vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+    }
+
+    if s.kind == StmtKind.StmtIndexAssign {
+        let idx_res = vfy_expr_to_smt_inner(inout ctx, s.idx_expr, false, "result", true)
+        let rhs_res = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
+        if !idx_res.ok || !rhs_res.ok {
+            ctx.unsupported = true
+        }
+        if idx_res.ok {
+            let mut aname = "".to_string()
+            let mut esort = "Int".to_string()
+            let mut alen: i64 = -1
+            if s.target_expr >= 0 {
+                alen = vfy_find_arr_info(ctx, s.target_expr, inout aname, inout esort)
+            } else {
+                let mut ai = ctx.arr_names.len()
+                while ai > 0 {
+                    ai = ai - 1
+                    if ast_str_eq(ctx.arr_names[ai].as_str(), s.name.as_str()) {
+                        aname = ctx.arr_names[ai]
+                        esort = ctx.arr_elem_sorts[ai]
+                        alen = ctx.arr_lens[ai]
+                        break
+                    }
+                }
+            }
+            if alen > 0 {
+                let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
+                let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), alen.to_string().as_str())
+                vfy_push_ob(inout ctx, vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str()).as_str(), false)
+            } else {
+                ctx.unsupported = true
+            }
+        }
+        let _ = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+        return SmtRes(ok: false, smt: "".to_string())
     }
 
     if s.kind == StmtKind.StmtLet {
+        if s.has_ty && s.ty.kind == TypeKind.TyArray && s.ty.array_len > 0 {
+            if s.expr >= 0 {
+                let arr_e = ctx.prog.exprs[usize.from_i64(s.expr)]
+                if arr_e.kind == ExprKind.ExprArray {
+                    let mut ei: i64 = 0
+                    while ei < arr_e.arg_len {
+                        let _ = vfy_expr_to_smt_inner(inout ctx, ctx.prog.expr_ids[usize.from_i64(arr_e.arg_start + ei)], false, "result", true)
+                        ei = ei + 1
+                    }
+                }
+            }
+            ctx.arr_names.push(s.name)
+            ctx.arr_lens.push(s.ty.array_len)
+            ctx.arr_elem_sorts.push(vfy_array_elem_sort(ctx.prog, s.ty))
+            let rest = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+            let _ = ctx.arr_names.pop()
+            let _ = ctx.arr_lens.pop()
+            let _ = ctx.arr_elem_sorts.pop()
+            return rest
+        }
+        if !s.has_ty && s.expr >= 0 {
+            let arr_e = ctx.prog.exprs[usize.from_i64(s.expr)]
+            if arr_e.kind == ExprKind.ExprArray {
+                let mut alen = arr_e.arg_len
+                if arr_e.int_val > 0 {
+                    alen = arr_e.int_val
+                }
+                let mut ei: i64 = 0
+                while ei < arr_e.arg_len {
+                    let _ = vfy_expr_to_smt_inner(inout ctx, ctx.prog.expr_ids[usize.from_i64(arr_e.arg_start + ei)], false, "result", true)
+                    ei = ei + 1
+                }
+                ctx.arr_names.push(s.name)
+                ctx.arr_lens.push(alen)
+                ctx.arr_elem_sorts.push("Int".to_string())
+                let rest = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+                let _ = ctx.arr_names.pop()
+                let _ = ctx.arr_lens.pop()
+                let _ = ctx.arr_elem_sorts.pop()
+                return rest
+            }
+        }
         if s.has_ty && !vfy_is_smt_type(s.ty) {
             return SmtRes(ok: false, smt: "".to_string())
         }
-        let val_res = vfy_expr_to_smt(prog, s.expr, env_names, env_vals, false)
+        let val_res = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
         if !val_res.ok {
             return val_res
         }
-        let lid = next_let
-        next_let = next_let + 1
+        let lid = ctx.next_id
+        ctx.next_id = ctx.next_id + 1
         let mut lname_sb = StringBuilder.new()
         lname_sb.push_str("_v")
         lname_sb.push_str(lid.to_string().as_str())
         let lname = lname_sb.finish()
 
-        env_names.push(s.name)
-        env_vals.push(lname)
-        let rest_res = vfy_stmts_to_smt(prog, start, len, idx + 1, inout env_names, inout env_vals, inout next_let, tail_expr)
-        let _ = env_names.pop()
-        let _ = env_vals.pop()
-        if !rest_res.ok {
-            return rest_res
+        let mut lsort = "Int"
+        if s.has_ty && s.ty.kind == TypeKind.TyBool {
+            lsort = "Bool"
         }
-        let mut sb = StringBuilder.new()
-        sb.push_str("(let ((")
-        sb.push_str(lname.as_str())
-        sb.push_str(" ")
-        sb.push_str(val_res.smt.as_str())
-        sb.push_str(")) ")
-        sb.push_str(rest_res.smt.as_str())
-        sb.push_str(")")
-        return SmtRes(ok: true, smt: sb.finish())
+        let mut dsb = StringBuilder.new()
+        dsb.push_str("(declare-const ")
+        dsb.push_str(lname.as_str())
+        dsb.push_str(" ")
+        dsb.push_str(lsort)
+        dsb.push_str(")")
+        ctx.extra_decls.push(dsb.finish())
+
+        let eq_pred = vfy_wrap_binary("=", lname.as_str(), val_res.smt.as_str())
+        vfy_push_assume(inout ctx, eq_pred.as_str())
+
+        ctx.env_names.push(s.name)
+        ctx.env_vals.push(lname)
+        let rest_res = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+        let _ = ctx.env_names.pop()
+        let _ = ctx.env_vals.pop()
+        return rest_res
     }
 
     if s.kind == StmtKind.StmtIf {
-        let cond_res = vfy_expr_to_smt(prog, s.expr, env_names, env_vals, false)
+        let cond_res = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
         if !cond_res.ok {
             return cond_res
         }
-        let then_res = vfy_stmts_to_smt(prog, s.then_start, s.then_len, 0, inout env_names, inout env_vals, inout next_let, -1)
-        if !then_res.ok {
-            return then_res
-        }
+        let not_cond = vfy_wrap_unary("not", cond_res.smt.as_str())
+
+        let saved_names_t = ctx.env_names
+        let saved_vals_t = ctx.env_vals
+        let saved_anames_t = ctx.arr_names
+        let saved_alens_t = ctx.arr_lens
+        let saved_asorts_t = ctx.arr_elem_sorts
+        ctx.pc_stack.push(cond_res.smt)
+        let then_res = vfy_stmts_to_smt(inout ctx, s.then_start, s.then_len, 0, -1)
+        let _ = ctx.pc_stack.pop()
+        ctx.env_names = saved_names_t
+        ctx.env_vals = saved_vals_t
+        ctx.arr_names = saved_anames_t
+        ctx.arr_lens = saved_alens_t
+        ctx.arr_elem_sorts = saved_asorts_t
+
         let mut else_res = SmtRes(ok: false, smt: "".to_string())
         if s.else_len > 0 {
-            else_res = vfy_stmts_to_smt(prog, s.else_start, s.else_len, 0, inout env_names, inout env_vals, inout next_let, -1)
+            let saved_names_e = ctx.env_names
+            let saved_vals_e = ctx.env_vals
+            let saved_anames_e = ctx.arr_names
+            let saved_alens_e = ctx.arr_lens
+            let saved_asorts_e = ctx.arr_elem_sorts
+            ctx.pc_stack.push(not_cond)
+            else_res = vfy_stmts_to_smt(inout ctx, s.else_start, s.else_len, 0, -1)
+            let _ = ctx.pc_stack.pop()
+            ctx.env_names = saved_names_e
+            ctx.env_vals = saved_vals_e
+            ctx.arr_names = saved_anames_e
+            ctx.arr_lens = saved_alens_e
+            ctx.arr_elem_sorts = saved_asorts_e
+            if idx + 1 < len {
+                let then_ret = vfy_stmts_always_return(ctx.prog, s.then_start, s.then_len)
+                let else_ret = vfy_stmts_always_return(ctx.prog, s.else_start, s.else_len)
+                if then_ret && !else_ret {
+                    ctx.pc_stack.push(not_cond)
+                    let rest = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+                    let _ = ctx.pc_stack.pop()
+                    if then_res.ok && rest.ok {
+                        let mut sb = StringBuilder.new()
+                        sb.push_str("(ite ")
+                        sb.push_str(cond_res.smt.as_str())
+                        sb.push_str(" ")
+                        sb.push_str(then_res.smt.as_str())
+                        sb.push_str(" ")
+                        sb.push_str(rest.smt.as_str())
+                        sb.push_str(")")
+                        return SmtRes(ok: true, smt: sb.finish())
+                    }
+                    return SmtRes(ok: false, smt: "".to_string())
+                }
+                if !then_ret && else_ret {
+                    ctx.pc_stack.push(cond_res.smt)
+                    let rest = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+                    let _ = ctx.pc_stack.pop()
+                    if else_res.ok && rest.ok {
+                        let mut sb = StringBuilder.new()
+                        sb.push_str("(ite ")
+                        sb.push_str(cond_res.smt.as_str())
+                        sb.push_str(" ")
+                        sb.push_str(rest.smt.as_str())
+                        sb.push_str(" ")
+                        sb.push_str(else_res.smt.as_str())
+                        sb.push_str(")")
+                        return SmtRes(ok: true, smt: sb.finish())
+                    }
+                    return SmtRes(ok: false, smt: "".to_string())
+                }
+                if !then_ret && !else_ret {
+                    return vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+                }
+            }
         } else {
-            else_res = vfy_stmts_to_smt(prog, start, len, idx + 1, inout env_names, inout env_vals, inout next_let, tail_expr)
+            let then_ret = vfy_stmts_always_return(ctx.prog, s.then_start, s.then_len)
+            if then_ret {
+                ctx.pc_stack.push(not_cond)
+                else_res = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+                let _ = ctx.pc_stack.pop()
+            } else {
+                else_res = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+            }
         }
-        if !else_res.ok {
-            return else_res
+        if !then_res.ok || !else_res.ok {
+            return SmtRes(ok: false, smt: "".to_string())
         }
         let mut sb = StringBuilder.new()
         sb.push_str("(ite ")
@@ -298,6 +1009,730 @@ fn vfy_stmts_to_smt(
 
     return SmtRes(ok: false, smt: "".to_string())
 }
+
+// =========================================================================
+// Lightweight Translation Validation: C11 Function Body Parser -> SMT-LIB2
+// =========================================================================
+
+struct CTok {
+    kind: i64, // 0=EOF, 1=Ident, 2=Int, 3=Sym
+    text: String,
+}
+
+struct C11Parser {
+    toks: Vec<CTok>,
+    pos: usize,
+    names: Vec<String>,
+    vals: Vec<String>,
+    arr_names: Vec<String>,
+    ok: bool,
+}
+
+fn vfy_c11_is_ident_start(b: u8) -> bool {
+    return (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F
+}
+
+fn vfy_c11_is_ident_char(b: u8) -> bool {
+    return vfy_c11_is_ident_start(b) || (b >= 0x30 && b <= 0x39)
+}
+
+fn vfy_c11_is_digit(b: u8) -> bool {
+    return b >= 0x30 && b <= 0x39
+}
+
+fn vfy_c11_extract_fn_body(c_src: str, fn_name: str) -> String uses [Alloc] {
+    let mut pat_sb = StringBuilder.new()
+    pat_sb.push_str("faro_fn_")
+    pat_sb.push_str(fn_name)
+    pat_sb.push_str("(")
+    let pat = pat_sb.finish()
+
+    let n = c_src.len()
+    let pn = pat.len()
+    let mut i: usize = 0
+    while i + pn <= n {
+        if ast_str_eq(c_src.slice(i, i + pn), pat.as_str()) {
+            let mut prev_ok = i == 0
+            if !prev_ok {
+                let pb = c_src.byte_at(i - 1)
+                prev_ok = !vfy_c11_is_ident_char(pb)
+            }
+            if prev_ok {
+                let mut j = i + pn
+                let mut depth: i64 = 1
+                while j < n && depth > 0 {
+                    let b = c_src.byte_at(j)
+                    if b == 0x28 {
+                        depth = depth + 1
+                    } else if b == 0x29 {
+                        depth = depth - 1
+                    }
+                    j = j + 1
+                }
+                while j < n && (c_src.byte_at(j) == 0x20 || c_src.byte_at(j) == 0x09 || c_src.byte_at(j) == 0x0A || c_src.byte_at(j) == 0x0D) {
+                    j = j + 1
+                }
+                if j < n && c_src.byte_at(j) == 0x7B {
+                    let body_start = j + 1
+                    let mut bdepth: i64 = 1
+                    let mut k = body_start
+                    while k < n && bdepth > 0 {
+                        let ch = c_src.byte_at(k)
+                        if ch == 0x22 {
+                            k = k + 1
+                            while k < n {
+                                if c_src.byte_at(k) == 0x5C && k + 1 < n {
+                                    k = k + 2
+                                } else if c_src.byte_at(k) == 0x22 {
+                                    k = k + 1
+                                    break
+                                } else {
+                                    k = k + 1
+                                }
+                            }
+                            continue
+                        }
+                        if ch == 0x7B {
+                            bdepth = bdepth + 1
+                        } else if ch == 0x7D {
+                            bdepth = bdepth - 1
+                            if bdepth == 0 {
+                                return c_src.slice(body_start, k).to_string()
+                            }
+                        }
+                        k = k + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return "".to_string()
+}
+
+fn vfy_c11_tokenize(body: str) -> Vec<CTok> uses [Alloc] {
+    let mut toks: Vec<CTok> = Vec.new()
+    let n = body.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = body.byte_at(i)
+        if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+            i = i + 1
+            continue
+        }
+        if b == 0x23 {
+            while i < n && body.byte_at(i) != 0x0A {
+                i = i + 1
+            }
+            continue
+        }
+        if b == 0x2F && i + 1 < n && body.byte_at(i + 1) == 0x2A {
+            i = i + 2
+            while i + 1 < n {
+                if body.byte_at(i) == 0x2A && body.byte_at(i + 1) == 0x2F {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            continue
+        }
+        if b == 0x2F && i + 1 < n && body.byte_at(i + 1) == 0x2F {
+            i = i + 2
+            while i < n && body.byte_at(i) != 0x0A {
+                i = i + 1
+            }
+            continue
+        }
+        if b == 0x22 {
+            let start = i
+            i = i + 1
+            while i < n {
+                if body.byte_at(i) == 0x5C && i + 1 < n {
+                    i = i + 2
+                } else if body.byte_at(i) == 0x22 {
+                    i = i + 1
+                    break
+                } else {
+                    i = i + 1
+                }
+            }
+            toks.push(CTok(kind: 3, text: body.slice(start, i).to_string()))
+            continue
+        }
+        if vfy_c11_is_ident_start(b) {
+            let start = i
+            i = i + 1
+            while i < n && vfy_c11_is_ident_char(body.byte_at(i)) {
+                i = i + 1
+            }
+            toks.push(CTok(kind: 1, text: body.slice(start, i).to_string()))
+            continue
+        }
+        if vfy_c11_is_digit(b) {
+            let start = i
+            while i < n && vfy_c11_is_digit(body.byte_at(i)) {
+                i = i + 1
+            }
+            let num_end = i
+            while i < n && (body.byte_at(i) == 0x55 || body.byte_at(i) == 0x4C || body.byte_at(i) == 0x75 || body.byte_at(i) == 0x6C) {
+                i = i + 1
+            }
+            toks.push(CTok(kind: 2, text: body.slice(start, num_end).to_string()))
+            continue
+        }
+        if i + 1 < n {
+            let two = body.slice(i, i + 2)
+            if ast_str_eq(two, "==") || ast_str_eq(two, "!=") || ast_str_eq(two, "<=") || ast_str_eq(two, ">=") || ast_str_eq(two, "&&") || ast_str_eq(two, "||") {
+                toks.push(CTok(kind: 3, text: two.to_string()))
+                i = i + 2
+                continue
+            }
+        }
+        toks.push(CTok(kind: 3, text: body.slice(i, i + 1).to_string()))
+        i = i + 1
+    }
+    toks.push(CTok(kind: 0, text: "".to_string()))
+    return toks
+}
+
+fn vfy_c11_cur(cp: C11Parser) -> CTok {
+    if cp.pos < cp.toks.len() {
+        return cp.toks[cp.pos]
+    }
+    return CTok(kind: 0, text: "".to_string())
+}
+
+fn vfy_c11_peek(cp: C11Parser, off: usize) -> CTok {
+    let idx = cp.pos + off
+    if idx < cp.toks.len() {
+        return cp.toks[idx]
+    }
+    return CTok(kind: 0, text: "".to_string())
+}
+
+fn vfy_c11_at(cp: C11Parser, s: str) -> bool {
+    let t = vfy_c11_cur(cp)
+    return t.kind != 0 && ast_str_eq(t.text.as_str(), s)
+}
+
+fn vfy_c11_eat(inout cp: C11Parser, s: str) -> bool {
+    if vfy_c11_at(cp, s) {
+        cp.pos = cp.pos + 1
+        return true
+    }
+    return false
+}
+
+fn vfy_c11_is_type_kw(s: str) -> bool {
+    return ast_str_eq(s, "int64_t") ||
+        ast_str_eq(s, "int32_t") ||
+        ast_str_eq(s, "uint64_t") ||
+        ast_str_eq(s, "uint32_t") ||
+        ast_str_eq(s, "uint8_t") ||
+        ast_str_eq(s, "size_t") ||
+        ast_str_eq(s, "bool") ||
+        ast_str_eq(s, "void") ||
+        ast_str_eq(s, "FaroUnit") ||
+        s.starts_with("FaroArr_")
+}
+
+fn vfy_c11_lookup(cp: C11Parser, cname: str) -> String uses [Alloc] {
+    let mut i = cp.names.len()
+    while i > 0 {
+        i = i - 1
+        if ast_str_eq(cp.names[i].as_str(), cname) {
+            return cp.vals[i].as_str().to_string()
+        }
+    }
+    if cname.starts_with("v_") && cname.len() > 2 {
+        return vfy_smt_ident(cname.slice(2, cname.len()))
+    }
+    return "".to_string()
+}
+
+fn vfy_c11_bind(inout cp: C11Parser, cname: str, smt_val: str) uses [Alloc] {
+    cp.names.push(cname.to_string())
+    cp.vals.push(smt_val.to_string())
+}
+
+fn vfy_c11_skip_parens(inout cp: C11Parser) {
+    if !vfy_c11_eat(inout cp, "(") {
+        return
+    }
+    let mut d: i64 = 1
+    while cp.pos < cp.toks.len() && d > 0 {
+        let t = vfy_c11_cur(cp)
+        if t.kind == 0 {
+            break
+        }
+        if ast_str_eq(t.text.as_str(), "(") {
+            d = d + 1
+        } else if ast_str_eq(t.text.as_str(), ")") {
+            d = d - 1
+        }
+        cp.pos = cp.pos + 1
+    }
+}
+
+fn vfy_c11_skip_braces(inout cp: C11Parser) {
+    if !vfy_c11_eat(inout cp, "{") {
+        return
+    }
+    let mut d: i64 = 1
+    while cp.pos < cp.toks.len() && d > 0 {
+        let t = vfy_c11_cur(cp)
+        if t.kind == 0 {
+            break
+        }
+        if ast_str_eq(t.text.as_str(), "{") {
+            d = d + 1
+        } else if ast_str_eq(t.text.as_str(), "}") {
+            d = d - 1
+        }
+        cp.pos = cp.pos + 1
+    }
+}
+
+fn vfy_c11_skip_stmt_semi(inout cp: C11Parser) {
+    while cp.pos < cp.toks.len() {
+        let t = vfy_c11_cur(cp)
+        if t.kind == 0 {
+            break
+        }
+        cp.pos = cp.pos + 1
+        if ast_str_eq(t.text.as_str(), ";") {
+            break
+        }
+    }
+}
+
+fn vfy_c11_block_is_trap_only(cp: C11Parser) -> bool {
+    if !vfy_c11_at(cp, "{") {
+        return false
+    }
+    let mut p = cp.pos + 1
+    let mut saw_trap = false
+    let mut d: i64 = 1
+    while p < cp.toks.len() && d > 0 {
+        let t = cp.toks[p]
+        if t.kind == 0 {
+            return false
+        }
+        if ast_str_eq(t.text.as_str(), "{") {
+            d = d + 1
+        } else if ast_str_eq(t.text.as_str(), "}") {
+            d = d - 1
+            if d == 0 {
+                return saw_trap
+            }
+        } else if t.kind == 1 && ast_str_eq(t.text.as_str(), "faro_trap") {
+            saw_trap = true
+        } else if t.kind == 1 && !ast_str_eq(t.text.as_str(), "faro_trap") && !ast_str_eq(t.text.as_str(), "void") {
+            return false
+        }
+        p = p + 1
+    }
+    return false
+}
+
+fn vfy_c11_parse_primary(inout cp: C11Parser) -> String uses [Alloc] {
+    if !cp.ok {
+        return "".to_string()
+    }
+    let t = vfy_c11_cur(cp)
+    if t.kind == 2 {
+        cp.pos = cp.pos + 1
+        return t.text
+    }
+    if t.kind == 1 {
+        if ast_str_eq(t.text.as_str(), "true") || ast_str_eq(t.text.as_str(), "false") {
+            cp.pos = cp.pos + 1
+            return t.text
+        }
+        if t.text.as_str().starts_with("faro_fn_") && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "(") {
+            let fname = t.text.as_str().slice(8, t.text.len())
+            cp.pos = cp.pos + 2 // skip ident and '('
+            let mut args: Vec<String> = Vec.new()
+            while !vfy_c11_at(cp, ")") && vfy_c11_cur(cp).kind != 0 {
+                args.push(vfy_c11_parse_expr(inout cp))
+                if !cp.ok {
+                    return "".to_string()
+                }
+                if !vfy_c11_eat(inout cp, ",") {
+                    break
+                }
+            }
+            if !vfy_c11_eat(inout cp, ")") {
+                cp.ok = false
+                return "".to_string()
+            }
+            let mut sb = StringBuilder.new()
+            if args.len() == 0 {
+                sb.push_str("_fn_")
+                sb.push_str(fname)
+            } else {
+                sb.push_str("(_fn_")
+                sb.push_str(fname)
+                let mut ai: usize = 0
+                while ai < args.len() {
+                    sb.push_str(" ")
+                    sb.push_str(args[ai].as_str())
+                    ai = ai + 1
+                }
+                sb.push_str(")")
+            }
+            return sb.finish()
+        }
+        if ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "[") {
+            let mut aname = t.text.as_str()
+            if aname.starts_with("v_") && aname.len() > 2 {
+                aname = aname.slice(2, aname.len())
+            }
+            cp.pos = cp.pos + 2 // skip ident and '['
+            let idx_s = vfy_c11_parse_expr(inout cp)
+            if !cp.ok || !vfy_c11_eat(inout cp, "]") {
+                cp.ok = false
+                return "".to_string()
+            }
+            let mut sb = StringBuilder.new()
+            sb.push_str("(_arr_")
+            sb.push_str(aname)
+            sb.push_str(" ")
+            sb.push_str(idx_s.as_str())
+            sb.push_str(")")
+            return sb.finish()
+        }
+        cp.pos = cp.pos + 1
+        let looked = vfy_c11_lookup(cp, t.text.as_str())
+        if looked.len() == 0 {
+            cp.ok = false
+        }
+        return looked
+    }
+    if vfy_c11_eat(inout cp, "(") {
+        let inner = vfy_c11_parse_expr(inout cp)
+        if !vfy_c11_eat(inout cp, ")") {
+            cp.ok = false
+            return "".to_string()
+        }
+        return inner
+    }
+    cp.ok = false
+    return "".to_string()
+}
+
+fn vfy_c11_parse_unary(inout cp: C11Parser) -> String uses [Alloc] {
+    if !cp.ok {
+        return "".to_string()
+    }
+    if vfy_c11_eat(inout cp, "-") {
+        let sub = vfy_c11_parse_unary(inout cp)
+        if !cp.ok {
+            return "".to_string()
+        }
+        return vfy_wrap_unary("-", sub.as_str())
+    }
+    if vfy_c11_eat(inout cp, "!") {
+        let sub = vfy_c11_parse_unary(inout cp)
+        if !cp.ok {
+            return "".to_string()
+        }
+        return vfy_wrap_unary("not", sub.as_str())
+    }
+    if vfy_c11_at(cp, "(") && vfy_c11_is_type_kw(vfy_c11_peek(cp, 1).text.as_str()) && ast_str_eq(vfy_c11_peek(cp, 2).text.as_str(), ")") {
+        cp.pos = cp.pos + 3
+        return vfy_c11_parse_unary(inout cp)
+    }
+    return vfy_c11_parse_primary(inout cp)
+}
+
+fn vfy_c11_parse_mul(inout cp: C11Parser) -> String uses [Alloc] {
+    let mut lhs = vfy_c11_parse_unary(inout cp)
+    while cp.ok && (vfy_c11_at(cp, "*") || vfy_c11_at(cp, "/") || vfy_c11_at(cp, "%")) {
+        let op = vfy_c11_cur(cp).text
+        cp.pos = cp.pos + 1
+        let rhs = vfy_c11_parse_unary(inout cp)
+        if !cp.ok {
+            return "".to_string()
+        }
+        if ast_str_eq(op.as_str(), "/") {
+            lhs = vfy_wrap_binary("div", lhs.as_str(), rhs.as_str())
+        } else if ast_str_eq(op.as_str(), "%") {
+            lhs = vfy_wrap_binary("mod", lhs.as_str(), rhs.as_str())
+        } else {
+            lhs = vfy_wrap_binary("*", lhs.as_str(), rhs.as_str())
+        }
+    }
+    return lhs
+}
+
+fn vfy_c11_parse_add(inout cp: C11Parser) -> String uses [Alloc] {
+    let mut lhs = vfy_c11_parse_mul(inout cp)
+    while cp.ok && (vfy_c11_at(cp, "+") || vfy_c11_at(cp, "-")) {
+        let op = vfy_c11_cur(cp).text
+        cp.pos = cp.pos + 1
+        let rhs = vfy_c11_parse_mul(inout cp)
+        if !cp.ok {
+            return "".to_string()
+        }
+        lhs = vfy_wrap_binary(op.as_str(), lhs.as_str(), rhs.as_str())
+    }
+    return lhs
+}
+
+fn vfy_c11_parse_cmp(inout cp: C11Parser) -> String uses [Alloc] {
+    let mut lhs = vfy_c11_parse_add(inout cp)
+    while cp.ok && (vfy_c11_at(cp, "<") || vfy_c11_at(cp, "<=") || vfy_c11_at(cp, ">") || vfy_c11_at(cp, ">=")) {
+        let op = vfy_c11_cur(cp).text
+        cp.pos = cp.pos + 1
+        let rhs = vfy_c11_parse_add(inout cp)
+        if !cp.ok {
+            return "".to_string()
+        }
+        lhs = vfy_wrap_binary(op.as_str(), lhs.as_str(), rhs.as_str())
+    }
+    return lhs
+}
+
+fn vfy_c11_parse_eq(inout cp: C11Parser) -> String uses [Alloc] {
+    let mut lhs = vfy_c11_parse_cmp(inout cp)
+    while cp.ok && (vfy_c11_at(cp, "==") || vfy_c11_at(cp, "!=")) {
+        let op = vfy_c11_cur(cp).text
+        cp.pos = cp.pos + 1
+        let rhs = vfy_c11_parse_cmp(inout cp)
+        if !cp.ok {
+            return "".to_string()
+        }
+        let eq_s = vfy_wrap_binary("=", lhs.as_str(), rhs.as_str())
+        if ast_str_eq(op.as_str(), "!=") {
+            lhs = vfy_wrap_unary("not", eq_s.as_str())
+        } else {
+            lhs = eq_s
+        }
+    }
+    return lhs
+}
+
+fn vfy_c11_parse_and(inout cp: C11Parser) -> String uses [Alloc] {
+    let mut lhs = vfy_c11_parse_eq(inout cp)
+    while cp.ok && vfy_c11_at(cp, "&&") {
+        cp.pos = cp.pos + 1
+        let rhs = vfy_c11_parse_eq(inout cp)
+        if !cp.ok {
+            return "".to_string()
+        }
+        lhs = vfy_wrap_binary("and", lhs.as_str(), rhs.as_str())
+    }
+    return lhs
+}
+
+fn vfy_c11_parse_expr(inout cp: C11Parser) -> String uses [Alloc] {
+    let mut lhs = vfy_c11_parse_and(inout cp)
+    while cp.ok && vfy_c11_at(cp, "||") {
+        cp.pos = cp.pos + 1
+        let rhs = vfy_c11_parse_and(inout cp)
+        if !cp.ok {
+            return "".to_string()
+        }
+        lhs = vfy_wrap_binary("or", lhs.as_str(), rhs.as_str())
+    }
+    return lhs
+}
+
+fn vfy_c11_parse_stmts(inout cp: C11Parser, stop_at_rbrace: bool) -> SmtRes uses [Alloc] {
+    while cp.ok && cp.pos < cp.toks.len() {
+        let t = vfy_c11_cur(cp)
+        if t.kind == 0 {
+            break
+        }
+        if stop_at_rbrace && ast_str_eq(t.text.as_str(), "}") {
+            cp.pos = cp.pos + 1
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+        if ast_str_eq(t.text.as_str(), "(") && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "void") && ast_str_eq(vfy_c11_peek(cp, 2).text.as_str(), ")") {
+            vfy_c11_skip_stmt_semi(inout cp)
+            continue
+        }
+        if t.kind == 1 && ast_str_eq(t.text.as_str(), "faro_slice_bounds_check") {
+            cp.pos = cp.pos + 1
+            vfy_c11_skip_parens(inout cp)
+            let _ = vfy_c11_eat(inout cp, ";")
+            continue
+        }
+        if t.kind == 1 && ast_str_eq(t.text.as_str(), "return") {
+            cp.pos = cp.pos + 1
+            let val = vfy_c11_parse_expr(inout cp)
+            if !cp.ok || !vfy_c11_eat(inout cp, ";") {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            if stop_at_rbrace && !vfy_c11_eat(inout cp, "}") {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            return SmtRes(ok: true, smt: val)
+        }
+        if t.kind == 1 && ast_str_eq(t.text.as_str(), "if") {
+            cp.pos = cp.pos + 1
+            if !vfy_c11_eat(inout cp, "(") {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            let cond = vfy_c11_parse_expr(inout cp)
+            if !cp.ok || !vfy_c11_eat(inout cp, ")") {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            if vfy_c11_block_is_trap_only(cp) {
+                vfy_c11_skip_braces(inout cp)
+                continue
+            }
+            if !vfy_c11_eat(inout cp, "{") {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            // Check for short-circuit conditional assignment: if (cond) { var = rhs; }
+            if vfy_c11_cur(cp).kind == 1 && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "=") && !vfy_c11_at(cp, "return") {
+                let lhs_var = vfy_c11_cur(cp).text
+                let old_val = vfy_c11_lookup(cp, lhs_var.as_str())
+                if old_val.len() > 0 {
+                    cp.pos = cp.pos + 2
+                    let rhs_val = vfy_c11_parse_expr(inout cp)
+                    if cp.ok && vfy_c11_eat(inout cp, ";") && vfy_c11_eat(inout cp, "}") && !vfy_c11_at(cp, "else") {
+                        let mut sb = StringBuilder.new()
+                        sb.push_str("(ite ")
+                        sb.push_str(cond.as_str())
+                        sb.push_str(" ")
+                        sb.push_str(rhs_val.as_str())
+                        sb.push_str(" ")
+                        sb.push_str(old_val.as_str())
+                        sb.push_str(")")
+                        vfy_c11_bind(inout cp, lhs_var.as_str(), sb.finish().as_str())
+                        continue
+                    }
+                    cp.ok = false
+                    return SmtRes(ok: false, smt: "".to_string())
+                }
+            }
+            let saved_names = cp.names
+            let saved_vals = cp.vals
+            let then_res = vfy_c11_parse_stmts(inout cp, true)
+            cp.names = saved_names
+            cp.vals = saved_vals
+            if !cp.ok || !then_res.ok {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            let mut else_res = SmtRes(ok: false, smt: "".to_string())
+            if vfy_c11_eat(inout cp, "else") {
+                if !vfy_c11_eat(inout cp, "{") {
+                    cp.ok = false
+                    return SmtRes(ok: false, smt: "".to_string())
+                }
+                let saved_names_e = cp.names
+                let saved_vals_e = cp.vals
+                else_res = vfy_c11_parse_stmts(inout cp, true)
+                cp.names = saved_names_e
+                cp.vals = saved_vals_e
+            } else {
+                else_res = vfy_c11_parse_stmts(inout cp, stop_at_rbrace)
+            }
+            if !cp.ok || !else_res.ok {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            let mut sb = StringBuilder.new()
+            sb.push_str("(ite ")
+            sb.push_str(cond.as_str())
+            sb.push_str(" ")
+            sb.push_str(then_res.smt.as_str())
+            sb.push_str(" ")
+            sb.push_str(else_res.smt.as_str())
+            sb.push_str(")")
+            return SmtRes(ok: true, smt: sb.finish())
+        }
+        if t.kind == 1 && vfy_c11_is_type_kw(t.text.as_str()) {
+            cp.pos = cp.pos + 1
+            let vtok = vfy_c11_cur(cp)
+            if vtok.kind != 1 {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            cp.pos = cp.pos + 1
+            if vfy_c11_at(cp, "[") {
+                cp.arr_names.push(vtok.text)
+                vfy_c11_skip_stmt_semi(inout cp)
+                continue
+            }
+            if !vfy_c11_eat(inout cp, "=") {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            let val = vfy_c11_parse_expr(inout cp)
+            if !cp.ok || !vfy_c11_eat(inout cp, ";") {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            vfy_c11_bind(inout cp, vtok.text.as_str(), val.as_str())
+            continue
+        }
+        if t.kind == 1 && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "=") {
+            let vname = t.text
+            cp.pos = cp.pos + 2
+            let val = vfy_c11_parse_expr(inout cp)
+            if !cp.ok || !vfy_c11_eat(inout cp, ";") {
+                cp.ok = false
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            vfy_c11_bind(inout cp, vname.as_str(), val.as_str())
+            continue
+        }
+        cp.ok = false
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+    return SmtRes(ok: false, smt: "".to_string())
+}
+
+fn vfy_c11_fn_to_smt(c_src: str, fdef: FnDef, prog: Program) -> SmtRes uses [Alloc] {
+    let body = vfy_c11_extract_fn_body(c_src, fdef.name.as_str())
+    if body.len() == 0 {
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+    let toks = vfy_c11_tokenize(body.as_str())
+    let mut cp = C11Parser(
+        toks: toks,
+        pos: 0,
+        names: Vec.new(),
+        vals: Vec.new(),
+        arr_names: Vec.new(),
+        ok: true,
+    )
+    let mut pi: i64 = 0
+    while pi < fdef.param_len {
+        let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+        let mut c_pname = StringBuilder.new()
+        c_pname.push_str("v_")
+        c_pname.push_str(p.name.as_str())
+        let c_p = c_pname.finish()
+        if p.ty.kind == TypeKind.TyArray {
+            cp.arr_names.push(c_p)
+        } else {
+            let smt_p = vfy_smt_ident(p.name.as_str())
+            vfy_c11_bind(inout cp, c_p.as_str(), smt_p.as_str())
+        }
+        pi = pi + 1
+    }
+    let res = vfy_c11_parse_stmts(inout cp, false)
+    if !cp.ok || !res.ok {
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+    return res
+}
+
+// =========================================================================
+// Z3 Runner, Proof Cache, & Translation Check
+// =========================================================================
 
 fn vfy_join_path(dir: str, rel: str) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
@@ -315,7 +1750,216 @@ fn vfy_append_line(inout sb: StringBuilder, prefix: str, fn_name: str, status: s
     sb.push_str(status)
 }
 
-fn verify_run_z3(prog: Program, inout out_report: String, inout out_proved: Vec<String>) -> i32 uses [Alloc, Env, Fs, Process] {
+fn vfy_exec_z3(smt_src: str, smt_path: str, inout out_stdout: String, inout out_code: i32) -> bool uses [Alloc, Fs, Process] {
+    let mut wrote = false
+    match Fs.write(smt_path, smt_src) {
+        Ok(_) => { wrote = true },
+        Err(_) => { wrote = false },
+    }
+    if !wrote {
+        return false
+    }
+    let mut exec_ok = false
+    match Process.exec("z3", ["-smt2".to_string(), smt_path.to_string()]) {
+        Ok(out) => {
+            exec_ok = true
+            out_code = out.code
+            out_stdout = out.stdout
+        },
+        Err(_) => {
+            exec_ok = false
+        },
+    }
+    if !exec_ok {
+        match Process.exec("/opt/homebrew/bin/z3", ["-smt2".to_string(), smt_path.to_string()]) {
+            Ok(out) => {
+                exec_ok = true
+                out_code = out.code
+                out_stdout = out.stdout
+            },
+            Err(_) => {
+                exec_ok = false
+            },
+        }
+    }
+    match Fs.remove_file(smt_path) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+    return exec_ok
+}
+
+fn vfy_split_lines(s: str) -> Vec<String> uses [Alloc] {
+    let mut lines: Vec<String> = Vec.new()
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let start = i
+        while i < n && s.byte_at(i) != 0x0A {
+            i = i + 1
+        }
+        let line = s.slice(start, i).trim()
+        if line.len() > 0 {
+            lines.push(line.to_string())
+        }
+        if i < n {
+            i = i + 1
+        }
+    }
+    return lines
+}
+
+fn vfy_expr_text_sig(prog: Program, expr_id: i64, inout sb: StringBuilder) uses [Alloc] {
+    if expr_id < 0 {
+        return
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInt {
+        if e.int_val >= 0 {
+            sb.push_str(e.int_val.to_string().as_str())
+        } else {
+            sb.push_str(e.u64_val.to_string().as_str())
+        }
+        return
+    }
+    if e.kind == ExprKind.ExprBool {
+        if e.bool_val {
+            sb.push_str("true")
+        } else {
+            sb.push_str("false")
+        }
+        return
+    }
+    if e.kind == ExprKind.ExprIdent {
+        sb.push_str(e.name.as_str())
+        return
+    }
+    if e.kind == ExprKind.ExprUnary {
+        sb.push_str("(")
+        sb.push_str(e.op.as_str())
+        vfy_expr_text_sig(prog, e.left, inout sb)
+        sb.push_str(")")
+        return
+    }
+    if e.kind == ExprKind.ExprBinary {
+        sb.push_str("(")
+        vfy_expr_text_sig(prog, e.left, inout sb)
+        sb.push_str(e.op.as_str())
+        vfy_expr_text_sig(prog, e.right, inout sb)
+        sb.push_str(")")
+        return
+    }
+    if e.kind == ExprKind.ExprIndex {
+        vfy_expr_text_sig(prog, e.left, inout sb)
+        sb.push_str("[")
+        vfy_expr_text_sig(prog, e.right, inout sb)
+        sb.push_str("]")
+        return
+    }
+    sb.push_str("?")
+}
+
+fn vfy_append_fn_sig(prog: Program, fdef: FnDef, inout sb: StringBuilder) uses [Alloc] {
+    sb.push_str("fn:")
+    sb.push_str(fdef.name.as_str())
+    sb.push_str("(")
+    let mut pi: i64 = 0
+    while pi < fdef.param_len {
+        if pi > 0 {
+            sb.push_str(",")
+        }
+        let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+        sb.push_str(p.name.as_str())
+        sb.push_str(":")
+        sb.push_str(ast_type_mangle(prog, p.ty).as_str())
+        pi = pi + 1
+    }
+    sb.push_str(")->")
+    sb.push_str(ast_type_mangle(prog, fdef.ret_ty).as_str())
+    if fdef.is_total {
+        sb.push_str(";@total")
+    } else {
+        sb.push_str(";@partial")
+    }
+    let mut ri: i64 = 0
+    while ri < fdef.req_len {
+        sb.push_str(";req:")
+        vfy_expr_text_sig(prog, prog.expr_ids[usize.from_i64(fdef.req_start + ri)], inout sb)
+        ri = ri + 1
+    }
+    let mut ei: i64 = 0
+    while ei < fdef.ens_len {
+        sb.push_str(";ens:")
+        vfy_expr_text_sig(prog, prog.expr_ids[usize.from_i64(fdef.ens_start + ei)], inout sb)
+        ei = ei + 1
+    }
+    if fdef.dec_expr >= 0 {
+        sb.push_str(";dec:")
+        vfy_expr_text_sig(prog, fdef.dec_expr, inout sb)
+    }
+    sb.push_str("\n")
+}
+
+fn vfy_build_cache_key(prog: Program, fdef: FnDef, called_fns: Vec<String>, smt_src: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("faro-verify-cache-v1\n")
+    vfy_append_fn_sig(prog, fdef, inout sb)
+    let mut ci: usize = 0
+    while ci < called_fns.len() {
+        let cidx = vfy_find_fn_idx(prog, called_fns[ci].as_str())
+        if cidx >= 0 {
+            sb.push_str("callee:")
+            vfy_append_fn_sig(prog, prog.fns[usize.from_i64(cidx)], inout sb)
+        }
+        ci = ci + 1
+    }
+    sb.push_str("smt:\n")
+    sb.push_str(smt_src)
+    let key_src = sb.finish()
+    return vfy_fnv1a_hex(key_src.as_str())
+}
+
+fn vfy_proved_status(is_total: bool, cached: bool) -> str {
+    if is_total && cached {
+        return " ... PROVED (Z3, @total, cached)\n"
+    }
+    if is_total {
+        return " ... PROVED (Z3, @total)\n"
+    }
+    if cached {
+        return " ... PROVED (Z3, cached)\n"
+    }
+    return " ... PROVED (Z3)\n"
+}
+
+fn vfy_cache_path(fn_name: str, hash_hex: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(".faro-cache/verify/")
+    sb.push_str(fn_name)
+    sb.push_str("_")
+    sb.push_str(hash_hex)
+    sb.push_str(".ok")
+    return sb.finish()
+}
+
+fn vfy_write_cache(cache_path: str) uses [Alloc, Fs] {
+    match Fs.create_dir_all(".faro-cache/verify") {
+        Ok(_) => {},
+        Err(_) => { return },
+    }
+    match Fs.write(cache_path, "PROVED\n") {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+}
+
+fn verify_run_z3_opts(
+    prog: Program,
+    use_cache: bool,
+    translation_check: bool,
+    inout out_report: String,
+    inout out_proved: Vec<String>,
+) -> i32 uses [Alloc, Env, Fs, Process] {
     let mut proved: i64 = 0
     let mut failed: i64 = 0
     let mut skipped: i64 = 0
@@ -323,29 +1967,72 @@ fn verify_run_z3(prog: Program, inout out_report: String, inout out_proved: Vec<
 
     let td = Env.temp_dir()
     let smt_path = vfy_join_path(td.as_str(), "faroc_vc.smt2")
+    let tcheck_path = vfy_join_path(td.as_str(), "faroc_tcheck.smt2")
+
+    let mut c11_src = "".to_string()
+    if translation_check {
+        c11_src = emit_c11_program(prog, false)
+    }
 
     let mut fi: usize = 0
     while fi < prog.fns.len() {
         let fdef = prog.fns[fi]
-        if fdef.ens_len <= 0 {
+        if fdef.ens_len <= 0 && !fdef.is_total {
             fi = fi + 1
             continue
         }
 
-        let mut can_verify = fdef.tp_len == 0 && vfy_is_smt_type(fdef.ret_ty)
-        let mut env_names: Vec<String> = Vec.new()
-        let mut env_vals: Vec<String> = Vec.new()
+        let allow_unit_ret = fdef.is_total && fdef.ens_len == 0
+        let mut can_verify = fdef.tp_len == 0 && (vfy_is_smt_type(fdef.ret_ty) || (allow_unit_ret && fdef.ret_ty.kind == TypeKind.TyUnit))
+        let mut ctx = VfyCtx(
+            prog: prog,
+            cur_fn_idx: fi,
+            env_names: Vec.new(),
+            env_vals: Vec.new(),
+            param_names: Vec.new(),
+            param_vals: Vec.new(),
+            arr_names: Vec.new(),
+            arr_lens: Vec.new(),
+            arr_elem_sorts: Vec.new(),
+            arr_declared: Vec.new(),
+            fn_decls: Vec.new(),
+            fn_declared: Vec.new(),
+            called_fns: Vec.new(),
+            pc_stack: Vec.new(),
+            obs: Vec.new(),
+            ob_is_term: Vec.new(),
+            extra_decls: Vec.new(),
+            extra_assumes: Vec.new(),
+            next_id: 0,
+            has_loop: false,
+            has_rec_call: false,
+            rec_dec_failed: false,
+            unsupported: false,
+        )
 
+        let mut unsigned_guards: Vec<String> = Vec.new()
         if can_verify {
             let mut pi: i64 = 0
             while pi < fdef.param_len {
                 let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-                if p.is_inout || !vfy_is_smt_type(p.ty) {
+                if p.is_inout || !vfy_is_param_supported(p.ty) {
                     can_verify = false
                     break
                 }
-                env_names.push(p.name)
-                env_vals.push(vfy_smt_ident(p.name.as_str()))
+                if p.ty.kind == TypeKind.TyArray {
+                    ctx.arr_names.push(p.name)
+                    ctx.arr_lens.push(p.ty.array_len)
+                    ctx.arr_elem_sorts.push(vfy_array_elem_sort(prog, p.ty))
+                } else {
+                    let smt_id = vfy_smt_ident(p.name.as_str())
+                    ctx.env_names.push(p.name)
+                    ctx.env_vals.push(smt_id.as_str().to_string())
+                    ctx.param_names.push(p.name)
+                    ctx.param_vals.push(smt_id.as_str().to_string())
+                    if vfy_is_unsigned_type(p.ty) {
+                        unsigned_guards.push(vfy_wrap_binary(">=", smt_id.as_str(), "0"))
+                    }
+                }
                 pi = pi + 1
             }
         }
@@ -355,7 +2042,7 @@ fn verify_run_z3(prog: Program, inout out_report: String, inout out_proved: Vec<
             let mut ri: i64 = 0
             while ri < fdef.req_len {
                 let rid = prog.expr_ids[usize.from_i64(fdef.req_start + ri)]
-                let r_res = vfy_expr_to_smt(prog, rid, env_names, env_vals, false)
+                let r_res = vfy_expr_to_smt_inner(inout ctx, rid, false, "result", false)
                 if !r_res.ok {
                     can_verify = false
                     break
@@ -367,19 +2054,18 @@ fn verify_run_z3(prog: Program, inout out_report: String, inout out_proved: Vec<
 
         let mut body_res = SmtRes(ok: false, smt: "".to_string())
         if can_verify {
-            let mut next_let: i64 = 0
-            body_res = vfy_stmts_to_smt(prog, fdef.body_stmt_start, fdef.body_stmt_len, 0, inout env_names, inout env_vals, inout next_let, -1)
-            if !body_res.ok {
+            body_res = vfy_stmts_to_smt(inout ctx, fdef.body_stmt_start, fdef.body_stmt_len, 0, -1)
+            if fdef.ens_len > 0 && !body_res.ok {
                 can_verify = false
             }
         }
 
         let mut ens_smts: Vec<String> = Vec.new()
-        if can_verify {
+        if can_verify && fdef.ens_len > 0 {
             let mut ei: i64 = 0
             while ei < fdef.ens_len {
                 let eid = prog.expr_ids[usize.from_i64(fdef.ens_start + ei)]
-                let e_res = vfy_expr_to_smt(prog, eid, env_names, env_vals, true)
+                let e_res = vfy_expr_to_smt_inner(inout ctx, eid, true, "result", false)
                 if !e_res.ok {
                     can_verify = false
                     break
@@ -389,29 +2075,64 @@ fn verify_run_z3(prog: Program, inout out_report: String, inout out_proved: Vec<
             }
         }
 
-        if !can_verify || ens_smts.len() == 0 {
-            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
-            skipped = skipped + 1
+        if fdef.is_total && (ctx.has_loop || ctx.rec_dec_failed || (ctx.has_rec_call && fdef.dec_expr < 0)) {
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (@total loop/recursion unproved)\n")
+            failed = failed + 1
+            fi = fi + 1
+            continue
+        }
+
+        if !can_verify || (fdef.ens_len > 0 && ens_smts.len() == 0) || (fdef.is_total && ctx.unsupported) {
+            if fdef.is_total {
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (@total loop/recursion unproved)\n")
+                failed = failed + 1
+            } else {
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
+                skipped = skipped + 1
+            }
             fi = fi + 1
             continue
         }
 
         let mut smt_sb = StringBuilder.new()
-        smt_sb.push_str("(set-logic QF_LIA)\n")
+        smt_sb.push_str("(set-logic ALL)\n")
         let mut pi: i64 = 0
         while pi < fdef.param_len {
             let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-            smt_sb.push_str("(declare-const ")
-            smt_sb.push_str(env_vals[usize.from_i64(pi)].as_str())
-            smt_sb.push_str(" ")
-            smt_sb.push_str(vfy_smt_sort(p.ty))
-            smt_sb.push_str(")\n")
+            if p.ty.kind != TypeKind.TyArray {
+                smt_sb.push_str("(declare-const ")
+                smt_sb.push_str(vfy_smt_ident(p.name.as_str()).as_str())
+                smt_sb.push_str(" ")
+                smt_sb.push_str(vfy_smt_sort(p.ty))
+                smt_sb.push_str(")\n")
+            }
             pi = pi + 1
         }
-        smt_sb.push_str("(declare-const result ")
-        smt_sb.push_str(vfy_smt_sort(fdef.ret_ty))
-        smt_sb.push_str(")\n")
+        if vfy_is_smt_type(fdef.ret_ty) {
+            smt_sb.push_str("(declare-const result ")
+            smt_sb.push_str(vfy_smt_sort(fdef.ret_ty))
+            smt_sb.push_str(")\n")
+        }
+        let mut di: usize = 0
+        while di < ctx.fn_decls.len() {
+            smt_sb.push_str(ctx.fn_decls[di].as_str())
+            smt_sb.push_str("\n")
+            di = di + 1
+        }
+        di = 0
+        while di < ctx.extra_decls.len() {
+            smt_sb.push_str(ctx.extra_decls[di].as_str())
+            smt_sb.push_str("\n")
+            di = di + 1
+        }
 
+        let mut gi: usize = 0
+        while gi < unsigned_guards.len() {
+            smt_sb.push_str("(assert ")
+            smt_sb.push_str(unsigned_guards[gi].as_str())
+            smt_sb.push_str(")\n")
+            gi = gi + 1
+        }
         let mut ri: usize = 0
         while ri < req_smts.len() {
             smt_sb.push_str("(assert ")
@@ -419,81 +2140,176 @@ fn verify_run_z3(prog: Program, inout out_report: String, inout out_proved: Vec<
             smt_sb.push_str(")\n")
             ri = ri + 1
         }
-        smt_sb.push_str("(assert (= result ")
-        smt_sb.push_str(body_res.smt.as_str())
-        smt_sb.push_str("))\n")
-
-        smt_sb.push_str("(assert (not ")
-        if ens_smts.len() == 1 {
-            smt_sb.push_str(ens_smts[0].as_str())
-        } else {
-            smt_sb.push_str("(and")
-            let mut ei: usize = 0
-            while ei < ens_smts.len() {
-                smt_sb.push_str(" ")
-                smt_sb.push_str(ens_smts[ei].as_str())
-                ei = ei + 1
-            }
-            smt_sb.push_str(")")
+        let mut ai: usize = 0
+        while ai < ctx.extra_assumes.len() {
+            smt_sb.push_str("(assert ")
+            smt_sb.push_str(ctx.extra_assumes[ai].as_str())
+            smt_sb.push_str(")\n")
+            ai = ai + 1
         }
-        smt_sb.push_str("))\n")
-        smt_sb.push_str("(check-sat)\n")
+
+        let mut check_count: usize = 0
+        let mut oi: usize = 0
+        while oi < ctx.obs.len() {
+            smt_sb.push_str("(push)\n(assert ")
+            smt_sb.push_str(ctx.obs[oi].as_str())
+            smt_sb.push_str(")\n(check-sat)\n(pop)\n")
+            check_count = check_count + 1
+            oi = oi + 1
+        }
+        if ens_smts.len() > 0 && body_res.ok {
+            smt_sb.push_str("(push)\n")
+            smt_sb.push_str("(assert (= result ")
+            smt_sb.push_str(body_res.smt.as_str())
+            smt_sb.push_str("))\n")
+            smt_sb.push_str("(assert (not ")
+            if ens_smts.len() == 1 {
+                smt_sb.push_str(ens_smts[0].as_str())
+            } else {
+                smt_sb.push_str("(and")
+                let mut ei: usize = 0
+                while ei < ens_smts.len() {
+                    smt_sb.push_str(" ")
+                    smt_sb.push_str(ens_smts[ei].as_str())
+                    ei = ei + 1
+                }
+                smt_sb.push_str(")")
+            }
+            smt_sb.push_str("))\n(check-sat)\n(pop)\n")
+            check_count = check_count + 1
+        }
         let smt_src = smt_sb.finish()
 
-        let mut wrote = false
-        match Fs.write(smt_path.as_str(), smt_src.as_str()) {
-            Ok(_) => { wrote = true },
-            Err(_) => { wrote = false },
-        }
-        if !wrote {
-            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
-            skipped = skipped + 1
-            fi = fi + 1
-            continue
-        }
+        let hash_hex = vfy_build_cache_key(prog, fdef, ctx.called_fns, smt_src.as_str())
+        let cpath = vfy_cache_path(fdef.name.as_str(), hash_hex.as_str())
 
-        let mut exec_ok = false
-        let mut exit_code: i32 = 1
-        let mut stdout_s = "".to_string()
-        match Process.exec("z3", ["-smt2".to_string(), smt_path.as_str().to_string()]) {
-            Ok(out) => {
-                exec_ok = true
-                exit_code = out.code
-                stdout_s = out.stdout
-            },
-            Err(_) => {
-                exec_ok = false
-            },
-        }
-        if !exec_ok {
-            match Process.exec("/opt/homebrew/bin/z3", ["-smt2".to_string(), smt_path.as_str().to_string()]) {
-                Ok(out) => {
-                    exec_ok = true
-                    exit_code = out.code
-                    stdout_s = out.stdout
-                },
-                Err(_) => {
-                    exec_ok = false
-                },
+        let mut fn_proved = false
+        if use_cache && Fs.exists(cpath.as_str()) {
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status(fdef.is_total, true))
+            out_proved.push(fdef.name)
+            proved = proved + 1
+            fn_proved = true
+        } else if check_count == 0 && fdef.is_total {
+            vfy_write_cache(cpath.as_str())
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status(true, false))
+            out_proved.push(fdef.name)
+            proved = proved + 1
+            fn_proved = true
+        } else {
+            let mut exit_code: i32 = 1
+            let mut stdout_s = "".to_string()
+            let exec_ok = vfy_exec_z3(smt_src.as_str(), smt_path.as_str(), inout stdout_s, inout exit_code)
+            let lines = vfy_split_lines(stdout_s.as_str())
+            let mut all_unsat = exec_ok && exit_code == 0 && lines.len() == check_count
+            let mut saw_sat = false
+            let mut saw_term_sat = false
+            let mut li: usize = 0
+            while li < lines.len() {
+                let l = lines[li].as_str()
+                if ast_str_eq(l, "sat") {
+                    saw_sat = true
+                    all_unsat = false
+                    if li < ctx.ob_is_term.len() && ctx.ob_is_term[li] {
+                        saw_term_sat = true
+                    }
+                } else if !ast_str_eq(l, "unsat") {
+                    all_unsat = false
+                }
+                li = li + 1
+            }
+
+            if all_unsat {
+                vfy_write_cache(cpath.as_str())
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status(fdef.is_total, false))
+                out_proved.push(fdef.name)
+                proved = proved + 1
+                fn_proved = true
+            } else if saw_term_sat {
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (@total loop/recursion unproved)\n")
+                failed = failed + 1
+            } else if saw_sat {
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (counterexample)\n")
+                failed = failed + 1
+            } else if fdef.is_total {
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (@total loop/recursion unproved)\n")
+                failed = failed + 1
+            } else {
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
+                skipped = skipped + 1
             }
         }
 
-        match Fs.remove_file(smt_path.as_str()) {
-            Ok(_) => {},
-            Err(_) => {},
-        }
+        if translation_check && fn_proved && body_res.ok && vfy_is_smt_type(fdef.ret_ty) {
+            let c11_res = vfy_c11_fn_to_smt(c11_src.as_str(), fdef, prog)
+            if !c11_res.ok {
+                vfy_append_line(inout rep_sb, "translation-check ", fdef.name.as_str(), " ... MISMATCH\n")
+                failed = failed + 1
+            } else {
+                let mut tsb = StringBuilder.new()
+                tsb.push_str("(set-logic ALL)\n")
+                let mut tpi: i64 = 0
+                while tpi < fdef.param_len {
+                    let p = prog.params[usize.from_i64(fdef.param_start + tpi)]
+                    if p.ty.kind != TypeKind.TyArray {
+                        tsb.push_str("(declare-const ")
+                        tsb.push_str(vfy_smt_ident(p.name.as_str()).as_str())
+                        tsb.push_str(" ")
+                        tsb.push_str(vfy_smt_sort(p.ty))
+                        tsb.push_str(")\n")
+                    }
+                    tpi = tpi + 1
+                }
+                let mut tdi: usize = 0
+                while tdi < ctx.fn_decls.len() {
+                    tsb.push_str(ctx.fn_decls[tdi].as_str())
+                    tsb.push_str("\n")
+                    tdi = tdi + 1
+                }
+                tdi = 0
+                while tdi < ctx.extra_decls.len() {
+                    tsb.push_str(ctx.extra_decls[tdi].as_str())
+                    tsb.push_str("\n")
+                    tdi = tdi + 1
+                }
+                let mut tgi: usize = 0
+                while tgi < unsigned_guards.len() {
+                    tsb.push_str("(assert ")
+                    tsb.push_str(unsigned_guards[tgi].as_str())
+                    tsb.push_str(")\n")
+                    tgi = tgi + 1
+                }
+                let mut tri: usize = 0
+                while tri < req_smts.len() {
+                    tsb.push_str("(assert ")
+                    tsb.push_str(req_smts[tri].as_str())
+                    tsb.push_str(")\n")
+                    tri = tri + 1
+                }
+                let mut tai: usize = 0
+                while tai < ctx.extra_assumes.len() {
+                    tsb.push_str("(assert ")
+                    tsb.push_str(ctx.extra_assumes[tai].as_str())
+                    tsb.push_str(")\n")
+                    tai = tai + 1
+                }
+                tsb.push_str("(assert (not (= ")
+                tsb.push_str(body_res.smt.as_str())
+                tsb.push_str(" ")
+                tsb.push_str(c11_res.smt.as_str())
+                tsb.push_str(")))\n(check-sat)\n")
+                let tsmt = tsb.finish()
 
-        let trimmed = stdout_s.as_str().trim()
-        if exec_ok && exit_code == 0 && trimmed.starts_with("unsat") {
-            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... PROVED (Z3)\n")
-            out_proved.push(fdef.name)
-            proved = proved + 1
-        } else if exec_ok && exit_code == 0 && trimmed.starts_with("sat") {
-            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (counterexample)\n")
-            failed = failed + 1
-        } else {
-            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
-            skipped = skipped + 1
+                let mut tcode: i32 = 1
+                let mut tout = "".to_string()
+                let tok = vfy_exec_z3(tsmt.as_str(), tcheck_path.as_str(), inout tout, inout tcode)
+                let ttrimmed = tout.as_str().trim()
+                if tok && tcode == 0 && ttrimmed.starts_with("unsat") {
+                    vfy_append_line(inout rep_sb, "translation-check ", fdef.name.as_str(), " ... EQUIVALENT (Z3: AST == C11)\n")
+                } else {
+                    vfy_append_line(inout rep_sb, "translation-check ", fdef.name.as_str(), " ... MISMATCH\n")
+                    failed = failed + 1
+                }
+            }
         }
 
         fi = fi + 1
@@ -516,19 +2332,138 @@ fn verify_run_z3(prog: Program, inout out_report: String, inout out_proved: Vec<
 
 pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 uses [Alloc, Env, Fs, Process] {
     let mut proved_fns: Vec<String> = Vec.new()
-    return verify_run_z3(prog, inout out_report, inout proved_fns)
+    return verify_run_z3_opts(prog, true, false, inout out_report, inout proved_fns)
 }
 
 pub fn verify_collect_proved_fns(prog: Program) -> Vec<String> uses [Alloc, Env, Fs, Process] {
     let mut report = "".to_string()
     let mut proved_fns: Vec<String> = Vec.new()
-    let _ = verify_run_z3(prog, inout report, inout proved_fns)
+    let _ = verify_run_z3_opts(prog, true, false, inout report, inout proved_fns)
     return proved_fns
 }
 
-pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process] {
+pub fn verify_program_z3_opts(prog: Program, use_cache: bool, translation_check: bool) -> i32 uses [Alloc, Env, Fs, Io, Process] {
     let mut report = "".to_string()
-    let code = verify_program_z3_report(prog, inout report)
+    let mut proved_fns: Vec<String> = Vec.new()
+    let code = verify_run_z3_opts(prog, use_cache, translation_check, inout report, inout proved_fns)
     Io.print(report.as_str())
     return code
+}
+
+pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process] {
+    return verify_program_z3_opts(prog, true, false)
+}
+
+// =========================================================================
+// Anti-Contract-Weakening Guardrail (audit --baseline / faro_audit_diff)
+// =========================================================================
+
+fn audit_split_caps(caps: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let n = caps.len()
+    let mut i: usize = 0
+    while i < n {
+        while i < n && (caps.byte_at(i) == 0x2C || caps.byte_at(i) == 0x20 || caps.byte_at(i) == 0x09) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && caps.byte_at(i) != 0x2C {
+            i = i + 1
+        }
+        let item = caps.slice(start, i).trim()
+        if item.len() > 0 {
+            out.push(item.to_string())
+        }
+    }
+    return out
+}
+
+fn audit_make_reg(kind: str, fn_name: str, extra: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(kind)
+    sb.push_str(": ")
+    sb.push_str(fn_name)
+    if extra.len() > 0 {
+        sb.push_str(" ")
+        sb.push_str(extra)
+    }
+    return sb.finish()
+}
+
+pub fn audit_compare_programs_list(
+    old_prog: Program,
+    new_prog: Program,
+    inout out_regs: Vec<String>,
+    inout out_report: String,
+) -> i32 uses [Alloc] {
+    let mut fi: usize = 0
+    while fi < old_prog.fns.len() {
+        let old_fn = old_prog.fns[fi]
+        if old_fn.is_closure {
+            fi = fi + 1
+            continue
+        }
+        let nidx = vfy_find_fn_idx(new_prog, old_fn.name.as_str())
+        if nidx < 0 {
+            if old_fn.is_pub {
+                out_regs.push(audit_make_reg("PUB_FN_REMOVED", old_fn.name.as_str(), ""))
+            }
+            fi = fi + 1
+            continue
+        }
+        let new_fn = new_prog.fns[usize.from_i64(nidx)]
+        if old_fn.is_total && !new_fn.is_total {
+            out_regs.push(audit_make_reg("TOTAL_REMOVED", old_fn.name.as_str(), ""))
+        }
+        if new_fn.ens_len < old_fn.ens_len {
+            out_regs.push(audit_make_reg("ENSURE_WEAKENED", old_fn.name.as_str(), ""))
+        }
+        if new_fn.req_len > old_fn.req_len {
+            out_regs.push(audit_make_reg("REQUIRE_STRENGTHENED", old_fn.name.as_str(), ""))
+        }
+        if old_fn.dec_expr >= 0 && new_fn.dec_expr < 0 {
+            out_regs.push(audit_make_reg("DECREASES_REMOVED", old_fn.name.as_str(), ""))
+        }
+        let old_caps = audit_split_caps(old_fn.uses_caps.as_str())
+        let new_caps = audit_split_caps(new_fn.uses_caps.as_str())
+        let mut ci: usize = 0
+        while ci < new_caps.len() {
+            let cap = new_caps[ci].as_str()
+            if !vfy_has_str(old_caps, cap) {
+                let mut esb = StringBuilder.new()
+                esb.push_str("(added ")
+                esb.push_str(cap)
+                esb.push_str(")")
+                out_regs.push(audit_make_reg("CAPABILITY_EXPANDED", old_fn.name.as_str(), esb.finish().as_str()))
+            }
+            ci = ci + 1
+        }
+        fi = fi + 1
+    }
+
+    if out_regs.len() == 0 {
+        out_report = "audit baseline diff: OK (no contract or capability weakening)\n".to_string()
+        return 0
+    }
+    let mut rsb = StringBuilder.new()
+    let mut ri: usize = 0
+    while ri < out_regs.len() {
+        rsb.push_str("REGRESSION ")
+        rsb.push_str(out_regs[ri].as_str())
+        rsb.push_str("\n")
+        ri = ri + 1
+    }
+    rsb.push_str("audit baseline diff: FAILED (")
+    rsb.push_str(i64.from_usize(out_regs.len()).to_string().as_str())
+    rsb.push_str(" regression(s))\n")
+    out_report = rsb.finish()
+    return 1
+}
+
+pub fn audit_compare_programs(old_prog: Program, new_prog: Program, inout out_report: String) -> i32 uses [Alloc] {
+    let mut regs: Vec<String> = Vec.new()
+    return audit_compare_programs_list(old_prog, new_prog, inout regs, inout out_report)
 }

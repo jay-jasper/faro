@@ -15,6 +15,7 @@ struct IdRange {
 struct FnAttrs {
     is_test: bool,
     is_bench: bool,
+    is_total: bool,
     export_name: String,
     is_repr_c: bool,
     is_packed: bool,
@@ -890,6 +891,7 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
             is_pub: false,
             is_test: false,
             is_bench: false,
+            is_total: false,
             is_panic_handler: false,
             is_interrupt: false,
             export_name: "".to_string(),
@@ -905,6 +907,7 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
             req_len: 0,
             ens_start: 0,
             ens_len: 0,
+            dec_expr: -1,
             body_stmt_start: body.start,
             body_stmt_len: body.len,
             decl_line: tok.line,
@@ -2056,6 +2059,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
 
     let mut req_ids: Vec<i64> = Vec.new()
     let mut ens_ids: Vec<i64> = Vec.new()
+    let mut dec_expr: i64 = -1
     if p_eat(inout p, TokKind.KwContract) {
         let _ = p_expect(inout p, TokKind.LBrace, "'{'")
         p_skip_semis(inout p)
@@ -2064,8 +2068,11 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
                 req_ids.push(p_parse_expr(inout p, inout prog, true))
             } else if p_eat(inout p, TokKind.KwEnsure) {
                 ens_ids.push(p_parse_expr(inout p, inout prog, true))
+            } else if p_at(p, TokKind.Ident) && ast_str_eq(p_cur(p).text.as_str(), "decreases") {
+                let _ = p_bump(inout p)
+                dec_expr = p_parse_expr(inout p, inout prog, true)
             } else {
-                p_fail(inout p, p_cur(p), "expected 'require' or 'ensure' in contract block")
+                p_fail(inout p, p_cur(p), "expected 'require', 'ensure', or 'decreases' in contract block")
                 break
             }
             p_skip_semis(inout p)
@@ -2081,6 +2088,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
         is_pub: is_pub,
         is_test: attrs.is_test,
         is_bench: attrs.is_bench,
+        is_total: attrs.is_total,
         is_panic_handler: attrs.is_panic_handler,
         is_interrupt: attrs.is_interrupt,
         export_name: attrs.export_name,
@@ -2096,6 +2104,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
         req_len: req_range.len,
         ens_start: ens_range.start,
         ens_len: ens_range.len,
+        dec_expr: dec_expr,
         body_stmt_start: body.start,
         body_stmt_len: body.len,
         decl_line: raw_fname_tok.line,
@@ -2116,6 +2125,7 @@ fn p_parse_fn_def(inout p: Parser, inout prog: Program, is_pub: bool, attrs: FnA
 fn p_parse_attrs(inout p: Parser) -> FnAttrs {
     let mut is_test = false
     let mut is_bench = false
+    let mut is_total = false
     let mut export_name = "".to_string()
     let mut is_repr_c = false
     let mut is_packed = false
@@ -2132,6 +2142,11 @@ fn p_parse_attrs(inout p: Parser) -> FnAttrs {
             }
         } else if ast_str_eq(attr_name.as_str(), "bench") {
             is_bench = true
+            if p_at(p, TokKind.LParen) {
+                p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
+            }
+        } else if ast_str_eq(attr_name.as_str(), "total") {
+            is_total = true
             if p_at(p, TokKind.LParen) {
                 p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
             }
@@ -2187,6 +2202,7 @@ fn p_parse_attrs(inout p: Parser) -> FnAttrs {
     return FnAttrs(
         is_test: is_test,
         is_bench: is_bench,
+        is_total: is_total,
         export_name: export_name,
         is_repr_c: is_repr_c,
         is_packed: is_packed,

@@ -795,6 +795,18 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
         }
         seen_fns.push(fdef.name)
 
+        if fdef.is_total && fdef.uses_caps.as_str().trim().len() > 0 {
+            let mut sb = StringBuilder.new()
+            sb.push_str("E_TOTAL_IMPURE: @total function must be pure (no uses [...]) in '")
+            sb.push_str(fdef.name.as_str())
+            sb.push_str("'")
+            return CheckDiag(
+                msg: sb.finish(),
+                line: fdef.decl_line,
+                col: fdef.decl_col,
+            )
+        }
+
         let f_tparams = chk_collect_tparams(prog, fdef.tp_start, fdef.tp_len)
         let mut pi: i64 = 0
         while pi < fdef.param_len {

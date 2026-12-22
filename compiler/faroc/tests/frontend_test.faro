@@ -1199,7 +1199,12 @@ fn test_mcp_server_dispatch() {
     assert(std_r.as_str().contains("std/core"))
     assert(std_r.as_str().contains("std/compress"))
     assert(std_r.as_str().contains("std/db"))
-    assert(std_r.as_str().contains("\\\"count\\\":21"))
+    assert(std_r.as_str().contains("\\\"count\\\":23"))
+
+    let adiff = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_audit_diff\",\"arguments\":{\"baseline_code\":\"@total\\npub fn f(n: i64) -> i64 contract { require n >= 0 ensure result >= 0 } { return n }\",\"code\":\"pub fn f(n: i64) -> i64 uses [Io] { return n }\"}}}")
+    assert(adiff.as_str().contains("TOTAL_REMOVED"))
+    assert(adiff.as_str().contains("ENSURE_WEAKENED"))
+    assert(adiff.as_str().contains("CAPABILITY_EXPANDED"))
 }
 
 @test
@@ -1671,4 +1676,51 @@ fn test_os_kernel_primitives_frontend_and_codegen() {
     parse_into_program("fn f() {\n    Hardware.fence()\n}\n", inout bad2)
     assert(bad2.error_msg.len() == 0)
     assert(check_program_semantics(bad2).as_str().contains("E_MISSING_CAP"))
+}
+
+@test
+fn test_rattle_total_decreases_elide_and_audit_diff() {
+    let ok_src = "@total\npub fn sum_down(n: i64) -> i64\ncontract {\n    require n >= 0\n    decreases n\n    ensure result >= 0\n} {\n    if n <= 0 {\n        return 0\n    }\n    return n + sum_down(n - 1)\n}\n@total\npub fn table_get(tbl: [i64; 4], idx: i64) -> i64\ncontract {\n    require idx >= 0\n    require idx < 4\n} {\n    return tbl[idx]\n}\n"
+    let mut prog = program_new()
+    parse_into_program(ok_src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.fns.len() == 2)
+    assert(prog.fns[0].is_total)
+    assert(prog.fns[0].dec_expr >= 0)
+    assert(prog.fns[1].is_total)
+    assert(prog.fns[1].dec_expr < 0)
+    assert(check_program_diag(prog).msg.len() == 0)
+
+    let elided_c = emit_c11_program_opts(prog, false, false, ["table_get".to_string()])
+    assert(elided_c.as_str().contains("/* bounds elided: Z3 PROVED */"))
+    assert(!elided_c.as_str().contains("faro_slice_bounds_check("))
+
+    let fs_elided = emit_c11_freestanding_opts(prog, ["table_get".to_string()])
+    assert(fs_elided.as_str().contains("/* bounds elided: Z3 PROVED */"))
+    assert(!fs_elided.as_str().contains("faro_slice_bounds_check("))
+
+    let mut impure_prog = program_new()
+    parse_into_program("@total\nfn bad_impure() uses [Io] {\n    Io.print(\"x\")\n}\n", inout impure_prog)
+    assert(impure_prog.error_msg.len() == 0)
+    let imp_diag = check_program_diag(impure_prog)
+    assert(imp_diag.msg.as_str().contains("E_TOTAL_IMPURE"))
+
+    let mut same_report = "".to_string()
+    assert(audit_compare_programs(prog, prog, inout same_report) == 0)
+    assert(same_report.as_str().contains("audit baseline diff: OK"))
+
+    let weak_src = "pub fn sum_down(n: i64) -> i64 uses [Io]\ncontract {\n    require n >= 0\n    require n <= 100\n} {\n    return n\n}\n"
+    let mut weak_prog = program_new()
+    parse_into_program(weak_src, inout weak_prog)
+    assert(weak_prog.error_msg.len() == 0)
+    let mut regs: Vec<String> = Vec.new()
+    let mut weak_report = "".to_string()
+    let diff_code = audit_compare_programs_list(prog, weak_prog, inout regs, inout weak_report)
+    assert(diff_code == 1)
+    assert(weak_report.as_str().contains("TOTAL_REMOVED"))
+    assert(weak_report.as_str().contains("ENSURE_WEAKENED"))
+    assert(weak_report.as_str().contains("REQUIRE_STRENGTHENED"))
+    assert(weak_report.as_str().contains("DECREASES_REMOVED"))
+    assert(weak_report.as_str().contains("CAPABILITY_EXPANDED"))
+    assert(weak_report.as_str().contains("PUB_FN_REMOVED"))
 }
