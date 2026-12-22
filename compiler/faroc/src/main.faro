@@ -475,6 +475,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
     let mut verify_elide = false
     let mut emit_lib = false
     let mut emit_wasm = false
+    let mut emit_arm64_obj = false
     let mut out_bin = "".to_string()
     let mut has_out = false
     let mut header_path = "".to_string()
@@ -495,12 +496,19 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
         } else if ast_str_eq(a.as_str(), "--emit=lib") {
             emit_lib = true
             emit_wasm = false
+            emit_arm64_obj = false
         } else if ast_str_eq(a.as_str(), "--emit=wasm") {
             emit_wasm = true
             emit_lib = false
+            emit_arm64_obj = false
+        } else if ast_str_eq(a.as_str(), "--emit=arm64-obj") {
+            emit_arm64_obj = true
+            emit_lib = false
+            emit_wasm = false
         } else if ast_str_eq(a.as_str(), "--emit=bin") {
             emit_lib = false
             emit_wasm = false
+            emit_arm64_obj = false
         } else if a.as_str().starts_with("--emit=") {
             let mut sb = StringBuilder.new()
             sb.push_str("unknown emit mode for build: ")
@@ -552,7 +560,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
     }
 
     if !has_out || raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm] [--check-leaks] [--debug] [--verify-elide] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
+        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm|arm64-obj] [--check-leaks] [--debug] [--verify-elide] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
@@ -566,6 +574,11 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
     if emit_wasm {
         let wasm_bytes = emit_wasm_binary(prog)
         cli_write_file(out_bin.as_str(), wasm_bytes.as_str())
+        return
+    }
+    if emit_arm64_obj {
+        let obj_bytes = emit_arm64_macho_obj(prog)
+        cli_write_file(out_bin.as_str(), obj_bytes.as_str())
         return
     }
 

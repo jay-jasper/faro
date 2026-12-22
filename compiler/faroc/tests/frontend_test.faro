@@ -1557,3 +1557,26 @@ fn test_wasm_elide_bench_and_test_filter_codegen() {
     assert(!test_c.as_str().contains("faro_fn_test_beta()"))
     assert(test_c.as_str().contains("{\\\"ok\\\":true,\\\"passed\\\":%lld,\\\"failed\\\":0}"))
 }
+
+@test
+fn test_arm64_macho_obj_emit() {
+    let src = "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\npub fn fib(n: i64) -> i64 {\n    if n <= 1 {\n        return n\n    }\n    return fib(n - 1) + fib(n - 2)\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+
+    let obj = emit_arm64_macho_obj(prog)
+    assert(obj.len() > 208)
+    // MH_MAGIC_64 = 0xFEEDFACF (little-endian)
+    assert(obj.as_str().byte_at(0) == 0xCF)
+    assert(obj.as_str().byte_at(1) == 0xFA)
+    assert(obj.as_str().byte_at(2) == 0xED)
+    assert(obj.as_str().byte_at(3) == 0xFE)
+    // CPU_TYPE_ARM64 = 0x0100000C
+    assert(obj.as_str().byte_at(4) == 0x0C)
+    assert(obj.as_str().byte_at(7) == 0x01)
+    // MH_OBJECT = 1
+    assert(obj.as_str().byte_at(12) == 0x01)
+    assert(obj.as_str().contains("_add"))
+    assert(obj.as_str().contains("_fib"))
+}

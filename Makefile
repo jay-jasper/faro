@@ -15,6 +15,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/wasm.faro \
+	compiler/faroc/src/arm64.faro \
 	compiler/faroc/src/main.faro
 
 COMPILER_TEST_SRCS := \
@@ -29,11 +30,12 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/wasm.faro \
+	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm test-arm64 install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm test-arm64
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -152,6 +154,65 @@ test-wasm: build/faroc
 		'}' > build/wasm_smoke.faro
 	./build/faroc build --emit=wasm -o build/smoke.wasm build/wasm_smoke.faro
 	node -e 'const fs=require("fs"), assert=require("assert"); WebAssembly.instantiate(fs.readFileSync("build/smoke.wasm")).then(({instance})=>{const e=instance.exports; assert.strictEqual(e.add(19n,23n),42n); assert.strictEqual(e.fib(10n),55n); assert.strictEqual(e.gcd(48n,18n),6n); assert.strictEqual(e.sum_to(10n),55n); console.log("wasm smoke ok:", e.add(19n,23n), e.fib(10n), e.gcd(48n,18n), e.sum_to(10n));}).catch(err=>{console.error(err); process.exit(1);});'
+
+test-arm64: build/faroc
+	@mkdir -p build
+	@if [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ]; then \
+		printf '%s\n' \
+			'pub fn add(a: i64, b: i64) -> i64 {' \
+			'    return a + b' \
+			'}' \
+			'pub fn fib(n: i64) -> i64 {' \
+			'    if n <= 1 {' \
+			'        return n' \
+			'    }' \
+			'    return fib(n - 1) + fib(n - 2)' \
+			'}' \
+			'pub fn gcd(a: i64, b: i64) -> i64 {' \
+			'    let mut x = a' \
+			'    let mut y = b' \
+			'    while y != 0 {' \
+			'        let t = x % y' \
+			'        x = y' \
+			'        y = t' \
+			'    }' \
+			'    return x' \
+			'}' \
+			'pub fn sum_to(n: i64) -> i64 {' \
+			'    let mut i: i64 = 1' \
+			'    let mut acc: i64 = 0' \
+			'    while i <= n {' \
+			'        acc = acc + i' \
+			'        i = i + 1' \
+			'    }' \
+			'    return acc' \
+			'}' > build/arm64_smoke.faro; \
+		./build/faroc build --emit=arm64-obj -o build/arm64_smoke.o build/arm64_smoke.faro; \
+		printf '%s\n' \
+			'#include <assert.h>' \
+			'#include <stdint.h>' \
+			'#include <stdio.h>' \
+			'extern int64_t add(int64_t, int64_t);' \
+			'extern int64_t fib(int64_t);' \
+			'extern int64_t gcd(int64_t, int64_t);' \
+			'extern int64_t sum_to(int64_t);' \
+			'int main(void) {' \
+			'    int64_t a = add(19, 23);' \
+			'    int64_t f = fib(10);' \
+			'    int64_t g = gcd(48, 18);' \
+			'    int64_t s = sum_to(10);' \
+			'    assert(a == 42);' \
+			'    assert(f == 55);' \
+			'    assert(g == 6);' \
+			'    assert(s == 55);' \
+			'    printf("arm64 native smoke ok: add=%lld fib=%lld gcd=%lld sum_to=%lld\n", (long long)a, (long long)f, (long long)g, (long long)s);' \
+			'    return 0;' \
+			'}' > build/arm64_host.c; \
+		$(CC) -std=c11 -Wall -Wextra -Werror build/arm64_host.c build/arm64_smoke.o -o build/arm64_host; \
+		./build/arm64_host; \
+	else \
+		echo "skipping test-arm64 (requires Darwin arm64)"; \
+	fi
 
 install: build/faroc
 	install -d $(PREFIX)/bin $(PREFIX)/share/faro
