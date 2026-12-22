@@ -1,15 +1,19 @@
-; Gutter Play button next to `fn main()`
+; Gutter Play button next to `fn main(...)` (with or without `uses [...]`)
 (
-  (function_item
-    name: (identifier) @run
-    (#eq? @run "main"))
+  (_
+    "fn"
+    .
+    (identifier) @run)
+  (#eq? @run "main")
   (#set! tag faro-run)
 )
 
-; Gutter Play button next to `fn test_*()`
+; Gutter Play button next to `fn test_*(...)` (with or without `uses [...]`)
 (
-  (function_item
-    name: (identifier) @run
-    (#match? @run "^test_"))
+  (_
+    "fn"
+    .
+    (identifier) @run)
+  (#match? @run "^test_")
   (#set! tag faro-test)
 )
