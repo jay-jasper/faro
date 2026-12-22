@@ -1,0 +1,141 @@
+pub struct CsvRow {
+    pub cols: Vec<String>,
+}
+
+fn csv_parse_row_from(src: str, start: usize, stop_at_eol: bool, inout next_pos: usize) -> Vec<String> uses [Alloc] {
+    let mut fields: Vec<String> = Vec.new()
+    let n = src.len()
+    let mut i = start
+    while true {
+        if i < n && src.byte_at(i) == 0x22 {
+            i = i + 1
+            let mut sb = StringBuilder.new()
+            while i < n {
+                let b = src.byte_at(i)
+                if b == 0x22 {
+                    if i + 1 < n && src.byte_at(i + 1) == 0x22 {
+                        sb.push_byte(0x22)
+                        i = i + 2
+                    } else {
+                        i = i + 1
+                        break
+                    }
+                } else {
+                    sb.push_byte(b)
+                    i = i + 1
+                }
+            }
+            while i < n && src.byte_at(i) != 0x2C {
+                if stop_at_eol && (src.byte_at(i) == 0x0D || src.byte_at(i) == 0x0A) {
+                    break
+                }
+                i = i + 1
+            }
+            fields.push(sb.finish())
+        } else {
+            let f_start = i
+            while i < n && src.byte_at(i) != 0x2C {
+                if stop_at_eol && (src.byte_at(i) == 0x0D || src.byte_at(i) == 0x0A) {
+                    break
+                }
+                i = i + 1
+            }
+            fields.push(src.slice(f_start, i).to_string())
+        }
+
+        if i < n && src.byte_at(i) == 0x2C {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+
+    if stop_at_eol && i < n {
+        if src.byte_at(i) == 0x0D {
+            i = i + 1
+        }
+        if i < n && src.byte_at(i) == 0x0A {
+            i = i + 1
+        }
+    }
+    next_pos = i
+    return fields
+}
+
+pub fn csv_parse_line(line: str) -> Vec<String> uses [Alloc] {
+    if line.len() == 0 {
+        return Vec.new()
+    }
+    let mut next_pos: usize = 0
+    return csv_parse_row_from(line, 0, false, inout next_pos)
+}
+
+fn csv_needs_quoting(field: str) -> bool {
+    let n = field.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = field.byte_at(i)
+        if b == 0x2C || b == 0x22 || b == 0x0A || b == 0x0D {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn csv_format_row(fields: Vec<String>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < fields.len() {
+        if i > 0 {
+            sb.push_byte(0x2C)
+        }
+        let field = fields.at(i).as_str()
+        if csv_needs_quoting(field) {
+            sb.push_byte(0x22)
+            let flen = field.len()
+            let mut j: usize = 0
+            while j < flen {
+                let b = field.byte_at(j)
+                if b == 0x22 {
+                    sb.push_byte(0x22)
+                }
+                sb.push_byte(b)
+                j = j + 1
+            }
+            sb.push_byte(0x22)
+        } else {
+            sb.push_str(field)
+        }
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+pub fn csv_parse_table(src: str) -> Vec<CsvRow> uses [Alloc] {
+    let mut rows: Vec<CsvRow> = Vec.new()
+    let n = src.len()
+    let mut pos: usize = 0
+    while pos < n {
+        let mut next_pos: usize = pos
+        let cols = csv_parse_row_from(src, pos, true, inout next_pos)
+        rows.push(CsvRow(cols: cols))
+        if next_pos <= pos {
+            break
+        }
+        pos = next_pos
+    }
+    return rows
+}
+
+pub fn csv_format_table(rows: Vec<CsvRow>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < rows.len() {
+        let line = csv_format_row(rows.at(i).cols)
+        sb.push_str(line.as_str())
+        sb.push_byte(0x0A)
+        i = i + 1
+    }
+    return sb.finish()
+}

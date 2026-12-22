@@ -1,0 +1,130 @@
+pub struct SplitUrl {
+    pub path: String,
+    pub query: String,
+}
+
+fn url_is_unreserved(b: u8) -> bool {
+    if b >= 0x41 && b <= 0x5A {
+        return true
+    }
+    if b >= 0x61 && b <= 0x7A {
+        return true
+    }
+    if b >= 0x30 && b <= 0x39 {
+        return true
+    }
+    return b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E
+}
+
+fn url_hex_upper(n: u8) -> u8 {
+    if n < 10 {
+        return 0x30 + n
+    }
+    return 0x41 + (n - 10)
+}
+
+fn url_hex_val(b: u8) -> i64 {
+    if b >= 0x30 && b <= 0x39 {
+        return i64.from_u8(b - 0x30)
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return i64.from_u8(b - 0x41) + 10
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return i64.from_u8(b - 0x61) + 10
+    }
+    return -1
+}
+
+pub fn url_encode(s: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if url_is_unreserved(b) {
+            sb.push_byte(b)
+        } else {
+            sb.push_byte(0x25)
+            sb.push_byte(url_hex_upper(b / 16))
+            sb.push_byte(url_hex_upper(b % 16))
+        }
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+pub fn url_decode(s: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x2B {
+            sb.push_byte(0x20)
+            i = i + 1
+        } else if b == 0x25 && i + 2 < n {
+            let hi = url_hex_val(s.byte_at(i + 1))
+            let lo = url_hex_val(s.byte_at(i + 2))
+            if hi >= 0 && lo >= 0 {
+                sb.push_byte(u8.from_i64(hi * 16 + lo))
+                i = i + 3
+            } else {
+                sb.push_byte(b)
+                i = i + 1
+            }
+        } else {
+            sb.push_byte(b)
+            i = i + 1
+        }
+    }
+    return sb.finish()
+}
+
+pub fn split_path_and_query(target: str) -> SplitUrl uses [Alloc] {
+    let n = target.len()
+    let mut i: usize = 0
+    while i < n {
+        if target.byte_at(i) == 0x3F {
+            return SplitUrl(
+                path: target.slice(0, i).to_string(),
+                query: target.slice(i + 1, n).to_string(),
+            )
+        }
+        i = i + 1
+    }
+    return SplitUrl(
+        path: target.to_string(),
+        query: "".to_string(),
+    )
+}
+
+pub fn parse_query_string(qs: str) -> Map<String, String> uses [Alloc] {
+    let mut out: Map<String, String> = Map.new()
+    let n = qs.len()
+    let mut pos: usize = 0
+    while pos < n {
+        let mut amp = pos
+        while amp < n && qs.byte_at(amp) != 0x26 {
+            amp = amp + 1
+        }
+        let part = qs.slice(pos, amp)
+        if part.len() > 0 {
+            let plen = part.len()
+            let mut eq: usize = 0
+            while eq < plen && part.byte_at(eq) != 0x3D {
+                eq = eq + 1
+            }
+            if eq < plen {
+                let k = url_decode(part.slice(0, eq))
+                let v = url_decode(part.slice(eq + 1, plen))
+                let _ = out.insert(k, v)
+            } else {
+                let k = url_decode(part)
+                let _ = out.insert(k, "".to_string())
+            }
+        }
+        pos = amp + 1
+    }
+    return out
+}

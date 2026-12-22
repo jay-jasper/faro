@@ -1,0 +1,80 @@
+pub struct RouteMatch {
+    pub matched: bool,
+    pub params: Map<String, String>,
+}
+
+fn route_split_segments(s: str) -> Vec<String> uses [Alloc] {
+    let mut segs: Vec<String> = Vec.new()
+    let n = s.len()
+    if n == 0 {
+        return segs
+    }
+    let mut pos: usize = 0
+    if s.byte_at(0) == 0x2F {
+        pos = 1
+    }
+    if pos == n {
+        return segs
+    }
+    while pos <= n {
+        let mut slash = pos
+        while slash < n && s.byte_at(slash) != 0x2F {
+            slash = slash + 1
+        }
+        segs.push(s.slice(pos, slash).to_string())
+        if slash == n {
+            break
+        }
+        pos = slash + 1
+    }
+    return segs
+}
+
+pub fn route_match(pattern: str, path: str) -> RouteMatch uses [Alloc] {
+    let p_segs = route_split_segments(pattern)
+    let s_segs = route_split_segments(path)
+    let mut params: Map<String, String> = Map.new()
+
+    let plen = p_segs.len()
+    let slen = s_segs.len()
+    let mut pi: usize = 0
+    let mut si: usize = 0
+
+    while pi < plen {
+        let p_seg = p_segs.at(pi).as_str()
+        if p_seg.eq("*") {
+            if pi + 1 == plen {
+                return RouteMatch(matched: true, params: params)
+            }
+            if si >= slen {
+                return RouteMatch(matched: false, params: Map.new())
+            }
+            pi = pi + 1
+            si = si + 1
+            continue
+        }
+        if si >= slen {
+            return RouteMatch(matched: false, params: Map.new())
+        }
+        let s_seg = s_segs.at(si).as_str()
+        if p_seg.len() > 1 && p_seg.byte_at(0) == 0x3A {
+            if s_seg.len() == 0 {
+                return RouteMatch(matched: false, params: Map.new())
+            }
+            let key = p_seg.slice(1, p_seg.len()).to_string()
+            let val = s_seg.to_string()
+            let _ = params.insert(key, val)
+        } else {
+            if !p_seg.eq(s_seg) {
+                return RouteMatch(matched: false, params: Map.new())
+            }
+        }
+        pi = pi + 1
+        si = si + 1
+    }
+
+    if si != slen {
+        return RouteMatch(matched: false, params: Map.new())
+    }
+    return RouteMatch(matched: true, params: params)
+}

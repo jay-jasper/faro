@@ -1,0 +1,94 @@
+@test
+fn test_csv_parse_line_simple_and_edge_cases() {
+    assert(csv_parse_line("").is_empty())
+
+    let simple = csv_parse_line("alice,30,admin")
+    assert(simple.len() == 3)
+    assert(simple[0].as_str().eq("alice"))
+    assert(simple[1].as_str().eq("30"))
+    assert(simple[2].as_str().eq("admin"))
+
+    // Empty trailing and leading fields
+    let trailing = csv_parse_line("a,b,")
+    assert(trailing.len() == 3)
+    assert(trailing[0].as_str().eq("a"))
+    assert(trailing[1].as_str().eq("b"))
+    assert(trailing[2].as_str().eq(""))
+
+    let two_empty = csv_parse_line(",")
+    assert(two_empty.len() == 2)
+    assert(two_empty[0].as_str().eq(""))
+    assert(two_empty[1].as_str().eq(""))
+
+    let quoted_empty = csv_parse_line("\"\"")
+    assert(quoted_empty.len() == 1)
+    assert(quoted_empty[0].as_str().eq(""))
+}
+
+@test
+fn test_csv_quoted_commas_and_escaped_quotes() {
+    let line = "\"hello, world\",\"say \"\"hi\"\"\",plain,\"\""
+    let fields = csv_parse_line(line)
+    assert(fields.len() == 4)
+    assert(fields[0].as_str().eq("hello, world"))
+    assert(fields[1].as_str().eq("say \"hi\""))
+    assert(fields[2].as_str().eq("plain"))
+    assert(fields[3].as_str().eq(""))
+
+    let formatted = csv_format_row(fields)
+    assert(formatted.as_str().eq("\"hello, world\",\"say \"\"hi\"\"\",plain,"))
+
+    // Field with newline must also be quoted
+    let mut nl_row: Vec<String> = Vec.new()
+    nl_row.push("id".to_string())
+    nl_row.push("line1\nline2".to_string())
+    nl_row.push("ok".to_string())
+    assert(csv_format_row(nl_row).as_str().eq("id,\"line1\nline2\",ok"))
+}
+
+@test
+fn test_csv_table_crlf_and_roundtrip() {
+    let crlf_src = "name,role,note\r\n\"Doe, Jane\",admin,\"uses \"\"Faro\"\"\"\r\nBob,user,\r\n"
+    let rows = csv_parse_table(crlf_src)
+    assert(rows.len() == 3)
+
+    assert(rows[0].cols.len() == 3)
+    assert(rows[0].cols[0].as_str().eq("name"))
+    assert(rows[0].cols[1].as_str().eq("role"))
+    assert(rows[0].cols[2].as_str().eq("note"))
+
+    assert(rows[1].cols.len() == 3)
+    assert(rows[1].cols[0].as_str().eq("Doe, Jane"))
+    assert(rows[1].cols[1].as_str().eq("admin"))
+    assert(rows[1].cols[2].as_str().eq("uses \"Faro\""))
+
+    assert(rows[2].cols.len() == 3)
+    assert(rows[2].cols[0].as_str().eq("Bob"))
+    assert(rows[2].cols[1].as_str().eq("user"))
+    assert(rows[2].cols[2].as_str().eq(""))
+
+    // Format -> parse roundtrip (including embedded newline)
+    let mut r_extra_cols: Vec<String> = Vec.new()
+    r_extra_cols.push("Carol".to_string())
+    r_extra_cols.push("multi\nline".to_string())
+    r_extra_cols.push("a,b".to_string())
+    let mut table_in: Vec<CsvRow> = Vec.new()
+    table_in.push(rows[0])
+    table_in.push(rows[1])
+    table_in.push(rows[2])
+    table_in.push(CsvRow(cols: r_extra_cols))
+
+    let serialized = csv_format_table(table_in)
+    let reparsed = csv_parse_table(serialized.as_str())
+    assert(reparsed.len() == 4)
+    assert(reparsed[1].cols[0].as_str().eq("Doe, Jane"))
+    assert(reparsed[1].cols[2].as_str().eq("uses \"Faro\""))
+    assert(reparsed[2].cols[2].as_str().eq(""))
+    assert(reparsed[3].cols[0].as_str().eq("Carol"))
+    assert(reparsed[3].cols[1].as_str().eq("multi\nline"))
+    assert(reparsed[3].cols[2].as_str().eq("a,b"))
+
+    assert(csv_parse_table("").is_empty())
+    let empty_rows: Vec<CsvRow> = Vec.new()
+    assert(csv_format_table(empty_rows).as_str().eq(""))
+}

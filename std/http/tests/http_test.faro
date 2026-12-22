@@ -1,0 +1,201 @@
+@test
+fn test_url_encode_decode_and_split() {
+    let raw = "hello world! A-Z_0.9~?#&=/+"
+    let enc = url_encode(raw)
+    assert(enc.as_str().eq("hello%20world%21%20A-Z_0.9~%3F%23%26%3D%2F%2B"))
+    let dec = url_decode(enc.as_str())
+    assert(dec.as_str().eq(raw))
+
+    // '+' decodes to space in form-urlencoded query strings; malformed % stays literal
+    assert(url_decode("faro+lang%21%").as_str().eq("faro lang!%"))
+    assert(url_decode("%ZZ%2").as_str().eq("%ZZ%2"))
+
+    let s1 = split_path_and_query("/users/42?role=admin&active=1")
+    assert(s1.path.as_str().eq("/users/42"))
+    assert(s1.query.as_str().eq("role=admin&active=1"))
+
+    let s2 = split_path_and_query("/health")
+    assert(s2.path.as_str().eq("/health"))
+    assert(s2.query.as_str().eq(""))
+}
+
+@test
+fn test_parse_query_string() {
+    let qs = parse_query_string("page=2&q=hello%20world&tag=faro+lang")
+    assert(qs.len() == 3)
+    match qs.get("page") {
+        Some(v) => assert(v.as_str().eq("2")),
+        None => assert(false),
+    }
+    match qs.get("q") {
+        Some(v) => assert(v.as_str().eq("hello world")),
+        None => assert(false),
+    }
+    match qs.get("tag") {
+        Some(v) => assert(v.as_str().eq("faro lang")),
+        None => assert(false),
+    }
+    match qs.get("missing") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Empty segments, flag-only keys, and '=' inside value
+    let edge = parse_query_string("&flag&&expr=a%3Db=c&")
+    assert(edge.len() == 2)
+    match edge.get("flag") {
+        Some(v) => assert(v.as_str().eq("")),
+        None => assert(false),
+    }
+    match edge.get("expr") {
+        Some(v) => assert(v.as_str().eq("a=b=c")),
+        None => assert(false),
+    }
+    assert(parse_query_string("").is_empty())
+}
+
+@test
+fn test_route_match_and_mismatches() {
+    let m1 = route_match("/api/v1/users/:id/posts/:post_id", "/api/v1/users/42/posts/99")
+    assert(m1.matched)
+    assert(m1.params.len() == 2)
+    match m1.params.get("id") {
+        Some(v) => assert(v.as_str().eq("42")),
+        None => assert(false),
+    }
+    match m1.params.get("post_id") {
+        Some(v) => assert(v.as_str().eq("99")),
+        None => assert(false),
+    }
+
+    let root = route_match("/", "/")
+    assert(root.matched)
+    assert(root.params.is_empty())
+
+    let wild = route_match("/static/*", "/static/css/app.css")
+    assert(wild.matched)
+    let wild_root = route_match("/*", "/")
+    assert(wild_root.matched)
+
+    // Mismatches must return matched == false and empty params
+    let mm1 = route_match("/api/v1/users/:id/posts/:post_id", "/api/v1/users/42/posts")
+    assert(!mm1.matched)
+    assert(mm1.params.is_empty())
+
+    let mm2 = route_match("/api/v1/users/:id", "/api/v1/users/42/extra")
+    assert(!mm2.matched)
+    assert(mm2.params.is_empty())
+
+    let mm3 = route_match("/api/v1/users/:id", "/api/v1/posts/42")
+    assert(!mm3.matched)
+    assert(mm3.params.is_empty())
+
+    let mm4 = route_match("/api/v1/users/:id", "/api/v1/users/")
+    assert(!mm4.matched)
+    assert(mm4.params.is_empty())
+
+    assert(!route_match("/", "/health").matched)
+}
+
+@test
+fn test_http_client_loopback_and_error() {
+    // 1. Verify http_get error path (? + defer) against a closed ephemeral port
+    let mut closed_fd: i32 = -1
+    match tcp_listen_ephemeral("127.0.0.1") {
+        Ok(fd) => { closed_fd = fd },
+        Err(_) => assert(false),
+    }
+    let closed_port = tcp_local_port(closed_fd)
+    assert(closed_port > 0)
+    tcp_close(closed_fd)
+    let err_resp = http_get("127.0.0.1", closed_port, "/users/42?role=admin")
+    assert(!err_resp.ok)
+    assert(err_resp.status == 0)
+
+    // 2. Live loopback HTTP/1.1 client + router + query string integration
+    let mut listen_fd: i32 = -1
+    match tcp_listen_ephemeral("127.0.0.1") {
+        Ok(fd) => { listen_fd = fd },
+        Err(_) => assert(false),
+    }
+    defer tcp_close(listen_fd)
+    let port = tcp_local_port(listen_fd)
+    assert(port > 0)
+
+    let mut client_fd: i32 = -1
+    match tcp_connect("127.0.0.1", port) {
+        Ok(fd) => { client_fd = fd },
+        Err(_) => assert(false),
+    }
+    defer tcp_close(client_fd)
+
+    let mut server_fd: i32 = -1
+    match tcp_accept(listen_fd) {
+        Ok(fd) => { server_fd = fd },
+        Err(_) => assert(false),
+    }
+
+    let req_raw = http_format_get_request("127.0.0.1", "/users/42?role=admin")
+    match tcp_write_all(client_fd, req_raw.as_str()) {
+        Ok(nw) => assert(nw == i64.from_usize(req_raw.len())),
+        Err(_) => assert(false),
+    }
+
+    let mut received_req = "".to_string()
+    while true {
+        match tcp_read_chunk(server_fd, 4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break
+                }
+                received_req = String.concat([received_req.as_str(), chunk.as_str()])
+                if received_req.as_str().contains("\r\n\r\n") {
+                    break
+                }
+            },
+            Err(_) => {
+                assert(false)
+                break
+            },
+        }
+    }
+
+    let req = http_parse_request(received_req.as_str())
+    assert(req.ok)
+    assert(req.method.as_str().eq("GET"))
+    let target = split_path_and_query(req.path.as_str())
+    let rm = route_match("/users/:id", target.path.as_str())
+    assert(rm.matched)
+    let qs = parse_query_string(target.query.as_str())
+
+    let mut id_val = "".to_string()
+    match rm.params.get("id") {
+        Some(v) => { id_val = v },
+        None => assert(false),
+    }
+    let mut role_val = "".to_string()
+    match qs.get("role") {
+        Some(v) => { role_val = v },
+        None => assert(false),
+    }
+
+    let mut body_sb = StringBuilder.new()
+    body_sb.push_str("{\"id\":\"")
+    body_sb.push_str(id_val.as_str())
+    body_sb.push_str("\",\"role\":\"")
+    body_sb.push_str(role_val.as_str())
+    body_sb.push_str("\"}")
+    let json_body = body_sb.finish()
+
+    let resp_wire = http_format_response(200, "application/json", json_body.as_str())
+    match tcp_write_all(server_fd, resp_wire.as_str()) {
+        Ok(nw) => assert(nw == i64.from_usize(resp_wire.len())),
+        Err(_) => assert(false),
+    }
+    tcp_close(server_fd)
+
+    let resp = http_read_response(client_fd)
+    assert(resp.ok)
+    assert(resp.status == 200)
+    assert(resp.body.as_str().eq("{\"id\":\"42\",\"role\":\"admin\"}"))
+}

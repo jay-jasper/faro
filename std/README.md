@@ -17,6 +17,9 @@ Modular, 100%-Faro standard library packages with explicit capability annotation
 | [`std/log`](log/faro.toml) | `std_log` | `uses []`, `uses [Alloc]`, `uses [Alloc, Io]` | **Levels**: `LogLevel`, `log_level_rank`, `log_should_emit` (`uses []`), `log_level_name` (`uses [Alloc]`)<br>**Structured Formatting & Sink**: `LogField`, `log_format_text`, `log_format_json` (`uses [Alloc]`), `log_emit` (`uses [Alloc, Io]`) |
 | [`std/fs`](fs/faro.toml) | `std_fs` | `uses [Fs]`, `uses [Alloc, Fs]` | **Queries & Mutations**: `fs_exists`, `fs_is_dir`, `fs_write_text`, `fs_ensure_dir`, `fs_remove_file`, `fs_remove_dir` (`uses [Fs]`)<br>**Files & Trees**: `fs_read_text`, `fs_list_dir`, `fs_read_lines`, `fs_write_lines`, `fs_copy_file`, `fs_walk_files` (`uses [Alloc, Fs]`) |
 | [`std/net`](net/faro.toml) | `std_net` | `uses [Net]`, `uses [Alloc, Net]`, `uses [Alloc]` | **TCP**: `tcp_listen_ephemeral`, `tcp_local_port`, `tcp_connect`, `tcp_accept`, `tcp_write_all`, `tcp_close` (`uses [Net]`), `tcp_read_chunk` (`uses [Alloc, Net]`)<br>**HTTP/1.1**: `HttpHeader`, `HttpRequest`, `HttpResponse`, `http_status_reason`, `http_parse_request`, `http_format_response`, `http_parse_response`, `http_get_header` (`uses [Alloc]`) |
+| [`std/sync`](sync/faro.toml) | `std_sync` | `uses [Alloc]`, `uses []` | **Atomics & Mutex**: `atomic_counter_new`, `atomic_load`, `atomic_store`, `atomic_inc`, `atomic_dec`, `atomic_add`, `atomic_cas`, `mutex_counter_new`, `mutex_get`, `mutex_set`, `mutex_add`<br>**Channels**: `chan_new`, `chan_send`, `chan_try_recv`, `chan_recv`, `chan_close`, `chan_len`, `chan_drain_all` |
+| [`std/http`](http/faro.toml) | `std_http` | `uses [Alloc]`, `uses [Alloc, Net]` | **URL & Query**: `SplitUrl`, `url_encode`, `url_decode`, `split_path_and_query`, `parse_query_string` (`uses [Alloc]`)<br>**Router**: `RouteMatch`, `route_match` (`uses [Alloc]`)<br>**Client**: `http_format_get_request` (`uses [Alloc]`), `http_read_response`, `http_get` (`uses [Alloc, Net]`) |
+| [`std/csv`](csv/faro.toml) | `std_csv` | `uses [Alloc]` | **RFC 4180 CSV**: `CsvRow`, `csv_parse_line`, `csv_format_row`, `csv_parse_table`, `csv_format_table` |
 
 ## Depending on `std/` Packages in `faro.toml`
 
@@ -41,6 +44,9 @@ std_time = { path = "../std/time" }
 std_log = { path = "../std/log" }
 std_fs = { path = "../std/fs" }
 std_net = { path = "../std/net" }
+std_sync = { path = "../std/sync" }
+std_http = { path = "../std/http" }
+std_csv = { path = "../std/csv" }
 ```
 
 Then run `faro check`, `faro test --backend=c11`, or `faro build` from your package directory (`faro-pkg` resolves transitive path dependencies topologically). For bare-metal targets (`--freestanding`), depend only on `uses []` packages such as `std_core`.

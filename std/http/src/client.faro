@@ -1,0 +1,54 @@
+fn http_client_err_response() -> HttpResponse uses [Alloc] {
+    return HttpResponse(
+        ok: false,
+        status: 0,
+        reason: "".to_string(),
+        headers: Vec.new(),
+        body: "".to_string(),
+    )
+}
+
+pub fn http_format_get_request(host: str, path: str) -> String uses [Alloc] {
+    let target = if path.len() == 0 { "/" } else { path }
+    let mut sb = StringBuilder.new()
+    sb.push_str("GET ")
+    sb.push_str(target)
+    sb.push_str(" HTTP/1.1\r\nHost: ")
+    sb.push_str(host)
+    sb.push_str("\r\nConnection: close\r\n\r\n")
+    return sb.finish()
+}
+
+fn http_read_fd_raw(fd: i32) -> Result<String, IoErr> uses [Alloc, Net] {
+    let mut sb = StringBuilder.new()
+    while true {
+        let chunk = tcp_read_chunk(fd, 4096)?
+        if chunk.len() == 0 {
+            break
+        }
+        sb.push_str(chunk.as_str())
+    }
+    return Ok(sb.finish())
+}
+
+pub fn http_read_response(fd: i32) -> HttpResponse uses [Alloc, Net] {
+    match http_read_fd_raw(fd) {
+        Ok(raw) => return http_parse_response(raw.as_str()),
+        Err(_) => return http_client_err_response(),
+    }
+}
+
+fn http_get_raw(host: str, port: i32, path: str) -> Result<String, IoErr> uses [Alloc, Net] {
+    let fd = tcp_connect(host, port)?
+    defer tcp_close(fd)
+    let req = http_format_get_request(host, path)
+    let _nw = tcp_write_all(fd, req.as_str())?
+    return http_read_fd_raw(fd)
+}
+
+pub fn http_get(host: str, port: i32, path: str) -> HttpResponse uses [Alloc, Net] {
+    match http_get_raw(host, port, path) {
+        Ok(raw) => return http_parse_response(raw.as_str()),
+        Err(_) => return http_client_err_response(),
+    }
+}

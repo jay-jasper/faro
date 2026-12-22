@@ -1,0 +1,5 @@
+[package]
+name = "std_csv"
+version = "0.1.0"
+kind = "lib"
+contracts = "pub"

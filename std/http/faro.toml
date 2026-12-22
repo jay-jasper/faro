@@ -1,0 +1,8 @@
+[package]
+name = "std_http"
+version = "0.1.0"
+kind = "lib"
+contracts = "pub"
+
+[dependencies]
+std_net = { path = "../net" }
