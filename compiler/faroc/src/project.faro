@@ -143,14 +143,121 @@ fn proj_scan_string(src: str, pos: usize, end: usize, inout next_pos: usize) -> 
     return None
 }
 
-fn proj_parse_dep_paths(src: str) -> Vec<String> uses [Alloc] {
-    let mut deps: Vec<String> = Vec.new()
+struct ProjDepSpec {
+    name: String,
+    is_git: bool,
+    path_or_url: String,
+    rev: String,
+}
+
+struct ProjLockedPkg {
+    name: String,
+    source: String,
+    files: usize,
+    checksum: String,
+}
+
+fn proj_str_lt(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let min_len = if na < nb { na } else { nb }
+    let mut i: usize = 0
+    while i < min_len {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba < bb {
+            return true
+        }
+        if ba > bb {
+            return false
+        }
+        i = i + 1
+    }
+    return na < nb
+}
+
+fn proj_sort_strings(inout xs: Vec<String>) {
+    let n = xs.len()
+    let mut i: usize = 1
+    while i < n {
+        let key = xs[i]
+        let mut j = i
+        while j > 0 && proj_str_lt(key.as_str(), xs[j - 1].as_str()) {
+            xs[j] = xs[j - 1]
+            j = j - 1
+        }
+        xs[j] = key
+        i = i + 1
+    }
+}
+
+fn proj_dir_basename(path: str) -> String {
+    let mut end = path.len()
+    while end > 1 && path.byte_at(end - 1) == 0x2F {
+        end = end - 1
+    }
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while i < end {
+        if path.byte_at(i) == 0x2F {
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start >= end {
+        return "root".to_string()
+    }
+    let base = path.slice(start, end)
+    if ast_str_eq(base, ".") || ast_str_eq(base, "..") {
+        return "root".to_string()
+    }
+    return base.to_string()
+}
+
+fn proj_fnv1a_byte(h: u64, b: u8) -> u64 {
+    let x = h ^ u64.from_u8(b)
+    return x * 0x100000001b3
+}
+
+fn proj_fnv1a_str(h: u64, s: str) -> u64 {
+    let mut acc = h
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        acc = proj_fnv1a_byte(acc, s.byte_at(i))
+        i = i + 1
+    }
+    return acc
+}
+
+fn proj_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn proj_u64_hex16(v: u64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut k: i64 = 15
+    while k >= 0 {
+        let shift = u64.from_i64(k * 4)
+        let nib = u8.from_u64((v >> shift) & 0xF)
+        sb.push_byte(proj_hex_nibble(nib))
+        k = k - 1
+    }
+    return sb.finish()
+}
+
+fn proj_parse_manifest(src: str, inout pkg_name: String) -> Vec<ProjDepSpec> uses [Alloc] {
+    let mut deps: Vec<ProjDepSpec> = Vec.new()
     let n = src.len()
     let mut pos: usize = 0
     if n >= 3 && src.byte_at(0) == 0xEF && src.byte_at(1) == 0xBB && src.byte_at(2) == 0xBF {
         pos = 3
     }
 
+    let mut in_pkg = false
     let mut in_deps = false
     while pos < n {
         let line_start = pos
@@ -180,7 +287,34 @@ fn proj_parse_dep_paths(src: str) -> Vec<String> uses [Alloc] {
                 s_end = s_end + 1
             }
             let sec_name = src.slice(s_cur, s_end)
+            in_pkg = ast_str_eq(sec_name, "package")
             in_deps = ast_str_eq(sec_name, "dependencies")
+            continue
+        }
+
+        if in_pkg {
+            let mut pk_end = cur
+            while pk_end < trimmed_end && proj_is_bare_char(src.byte_at(pk_end)) {
+                pk_end = pk_end + 1
+            }
+            if pk_end > cur {
+                let pkey = src.slice(cur, pk_end)
+                let peq = proj_skip_ws(src, pk_end, trimmed_end)
+                if peq < trimmed_end && src.byte_at(peq) == 0x3D {
+                    let pval = proj_skip_ws(src, peq + 1, trimmed_end)
+                    if pval < trimmed_end && src.byte_at(pval) == 0x22 && ast_str_eq(pkey, "name") {
+                        let mut np: usize = pval
+                        match proj_scan_string(src, pval, trimmed_end, inout np) {
+                            Some(pname) => {
+                                if pname.len() > 0 {
+                                    pkg_name = pname
+                                }
+                            },
+                            None => {},
+                        }
+                    }
+                }
+            }
             continue
         }
 
@@ -195,6 +329,7 @@ fn proj_parse_dep_paths(src: str) -> Vec<String> uses [Alloc] {
         if k_end == cur {
             continue
         }
+        let dep_name = src.slice(cur, k_end)
         let eq_pos = proj_skip_ws(src, k_end, trimmed_end)
         if eq_pos >= trimmed_end || src.byte_at(eq_pos) != 0x3D {
             continue
@@ -209,12 +344,23 @@ fn proj_parse_dep_paths(src: str) -> Vec<String> uses [Alloc] {
             match proj_scan_string(src, val_pos, trimmed_end, inout np) {
                 Some(p) => {
                     if p.len() > 0 {
-                        deps.push(p)
+                        deps.push(ProjDepSpec(
+                            name: dep_name.to_string(),
+                            is_git: false,
+                            path_or_url: p,
+                            rev: "".to_string(),
+                        ))
                     }
                 },
                 None => {},
             }
         } else if vb == 0x7B {
+            let mut has_path = false
+            let mut path_val = "".to_string()
+            let mut has_git = false
+            let mut git_val = "".to_string()
+            let mut rev_val = "".to_string()
+
             let mut i = proj_skip_ws(src, val_pos + 1, trimmed_end)
             while i < trimmed_end && src.byte_at(i) != 0x7D {
                 let mut tk_end = i
@@ -234,8 +380,13 @@ fn proj_parse_dep_paths(src: str) -> Vec<String> uses [Alloc] {
                 match proj_scan_string(src, tval, trimmed_end, inout np) {
                     Some(sval) => {
                         if ast_str_eq(tkey, "path") && sval.len() > 0 {
-                            deps.push(sval)
-                            break
+                            has_path = true
+                            path_val = sval
+                        } else if ast_str_eq(tkey, "git") && sval.len() > 0 {
+                            has_git = true
+                            git_val = sval
+                        } else if ast_str_eq(tkey, "rev") && sval.len() > 0 {
+                            rev_val = sval
                         }
                         i = proj_skip_ws(src, np, trimmed_end)
                         if i < trimmed_end && src.byte_at(i) == 0x2C {
@@ -245,10 +396,143 @@ fn proj_parse_dep_paths(src: str) -> Vec<String> uses [Alloc] {
                     None => break,
                 }
             }
+
+            if has_git {
+                if rev_val.len() == 0 {
+                    rev_val = "HEAD".to_string()
+                }
+                deps.push(ProjDepSpec(
+                    name: dep_name.to_string(),
+                    is_git: true,
+                    path_or_url: git_val,
+                    rev: rev_val,
+                ))
+            } else if has_path {
+                deps.push(ProjDepSpec(
+                    name: dep_name.to_string(),
+                    is_git: false,
+                    path_or_url: path_val,
+                    rev: "".to_string(),
+                ))
+            }
         }
     }
 
     return deps
+}
+
+fn proj_is_local_rel_git_url(url: str) -> bool {
+    if url.len() == 0 {
+        return false
+    }
+    if url.byte_at(0) == 0x2F {
+        return false
+    }
+    if url.contains("://") || url.contains(":") {
+        return false
+    }
+    return true
+}
+
+fn proj_resolve_git_dep(
+    root_dir: str,
+    pkg_dir: str,
+    dep: ProjDepSpec,
+    inout err_msg: String,
+) -> String uses [Alloc, Fs, Process] {
+    let cache_parent = proj_join(root_dir, ".faro_cache/git")
+    let cache_dir = proj_join(cache_parent.as_str(), dep.name.as_str())
+    let cache_toml = proj_join(cache_dir.as_str(), "faro.toml")
+
+    if !Fs.exists(cache_toml.as_str()) {
+        match Fs.create_dir_all(cache_parent.as_str()) {
+            Ok(_) => {},
+            Err(_) => {
+                let mut esb = StringBuilder.new()
+                esb.push_str("failed to create git cache directory: ")
+                esb.push_str(cache_parent.as_str())
+                err_msg = esb.finish()
+                return cache_dir
+            },
+        }
+
+        let mut clone_src = dep.path_or_url
+        if proj_is_local_rel_git_url(dep.path_or_url.as_str()) {
+            let candidate = proj_join(pkg_dir, dep.path_or_url.as_str())
+            if Fs.exists(candidate.as_str()) {
+                clone_src = candidate
+            }
+        }
+
+        let mut clone_ok = false
+        let mut clone_code: i32 = 1
+        let mut clone_err = "".to_string()
+        match Process.exec("git", [
+            "clone".to_string(),
+            "--quiet".to_string(),
+            clone_src,
+            cache_dir.as_str().to_string(),
+        ]) {
+            Ok(out) => {
+                clone_ok = true
+                clone_code = out.code
+                clone_err = out.stderr
+            },
+            Err(_) => {
+                clone_ok = false
+            },
+        }
+        if !clone_ok || clone_code != 0 {
+            let mut esb = StringBuilder.new()
+            esb.push_str("git clone failed for dependency '")
+            esb.push_str(dep.name.as_str())
+            esb.push_str("'")
+            if clone_err.len() > 0 {
+                esb.push_str(": ")
+                esb.push_str(clone_err.as_str())
+            }
+            err_msg = esb.finish()
+            return cache_dir
+        }
+
+        if dep.rev.len() > 0 {
+            let mut co_ok = false
+            let mut co_code: i32 = 1
+            let mut co_err = "".to_string()
+            match Process.exec("git", [
+                "-C".to_string(),
+                cache_dir.as_str().to_string(),
+                "checkout".to_string(),
+                "--quiet".to_string(),
+                dep.rev.as_str().to_string(),
+            ]) {
+                Ok(out) => {
+                    co_ok = true
+                    co_code = out.code
+                    co_err = out.stderr
+                },
+                Err(_) => {
+                    co_ok = false
+                },
+            }
+            if !co_ok || co_code != 0 {
+                let mut esb = StringBuilder.new()
+                esb.push_str("git checkout failed for dependency '")
+                esb.push_str(dep.name.as_str())
+                esb.push_str("' at rev '")
+                esb.push_str(dep.rev.as_str())
+                esb.push_str("'")
+                if co_err.len() > 0 {
+                    esb.push_str(": ")
+                    esb.push_str(co_err.as_str())
+                }
+                err_msg = esb.finish()
+                return cache_dir
+            }
+        }
+    }
+
+    return cache_dir
 }
 
 fn proj_collect_faro_files(dir: str, skip_main: bool, inout out: Vec<String>) uses [Alloc, Fs] {
@@ -275,18 +559,96 @@ fn proj_collect_faro_files(dir: str, skip_main: bool, inout out: Vec<String>) us
     }
 }
 
+fn proj_collect_rel_faro_files(dir: str, prefix: str, inout out: Vec<String>) uses [Alloc, Fs] {
+    if !Fs.is_dir(dir) {
+        return
+    }
+    match Fs.read_dir(dir) {
+        Ok(entries) => {
+            let mut i: usize = 0
+            while i < entries.len() {
+                let name = entries[i]
+                if name.as_str().ends_with(".faro") {
+                    let full = proj_join(dir, name.as_str())
+                    if !Fs.is_dir(full.as_str()) {
+                        let rel = if prefix.len() > 0 {
+                            proj_join(prefix, name.as_str())
+                        } else {
+                            name.as_str().to_string()
+                        }
+                        if !proj_contains_str(out, rel.as_str()) {
+                            out.push(rel)
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        },
+        Err(_) => {},
+    }
+}
+
+fn proj_hash_package(norm: str, inout file_count: usize, inout err_msg: String) -> String uses [Alloc, Fs] {
+    let mut rels: Vec<String> = Vec.new()
+    let mpath = proj_join(norm, "faro.toml")
+    if Fs.exists(mpath.as_str()) {
+        rels.push("faro.toml".to_string())
+        let src_dir = proj_join(norm, "src")
+        proj_collect_rel_faro_files(src_dir.as_str(), "src", inout rels)
+    } else {
+        let src_dir = proj_join(norm, "src")
+        if Fs.is_dir(src_dir.as_str()) {
+            proj_collect_rel_faro_files(src_dir.as_str(), "src", inout rels)
+        } else {
+            proj_collect_rel_faro_files(norm, "", inout rels)
+        }
+    }
+    proj_sort_strings(inout rels)
+    file_count = rels.len()
+
+    let mut h: u64 = 0xcbf29ce484222325
+    let mut i: usize = 0
+    while i < rels.len() {
+        let rel = rels[i]
+        let full = proj_join(norm, rel.as_str())
+        h = proj_fnv1a_str(h, rel.as_str())
+        h = proj_fnv1a_byte(h, 0x00)
+        match Fs.read_to_string(full.as_str()) {
+            Ok(content) => {
+                h = proj_fnv1a_str(h, content.as_str())
+            },
+            Err(_) => {
+                let mut esb = StringBuilder.new()
+                esb.push_str("failed to read package file: ")
+                esb.push_str(full.as_str())
+                err_msg = esb.finish()
+                return "".to_string()
+            },
+        }
+        h = proj_fnv1a_byte(h, 0x0A)
+        i = i + 1
+    }
+    return proj_u64_hex16(h)
+}
+
 fn proj_expand_pkg_dir(
     dir: str,
+    root_dir: str,
     is_root: bool,
     include_tests: bool,
+    source_label: str,
+    fallback_name: str,
     inout visiting: Vec<String>,
     inout visited: Vec<String>,
     inout out: Vec<String>,
-) uses [Alloc, Fs] {
+    inout pkgs: Vec<ProjLockedPkg>,
+    inout err_msg: String,
+) uses [Alloc, Fs, Process] {
     let norm = proj_normalize_path(dir)
     if proj_contains_str(visited, norm.as_str()) || proj_contains_str(visiting, norm.as_str()) {
         return
     }
+    let eff_root = if is_root { norm.as_str() } else { root_dir }
 
     let mpath = proj_join(norm.as_str(), "faro.toml")
     if !Fs.exists(mpath.as_str()) {
@@ -301,17 +663,71 @@ fn proj_expand_pkg_dir(
                 proj_collect_faro_files(norm.as_str(), true, inout out)
             }
         }
+        let mut fc: usize = 0
+        let csum = proj_hash_package(norm.as_str(), inout fc, inout err_msg)
+        if err_msg.len() == 0 {
+            let pname = if fallback_name.len() > 0 {
+                fallback_name.to_string()
+            } else {
+                proj_dir_basename(norm.as_str())
+            }
+            pkgs.push(ProjLockedPkg(
+                name: pname,
+                source: source_label.to_string(),
+                files: fc,
+                checksum: csum,
+            ))
+        }
         return
     }
 
+    let mut pkg_name = "".to_string()
     visiting.push(norm.as_str().to_string())
     match Fs.read_to_string(mpath.as_str()) {
         Ok(src) => {
-            let dep_rels = proj_parse_dep_paths(src.as_str())
+            let deps = proj_parse_manifest(src.as_str(), inout pkg_name)
             let mut di: usize = 0
-            while di < dep_rels.len() {
-                let dep_dir = proj_join(norm.as_str(), dep_rels[di].as_str())
-                proj_expand_pkg_dir(dep_dir.as_str(), false, false, inout visiting, inout visited, inout out)
+            while di < deps.len() {
+                let dep = deps[di]
+                if dep.is_git {
+                    let dep_dir = proj_resolve_git_dep(eff_root, norm.as_str(), dep, inout err_msg)
+                    if err_msg.len() > 0 {
+                        let _ = visiting.pop()
+                        return
+                    }
+                    proj_expand_pkg_dir(
+                        dep_dir.as_str(),
+                        eff_root,
+                        false,
+                        false,
+                        dep.path_or_url.as_str(),
+                        dep.name.as_str(),
+                        inout visiting,
+                        inout visited,
+                        inout out,
+                        inout pkgs,
+                        inout err_msg,
+                    )
+                } else {
+                    let dep_dir = proj_join(norm.as_str(), dep.path_or_url.as_str())
+                    proj_expand_pkg_dir(
+                        dep_dir.as_str(),
+                        eff_root,
+                        false,
+                        false,
+                        dep.path_or_url.as_str(),
+                        dep.name.as_str(),
+                        inout visiting,
+                        inout visited,
+                        inout out,
+                        inout pkgs,
+                        inout err_msg,
+                    )
+                }
+                if err_msg.len() > 0 {
+                    let _ = visiting.pop()
+                    return
+                }
                 di = di + 1
             }
         },
@@ -326,18 +742,50 @@ fn proj_expand_pkg_dir(
         let tests_dir = proj_join(norm.as_str(), "tests")
         proj_collect_faro_files(tests_dir.as_str(), false, inout out)
     }
+
+    if pkg_name.len() == 0 {
+        if fallback_name.len() > 0 {
+            pkg_name = fallback_name.to_string()
+        } else {
+            pkg_name = proj_dir_basename(norm.as_str())
+        }
+    }
+    let mut fc: usize = 0
+    let csum = proj_hash_package(norm.as_str(), inout fc, inout err_msg)
+    if err_msg.len() == 0 {
+        pkgs.push(ProjLockedPkg(
+            name: pkg_name,
+            source: source_label.to_string(),
+            files: fc,
+            checksum: csum,
+        ))
+    }
 }
 
-pub fn expand_input_paths(raw_paths: Vec<String>, include_tests: bool) -> Vec<String> uses [Alloc, Fs] {
+pub fn expand_input_paths(raw_paths: Vec<String>, include_tests: bool) -> Vec<String> uses [Alloc, Fs, Process] {
     let mut out: Vec<String> = Vec.new()
     let mut visiting: Vec<String> = Vec.new()
     let mut visited: Vec<String> = Vec.new()
+    let mut pkgs: Vec<ProjLockedPkg> = Vec.new()
+    let mut err_msg = "".to_string()
 
     let mut i: usize = 0
     while i < raw_paths.len() {
         let p = raw_paths[i]
         if Fs.is_dir(p.as_str()) {
-            proj_expand_pkg_dir(p.as_str(), true, include_tests, inout visiting, inout visited, inout out)
+            proj_expand_pkg_dir(
+                p.as_str(),
+                p.as_str(),
+                true,
+                include_tests,
+                ".",
+                "",
+                inout visiting,
+                inout visited,
+                inout out,
+                inout pkgs,
+                inout err_msg,
+            )
         } else {
             out.push(p)
         }
@@ -345,4 +793,49 @@ pub fn expand_input_paths(raw_paths: Vec<String>, include_tests: bool) -> Vec<St
     }
 
     return out
+}
+
+pub fn proj_generate_lockfile(dir: str, inout pkg_count: usize, inout err_msg: String) -> String uses [Alloc, Fs, Process] {
+    let mut out: Vec<String> = Vec.new()
+    let mut visiting: Vec<String> = Vec.new()
+    let mut visited: Vec<String> = Vec.new()
+    let mut pkgs: Vec<ProjLockedPkg> = Vec.new()
+    err_msg = "".to_string()
+
+    proj_expand_pkg_dir(
+        dir,
+        dir,
+        true,
+        false,
+        ".",
+        "",
+        inout visiting,
+        inout visited,
+        inout out,
+        inout pkgs,
+        inout err_msg,
+    )
+    if err_msg.len() > 0 {
+        pkg_count = 0
+        return "".to_string()
+    }
+
+    pkg_count = pkgs.len()
+    let mut sb = StringBuilder.new()
+    sb.push_str("# Auto-generated by faroc pkg lock\nversion = 1\n")
+    let mut i: usize = 0
+    while i < pkgs.len() {
+        let p = pkgs[i]
+        sb.push_str("\n[[package]]\nname = \"")
+        sb.push_str(p.name.as_str())
+        sb.push_str("\"\nsource = \"")
+        sb.push_str(p.source.as_str())
+        sb.push_str("\"\nfiles = ")
+        sb.push_str(i64.from_usize(p.files).to_string().as_str())
+        sb.push_str("\nchecksum = \"")
+        sb.push_str(p.checksum.as_str())
+        sb.push_str("\"\n")
+        i = i + 1
+    }
+    return sb.finish()
 }

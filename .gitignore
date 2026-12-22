@@ -7,3 +7,4 @@ __pycache__/
 /editors/zed-faro/Cargo.lock
 /editors/zed-faro/extension.wasm
 results/
+.faro_cache/

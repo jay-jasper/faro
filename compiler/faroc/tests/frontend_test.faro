@@ -1580,3 +1580,44 @@ fn test_arm64_macho_obj_emit() {
     assert(obj.as_str().contains("_add"))
     assert(obj.as_str().contains("_fib"))
 }
+
+@test
+fn test_project_git_manifest_and_lockfile() {
+    let manifest = "[package]\nname = \"my_app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlocal_dep = { path = \"../local\" }\ngit_head = { git = \"https://example.com/a.git\" }\ngit_pinned = { rev = \"v1.2.3\", git = \"../repo\" }\n"
+    let mut pkg_name = "".to_string()
+    let deps = proj_parse_manifest(manifest, inout pkg_name)
+    assert(ast_str_eq(pkg_name.as_str(), "my_app"))
+    assert(deps.len() == 3)
+    assert(!deps[0].is_git)
+    assert(ast_str_eq(deps[0].name.as_str(), "local_dep"))
+    assert(ast_str_eq(deps[0].path_or_url.as_str(), "../local"))
+    assert(deps[1].is_git)
+    assert(ast_str_eq(deps[1].name.as_str(), "git_head"))
+    assert(ast_str_eq(deps[1].path_or_url.as_str(), "https://example.com/a.git"))
+    assert(ast_str_eq(deps[1].rev.as_str(), "HEAD"))
+    assert(deps[2].is_git)
+    assert(ast_str_eq(deps[2].name.as_str(), "git_pinned"))
+    assert(ast_str_eq(deps[2].path_or_url.as_str(), "../repo"))
+    assert(ast_str_eq(deps[2].rev.as_str(), "v1.2.3"))
+
+    let h0 = proj_u64_hex16(0xcbf29ce484222325)
+    assert(ast_str_eq(h0.as_str(), "cbf29ce484222325"))
+    let h1 = proj_fnv1a_str(0xcbf29ce484222325, "hello")
+    assert(ast_str_eq(proj_u64_hex16(h1).as_str(), "a430d84680aabd0b"))
+
+    let mut count1: usize = 0
+    let mut err1 = "".to_string()
+    let lock1 = proj_generate_lockfile("compiler/faro_pkg", inout count1, inout err1)
+    assert(err1.len() == 0)
+    assert(count1 == 2)
+    assert(lock1.as_str().contains("version = 1"))
+    assert(lock1.as_str().contains("name = \"faro_diag_selfhost\""))
+    assert(lock1.as_str().contains("name = \"faro_pkg_selfhost\""))
+    assert(lock1.as_str().contains("source = \"../faro_diag\""))
+
+    let mut count2: usize = 0
+    let mut err2 = "".to_string()
+    let lock2 = proj_generate_lockfile("compiler/faro_pkg", inout count2, inout err2)
+    assert(err2.len() == 0)
+    assert(ast_str_eq(lock1.as_str(), lock2.as_str()))
+}

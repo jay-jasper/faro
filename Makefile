@@ -33,9 +33,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm test-arm64 install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm test-arm64 test-pkg install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm test-arm64
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm test-arm64 test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -213,6 +213,23 @@ test-arm64: build/faroc
 	else \
 		echo "skipping test-arm64 (requires Darwin arm64)"; \
 	fi
+
+test-pkg: build/faroc
+	@rm -rf build/pkg_test
+	@mkdir -p build/pkg_test/dep_repo/src build/pkg_test/app/src
+	@printf '[package]\nname = "dep_repo"\nversion = "0.1.0"\nkind = "lib"\n' > build/pkg_test/dep_repo/faro.toml
+	@printf 'pub fn dep_magic() -> i64 {\n    return 777\n}\n' > build/pkg_test/dep_repo/src/lib.faro
+	@git -C build/pkg_test/dep_repo init --quiet
+	@git -C build/pkg_test/dep_repo add .
+	@git -C build/pkg_test/dep_repo -c user.name=faro -c user.email=faro@local commit --quiet -m init
+	@printf '[package]\nname = "pkg_app"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\ndep_repo = { git = "../dep_repo" }\n' > build/pkg_test/app/faro.toml
+	@printf 'pub fn main() uses [Alloc, Io] {\n    Io.print(dep_magic().to_string().as_str())\n    Io.print("\\n")\n}\n' > build/pkg_test/app/src/main.faro
+	./build/faroc pkg lock build/pkg_test/app
+	test -f build/pkg_test/app/faro.lock
+	./build/faroc pkg verify build/pkg_test/app
+	@out="$$(./build/faroc run --rt runtime build/pkg_test/app)"; \
+	echo "pkg run output: $$out"; \
+	test "$$out" = "777"
 
 install: build/faroc
 	install -d $(PREFIX)/bin $(PREFIX)/share/faro
