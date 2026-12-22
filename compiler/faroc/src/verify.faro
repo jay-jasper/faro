@@ -309,19 +309,17 @@ fn vfy_join_path(dir: str, rel: str) -> String uses [Alloc] {
     return sb.finish()
 }
 
-fn vfy_print_line(prefix: str, fn_name: str, status: str) uses [Alloc, Io] {
-    let mut sb = StringBuilder.new()
+fn vfy_append_line(inout sb: StringBuilder, prefix: str, fn_name: str, status: str) uses [Alloc] {
     sb.push_str(prefix)
     sb.push_str(fn_name)
     sb.push_str(status)
-    let msg = sb.finish()
-    Io.print(msg.as_str())
 }
 
-pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process] {
+pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 uses [Alloc, Env, Fs, Process] {
     let mut proved: i64 = 0
     let mut failed: i64 = 0
     let mut skipped: i64 = 0
+    let mut rep_sb = StringBuilder.new()
 
     let td = Env.temp_dir()
     let smt_path = vfy_join_path(td.as_str(), "faroc_vc.smt2")
@@ -392,7 +390,7 @@ pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process
         }
 
         if !can_verify || ens_smts.len() == 0 {
-            vfy_print_line("verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
             skipped = skipped + 1
             fi = fi + 1
             continue
@@ -448,7 +446,7 @@ pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process
             Err(_) => { wrote = false },
         }
         if !wrote {
-            vfy_print_line("verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
             skipped = skipped + 1
             fi = fi + 1
             continue
@@ -487,32 +485,37 @@ pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process
 
         let trimmed = stdout_s.as_str().trim()
         if exec_ok && exit_code == 0 && trimmed.starts_with("unsat") {
-            vfy_print_line("verify ", fdef.name.as_str(), " ... PROVED (Z3)\n")
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... PROVED (Z3)\n")
             proved = proved + 1
         } else if exec_ok && exit_code == 0 && trimmed.starts_with("sat") {
-            vfy_print_line("verify ", fdef.name.as_str(), " ... FAILED (counterexample)\n")
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (counterexample)\n")
             failed = failed + 1
         } else {
-            vfy_print_line("verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
             skipped = skipped + 1
         }
 
         fi = fi + 1
     }
 
-    let mut sum_sb = StringBuilder.new()
-    sum_sb.push_str("verify result: ")
-    sum_sb.push_str(proved.to_string().as_str())
-    sum_sb.push_str(" proved; ")
-    sum_sb.push_str(failed.to_string().as_str())
-    sum_sb.push_str(" failed; ")
-    sum_sb.push_str(skipped.to_string().as_str())
-    sum_sb.push_str(" skipped\n")
-    let summary = sum_sb.finish()
-    Io.print(summary.as_str())
+    rep_sb.push_str("verify result: ")
+    rep_sb.push_str(proved.to_string().as_str())
+    rep_sb.push_str(" proved; ")
+    rep_sb.push_str(failed.to_string().as_str())
+    rep_sb.push_str(" failed; ")
+    rep_sb.push_str(skipped.to_string().as_str())
+    rep_sb.push_str(" skipped\n")
+    out_report = rep_sb.finish()
 
     if failed == 0 {
         return 0
     }
     return 1
+}
+
+pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process] {
+    let mut report = "".to_string()
+    let code = verify_program_z3_report(prog, inout report)
+    Io.print(report.as_str())
+    return code
 }

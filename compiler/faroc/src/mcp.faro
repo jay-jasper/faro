@@ -1,0 +1,459 @@
+fn mcp_send(body: str, is_ndjson: bool) uses [Alloc, Io] {
+    if is_ndjson {
+        let mut sb = StringBuilder.new()
+        sb.push_str(body)
+        sb.push_byte(0x0A)
+        let msg = sb.finish()
+        Io.print(msg.as_str())
+    } else {
+        lsp_send(body)
+    }
+}
+
+fn mcp_wrap_result(id_str: str, result_json: str) -> String uses [Alloc] {
+    let mut rid = "null".to_string()
+    if id_str.len() > 0 {
+        rid = id_str.to_string()
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_str(rid.as_str())
+    sb.push_str(",\"result\":")
+    sb.push_str(result_json)
+    sb.push_str("}")
+    return sb.finish()
+}
+
+fn mcp_wrap_error(id_str: str, code: i64, msg: str) -> String uses [Alloc] {
+    let mut rid = "null".to_string()
+    if id_str.len() > 0 {
+        rid = id_str.to_string()
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_str(rid.as_str())
+    sb.push_str(",\"error\":{\"code\":")
+    sb.push_str(code.to_string().as_str())
+    sb.push_str(",\"message\":")
+    lsp_push_json_str(inout sb, msg)
+    sb.push_str("}}")
+    return sb.finish()
+}
+
+fn mcp_wrap_tool_text(id_str: str, text: str, is_error: bool) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    lsp_push_json_str(inout sb, text)
+    sb.push_str("}]")
+    if is_error {
+        sb.push_str(",\"isError\":true")
+    }
+    sb.push_str("}")
+    let res = sb.finish()
+    return mcp_wrap_result(id_str, res.as_str())
+}
+
+fn mcp_parse_code(code: str) -> Program uses [Alloc] {
+    let mut prog = program_new()
+    parse_into_program(code, inout prog)
+    return prog
+}
+
+fn mcp_parse_paths(raw_path: str) -> Program uses [Alloc, Fs] {
+    let mut raw: Vec<String> = Vec.new()
+    raw.push(raw_path.to_string())
+    let files = expand_input_paths(raw, false)
+    let mut prog = program_new()
+    if files.len() == 0 {
+        ast_set_error_at(inout prog, "no .faro input files found", 0, 0)
+        return prog
+    }
+    let mut idx: usize = 0
+    while idx < files.len() {
+        let p = files[idx]
+        match Fs.read_to_string(p.as_str()) {
+            Ok(src) => {
+                prog.cur_file = p.as_str().to_string()
+                parse_into_program(src.as_str(), inout prog)
+                if prog.error_msg.len() > 0 {
+                    return prog
+                }
+            },
+            Err(_) => {
+                let mut sb = StringBuilder.new()
+                sb.push_str("failed to read file: ")
+                sb.push_str(p.as_str())
+                let msg = sb.finish()
+                ast_set_error_at(inout prog, msg.as_str(), 0, 0)
+                return prog
+            },
+        }
+        idx = idx + 1
+    }
+    return prog
+}
+
+fn mcp_has_str(xs: Vec<String>, target: str) -> bool {
+    let mut i: usize = 0
+    while i < xs.len() {
+        if ast_str_eq(xs[i].as_str(), target) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn mcp_split_caps(caps: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let n = caps.len()
+    let mut i: usize = 0
+    while i < n {
+        while i < n && (caps.byte_at(i) == 0x2C || caps.byte_at(i) == 0x20 || caps.byte_at(i) == 0x09) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && caps.byte_at(i) != 0x2C {
+            i = i + 1
+        }
+        let item = caps.slice(start, i).trim()
+        if item.len() > 0 {
+            out.push(item.to_string())
+        }
+    }
+    return out
+}
+
+fn mcp_push_str_array(inout sb: StringBuilder, xs: Vec<String>) uses [Alloc] {
+    sb.push_str("[")
+    let mut i: usize = 0
+    while i < xs.len() {
+        if i > 0 {
+            sb.push_str(",")
+        }
+        lsp_push_json_str(inout sb, xs[i].as_str())
+        i = i + 1
+    }
+    sb.push_str("]")
+}
+
+fn mcp_tool_check(id_str: str, code: str) -> String uses [Alloc] {
+    let prog = mcp_parse_code(code)
+    let mut err_msg = "".to_string()
+    let mut err_line: i64 = 0
+    let mut err_col: i64 = 0
+
+    if prog.error_msg.len() > 0 {
+        err_msg = prog.error_msg
+        err_line = prog.error_line
+        err_col = prog.error_col
+    } else {
+        let diag = check_program_diag(prog)
+        err_msg = diag.msg
+        err_line = diag.line
+        err_col = diag.col
+    }
+
+    let mut sb = StringBuilder.new()
+    if err_msg.len() > 0 {
+        sb.push_str("{\"ok\":false,\"line\":")
+        sb.push_str(err_line.to_string().as_str())
+        sb.push_str(",\"col\":")
+        sb.push_str(err_col.to_string().as_str())
+        sb.push_str(",\"error\":")
+        lsp_push_json_str(inout sb, err_msg.as_str())
+        sb.push_str("}")
+    } else {
+        sb.push_str("{\"ok\":true,\"structs\":")
+        sb.push_str(i64.from_usize(prog.structs.len()).to_string().as_str())
+        sb.push_str(",\"enums\":")
+        sb.push_str(i64.from_usize(prog.enums.len()).to_string().as_str())
+        sb.push_str(",\"fns\":")
+        sb.push_str(i64.from_usize(prog.fns.len()).to_string().as_str())
+        sb.push_str("}")
+    }
+    let payload = sb.finish()
+    return mcp_wrap_tool_text(id_str, payload.as_str(), false)
+}
+
+fn mcp_tool_audit(id_str: str, code: str) -> String uses [Alloc] {
+    let prog = mcp_parse_code(code)
+    if prog.error_msg.len() > 0 {
+        let mut esb = StringBuilder.new()
+        esb.push_str("{\"ok\":false,\"line\":")
+        esb.push_str(prog.error_line.to_string().as_str())
+        esb.push_str(",\"col\":")
+        esb.push_str(prog.error_col.to_string().as_str())
+        esb.push_str(",\"error\":")
+        lsp_push_json_str(inout esb, prog.error_msg.as_str())
+        esb.push_str("}")
+        let epayload = esb.finish()
+        return mcp_wrap_tool_text(id_str, epayload.as_str(), false)
+    }
+
+    let mut struct_names: Vec<String> = Vec.new()
+    let mut si: usize = 0
+    while si < prog.structs.len() {
+        struct_names.push(prog.structs[si].name)
+        si = si + 1
+    }
+
+    let mut enum_names: Vec<String> = Vec.new()
+    let mut ei: usize = 0
+    while ei < prog.enums.len() {
+        enum_names.push(prog.enums[ei].name)
+        ei = ei + 1
+    }
+
+    let mut all_caps: Vec<String> = Vec.new()
+    let mut contracted_fns: i64 = 0
+    let mut fns_sb = StringBuilder.new()
+    fns_sb.push_str("[")
+    let mut fi: usize = 0
+    while fi < prog.fns.len() {
+        let fdef = prog.fns[fi]
+        if fdef.req_len > 0 || fdef.ens_len > 0 {
+            contracted_fns = contracted_fns + 1
+        }
+        let fn_caps = mcp_split_caps(fdef.uses_caps.as_str())
+        let mut ci: usize = 0
+        while ci < fn_caps.len() {
+            if !mcp_has_str(all_caps, fn_caps[ci].as_str()) {
+                all_caps.push(fn_caps[ci])
+            }
+            ci = ci + 1
+        }
+        if fi > 0 {
+            fns_sb.push_str(",")
+        }
+        fns_sb.push_str("{\"name\":")
+        lsp_push_json_str(inout fns_sb, fdef.name.as_str())
+        fns_sb.push_str(",\"pub\":")
+        if fdef.is_pub {
+            fns_sb.push_str("true")
+        } else {
+            fns_sb.push_str("false")
+        }
+        fns_sb.push_str(",\"uses\":")
+        mcp_push_str_array(inout fns_sb, fn_caps)
+        fns_sb.push_str(",\"require\":")
+        fns_sb.push_str(fdef.req_len.to_string().as_str())
+        fns_sb.push_str(",\"ensure\":")
+        fns_sb.push_str(fdef.ens_len.to_string().as_str())
+        fns_sb.push_str("}")
+        fi = fi + 1
+    }
+    fns_sb.push_str("]")
+    let fns_json = fns_sb.finish()
+
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"ok\":true,\"structs\":")
+    sb.push_str(i64.from_usize(prog.structs.len()).to_string().as_str())
+    sb.push_str(",\"enums\":")
+    sb.push_str(i64.from_usize(prog.enums.len()).to_string().as_str())
+    sb.push_str(",\"fns\":")
+    sb.push_str(i64.from_usize(prog.fns.len()).to_string().as_str())
+    sb.push_str(",\"contracted_fns\":")
+    sb.push_str(contracted_fns.to_string().as_str())
+    sb.push_str(",\"capabilities\":")
+    mcp_push_str_array(inout sb, all_caps)
+    sb.push_str(",\"struct_names\":")
+    mcp_push_str_array(inout sb, struct_names)
+    sb.push_str(",\"enum_names\":")
+    mcp_push_str_array(inout sb, enum_names)
+    sb.push_str(",\"functions\":")
+    sb.push_str(fns_json.as_str())
+    sb.push_str("}")
+    let payload = sb.finish()
+    return mcp_wrap_tool_text(id_str, payload.as_str(), false)
+}
+
+fn mcp_tool_verify(id_str: str, code: str) -> String uses [Alloc, Env, Fs, Process] {
+    let prog = mcp_parse_code(code)
+    if prog.error_msg.len() > 0 {
+        return mcp_wrap_tool_text(id_str, prog.error_msg.as_str(), true)
+    }
+    let mut report = "".to_string()
+    let _ = verify_program_z3_report(prog, inout report)
+    return mcp_wrap_tool_text(id_str, report.as_str(), false)
+}
+
+fn mcp_tool_doc(id_str: str, code: str, path: str) -> String uses [Alloc, Fs] {
+    if code.len() > 0 {
+        let prog = mcp_parse_code(code)
+        if prog.error_msg.len() > 0 {
+            return mcp_wrap_tool_text(id_str, prog.error_msg.as_str(), true)
+        }
+        let md = generate_markdown_doc(prog, "Faro API Documentation".to_string())
+        return mcp_wrap_tool_text(id_str, md.as_str(), false)
+    }
+    if path.len() > 0 {
+        let prog = mcp_parse_paths(path)
+        if prog.error_msg.len() > 0 {
+            return mcp_wrap_tool_text(id_str, prog.error_msg.as_str(), true)
+        }
+        let md = generate_markdown_doc(prog, path.to_string())
+        return mcp_wrap_tool_text(id_str, md.as_str(), false)
+    }
+    return mcp_wrap_tool_text(id_str, "missing 'code' or 'path' argument", true)
+}
+
+fn mcp_push_std_pkg(inout sb: StringBuilder, pkg: str, caps: str, desc: str, first: bool) uses [Alloc] {
+    if !first {
+        sb.push_str(",")
+    }
+    sb.push_str("{\"package\":")
+    lsp_push_json_str(inout sb, pkg)
+    sb.push_str(",\"capabilities\":")
+    lsp_push_json_str(inout sb, caps)
+    sb.push_str(",\"summary\":")
+    lsp_push_json_str(inout sb, desc)
+    sb.push_str("}")
+}
+
+fn mcp_tool_std_list(id_str: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"count\":19,\"packages\":[")
+    mcp_push_std_pkg(inout sb, "std/core", "uses [] (pure, freestanding-safe)", "Math, ASCII predicates/conversions, and binary search over slices", true)
+    mcp_push_std_pkg(inout sb, "std/collections", "uses [Alloc] (queries uses [])", "DequeI64, OrderedMap, StringSet, sort_i64, sort_strings", false)
+    mcp_push_std_pkg(inout sb, "std/text", "uses [Alloc] (predicates uses [])", "String helpers, hex/base64 codecs, JSON parser and serializer", false)
+    mcp_push_std_pkg(inout sb, "std/path", "uses [Alloc] (path_is_abs uses [])", "POSIX path join, normalize, parent, file_name, extension, stem", false)
+    mcp_push_std_pkg(inout sb, "std/cli", "uses [Alloc] (queries uses [])", "CLI flag/option/positional argument parser", false)
+    mcp_push_std_pkg(inout sb, "std/testing", "uses []", "Pure test assertions (assert_true, assert_eq_i64, assert_eq_str, etc.)", false)
+    mcp_push_std_pkg(inout sb, "std/crypto", "uses [Alloc], uses [Alloc, Rand], uses []", "SHA-256, HMAC-SHA256, constant-time compare, CSPRNG random_hex", false)
+    mcp_push_std_pkg(inout sb, "std/time", "uses [Clock], uses [Alloc], uses []", "Unix/monotonic clocks, sleep_ms, UTC conversion, ISO-8601 formatting", false)
+    mcp_push_std_pkg(inout sb, "std/log", "uses [], uses [Alloc], uses [Alloc, Io]", "Log levels, structured text/JSON log formatting and emission", false)
+    mcp_push_std_pkg(inout sb, "std/fs", "uses [Fs], uses [Alloc, Fs]", "Filesystem read/write, line I/O, directory creation/walk, file copy", false)
+    mcp_push_std_pkg(inout sb, "std/net", "uses [Net], uses [Alloc, Net], uses [Alloc]", "POSIX TCP listener/client and HTTP/1.1 request/response codecs", false)
+    mcp_push_std_pkg(inout sb, "std/sync", "uses [Alloc], uses []", "AtomicI64, MutexI64, and ChanI64 concurrency primitives", false)
+    mcp_push_std_pkg(inout sb, "std/http", "uses [Alloc], uses [Alloc, Net]", "URL encoding/decoding, query parser, path router, HTTP client", false)
+    mcp_push_std_pkg(inout sb, "std/csv", "uses [Alloc]", "RFC 4180 CSV line and table parser/formatter", false)
+    mcp_push_std_pkg(inout sb, "std/regex", "uses [Alloc]", "NFA regular expression matching and find_all", false)
+    mcp_push_std_pkg(inout sb, "std/toml", "uses [Alloc], uses []", "TOML parser, typed getters, and serializer", false)
+    mcp_push_std_pkg(inout sb, "std/uuid", "uses [Alloc, Rand], uses [Alloc], uses []", "RFC 4122 UUID v4 generator and validator", false)
+    mcp_push_std_pkg(inout sb, "std/jwt", "uses [Alloc]", "Base64URL and HS256 JWT signing and verification", false)
+    mcp_push_std_pkg(inout sb, "std/kv", "uses [Alloc, Fs], uses [Alloc], uses []", "Embedded persistent/in-memory key-value store with WAL/snapshot", false)
+    sb.push_str("]}")
+    let payload = sb.finish()
+    return mcp_wrap_tool_text(id_str, payload.as_str(), false)
+}
+
+fn mcp_tools_list_json() -> str {
+    return "{\"tools\":[{\"name\":\"faro_check\",\"description\":\"Check Faro source code for syntax and semantic errors with exact line and column diagnostics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to check\"}},\"required\":[\"code\"]}},{\"name\":\"faro_audit\",\"description\":\"Audit Faro source code, returning structs, enums, functions, contracts, and capabilities summary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to audit\"}},\"required\":[\"code\"]}},{\"name\":\"faro_verify\",\"description\":\"Run Tier 3 Z3 mathematical proof on contract require/ensure clauses in Faro source code.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code containing contracts to verify\"}},\"required\":[\"code\"]}},{\"name\":\"faro_doc\",\"description\":\"Generate Markdown API documentation for Faro source code or a file/package path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to document\"},\"path\":{\"type\":\"string\",\"description\":\"Path to a .faro file or package directory\"}},\"required\":[]}},{\"name\":\"faro_std_list\",\"description\":\"List all 19 std/* standard library packages and their required capabilities.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}]}"
+}
+
+pub fn mcp_handle_message(body: str) -> String uses [Alloc, Env, Fs, Process] {
+    let method = lsp_extract_str(body, "method")
+    let id_str = lsp_extract_id(body)
+
+    if ast_str_eq(method.as_str(), "initialize") {
+        return mcp_wrap_result(id_str.as_str(), "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"faroc-mcp\",\"version\":\"0.6.0\"}}")
+    }
+    if ast_str_eq(method.as_str(), "notifications/initialized") || ast_str_eq(method.as_str(), "initialized") {
+        return "".to_string()
+    }
+    if method.as_str().starts_with("notifications/") && id_str.len() == 0 {
+        return "".to_string()
+    }
+    if ast_str_eq(method.as_str(), "ping") {
+        return mcp_wrap_result(id_str.as_str(), "{}")
+    }
+    if ast_str_eq(method.as_str(), "tools/list") {
+        return mcp_wrap_result(id_str.as_str(), mcp_tools_list_json())
+    }
+    if ast_str_eq(method.as_str(), "tools/call") {
+        let tname = lsp_extract_str(body, "name")
+        let code = lsp_extract_str(body, "code")
+        let path = lsp_extract_str(body, "path")
+        if ast_str_eq(tname.as_str(), "faro_check") {
+            return mcp_tool_check(id_str.as_str(), code.as_str())
+        }
+        if ast_str_eq(tname.as_str(), "faro_audit") {
+            return mcp_tool_audit(id_str.as_str(), code.as_str())
+        }
+        if ast_str_eq(tname.as_str(), "faro_verify") {
+            return mcp_tool_verify(id_str.as_str(), code.as_str())
+        }
+        if ast_str_eq(tname.as_str(), "faro_doc") {
+            return mcp_tool_doc(id_str.as_str(), code.as_str(), path.as_str())
+        }
+        if ast_str_eq(tname.as_str(), "faro_std_list") {
+            return mcp_tool_std_list(id_str.as_str())
+        }
+        let mut msg_sb = StringBuilder.new()
+        msg_sb.push_str("unknown tool: ")
+        msg_sb.push_str(tname.as_str())
+        let msg = msg_sb.finish()
+        return mcp_wrap_tool_text(id_str.as_str(), msg.as_str(), true)
+    }
+
+    if id_str.len() > 0 {
+        return mcp_wrap_error(id_str.as_str(), -32601, "Method not found")
+    }
+    return "".to_string()
+}
+
+pub fn run_mcp_server() -> i32 uses [Alloc, Env, Fs, Io, Process] {
+    while true {
+        let mut content_length: i64 = -1
+        let mut is_ndjson = false
+        let mut body = "".to_string()
+        let mut got_eof = false
+        while true {
+            match Io.read_line() {
+                Some(line) => {
+                    let trimmed = line.as_str().trim()
+                    if trimmed.len() == 0 {
+                        if content_length >= 0 {
+                            break
+                        }
+                        continue
+                    }
+                    if content_length < 0 && trimmed.byte_at(0) == 0x7B {
+                        is_ndjson = true
+                        body = trimmed.to_string()
+                        break
+                    }
+                    let cl = lsp_parse_content_length(line.as_str())
+                    if cl >= 0 {
+                        content_length = cl
+                    }
+                },
+                None => {
+                    got_eof = true
+                    break
+                },
+            }
+        }
+        if got_eof && !is_ndjson && content_length < 0 {
+            break
+        }
+        if !is_ndjson {
+            if content_length < 0 {
+                continue
+            }
+            let mut read_ok = false
+            match Io.read_exact(content_length) {
+                Some(payload) => {
+                    body = payload
+                    read_ok = true
+                },
+                None => {
+                    read_ok = false
+                },
+            }
+            if !read_ok {
+                break
+            }
+        }
+
+        let resp = mcp_handle_message(body.as_str())
+        if resp.len() > 0 {
+            mcp_send(resp.as_str(), is_ndjson)
+        }
+    }
+    return 0
+}

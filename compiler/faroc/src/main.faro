@@ -1125,6 +1125,13 @@ pub fn main() uses [Alloc, Fs, Env, Process, Io] {
         }
         return
     }
+    if ast_str_eq(sub.as_str(), "mcp") {
+        let code = run_mcp_server()
+        if code != 0 {
+            Io.exit(code)
+        }
+        return
+    }
     if ast_str_eq(sub.as_str(), "check") {
         let mut files: Vec<String> = Vec.new()
         let mut i: usize = 2

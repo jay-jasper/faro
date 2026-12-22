@@ -1161,3 +1161,40 @@ fn test_capturing_closures_with_rc_env() {
     let add_off = |x: i64| x + offset
     assert(apply_twice(5, add_off) == 205)
 }
+
+@test
+fn test_mcp_server_dispatch() {
+    let init_resp = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    assert(init_resp.as_str().contains("\"faroc-mcp\""))
+    assert(init_resp.as_str().contains("\"2024-11-05\""))
+
+    let notif_resp = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert(notif_resp.len() == 0)
+
+    let ping_resp = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+    assert(ping_resp.as_str().contains("\"result\":{}"))
+
+    let list_resp = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+    assert(list_resp.as_str().contains("faro_check"))
+    assert(list_resp.as_str().contains("faro_audit"))
+    assert(list_resp.as_str().contains("faro_verify"))
+    assert(list_resp.as_str().contains("faro_doc"))
+    assert(list_resp.as_str().contains("faro_std_list"))
+
+    let chk_ok = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_check\",\"arguments\":{\"code\":\"pub fn ok(x: i64) -> i64 { return x }\"}}}")
+    assert(chk_ok.as_str().contains("\\\"ok\\\":true"))
+
+    let chk_bad = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_check\",\"arguments\":{\"code\":\"fn dup() {}\\nfn dup() {}\"}}}")
+    assert(chk_bad.as_str().contains("E_DUPLICATE_DEF"))
+
+    let aud = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_audit\",\"arguments\":{\"code\":\"struct S { x: i64 }\\npub fn f(a: i64) -> i64 uses [Alloc] contract { require a >= 0 ensure result >= 0 } { return a }\"}}}")
+    assert(aud.as_str().contains("\\\"contracted_fns\\\":1"))
+    assert(aud.as_str().contains("Alloc"))
+
+    let doc_r = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_doc\",\"arguments\":{\"code\":\"pub fn hello() -> i64 { return 1 }\"}}}")
+    assert(doc_r.as_str().contains("pub fn hello"))
+
+    let std_r = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_std_list\",\"arguments\":{}}}")
+    assert(std_r.as_str().contains("std/kv"))
+    assert(std_r.as_str().contains("std/core"))
+}
