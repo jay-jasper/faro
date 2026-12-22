@@ -1,0 +1,464 @@
+// Deterministic 5-entry parser fuzzing harness for Faro stdlib parsers.
+// Exercises std/http (http_parse_request), std/text (json_parse),
+// std/toml (toml_parse) & std/csv (csv_parse_table_bounded),
+// std/regex (regex_is_match + ReDoS linear-time gate), and
+// std/compress (lz77_decompress_bounded).
+
+fn fuzz_rng_next(inout state: u64) -> u64 {
+    let mut x = state
+    if x == 0 {
+        x = 0x9E3779B97F4A7C15
+    }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    return x
+}
+
+fn fuzz_rng_range(inout state: u64, bound: usize) -> usize {
+    if bound == 0 {
+        return 0
+    }
+    return usize.from_u64(fuzz_rng_next(inout state) % u64.from_usize(bound))
+}
+
+fn fuzz_random_bytes(inout state: u64, len: usize) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < len {
+        let b = u8.from_u64(fuzz_rng_next(inout state) & 0xFF)
+        sb.push_byte(b)
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+fn fuzz_mutate_bytes(seed: str, inout state: u64) -> String uses [Alloc] {
+    let n = seed.len()
+    let mut buf: Vec<u8> = Vec.with_capacity(n + 16)
+    let mut i: usize = 0
+    while i < n {
+        buf.push(seed.byte_at(i))
+        i = i + 1
+    }
+
+    let ops = fuzz_rng_range(inout state, 5) + 1
+    let mut op_i: usize = 0
+    while op_i < ops {
+        let kind = fuzz_rng_range(inout state, 5)
+        if kind == 0 && buf.len() > 0 {
+            // Byte flip
+            let pos = fuzz_rng_range(inout state, buf.len())
+            let rb = u8.from_u64(fuzz_rng_next(inout state) & 0xFF)
+            buf[pos] = buf[pos] ^ (if rb == 0 { 0x01 } else { rb })
+        } else if kind == 1 && buf.len() > 0 {
+            // Byte overwrite with interesting parser boundary char
+            let pos = fuzz_rng_range(inout state, buf.len())
+            let pick = fuzz_rng_range(inout state, 12)
+            let b: u8 = if pick == 0 { 0x00 }
+                else if pick == 1 { 0x0A }
+                else if pick == 2 { 0x0D }
+                else if pick == 3 { 0x22 }
+                else if pick == 4 { 0x27 }
+                else if pick == 5 { 0x5C }
+                else if pick == 6 { 0x3A }
+                else if pick == 7 { 0x2C }
+                else if pick == 8 { 0x5B }
+                else if pick == 9 { 0x7B }
+                else if pick == 10 { 0x80 }
+                else { 0xFF }
+            buf[pos] = b
+        } else if kind == 2 && buf.len() > 2 {
+            // Truncate
+            let new_len = fuzz_rng_range(inout state, buf.len())
+            while buf.len() > new_len {
+                let _ = buf.pop()
+            }
+        } else if kind == 3 {
+            // Append random byte
+            buf.push(u8.from_u64(fuzz_rng_next(inout state) & 0xFF))
+        } else if buf.len() > 0 {
+            // Duplicate slice
+            let pos = fuzz_rng_range(inout state, buf.len())
+            let mut k: usize = 0
+            while k < 4 && pos + k < buf.len() {
+                buf.push(buf[pos + k])
+                k = k + 1
+            }
+        }
+        op_i = op_i + 1
+    }
+
+    let mut sb = StringBuilder.new()
+    let mut j: usize = 0
+    while j < buf.len() {
+        sb.push_byte(buf[j])
+        j = j + 1
+    }
+    return sb.finish()
+}
+
+fn fuzz_repeat(s: str, count: usize) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < count {
+        sb.push_str(s)
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+fn fuzz_http_entry(inout state: u64) -> i64 uses [Alloc] {
+    let mut seeds: Vec<String> = Vec.new()
+    seeds.push("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string())
+    seeds.push("POST /api/v1/items?q=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello".to_string())
+    seeds.push("GET /health HTTP/1.0\r\n\r\n".to_string())
+    seeds.push("DELETE /a/b HTTP/1.1\r\nX-A: 1\r\nX-B: 2\r\n\r\n".to_string())
+    // Smuggling / malformed / oversized adversarial seeds
+    seeds.push("POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\ntest".to_string())
+    seeds.push("POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string())
+    seeds.push("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n".to_string())
+    seeds.push("GET / HTTP/1.1\r\nBad Header: x\r\n\r\n".to_string())
+    seeds.push("GET / HTTP/1.1\r\nMissingColon\r\n\r\n".to_string())
+    seeds.push("GET / HTTP/1.1\nHost: bare-lf\r\n\r\n".to_string())
+    seeds.push("GET / HTTP/1.1\r\nHost: a\r\n\r\n\x80\x81\xFE\xFF".to_string())
+
+    // Oversized header block (> 8192 bytes)
+    let mut big_hdr = StringBuilder.new()
+    big_hdr.push_str("GET / HTTP/1.1\r\nX-Big: ")
+    big_hdr.push_str(fuzz_repeat("A", 9000).as_str())
+    big_hdr.push_str("\r\n\r\n")
+    seeds.push(big_hdr.finish())
+
+    // Too many headers (> 100 headers)
+    let mut many_hdrs = StringBuilder.new()
+    many_hdrs.push_str("GET / HTTP/1.1\r\n")
+    many_hdrs.push_str(fuzz_repeat("X-H: 1\r\n", 120).as_str())
+    many_hdrs.push_str("\r\n")
+    seeds.push(many_hdrs.finish())
+
+    // Oversized path (> 2048 bytes)
+    let mut big_path = StringBuilder.new()
+    big_path.push_str("GET /")
+    big_path.push_str(fuzz_repeat("p", 2500).as_str())
+    big_path.push_str(" HTTP/1.1\r\n\r\n")
+    seeds.push(big_path.finish())
+
+    let mut cases: i64 = 0
+    let mut si: usize = 0
+    while si < seeds.len() {
+        let req = http_parse_request(seeds[si].as_str())
+        let _ = req.ok
+        cases = cases + 1
+        si = si + 1
+    }
+
+    let mut i: i64 = 0
+    while i < 240 {
+        let raw = if i % 4 == 0 {
+            let rlen = fuzz_rng_range(inout state, 256)
+            fuzz_random_bytes(inout state, rlen)
+        } else {
+            let sidx = fuzz_rng_range(inout state, seeds.len())
+            fuzz_mutate_bytes(seeds[sidx].as_str(), inout state)
+        }
+        let req = http_parse_request(raw.as_str())
+        let _ = req.ok
+        cases = cases + 1
+        i = i + 1
+    }
+    return cases
+}
+
+fn fuzz_json_entry(inout state: u64) -> i64 uses [Alloc] {
+    let mut seeds: Vec<String> = Vec.new()
+    seeds.push("{\"a\":[1,true,false,null,\"hi\\n\\u0041\"],\"b\":{\"c\":-42.5e+2}}".to_string())
+    seeds.push("[1,2,3,4,5]".to_string())
+    seeds.push("\"\\uD83D\\uDE00\"".to_string())
+    seeds.push("\"\\uD800\"".to_string())
+    seeds.push("\"\\uDC00\"".to_string())
+    seeds.push("\"\\uD800\\u0041\"".to_string())
+    seeds.push("\"truncated\\".to_string())
+    seeds.push("\"truncated\\u12".to_string())
+    seeds.push("1e99999999999999999999".to_string())
+    seeds.push("-9999999999999999999999999999999999999999".to_string())
+    seeds.push("0123".to_string())
+    seeds.push("123\x80".to_string())
+
+    // Deep array nesting (120 levels, exceeds 64 limit)
+    let mut deep_arr = StringBuilder.new()
+    deep_arr.push_str(fuzz_repeat("[", 120).as_str())
+    deep_arr.push_str("1")
+    deep_arr.push_str(fuzz_repeat("]", 120).as_str())
+    seeds.push(deep_arr.finish())
+
+    // Deep object nesting (120 levels, exceeds 64 limit)
+    let mut deep_obj = StringBuilder.new()
+    deep_obj.push_str(fuzz_repeat("{\"k\":", 120).as_str())
+    deep_obj.push_str("null")
+    deep_obj.push_str(fuzz_repeat("}", 120).as_str())
+    seeds.push(deep_obj.finish())
+
+    let mut cases: i64 = 0
+    let mut si: usize = 0
+    while si < seeds.len() {
+        let doc = json_parse(seeds[si].as_str())
+        if doc.ok && doc.root >= 0 {
+            let _ = json_stringify(doc, doc.root)
+        }
+        cases = cases + 1
+        si = si + 1
+    }
+
+    let mut i: i64 = 0
+    while i < 240 {
+        let raw = if i % 4 == 0 {
+            let rlen = fuzz_rng_range(inout state, 192)
+            fuzz_random_bytes(inout state, rlen)
+        } else {
+            let sidx = fuzz_rng_range(inout state, seeds.len())
+            fuzz_mutate_bytes(seeds[sidx].as_str(), inout state)
+        }
+        let doc = json_parse(raw.as_str())
+        if doc.ok && doc.root >= 0 {
+            let _ = json_stringify(doc, doc.root)
+        }
+        cases = cases + 1
+        i = i + 1
+    }
+    return cases
+}
+
+fn fuzz_toml_and_csv_entry(inout state: u64) -> i64 uses [Alloc] {
+    let mut toml_seeds: Vec<String> = Vec.new()
+    toml_seeds.push("[package]\nname = \"faro\"\nport = 8080\nenabled = true\n".to_string())
+    toml_seeds.push("a = { b = 1, c = 'lit\\x' }\r\n".to_string())
+    toml_seeds.push("k = 9223372036854775808\n".to_string())
+    toml_seeds.push("k = -9223372036854775809\n".to_string())
+    toml_seeds.push("k = \"\\uD800\\UFFFFFFFF\"\n".to_string())
+    toml_seeds.push("k = 'unterminated\n".to_string())
+    toml_seeds.push("k\x80 = 1\n".to_string())
+    toml_seeds.push("k = 'abc\x80'\n".to_string())
+
+    // Deep inline table nesting (100 levels, exceeds 64 limit)
+    let mut deep_tbl = StringBuilder.new()
+    deep_tbl.push_str("root = ")
+    deep_tbl.push_str(fuzz_repeat("{ a = ", 100).as_str())
+    deep_tbl.push_str("1")
+    deep_tbl.push_str(fuzz_repeat(" }", 100).as_str())
+    toml_seeds.push(deep_tbl.finish())
+
+    let mut csv_seeds: Vec<String> = Vec.new()
+    csv_seeds.push("name,role,note\r\n\"Doe, Jane\",admin,\"uses \"\"Faro\"\"\"\r\n".to_string())
+    csv_seeds.push("a,b,c\n1,2,3\n".to_string())
+    csv_seeds.push("\"unclosed quote,field2\nline2".to_string())
+    csv_seeds.push("\x80,\x81\x82,\"\xFF\"\n".to_string())
+    // Exceeds bounded limits (32 rows, 16 cols)
+    csv_seeds.push(fuzz_repeat("1,2,3,4\n", 48))
+    let mut wide_row = StringBuilder.new()
+    wide_row.push_str(fuzz_repeat("x,", 40).as_str())
+    wide_row.push_str("end\n")
+    csv_seeds.push(wide_row.finish())
+
+    let mut cases: i64 = 0
+    let mut ti: usize = 0
+    while ti < toml_seeds.len() {
+        let doc = toml_parse(toml_seeds[ti].as_str())
+        let _ = doc.ok
+        cases = cases + 1
+        ti = ti + 1
+    }
+
+    let mut ci: usize = 0
+    while ci < csv_seeds.len() {
+        let _ = csv_parse_table_bounded(csv_seeds[ci].as_str(), 32, 16)
+        cases = cases + 1
+        ci = ci + 1
+    }
+
+    let mut i: i64 = 0
+    while i < 220 {
+        let t_raw = if i % 4 == 0 {
+            fuzz_random_bytes(inout state, fuzz_rng_range(inout state, 192))
+        } else {
+            let tidx = fuzz_rng_range(inout state, toml_seeds.len())
+            fuzz_mutate_bytes(toml_seeds[tidx].as_str(), inout state)
+        }
+        let tdoc = toml_parse(t_raw.as_str())
+        let _ = tdoc.ok
+
+        let c_raw = if i % 4 == 0 {
+            fuzz_random_bytes(inout state, fuzz_rng_range(inout state, 192))
+        } else {
+            let cidx = fuzz_rng_range(inout state, csv_seeds.len())
+            fuzz_mutate_bytes(csv_seeds[cidx].as_str(), inout state)
+        }
+        let _ = csv_parse_table_bounded(c_raw.as_str(), 32, 16)
+
+        cases = cases + 2
+        i = i + 1
+    }
+    return cases
+}
+
+fn fuzz_regex_entry(inout state: u64) -> i64 uses [Alloc, Clock] {
+    let mut pat_seeds: Vec<String> = Vec.new()
+    pat_seeds.push("^[a-z0-9_]+$".to_string())
+    pat_seeds.push("(ab|cd)+ef".to_string())
+    pat_seeds.push("\\d+\\.\\d+".to_string())
+    pat_seeds.push("(unclosed".to_string())
+    pat_seeds.push("[unclosed".to_string())
+    pat_seeds.push("*leading".to_string())
+    pat_seeds.push("a**b++c??".to_string())
+    pat_seeds.push("[z-a]".to_string())
+    pat_seeds.push("[]".to_string())
+    pat_seeds.push("bad\\".to_string())
+    pat_seeds.push("(|a|)".to_string())
+
+    let mut deep_parens = StringBuilder.new()
+    deep_parens.push_str(fuzz_repeat("(", 80).as_str())
+    deep_parens.push_str("a")
+    deep_parens.push_str(fuzz_repeat(")", 80).as_str())
+    pat_seeds.push(deep_parens.finish())
+
+    let mut cases: i64 = 0
+    let mut pi: usize = 0
+    while pi < pat_seeds.len() {
+        let _ = regex_is_match(pat_seeds[pi].as_str(), "abc123\x80\xFF")
+        cases = cases + 1
+        pi = pi + 1
+    }
+
+    let mut i: i64 = 0
+    while i < 140 {
+        let pat = if i % 4 == 0 {
+            fuzz_random_bytes(inout state, fuzz_rng_range(inout state, 64))
+        } else {
+            let pidx = fuzz_rng_range(inout state, pat_seeds.len())
+            fuzz_mutate_bytes(pat_seeds[pidx].as_str(), inout state)
+        }
+        let txt = fuzz_random_bytes(inout state, fuzz_rng_range(inout state, 96))
+        let _ = regex_is_match(pat.as_str(), txt.as_str())
+        let _ = regex_find(pat.as_str(), txt.as_str())
+        cases = cases + 1
+        i = i + 1
+    }
+
+    // Explicit ReDoS linear-time NFA verification (< 50 ms each)
+    let limit_ns: i64 = 50000000
+    let t0 = Clock.monotonic_ns()
+    assert(!regex_is_match("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaac"))
+    assert(!regex_is_match("^(a+)+b$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"))
+    let t1 = Clock.monotonic_ns()
+    assert(t1 - t0 < limit_ns)
+
+    let pat_opt = "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa"
+    let t2 = Clock.monotonic_ns()
+    assert(regex_is_match(pat_opt, "aaaaaaaaaaaaaaaaaaaa"))
+    assert(!regex_is_match(pat_opt, "aaaaaaaaaaaaaaaaaaa"))
+    assert(!regex_is_match("([a-zA-Z]+)*@", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"))
+    let t3 = Clock.monotonic_ns()
+    assert(t3 - t2 < limit_ns)
+
+    cases = cases + 5
+    return cases
+}
+
+fn fuzz_compress_entry(inout state: u64) -> i64 uses [Alloc] {
+    let mut seeds: Vec<String> = Vec.new()
+    seeds.push(compress_lz77("hello hello hello hello world"))
+    seeds.push(compress_lz77(fuzz_repeat("ABCD", 32).as_str()))
+
+    // Zip bomb payload: 1 literal byte followed by 40 back-refs of len 255 -> 10KB+
+    let mut bomb = StringBuilder.new()
+    bomb.push_byte(0x00)
+    bomb.push_byte(0x41)
+    let mut bi: i64 = 0
+    while bi < 40 {
+        bomb.push_byte(0x01)
+        bomb.push_byte(0x00)
+        bomb.push_byte(0x01)
+        bomb.push_byte(0xFF)
+        bi = bi + 1
+    }
+    seeds.push(bomb.finish())
+
+    // Malformed back-references & truncated tokens
+    let mut m1 = StringBuilder.new()
+    m1.push_byte(0x00)
+    seeds.push(m1.finish())
+
+    let mut m2 = StringBuilder.new()
+    m2.push_byte(0x01)
+    m2.push_byte(0x00)
+    m2.push_byte(0x00)
+    m2.push_byte(0x04)
+    seeds.push(m2.finish())
+
+    let mut m3 = StringBuilder.new()
+    m3.push_byte(0x00)
+    m3.push_byte(0x41)
+    m3.push_byte(0x01)
+    m3.push_byte(0x00)
+    m3.push_byte(0x05)
+    m3.push_byte(0x04)
+    seeds.push(m3.finish())
+
+    let mut m4 = StringBuilder.new()
+    m4.push_byte(0x02)
+    m4.push_byte(0x41)
+    seeds.push(m4.finish())
+
+    let mut cases: i64 = 0
+    let mut si: usize = 0
+    while si < seeds.len() {
+        match lz77_decompress_bounded(seeds[si], 4096) {
+            Ok(out) => assert(out.len() <= 4096),
+            Err(_) => {},
+        }
+        cases = cases + 1
+        si = si + 1
+    }
+
+    let mut i: i64 = 0
+    while i < 240 {
+        let payload = if i % 4 == 0 {
+            fuzz_random_bytes(inout state, fuzz_rng_range(inout state, 160))
+        } else {
+            let sidx = fuzz_rng_range(inout state, seeds.len())
+            fuzz_mutate_bytes(seeds[sidx].as_str(), inout state)
+        }
+        match lz77_decompress_bounded(payload, 4096) {
+            Ok(out) => assert(out.len() <= 4096),
+            Err(_) => {},
+        }
+        cases = cases + 1
+        i = i + 1
+    }
+    return cases
+}
+
+pub fn main() uses [Alloc, Clock, Io] {
+    let mut rng: u64 = 0xCAFEBABE20261222
+
+    let http_n = fuzz_http_entry(inout rng)
+    let json_n = fuzz_json_entry(inout rng)
+    let toml_csv_n = fuzz_toml_and_csv_entry(inout rng)
+    let regex_n = fuzz_regex_entry(inout rng)
+    let comp_n = fuzz_compress_entry(inout rng)
+
+    let mut sb = StringBuilder.new()
+    sb.push_str("fuzz_parsers ok: http=")
+    sb.push_str(http_n.to_string().as_str())
+    sb.push_str(" json=")
+    sb.push_str(json_n.to_string().as_str())
+    sb.push_str(" toml+csv=")
+    sb.push_str(toml_csv_n.to_string().as_str())
+    sb.push_str(" regex=")
+    sb.push_str(regex_n.to_string().as_str())
+    sb.push_str(" compress=")
+    sb.push_str(comp_n.to_string().as_str())
+    sb.push_str("\n")
+    Io.print(sb.finish().as_str())
+}

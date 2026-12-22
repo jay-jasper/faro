@@ -118,7 +118,17 @@ fn http_find_byte(s: str, b: u8, start: usize, end: usize) -> i64 {
     return -1
 }
 
-fn http_trim_ows(s: str) -> str {
+fn http_byte_slice(s: str, start: usize, end: usize) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i = start
+    while i < end {
+        sb.push_byte(s.byte_at(i))
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+fn http_trim_ows(s: str) -> String uses [Alloc] {
     let n = s.len()
     let mut start: usize = 0
     while start < n && (s.byte_at(start) == 0x20 || s.byte_at(start) == 0x09) {
@@ -128,7 +138,7 @@ fn http_trim_ows(s: str) -> str {
     while end > start && (s.byte_at(end - 1) == 0x20 || s.byte_at(end - 1) == 0x09) {
         end = end - 1
     }
-    return s.slice(start, end)
+    return http_byte_slice(s, start, end)
 }
 
 fn http_has_ctl_or_space(s: str) -> bool {
@@ -265,7 +275,8 @@ fn http_parse_headers_block(block: str, inout out: Vec<HttpHeader>) -> bool uses
         }
         let next_crlf = http_find_sub(block, "\r\n", pos)
         let line_end = if next_crlf < 0 { blen } else { usize.from_i64(next_crlf) }
-        let line = block.slice(pos, line_end)
+        let line_owned = http_byte_slice(block, pos, line_end)
+        let line = line_owned.as_str()
         if line.is_empty() {
             return false
         }
@@ -277,12 +288,13 @@ fn http_parse_headers_block(block: str, inout out: Vec<HttpHeader>) -> bool uses
             return false
         }
         let ucolon = usize.from_i64(colon)
-        let name = line.slice(0, ucolon)
-        if http_has_ctl_or_space(name) {
+        let name = http_byte_slice(line, 0, ucolon)
+        if http_has_ctl_or_space(name.as_str()) {
             return false
         }
-        let val = http_trim_ows(line.slice(ucolon + 1, line.len()))
-        out.push(HttpHeader(name: name.to_string(), value: val.to_string()))
+        let raw_val = http_byte_slice(line, ucolon + 1, line.len())
+        let val = http_trim_ows(raw_val.as_str())
+        out.push(HttpHeader(name: name, value: val))
         if next_crlf < 0 {
             break
         }
@@ -322,15 +334,17 @@ pub fn http_parse_request(raw: str) -> HttpRequest uses [Alloc] {
     if uhdr_end > 8192 {
         return http_invalid_request()
     }
-    let head = raw.slice(0, uhdr_end)
-    let body = raw.slice(uhdr_end + 4, raw.len())
+    let head_owned = http_byte_slice(raw, 0, uhdr_end)
+    let head = head_owned.as_str()
+    let body = http_byte_slice(raw, uhdr_end + 4, raw.len())
     if body.len() > 4194304 {
         return http_invalid_request()
     }
 
     let first_crlf = http_find_sub(head, "\r\n", 0)
-    let req_line = if first_crlf < 0 { head } else { head.slice(0, usize.from_i64(first_crlf)) }
-    let headers_block = if first_crlf < 0 { "" } else { head.slice(usize.from_i64(first_crlf) + 2, head.len()) }
+    let req_line_owned = if first_crlf < 0 { head.to_string() } else { http_byte_slice(head, 0, usize.from_i64(first_crlf)) }
+    let req_line = req_line_owned.as_str()
+    let headers_block = if first_crlf < 0 { "".to_string() } else { http_byte_slice(head, usize.from_i64(first_crlf) + 2, head.len()) }
 
     if req_line.is_empty() || http_has_crlf(req_line) {
         return http_invalid_request()
@@ -350,22 +364,22 @@ pub fn http_parse_request(raw: str) -> HttpRequest uses [Alloc] {
         return http_invalid_request()
     }
 
-    let method = req_line.slice(0, usp1)
-    let path = req_line.slice(usp1 + 1, usp2)
-    let version = req_line.slice(usp2 + 1, req_line.len())
+    let method = http_byte_slice(req_line, 0, usp1)
+    let path = http_byte_slice(req_line, usp1 + 1, usp2)
+    let version = http_byte_slice(req_line, usp2 + 1, req_line.len())
 
-    if method.is_empty() || http_has_ctl_or_space(method) {
+    if method.is_empty() || http_has_ctl_or_space(method.as_str()) {
         return http_invalid_request()
     }
-    if path.is_empty() || path.len() > 2048 || http_has_ctl_or_space(path) {
+    if path.is_empty() || path.len() > 2048 || http_has_ctl_or_space(path.as_str()) {
         return http_invalid_request()
     }
-    if !http_is_valid_version(version) {
+    if !http_is_valid_version(version.as_str()) {
         return http_invalid_request()
     }
 
     let mut headers: Vec<HttpHeader> = Vec.new()
-    if !http_parse_headers_block(headers_block, inout headers) {
+    if !http_parse_headers_block(headers_block.as_str(), inout headers) {
         return http_invalid_request()
     }
     if !http_validate_headers_security(headers) {
@@ -374,11 +388,11 @@ pub fn http_parse_request(raw: str) -> HttpRequest uses [Alloc] {
 
     return HttpRequest(
         ok: true,
-        method: method.to_string(),
-        path: path.to_string(),
-        version: version.to_string(),
+        method: method,
+        path: path,
+        version: version,
         headers: headers,
-        body: body.to_string(),
+        body: body,
     )
 }
 
@@ -409,15 +423,17 @@ pub fn http_parse_response(raw: str) -> HttpResponse uses [Alloc] {
     if uhdr_end > 8192 {
         return http_invalid_response()
     }
-    let head = raw.slice(0, uhdr_end)
-    let body = raw.slice(uhdr_end + 4, raw.len())
+    let head_owned = http_byte_slice(raw, 0, uhdr_end)
+    let head = head_owned.as_str()
+    let body = http_byte_slice(raw, uhdr_end + 4, raw.len())
     if body.len() > 4194304 {
         return http_invalid_response()
     }
 
     let first_crlf = http_find_sub(head, "\r\n", 0)
-    let status_line = if first_crlf < 0 { head } else { head.slice(0, usize.from_i64(first_crlf)) }
-    let headers_block = if first_crlf < 0 { "" } else { head.slice(usize.from_i64(first_crlf) + 2, head.len()) }
+    let status_line_owned = if first_crlf < 0 { head.to_string() } else { http_byte_slice(head, 0, usize.from_i64(first_crlf)) }
+    let status_line = status_line_owned.as_str()
+    let headers_block = if first_crlf < 0 { "".to_string() } else { http_byte_slice(head, usize.from_i64(first_crlf) + 2, head.len()) }
 
     if status_line.is_empty() || http_has_crlf(status_line) {
         return http_invalid_response()
@@ -428,30 +444,30 @@ pub fn http_parse_response(raw: str) -> HttpResponse uses [Alloc] {
         return http_invalid_response()
     }
     let usp1 = usize.from_i64(sp1)
-    let version = status_line.slice(0, usp1)
-    if !http_is_valid_version(version) {
+    let version = http_byte_slice(status_line, 0, usp1)
+    if !http_is_valid_version(version.as_str()) {
         return http_invalid_response()
     }
 
     let sp2 = http_find_byte(status_line, 0x20, usp1 + 1, status_line.len())
     let status_str = if sp2 < 0 {
-        status_line.slice(usp1 + 1, status_line.len())
+        http_byte_slice(status_line, usp1 + 1, status_line.len())
     } else {
-        status_line.slice(usp1 + 1, usize.from_i64(sp2))
+        http_byte_slice(status_line, usp1 + 1, usize.from_i64(sp2))
     }
     let reason = if sp2 < 0 {
-        ""
+        "".to_string()
     } else {
-        status_line.slice(usize.from_i64(sp2) + 1, status_line.len())
+        http_byte_slice(status_line, usize.from_i64(sp2) + 1, status_line.len())
     }
 
-    let status = http_parse_status_code(status_str)
+    let status = http_parse_status_code(status_str.as_str())
     if status < 0 {
         return http_invalid_response()
     }
 
     let mut headers: Vec<HttpHeader> = Vec.new()
-    if !http_parse_headers_block(headers_block, inout headers) {
+    if !http_parse_headers_block(headers_block.as_str(), inout headers) {
         return http_invalid_response()
     }
     if !http_validate_headers_security(headers) {
@@ -461,9 +477,9 @@ pub fn http_parse_response(raw: str) -> HttpResponse uses [Alloc] {
     return HttpResponse(
         ok: true,
         status: status,
-        reason: reason.to_string(),
+        reason: reason,
         headers: headers,
-        body: body.to_string(),
+        body: body,
     )
 }
 

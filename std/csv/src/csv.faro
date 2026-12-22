@@ -46,7 +46,13 @@ fn csv_parse_row_from(src: str, start: usize, stop_at_eol: bool, max_fields: usi
                 }
                 i = i + 1
             }
-            fields.push(src.slice(f_start, i).to_string())
+            let mut fsb = StringBuilder.new()
+            let mut fk = f_start
+            while fk < i {
+                fsb.push_byte(src.byte_at(fk))
+                fk = fk + 1
+            }
+            fields.push(fsb.finish())
         }
 
         if i < n && src.byte_at(i) == 0x2C {

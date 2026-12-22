@@ -736,6 +736,16 @@ pub fn regex_is_match(pattern: str, text: str) -> bool uses [Alloc] {
     return span.matched
 }
 
+fn regex_byte_slice(text: str, start: usize, end: usize) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut k = start
+    while k < end {
+        sb.push_byte(text.byte_at(k))
+        k = k + 1
+    }
+    return sb.finish()
+}
+
 pub fn regex_find(pattern: str, text: str) -> RegexMatch uses [Alloc] {
     let nfa = compile_nfa(pattern)
     if !nfa.ok {
@@ -745,7 +755,7 @@ pub fn regex_find(pattern: str, text: str) -> RegexMatch uses [Alloc] {
     if !span.matched {
         return RegexMatch(matched: false, start: -1, end: -1, text: "".to_string())
     }
-    let s_txt = text.slice(usize.from_i64(span.start), usize.from_i64(span.end)).to_string()
+    let s_txt = regex_byte_slice(text, usize.from_i64(span.start), usize.from_i64(span.end))
     return RegexMatch(matched: true, start: span.start, end: span.end, text: s_txt)
 }
 
@@ -764,7 +774,7 @@ pub fn regex_find_all(pattern: str, text: str) -> Vec<String> uses [Alloc] {
         }
         let ustart = usize.from_i64(span.start)
         let uend = usize.from_i64(span.end)
-        out.push(text.slice(ustart, uend).to_string())
+        out.push(regex_byte_slice(text, ustart, uend))
         if uend > ustart {
             pos = uend
         } else {

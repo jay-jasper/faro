@@ -221,6 +221,16 @@ fn toml_parse_basic_string(src: str, inout p: TomlParser) -> String {
     return out
 }
 
+fn toml_byte_slice(src: str, start: usize, end: usize) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut k = start
+    while k < end {
+        sb.push_byte(src.byte_at(k))
+        k = k + 1
+    }
+    return sb.finish()
+}
+
 fn toml_parse_literal_string(src: str, inout p: TomlParser) -> String {
     let n = src.len()
     // Caller ensured src[p.pos] == '\''
@@ -229,7 +239,7 @@ fn toml_parse_literal_string(src: str, inout p: TomlParser) -> String {
     while p.pos < n {
         let b = src.byte_at(p.pos)
         if b == 0x27 {
-            let out = src.slice(start, p.pos).to_string()
+            let out = toml_byte_slice(src, start, p.pos)
             p.pos = p.pos + 1
             return out
         }
@@ -264,7 +274,7 @@ fn toml_parse_key_segment(src: str, inout p: TomlParser) -> String {
         toml_fail(inout p, "expected key")
         return "".to_string()
     }
-    return src.slice(start, p.pos).to_string()
+    return toml_byte_slice(src, start, p.pos)
 }
 
 fn toml_parse_key_path(src: str, inout p: TomlParser) -> Vec<String> {

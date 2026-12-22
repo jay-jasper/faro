@@ -2451,6 +2451,1356 @@ fn cg_try_fold_const(prog: Program, expr_id: i64, expected_ty: TypeRef, inout ou
     return false
 }
 
+fn cg_gen_ident_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    if cg_find_var_idx(cg, e.name.as_str()) < 0 {
+        if ast_str_eq(e.name.as_str(), "None") {
+            let mut opt_ty = expected_ty
+            if opt_ty.kind != TypeKind.TyOption {
+                opt_ty = TypeRef(
+                    kind: TypeKind.TyOption,
+                    name: "Option".to_string(),
+                    elem_name: "i64".to_string(),
+                    elem_kind: TypeKind.TyI64,
+                    sig_start: 0,
+                    sig_len: 0,
+                    array_len: 0,
+                )
+            }
+            let tmp = cg_next_tmp(inout cg)
+            let oc = cg_c_type(prog, opt_ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(oc.as_str())
+            out.push_str(" ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = {0};\n")
+            return ExprRes(c_expr: tmp, ty: opt_ty)
+        }
+        let fidx = cg_find_fn_idx(prog, e.name.as_str())
+        if fidx >= 0 {
+            let fdef = prog.fns[usize.from_i64(fidx)]
+            let fty = cg_fn_def_ty(prog, fdef)
+            let fc = cg_c_type(prog, fty)
+            let fn_cname = cg_fn_c_name(fdef, cg.freestanding)
+            if fdef.is_closure {
+                if fdef.cap_len == 0 || cg.freestanding {
+                    let mut sb = StringBuilder.new()
+                    sb.push_str("((")
+                    sb.push_str(fc.as_str())
+                    sb.push_str("){ .fn = ")
+                    sb.push_str(fn_cname.as_str())
+                    sb.push_str(", .env = NULL })")
+                    return ExprRes(c_expr: sb.finish(), ty: fty)
+                }
+                let env_tmp = cg_next_tmp(inout cg)
+                let mut has_rc_cap = false
+                let mut ci: i64 = 0
+                while ci < fdef.cap_len {
+                    let cap = prog.closure_caps[usize.from_i64(fdef.cap_start + ci)]
+                    if !cg_is_copy_type(prog, cap.ty) {
+                        has_rc_cap = true
+                        break
+                    }
+                    ci = ci + 1
+                }
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroEnv_")
+                out.push_str(fdef.name.as_str())
+                out.push_str(" *")
+                out.push_str(env_tmp.as_str())
+                out.push_str(" = (FaroEnv_")
+                out.push_str(fdef.name.as_str())
+                out.push_str(" *)faro_rc_alloc(sizeof(FaroEnv_")
+                out.push_str(fdef.name.as_str())
+                out.push_str("), FARO_TAG_CLOSURE, ")
+                if has_rc_cap {
+                    out.push_str("faro_env_drop_")
+                    out.push_str(fdef.name.as_str())
+                } else {
+                    out.push_str("NULL")
+                }
+                out.push_str(");\n")
+                ci = 0
+                while ci < fdef.cap_len {
+                    let cap = prog.closure_caps[usize.from_i64(fdef.cap_start + ci)]
+                    let vidx = cg_find_var_idx(cg, cap.name.as_str())
+                    let mut val_expr = cap.name
+                    if vidx >= 0 {
+                        let v = cg.vars[usize.from_i64(vidx)]
+                        if v.is_inout {
+                            let mut psb = StringBuilder.new()
+                            psb.push_str("(*")
+                            psb.push_str(v.c_name.as_str())
+                            psb.push_str(")")
+                            val_expr = psb.finish()
+                        } else {
+                            val_expr = v.c_name
+                        }
+                    }
+                    let dup_cap = cg_dup_expr_mode(prog, cap.ty, val_expr.as_str(), cg.freestanding)
+                    cg_push_indent(inout out, indent)
+                    out.push_str(env_tmp.as_str())
+                    out.push_str("->f_")
+                    out.push_str(cap.name.as_str())
+                    out.push_str(" = ")
+                    out.push_str(dup_cap.as_str())
+                    out.push_str(";\n")
+                    ci = ci + 1
+                }
+                let clos_tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str(fc.as_str())
+                out.push_str(" ")
+                out.push_str(clos_tmp.as_str())
+                out.push_str(" = { .fn = ")
+                out.push_str(fn_cname.as_str())
+                out.push_str(", .env = (void *)")
+                out.push_str(env_tmp.as_str())
+                out.push_str(" };\n")
+                return ExprRes(c_expr: clos_tmp, ty: fty)
+            }
+            let tramp_id = cg_next_id(inout cg)
+            let mut tramp_sb = StringBuilder.new()
+            tramp_sb.push_str("faro_tramp_")
+            tramp_sb.push_str(tramp_id.to_string().as_str())
+            tramp_sb.push_str("_")
+            tramp_sb.push_str(fdef.name.as_str())
+            let tramp_name = tramp_sb.finish()
+            let ret_c = cg_c_type(prog, fdef.ret_ty)
+            cg.extra_decls.push_str("static ")
+            cg.extra_decls.push_str(ret_c.as_str())
+            cg.extra_decls.push_str(" ")
+            cg.extra_decls.push_str(tramp_name.as_str())
+            cg.extra_decls.push_str("(void *_unused")
+            let mut pi: i64 = 0
+            while pi < fdef.param_len {
+                let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+                let pc = cg_c_type(prog, p.ty)
+                cg.extra_decls.push_str(", ")
+                cg.extra_decls.push_str(pc.as_str())
+                cg.extra_decls.push_str(" _a")
+                cg.extra_decls.push_str(pi.to_string().as_str())
+                pi = pi + 1
+            }
+            cg.extra_decls.push_str(") {\n    (void)_unused;\n    ")
+            if fdef.ret_ty.kind == TypeKind.TyUnit {
+                cg.extra_decls.push_str(fn_cname.as_str())
+                cg.extra_decls.push_str("(")
+            } else {
+                cg.extra_decls.push_str("return ")
+                cg.extra_decls.push_str(fn_cname.as_str())
+                cg.extra_decls.push_str("(")
+            }
+            pi = 0
+            while pi < fdef.param_len {
+                if pi > 0 {
+                    cg.extra_decls.push_str(", ")
+                }
+                cg.extra_decls.push_str("_a")
+                cg.extra_decls.push_str(pi.to_string().as_str())
+                pi = pi + 1
+            }
+            cg.extra_decls.push_str(");\n")
+            if fdef.ret_ty.kind == TypeKind.TyUnit {
+                cg.extra_decls.push_str("    return ((FaroUnit){0});\n")
+            }
+            cg.extra_decls.push_str("}\n\n")
+            let mut sb = StringBuilder.new()
+            sb.push_str("((")
+            sb.push_str(fc.as_str())
+            sb.push_str("){ .fn = ")
+            sb.push_str(tramp_name.as_str())
+            sb.push_str(", .env = NULL })")
+            return ExprRes(c_expr: sb.finish(), ty: fty)
+        }
+    }
+    let place = cg_place_expr(prog, cg, expr_id)
+    let dup_s = cg_dup_expr_mode(prog, place.ty, place.c_expr.as_str(), cg.freestanding)
+    return ExprRes(c_expr: dup_s, ty: place.ty)
+}
+
+fn cg_gen_try_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let mut res_exp = type_ref_unit()
+    if expected_ty.kind == TypeKind.TyUnit && cg.ret_ty.kind == TypeKind.TyResult {
+        res_exp = cg.ret_ty
+    } else if expected_ty.kind != TypeKind.TyUnit {
+        let mut err_name = "IoErr".to_string()
+        if cg.ret_ty.kind == TypeKind.TyResult {
+            err_name = cg_result_err_ty(prog, cg.ret_ty).name
+        }
+        res_exp = TypeRef(
+            kind: TypeKind.TyResult,
+            name: err_name,
+            elem_name: expected_ty.name,
+            elem_kind: expected_ty.kind,
+            sig_start: 0,
+            sig_len: 0,
+            array_len: 0,
+        )
+    }
+    let inner = cg_gen_expr(prog, inout cg, e.left, res_exp, inout out, indent)
+    let try_tmp = cg_next_tmp(inout cg)
+    let res_c = cg_c_type(prog, inner.ty)
+    cg_push_indent(inout out, indent)
+    out.push_str(res_c.as_str())
+    out.push_str(" ")
+    out.push_str(try_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(inner.c_expr.as_str())
+    out.push_str(";\n")
+
+    cg_push_indent(inout out, indent)
+    out.push_str("if (!")
+    out.push_str(try_tmp.as_str())
+    out.push_str(".is_ok) {\n")
+
+    let err_ty = cg_result_err_ty(prog, inner.ty)
+    let err_c = cg_c_type(prog, err_ty)
+    let err_id = cg_next_id(inout cg)
+    let mut err_acc = StringBuilder.new()
+    err_acc.push_str(try_tmp.as_str())
+    err_acc.push_str(".err")
+    let err_acc_s = err_acc.finish()
+    let dup_err = cg_dup_expr_mode(prog, err_ty, err_acc_s.as_str(), cg.freestanding)
+    cg_push_indent(inout out, indent + 4)
+    out.push_str(err_c.as_str())
+    out.push_str(" _try_err_")
+    out.push_str(err_id.to_string().as_str())
+    out.push_str(" = ")
+    out.push_str(dup_err.as_str())
+    out.push_str(";\n")
+
+    let drop_try_err = cg_drop_stmt_mode(prog, inner.ty, try_tmp.as_str(), cg.freestanding)
+    if drop_try_err.len() > 0 {
+        cg_push_indent(inout out, indent + 4)
+        out.push_str(drop_try_err.as_str())
+        out.push_str("\n")
+    }
+
+    cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent + 4)
+
+    let ret_c = cg_c_type(prog, cg.ret_ty)
+    let ret_tmp = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent + 4)
+    out.push_str(ret_c.as_str())
+    out.push_str(" ")
+    out.push_str(ret_tmp.as_str())
+    out.push_str(" = {0};\n")
+    cg_push_indent(inout out, indent + 4)
+    out.push_str(ret_tmp.as_str())
+    out.push_str(".is_ok = false;\n")
+    cg_push_indent(inout out, indent + 4)
+    out.push_str(ret_tmp.as_str())
+    out.push_str(".err = _try_err_")
+    out.push_str(err_id.to_string().as_str())
+    out.push_str(";\n")
+    cg_push_indent(inout out, indent + 4)
+    out.push_str("return ")
+    out.push_str(ret_tmp.as_str())
+    out.push_str(";\n")
+
+    cg_push_indent(inout out, indent)
+    out.push_str("}\n")
+
+    let ok_ty = cg_result_ok_ty(prog, inner.ty)
+    let ok_c = cg_c_type(prog, ok_ty)
+    let ok_tmp = cg_next_tmp(inout cg)
+    let mut ok_acc = StringBuilder.new()
+    ok_acc.push_str(try_tmp.as_str())
+    ok_acc.push_str(".ok")
+    let ok_acc_s = ok_acc.finish()
+    let dup_ok = cg_dup_expr_mode(prog, ok_ty, ok_acc_s.as_str(), cg.freestanding)
+    cg_push_indent(inout out, indent)
+    out.push_str(ok_c.as_str())
+    out.push_str(" ")
+    out.push_str(ok_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(dup_ok.as_str())
+    out.push_str(";\n")
+
+    let drop_try_ok = cg_drop_stmt_mode(prog, inner.ty, try_tmp.as_str(), cg.freestanding)
+    if drop_try_ok.len() > 0 {
+        cg_push_indent(inout out, indent)
+        out.push_str(drop_try_ok.as_str())
+        out.push_str("\n")
+    }
+    return ExprRes(c_expr: ok_tmp, ty: ok_ty)
+}
+
+fn cg_gen_logical_expr(prog: Program, inout cg: Cg, e: ExprNode, is_and: bool, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let lhs = cg_gen_expr(prog, inout cg, e.left, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
+    let lhs_tmp = cg_next_tmp(inout cg)
+    let res_tmp = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent)
+    out.push_str("bool ")
+    out.push_str(lhs_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(lhs.c_expr.as_str())
+    out.push_str(";\n")
+    cg_push_indent(inout out, indent)
+    out.push_str("bool ")
+    out.push_str(res_tmp.as_str())
+    if is_and {
+        out.push_str(" = false;\n")
+        cg_push_indent(inout out, indent)
+        out.push_str("if (")
+    } else {
+        out.push_str(" = true;\n")
+        cg_push_indent(inout out, indent)
+        out.push_str("if (!")
+    }
+    out.push_str(lhs_tmp.as_str())
+    out.push_str(") {\n")
+    let rhs = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent + 4)
+    cg_push_indent(inout out, indent + 4)
+    out.push_str(res_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(rhs.c_expr.as_str())
+    out.push_str(";\n")
+    cg_push_indent(inout out, indent)
+    out.push_str("}\n")
+    return ExprRes(c_expr: res_tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
+}
+
+fn cg_gen_binary_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let mut folded = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
+    if cg_try_fold_const(prog, expr_id, expected_ty, inout folded) {
+        return folded
+    }
+    let op = e.op.as_str()
+    if ast_str_eq(op, "&&") {
+        return cg_gen_logical_expr(prog, inout cg, e, true, inout out, indent)
+    }
+    if ast_str_eq(op, "||") {
+        return cg_gen_logical_expr(prog, inout cg, e, false, inout out, indent)
+    }
+
+    let is_cmp = ast_str_eq(op, "==") || ast_str_eq(op, "!=") || ast_str_eq(op, "<") || ast_str_eq(op, "<=") || ast_str_eq(op, ">") || ast_str_eq(op, ">=")
+    let mut op_exp = expected_ty
+    if is_cmp {
+        op_exp = type_ref_unit()
+    }
+
+    let left_node = prog.exprs[usize.from_i64(e.left)]
+    let mut lhs = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
+    let mut rhs = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
+    if (left_node.kind == ExprKind.ExprInt || left_node.kind == ExprKind.ExprFloat) && op_exp.kind == TypeKind.TyUnit {
+        rhs = cg_gen_expr(prog, inout cg, e.right, type_ref_unit(), inout out, indent)
+        lhs = cg_gen_expr(prog, inout cg, e.left, rhs.ty, inout out, indent)
+    } else {
+        lhs = cg_gen_expr(prog, inout cg, e.left, op_exp, inout out, indent)
+        rhs = cg_gen_expr(prog, inout cg, e.right, lhs.ty, inout out, indent)
+    }
+
+    if (ast_str_eq(op, "==") || ast_str_eq(op, "!=")) && (lhs.ty.kind == TypeKind.TyStr || lhs.ty.kind == TypeKind.TyString) {
+        let mut sb = StringBuilder.new()
+        if cg.freestanding {
+            if ast_str_eq(op, "!=") {
+                sb.push_str("(!faro_str_eq(")
+            } else {
+                sb.push_str("faro_str_eq(")
+            }
+            sb.push_str(lhs.c_expr.as_str())
+            sb.push_str(", ")
+            sb.push_str(rhs.c_expr.as_str())
+            if ast_str_eq(op, "!=") {
+                sb.push_str("))")
+            } else {
+                sb.push_str(")")
+            }
+        } else {
+            if ast_str_eq(op, "==") {
+                sb.push_str("faro_sh_str_eq(")
+            } else {
+                sb.push_str("faro_sh_str_ne(")
+            }
+            sb.push_str(lhs.c_expr.as_str())
+            sb.push_str(", ")
+            sb.push_str(rhs.c_expr.as_str())
+            sb.push_str(")")
+        }
+        return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyBool, "bool"))
+    }
+
+    let mut res_ty = lhs.ty
+    if is_cmp {
+        res_ty = type_ref_simple(TypeKind.TyBool, "bool")
+    }
+    let mut sb = StringBuilder.new()
+    if !is_cmp && res_ty.kind == TypeKind.TyU8 {
+        sb.push_str("((uint8_t)((")
+        sb.push_str(lhs.c_expr.as_str())
+        sb.push_str(") ")
+        sb.push_str(op)
+        sb.push_str(" (")
+        sb.push_str(rhs.c_expr.as_str())
+        sb.push_str(")))")
+    } else if !is_cmp && res_ty.kind == TypeKind.TyI64 && (ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*") || ast_str_eq(op, "/") || ast_str_eq(op, "%")) {
+        if cg_is_elided(prog, cg) {
+            sb.push_str("/* arith elided: Z3 PROVED */ ((")
+            sb.push_str(lhs.c_expr.as_str())
+            sb.push_str(") ")
+            sb.push_str(op)
+            sb.push_str(" (")
+            sb.push_str(rhs.c_expr.as_str())
+            sb.push_str("))")
+        } else {
+            if ast_str_eq(op, "+") {
+                sb.push_str("faro_add_i64((")
+            } else if ast_str_eq(op, "-") {
+                sb.push_str("faro_sub_i64((")
+            } else if ast_str_eq(op, "*") {
+                sb.push_str("faro_mul_i64((")
+            } else if ast_str_eq(op, "/") {
+                sb.push_str("faro_div_i64((")
+            } else {
+                sb.push_str("faro_rem_i64((")
+            }
+            sb.push_str(lhs.c_expr.as_str())
+            sb.push_str("), (")
+            sb.push_str(rhs.c_expr.as_str())
+            sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+        }
+    } else {
+        sb.push_str("((")
+        sb.push_str(lhs.c_expr.as_str())
+        sb.push_str(") ")
+        sb.push_str(op)
+        sb.push_str(" (")
+        sb.push_str(rhs.c_expr.as_str())
+        sb.push_str("))")
+    }
+    return ExprRes(c_expr: sb.finish(), ty: res_ty)
+}
+
+fn cg_gen_field_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
+    if cg_is_plain_place(prog, e.left) {
+        let base = cg_place_expr(prog, cg, e.left)
+        let fty = cg_find_struct_field_ty(prog, base.ty.name.as_str(), e.name.as_str())
+        let c_fname = cg_c_field_name(base.ty.name.as_str(), e.name.as_str())
+        let mut access = StringBuilder.new()
+        access.push_str(base.c_expr.as_str())
+        access.push_str(".")
+        access.push_str(c_fname.as_str())
+        let acc_str = access.finish()
+        let dup_s = cg_dup_expr_mode(prog, fty, acc_str.as_str(), cg.freestanding)
+        return ExprRes(c_expr: dup_s, ty: fty)
+    }
+    let base_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
+    let base_tmp = cg_next_tmp(inout cg)
+    let base_c = cg_c_type(prog, base_res.ty)
+    cg_push_indent(inout out, indent)
+    out.push_str(base_c.as_str())
+    out.push_str(" ")
+    out.push_str(base_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(base_res.c_expr.as_str())
+    out.push_str(";\n")
+    let fty = cg_find_struct_field_ty(prog, base_res.ty.name.as_str(), e.name.as_str())
+    let c_fname = cg_c_field_name(base_res.ty.name.as_str(), e.name.as_str())
+    let field_tmp = cg_next_tmp(inout cg)
+    let f_c = cg_c_type(prog, fty)
+    let mut acc_sb = StringBuilder.new()
+    acc_sb.push_str(base_tmp.as_str())
+    acc_sb.push_str(".")
+    acc_sb.push_str(c_fname.as_str())
+    let acc_s = acc_sb.finish()
+    let dup_s = cg_dup_expr_mode(prog, fty, acc_s.as_str(), cg.freestanding)
+    cg_push_indent(inout out, indent)
+    out.push_str(f_c.as_str())
+    out.push_str(" ")
+    out.push_str(field_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(dup_s.as_str())
+    out.push_str(";\n")
+    let drop_b = cg_drop_stmt_mode(prog, base_res.ty, base_tmp.as_str(), cg.freestanding)
+    if drop_b.len() > 0 {
+        cg_push_indent(inout out, indent)
+        out.push_str(drop_b.as_str())
+        out.push_str("\n")
+    }
+    return ExprRes(c_expr: field_tmp, ty: fty)
+}
+
+fn cg_gen_index_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let inferred_left_ty = cg_infer_expr_ty(prog, cg, e.left)
+    if inferred_left_ty.kind == TypeKind.TyArray {
+        let mut arr_expr = "".to_string()
+        if cg_is_plain_place(prog, e.left) {
+            arr_expr = cg_place_expr(prog, cg, e.left).c_expr
+        } else {
+            let arr_ptr = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
+            let mut psb = StringBuilder.new()
+            psb.push_str("(*")
+            psb.push_str(arr_ptr.c_expr.as_str())
+            psb.push_str(")")
+            arr_expr = psb.finish()
+        }
+        let elem_ty = cg_elem_ty_of(prog, inferred_left_ty)
+        let elem_c = cg_c_type(prog, elem_ty)
+        let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+        let idx_tmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent)
+        out.push_str("size_t ")
+        out.push_str(idx_tmp.as_str())
+        out.push_str(" = (size_t)(")
+        out.push_str(idx_res.c_expr.as_str())
+        out.push_str(");\n")
+        cg_emit_array_bounds_check(prog, cg, idx_tmp.as_str(), inferred_left_ty.array_len, inout out, indent)
+        let elem_tmp = cg_next_tmp(inout cg)
+        let mut get_sb = StringBuilder.new()
+        get_sb.push_str("(")
+        get_sb.push_str(arr_expr.as_str())
+        get_sb.push_str("[")
+        get_sb.push_str(idx_tmp.as_str())
+        get_sb.push_str("])")
+        let get_s = get_sb.finish()
+        let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
+        cg_push_indent(inout out, indent)
+        out.push_str(elem_c.as_str())
+        out.push_str(" ")
+        out.push_str(elem_tmp.as_str())
+        out.push_str(" = ")
+        out.push_str(dup_s.as_str())
+        out.push_str(";\n")
+        return ExprRes(c_expr: elem_tmp, ty: elem_ty)
+    }
+    let left_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
+    let elem_ty = cg_elem_ty_of(prog, left_res.ty)
+    let elem_c = cg_c_type(prog, elem_ty)
+    if left_res.ty.kind == TypeKind.TySlice {
+        let sl_tmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent)
+        out.push_str("FaroSlice ")
+        out.push_str(sl_tmp.as_str())
+        out.push_str(" = ")
+        out.push_str(left_res.c_expr.as_str())
+        out.push_str(";\n")
+        let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+        let idx_tmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent)
+        out.push_str("size_t ")
+        out.push_str(idx_tmp.as_str())
+        out.push_str(" = (size_t)(")
+        out.push_str(idx_res.c_expr.as_str())
+        out.push_str(");\n")
+        cg_push_indent(inout out, indent)
+        out.push_str("faro_slice_bounds_check(")
+        out.push_str(idx_tmp.as_str())
+        out.push_str(", ")
+        out.push_str(sl_tmp.as_str())
+        out.push_str(".len, \"\", 0u);\n")
+        let elem_tmp = cg_next_tmp(inout cg)
+        let mut get_sb = StringBuilder.new()
+        get_sb.push_str("(((const ")
+        get_sb.push_str(elem_c.as_str())
+        get_sb.push_str(" *)")
+        get_sb.push_str(sl_tmp.as_str())
+        get_sb.push_str(".ptr)[")
+        get_sb.push_str(idx_tmp.as_str())
+        get_sb.push_str("])")
+        let get_s = get_sb.finish()
+        let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
+        cg_push_indent(inout out, indent)
+        out.push_str(elem_c.as_str())
+        out.push_str(" ")
+        out.push_str(elem_tmp.as_str())
+        out.push_str(" = ")
+        out.push_str(dup_s.as_str())
+        out.push_str(";\n")
+        return ExprRes(c_expr: elem_tmp, ty: elem_ty)
+    }
+    let vec_tmp = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent)
+    out.push_str("FaroVec ")
+    out.push_str(vec_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(left_res.c_expr.as_str())
+    out.push_str(";\n")
+
+    let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+    let elem_tmp = cg_next_tmp(inout cg)
+    let mut get_sb = StringBuilder.new()
+    get_sb.push_str("(*(const ")
+    get_sb.push_str(elem_c.as_str())
+    get_sb.push_str(" *)faro_vec_get(")
+    get_sb.push_str(vec_tmp.as_str())
+    get_sb.push_str(", (size_t)(")
+    get_sb.push_str(idx_res.c_expr.as_str())
+    get_sb.push_str("), \"\", 0u))")
+    let get_s = get_sb.finish()
+    let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
+    cg_push_indent(inout out, indent)
+    out.push_str(elem_c.as_str())
+    out.push_str(" ")
+    out.push_str(elem_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(dup_s.as_str())
+    out.push_str(";\n")
+
+    cg_push_indent(inout out, indent)
+    out.push_str("faro_vec_drop(")
+    out.push_str(vec_tmp.as_str())
+    out.push_str(");\n")
+    return ExprRes(c_expr: elem_tmp, ty: elem_ty)
+}
+
+fn cg_gen_struct_lit_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let mut val_exprs: Vec<String> = Vec.new()
+    let mut i: i64 = 0
+    while i < e.field_init_len {
+        let fi = prog.field_inits[usize.from_i64(e.field_init_start + i)]
+        let fty = cg_find_struct_field_ty(prog, e.name.as_str(), fi.name.as_str())
+        let fval = cg_gen_expr(prog, inout cg, fi.expr, fty, inout out, indent)
+        let ftmp = cg_next_tmp(inout cg)
+        let fc = cg_c_type(prog, fty)
+        cg_push_indent(inout out, indent)
+        out.push_str(fc.as_str())
+        out.push_str(" ")
+        out.push_str(ftmp.as_str())
+        out.push_str(" = ")
+        out.push_str(fval.c_expr.as_str())
+        out.push_str(";\n")
+        val_exprs.push(ftmp)
+        i = i + 1
+    }
+    let lit_tmp = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent)
+    out.push_str("Faro_")
+    out.push_str(e.name.as_str())
+    out.push_str(" ")
+    out.push_str(lit_tmp.as_str())
+    out.push_str(" = { ")
+    if e.field_init_len == 0 {
+        out.push_str("._unused = 0")
+    } else {
+        let mut j: i64 = 0
+        while j < e.field_init_len {
+            if j > 0 {
+                out.push_str(", ")
+            }
+            let fi = prog.field_inits[usize.from_i64(e.field_init_start + j)]
+            out.push_str(".f_")
+            out.push_str(fi.name.as_str())
+            out.push_str(" = ")
+            out.push_str(val_exprs[usize.from_i64(j)].as_str())
+            j = j + 1
+        }
+    }
+    out.push_str(" };\n")
+    return ExprRes(c_expr: lit_tmp, ty: type_ref_simple(TypeKind.TyNamed, e.name.as_str()))
+}
+
+fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    if ast_str_eq(e.name.as_str(), "Some") && e.arg_len == 1 {
+        let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let mut inner_exp = type_ref_unit()
+        if expected_ty.kind == TypeKind.TyOption {
+            inner_exp = cg_elem_ty_of(prog, expected_ty)
+        } else {
+            inner_exp = cg_infer_expr_ty(prog, cg, a0)
+        }
+        let r0 = cg_gen_expr(prog, inout cg, a0, inner_exp, inout out, indent)
+        let mut opt_ty = expected_ty
+        if !(expected_ty.kind == TypeKind.TyOption && expected_ty.elem_kind != TypeKind.TyUnit) {
+            let inner_ty = r0.ty
+            opt_ty = TypeRef(
+                kind: TypeKind.TyOption,
+                name: "Option".to_string(),
+                elem_name: inner_ty.name,
+                elem_kind: inner_ty.kind,
+                sig_start: 0,
+                sig_len: 0,
+                array_len: 0,
+            )
+        }
+        let oc = cg_c_type(prog, opt_ty)
+        let tmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent)
+        out.push_str(oc.as_str())
+        out.push_str(" ")
+        out.push_str(tmp.as_str())
+        out.push_str(" = {0};\n")
+        cg_push_indent(inout out, indent)
+        out.push_str(tmp.as_str())
+        out.push_str(".is_some = true;\n")
+        cg_push_indent(inout out, indent)
+        out.push_str(tmp.as_str())
+        out.push_str(".val = ")
+        out.push_str(r0.c_expr.as_str())
+        out.push_str(";\n")
+        return ExprRes(c_expr: tmp, ty: opt_ty)
+    }
+    if ast_str_eq(e.name.as_str(), "Ok") && e.arg_len == 1 {
+        let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let mut ok_exp = type_ref_unit()
+        if expected_ty.kind == TypeKind.TyResult {
+            ok_exp = cg_result_ok_ty(prog, expected_ty)
+        } else {
+            ok_exp = cg_infer_expr_ty(prog, cg, a0)
+        }
+        let r0 = cg_gen_expr(prog, inout cg, a0, ok_exp, inout out, indent)
+        let mut res_ty = TypeRef(
+            kind: TypeKind.TyResult,
+            name: "IoErr".to_string(),
+            elem_name: r0.ty.name,
+            elem_kind: r0.ty.kind,
+            sig_start: 0,
+            sig_len: 0,
+            array_len: 0,
+        )
+        if expected_ty.kind == TypeKind.TyResult && (expected_ty.sig_len >= 2 || expected_ty.elem_name.len() > 0 || expected_ty.elem_kind != TypeKind.TyUnit) {
+            res_ty = expected_ty
+        }
+        let rc = cg_c_type(prog, res_ty)
+        let tmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent)
+        out.push_str(rc.as_str())
+        out.push_str(" ")
+        out.push_str(tmp.as_str())
+        out.push_str(" = {0};\n")
+        cg_push_indent(inout out, indent)
+        out.push_str(tmp.as_str())
+        out.push_str(".is_ok = true;\n")
+        cg_push_indent(inout out, indent)
+        out.push_str(tmp.as_str())
+        out.push_str(".ok = ")
+        out.push_str(r0.c_expr.as_str())
+        out.push_str(";\n")
+        return ExprRes(c_expr: tmp, ty: res_ty)
+    }
+    if ast_str_eq(e.name.as_str(), "Err") && e.arg_len == 1 {
+        let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let mut err_exp = type_ref_unit()
+        if expected_ty.kind == TypeKind.TyResult {
+            err_exp = cg_result_err_ty(prog, expected_ty)
+        } else {
+            err_exp = cg_infer_expr_ty(prog, cg, a0)
+        }
+        let r0 = cg_gen_expr(prog, inout cg, a0, err_exp, inout out, indent)
+        let mut err_name = r0.ty.name
+        if err_name.len() == 0 || r0.ty.kind == TypeKind.TyUnit {
+            err_name = "IoErr".to_string()
+        } else if r0.ty.kind == TypeKind.TyStr {
+            err_name = "String".to_string()
+        }
+        let mut res_ty = TypeRef(
+            kind: TypeKind.TyResult,
+            name: err_name,
+            elem_name: "()".to_string(),
+            elem_kind: TypeKind.TyUnit,
+            sig_start: 0,
+            sig_len: 0,
+            array_len: 0,
+        )
+        if expected_ty.kind == TypeKind.TyResult {
+            res_ty = expected_ty
+        }
+        let rc = cg_c_type(prog, res_ty)
+        let tmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent)
+        out.push_str(rc.as_str())
+        out.push_str(" ")
+        out.push_str(tmp.as_str())
+        out.push_str(" = {0};\n")
+        cg_push_indent(inout out, indent)
+        out.push_str(tmp.as_str())
+        out.push_str(".is_ok = false;\n")
+        cg_push_indent(inout out, indent)
+        out.push_str(tmp.as_str())
+        out.push_str(".err = ")
+        out.push_str(r0.c_expr.as_str())
+        out.push_str(";\n")
+        return ExprRes(c_expr: tmp, ty: res_ty)
+    }
+    if ast_str_eq(e.name.as_str(), "println") && e.arg_len == 1 {
+        let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+        cg_push_indent(inout out, indent)
+        out.push_str("faro_sh_println(")
+        out.push_str(r0.c_expr.as_str())
+        out.push_str(");\n")
+        return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+    }
+    if ast_str_eq(e.name.as_str(), "assert") && e.arg_len == 1 {
+        let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
+        cg_push_indent(inout out, indent)
+        out.push_str("if (!(")
+        out.push_str(r0.c_expr.as_str())
+        out.push_str(")) { faro_trap(\"assert\", \"assertion failed\", \"\", 0u); }\n")
+        return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+    }
+    if ast_str_eq(e.name.as_str(), "assert_eq") && e.arg_len == 2 {
+        let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
+        let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_unit(), inout out, indent)
+        let r1 = cg_gen_expr(prog, inout cg, a1, r0.ty, inout out, indent)
+        cg_push_indent(inout out, indent)
+        if r0.ty.kind == TypeKind.TyStr || r0.ty.kind == TypeKind.TyString {
+            if cg.freestanding {
+                out.push_str("if (!faro_str_eq(")
+            } else {
+                out.push_str("if (!faro_sh_str_eq(")
+            }
+            out.push_str(r0.c_expr.as_str())
+            out.push_str(", ")
+            out.push_str(r1.c_expr.as_str())
+            out.push_str(")) { faro_trap(\"assert\", \"assert_eq failed\", \"\", 0u); }\n")
+        } else {
+            out.push_str("if (!((")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str(") == (")
+            out.push_str(r1.c_expr.as_str())
+            out.push_str("))) { faro_trap(\"assert\", \"assert_eq failed\", \"\", 0u); }\n")
+        }
+        return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+    }
+    if ast_str_eq(e.name.as_str(), "panic") && e.arg_len == 1 {
+        let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+        cg_push_indent(inout out, indent)
+        out.push_str("faro_sh_io_eprint(")
+        out.push_str(r0.c_expr.as_str())
+        out.push_str(");\n")
+        cg_push_indent(inout out, indent)
+        out.push_str("faro_trap(\"panic\", \"explicit panic\", \"\", 0u);\n")
+        return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+    }
+
+    let vidx = cg_find_var_idx(cg, e.name.as_str())
+    if vidx >= 0 && cg.vars[usize.from_i64(vidx)].ty.kind == TypeKind.TyFn {
+        let ventry = cg.vars[usize.from_i64(vidx)]
+        let fn_ty = ventry.ty
+        let mut ret_ty = type_ref_unit()
+        if fn_ty.sig_len > 0 {
+            ret_ty = prog.type_refs[usize.from_i64(fn_ty.sig_start)]
+        }
+        let mut arg_strs: Vec<String> = Vec.new()
+        let mut i: i64 = 0
+        while i < e.arg_len {
+            let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+            let mut exp_p = type_ref_unit()
+            if i + 1 < fn_ty.sig_len {
+                exp_p = prog.type_refs[usize.from_i64(fn_ty.sig_start + 1 + i)]
+            }
+            let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
+            if ares.ty.kind == TypeKind.TyArray {
+                arg_strs.push(ares.c_expr)
+            } else {
+                let atmp = cg_next_tmp(inout cg)
+                let ac = cg_c_type(prog, ares.ty)
+                cg_push_indent(inout out, indent)
+                out.push_str(ac.as_str())
+                out.push_str(" ")
+                out.push_str(atmp.as_str())
+                out.push_str(" = ")
+                out.push_str(ares.c_expr.as_str())
+                out.push_str(";\n")
+                arg_strs.push(atmp)
+            }
+            i = i + 1
+        }
+        let call_tmp = cg_next_tmp(inout cg)
+        let ret_c = cg_c_type(prog, ret_ty)
+        let mut fn_expr = ventry.c_name
+        if ventry.is_inout {
+            let mut sb = StringBuilder.new()
+            sb.push_str("(*")
+            sb.push_str(ventry.c_name.as_str())
+            sb.push_str(")")
+            fn_expr = sb.finish()
+        }
+        cg_push_indent(inout out, indent)
+        out.push_str(ret_c.as_str())
+        out.push_str(" ")
+        out.push_str(call_tmp.as_str())
+        out.push_str(" = ")
+        out.push_str(fn_expr.as_str())
+        out.push_str(".fn(")
+        out.push_str(fn_expr.as_str())
+        out.push_str(".env")
+        let mut j: usize = 0
+        while j < arg_strs.len() {
+            out.push_str(", ")
+            out.push_str(arg_strs[j].as_str())
+            j = j + 1
+        }
+        out.push_str(");\n")
+        return ExprRes(c_expr: call_tmp, ty: ret_ty)
+    }
+
+    let fidx = cg_find_fn_idx(prog, e.name.as_str())
+    if fidx < 0 && e.left >= 0 && e.name.len() == 0 {
+        let fn_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
+        if fn_res.ty.kind == TypeKind.TyFn {
+            let fn_tmp = cg_next_tmp(inout cg)
+            let fn_c = cg_c_type(prog, fn_res.ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(fn_c.as_str())
+            out.push_str(" ")
+            out.push_str(fn_tmp.as_str())
+            out.push_str(" = ")
+            out.push_str(fn_res.c_expr.as_str())
+            out.push_str(";\n")
+            let mut ret_ty = type_ref_unit()
+            if fn_res.ty.sig_len > 0 {
+                ret_ty = prog.type_refs[usize.from_i64(fn_res.ty.sig_start)]
+            }
+            let mut arg_strs: Vec<String> = Vec.new()
+            let mut i: i64 = 0
+            while i < e.arg_len {
+                let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+                let mut exp_p = type_ref_unit()
+                if i + 1 < fn_res.ty.sig_len {
+                    exp_p = prog.type_refs[usize.from_i64(fn_res.ty.sig_start + 1 + i)]
+                }
+                let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
+                let atmp = cg_next_tmp(inout cg)
+                let ac = cg_c_type(prog, ares.ty)
+                cg_push_indent(inout out, indent)
+                out.push_str(ac.as_str())
+                out.push_str(" ")
+                out.push_str(atmp.as_str())
+                out.push_str(" = ")
+                out.push_str(ares.c_expr.as_str())
+                out.push_str(";\n")
+                arg_strs.push(atmp)
+                i = i + 1
+            }
+            let call_tmp = cg_next_tmp(inout cg)
+            let ret_c = cg_c_type(prog, ret_ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(ret_c.as_str())
+            out.push_str(" ")
+            out.push_str(call_tmp.as_str())
+            out.push_str(" = ")
+            out.push_str(fn_tmp.as_str())
+            out.push_str(".fn(")
+            out.push_str(fn_tmp.as_str())
+            out.push_str(".env")
+            let mut j: usize = 0
+            while j < arg_strs.len() {
+                out.push_str(", ")
+                out.push_str(arg_strs[j].as_str())
+                j = j + 1
+            }
+            out.push_str(");\n")
+            let drop_fn = cg_drop_stmt_mode(prog, fn_res.ty, fn_tmp.as_str(), cg.freestanding)
+            if drop_fn.len() > 0 {
+                cg_push_indent(inout out, indent)
+                out.push_str(drop_fn.as_str())
+                out.push_str("\n")
+            }
+            return ExprRes(c_expr: call_tmp, ty: ret_ty)
+        }
+    }
+    let mut ret_ty = type_ref_unit()
+    let mut param_start: i64 = 0
+    let mut param_len: i64 = 0
+    let mut is_extern_call = false
+    if fidx >= 0 {
+        let fdef = prog.fns[usize.from_i64(fidx)]
+        ret_ty = fdef.ret_ty
+        param_start = fdef.param_start
+        param_len = fdef.param_len
+    } else {
+        let efidx = cg_find_extern_fn_idx(prog, e.name.as_str())
+        if efidx >= 0 {
+            let ef = prog.extern_fns[usize.from_i64(efidx)]
+            ret_ty = ef.ret_ty
+            param_start = ef.param_start
+            param_len = ef.param_len
+            is_extern_call = true
+        }
+    }
+
+    let mut arg_strs: Vec<String> = Vec.new()
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+        let anode = prog.exprs[usize.from_i64(aid)]
+        if anode.kind == ExprKind.ExprInoutArg {
+            let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, anode.left, inout out, indent)
+            arg_strs.push(ptr_res.c_expr)
+        } else {
+            let mut exp_p = type_ref_unit()
+            if i < param_len {
+                exp_p = prog.params[usize.from_i64(param_start + i)].ty
+            }
+            let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
+            if ares.ty.kind == TypeKind.TyArray {
+                arg_strs.push(ares.c_expr)
+            } else {
+                let atmp = cg_next_tmp(inout cg)
+                let ac = cg_c_type(prog, ares.ty)
+                cg_push_indent(inout out, indent)
+                out.push_str(ac.as_str())
+                out.push_str(" ")
+                out.push_str(atmp.as_str())
+                out.push_str(" = ")
+                out.push_str(ares.c_expr.as_str())
+                out.push_str(";\n")
+                arg_strs.push(atmp)
+            }
+        }
+        i = i + 1
+    }
+
+    if is_extern_call {
+        if ret_ty.kind == TypeKind.TyUnit {
+            cg_push_indent(inout out, indent)
+            out.push_str(e.name.as_str())
+            out.push_str("(")
+            let mut j: usize = 0
+            while j < arg_strs.len() {
+                if j > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(arg_strs[j].as_str())
+                j = j + 1
+            }
+            out.push_str(");\n")
+            return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+        }
+        let call_tmp = cg_next_tmp(inout cg)
+        let ret_c = cg_c_type(prog, ret_ty)
+        cg_push_indent(inout out, indent)
+        out.push_str(ret_c.as_str())
+        out.push_str(" ")
+        out.push_str(call_tmp.as_str())
+        out.push_str(" = ")
+        out.push_str(e.name.as_str())
+        out.push_str("(")
+        let mut j: usize = 0
+        while j < arg_strs.len() {
+            if j > 0 {
+                out.push_str(", ")
+            }
+            out.push_str(arg_strs[j].as_str())
+            j = j + 1
+        }
+        out.push_str(");\n")
+        return ExprRes(c_expr: call_tmp, ty: ret_ty)
+    }
+
+    let call_tmp = cg_next_tmp(inout cg)
+    let ret_c = cg_c_type(prog, ret_ty)
+    cg_push_indent(inout out, indent)
+    out.push_str(ret_c.as_str())
+    out.push_str(" ")
+    out.push_str(call_tmp.as_str())
+    out.push_str(" = ")
+    if fidx >= 0 {
+        let f_cname = cg_fn_c_name(prog.fns[usize.from_i64(fidx)], cg.freestanding)
+        out.push_str(f_cname.as_str())
+    } else {
+        out.push_str("faro_fn_")
+        out.push_str(e.name.as_str())
+    }
+    out.push_str("(")
+    let mut j: usize = 0
+    while j < arg_strs.len() {
+        if j > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(arg_strs[j].as_str())
+        j = j + 1
+    }
+    out.push_str(");\n")
+    return ExprRes(c_expr: call_tmp, ty: ret_ty)
+}
+
+fn cg_gen_array_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let mut elem_ty = type_ref_simple(TypeKind.TyStr, "str")
+    if expected_ty.kind == TypeKind.TyVec || expected_ty.kind == TypeKind.TyArray {
+        elem_ty = cg_elem_ty_of(prog, expected_ty)
+    }
+    let arr_tmp = cg_next_tmp(inout cg)
+    if e.int_val > 0 && e.arg_len >= 1 {
+        let e0_id = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let r0 = cg_gen_expr(prog, inout cg, e0_id, elem_ty, inout out, indent)
+        if expected_ty.kind != TypeKind.TyVec && expected_ty.kind != TypeKind.TyArray {
+            elem_ty = r0.ty
+        }
+        let etmp = cg_next_tmp(inout cg)
+        let ec = cg_c_type(prog, elem_ty)
+        cg_push_indent(inout out, indent)
+        out.push_str(ec.as_str())
+        out.push_str(" ")
+        out.push_str(etmp.as_str())
+        out.push_str(" = ")
+        out.push_str(r0.c_expr.as_str())
+        out.push_str(";\n")
+        let ops_s = cg_elem_ops_name_ty(prog, elem_ty)
+        cg_push_indent(inout out, indent)
+        out.push_str("FaroVec ")
+        out.push_str(arr_tmp.as_str())
+        out.push_str(" = faro_vec_with_capacity(")
+        out.push_str(ops_s.as_str())
+        out.push_str(", (size_t)")
+        out.push_str(e.int_val.to_string().as_str())
+        out.push_str("ULL);\n")
+        let mut ri: i64 = 0
+        while ri < e.int_val {
+            let dup_e = cg_dup_expr_mode(prog, elem_ty, etmp.as_str(), cg.freestanding)
+            let rtmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(ec.as_str())
+            out.push_str(" ")
+            out.push_str(rtmp.as_str())
+            out.push_str(" = ")
+            out.push_str(dup_e.as_str())
+            out.push_str(";\n")
+            cg_push_indent(inout out, indent)
+            out.push_str("faro_vec_push(&")
+            out.push_str(arr_tmp.as_str())
+            out.push_str(", &")
+            out.push_str(rtmp.as_str())
+            out.push_str(");\n")
+            ri = ri + 1
+        }
+        let drop_e = cg_drop_stmt_mode(prog, elem_ty, etmp.as_str(), cg.freestanding)
+        if drop_e.len() > 0 {
+            cg_push_indent(inout out, indent)
+            out.push_str(drop_e.as_str())
+            out.push_str("\n")
+        }
+        return ExprRes(
+            c_expr: arr_tmp,
+            ty: TypeRef(
+                kind: TypeKind.TyVec,
+                name: "Vec".to_string(),
+                elem_name: elem_ty.name,
+                elem_kind: elem_ty.kind,
+                sig_start: 0,
+                sig_len: 0,
+                array_len: 0,
+            ),
+        )
+    }
+    let mut elems_c: Vec<String> = Vec.new()
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        let eid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+        let r = cg_gen_expr(prog, inout cg, eid, elem_ty, inout out, indent)
+        if i == 0 && expected_ty.kind != TypeKind.TyVec && expected_ty.kind != TypeKind.TyArray {
+            elem_ty = r.ty
+        }
+        let etmp = cg_next_tmp(inout cg)
+        let ec = cg_c_type(prog, elem_ty)
+        cg_push_indent(inout out, indent)
+        out.push_str(ec.as_str())
+        out.push_str(" ")
+        out.push_str(etmp.as_str())
+        out.push_str(" = ")
+        out.push_str(r.c_expr.as_str())
+        out.push_str(";\n")
+        elems_c.push(etmp)
+        i = i + 1
+    }
+    let ops_s = cg_elem_ops_name_ty(prog, elem_ty)
+    cg_push_indent(inout out, indent)
+    out.push_str("FaroVec ")
+    out.push_str(arr_tmp.as_str())
+    out.push_str(" = faro_vec_with_capacity(")
+    out.push_str(ops_s.as_str())
+    out.push_str(", (size_t)")
+    out.push_str(e.arg_len.to_string().as_str())
+    out.push_str("ULL);\n")
+    let mut j: usize = 0
+    while j < elems_c.len() {
+        cg_push_indent(inout out, indent)
+        out.push_str("faro_vec_push(&")
+        out.push_str(arr_tmp.as_str())
+        out.push_str(", &")
+        out.push_str(elems_c[j].as_str())
+        out.push_str(");\n")
+        j = j + 1
+    }
+    return ExprRes(
+        c_expr: arr_tmp,
+        ty: TypeRef(
+            kind: TypeKind.TyVec,
+            name: "Vec".to_string(),
+            elem_name: elem_ty.name,
+            elem_kind: elem_ty.kind,
+            sig_start: 0,
+            sig_len: 0,
+            array_len: 0,
+        ),
+    )
+}
+
+fn cg_gen_block_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let saved_len = cg.vars.len()
+    let saved_defers = cg.defers.len()
+    cg.scope_depth = cg.scope_depth + 1
+    let blk_term = cg_gen_stmt_range(prog, inout cg, e.arg_start, e.arg_len, inout out, indent)
+    let mut res_tmp = "((FaroUnit){0})".to_string()
+    let mut res_ty = type_ref_unit()
+    if !blk_term && e.left >= 0 {
+        let tail_r = cg_gen_expr(prog, inout cg, e.left, expected_ty, inout out, indent)
+        res_ty = tail_r.ty
+        if res_ty.kind != TypeKind.TyUnit {
+            res_tmp = cg_next_tmp(inout cg)
+            let rc = cg_c_type(prog, res_ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(rc.as_str())
+            out.push_str(" ")
+            out.push_str(res_tmp.as_str())
+            out.push_str(" = ")
+            out.push_str(tail_r.c_expr.as_str())
+            out.push_str(";\n")
+        }
+    }
+    if !blk_term {
+        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
+    }
+    cg.scope_depth = cg.scope_depth - 1
+    cg_pop_vars_to(inout cg, saved_len)
+    cg_pop_defers_to(inout cg, saved_defers)
+    return ExprRes(c_expr: res_tmp, ty: res_ty)
+}
+
+fn cg_gen_if_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let mut res_ty = expected_ty
+    if res_ty.kind == TypeKind.TyUnit {
+        res_ty = cg_infer_expr_ty(prog, cg, expr_id)
+    }
+    let cond = cg_gen_expr(prog, inout cg, e.left, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
+    let cond_tmp = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent)
+    out.push_str("bool ")
+    out.push_str(cond_tmp.as_str())
+    out.push_str(" = ")
+    out.push_str(cond.c_expr.as_str())
+    out.push_str(";\n")
+
+    let mut res_tmp = "((FaroUnit){0})".to_string()
+    if res_ty.kind != TypeKind.TyUnit {
+        res_tmp = cg_next_tmp(inout cg)
+        let rc = cg_c_type(prog, res_ty)
+        cg_push_indent(inout out, indent)
+        out.push_str(rc.as_str())
+        out.push_str(" ")
+        out.push_str(res_tmp.as_str())
+        out.push_str(" = {0};\n")
+    }
+
+    cg_push_indent(inout out, indent)
+    out.push_str("if (")
+    out.push_str(cond_tmp.as_str())
+    out.push_str(") {\n")
+    let saved_then = cg.vars.len()
+    let saved_then_defers = cg.defers.len()
+    cg.scope_depth = cg.scope_depth + 1
+    let then_r = cg_gen_expr(prog, inout cg, e.right, res_ty, inout out, indent + 4)
+    if res_ty.kind != TypeKind.TyUnit {
+        cg_push_indent(inout out, indent + 4)
+        out.push_str(res_tmp.as_str())
+        out.push_str(" = ")
+        out.push_str(then_r.c_expr.as_str())
+        out.push_str(";\n")
+    }
+    cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
+    cg.scope_depth = cg.scope_depth - 1
+    cg_pop_vars_to(inout cg, saved_then)
+    cg_pop_defers_to(inout cg, saved_then_defers)
+
+    if e.arg_start >= 0 {
+        cg_push_indent(inout out, indent)
+        out.push_str("} else {\n")
+        let saved_else = cg.vars.len()
+        let saved_else_defers = cg.defers.len()
+        cg.scope_depth = cg.scope_depth + 1
+        let else_r = cg_gen_expr(prog, inout cg, e.arg_start, res_ty, inout out, indent + 4)
+        if res_ty.kind != TypeKind.TyUnit {
+            cg_push_indent(inout out, indent + 4)
+            out.push_str(res_tmp.as_str())
+            out.push_str(" = ")
+            out.push_str(else_r.c_expr.as_str())
+            out.push_str(";\n")
+        }
+        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
+        cg.scope_depth = cg.scope_depth - 1
+        cg_pop_vars_to(inout cg, saved_else)
+        cg_pop_defers_to(inout cg, saved_else_defers)
+    }
+    cg_push_indent(inout out, indent)
+    out.push_str("}\n")
+    return ExprRes(c_expr: res_tmp, ty: res_ty)
+}
+
+fn cg_gen_match_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let mut res_ty = expected_ty
+    if res_ty.kind == TypeKind.TyUnit {
+        res_ty = cg_infer_expr_ty(prog, cg, expr_id)
+    }
+    let scrut = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
+    let match_saved_len = cg.vars.len()
+    let match_saved_defers = cg.defers.len()
+    cg.scope_depth = cg.scope_depth + 1
+    let m_cname = cg_alloc_var(inout cg, "", scrut.ty, false)
+    let m_c_ty = cg_c_type(prog, scrut.ty)
+    cg_push_indent(inout out, indent)
+    out.push_str(m_c_ty.as_str())
+    out.push_str(" ")
+    out.push_str(m_cname.as_str())
+    out.push_str(" = ")
+    out.push_str(scrut.c_expr.as_str())
+    out.push_str(";\n")
+    cg_push_indent(inout out, indent)
+    out.push_str("(void)")
+    out.push_str(m_cname.as_str())
+    out.push_str(";\n")
+
+    let mut res_tmp = "((FaroUnit){0})".to_string()
+    if res_ty.kind != TypeKind.TyUnit {
+        res_tmp = cg_next_tmp(inout cg)
+        let rc = cg_c_type(prog, res_ty)
+        cg_push_indent(inout out, indent)
+        out.push_str(rc.as_str())
+        out.push_str(" ")
+        out.push_str(res_tmp.as_str())
+        out.push_str(" = {0};\n")
+    }
+
+    let mut ai: i64 = 0
+    while ai < e.arg_len {
+        let arm = prog.match_arms[usize.from_i64(e.arg_start + ai)]
+        let _ = cg_emit_match_cond(prog, arm, m_cname.as_str(), ai == 0, inout out, indent)
+        let arm_saved_len = cg.vars.len()
+        let arm_saved_defers = cg.defers.len()
+        cg.scope_depth = cg.scope_depth + 1
+        cg_emit_match_binds(prog, inout cg, arm, m_cname.as_str(), scrut.ty, inout out, indent)
+        if arm.tail_expr >= 0 {
+            let arm_r = cg_gen_expr(prog, inout cg, arm.tail_expr, res_ty, inout out, indent + 4)
+            if res_ty.kind != TypeKind.TyUnit {
+                cg_push_indent(inout out, indent + 4)
+                out.push_str(res_tmp.as_str())
+                out.push_str(" = ")
+                out.push_str(arm_r.c_expr.as_str())
+                out.push_str(";\n")
+            }
+        }
+        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
+        cg.scope_depth = cg.scope_depth - 1
+        cg_pop_vars_to(inout cg, arm_saved_len)
+        cg_pop_defers_to(inout cg, arm_saved_defers)
+        ai = ai + 1
+    }
+    if e.arg_len > 0 {
+        cg_push_indent(inout out, indent)
+        out.push_str("}\n")
+    }
+
+    cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
+    cg.scope_depth = cg.scope_depth - 1
+    cg_pop_vars_to(inout cg, match_saved_len)
+    cg_pop_defers_to(inout cg, match_saved_defers)
+    return ExprRes(c_expr: res_tmp, ty: res_ty)
+}
+
 fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
     if expr_id < 0 {
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
@@ -2524,170 +3874,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
     }
 
     if e.kind == ExprKind.ExprIdent {
-        if cg_find_var_idx(cg, e.name.as_str()) < 0 {
-            if ast_str_eq(e.name.as_str(), "None") {
-                let mut opt_ty = expected_ty
-                if opt_ty.kind != TypeKind.TyOption {
-                    opt_ty = TypeRef(
-                        kind: TypeKind.TyOption,
-                        name: "Option".to_string(),
-                        elem_name: "i64".to_string(),
-                        elem_kind: TypeKind.TyI64,
-                        sig_start: 0,
-                        sig_len: 0,
-                        array_len: 0,
-                    )
-                }
-                let tmp = cg_next_tmp(inout cg)
-                let oc = cg_c_type(prog, opt_ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(oc.as_str())
-                out.push_str(" ")
-                out.push_str(tmp.as_str())
-                out.push_str(" = {0};\n")
-                return ExprRes(c_expr: tmp, ty: opt_ty)
-            }
-            let fidx = cg_find_fn_idx(prog, e.name.as_str())
-            if fidx >= 0 {
-                let fdef = prog.fns[usize.from_i64(fidx)]
-                let fty = cg_fn_def_ty(prog, fdef)
-                let fc = cg_c_type(prog, fty)
-                let fn_cname = cg_fn_c_name(fdef, cg.freestanding)
-                if fdef.is_closure {
-                    if fdef.cap_len == 0 || cg.freestanding {
-                        let mut sb = StringBuilder.new()
-                        sb.push_str("((")
-                        sb.push_str(fc.as_str())
-                        sb.push_str("){ .fn = ")
-                        sb.push_str(fn_cname.as_str())
-                        sb.push_str(", .env = NULL })")
-                        return ExprRes(c_expr: sb.finish(), ty: fty)
-                    }
-                    let env_tmp = cg_next_tmp(inout cg)
-                    let mut has_rc_cap = false
-                    let mut ci: i64 = 0
-                    while ci < fdef.cap_len {
-                        let cap = prog.closure_caps[usize.from_i64(fdef.cap_start + ci)]
-                        if !cg_is_copy_type(prog, cap.ty) {
-                            has_rc_cap = true
-                            break
-                        }
-                        ci = ci + 1
-                    }
-                    cg_push_indent(inout out, indent)
-                    out.push_str("FaroEnv_")
-                    out.push_str(fdef.name.as_str())
-                    out.push_str(" *")
-                    out.push_str(env_tmp.as_str())
-                    out.push_str(" = (FaroEnv_")
-                    out.push_str(fdef.name.as_str())
-                    out.push_str(" *)faro_rc_alloc(sizeof(FaroEnv_")
-                    out.push_str(fdef.name.as_str())
-                    out.push_str("), FARO_TAG_CLOSURE, ")
-                    if has_rc_cap {
-                        out.push_str("faro_env_drop_")
-                        out.push_str(fdef.name.as_str())
-                    } else {
-                        out.push_str("NULL")
-                    }
-                    out.push_str(");\n")
-                    ci = 0
-                    while ci < fdef.cap_len {
-                        let cap = prog.closure_caps[usize.from_i64(fdef.cap_start + ci)]
-                        let vidx = cg_find_var_idx(cg, cap.name.as_str())
-                        let mut val_expr = cap.name
-                        if vidx >= 0 {
-                            let v = cg.vars[usize.from_i64(vidx)]
-                            if v.is_inout {
-                                let mut psb = StringBuilder.new()
-                                psb.push_str("(*")
-                                psb.push_str(v.c_name.as_str())
-                                psb.push_str(")")
-                                val_expr = psb.finish()
-                            } else {
-                                val_expr = v.c_name
-                            }
-                        }
-                        let dup_cap = cg_dup_expr_mode(prog, cap.ty, val_expr.as_str(), cg.freestanding)
-                        cg_push_indent(inout out, indent)
-                        out.push_str(env_tmp.as_str())
-                        out.push_str("->f_")
-                        out.push_str(cap.name.as_str())
-                        out.push_str(" = ")
-                        out.push_str(dup_cap.as_str())
-                        out.push_str(";\n")
-                        ci = ci + 1
-                    }
-                    let clos_tmp = cg_next_tmp(inout cg)
-                    cg_push_indent(inout out, indent)
-                    out.push_str(fc.as_str())
-                    out.push_str(" ")
-                    out.push_str(clos_tmp.as_str())
-                    out.push_str(" = { .fn = ")
-                    out.push_str(fn_cname.as_str())
-                    out.push_str(", .env = (void *)")
-                    out.push_str(env_tmp.as_str())
-                    out.push_str(" };\n")
-                    return ExprRes(c_expr: clos_tmp, ty: fty)
-                }
-                let tramp_id = cg_next_id(inout cg)
-                let mut tramp_sb = StringBuilder.new()
-                tramp_sb.push_str("faro_tramp_")
-                tramp_sb.push_str(tramp_id.to_string().as_str())
-                tramp_sb.push_str("_")
-                tramp_sb.push_str(fdef.name.as_str())
-                let tramp_name = tramp_sb.finish()
-                let ret_c = cg_c_type(prog, fdef.ret_ty)
-                cg.extra_decls.push_str("static ")
-                cg.extra_decls.push_str(ret_c.as_str())
-                cg.extra_decls.push_str(" ")
-                cg.extra_decls.push_str(tramp_name.as_str())
-                cg.extra_decls.push_str("(void *_unused")
-                let mut pi: i64 = 0
-                while pi < fdef.param_len {
-                    let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-                    let pc = cg_c_type(prog, p.ty)
-                    cg.extra_decls.push_str(", ")
-                    cg.extra_decls.push_str(pc.as_str())
-                    cg.extra_decls.push_str(" _a")
-                    cg.extra_decls.push_str(pi.to_string().as_str())
-                    pi = pi + 1
-                }
-                cg.extra_decls.push_str(") {\n    (void)_unused;\n    ")
-                if fdef.ret_ty.kind == TypeKind.TyUnit {
-                    cg.extra_decls.push_str(fn_cname.as_str())
-                    cg.extra_decls.push_str("(")
-                } else {
-                    cg.extra_decls.push_str("return ")
-                    cg.extra_decls.push_str(fn_cname.as_str())
-                    cg.extra_decls.push_str("(")
-                }
-                pi = 0
-                while pi < fdef.param_len {
-                    if pi > 0 {
-                        cg.extra_decls.push_str(", ")
-                    }
-                    cg.extra_decls.push_str("_a")
-                    cg.extra_decls.push_str(pi.to_string().as_str())
-                    pi = pi + 1
-                }
-                cg.extra_decls.push_str(");\n")
-                if fdef.ret_ty.kind == TypeKind.TyUnit {
-                    cg.extra_decls.push_str("    return ((FaroUnit){0});\n")
-                }
-                cg.extra_decls.push_str("}\n\n")
-                let mut sb = StringBuilder.new()
-                sb.push_str("((")
-                sb.push_str(fc.as_str())
-                sb.push_str("){ .fn = ")
-                sb.push_str(tramp_name.as_str())
-                sb.push_str(", .env = NULL })")
-                return ExprRes(c_expr: sb.finish(), ty: fty)
-            }
-        }
-        let place = cg_place_expr(prog, cg, expr_id)
-        let dup_s = cg_dup_expr_mode(prog, place.ty, place.c_expr.as_str(), cg.freestanding)
-        return ExprRes(c_expr: dup_s, ty: place.ty)
+        return cg_gen_ident_expr(prog, inout cg, expr_id, e, expected_ty, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprEnumLit {
@@ -2763,910 +3950,27 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
     }
 
     if e.kind == ExprKind.ExprTry {
-        let mut res_exp = type_ref_unit()
-        if expected_ty.kind == TypeKind.TyUnit && cg.ret_ty.kind == TypeKind.TyResult {
-            res_exp = cg.ret_ty
-        } else if expected_ty.kind != TypeKind.TyUnit {
-            let mut err_name = "IoErr".to_string()
-            if cg.ret_ty.kind == TypeKind.TyResult {
-                err_name = cg_result_err_ty(prog, cg.ret_ty).name
-            }
-            res_exp = TypeRef(
-                kind: TypeKind.TyResult,
-                name: err_name,
-                elem_name: expected_ty.name,
-                elem_kind: expected_ty.kind,
-                sig_start: 0,
-                sig_len: 0,
-                array_len: 0,
-            )
-        }
-        let inner = cg_gen_expr(prog, inout cg, e.left, res_exp, inout out, indent)
-        let try_tmp = cg_next_tmp(inout cg)
-        let res_c = cg_c_type(prog, inner.ty)
-        cg_push_indent(inout out, indent)
-        out.push_str(res_c.as_str())
-        out.push_str(" ")
-        out.push_str(try_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(inner.c_expr.as_str())
-        out.push_str(";\n")
-
-        cg_push_indent(inout out, indent)
-        out.push_str("if (!")
-        out.push_str(try_tmp.as_str())
-        out.push_str(".is_ok) {\n")
-
-        let err_ty = cg_result_err_ty(prog, inner.ty)
-        let err_c = cg_c_type(prog, err_ty)
-        let err_id = cg_next_id(inout cg)
-        let mut err_acc = StringBuilder.new()
-        err_acc.push_str(try_tmp.as_str())
-        err_acc.push_str(".err")
-        let err_acc_s = err_acc.finish()
-        let dup_err = cg_dup_expr_mode(prog, err_ty, err_acc_s.as_str(), cg.freestanding)
-        cg_push_indent(inout out, indent + 4)
-        out.push_str(err_c.as_str())
-        out.push_str(" _try_err_")
-        out.push_str(err_id.to_string().as_str())
-        out.push_str(" = ")
-        out.push_str(dup_err.as_str())
-        out.push_str(";\n")
-
-        let drop_try_err = cg_drop_stmt_mode(prog, inner.ty, try_tmp.as_str(), cg.freestanding)
-        if drop_try_err.len() > 0 {
-            cg_push_indent(inout out, indent + 4)
-            out.push_str(drop_try_err.as_str())
-            out.push_str("\n")
-        }
-
-        cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent + 4)
-
-        let ret_c = cg_c_type(prog, cg.ret_ty)
-        let ret_tmp = cg_next_tmp(inout cg)
-        cg_push_indent(inout out, indent + 4)
-        out.push_str(ret_c.as_str())
-        out.push_str(" ")
-        out.push_str(ret_tmp.as_str())
-        out.push_str(" = {0};\n")
-        cg_push_indent(inout out, indent + 4)
-        out.push_str(ret_tmp.as_str())
-        out.push_str(".is_ok = false;\n")
-        cg_push_indent(inout out, indent + 4)
-        out.push_str(ret_tmp.as_str())
-        out.push_str(".err = _try_err_")
-        out.push_str(err_id.to_string().as_str())
-        out.push_str(";\n")
-        cg_push_indent(inout out, indent + 4)
-        out.push_str("return ")
-        out.push_str(ret_tmp.as_str())
-        out.push_str(";\n")
-
-        cg_push_indent(inout out, indent)
-        out.push_str("}\n")
-
-        let ok_ty = cg_result_ok_ty(prog, inner.ty)
-        let ok_c = cg_c_type(prog, ok_ty)
-        let ok_tmp = cg_next_tmp(inout cg)
-        let mut ok_acc = StringBuilder.new()
-        ok_acc.push_str(try_tmp.as_str())
-        ok_acc.push_str(".ok")
-        let ok_acc_s = ok_acc.finish()
-        let dup_ok = cg_dup_expr_mode(prog, ok_ty, ok_acc_s.as_str(), cg.freestanding)
-        cg_push_indent(inout out, indent)
-        out.push_str(ok_c.as_str())
-        out.push_str(" ")
-        out.push_str(ok_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(dup_ok.as_str())
-        out.push_str(";\n")
-
-        let drop_try_ok = cg_drop_stmt_mode(prog, inner.ty, try_tmp.as_str(), cg.freestanding)
-        if drop_try_ok.len() > 0 {
-            cg_push_indent(inout out, indent)
-            out.push_str(drop_try_ok.as_str())
-            out.push_str("\n")
-        }
-        return ExprRes(c_expr: ok_tmp, ty: ok_ty)
+        return cg_gen_try_expr(prog, inout cg, e, expected_ty, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprBinary {
-        let mut folded = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
-        if cg_try_fold_const(prog, expr_id, expected_ty, inout folded) {
-            return folded
-        }
-        let op = e.op.as_str()
-        if ast_str_eq(op, "&&") {
-            let lhs = cg_gen_expr(prog, inout cg, e.left, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
-            let lhs_tmp = cg_next_tmp(inout cg)
-            let res_tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str("bool ")
-            out.push_str(lhs_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(lhs.c_expr.as_str())
-            out.push_str(";\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("bool ")
-            out.push_str(res_tmp.as_str())
-            out.push_str(" = false;\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("if (")
-            out.push_str(lhs_tmp.as_str())
-            out.push_str(") {\n")
-            let rhs = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent + 4)
-            cg_push_indent(inout out, indent + 4)
-            out.push_str(res_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(rhs.c_expr.as_str())
-            out.push_str(";\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("}\n")
-            return ExprRes(c_expr: res_tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
-        }
-        if ast_str_eq(op, "||") {
-            let lhs = cg_gen_expr(prog, inout cg, e.left, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
-            let lhs_tmp = cg_next_tmp(inout cg)
-            let res_tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str("bool ")
-            out.push_str(lhs_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(lhs.c_expr.as_str())
-            out.push_str(";\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("bool ")
-            out.push_str(res_tmp.as_str())
-            out.push_str(" = true;\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("if (!")
-            out.push_str(lhs_tmp.as_str())
-            out.push_str(") {\n")
-            let rhs = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent + 4)
-            cg_push_indent(inout out, indent + 4)
-            out.push_str(res_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(rhs.c_expr.as_str())
-            out.push_str(";\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("}\n")
-            return ExprRes(c_expr: res_tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
-        }
-
-        let is_cmp = ast_str_eq(op, "==") || ast_str_eq(op, "!=") || ast_str_eq(op, "<") || ast_str_eq(op, "<=") || ast_str_eq(op, ">") || ast_str_eq(op, ">=")
-        let mut op_exp = expected_ty
-        if is_cmp {
-            op_exp = type_ref_unit()
-        }
-
-        let left_node = prog.exprs[usize.from_i64(e.left)]
-        let mut lhs = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
-        let mut rhs = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
-        if (left_node.kind == ExprKind.ExprInt || left_node.kind == ExprKind.ExprFloat) && op_exp.kind == TypeKind.TyUnit {
-            rhs = cg_gen_expr(prog, inout cg, e.right, type_ref_unit(), inout out, indent)
-            lhs = cg_gen_expr(prog, inout cg, e.left, rhs.ty, inout out, indent)
-        } else {
-            lhs = cg_gen_expr(prog, inout cg, e.left, op_exp, inout out, indent)
-            rhs = cg_gen_expr(prog, inout cg, e.right, lhs.ty, inout out, indent)
-        }
-
-        if (ast_str_eq(op, "==") || ast_str_eq(op, "!=")) && (lhs.ty.kind == TypeKind.TyStr || lhs.ty.kind == TypeKind.TyString) {
-            let mut sb = StringBuilder.new()
-            if cg.freestanding {
-                if ast_str_eq(op, "!=") {
-                    sb.push_str("(!faro_str_eq(")
-                } else {
-                    sb.push_str("faro_str_eq(")
-                }
-                sb.push_str(lhs.c_expr.as_str())
-                sb.push_str(", ")
-                sb.push_str(rhs.c_expr.as_str())
-                if ast_str_eq(op, "!=") {
-                    sb.push_str("))")
-                } else {
-                    sb.push_str(")")
-                }
-            } else {
-                if ast_str_eq(op, "==") {
-                    sb.push_str("faro_sh_str_eq(")
-                } else {
-                    sb.push_str("faro_sh_str_ne(")
-                }
-                sb.push_str(lhs.c_expr.as_str())
-                sb.push_str(", ")
-                sb.push_str(rhs.c_expr.as_str())
-                sb.push_str(")")
-            }
-            return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyBool, "bool"))
-        }
-
-        let mut res_ty = lhs.ty
-        if is_cmp {
-            res_ty = type_ref_simple(TypeKind.TyBool, "bool")
-        }
-        let mut sb = StringBuilder.new()
-        if !is_cmp && res_ty.kind == TypeKind.TyU8 {
-            sb.push_str("((uint8_t)((")
-            sb.push_str(lhs.c_expr.as_str())
-            sb.push_str(") ")
-            sb.push_str(op)
-            sb.push_str(" (")
-            sb.push_str(rhs.c_expr.as_str())
-            sb.push_str(")))")
-        } else if !is_cmp && res_ty.kind == TypeKind.TyI64 && (ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*") || ast_str_eq(op, "/") || ast_str_eq(op, "%")) {
-            if cg_is_elided(prog, cg) {
-                sb.push_str("/* arith elided: Z3 PROVED */ ((")
-                sb.push_str(lhs.c_expr.as_str())
-                sb.push_str(") ")
-                sb.push_str(op)
-                sb.push_str(" (")
-                sb.push_str(rhs.c_expr.as_str())
-                sb.push_str("))")
-            } else {
-                if ast_str_eq(op, "+") {
-                    sb.push_str("faro_add_i64((")
-                } else if ast_str_eq(op, "-") {
-                    sb.push_str("faro_sub_i64((")
-                } else if ast_str_eq(op, "*") {
-                    sb.push_str("faro_mul_i64((")
-                } else if ast_str_eq(op, "/") {
-                    sb.push_str("faro_div_i64((")
-                } else {
-                    sb.push_str("faro_rem_i64((")
-                }
-                sb.push_str(lhs.c_expr.as_str())
-                sb.push_str("), (")
-                sb.push_str(rhs.c_expr.as_str())
-                sb.push_str("), __FILE__, (uint32_t)__LINE__)")
-            }
-        } else {
-            sb.push_str("((")
-            sb.push_str(lhs.c_expr.as_str())
-            sb.push_str(") ")
-            sb.push_str(op)
-            sb.push_str(" (")
-            sb.push_str(rhs.c_expr.as_str())
-            sb.push_str("))")
-        }
-        return ExprRes(c_expr: sb.finish(), ty: res_ty)
+        return cg_gen_binary_expr(prog, inout cg, expr_id, e, expected_ty, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprField {
-        if cg_is_plain_place(prog, e.left) {
-            let base = cg_place_expr(prog, cg, e.left)
-            let fty = cg_find_struct_field_ty(prog, base.ty.name.as_str(), e.name.as_str())
-            let c_fname = cg_c_field_name(base.ty.name.as_str(), e.name.as_str())
-            let mut access = StringBuilder.new()
-            access.push_str(base.c_expr.as_str())
-            access.push_str(".")
-            access.push_str(c_fname.as_str())
-            let acc_str = access.finish()
-            let dup_s = cg_dup_expr_mode(prog, fty, acc_str.as_str(), cg.freestanding)
-            return ExprRes(c_expr: dup_s, ty: fty)
-        }
-        let base_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
-        let base_tmp = cg_next_tmp(inout cg)
-        let base_c = cg_c_type(prog, base_res.ty)
-        cg_push_indent(inout out, indent)
-        out.push_str(base_c.as_str())
-        out.push_str(" ")
-        out.push_str(base_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(base_res.c_expr.as_str())
-        out.push_str(";\n")
-        let fty = cg_find_struct_field_ty(prog, base_res.ty.name.as_str(), e.name.as_str())
-        let c_fname = cg_c_field_name(base_res.ty.name.as_str(), e.name.as_str())
-        let field_tmp = cg_next_tmp(inout cg)
-        let f_c = cg_c_type(prog, fty)
-        let mut acc_sb = StringBuilder.new()
-        acc_sb.push_str(base_tmp.as_str())
-        acc_sb.push_str(".")
-        acc_sb.push_str(c_fname.as_str())
-        let acc_s = acc_sb.finish()
-        let dup_s = cg_dup_expr_mode(prog, fty, acc_s.as_str(), cg.freestanding)
-        cg_push_indent(inout out, indent)
-        out.push_str(f_c.as_str())
-        out.push_str(" ")
-        out.push_str(field_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(dup_s.as_str())
-        out.push_str(";\n")
-        let drop_b = cg_drop_stmt_mode(prog, base_res.ty, base_tmp.as_str(), cg.freestanding)
-        if drop_b.len() > 0 {
-            cg_push_indent(inout out, indent)
-            out.push_str(drop_b.as_str())
-            out.push_str("\n")
-        }
-        return ExprRes(c_expr: field_tmp, ty: fty)
+        return cg_gen_field_expr(prog, inout cg, e, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprIndex {
-        let inferred_left_ty = cg_infer_expr_ty(prog, cg, e.left)
-        if inferred_left_ty.kind == TypeKind.TyArray {
-            let mut arr_expr = "".to_string()
-            if cg_is_plain_place(prog, e.left) {
-                arr_expr = cg_place_expr(prog, cg, e.left).c_expr
-            } else {
-                let arr_ptr = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
-                let mut psb = StringBuilder.new()
-                psb.push_str("(*")
-                psb.push_str(arr_ptr.c_expr.as_str())
-                psb.push_str(")")
-                arr_expr = psb.finish()
-            }
-            let elem_ty = cg_elem_ty_of(prog, inferred_left_ty)
-            let elem_c = cg_c_type(prog, elem_ty)
-            let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
-            let idx_tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str("size_t ")
-            out.push_str(idx_tmp.as_str())
-            out.push_str(" = (size_t)(")
-            out.push_str(idx_res.c_expr.as_str())
-            out.push_str(");\n")
-            cg_emit_array_bounds_check(prog, cg, idx_tmp.as_str(), inferred_left_ty.array_len, inout out, indent)
-            let elem_tmp = cg_next_tmp(inout cg)
-            let mut get_sb = StringBuilder.new()
-            get_sb.push_str("(")
-            get_sb.push_str(arr_expr.as_str())
-            get_sb.push_str("[")
-            get_sb.push_str(idx_tmp.as_str())
-            get_sb.push_str("])")
-            let get_s = get_sb.finish()
-            let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
-            cg_push_indent(inout out, indent)
-            out.push_str(elem_c.as_str())
-            out.push_str(" ")
-            out.push_str(elem_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(dup_s.as_str())
-            out.push_str(";\n")
-            return ExprRes(c_expr: elem_tmp, ty: elem_ty)
-        }
-        let left_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
-        let elem_ty = cg_elem_ty_of(prog, left_res.ty)
-        let elem_c = cg_c_type(prog, elem_ty)
-        if left_res.ty.kind == TypeKind.TySlice {
-            let sl_tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str("FaroSlice ")
-            out.push_str(sl_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(left_res.c_expr.as_str())
-            out.push_str(";\n")
-            let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
-            let idx_tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str("size_t ")
-            out.push_str(idx_tmp.as_str())
-            out.push_str(" = (size_t)(")
-            out.push_str(idx_res.c_expr.as_str())
-            out.push_str(");\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("faro_slice_bounds_check(")
-            out.push_str(idx_tmp.as_str())
-            out.push_str(", ")
-            out.push_str(sl_tmp.as_str())
-            out.push_str(".len, \"\", 0u);\n")
-            let elem_tmp = cg_next_tmp(inout cg)
-            let mut get_sb = StringBuilder.new()
-            get_sb.push_str("(((const ")
-            get_sb.push_str(elem_c.as_str())
-            get_sb.push_str(" *)")
-            get_sb.push_str(sl_tmp.as_str())
-            get_sb.push_str(".ptr)[")
-            get_sb.push_str(idx_tmp.as_str())
-            get_sb.push_str("])")
-            let get_s = get_sb.finish()
-            let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
-            cg_push_indent(inout out, indent)
-            out.push_str(elem_c.as_str())
-            out.push_str(" ")
-            out.push_str(elem_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(dup_s.as_str())
-            out.push_str(";\n")
-            return ExprRes(c_expr: elem_tmp, ty: elem_ty)
-        }
-        let vec_tmp = cg_next_tmp(inout cg)
-        cg_push_indent(inout out, indent)
-        out.push_str("FaroVec ")
-        out.push_str(vec_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(left_res.c_expr.as_str())
-        out.push_str(";\n")
-
-        let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
-        let elem_tmp = cg_next_tmp(inout cg)
-        let mut get_sb = StringBuilder.new()
-        get_sb.push_str("(*(const ")
-        get_sb.push_str(elem_c.as_str())
-        get_sb.push_str(" *)faro_vec_get(")
-        get_sb.push_str(vec_tmp.as_str())
-        get_sb.push_str(", (size_t)(")
-        get_sb.push_str(idx_res.c_expr.as_str())
-        get_sb.push_str("), \"\", 0u))")
-        let get_s = get_sb.finish()
-        let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
-        cg_push_indent(inout out, indent)
-        out.push_str(elem_c.as_str())
-        out.push_str(" ")
-        out.push_str(elem_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(dup_s.as_str())
-        out.push_str(";\n")
-
-        cg_push_indent(inout out, indent)
-        out.push_str("faro_vec_drop(")
-        out.push_str(vec_tmp.as_str())
-        out.push_str(");\n")
-        return ExprRes(c_expr: elem_tmp, ty: elem_ty)
+        return cg_gen_index_expr(prog, inout cg, e, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprStructLit {
-        let mut val_exprs: Vec<String> = Vec.new()
-        let mut i: i64 = 0
-        while i < e.field_init_len {
-            let fi = prog.field_inits[usize.from_i64(e.field_init_start + i)]
-            let fty = cg_find_struct_field_ty(prog, e.name.as_str(), fi.name.as_str())
-            let fval = cg_gen_expr(prog, inout cg, fi.expr, fty, inout out, indent)
-            let ftmp = cg_next_tmp(inout cg)
-            let fc = cg_c_type(prog, fty)
-            cg_push_indent(inout out, indent)
-            out.push_str(fc.as_str())
-            out.push_str(" ")
-            out.push_str(ftmp.as_str())
-            out.push_str(" = ")
-            out.push_str(fval.c_expr.as_str())
-            out.push_str(";\n")
-            val_exprs.push(ftmp)
-            i = i + 1
-        }
-        let lit_tmp = cg_next_tmp(inout cg)
-        cg_push_indent(inout out, indent)
-        out.push_str("Faro_")
-        out.push_str(e.name.as_str())
-        out.push_str(" ")
-        out.push_str(lit_tmp.as_str())
-        out.push_str(" = { ")
-        if e.field_init_len == 0 {
-            out.push_str("._unused = 0")
-        } else {
-            let mut j: i64 = 0
-            while j < e.field_init_len {
-                if j > 0 {
-                    out.push_str(", ")
-                }
-                let fi = prog.field_inits[usize.from_i64(e.field_init_start + j)]
-                out.push_str(".f_")
-                out.push_str(fi.name.as_str())
-                out.push_str(" = ")
-                out.push_str(val_exprs[usize.from_i64(j)].as_str())
-                j = j + 1
-            }
-        }
-        out.push_str(" };\n")
-        return ExprRes(c_expr: lit_tmp, ty: type_ref_simple(TypeKind.TyNamed, e.name.as_str()))
+        return cg_gen_struct_lit_expr(prog, inout cg, e, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprCall {
-        if ast_str_eq(e.name.as_str(), "Some") && e.arg_len == 1 {
-            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let mut inner_exp = type_ref_unit()
-            if expected_ty.kind == TypeKind.TyOption {
-                inner_exp = cg_elem_ty_of(prog, expected_ty)
-            } else {
-                inner_exp = cg_infer_expr_ty(prog, cg, a0)
-            }
-            let r0 = cg_gen_expr(prog, inout cg, a0, inner_exp, inout out, indent)
-            let mut opt_ty = expected_ty
-            if !(expected_ty.kind == TypeKind.TyOption && expected_ty.elem_kind != TypeKind.TyUnit) {
-                let inner_ty = r0.ty
-                opt_ty = TypeRef(
-                    kind: TypeKind.TyOption,
-                    name: "Option".to_string(),
-                    elem_name: inner_ty.name,
-                    elem_kind: inner_ty.kind,
-                    sig_start: 0,
-                    sig_len: 0,
-                    array_len: 0,
-                )
-            }
-            let oc = cg_c_type(prog, opt_ty)
-            let tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str(oc.as_str())
-            out.push_str(" ")
-            out.push_str(tmp.as_str())
-            out.push_str(" = {0};\n")
-            cg_push_indent(inout out, indent)
-            out.push_str(tmp.as_str())
-            out.push_str(".is_some = true;\n")
-            cg_push_indent(inout out, indent)
-            out.push_str(tmp.as_str())
-            out.push_str(".val = ")
-            out.push_str(r0.c_expr.as_str())
-            out.push_str(";\n")
-            return ExprRes(c_expr: tmp, ty: opt_ty)
-        }
-        if ast_str_eq(e.name.as_str(), "Ok") && e.arg_len == 1 {
-            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let mut ok_exp = type_ref_unit()
-            if expected_ty.kind == TypeKind.TyResult {
-                ok_exp = cg_result_ok_ty(prog, expected_ty)
-            } else {
-                ok_exp = cg_infer_expr_ty(prog, cg, a0)
-            }
-            let r0 = cg_gen_expr(prog, inout cg, a0, ok_exp, inout out, indent)
-            let mut res_ty = TypeRef(
-                kind: TypeKind.TyResult,
-                name: "IoErr".to_string(),
-                elem_name: r0.ty.name,
-                elem_kind: r0.ty.kind,
-                sig_start: 0,
-                sig_len: 0,
-                array_len: 0,
-            )
-            if expected_ty.kind == TypeKind.TyResult && (expected_ty.sig_len >= 2 || expected_ty.elem_name.len() > 0 || expected_ty.elem_kind != TypeKind.TyUnit) {
-                res_ty = expected_ty
-            }
-            let rc = cg_c_type(prog, res_ty)
-            let tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str(rc.as_str())
-            out.push_str(" ")
-            out.push_str(tmp.as_str())
-            out.push_str(" = {0};\n")
-            cg_push_indent(inout out, indent)
-            out.push_str(tmp.as_str())
-            out.push_str(".is_ok = true;\n")
-            cg_push_indent(inout out, indent)
-            out.push_str(tmp.as_str())
-            out.push_str(".ok = ")
-            out.push_str(r0.c_expr.as_str())
-            out.push_str(";\n")
-            return ExprRes(c_expr: tmp, ty: res_ty)
-        }
-        if ast_str_eq(e.name.as_str(), "Err") && e.arg_len == 1 {
-            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let mut err_exp = type_ref_unit()
-            if expected_ty.kind == TypeKind.TyResult {
-                err_exp = cg_result_err_ty(prog, expected_ty)
-            } else {
-                err_exp = cg_infer_expr_ty(prog, cg, a0)
-            }
-            let r0 = cg_gen_expr(prog, inout cg, a0, err_exp, inout out, indent)
-            let mut err_name = r0.ty.name
-            if err_name.len() == 0 || r0.ty.kind == TypeKind.TyUnit {
-                err_name = "IoErr".to_string()
-            } else if r0.ty.kind == TypeKind.TyStr {
-                err_name = "String".to_string()
-            }
-            let mut res_ty = TypeRef(
-                kind: TypeKind.TyResult,
-                name: err_name,
-                elem_name: "()".to_string(),
-                elem_kind: TypeKind.TyUnit,
-                sig_start: 0,
-                sig_len: 0,
-                array_len: 0,
-            )
-            if expected_ty.kind == TypeKind.TyResult {
-                res_ty = expected_ty
-            }
-            let rc = cg_c_type(prog, res_ty)
-            let tmp = cg_next_tmp(inout cg)
-            cg_push_indent(inout out, indent)
-            out.push_str(rc.as_str())
-            out.push_str(" ")
-            out.push_str(tmp.as_str())
-            out.push_str(" = {0};\n")
-            cg_push_indent(inout out, indent)
-            out.push_str(tmp.as_str())
-            out.push_str(".is_ok = false;\n")
-            cg_push_indent(inout out, indent)
-            out.push_str(tmp.as_str())
-            out.push_str(".err = ")
-            out.push_str(r0.c_expr.as_str())
-            out.push_str(";\n")
-            return ExprRes(c_expr: tmp, ty: res_ty)
-        }
-        if ast_str_eq(e.name.as_str(), "println") && e.arg_len == 1 {
-            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
-            cg_push_indent(inout out, indent)
-            out.push_str("faro_sh_println(")
-            out.push_str(r0.c_expr.as_str())
-            out.push_str(");\n")
-            return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
-        }
-        if ast_str_eq(e.name.as_str(), "assert") && e.arg_len == 1 {
-            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
-            cg_push_indent(inout out, indent)
-            out.push_str("if (!(")
-            out.push_str(r0.c_expr.as_str())
-            out.push_str(")) { faro_trap(\"assert\", \"assertion failed\", \"\", 0u); }\n")
-            return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
-        }
-        if ast_str_eq(e.name.as_str(), "assert_eq") && e.arg_len == 2 {
-            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
-            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_unit(), inout out, indent)
-            let r1 = cg_gen_expr(prog, inout cg, a1, r0.ty, inout out, indent)
-            cg_push_indent(inout out, indent)
-            if r0.ty.kind == TypeKind.TyStr || r0.ty.kind == TypeKind.TyString {
-                if cg.freestanding {
-                    out.push_str("if (!faro_str_eq(")
-                } else {
-                    out.push_str("if (!faro_sh_str_eq(")
-                }
-                out.push_str(r0.c_expr.as_str())
-                out.push_str(", ")
-                out.push_str(r1.c_expr.as_str())
-                out.push_str(")) { faro_trap(\"assert\", \"assert_eq failed\", \"\", 0u); }\n")
-            } else {
-                out.push_str("if (!((")
-                out.push_str(r0.c_expr.as_str())
-                out.push_str(") == (")
-                out.push_str(r1.c_expr.as_str())
-                out.push_str("))) { faro_trap(\"assert\", \"assert_eq failed\", \"\", 0u); }\n")
-            }
-            return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
-        }
-        if ast_str_eq(e.name.as_str(), "panic") && e.arg_len == 1 {
-            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
-            cg_push_indent(inout out, indent)
-            out.push_str("faro_sh_io_eprint(")
-            out.push_str(r0.c_expr.as_str())
-            out.push_str(");\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("faro_trap(\"panic\", \"explicit panic\", \"\", 0u);\n")
-            return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
-        }
-
-        let vidx = cg_find_var_idx(cg, e.name.as_str())
-        if vidx >= 0 && cg.vars[usize.from_i64(vidx)].ty.kind == TypeKind.TyFn {
-            let ventry = cg.vars[usize.from_i64(vidx)]
-            let fn_ty = ventry.ty
-            let mut ret_ty = type_ref_unit()
-            if fn_ty.sig_len > 0 {
-                ret_ty = prog.type_refs[usize.from_i64(fn_ty.sig_start)]
-            }
-            let mut arg_strs: Vec<String> = Vec.new()
-            let mut i: i64 = 0
-            while i < e.arg_len {
-                let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-                let mut exp_p = type_ref_unit()
-                if i + 1 < fn_ty.sig_len {
-                    exp_p = prog.type_refs[usize.from_i64(fn_ty.sig_start + 1 + i)]
-                }
-                let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-                if ares.ty.kind == TypeKind.TyArray {
-                    arg_strs.push(ares.c_expr)
-                } else {
-                    let atmp = cg_next_tmp(inout cg)
-                    let ac = cg_c_type(prog, ares.ty)
-                    cg_push_indent(inout out, indent)
-                    out.push_str(ac.as_str())
-                    out.push_str(" ")
-                    out.push_str(atmp.as_str())
-                    out.push_str(" = ")
-                    out.push_str(ares.c_expr.as_str())
-                    out.push_str(";\n")
-                    arg_strs.push(atmp)
-                }
-                i = i + 1
-            }
-            let call_tmp = cg_next_tmp(inout cg)
-            let ret_c = cg_c_type(prog, ret_ty)
-            let mut fn_expr = ventry.c_name
-            if ventry.is_inout {
-                let mut sb = StringBuilder.new()
-                sb.push_str("(*")
-                sb.push_str(ventry.c_name.as_str())
-                sb.push_str(")")
-                fn_expr = sb.finish()
-            }
-            cg_push_indent(inout out, indent)
-            out.push_str(ret_c.as_str())
-            out.push_str(" ")
-            out.push_str(call_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(fn_expr.as_str())
-            out.push_str(".fn(")
-            out.push_str(fn_expr.as_str())
-            out.push_str(".env")
-            let mut j: usize = 0
-            while j < arg_strs.len() {
-                out.push_str(", ")
-                out.push_str(arg_strs[j].as_str())
-                j = j + 1
-            }
-            out.push_str(");\n")
-            return ExprRes(c_expr: call_tmp, ty: ret_ty)
-        }
-
-        let fidx = cg_find_fn_idx(prog, e.name.as_str())
-        if fidx < 0 && e.left >= 0 && e.name.len() == 0 {
-            let fn_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
-            if fn_res.ty.kind == TypeKind.TyFn {
-                let fn_tmp = cg_next_tmp(inout cg)
-                let fn_c = cg_c_type(prog, fn_res.ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(fn_c.as_str())
-                out.push_str(" ")
-                out.push_str(fn_tmp.as_str())
-                out.push_str(" = ")
-                out.push_str(fn_res.c_expr.as_str())
-                out.push_str(";\n")
-                let mut ret_ty = type_ref_unit()
-                if fn_res.ty.sig_len > 0 {
-                    ret_ty = prog.type_refs[usize.from_i64(fn_res.ty.sig_start)]
-                }
-                let mut arg_strs: Vec<String> = Vec.new()
-                let mut i: i64 = 0
-                while i < e.arg_len {
-                    let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-                    let mut exp_p = type_ref_unit()
-                    if i + 1 < fn_res.ty.sig_len {
-                        exp_p = prog.type_refs[usize.from_i64(fn_res.ty.sig_start + 1 + i)]
-                    }
-                    let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-                    let atmp = cg_next_tmp(inout cg)
-                    let ac = cg_c_type(prog, ares.ty)
-                    cg_push_indent(inout out, indent)
-                    out.push_str(ac.as_str())
-                    out.push_str(" ")
-                    out.push_str(atmp.as_str())
-                    out.push_str(" = ")
-                    out.push_str(ares.c_expr.as_str())
-                    out.push_str(";\n")
-                    arg_strs.push(atmp)
-                    i = i + 1
-                }
-                let call_tmp = cg_next_tmp(inout cg)
-                let ret_c = cg_c_type(prog, ret_ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(ret_c.as_str())
-                out.push_str(" ")
-                out.push_str(call_tmp.as_str())
-                out.push_str(" = ")
-                out.push_str(fn_tmp.as_str())
-                out.push_str(".fn(")
-                out.push_str(fn_tmp.as_str())
-                out.push_str(".env")
-                let mut j: usize = 0
-                while j < arg_strs.len() {
-                    out.push_str(", ")
-                    out.push_str(arg_strs[j].as_str())
-                    j = j + 1
-                }
-                out.push_str(");\n")
-                let drop_fn = cg_drop_stmt_mode(prog, fn_res.ty, fn_tmp.as_str(), cg.freestanding)
-                if drop_fn.len() > 0 {
-                    cg_push_indent(inout out, indent)
-                    out.push_str(drop_fn.as_str())
-                    out.push_str("\n")
-                }
-                return ExprRes(c_expr: call_tmp, ty: ret_ty)
-            }
-        }
-        let mut ret_ty = type_ref_unit()
-        let mut param_start: i64 = 0
-        let mut param_len: i64 = 0
-        let mut is_extern_call = false
-        if fidx >= 0 {
-            let fdef = prog.fns[usize.from_i64(fidx)]
-            ret_ty = fdef.ret_ty
-            param_start = fdef.param_start
-            param_len = fdef.param_len
-        } else {
-            let efidx = cg_find_extern_fn_idx(prog, e.name.as_str())
-            if efidx >= 0 {
-                let ef = prog.extern_fns[usize.from_i64(efidx)]
-                ret_ty = ef.ret_ty
-                param_start = ef.param_start
-                param_len = ef.param_len
-                is_extern_call = true
-            }
-        }
-
-        let mut arg_strs: Vec<String> = Vec.new()
-        let mut i: i64 = 0
-        while i < e.arg_len {
-            let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-            let anode = prog.exprs[usize.from_i64(aid)]
-            if anode.kind == ExprKind.ExprInoutArg {
-                let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, anode.left, inout out, indent)
-                arg_strs.push(ptr_res.c_expr)
-            } else {
-                let mut exp_p = type_ref_unit()
-                if i < param_len {
-                    exp_p = prog.params[usize.from_i64(param_start + i)].ty
-                }
-                let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-                if ares.ty.kind == TypeKind.TyArray {
-                    arg_strs.push(ares.c_expr)
-                } else {
-                    let atmp = cg_next_tmp(inout cg)
-                    let ac = cg_c_type(prog, ares.ty)
-                    cg_push_indent(inout out, indent)
-                    out.push_str(ac.as_str())
-                    out.push_str(" ")
-                    out.push_str(atmp.as_str())
-                    out.push_str(" = ")
-                    out.push_str(ares.c_expr.as_str())
-                    out.push_str(";\n")
-                    arg_strs.push(atmp)
-                }
-            }
-            i = i + 1
-        }
-
-        if is_extern_call {
-            if ret_ty.kind == TypeKind.TyUnit {
-                cg_push_indent(inout out, indent)
-                out.push_str(e.name.as_str())
-                out.push_str("(")
-                let mut j: usize = 0
-                while j < arg_strs.len() {
-                    if j > 0 {
-                        out.push_str(", ")
-                    }
-                    out.push_str(arg_strs[j].as_str())
-                    j = j + 1
-                }
-                out.push_str(");\n")
-                return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
-            }
-            let call_tmp = cg_next_tmp(inout cg)
-            let ret_c = cg_c_type(prog, ret_ty)
-            cg_push_indent(inout out, indent)
-            out.push_str(ret_c.as_str())
-            out.push_str(" ")
-            out.push_str(call_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(e.name.as_str())
-            out.push_str("(")
-            let mut j: usize = 0
-            while j < arg_strs.len() {
-                if j > 0 {
-                    out.push_str(", ")
-                }
-                out.push_str(arg_strs[j].as_str())
-                j = j + 1
-            }
-            out.push_str(");\n")
-            return ExprRes(c_expr: call_tmp, ty: ret_ty)
-        }
-
-        let call_tmp = cg_next_tmp(inout cg)
-        let ret_c = cg_c_type(prog, ret_ty)
-        cg_push_indent(inout out, indent)
-        out.push_str(ret_c.as_str())
-        out.push_str(" ")
-        out.push_str(call_tmp.as_str())
-        out.push_str(" = ")
-        if fidx >= 0 {
-            let f_cname = cg_fn_c_name(prog.fns[usize.from_i64(fidx)], cg.freestanding)
-            out.push_str(f_cname.as_str())
-        } else {
-            out.push_str("faro_fn_")
-            out.push_str(e.name.as_str())
-        }
-        out.push_str("(")
-        let mut j: usize = 0
-        while j < arg_strs.len() {
-            if j > 0 {
-                out.push_str(", ")
-            }
-            out.push_str(arg_strs[j].as_str())
-            j = j + 1
-        }
-        out.push_str(");\n")
-        return ExprRes(c_expr: call_tmp, ty: ret_ty)
+        return cg_gen_call_expr(prog, inout cg, e, expected_ty, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprMethod {
@@ -3674,294 +3978,19 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
     }
 
     if e.kind == ExprKind.ExprArray {
-        let mut elem_ty = type_ref_simple(TypeKind.TyStr, "str")
-        if expected_ty.kind == TypeKind.TyVec || expected_ty.kind == TypeKind.TyArray {
-            elem_ty = cg_elem_ty_of(prog, expected_ty)
-        }
-        let arr_tmp = cg_next_tmp(inout cg)
-        if e.int_val > 0 && e.arg_len >= 1 {
-            let e0_id = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let r0 = cg_gen_expr(prog, inout cg, e0_id, elem_ty, inout out, indent)
-            if expected_ty.kind != TypeKind.TyVec && expected_ty.kind != TypeKind.TyArray {
-                elem_ty = r0.ty
-            }
-            let etmp = cg_next_tmp(inout cg)
-            let ec = cg_c_type(prog, elem_ty)
-            cg_push_indent(inout out, indent)
-            out.push_str(ec.as_str())
-            out.push_str(" ")
-            out.push_str(etmp.as_str())
-            out.push_str(" = ")
-            out.push_str(r0.c_expr.as_str())
-            out.push_str(";\n")
-            let ops_s = cg_elem_ops_name_ty(prog, elem_ty)
-            cg_push_indent(inout out, indent)
-            out.push_str("FaroVec ")
-            out.push_str(arr_tmp.as_str())
-            out.push_str(" = faro_vec_with_capacity(")
-            out.push_str(ops_s.as_str())
-            out.push_str(", (size_t)")
-            out.push_str(e.int_val.to_string().as_str())
-            out.push_str("ULL);\n")
-            let mut ri: i64 = 0
-            while ri < e.int_val {
-                let dup_e = cg_dup_expr_mode(prog, elem_ty, etmp.as_str(), cg.freestanding)
-                let rtmp = cg_next_tmp(inout cg)
-                cg_push_indent(inout out, indent)
-                out.push_str(ec.as_str())
-                out.push_str(" ")
-                out.push_str(rtmp.as_str())
-                out.push_str(" = ")
-                out.push_str(dup_e.as_str())
-                out.push_str(";\n")
-                cg_push_indent(inout out, indent)
-                out.push_str("faro_vec_push(&")
-                out.push_str(arr_tmp.as_str())
-                out.push_str(", &")
-                out.push_str(rtmp.as_str())
-                out.push_str(");\n")
-                ri = ri + 1
-            }
-            let drop_e = cg_drop_stmt_mode(prog, elem_ty, etmp.as_str(), cg.freestanding)
-            if drop_e.len() > 0 {
-                cg_push_indent(inout out, indent)
-                out.push_str(drop_e.as_str())
-                out.push_str("\n")
-            }
-            return ExprRes(
-                c_expr: arr_tmp,
-                ty: TypeRef(
-                    kind: TypeKind.TyVec,
-                    name: "Vec".to_string(),
-                    elem_name: elem_ty.name,
-                    elem_kind: elem_ty.kind,
-                    sig_start: 0,
-                    sig_len: 0,
-                    array_len: 0,
-                ),
-            )
-        }
-        let mut elems_c: Vec<String> = Vec.new()
-        let mut i: i64 = 0
-        while i < e.arg_len {
-            let eid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-            let r = cg_gen_expr(prog, inout cg, eid, elem_ty, inout out, indent)
-            if i == 0 && expected_ty.kind != TypeKind.TyVec && expected_ty.kind != TypeKind.TyArray {
-                elem_ty = r.ty
-            }
-            let etmp = cg_next_tmp(inout cg)
-            let ec = cg_c_type(prog, elem_ty)
-            cg_push_indent(inout out, indent)
-            out.push_str(ec.as_str())
-            out.push_str(" ")
-            out.push_str(etmp.as_str())
-            out.push_str(" = ")
-            out.push_str(r.c_expr.as_str())
-            out.push_str(";\n")
-            elems_c.push(etmp)
-            i = i + 1
-        }
-        let ops_s = cg_elem_ops_name_ty(prog, elem_ty)
-        cg_push_indent(inout out, indent)
-        out.push_str("FaroVec ")
-        out.push_str(arr_tmp.as_str())
-        out.push_str(" = faro_vec_with_capacity(")
-        out.push_str(ops_s.as_str())
-        out.push_str(", (size_t)")
-        out.push_str(e.arg_len.to_string().as_str())
-        out.push_str("ULL);\n")
-        let mut j: usize = 0
-        while j < elems_c.len() {
-            cg_push_indent(inout out, indent)
-            out.push_str("faro_vec_push(&")
-            out.push_str(arr_tmp.as_str())
-            out.push_str(", &")
-            out.push_str(elems_c[j].as_str())
-            out.push_str(");\n")
-            j = j + 1
-        }
-        return ExprRes(
-            c_expr: arr_tmp,
-            ty: TypeRef(
-                kind: TypeKind.TyVec,
-                name: "Vec".to_string(),
-                elem_name: elem_ty.name,
-                elem_kind: elem_ty.kind,
-                sig_start: 0,
-                sig_len: 0,
-                array_len: 0,
-            ),
-        )
+        return cg_gen_array_expr(prog, inout cg, e, expected_ty, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprBlock {
-        let saved_len = cg.vars.len()
-        let saved_defers = cg.defers.len()
-        cg.scope_depth = cg.scope_depth + 1
-        let blk_term = cg_gen_stmt_range(prog, inout cg, e.arg_start, e.arg_len, inout out, indent)
-        let mut res_tmp = "((FaroUnit){0})".to_string()
-        let mut res_ty = type_ref_unit()
-        if !blk_term && e.left >= 0 {
-            let tail_r = cg_gen_expr(prog, inout cg, e.left, expected_ty, inout out, indent)
-            res_ty = tail_r.ty
-            if res_ty.kind != TypeKind.TyUnit {
-                res_tmp = cg_next_tmp(inout cg)
-                let rc = cg_c_type(prog, res_ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(rc.as_str())
-                out.push_str(" ")
-                out.push_str(res_tmp.as_str())
-                out.push_str(" = ")
-                out.push_str(tail_r.c_expr.as_str())
-                out.push_str(";\n")
-            }
-        }
-        if !blk_term {
-            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
-        }
-        cg.scope_depth = cg.scope_depth - 1
-        cg_pop_vars_to(inout cg, saved_len)
-        cg_pop_defers_to(inout cg, saved_defers)
-        return ExprRes(c_expr: res_tmp, ty: res_ty)
+        return cg_gen_block_expr(prog, inout cg, e, expected_ty, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprIf {
-        let mut res_ty = expected_ty
-        if res_ty.kind == TypeKind.TyUnit {
-            res_ty = cg_infer_expr_ty(prog, cg, expr_id)
-        }
-        let cond = cg_gen_expr(prog, inout cg, e.left, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
-        let cond_tmp = cg_next_tmp(inout cg)
-        cg_push_indent(inout out, indent)
-        out.push_str("bool ")
-        out.push_str(cond_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(cond.c_expr.as_str())
-        out.push_str(";\n")
-
-        let mut res_tmp = "((FaroUnit){0})".to_string()
-        if res_ty.kind != TypeKind.TyUnit {
-            res_tmp = cg_next_tmp(inout cg)
-            let rc = cg_c_type(prog, res_ty)
-            cg_push_indent(inout out, indent)
-            out.push_str(rc.as_str())
-            out.push_str(" ")
-            out.push_str(res_tmp.as_str())
-            out.push_str(" = {0};\n")
-        }
-
-        cg_push_indent(inout out, indent)
-        out.push_str("if (")
-        out.push_str(cond_tmp.as_str())
-        out.push_str(") {\n")
-        let saved_then = cg.vars.len()
-        let saved_then_defers = cg.defers.len()
-        cg.scope_depth = cg.scope_depth + 1
-        let then_r = cg_gen_expr(prog, inout cg, e.right, res_ty, inout out, indent + 4)
-        if res_ty.kind != TypeKind.TyUnit {
-            cg_push_indent(inout out, indent + 4)
-            out.push_str(res_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(then_r.c_expr.as_str())
-            out.push_str(";\n")
-        }
-        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
-        cg.scope_depth = cg.scope_depth - 1
-        cg_pop_vars_to(inout cg, saved_then)
-        cg_pop_defers_to(inout cg, saved_then_defers)
-
-        if e.arg_start >= 0 {
-            cg_push_indent(inout out, indent)
-            out.push_str("} else {\n")
-            let saved_else = cg.vars.len()
-            let saved_else_defers = cg.defers.len()
-            cg.scope_depth = cg.scope_depth + 1
-            let else_r = cg_gen_expr(prog, inout cg, e.arg_start, res_ty, inout out, indent + 4)
-            if res_ty.kind != TypeKind.TyUnit {
-                cg_push_indent(inout out, indent + 4)
-                out.push_str(res_tmp.as_str())
-                out.push_str(" = ")
-                out.push_str(else_r.c_expr.as_str())
-                out.push_str(";\n")
-            }
-            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
-            cg.scope_depth = cg.scope_depth - 1
-            cg_pop_vars_to(inout cg, saved_else)
-            cg_pop_defers_to(inout cg, saved_else_defers)
-        }
-        cg_push_indent(inout out, indent)
-        out.push_str("}\n")
-        return ExprRes(c_expr: res_tmp, ty: res_ty)
+        return cg_gen_if_expr(prog, inout cg, expr_id, e, expected_ty, inout out, indent)
     }
 
     if e.kind == ExprKind.ExprMatch {
-        let mut res_ty = expected_ty
-        if res_ty.kind == TypeKind.TyUnit {
-            res_ty = cg_infer_expr_ty(prog, cg, expr_id)
-        }
-        let scrut = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
-        let match_saved_len = cg.vars.len()
-        let match_saved_defers = cg.defers.len()
-        cg.scope_depth = cg.scope_depth + 1
-        let m_cname = cg_alloc_var(inout cg, "", scrut.ty, false)
-        let m_c_ty = cg_c_type(prog, scrut.ty)
-        cg_push_indent(inout out, indent)
-        out.push_str(m_c_ty.as_str())
-        out.push_str(" ")
-        out.push_str(m_cname.as_str())
-        out.push_str(" = ")
-        out.push_str(scrut.c_expr.as_str())
-        out.push_str(";\n")
-        cg_push_indent(inout out, indent)
-        out.push_str("(void)")
-        out.push_str(m_cname.as_str())
-        out.push_str(";\n")
-
-        let mut res_tmp = "((FaroUnit){0})".to_string()
-        if res_ty.kind != TypeKind.TyUnit {
-            res_tmp = cg_next_tmp(inout cg)
-            let rc = cg_c_type(prog, res_ty)
-            cg_push_indent(inout out, indent)
-            out.push_str(rc.as_str())
-            out.push_str(" ")
-            out.push_str(res_tmp.as_str())
-            out.push_str(" = {0};\n")
-        }
-
-        let mut ai: i64 = 0
-        while ai < e.arg_len {
-            let arm = prog.match_arms[usize.from_i64(e.arg_start + ai)]
-            let _ = cg_emit_match_cond(prog, arm, m_cname.as_str(), ai == 0, inout out, indent)
-            let arm_saved_len = cg.vars.len()
-            let arm_saved_defers = cg.defers.len()
-            cg.scope_depth = cg.scope_depth + 1
-            cg_emit_match_binds(prog, inout cg, arm, m_cname.as_str(), scrut.ty, inout out, indent)
-            if arm.tail_expr >= 0 {
-                let arm_r = cg_gen_expr(prog, inout cg, arm.tail_expr, res_ty, inout out, indent + 4)
-                if res_ty.kind != TypeKind.TyUnit {
-                    cg_push_indent(inout out, indent + 4)
-                    out.push_str(res_tmp.as_str())
-                    out.push_str(" = ")
-                    out.push_str(arm_r.c_expr.as_str())
-                    out.push_str(";\n")
-                }
-            }
-            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
-            cg.scope_depth = cg.scope_depth - 1
-            cg_pop_vars_to(inout cg, arm_saved_len)
-            cg_pop_defers_to(inout cg, arm_saved_defers)
-            ai = ai + 1
-        }
-        if e.arg_len > 0 {
-            cg_push_indent(inout out, indent)
-            out.push_str("}\n")
-        }
-
-        cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
-        cg.scope_depth = cg.scope_depth - 1
-        cg_pop_vars_to(inout cg, match_saved_len)
-        cg_pop_defers_to(inout cg, match_saved_defers)
-        return ExprRes(c_expr: res_tmp, ty: res_ty)
+        return cg_gen_match_expr(prog, inout cg, expr_id, e, expected_ty, inout out, indent)
     }
 
     return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())

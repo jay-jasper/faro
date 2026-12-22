@@ -330,6 +330,16 @@ fn lex_tok_int(text: str, uval: u64, line: i64, col: i64) -> Token {
     )
 }
 
+fn lex_byte_slice(src: str, start: usize, end: usize) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut k = start
+    while k < end {
+        sb.push_byte(src.byte_at(k))
+        k = k + 1
+    }
+    return sb.finish()
+}
+
 fn lex_push_delim(inout stack: Vec<TokKind>, inout len: usize, k: TokKind) {
     if len < stack.len() {
         stack[len] = k
@@ -513,7 +523,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     let err = lex_tok(TokKind.Error, "invalid hex integer literal", 0, start_line, start_col)
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
                 } else {
-                    let t = lex_tok_int(src.slice(start, i), val, start_line, start_col)
+                    let s = lex_byte_slice(src, start, i)
+                    let t = lex_tok_int(s.as_str(), val, start_line, start_col)
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             } else if b == 0x30 && i + 1 < n && (src.byte_at(i + 1) == 0x62 || src.byte_at(i + 1) == 0x42) {
@@ -537,7 +548,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     let err = lex_tok(TokKind.Error, "invalid binary integer literal", 0, start_line, start_col)
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
                 } else {
-                    let t = lex_tok_int(src.slice(start, i), val, start_line, start_col)
+                    let s = lex_byte_slice(src, start, i)
+                    let t = lex_tok_int(s.as_str(), val, start_line, start_col)
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             } else if b == 0x30 && i + 1 < n && (src.byte_at(i + 1) == 0x6F || src.byte_at(i + 1) == 0x4F) {
@@ -561,7 +573,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     let err = lex_tok(TokKind.Error, "invalid octal integer literal", 0, start_line, start_col)
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
                 } else {
-                    let t = lex_tok_int(src.slice(start, i), val, start_line, start_col)
+                    let s = lex_byte_slice(src, start, i)
+                    let t = lex_tok_int(s.as_str(), val, start_line, start_col)
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             } else {
@@ -635,7 +648,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     let t = lex_tok(TokKind.FloatLit, raw_text.as_str(), 0, start_line, start_col)
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 } else {
-                    let t = lex_tok_int(src.slice(start, i), val, start_line, start_col)
+                    let s = lex_byte_slice(src, start, i)
+                    let t = lex_tok_int(s.as_str(), val, start_line, start_col)
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             }
@@ -653,9 +667,9 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                 i = i + 1
                 col = col + 1
             }
-            let slice = src.slice(start, i)
-            let kind = lex_keyword_kind(slice)
-            let t = lex_tok(kind, slice, 0, start_line, start_col)
+            let slice = lex_byte_slice(src, start, i)
+            let kind = lex_keyword_kind(slice.as_str())
+            let t = lex_tok(kind, slice.as_str(), 0, start_line, start_col)
             raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
             continue
         }
@@ -667,7 +681,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
         if i + 2 < n && b == 0x2E && src.byte_at(i + 1) == 0x2E && src.byte_at(i + 2) == 0x3D {
             i = i + 3
             col = col + 3
-            let t = lex_tok(TokKind.DotDotEq, src.slice(start, i), 0, start_line, start_col)
+            let s = lex_byte_slice(src, start, i)
+            let t = lex_tok(TokKind.DotDotEq, s.as_str(), 0, start_line, start_col)
             raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
             continue
         }
@@ -703,7 +718,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
             if has_two {
                 i = i + 2
                 col = col + 2
-                let t = lex_tok(two_kind, src.slice(start, i), 0, start_line, start_col)
+                let s = lex_byte_slice(src, start, i)
+                let t = lex_tok(two_kind, s.as_str(), 0, start_line, start_col)
                 raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 continue
             }
@@ -766,7 +782,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
         if has_one {
             i = i + 1
             col = col + 1
-            let t = lex_tok(one_kind, src.slice(start, i), 0, start_line, start_col)
+            let s = lex_byte_slice(src, start, i)
+            let t = lex_tok(one_kind, s.as_str(), 0, start_line, start_col)
             raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
             continue
         }
@@ -775,7 +792,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
         let step = lex_utf8_step(src, i, n)
         i = i + step
         col = col + 1
-        let err = lex_tok(TokKind.Error, src.slice(start, i), 0, start_line, start_col)
+        let err_s = lex_byte_slice(src, start, i)
+        let err = lex_tok(TokKind.Error, err_s.as_str(), 0, start_line, start_col)
         raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
     }
 

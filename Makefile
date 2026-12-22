@@ -1,5 +1,11 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
+SAN_CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined
+ifeq ($(shell uname -s),Darwin)
+SAN_ENV := ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+else
+SAN_ENV := UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+endif
 PREFIX ?= /usr/local
 DIST_VERSION ?= 1.0.0
 
@@ -33,7 +39,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-pkg install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-pkg test-sanitizers test-fuzz install dist clean
 
 check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-pkg
 
@@ -305,6 +311,39 @@ test-pkg: build/faroc
 	@out="$$(./build/faroc run --rt runtime build/pkg_test/app)"; \
 	echo "pkg run output: $$out"; \
 	test "$$out" = "777"
+
+build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
+	@mkdir -p build
+	$(CC) $(SAN_CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc_san
+
+test-sanitizers: build/faroc_san
+	@mkdir -p build/c_abi_san
+	@set -e; for mod in core collections text http crypto kv compress sync; do \
+		echo "=== [ASan/UBSan] std/$$mod ==="; \
+		$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_$$mod.c std/$$mod; \
+		$(CC) $(SAN_CFLAGS) -Iruntime build/san_test_$$mod.c runtime/faro_rt.c -pthread -o build/san_test_$$mod; \
+		$(SAN_ENV) ./build/san_test_$$mod; \
+	done
+	@echo "=== [ASan/UBSan] test-c-abi ==="
+	$(SAN_ENV) ./build/faroc_san build --emit=lib --rt runtime --prefix faro_core --header build/c_abi_san/faro_core_api.h -o build/c_abi_san/libfaro_core.a std/core
+	$(CC) $(SAN_CFLAGS) -Ibuild/c_abi_san -Iruntime examples/c_abi_embed/host.c build/c_abi_san/libfaro_core.a.c runtime/faro_rt.c -pthread -o build/c_abi_host_san
+	$(SAN_ENV) ./build/c_abi_host_san
+	@echo "=== [ASan/UBSan] test-os-primitives ==="
+	$(SAN_ENV) ./build/faroc_san emit-c --freestanding -o build/os_kernel_san.c examples/os_kernel_primitives/kernel.faro
+	$(CC) -std=c11 -ffreestanding -fno-builtin $(SAN_CFLAGS) -Iruntime -c build/os_kernel_san.c -o build/os_kernel_san.o
+	$(CC) $(SAN_CFLAGS) -Iruntime examples/os_kernel_primitives/sim_host.c build/os_kernel_san.o -o build/os_kernel_sim_san
+	$(SAN_ENV) ./build/os_kernel_sim_san
+	@echo "=== [ASan/UBSan] compiler frontend_test ==="
+	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_faroc.c $(COMPILER_TEST_SRCS)
+	$(CC) $(SAN_CFLAGS) -Iruntime build/san_test_faroc.c runtime/faro_rt.c -pthread -o build/san_test_faroc
+	$(SAN_ENV) ./build/san_test_faroc
+
+test-fuzz: build/faroc
+	@mkdir -p build
+	./build/faroc emit-c --check-leaks -o build/fuzz_parsers.c std/http std/text std/toml std/csv std/regex std/compress tools/fuzz/fuzz_parsers.faro
+	$(CC) $(SAN_CFLAGS) -Iruntime build/fuzz_parsers.c runtime/faro_rt.c -pthread -o build/fuzz_parsers
+	$(SAN_ENV) ./build/fuzz_parsers
+	$(SAN_ENV) python3 tools/fuzz/fuzz_compiler.py --faroc ./build/faroc
 
 install: build/faroc
 	install -d $(PREFIX)/bin $(PREFIX)/share/faro

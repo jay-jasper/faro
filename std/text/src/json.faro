@@ -309,7 +309,13 @@ fn json_parse_number(src: str, inout p: JsonParser) -> i64 {
             p.pos = p.pos + 1
         }
     }
-    let num_s = src.slice(start, p.pos).to_string()
+    let mut sb = StringBuilder.new()
+    let mut k = start
+    while k < p.pos {
+        sb.push_byte(src.byte_at(k))
+        k = k + 1
+    }
+    let num_s = sb.finish()
     return json_add_val(inout p, JsonVal(
         kind: JsonKind.Number,
         bool_val: false,
