@@ -330,3 +330,168 @@ fn test_os_primitives_smoke() {
     Net.tcp_close(server_fd)
     Net.tcp_close(listen_fd)
 }
+
+fn helper_foreach_early_return(items: Vec<String>) -> i64 {
+    let mut idx: i64 = 0
+    for item in items {
+        if item.as_str().eq("hit") {
+            return idx
+        }
+        idx = idx + 1
+    }
+    return -1
+}
+
+@test
+fn test_f64_f32_arithmetic_casts_and_lexer() {
+    let toks = lex_tokens("0..10 123.45 1_000.5 1.5e-2")
+    assert(toks[0].kind == TokKind.IntLit)
+    assert(toks[0].int_val == 0)
+    assert(toks[1].kind == TokKind.DotDot)
+    assert(toks[2].kind == TokKind.IntLit)
+    assert(toks[2].int_val == 10)
+    assert(toks[3].kind == TokKind.FloatLit)
+    assert(ast_str_eq(toks[3].text.as_str(), "123.45"))
+    assert(toks[4].kind == TokKind.FloatLit)
+    assert(ast_str_eq(toks[4].text.as_str(), "1000.5"))
+    assert(toks[5].kind == TokKind.FloatLit)
+    assert(ast_str_eq(toks[5].text.as_str(), "1.5e-2"))
+
+    let a: f64 = 1.5
+    let b: f64 = 2.25
+    let sum = a + b
+    let diff = b - a
+    let prod = a * 2.0
+    let quot = b / 1.5
+    assert(sum > 3.74 && sum < 3.76)
+    assert(diff > 0.74 && diff < 0.76)
+    assert(prod == 3.0)
+    assert(quot == 1.5)
+    assert(a < b && a <= b && b > a && b >= a && a != b)
+
+    let c: f32 = 3.5
+    let d: f32 = 1.5
+    let fsum: f32 = c + d
+    let fdiff: f32 = c - d
+    assert(fsum == 5.0)
+    assert(fdiff == 2.0)
+
+    let as_i: i64 = (a + b) as i64
+    assert(as_i == 3)
+    let from_i: f64 = 7 as f64
+    assert(from_i == 7.0)
+    let to_f32: f32 = a as f32
+    assert(to_f32 == 1.5)
+
+    let s64 = a.to_string()
+    assert(ast_str_eq(s64.as_str(), "1.5"))
+    let s32 = d.to_string()
+    assert(ast_str_eq(s32.as_str(), "1.5"))
+
+    let mut vf: Vec<f64> = Vec.new()
+    vf.push(1.25)
+    vf.push(2.75)
+    let mut total: f64 = 0.0
+    for x in vf {
+        total = total + x
+    }
+    assert(total == 4.0)
+}
+
+@test
+fn test_for_in_vec_loops_and_control_flow() {
+    let mut nums: Vec<i64> = Vec.new()
+    nums.push(10)
+    nums.push(20)
+    nums.push(30)
+    nums.push(40)
+    let mut acc: i64 = 0
+    for n in nums {
+        if n == 20 {
+            continue
+        }
+        if n == 40 {
+            break
+        }
+        acc = acc + n
+    }
+    assert(acc == 40)
+
+    let words = ["alpha".to_string(), "skip".to_string(), "hit".to_string(), "tail".to_string()]
+    let mut joined = StringBuilder.new()
+    for w in words {
+        if w.as_str().eq("skip") {
+            continue
+        }
+        if w.as_str().eq("tail") {
+            break
+        }
+        if joined.len() > 0 {
+            joined.push_str(",")
+        }
+        joined.push_str(w.as_str())
+    }
+    let out = joined.finish()
+    assert(ast_str_eq(out.as_str(), "alpha,hit"))
+
+    assert(helper_foreach_early_return(words) == 2)
+    assert(helper_foreach_early_return(["a".to_string(), "b".to_string()]) == -1)
+
+    let mut range_sum: i64 = 0
+    for k in 0..4 {
+        range_sum = range_sum + k
+    }
+    assert(range_sum == 6)
+}
+
+@test
+fn test_checker_semantics() {
+    let mut ok_prog = program_new()
+    parse_into_program("enum E { A, B }\nstruct S { x: i64, e: E }\nfn f(s: S) -> Result<i64, IoErr> { return Ok(s.x) }\n", inout ok_prog)
+    assert(ok_prog.error_msg.len() == 0)
+    assert(check_program_semantics(ok_prog).len() == 0)
+
+    let mut dup_fn = program_new()
+    parse_into_program("fn foo() {}\nfn foo() {}\n", inout dup_fn)
+    let e_fn = check_program_semantics(dup_fn)
+    assert(e_fn.as_str().contains("E_DUPLICATE_DEF"))
+    assert(e_fn.as_str().contains("foo"))
+
+    let mut dup_struct = program_new()
+    parse_into_program("struct S { a: i64 }\nstruct S { b: i64 }\n", inout dup_struct)
+    let e_st = check_program_semantics(dup_struct)
+    assert(e_st.as_str().contains("E_DUPLICATE_DEF"))
+
+    let mut dup_field = program_new()
+    parse_into_program("struct S { a: i64, a: bool }\n", inout dup_field)
+    let e_fld = check_program_semantics(dup_field)
+    assert(e_fld.as_str().contains("E_DUPLICATE_DEF"))
+
+    let mut dup_var = program_new()
+    parse_into_program("enum E { A, A }\n", inout dup_var)
+    let e_var = check_program_semantics(dup_var)
+    assert(e_var.as_str().contains("E_DUPLICATE_DEF"))
+
+    let mut unk_ty = program_new()
+    parse_into_program("fn g(x: MissingType) -> i64 { return 0 }\n", inout unk_ty)
+    let e_unk = check_program_semantics(unk_ty)
+    assert(e_unk.as_str().contains("E_UNKNOWN_TYPE"))
+    assert(e_unk.as_str().contains("MissingType"))
+}
+
+@test
+fn test_project_expand_input_paths() {
+    let lib_files = expand_input_paths(["std/core".to_string()], false)
+    assert(lib_files.len() == 3)
+    assert(ast_str_eq(lib_files[0].as_str(), "std/core/src/ascii.faro"))
+    assert(ast_str_eq(lib_files[1].as_str(), "std/core/src/math.faro"))
+    assert(ast_str_eq(lib_files[2].as_str(), "std/core/src/search.faro"))
+
+    let test_files = expand_input_paths(["std/core".to_string()], true)
+    assert(test_files.len() == 4)
+    assert(ast_str_eq(test_files[3].as_str(), "std/core/tests/core_test.faro"))
+
+    let pkg_files = expand_input_paths(["compiler/faro_pkg".to_string()], false)
+    assert(pkg_files.len() >= 2)
+    assert(pkg_files[0].as_str().starts_with("compiler/faro_diag/src/"))
+}

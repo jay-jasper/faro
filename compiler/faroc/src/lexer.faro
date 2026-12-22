@@ -30,6 +30,7 @@ pub enum TokKind {
     KwMod,
     Ident,
     IntLit,
+    FloatLit,
     StrLit,
     LParen,
     RParen,
@@ -229,6 +230,7 @@ fn lex_can_end_stmt(kind: TokKind) -> bool {
     match kind {
         TokKind.Ident => return true,
         TokKind.IntLit => return true,
+        TokKind.FloatLit => return true,
         TokKind.StrLit => return true,
         TokKind.KwTrue => return true,
         TokKind.KwFalse => return true,
@@ -539,10 +541,13 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             } else {
+                let mut sb = StringBuilder.new()
+                let mut is_float = false
                 while i < n {
                     let c = src.byte_at(i)
                     if lex_is_digit(c) {
                         val = val * 10 + u64.from_u8(c - 0x30)
+                        sb.push_byte(c)
                         i = i + 1
                         col = col + 1
                     } else if c == 0x5F {
@@ -552,8 +557,63 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                         break
                     }
                 }
-                let t = lex_tok_int(src.slice(start, i), val, start_line, start_col)
-                raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
+                if i + 1 < n && src.byte_at(i) == 0x2E && lex_is_digit(src.byte_at(i + 1)) {
+                    is_float = true
+                    sb.push_byte(0x2E)
+                    i = i + 1
+                    col = col + 1
+                    while i < n {
+                        let c = src.byte_at(i)
+                        if lex_is_digit(c) {
+                            sb.push_byte(c)
+                            i = i + 1
+                            col = col + 1
+                        } else if c == 0x5F {
+                            i = i + 1
+                            col = col + 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if i < n && (src.byte_at(i) == 0x65 || src.byte_at(i) == 0x45) {
+                    let mut exp_pos = i + 1
+                    if exp_pos < n && (src.byte_at(exp_pos) == 0x2B || src.byte_at(exp_pos) == 0x2D) {
+                        exp_pos = exp_pos + 1
+                    }
+                    if exp_pos < n && lex_is_digit(src.byte_at(exp_pos)) {
+                        is_float = true
+                        sb.push_byte(src.byte_at(i))
+                        i = i + 1
+                        col = col + 1
+                        if src.byte_at(i) == 0x2B || src.byte_at(i) == 0x2D {
+                            sb.push_byte(src.byte_at(i))
+                            i = i + 1
+                            col = col + 1
+                        }
+                        while i < n {
+                            let c = src.byte_at(i)
+                            if lex_is_digit(c) {
+                                sb.push_byte(c)
+                                i = i + 1
+                                col = col + 1
+                            } else if c == 0x5F {
+                                i = i + 1
+                                col = col + 1
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                }
+                let raw_text = sb.finish()
+                if is_float {
+                    let t = lex_tok(TokKind.FloatLit, raw_text.as_str(), 0, start_line, start_col)
+                    raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
+                } else {
+                    let t = lex_tok_int(src.slice(start, i), val, start_line, start_col)
+                    raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
+                }
             }
             continue
         }

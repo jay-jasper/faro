@@ -1,0 +1,185 @@
+fn chk_has_str(xs: Vec<String>, target: str) -> bool {
+    let mut i: usize = 0
+    while i < xs.len() {
+        if ast_str_eq(xs[i].as_str(), target) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn chk_is_builtin_type_name(name: str) -> bool {
+    return ast_str_eq(name, "()") ||
+        ast_str_eq(name, "i64") ||
+        ast_str_eq(name, "i32") ||
+        ast_str_eq(name, "u64") ||
+        ast_str_eq(name, "u32") ||
+        ast_str_eq(name, "u8") ||
+        ast_str_eq(name, "usize") ||
+        ast_str_eq(name, "f64") ||
+        ast_str_eq(name, "f32") ||
+        ast_str_eq(name, "bool") ||
+        ast_str_eq(name, "str") ||
+        ast_str_eq(name, "String") ||
+        ast_str_eq(name, "StringBuilder") ||
+        ast_str_eq(name, "Vec") ||
+        ast_str_eq(name, "Slice") ||
+        ast_str_eq(name, "Option") ||
+        ast_str_eq(name, "Result") ||
+        ast_str_eq(name, "IoErr") ||
+        ast_str_eq(name, "ProcessOutput")
+}
+
+fn chk_is_known_named_type(prog: Program, name: str) -> bool {
+    if chk_is_builtin_type_name(name) {
+        return true
+    }
+    let mut i: usize = 0
+    while i < prog.structs.len() {
+        if ast_str_eq(prog.structs[i].name.as_str(), name) {
+            return true
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < prog.enums.len() {
+        if ast_str_eq(prog.enums[i].name.as_str(), name) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn chk_err_msg(code: str, detail: str, name: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(code)
+    sb.push_str(": ")
+    sb.push_str(detail)
+    sb.push_str(" ")
+    sb.push_str(name)
+    return sb.finish()
+}
+
+fn chk_check_type_ref(prog: Program, ty: TypeRef) -> String uses [Alloc] {
+    if ty.kind == TypeKind.TyNamed {
+        if !chk_is_known_named_type(prog, ty.name.as_str()) {
+            return chk_err_msg("E_UNKNOWN_TYPE", "unknown type", ty.name.as_str())
+        }
+        return "".to_string()
+    }
+    if ty.kind == TypeKind.TyVec || ty.kind == TypeKind.TySlice || ty.kind == TypeKind.TyOption {
+        if ty.elem_kind == TypeKind.TyNamed && !chk_is_known_named_type(prog, ty.elem_name.as_str()) {
+            return chk_err_msg("E_UNKNOWN_TYPE", "unknown type", ty.elem_name.as_str())
+        }
+        return "".to_string()
+    }
+    if ty.kind == TypeKind.TyResult {
+        if ty.elem_kind == TypeKind.TyNamed && !chk_is_known_named_type(prog, ty.elem_name.as_str()) {
+            return chk_err_msg("E_UNKNOWN_TYPE", "unknown type", ty.elem_name.as_str())
+        }
+        if ty.name.len() > 0 && !chk_is_known_named_type(prog, ty.name.as_str()) {
+            return chk_err_msg("E_UNKNOWN_TYPE", "unknown type", ty.name.as_str())
+        }
+        return "".to_string()
+    }
+    return "".to_string()
+}
+
+pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
+    let mut seen_types: Vec<String> = Vec.new()
+    let mut si: usize = 0
+    while si < prog.structs.len() {
+        let sdef = prog.structs[si]
+        if chk_has_str(seen_types, sdef.name.as_str()) {
+            return chk_err_msg("E_DUPLICATE_DEF", "duplicate struct", sdef.name.as_str())
+        }
+        seen_types.push(sdef.name)
+
+        let mut seen_fields: Vec<String> = Vec.new()
+        let mut fi: i64 = 0
+        while fi < sdef.field_len {
+            let f = prog.fields[usize.from_i64(sdef.field_start + fi)]
+            if chk_has_str(seen_fields, f.name.as_str()) {
+                let mut sb = StringBuilder.new()
+                sb.push_str("E_DUPLICATE_DEF: duplicate field ")
+                sb.push_str(f.name.as_str())
+                sb.push_str(" in struct ")
+                sb.push_str(sdef.name.as_str())
+                return sb.finish()
+            }
+            seen_fields.push(f.name)
+            let terr = chk_check_type_ref(prog, f.ty)
+            if terr.len() > 0 {
+                return terr
+            }
+            fi = fi + 1
+        }
+        si = si + 1
+    }
+
+    let mut ei: usize = 0
+    while ei < prog.enums.len() {
+        let edef = prog.enums[ei]
+        if chk_has_str(seen_types, edef.name.as_str()) {
+            return chk_err_msg("E_DUPLICATE_DEF", "duplicate enum", edef.name.as_str())
+        }
+        seen_types.push(edef.name)
+
+        let mut seen_vars: Vec<String> = Vec.new()
+        let mut vi: i64 = 0
+        while vi < edef.var_len {
+            let vdef = prog.enum_variants[usize.from_i64(edef.var_start + vi)]
+            if chk_has_str(seen_vars, vdef.name.as_str()) {
+                let mut sb = StringBuilder.new()
+                sb.push_str("E_DUPLICATE_DEF: duplicate variant ")
+                sb.push_str(vdef.name.as_str())
+                sb.push_str(" in enum ")
+                sb.push_str(edef.name.as_str())
+                return sb.finish()
+            }
+            seen_vars.push(vdef.name)
+
+            let mut pfi: i64 = 0
+            while pfi < vdef.field_len {
+                let pf = prog.fields[usize.from_i64(vdef.field_start + pfi)]
+                let terr = chk_check_type_ref(prog, pf.ty)
+                if terr.len() > 0 {
+                    return terr
+                }
+                pfi = pfi + 1
+            }
+            vi = vi + 1
+        }
+        ei = ei + 1
+    }
+
+    let mut seen_fns: Vec<String> = Vec.new()
+    let mut fni: usize = 0
+    while fni < prog.fns.len() {
+        let fdef = prog.fns[fni]
+        if chk_has_str(seen_fns, fdef.name.as_str()) {
+            return chk_err_msg("E_DUPLICATE_DEF", "duplicate fn", fdef.name.as_str())
+        }
+        seen_fns.push(fdef.name)
+
+        let mut pi: i64 = 0
+        while pi < fdef.param_len {
+            let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+            let perr = chk_check_type_ref(prog, p.ty)
+            if perr.len() > 0 {
+                return perr
+            }
+            pi = pi + 1
+        }
+
+        let rerr = chk_check_type_ref(prog, fdef.ret_ty)
+        if rerr.len() > 0 {
+            return rerr
+        }
+        fni = fni + 1
+    }
+
+    return "".to_string()
+}

@@ -94,12 +94,22 @@ fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program {
     return prog
 }
 
-fn cli_cmd_check(files: Vec<String>) {
+fn cli_cmd_check(raw_files: Vec<String>) {
+    if raw_files.len() == 0 {
+        cli_print_error("usage: faroc check <file1.faro|pkg_dir ...>")
+        Io.exit(1)
+    }
+    let files = expand_input_paths(raw_files, false)
     if files.len() == 0 {
-        cli_print_error("usage: faroc check <file1.faro> [file2.faro ...]")
+        cli_print_error("no .faro input files found")
         Io.exit(1)
     }
     let prog = cli_parse_files(files, true)
+    let sem_err = check_program_semantics(prog)
+    if sem_err.len() > 0 {
+        cli_print_error(sem_err.as_str())
+        Io.exit(1)
+    }
     let s_count = i64.from_usize(prog.structs.len())
     let e_count = i64.from_usize(prog.enums.len())
     let f_count = i64.from_usize(prog.fns.len())
@@ -115,9 +125,14 @@ fn cli_cmd_check(files: Vec<String>) {
     Io.print(out.as_str())
 }
 
-fn cli_cmd_audit(files: Vec<String>) {
+fn cli_cmd_audit(raw_files: Vec<String>) {
+    if raw_files.len() == 0 {
+        cli_print_error("usage: faroc audit <file1.faro|pkg_dir ...>")
+        Io.exit(1)
+    }
+    let files = expand_input_paths(raw_files, false)
     if files.len() == 0 {
-        cli_print_error("usage: faroc audit <file1.faro> [file2.faro ...]")
+        cli_print_error("no .faro input files found")
         Io.exit(1)
     }
     let prog = cli_parse_files(files, true)
@@ -172,7 +187,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
     let mut freestanding = false
     let mut out_path = "".to_string()
     let mut has_out = false
-    let mut files: Vec<String> = Vec.new()
+    let mut raw_files: Vec<String> = Vec.new()
 
     let mut i = start_idx
     while i < args.len() {
@@ -197,16 +212,21 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
             cli_eprint_err(err.as_str())
             Io.exit(1)
         } else {
-            files.push(a)
+            raw_files.push(a)
         }
         i = i + 1
     }
 
-    if !has_out || files.len() == 0 {
-        cli_eprint_err("usage: faroc emit-c [--check-leaks] [--freestanding] -o <out.c> <file1.faro> [file2.faro ...]")
+    if !has_out || raw_files.len() == 0 {
+        cli_eprint_err("usage: faroc emit-c [--check-leaks] [--freestanding] -o <out.c> <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
+    let files = expand_input_paths(raw_files, false)
+    if files.len() == 0 {
+        cli_eprint_err("no .faro input files found")
+        Io.exit(1)
+    }
     let prog = cli_parse_files(files, false)
     let mut c_src = "".to_string()
     if freestanding {
@@ -268,7 +288,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
     let mut out_bin = "".to_string()
     let mut has_out = false
     let mut rt_dir = "runtime".to_string()
-    let mut files: Vec<String> = Vec.new()
+    let mut raw_files: Vec<String> = Vec.new()
 
     let mut i = start_idx
     while i < args.len() {
@@ -298,16 +318,21 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
             cli_eprint_err(err.as_str())
             Io.exit(1)
         } else {
-            files.push(a)
+            raw_files.push(a)
         }
         i = i + 1
     }
 
-    if !has_out || files.len() == 0 {
-        cli_eprint_err("usage: faroc build [--check-leaks] --rt <runtime_dir> -o <out_bin> <file1.faro> [file2.faro ...]")
+    if !has_out || raw_files.len() == 0 {
+        cli_eprint_err("usage: faroc build [--check-leaks] --rt <runtime_dir> -o <out_bin> <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
+    let files = expand_input_paths(raw_files, false)
+    if files.len() == 0 {
+        cli_eprint_err("no .faro input files found")
+        Io.exit(1)
+    }
     let prog = cli_parse_files(files, false)
     let c_src = emit_c11_program(prog, check_leaks)
 
@@ -368,7 +393,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) {
     let mut out_path = "".to_string()
     let mut has_out = false
     let mut rt_dir = "runtime".to_string()
-    let mut files: Vec<String> = Vec.new()
+    let mut raw_files: Vec<String> = Vec.new()
 
     let mut i = start_idx
     while i < args.len() {
@@ -400,16 +425,21 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) {
             cli_eprint_err(err.as_str())
             Io.exit(1)
         } else {
-            files.push(a)
+            raw_files.push(a)
         }
         i = i + 1
     }
 
-    if files.len() == 0 {
-        cli_eprint_err("usage: faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] <file1.faro> [file2.faro ...]")
+    if raw_files.len() == 0 {
+        cli_eprint_err("usage: faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
+    let files = expand_input_paths(raw_files, true)
+    if files.len() == 0 {
+        cli_eprint_err("no .faro input files found")
+        Io.exit(1)
+    }
     let prog = cli_parse_files(files, false)
     let c_src = emit_c11_test_program(prog, check_leaks)
 

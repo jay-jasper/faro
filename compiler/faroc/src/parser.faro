@@ -155,6 +155,7 @@ fn p_is_upper_start(s: str) -> bool {
 fn p_starts_expr(k: TokKind) -> bool {
     match k {
         TokKind.IntLit => return true,
+        TokKind.FloatLit => return true,
         TokKind.StrLit => return true,
         TokKind.KwTrue => return true,
         TokKind.KwFalse => return true,
@@ -187,6 +188,12 @@ fn p_type_kind_from_name(name: str) -> TypeKind {
     }
     if ast_str_eq(name, "usize") {
         return TypeKind.TyUsize
+    }
+    if ast_str_eq(name, "f64") {
+        return TypeKind.TyF64
+    }
+    if ast_str_eq(name, "f32") {
+        return TypeKind.TyF32
     }
     if ast_str_eq(name, "bool") {
         return TypeKind.TyBool
@@ -346,6 +353,25 @@ fn p_make_expr_int(inout prog: Program, val: i64, uval: u64, raw: String) -> i64
         kind: ExprKind.ExprInt,
         int_val: val,
         u64_val: uval,
+        bool_val: false,
+        str_val: raw,
+        name: "".to_string(),
+        op: "".to_string(),
+        left: -1,
+        right: -1,
+        arg_start: 0,
+        arg_len: 0,
+        field_init_start: 0,
+        field_init_len: 0,
+        cast_ty: type_ref_unit(),
+    ))
+}
+
+fn p_make_expr_float(inout prog: Program, raw: String) -> i64 {
+    return ast_add_expr(inout prog, ExprNode(
+        kind: ExprKind.ExprFloat,
+        int_val: 0,
+        u64_val: 0,
         bool_val: false,
         str_val: raw,
         name: "".to_string(),
@@ -615,6 +641,10 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.IntLit {
         let _ = p_bump(inout p)
         return p_make_expr_int(inout prog, tok.int_val, tok.u64_val, tok.text)
+    }
+    if k == TokKind.FloatLit {
+        let _ = p_bump(inout p)
+        return p_make_expr_float(inout prog, tok.text)
     }
     if k == TokKind.KwTrue {
         let _ = p_bump(inout p)
@@ -1357,24 +1387,44 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
         let _ = p_bump(inout p)
         let var_name = p_expect_ident(inout p, "loop variable")
         let _ = p_expect(inout p, TokKind.KwIn, "'in'")
-        let start_expr = p_parse_expr(inout p, inout prog, false)
-        let mut inclusive = false
-        if p_eat(inout p, TokKind.DotDotEq) {
-            inclusive = true
-        } else {
-            let _ = p_expect(inout p, TokKind.DotDot, "'..' or '..='")
+        let first_expr = p_parse_expr(inout p, inout prog, false)
+        if p_at(p, TokKind.DotDotEq) || p_at(p, TokKind.DotDot) {
+            let mut inclusive = false
+            if p_eat(inout p, TokKind.DotDotEq) {
+                inclusive = true
+            } else {
+                let _ = p_expect(inout p, TokKind.DotDot, "'..' or '..='")
+            }
+            let end_expr = p_parse_expr(inout p, inout prog, false)
+            let body = p_parse_block(inout p, inout prog)
+            return ast_add_stmt(inout prog, StmtNode(
+                kind: StmtKind.StmtForRange,
+                name: var_name,
+                field_name: "".to_string(),
+                is_mut: inclusive,
+                has_ty: false,
+                ty: type_ref_unit(),
+                expr: first_expr,
+                idx_expr: end_expr,
+                target_expr: -1,
+                then_start: body.start,
+                then_len: body.len,
+                else_start: 0,
+                else_len: 0,
+                arm_start: 0,
+                arm_len: 0,
+            ))
         }
-        let end_expr = p_parse_expr(inout p, inout prog, false)
         let body = p_parse_block(inout p, inout prog)
         return ast_add_stmt(inout prog, StmtNode(
-            kind: StmtKind.StmtForRange,
+            kind: StmtKind.StmtForEach,
             name: var_name,
             field_name: "".to_string(),
-            is_mut: inclusive,
+            is_mut: false,
             has_ty: false,
             ty: type_ref_unit(),
-            expr: start_expr,
-            idx_expr: end_expr,
+            expr: first_expr,
+            idx_expr: -1,
             target_expr: -1,
             then_start: body.start,
             then_len: body.len,

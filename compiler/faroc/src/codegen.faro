@@ -170,6 +170,8 @@ fn cg_is_copy_type(prog: Program, ty: TypeRef) -> bool {
         TypeKind.TyU32 => return true,
         TypeKind.TyU8 => return true,
         TypeKind.TyUsize => return true,
+        TypeKind.TyF64 => return true,
+        TypeKind.TyF32 => return true,
         TypeKind.TyBool => return true,
         TypeKind.TySlice => return true,
         TypeKind.TyOption => {
@@ -223,6 +225,8 @@ fn cg_c_type(prog: Program, ty: TypeRef) -> String {
         TypeKind.TyU32 => return "uint32_t".to_string(),
         TypeKind.TyU8 => return "uint8_t".to_string(),
         TypeKind.TyUsize => return "size_t".to_string(),
+        TypeKind.TyF64 => return "double".to_string(),
+        TypeKind.TyF32 => return "float".to_string(),
         TypeKind.TyBool => return "bool".to_string(),
         TypeKind.TyStr => return "FaroStr".to_string(),
         TypeKind.TyString => return "FaroStr".to_string(),
@@ -380,6 +384,8 @@ fn cg_elem_ops_name(kind: TypeKind, name: str) -> String {
         TypeKind.TyU32 => return "FARO_OPS_u32".to_string(),
         TypeKind.TyU8 => return "FARO_OPS_u8".to_string(),
         TypeKind.TyUsize => return "FARO_OPS_usize".to_string(),
+        TypeKind.TyF64 => return "FARO_OPS_f64".to_string(),
+        TypeKind.TyF32 => return "FARO_OPS_f32".to_string(),
         TypeKind.TyBool => return "FARO_OPS_bool".to_string(),
         TypeKind.TyStr => return "FARO_OPS_str".to_string(),
         TypeKind.TyString => return "FARO_OPS_String".to_string(),
@@ -611,6 +617,10 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
     if e.kind == ExprKind.ExprInt {
         return type_ref_simple(TypeKind.TyI64, "i64")
     }
+    if e.kind == ExprKind.ExprFloat {
+        return type_ref_simple(TypeKind.TyF64, "f64")
+    }
+
     if e.kind == ExprKind.ExprBool {
         return type_ref_simple(TypeKind.TyBool, "bool")
     }
@@ -690,7 +700,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
             return type_ref_simple(TypeKind.TyBool, "bool")
         }
         let lnode = prog.exprs[usize.from_i64(e.left)]
-        if lnode.kind == ExprKind.ExprInt {
+        if lnode.kind == ExprKind.ExprInt || lnode.kind == ExprKind.ExprFloat {
             return cg_infer_expr_ty(prog, cg, e.right)
         }
         return cg_infer_expr_ty(prog, cg, e.left)
@@ -881,6 +891,12 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                 }
                 if ast_str_eq(rname, "i32") {
                     return type_ref_simple(TypeKind.TyI32, "i32")
+                }
+                if ast_str_eq(rname, "f64") {
+                    return type_ref_simple(TypeKind.TyF64, "f64")
+                }
+                if ast_str_eq(rname, "f32") {
+                    return type_ref_simple(TypeKind.TyF32, "f32")
                 }
                 let eidx = cg_find_enum_idx(prog, rname)
                 if eidx >= 0 && cg_find_enum_variant_idx(prog, eidx, mname) >= 0 {
@@ -1220,6 +1236,17 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
         return ExprRes(c_expr: sb.finish(), ty: ty)
     }
 
+    if e.kind == ExprKind.ExprFloat {
+        if expected_ty.kind == TypeKind.TyF32 {
+            let mut sb = StringBuilder.new()
+            sb.push_str("((float)")
+            sb.push_str(e.str_val.as_str())
+            sb.push_str(")")
+            return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyF32, "f32"))
+        }
+        return ExprRes(c_expr: e.str_val, ty: type_ref_simple(TypeKind.TyF64, "f64"))
+    }
+
     if e.kind == ExprKind.ExprBool {
         if e.bool_val {
             return ExprRes(c_expr: "true".to_string(), ty: type_ref_simple(TypeKind.TyBool, "bool"))
@@ -1382,7 +1409,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
         let left_node = prog.exprs[usize.from_i64(e.left)]
         let mut lhs = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
         let mut rhs = ExprRes(c_expr: "".to_string(), ty: type_ref_unit())
-        if left_node.kind == ExprKind.ExprInt && op_exp.kind == TypeKind.TyUnit {
+        if (left_node.kind == ExprKind.ExprInt || left_node.kind == ExprKind.ExprFloat) && op_exp.kind == TypeKind.TyUnit {
             rhs = cg_gen_expr(prog, inout cg, e.right, type_ref_unit(), inout out, indent)
             lhs = cg_gen_expr(prog, inout cg, e.left, rhs.ty, inout out, indent)
         } else {
@@ -2459,7 +2486,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
             }
         }
-        if (ast_str_eq(rname, "i64") || ast_str_eq(rname, "u64") || ast_str_eq(rname, "u32") || ast_str_eq(rname, "usize") || ast_str_eq(rname, "u8") || ast_str_eq(rname, "i32")) && e.arg_len == 1 {
+        if (ast_str_eq(rname, "i64") || ast_str_eq(rname, "u64") || ast_str_eq(rname, "u32") || ast_str_eq(rname, "usize") || ast_str_eq(rname, "u8") || ast_str_eq(rname, "i32") || ast_str_eq(rname, "f64") || ast_str_eq(rname, "f32")) && e.arg_len == 1 {
             let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
             let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_unit(), inout out, indent)
             let mut target_ty = type_ref_simple(TypeKind.TyI64, "i64")
@@ -2473,6 +2500,10 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 target_ty = type_ref_simple(TypeKind.TyU8, "u8")
             } else if ast_str_eq(rname, "i32") {
                 target_ty = type_ref_simple(TypeKind.TyI32, "i32")
+            } else if ast_str_eq(rname, "f64") {
+                target_ty = type_ref_simple(TypeKind.TyF64, "f64")
+            } else if ast_str_eq(rname, "f32") {
+                target_ty = type_ref_simple(TypeKind.TyF32, "f32")
             }
             let c_t = cg_c_type(prog, target_ty)
             let mut sb = StringBuilder.new()
@@ -3120,7 +3151,15 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         cg_push_indent(inout out, indent)
         out.push_str("FaroStr ")
         out.push_str(tmp.as_str())
-        if rk == TypeKind.TyUsize || rk == TypeKind.TyU64 || rk == TypeKind.TyU32 || rk == TypeKind.TyU8 {
+        if rk == TypeKind.TyF64 {
+            out.push_str(" = faro_str_from_f64((double)(")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str("));\n")
+        } else if rk == TypeKind.TyF32 {
+            out.push_str(" = faro_str_from_f32((float)(")
+            out.push_str(recv.c_expr.as_str())
+            out.push_str("));\n")
+        } else if rk == TypeKind.TyUsize || rk == TypeKind.TyU64 || rk == TypeKind.TyU32 || rk == TypeKind.TyU8 {
             out.push_str(" = faro_str_from_u64((uint64_t)(")
             out.push_str(recv.c_expr.as_str())
             out.push_str("));\n")
@@ -3527,6 +3566,118 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         return false
     }
 
+    if s.kind == StmtKind.StmtForEach {
+        let outer_saved_len = cg.vars.len()
+        cg.scope_depth = cg.scope_depth + 1
+        let coll = cg_gen_expr(prog, inout cg, s.expr, type_ref_unit(), inout out, indent)
+        let coll_var = cg_alloc_var(inout cg, "", coll.ty, false)
+        let coll_c_ty = cg_c_type(prog, coll.ty)
+        cg_push_indent(inout out, indent)
+        out.push_str(coll_c_ty.as_str())
+        out.push_str(" ")
+        out.push_str(coll_var.as_str())
+        out.push_str(" = ")
+        out.push_str(coll.c_expr.as_str())
+        out.push_str(";\n")
+        cg_push_indent(inout out, indent)
+        out.push_str("(void)")
+        out.push_str(coll_var.as_str())
+        out.push_str(";\n")
+
+        let elem_ty = TypeRef(
+            kind: coll.ty.elem_kind,
+            name: coll.ty.elem_name,
+            elem_name: "".to_string(),
+            elem_kind: TypeKind.TyUnit,
+        )
+        let elem_c = cg_c_type(prog, elem_ty)
+        let idx_var = cg_next_tmp(inout cg)
+
+        let loop_saved_len = cg.vars.len()
+        cg.scope_depth = cg.scope_depth + 1
+        let loop_d = cg.scope_depth
+        cg.loop_depths.push(loop_d)
+
+        cg_push_indent(inout out, indent)
+        out.push_str("for (size_t ")
+        out.push_str(idx_var.as_str())
+        out.push_str(" = (size_t)0; ")
+        out.push_str(idx_var.as_str())
+        out.push_str(" < ")
+        if coll.ty.kind == TypeKind.TySlice {
+            out.push_str(coll_var.as_str())
+            out.push_str(".len")
+        } else {
+            out.push_str("faro_vec_len(")
+            out.push_str(coll_var.as_str())
+            out.push_str(")")
+        }
+        out.push_str("; ")
+        out.push_str(idx_var.as_str())
+        out.push_str("++) {\n")
+
+        let mut bind_name = s.name
+        if ast_str_eq(bind_name.as_str(), "_") {
+            bind_name = "".to_string()
+        }
+        let evar = cg_alloc_var(inout cg, bind_name.as_str(), elem_ty, false)
+        let mut get_sb = StringBuilder.new()
+        if coll.ty.kind == TypeKind.TySlice {
+            get_sb.push_str("(((const ")
+            get_sb.push_str(elem_c.as_str())
+            get_sb.push_str(" *)")
+            get_sb.push_str(coll_var.as_str())
+            get_sb.push_str(".ptr)[")
+            get_sb.push_str(idx_var.as_str())
+            get_sb.push_str("])")
+        } else {
+            get_sb.push_str("(*(const ")
+            get_sb.push_str(elem_c.as_str())
+            get_sb.push_str(" *)faro_vec_get(")
+            get_sb.push_str(coll_var.as_str())
+            get_sb.push_str(", ")
+            get_sb.push_str(idx_var.as_str())
+            get_sb.push_str(", \"\", 0u))")
+        }
+        let get_s = get_sb.finish()
+        let dup_e = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
+        cg_push_indent(inout out, indent + 4)
+        out.push_str(elem_c.as_str())
+        out.push_str(" ")
+        out.push_str(evar.as_str())
+        out.push_str(" = ")
+        out.push_str(dup_e.as_str())
+        out.push_str(";\n")
+        cg_push_indent(inout out, indent + 4)
+        out.push_str("(void)")
+        out.push_str(evar.as_str())
+        out.push_str(";\n")
+
+        let body_term = cg_gen_stmt_range(prog, inout cg, s.then_start, s.then_len, inout out, indent + 4)
+        if !body_term {
+            let from_b = i64.from_usize(cg.vars.len()) - 1
+            cg_emit_drops_range_mode(prog, cg.vars, from_b, i64.from_usize(loop_saved_len), cg.freestanding, inout out, indent + 4)
+        }
+        let mut new_ld: Vec<i64> = Vec.new()
+        let mut li: usize = 0
+        while li + 1 < cg.loop_depths.len() {
+            new_ld.push(cg.loop_depths[li])
+            li = li + 1
+        }
+        cg.loop_depths = new_ld
+        cg.scope_depth = cg.scope_depth - 1
+        cg_pop_vars_to(inout cg, loop_saved_len)
+
+        cg_push_indent(inout out, indent)
+        out.push_str("}\n")
+
+        let from_o = i64.from_usize(cg.vars.len()) - 1
+        cg_emit_drops_range_mode(prog, cg.vars, from_o, i64.from_usize(outer_saved_len), cg.freestanding, inout out, indent)
+        cg.scope_depth = cg.scope_depth - 1
+        cg_pop_vars_to(inout cg, outer_saved_len)
+        return false
+    }
+
     if s.kind == StmtKind.StmtReturn {
         if s.expr >= 0 {
             let cur_ret_ty = cg.ret_ty
@@ -3682,6 +3833,8 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool) {
     sb.push_str("static const FaroElemOps FARO_OPS_u32 = { sizeof(uint32_t), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("static const FaroElemOps FARO_OPS_u8 = { sizeof(uint8_t), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("static const FaroElemOps FARO_OPS_usize = { sizeof(size_t), NULL, NULL, NULL, NULL, NULL };\n")
+    sb.push_str("static const FaroElemOps FARO_OPS_f64 = { sizeof(double), NULL, NULL, NULL, NULL, NULL };\n")
+    sb.push_str("static const FaroElemOps FARO_OPS_f32 = { sizeof(float), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("static const FaroElemOps FARO_OPS_bool = { sizeof(bool), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("static const FaroElemOps FARO_OPS_Slice = { sizeof(FaroSlice), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("static const FaroElemOps FARO_OPS_str = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n")
@@ -4652,6 +4805,8 @@ fn cg_emit_c11_impl(prog: Program, check_leaks: bool, test_mode: bool, freestand
     sb.push_str("    (void)FARO_OPS_u32;\n")
     sb.push_str("    (void)FARO_OPS_u8;\n")
     sb.push_str("    (void)FARO_OPS_usize;\n")
+    sb.push_str("    (void)FARO_OPS_f64;\n")
+    sb.push_str("    (void)FARO_OPS_f32;\n")
     sb.push_str("    (void)FARO_OPS_bool;\n")
     sb.push_str("    (void)FARO_OPS_Slice;\n")
     sb.push_str("    (void)FARO_OPS_str;\n")

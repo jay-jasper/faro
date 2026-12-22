@@ -1,0 +1,348 @@
+fn proj_is_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09
+}
+
+fn proj_is_alpha(b: u8) -> bool {
+    return (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A)
+}
+
+fn proj_is_digit(b: u8) -> bool {
+    return b >= 0x30 && b <= 0x39
+}
+
+fn proj_is_bare_char(b: u8) -> bool {
+    return proj_is_alpha(b) || proj_is_digit(b) || b == 0x5F || b == 0x2D
+}
+
+fn proj_skip_ws(src: str, pos: usize, end: usize) -> usize {
+    let mut i = pos
+    while i < end && proj_is_ws(src.byte_at(i)) {
+        i = i + 1
+    }
+    return i
+}
+
+fn proj_contains_str(xs: Vec<String>, target: str) -> bool {
+    let mut i: usize = 0
+    while i < xs.len() {
+        if ast_str_eq(xs[i].as_str(), target) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn proj_normalize_path(path: str) -> String {
+    let n = path.len()
+    let is_abs = n > 0 && path.byte_at(0) == 0x2F
+    let mut segs: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < n {
+        while i < n && path.byte_at(i) == 0x2F {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let seg_start = i
+        while i < n && path.byte_at(i) != 0x2F {
+            i = i + 1
+        }
+        let seg = path.slice(seg_start, i)
+        if ast_str_eq(seg, ".") {
+            continue
+        }
+        if ast_str_eq(seg, "..") {
+            let slen = segs.len()
+            if slen > 0 && !ast_str_eq(segs[slen - 1].as_str(), "..") {
+                let _ = segs.pop()
+            } else if !is_abs {
+                segs.push("..".to_string())
+            }
+        } else {
+            segs.push(seg.to_string())
+        }
+    }
+
+    let mut sb = StringBuilder.new()
+    if is_abs {
+        sb.push_byte(0x2F)
+    } else if segs.is_empty() {
+        let _ = sb.finish()
+        return ".".to_string()
+    }
+    let mut k: usize = 0
+    while k < segs.len() {
+        if k > 0 {
+            sb.push_byte(0x2F)
+        }
+        sb.push_str(segs[k].as_str())
+        k = k + 1
+    }
+    return sb.finish()
+}
+
+fn proj_join(base_dir: str, rel: str) -> String {
+    if rel.len() > 0 && rel.byte_at(0) == 0x2F {
+        return proj_normalize_path(rel)
+    }
+    if ast_str_eq(base_dir, ".") {
+        return proj_normalize_path(rel)
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str(base_dir)
+    if !base_dir.ends_with("/") {
+        sb.push_byte(0x2F)
+    }
+    sb.push_str(rel)
+    let joined = sb.finish()
+    return proj_normalize_path(joined.as_str())
+}
+
+fn proj_scan_string(src: str, pos: usize, end: usize, inout next_pos: usize) -> Option<String> {
+    if pos >= end || src.byte_at(pos) != 0x22 {
+        next_pos = pos
+        return None
+    }
+    let mut i = pos + 1
+    let mut sb = StringBuilder.new()
+    while i < end {
+        let b = src.byte_at(i)
+        if b == 0x22 {
+            next_pos = i + 1
+            return Some(sb.finish())
+        }
+        if b == 0x5C {
+            i = i + 1
+            if i >= end {
+                let _ = sb.finish()
+                next_pos = end
+                return None
+            }
+            let esc = src.byte_at(i)
+            if esc == 0x22 {
+                sb.push_byte(0x22)
+            } else if esc == 0x5C {
+                sb.push_byte(0x5C)
+            } else if esc == 0x6E {
+                sb.push_byte(0x0A)
+            } else if esc == 0x74 {
+                sb.push_byte(0x09)
+            } else {
+                sb.push_byte(esc)
+            }
+            i = i + 1
+        } else {
+            sb.push_byte(b)
+            i = i + 1
+        }
+    }
+    let _ = sb.finish()
+    next_pos = end
+    return None
+}
+
+fn proj_parse_dep_paths(src: str) -> Vec<String> uses [Alloc] {
+    let mut deps: Vec<String> = Vec.new()
+    let n = src.len()
+    let mut pos: usize = 0
+    if n >= 3 && src.byte_at(0) == 0xEF && src.byte_at(1) == 0xBB && src.byte_at(2) == 0xBF {
+        pos = 3
+    }
+
+    let mut in_deps = false
+    while pos < n {
+        let line_start = pos
+        let mut line_end = pos
+        while line_end < n && src.byte_at(line_end) != 0x0A {
+            line_end = line_end + 1
+        }
+        let mut trimmed_end = line_end
+        if trimmed_end > line_start && src.byte_at(trimmed_end - 1) == 0x0D {
+            trimmed_end = trimmed_end - 1
+        }
+        if line_end < n {
+            pos = line_end + 1
+        } else {
+            pos = n
+        }
+
+        let cur = proj_skip_ws(src, line_start, trimmed_end)
+        if cur >= trimmed_end || src.byte_at(cur) == 0x23 {
+            continue
+        }
+
+        if src.byte_at(cur) == 0x5B {
+            let s_cur = proj_skip_ws(src, cur + 1, trimmed_end)
+            let mut s_end = s_cur
+            while s_end < trimmed_end && proj_is_bare_char(src.byte_at(s_end)) {
+                s_end = s_end + 1
+            }
+            let sec_name = src.slice(s_cur, s_end)
+            in_deps = ast_str_eq(sec_name, "dependencies")
+            continue
+        }
+
+        if !in_deps {
+            continue
+        }
+
+        let mut k_end = cur
+        while k_end < trimmed_end && proj_is_bare_char(src.byte_at(k_end)) {
+            k_end = k_end + 1
+        }
+        if k_end == cur {
+            continue
+        }
+        let eq_pos = proj_skip_ws(src, k_end, trimmed_end)
+        if eq_pos >= trimmed_end || src.byte_at(eq_pos) != 0x3D {
+            continue
+        }
+        let val_pos = proj_skip_ws(src, eq_pos + 1, trimmed_end)
+        if val_pos >= trimmed_end {
+            continue
+        }
+        let vb = src.byte_at(val_pos)
+        if vb == 0x22 {
+            let mut np: usize = val_pos
+            match proj_scan_string(src, val_pos, trimmed_end, inout np) {
+                Some(p) => {
+                    if p.len() > 0 {
+                        deps.push(p)
+                    }
+                },
+                None => {},
+            }
+        } else if vb == 0x7B {
+            let mut i = proj_skip_ws(src, val_pos + 1, trimmed_end)
+            while i < trimmed_end && src.byte_at(i) != 0x7D {
+                let mut tk_end = i
+                while tk_end < trimmed_end && proj_is_bare_char(src.byte_at(tk_end)) {
+                    tk_end = tk_end + 1
+                }
+                if tk_end == i {
+                    break
+                }
+                let tkey = src.slice(i, tk_end)
+                let teq = proj_skip_ws(src, tk_end, trimmed_end)
+                if teq >= trimmed_end || src.byte_at(teq) != 0x3D {
+                    break
+                }
+                let tval = proj_skip_ws(src, teq + 1, trimmed_end)
+                let mut np: usize = tval
+                match proj_scan_string(src, tval, trimmed_end, inout np) {
+                    Some(sval) => {
+                        if ast_str_eq(tkey, "path") && sval.len() > 0 {
+                            deps.push(sval)
+                            break
+                        }
+                        i = proj_skip_ws(src, np, trimmed_end)
+                        if i < trimmed_end && src.byte_at(i) == 0x2C {
+                            i = proj_skip_ws(src, i + 1, trimmed_end)
+                        }
+                    },
+                    None => break,
+                }
+            }
+        }
+    }
+
+    return deps
+}
+
+fn proj_collect_faro_files(dir: str, skip_main: bool, inout out: Vec<String>) uses [Alloc, Fs] {
+    if !Fs.is_dir(dir) {
+        return
+    }
+    match Fs.read_dir(dir) {
+        Ok(entries) => {
+            let mut i: usize = 0
+            while i < entries.len() {
+                let name = entries[i]
+                if name.as_str().ends_with(".faro") {
+                    if !(skip_main && ast_str_eq(name.as_str(), "main.faro")) {
+                        let full = proj_join(dir, name.as_str())
+                        if !Fs.is_dir(full.as_str()) && !proj_contains_str(out, full.as_str()) {
+                            out.push(full)
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        },
+        Err(_) => {},
+    }
+}
+
+fn proj_expand_pkg_dir(
+    dir: str,
+    is_root: bool,
+    include_tests: bool,
+    inout visiting: Vec<String>,
+    inout visited: Vec<String>,
+    inout out: Vec<String>,
+) uses [Alloc, Fs] {
+    let norm = proj_normalize_path(dir)
+    if proj_contains_str(visited, norm.as_str()) || proj_contains_str(visiting, norm.as_str()) {
+        return
+    }
+
+    let mpath = proj_join(norm.as_str(), "faro.toml")
+    if !Fs.exists(mpath.as_str()) {
+        visited.push(norm.as_str().to_string())
+        if is_root {
+            proj_collect_faro_files(norm.as_str(), false, inout out)
+        } else {
+            let src_dir = proj_join(norm.as_str(), "src")
+            if Fs.is_dir(src_dir.as_str()) {
+                proj_collect_faro_files(src_dir.as_str(), true, inout out)
+            } else {
+                proj_collect_faro_files(norm.as_str(), true, inout out)
+            }
+        }
+        return
+    }
+
+    visiting.push(norm.as_str().to_string())
+    match Fs.read_to_string(mpath.as_str()) {
+        Ok(src) => {
+            let dep_rels = proj_parse_dep_paths(src.as_str())
+            let mut di: usize = 0
+            while di < dep_rels.len() {
+                let dep_dir = proj_join(norm.as_str(), dep_rels[di].as_str())
+                proj_expand_pkg_dir(dep_dir.as_str(), false, false, inout visiting, inout visited, inout out)
+                di = di + 1
+            }
+        },
+        Err(_) => {},
+    }
+    let _ = visiting.pop()
+    visited.push(norm.as_str().to_string())
+
+    let src_dir = proj_join(norm.as_str(), "src")
+    proj_collect_faro_files(src_dir.as_str(), !is_root, inout out)
+    if is_root && include_tests {
+        let tests_dir = proj_join(norm.as_str(), "tests")
+        proj_collect_faro_files(tests_dir.as_str(), false, inout out)
+    }
+}
+
+pub fn expand_input_paths(raw_paths: Vec<String>, include_tests: bool) -> Vec<String> uses [Alloc, Fs] {
+    let mut out: Vec<String> = Vec.new()
+    let mut visiting: Vec<String> = Vec.new()
+    let mut visited: Vec<String> = Vec.new()
+
+    let mut i: usize = 0
+    while i < raw_paths.len() {
+        let p = raw_paths[i]
+        if Fs.is_dir(p.as_str()) {
+            proj_expand_pkg_dir(p.as_str(), true, include_tests, inout visiting, inout visited, inout out)
+        } else {
+            out.push(p)
+        }
+        i = i + 1
+    }
+
+    return out
+}

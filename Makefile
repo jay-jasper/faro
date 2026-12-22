@@ -6,6 +6,8 @@ COMPILER_SRCS := \
 	compiler/faroc/src/lexer.faro \
 	compiler/faroc/src/parser.faro \
 	compiler/faroc/src/codegen.faro \
+	compiler/faroc/src/checker.faro \
+	compiler/faroc/src/project.faro \
 	compiler/faroc/src/main.faro
 
 COMPILER_TEST_SRCS := \
@@ -13,23 +15,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/lexer.faro \
 	compiler/faroc/src/parser.faro \
 	compiler/faroc/src/codegen.faro \
+	compiler/faroc/src/checker.faro \
+	compiler/faroc/src/project.faro \
 	compiler/faroc/tests/frontend_test.faro
-
-STD_CORE_SRCS := \
-	std/core/src/ascii.faro \
-	std/core/src/math.faro \
-	std/core/src/search.faro
-
-STD_COLLECTIONS_SRCS := \
-	std/collections/src/deque.faro \
-	std/collections/src/ordered_map.faro \
-	std/collections/src/set.faro \
-	std/collections/src/sort.faro
-
-STD_TEXT_SRCS := \
-	std/text/src/encoding.faro \
-	std/text/src/json.faro \
-	std/text/src/str_ext.faro
 
 .PHONY: check-all bootstrap verify-fixed-point test-std test-compiler clean
 
@@ -49,13 +37,13 @@ verify-fixed-point: build/faroc
 
 test-std: build/faroc
 	@mkdir -p build
-	./build/faroc test --rt runtime -o build/test_core $(STD_CORE_SRCS) std/core/tests/core_test.faro
-	./build/faroc test --rt runtime -o build/test_collections $(STD_COLLECTIONS_SRCS) std/collections/tests/collections_test.faro
-	./build/faroc test --rt runtime -o build/test_text $(STD_TEXT_SRCS) std/text/tests/text_test.faro
-	./build/faroc test --rt runtime -o build/test_path std/path/src/path.faro std/path/tests/path_test.faro
-	./build/faroc test --rt runtime -o build/test_cli std/cli/src/cli.faro std/cli/tests/cli_test.faro
-	./build/faroc test --rt runtime -o build/test_testing std/testing/src/assert.faro std/testing/tests/testing_test.faro
-	./build/faroc emit-c --freestanding -o build/std_core_fs.c std/core/src/math.faro std/core/src/ascii.faro std/core/src/search.faro
+	./build/faroc test --rt runtime -o build/test_core std/core
+	./build/faroc test --rt runtime -o build/test_collections std/collections
+	./build/faroc test --rt runtime -o build/test_text std/text
+	./build/faroc test --rt runtime -o build/test_path std/path
+	./build/faroc test --rt runtime -o build/test_cli std/cli
+	./build/faroc test --rt runtime -o build/test_testing std/testing
+	./build/faroc emit-c --freestanding -o build/std_core_fs.c std/core
 	$(CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/std_core_fs.c -o build/std_core_fs.o
 
 test-compiler: build/faroc
