@@ -927,6 +927,14 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     if ast_str_eq(mname, "temp_dir") {
                         return type_ref_simple(TypeKind.TyString, "String")
                     }
+                    if ast_str_eq(mname, "var") {
+                        return TypeRef(
+                            kind: TypeKind.TyOption,
+                            name: "Option".to_string(),
+                            elem_name: "String".to_string(),
+                            elem_kind: TypeKind.TyString,
+                        )
+                    }
                 }
                 if ast_str_eq(rname, "Fs") {
                     if ast_str_eq(mname, "read_to_string") {
@@ -2587,6 +2595,43 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(tmp.as_str())
                 out.push_str(" = faro_env_temp_dir();\n")
                 return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyString, "String"))
+            }
+            if ast_str_eq(mname, "var") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+                let ktmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str("FaroStr ")
+                out.push_str(ktmp.as_str())
+                out.push_str(" = ")
+                out.push_str(r0.c_expr.as_str())
+                out.push_str(";\n")
+                let opt_ty = TypeRef(
+                    kind: TypeKind.TyOption,
+                    name: "Option".to_string(),
+                    elem_name: "String".to_string(),
+                    elem_kind: TypeKind.TyString,
+                )
+                let oc = cg_c_type(prog, opt_ty)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str(oc.as_str())
+                out.push_str(" ")
+                out.push_str(tmp.as_str())
+                out.push_str(" = {0};\n")
+                cg_push_indent(inout out, indent)
+                out.push_str("if (faro_env_var(")
+                out.push_str(ktmp.as_str())
+                out.push_str(", &")
+                out.push_str(tmp.as_str())
+                out.push_str(".val)) { ")
+                out.push_str(tmp.as_str())
+                out.push_str(".is_some = true; }\n")
+                cg_push_indent(inout out, indent)
+                out.push_str("faro_str_drop(")
+                out.push_str(ktmp.as_str())
+                out.push_str(");\n")
+                return ExprRes(c_expr: tmp, ty: opt_ty)
             }
         }
         if ast_str_eq(rname, "Fs") {
@@ -5141,7 +5186,7 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
                 has_get = true
             } else if ast_str_eq(ex.name.as_str(), "recv") || ast_str_eq(ex.name.as_str(), "try_recv") {
                 has_chan_recv = true
-            } else if ast_str_eq(ex.name.as_str(), "read_line") || ast_str_eq(ex.name.as_str(), "read_exact") {
+            } else if ast_str_eq(ex.name.as_str(), "read_line") || ast_str_eq(ex.name.as_str(), "read_exact") || ast_str_eq(ex.name.as_str(), "var") {
                 has_io_read = true
             }
         }
