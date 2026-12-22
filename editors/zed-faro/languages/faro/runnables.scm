@@ -1,19 +1,13 @@
-; Gutter Play button next to `fn main(...)` (with or without `uses [...]`)
+; Gutter Play button on `main` (works with or without `uses [...]` / `contract`)
 (
-  (_
-    "fn"
-    .
-    (identifier) @run)
-  (#eq? @run "main")
+  ((identifier) @run
+    (#eq? @run "main")) @_faro-run
   (#set! tag faro-run)
 )
 
-; Gutter Play button next to `fn test_*(...)` (with or without `uses [...]`)
+; Gutter Play button on `test_*` functions (works with or without `uses [...]`)
 (
-  (_
-    "fn"
-    .
-    (identifier) @run)
-  (#match? @run "^test_")
+  ((identifier) @run
+    (#match? @run "^test_")) @_faro-test
   (#set! tag faro-test)
 )
