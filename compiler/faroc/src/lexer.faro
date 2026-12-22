@@ -327,8 +327,8 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
     let mut raw: Vec<RawLexItem> = Vec.new()
     let n = src.len()
     let mut i: usize = 0
-    let mut line: i64 = 1
-    let mut col: i64 = 1
+    let mut line: i64 = 0
+    let mut col: i64 = 0
 
     while i < n {
         let b = src.byte_at(i)
@@ -346,15 +346,17 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
             raw.push(RawLexItem(is_newline: true, line: line, col: col, tok: dummy))
             i = i + 1
             line = line + 1
-            col = 1
+            col = 0
             continue
         }
 
         // Line comment //
         if b == 0x2F && i + 1 < n && src.byte_at(i + 1) == 0x2F {
             i = i + 2
+            col = col + 2
             while i < n && src.byte_at(i) != 0x0A {
                 i = i + 1
+                col = col + 1
             }
             continue
         }
@@ -370,7 +372,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                 if src.byte_at(i) == 0x0A {
                     i = i + 1
                     line = line + 1
-                    col = 1
+                    col = 0
                 } else if i + 1 < n && src.byte_at(i) == 0x2F && src.byte_at(i + 1) == 0x2A {
                     depth = depth + 1
                     i = i + 2

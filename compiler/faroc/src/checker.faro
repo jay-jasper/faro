@@ -91,13 +91,23 @@ fn chk_check_type_ref(prog: Program, ty: TypeRef) -> String uses [Alloc] {
     return "".to_string()
 }
 
-pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
+pub struct CheckDiag {
+    pub msg: String,
+    pub line: i64,
+    pub col: i64,
+}
+
+pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
     let mut seen_types: Vec<String> = Vec.new()
     let mut si: usize = 0
     while si < prog.structs.len() {
         let sdef = prog.structs[si]
         if chk_has_str(seen_types, sdef.name.as_str()) {
-            return chk_err_msg("E_DUPLICATE_DEF", "duplicate struct", sdef.name.as_str())
+            return CheckDiag(
+                msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate struct", sdef.name.as_str()),
+                line: sdef.decl_line,
+                col: sdef.decl_col,
+            )
         }
         seen_types.push(sdef.name)
 
@@ -111,12 +121,20 @@ pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
                 sb.push_str(f.name.as_str())
                 sb.push_str(" in struct ")
                 sb.push_str(sdef.name.as_str())
-                return sb.finish()
+                return CheckDiag(
+                    msg: sb.finish(),
+                    line: sdef.decl_line,
+                    col: sdef.decl_col,
+                )
             }
             seen_fields.push(f.name)
             let terr = chk_check_type_ref(prog, f.ty)
             if terr.len() > 0 {
-                return terr
+                return CheckDiag(
+                    msg: terr,
+                    line: sdef.decl_line,
+                    col: sdef.decl_col,
+                )
             }
             fi = fi + 1
         }
@@ -127,7 +145,11 @@ pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
     while ei < prog.enums.len() {
         let edef = prog.enums[ei]
         if chk_has_str(seen_types, edef.name.as_str()) {
-            return chk_err_msg("E_DUPLICATE_DEF", "duplicate enum", edef.name.as_str())
+            return CheckDiag(
+                msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate enum", edef.name.as_str()),
+                line: edef.decl_line,
+                col: edef.decl_col,
+            )
         }
         seen_types.push(edef.name)
 
@@ -141,7 +163,11 @@ pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
                 sb.push_str(vdef.name.as_str())
                 sb.push_str(" in enum ")
                 sb.push_str(edef.name.as_str())
-                return sb.finish()
+                return CheckDiag(
+                    msg: sb.finish(),
+                    line: edef.decl_line,
+                    col: edef.decl_col,
+                )
             }
             seen_vars.push(vdef.name)
 
@@ -150,7 +176,11 @@ pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
                 let pf = prog.fields[usize.from_i64(vdef.field_start + pfi)]
                 let terr = chk_check_type_ref(prog, pf.ty)
                 if terr.len() > 0 {
-                    return terr
+                    return CheckDiag(
+                        msg: terr,
+                        line: edef.decl_line,
+                        col: edef.decl_col,
+                    )
                 }
                 pfi = pfi + 1
             }
@@ -164,7 +194,11 @@ pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
     while fni < prog.fns.len() {
         let fdef = prog.fns[fni]
         if chk_has_str(seen_fns, fdef.name.as_str()) {
-            return chk_err_msg("E_DUPLICATE_DEF", "duplicate fn", fdef.name.as_str())
+            return CheckDiag(
+                msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate fn", fdef.name.as_str()),
+                line: fdef.decl_line,
+                col: fdef.decl_col,
+            )
         }
         seen_fns.push(fdef.name)
 
@@ -173,17 +207,33 @@ pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
             let p = prog.params[usize.from_i64(fdef.param_start + pi)]
             let perr = chk_check_type_ref(prog, p.ty)
             if perr.len() > 0 {
-                return perr
+                return CheckDiag(
+                    msg: perr,
+                    line: fdef.decl_line,
+                    col: fdef.decl_col,
+                )
             }
             pi = pi + 1
         }
 
         let rerr = chk_check_type_ref(prog, fdef.ret_ty)
         if rerr.len() > 0 {
-            return rerr
+            return CheckDiag(
+                msg: rerr,
+                line: fdef.decl_line,
+                col: fdef.decl_col,
+            )
         }
         fni = fni + 1
     }
 
-    return "".to_string()
+    return CheckDiag(
+        msg: "".to_string(),
+        line: 0,
+        col: 0,
+    )
+}
+
+pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
+    return check_program_diag(prog).msg
 }

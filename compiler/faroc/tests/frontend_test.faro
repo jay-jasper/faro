@@ -805,3 +805,55 @@ fn test_env_var_and_lsp_helpers() {
     let fmt = cli_format_faro_source(unfmt)
     assert(ast_str_eq(fmt.as_str(), "fn foo() {\n    let x = 1\n}\n"))
 }
+
+@test
+fn test_lsp_positions_completion_and_inlay_hints() {
+    let toks = lex_tokens("fn a() {}\nfn b() {}\n")
+    assert(toks[0].line == 0)
+    assert(toks[0].col == 0)
+    assert(toks[1].line == 0)
+    assert(toks[1].col == 3)
+
+    let dup_src = "fn dup() {}\nfn dup() {}\n"
+    let mut dup_prog = program_new()
+    parse_into_program(dup_src, inout dup_prog)
+    assert(dup_prog.error_msg.len() == 0)
+    assert(dup_prog.fns[1].decl_line == 1)
+    assert(dup_prog.fns[1].decl_col == 3)
+    let diag = check_program_diag(dup_prog)
+    assert(diag.msg.as_str().contains("E_DUPLICATE_DEF"))
+    assert(diag.line == 1)
+    assert(diag.col == 3)
+
+    let err_src = "fn a() {}\nfn (\n"
+    let mut err_prog = program_new()
+    parse_into_program(err_src, inout err_prog)
+    assert(err_prog.error_msg.len() > 0)
+    assert(err_prog.error_line == 1)
+
+    let src = "struct Pt { x: i64, y: i64 }\nfn pure_fn() -> i64 { return 1 }\nfn io_fn(p: Pt) uses [Alloc, Io]\ncontract {\n    require true\n} {\n    Fs.\n    p.\n    let z = 1\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(ast_str_eq(prog.fns[0].uses_caps.as_str(), ""))
+    assert(ast_str_eq(prog.fns[1].uses_caps.as_str(), "Alloc, Io"))
+    assert(lsp_find_hover_sig(prog, "io_fn").as_str().contains("uses [Alloc, Io]"))
+
+    let comp_fs = lsp_completion_json(prog, src, 6, 7)
+    assert(comp_fs.as_str().contains("\"read_to_string\""))
+    assert(comp_fs.as_str().contains("\"create_dir_all\""))
+
+    let comp_pt = lsp_completion_json(prog, src, 7, 6)
+    assert(comp_pt.as_str().contains("\"x\""))
+    assert(comp_pt.as_str().contains("\"y\""))
+    assert(comp_pt.as_str().contains("\"to_string\""))
+
+    let comp_id = lsp_completion_json(prog, src, 8, 4)
+    assert(comp_id.as_str().contains("\"pure_fn\""))
+    assert(comp_id.as_str().contains("\"Pt\""))
+    assert(comp_id.as_str().contains("\"contract\""))
+
+    let hints = lsp_inlay_hints_json(src)
+    assert(hints.as_str().contains(" // pure"))
+    assert(hints.as_str().contains(" // uses [Alloc, Io]"))
+    assert(hints.as_str().contains("contract"))
+}

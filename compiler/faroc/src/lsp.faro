@@ -715,6 +715,11 @@ pub fn lsp_find_hover_sig(prog: Program, word: str) -> String uses [Alloc] {
                 let rty = lsp_format_type_ref(f.ret_ty)
                 sb.push_str(rty.as_str())
             }
+            if f.uses_caps.len() > 0 {
+                sb.push_str(" uses [")
+                sb.push_str(f.uses_caps.as_str())
+                sb.push_str("]")
+            }
             return sb.finish()
         }
         fi = fi + 1
@@ -885,10 +890,23 @@ fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Fs, Io] {
     let prog = lsp_parse_package(uri, text)
 
     let mut diag_msg = "".to_string()
+    let mut diag_line: i64 = 0
+    let mut diag_col: i64 = 0
     if prog.error_msg.len() > 0 {
         diag_msg = prog.error_msg
+        diag_line = prog.error_line
+        diag_col = prog.error_col
     } else {
-        diag_msg = check_program_semantics(prog)
+        let diag = check_program_diag(prog)
+        diag_msg = diag.msg
+        diag_line = diag.line
+        diag_col = diag.col
+    }
+    if diag_line < 0 {
+        diag_line = 0
+    }
+    if diag_col < 0 {
+        diag_col = 0
     }
 
     let mut sb = StringBuilder.new()
@@ -896,7 +914,16 @@ fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Fs, Io] {
     lsp_push_json_str(inout sb, uri)
     sb.push_str(",\"diagnostics\":[")
     if diag_msg.len() > 0 {
-        sb.push_str("{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"source\":\"faroc\",\"message\":")
+        let end_col = diag_col + 1
+        sb.push_str("{\"range\":{\"start\":{\"line\":")
+        sb.push_str(diag_line.to_string().as_str())
+        sb.push_str(",\"character\":")
+        sb.push_str(diag_col.to_string().as_str())
+        sb.push_str("},\"end\":{\"line\":")
+        sb.push_str(diag_line.to_string().as_str())
+        sb.push_str(",\"character\":")
+        sb.push_str(end_col.to_string().as_str())
+        sb.push_str("}},\"severity\":1,\"source\":\"faroc\",\"message\":")
         lsp_push_json_str(inout sb, diag_msg.as_str())
         sb.push_str("}")
     }
@@ -982,6 +1009,31 @@ fn lsp_handle_hover(id_str: str, body: str, docs: Map<String, String>) uses [All
     md_sb.push_str("```faro\n")
     md_sb.push_str(sig.as_str())
     md_sb.push_str("\n```")
+    let mut fi: usize = 0
+    while fi < prog.fns.len() {
+        let f = prog.fns[fi]
+        if ast_str_eq(f.name.as_str(), word.as_str()) {
+            md_sb.push_str("\n\nEffects: ")
+            if f.uses_caps.len() > 0 {
+                md_sb.push_str("uses [")
+                md_sb.push_str(f.uses_caps.as_str())
+                md_sb.push_str("]")
+            } else {
+                md_sb.push_str("pure")
+            }
+            md_sb.push_str(" | Contract: ")
+            if f.req_len > 0 || f.ens_len > 0 {
+                md_sb.push_str(f.req_len.to_string().as_str())
+                md_sb.push_str(" require, ")
+                md_sb.push_str(f.ens_len.to_string().as_str())
+                md_sb.push_str(" ensure")
+            } else {
+                md_sb.push_str("none")
+            }
+            break
+        }
+        fi = fi + 1
+    }
     let md = md_sb.finish()
 
     let mut sb = StringBuilder.new()
@@ -1088,6 +1140,400 @@ fn lsp_handle_definition(id_str: str, body: str, docs: Map<String, String>) uses
     lsp_send(resp.as_str())
 }
 
+fn lsp_line_bounds(text: str, target_line: i64, inout out_start: usize, inout out_end: usize) -> bool {
+    if target_line < 0 {
+        return false
+    }
+    let n = text.len()
+    let mut pos: usize = 0
+    let mut cur_line: i64 = 0
+    while cur_line < target_line && pos < n {
+        if text.byte_at(pos) == 0x0A {
+            cur_line = cur_line + 1
+        }
+        pos = pos + 1
+    }
+    if cur_line != target_line {
+        return false
+    }
+    out_start = pos
+    let mut line_end = pos
+    while line_end < n && text.byte_at(line_end) != 0x0A {
+        line_end = line_end + 1
+    }
+    if line_end > out_start && text.byte_at(line_end - 1) == 0x0D {
+        line_end = line_end - 1
+    }
+    out_end = line_end
+    return true
+}
+
+fn lsp_line_len(text: str, target_line: i64) -> i64 {
+    let mut s: usize = 0
+    let mut e: usize = 0
+    if !lsp_line_bounds(text, target_line, inout s, inout e) {
+        return 0
+    }
+    return i64.from_usize(e - s)
+}
+
+fn lsp_comp_has_label(seen: Vec<String>, label: str) -> bool {
+    let mut i: usize = 0
+    while i < seen.len() {
+        if ast_str_eq(seen[i].as_str(), label) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn lsp_push_comp_item(inout sb: StringBuilder, inout seen: Vec<String>, inout count: i64, label: str, kind: i64) uses [Alloc] {
+    if label.len() == 0 || lsp_comp_has_label(seen, label) {
+        return
+    }
+    seen.push(label.to_string())
+    if count > 0 {
+        sb.push_str(",")
+    }
+    sb.push_str("{\"label\":")
+    lsp_push_json_str(inout sb, label)
+    sb.push_str(",\"kind\":")
+    sb.push_str(kind.to_string().as_str())
+    sb.push_str("}")
+    count = count + 1
+}
+
+fn lsp_push_comp_list(inout sb: StringBuilder, inout seen: Vec<String>, inout count: i64, items: Vec<String>, kind: i64) uses [Alloc] {
+    let mut i: usize = 0
+    while i < items.len() {
+        lsp_push_comp_item(inout sb, inout seen, inout count, items[i].as_str(), kind)
+        i = i + 1
+    }
+}
+
+fn lsp_resolve_var_struct(prog: Program, ident: str) -> String uses [Alloc] {
+    let mut si: usize = 0
+    while si < prog.structs.len() {
+        if ast_str_eq(prog.structs[si].name.as_str(), ident) {
+            return prog.structs[si].name
+        }
+        si = si + 1
+    }
+
+    let mut sti = prog.stmts.len()
+    while sti > 0 {
+        sti = sti - 1
+        let st = prog.stmts[sti]
+        if st.kind == StmtKind.StmtLet && ast_str_eq(st.name.as_str(), ident) {
+            if st.has_ty && st.ty.kind == TypeKind.TyNamed {
+                return st.ty.name
+            }
+            if st.expr >= 0 {
+                let e = prog.exprs[usize.from_i64(st.expr)]
+                if e.kind == ExprKind.ExprStructLit {
+                    return e.name
+                }
+                if e.kind == ExprKind.ExprCall {
+                    let mut fi: usize = 0
+                    while fi < prog.fns.len() {
+                        if ast_str_eq(prog.fns[fi].name.as_str(), e.name.as_str()) {
+                            if prog.fns[fi].ret_ty.kind == TypeKind.TyNamed {
+                                return prog.fns[fi].ret_ty.name
+                            }
+                            break
+                        }
+                        fi = fi + 1
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pi = prog.params.len()
+    while pi > 0 {
+        pi = pi - 1
+        let p = prog.params[pi]
+        if ast_str_eq(p.name.as_str(), ident) && p.ty.kind == TypeKind.TyNamed {
+            return p.ty.name
+        }
+    }
+
+    return "".to_string()
+}
+
+pub fn lsp_completion_json(prog: Program, text: str, line: i64, character: i64) -> String uses [Alloc] {
+    let mut line_start: usize = 0
+    let mut line_end: usize = 0
+    let mut is_dot = false
+    let mut dot_prefix = "".to_string()
+    if line >= 0 && character >= 0 && lsp_line_bounds(text, line, inout line_start, inout line_end) {
+        let mut cur = line_start + usize.from_i64(character)
+        if cur > line_end {
+            cur = line_end
+        }
+        let mut ident_start = cur
+        while ident_start > line_start && lsp_is_ident_char(text.byte_at(ident_start - 1)) {
+            ident_start = ident_start - 1
+        }
+        if ident_start > line_start && text.byte_at(ident_start - 1) == 0x2E {
+            let dot_pos = ident_start - 1
+            let mut p_start = dot_pos
+            while p_start > line_start && lsp_is_ident_char(text.byte_at(p_start - 1)) {
+                p_start = p_start - 1
+            }
+            if p_start < dot_pos {
+                let fb = text.byte_at(p_start)
+                if !(fb >= 0x30 && fb <= 0x39) {
+                    is_dot = true
+                    dot_prefix = text.slice(p_start, dot_pos).to_string()
+                }
+            }
+        }
+    }
+
+    let mut sb = StringBuilder.new()
+    sb.push_str("[")
+    let mut seen: Vec<String> = Vec.new()
+    let mut count: i64 = 0
+
+    if is_dot {
+        let px = dot_prefix.as_str()
+        if ast_str_eq(px, "Fs") {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "read_to_string".to_string(),
+                "write".to_string(),
+                "exists".to_string(),
+                "is_dir".to_string(),
+                "read_dir".to_string(),
+                "create_dir_all".to_string(),
+                "remove_file".to_string(),
+                "remove_dir".to_string(),
+            ], 3)
+        } else if ast_str_eq(px, "Env") {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "args".to_string(),
+                "var".to_string(),
+                "temp_dir".to_string(),
+            ], 3)
+        } else if ast_str_eq(px, "Io") {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "print".to_string(),
+                "eprint".to_string(),
+                "exit".to_string(),
+                "read_line".to_string(),
+                "read_exact".to_string(),
+            ], 3)
+        } else if ast_str_eq(px, "Process") {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "exec".to_string(),
+            ], 3)
+        } else if ast_str_eq(px, "Clock") {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "now_unix_ms".to_string(),
+                "monotonic_ns".to_string(),
+                "sleep_ms".to_string(),
+            ], 3)
+        } else if ast_str_eq(px, "Rand") {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "bytes".to_string(),
+                "u64".to_string(),
+            ], 3)
+        } else if ast_str_eq(px, "Net") {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "tcp_listen".to_string(),
+                "tcp_local_port".to_string(),
+                "tcp_accept".to_string(),
+                "tcp_connect".to_string(),
+                "tcp_read".to_string(),
+                "tcp_write".to_string(),
+                "tcp_close".to_string(),
+            ], 3)
+        } else if ast_str_eq(px, "Vec") || ast_str_eq(px, "Map") || ast_str_eq(px, "StringBuilder") || ast_str_eq(px, "AtomicI64") || ast_str_eq(px, "MutexI64") || ast_str_eq(px, "ChanI64") {
+            lsp_push_comp_item(inout sb, inout seen, inout count, "new", 3)
+        } else {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "len".to_string(),
+                "is_empty".to_string(),
+                "push".to_string(),
+                "pop".to_string(),
+                "as_str".to_string(),
+                "to_string".to_string(),
+                "slice".to_string(),
+                "byte_at".to_string(),
+                "push_str".to_string(),
+                "push_byte".to_string(),
+                "finish".to_string(),
+                "insert".to_string(),
+                "get".to_string(),
+                "contains".to_string(),
+                "remove".to_string(),
+                "load".to_string(),
+                "store".to_string(),
+                "fetch_add".to_string(),
+                "cas".to_string(),
+                "send".to_string(),
+                "recv".to_string(),
+                "close".to_string(),
+            ], 2)
+
+            let sname = lsp_resolve_var_struct(prog, px)
+            if sname.len() > 0 {
+                let mut si: usize = 0
+                while si < prog.structs.len() {
+                    let s = prog.structs[si]
+                    if ast_str_eq(s.name.as_str(), sname.as_str()) {
+                        let mut fdi: i64 = 0
+                        while fdi < s.field_len {
+                            let fd = prog.fields[usize.from_i64(s.field_start + fdi)]
+                            lsp_push_comp_item(inout sb, inout seen, inout count, fd.name.as_str(), 5)
+                            fdi = fdi + 1
+                        }
+                    }
+                    si = si + 1
+                }
+            }
+
+            let mut ei: usize = 0
+            while ei < prog.enums.len() {
+                let e = prog.enums[ei]
+                if ast_str_eq(e.name.as_str(), px) {
+                    let mut vi: i64 = 0
+                    while vi < e.var_len {
+                        let ev = prog.enum_variants[usize.from_i64(e.var_start + vi)]
+                        lsp_push_comp_item(inout sb, inout seen, inout count, ev.name.as_str(), 20)
+                        vi = vi + 1
+                    }
+                }
+                ei = ei + 1
+            }
+        }
+    } else {
+        let mut fi: usize = 0
+        while fi < prog.fns.len() {
+            lsp_push_comp_item(inout sb, inout seen, inout count, prog.fns[fi].name.as_str(), 3)
+            fi = fi + 1
+        }
+        let mut si: usize = 0
+        while si < prog.structs.len() {
+            lsp_push_comp_item(inout sb, inout seen, inout count, prog.structs[si].name.as_str(), 7)
+            si = si + 1
+        }
+        let mut ei: usize = 0
+        while ei < prog.enums.len() {
+            lsp_push_comp_item(inout sb, inout seen, inout count, prog.enums[ei].name.as_str(), 13)
+            ei = ei + 1
+        }
+        lsp_push_comp_list(inout sb, inout seen, inout count, [
+            "fn".to_string(),
+            "pub".to_string(),
+            "struct".to_string(),
+            "enum".to_string(),
+            "impl".to_string(),
+            "let".to_string(),
+            "mut".to_string(),
+            "if".to_string(),
+            "else".to_string(),
+            "while".to_string(),
+            "for".to_string(),
+            "match".to_string(),
+            "return".to_string(),
+            "defer".to_string(),
+            "uses".to_string(),
+            "contract".to_string(),
+            "require".to_string(),
+            "ensure".to_string(),
+        ], 14)
+    }
+
+    sb.push_str("]")
+    return sb.finish()
+}
+
+fn lsp_handle_completion(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
+    let uri = lsp_extract_str(body, "uri")
+    let line = lsp_extract_int(body, "line")
+    let character = lsp_extract_int(body, "character")
+    let mut result_json = "[]".to_string()
+    if uri.len() > 0 && line >= 0 && character >= 0 {
+        match docs.get(uri.as_str()) {
+            Some(text) => {
+                let prog = lsp_parse_package(uri.as_str(), text.as_str())
+                result_json = lsp_completion_json(prog, text.as_str(), line, character)
+            },
+            None => {},
+        }
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_str(id_str)
+    sb.push_str(",\"result\":")
+    sb.push_str(result_json.as_str())
+    sb.push_str("}")
+    let resp = sb.finish()
+    lsp_send(resp.as_str())
+}
+
+pub fn lsp_inlay_hints_json(text: str) -> String uses [Alloc] {
+    let mut prog = program_new()
+    parse_into_program(text, inout prog)
+    let mut sb = StringBuilder.new()
+    sb.push_str("[")
+    let mut fi: usize = 0
+    let mut count: i64 = 0
+    while fi < prog.fns.len() {
+        let f = prog.fns[fi]
+        let mut label_sb = StringBuilder.new()
+        if f.uses_caps.len() == 0 {
+            label_sb.push_str(" // pure")
+        } else {
+            label_sb.push_str(" // uses [")
+            label_sb.push_str(f.uses_caps.as_str())
+            label_sb.push_str("]")
+        }
+        if f.req_len > 0 || f.ens_len > 0 {
+            label_sb.push_str(" · contract")
+        }
+        let label = label_sb.finish()
+        let char_end = lsp_line_len(text, f.decl_line)
+        if count > 0 {
+            sb.push_str(",")
+        }
+        sb.push_str("{\"position\":{\"line\":")
+        sb.push_str(f.decl_line.to_string().as_str())
+        sb.push_str(",\"character\":")
+        sb.push_str(char_end.to_string().as_str())
+        sb.push_str("},\"label\":")
+        lsp_push_json_str(inout sb, label.as_str())
+        sb.push_str(",\"kind\":1,\"paddingLeft\":true}")
+        count = count + 1
+        fi = fi + 1
+    }
+    sb.push_str("]")
+    return sb.finish()
+}
+
+fn lsp_handle_inlay_hint(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Io] {
+    let uri = lsp_extract_str(body, "uri")
+    let mut result_json = "[]".to_string()
+    if uri.len() > 0 {
+        match docs.get(uri.as_str()) {
+            Some(text) => {
+                result_json = lsp_inlay_hints_json(text.as_str())
+            },
+            None => {},
+        }
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_str(id_str)
+    sb.push_str(",\"result\":")
+    sb.push_str(result_json.as_str())
+    sb.push_str("}")
+    let resp = sb.finish()
+    lsp_send(resp.as_str())
+}
+
 pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
     let mut docs: Map<String, String> = Map.new()
     let mut running = true
@@ -1143,7 +1589,7 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
             let mut sb = StringBuilder.new()
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             sb.push_str(rid.as_str())
-            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.3.0\"}}}")
+            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.3.0\"}}}")
             let resp = sb.finish()
             lsp_send(resp.as_str())
         } else if ast_str_eq(method.as_str(), "initialized") {
@@ -1171,6 +1617,14 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
         } else if ast_str_eq(method.as_str(), "textDocument/definition") {
             if id_str.len() > 0 {
                 lsp_handle_definition(id_str.as_str(), body.as_str(), docs)
+            }
+        } else if ast_str_eq(method.as_str(), "textDocument/completion") {
+            if id_str.len() > 0 {
+                lsp_handle_completion(id_str.as_str(), body.as_str(), docs)
+            }
+        } else if ast_str_eq(method.as_str(), "textDocument/inlayHint") {
+            if id_str.len() > 0 {
+                lsp_handle_inlay_hint(id_str.as_str(), body.as_str(), docs)
             }
         } else if ast_str_eq(method.as_str(), "shutdown") {
             let mut rid = "null".to_string()

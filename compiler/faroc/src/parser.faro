@@ -3,6 +3,8 @@ struct Parser {
     pos: usize,
     has_error: bool,
     error_msg: String,
+    error_line: i64,
+    error_col: i64,
 }
 
 struct IdRange {
@@ -25,8 +27,8 @@ fn p_eof_token(p: Parser) -> Token {
         text: "".to_string(),
         int_val: 0,
         u64_val: 0,
-        line: 1,
-        col: 1,
+        line: 0,
+        col: 0,
         is_virtual_semi: false,
     )
 }
@@ -75,11 +77,13 @@ fn p_fail(inout p: Parser, tok: Token, msg: str) {
         return
     }
     p.has_error = true
+    p.error_line = tok.line
+    p.error_col = tok.col
     let mut sb = StringBuilder.new()
     sb.push_str("line ")
-    sb.push_str(tok.line.to_string().as_str())
+    sb.push_str((tok.line + 1).to_string().as_str())
     sb.push_str(":")
-    sb.push_str(tok.col.to_string().as_str())
+    sb.push_str((tok.col + 1).to_string().as_str())
     sb.push_str(": ")
     sb.push_str(msg)
     p.error_msg = sb.finish()
@@ -1517,7 +1521,8 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
 
 fn p_parse_struct_def(inout p: Parser, inout prog: Program) {
     let _ = p_expect(inout p, TokKind.KwStruct, "'struct'")
-    let sname = p_expect_ident(inout p, "struct name")
+    let name_tok = p_expect(inout p, TokKind.Ident, "struct name")
+    let sname = name_tok.text
     if p_at(p, TokKind.Lt) {
         p_skip_balanced(inout p, TokKind.Lt, TokKind.Gt)
     }
@@ -1535,12 +1540,19 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program) {
         p_skip_seps(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
-    ast_push_struct(inout prog, StructDef(name: sname, field_start: fstart, field_len: fcount))
+    ast_push_struct(inout prog, StructDef(
+        name: sname,
+        field_start: fstart,
+        field_len: fcount,
+        decl_line: name_tok.line,
+        decl_col: name_tok.col,
+    ))
 }
 
 fn p_parse_enum_def(inout p: Parser, inout prog: Program) {
     let _ = p_expect(inout p, TokKind.KwEnum, "'enum'")
-    let ename = p_expect_ident(inout p, "enum name")
+    let name_tok = p_expect(inout p, TokKind.Ident, "enum name")
+    let ename = name_tok.text
     if p_at(p, TokKind.Lt) {
         p_skip_balanced(inout p, TokKind.Lt, TokKind.Gt)
     }
@@ -1584,13 +1596,15 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program) {
         var_start: vstart,
         var_len: vcount,
         has_payload: has_payload,
+        decl_line: name_tok.line,
+        decl_col: name_tok.col,
     ))
 }
 
 fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, is_pub: bool, is_test: bool, export_name: str) {
     let _ = p_expect(inout p, TokKind.KwFn, "'fn'")
-    let raw_fname = p_expect_ident(inout p, "function name")
-    let mut fname = raw_fname
+    let raw_fname_tok = p_expect(inout p, TokKind.Ident, "function name")
+    let mut fname = raw_fname_tok.text
     if impl_type.len() > 0 {
         let mut name_sb = StringBuilder.new()
         name_sb.push_str(impl_type)
@@ -1623,11 +1637,29 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, is
     }
     let _ = p_expect(inout p, TokKind.RParen, "')'")
     let ret_ty = p_parse_ret_type(inout p)
+    let mut uses_caps = "".to_string()
     if p_eat(inout p, TokKind.KwUses) {
-        if p_at(p, TokKind.LBracket) {
-            p_skip_balanced(inout p, TokKind.LBracket, TokKind.RBracket)
+        if p_eat(inout p, TokKind.LBracket) {
+            let mut caps_sb = StringBuilder.new()
+            let mut cap_count: i64 = 0
+            while !p.has_error && !p_at(p, TokKind.RBracket) && !p_at(p, TokKind.Eof) {
+                let cap_tok = p_expect(inout p, TokKind.Ident, "capability name")
+                if !p.has_error {
+                    if cap_count > 0 {
+                        caps_sb.push_str(", ")
+                    }
+                    caps_sb.push_str(cap_tok.text.as_str())
+                    cap_count = cap_count + 1
+                }
+                if !p_eat(inout p, TokKind.Comma) {
+                    break
+                }
+            }
+            let _ = p_expect(inout p, TokKind.RBracket, "']'")
+            uses_caps = caps_sb.finish()
         } else {
-            let _ = p_expect_ident(inout p, "capability name")
+            let cap_tok = p_expect(inout p, TokKind.Ident, "capability name")
+            uses_caps = cap_tok.text
         }
     }
 
@@ -1661,12 +1693,15 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, is
         param_start: pstart,
         param_len: pcount,
         ret_ty: ret_ty,
+        uses_caps: uses_caps,
         req_start: req_range.start,
         req_len: req_range.len,
         ens_start: ens_range.start,
         ens_len: ens_range.len,
         body_stmt_start: body.start,
         body_stmt_len: body.len,
+        decl_line: raw_fname_tok.line,
+        decl_col: raw_fname_tok.col,
     ))
 }
 
@@ -1785,13 +1820,13 @@ pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
             let tok = tokens[i]
             let mut sb = StringBuilder.new()
             sb.push_str("line ")
-            sb.push_str(tok.line.to_string().as_str())
+            sb.push_str((tok.line + 1).to_string().as_str())
             sb.push_str(":")
-            sb.push_str(tok.col.to_string().as_str())
+            sb.push_str((tok.col + 1).to_string().as_str())
             sb.push_str(": lex error: ")
             sb.push_str(tok.text.as_str())
             let err_str = sb.finish()
-            ast_set_error(inout prog, err_str.as_str())
+            ast_set_error_at(inout prog, err_str.as_str(), tok.line, tok.col)
             return
         }
         i = i + 1
@@ -1802,6 +1837,8 @@ pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
         pos: 0,
         has_error: false,
         error_msg: "".to_string(),
+        error_line: 0,
+        error_col: 0,
     )
     p_skip_semis(inout p)
     while !p.has_error && !p_at(p, TokKind.Eof) {
@@ -1809,6 +1846,6 @@ pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
         p_skip_semis(inout p)
     }
     if p.has_error {
-        ast_set_error(inout prog, p.error_msg.as_str())
+        ast_set_error_at(inout prog, p.error_msg.as_str(), p.error_line, p.error_col)
     }
 }

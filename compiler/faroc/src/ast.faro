@@ -39,6 +39,8 @@ pub struct StructDef {
     pub name: String,
     pub field_start: i64,
     pub field_len: i64,
+    pub decl_line: i64,
+    pub decl_col: i64,
 }
 
 pub struct EnumVariantDef {
@@ -52,6 +54,8 @@ pub struct EnumDef {
     pub var_start: i64,
     pub var_len: i64,
     pub has_payload: bool,
+    pub decl_line: i64,
+    pub decl_col: i64,
 }
 
 pub struct ParamDef {
@@ -68,12 +72,15 @@ pub struct FnDef {
     pub param_start: i64,
     pub param_len: i64,
     pub ret_ty: TypeRef,
+    pub uses_caps: String,
     pub req_start: i64,
     pub req_len: i64,
     pub ens_start: i64,
     pub ens_len: i64,
     pub body_stmt_start: i64,
     pub body_stmt_len: i64,
+    pub decl_line: i64,
+    pub decl_col: i64,
 }
 
 pub enum StmtKind {
@@ -185,6 +192,8 @@ pub struct Program {
     pub expr_ids: Vec<i64>,
     pub field_inits: Vec<FieldInit>,
     pub error_msg: String,
+    pub error_line: i64,
+    pub error_col: i64,
 }
 
 pub fn type_ref_unit() -> TypeRef uses [Alloc] {
@@ -221,6 +230,8 @@ pub fn program_new() -> Program uses [Alloc] {
         expr_ids: Vec.new(),
         field_inits: Vec.new(),
         error_msg: "".to_string(),
+        error_line: 0,
+        error_col: 0,
     )
 }
 
@@ -282,6 +293,12 @@ pub fn ast_push_match_bind(inout prog: Program, name: String) uses [Alloc] {
 
 pub fn ast_set_error(inout prog: Program, msg: str) uses [Alloc] {
     prog.error_msg = msg.to_string()
+}
+
+pub fn ast_set_error_at(inout prog: Program, msg: str, line: i64, col: i64) uses [Alloc] {
+    prog.error_msg = msg.to_string()
+    prog.error_line = line
+    prog.error_col = col
 }
 
 pub fn ast_str_eq(a: str, b: str) -> bool {
