@@ -1,0 +1,35 @@
+{
+  "name": "tree-sitter-faro",
+  "version": "0.5.0",
+  "description": "Tree-sitter grammar for the Faro programming language",
+  "main": "bindings/node",
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "faro"
+  ],
+  "license": "MIT",
+  "repository": "https://github.com/jay-jasper/faro",
+  "files": [
+    "grammar.js",
+    "queries/",
+    "src/"
+  ],
+  "devDependencies": {
+    "tree-sitter-cli": "^0.22.6"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.faro",
+      "file-types": [
+        "faro"
+      ],
+      "highlights": "queries/highlights.scm",
+      "indents": "queries/indents.scm",
+      "folds": "queries/folds.scm",
+      "brackets": "queries/brackets.scm",
+      "outline": "queries/outline.scm"
+    }
+  ]
+}

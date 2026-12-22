@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to the Faro programming language and `faroc` toolchain are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.5.0] - 2026-12-22
+
+### Added
+- **Source-mapped C11 debug emission (`--debug`)**: `faroc emit-c --debug`, `faroc build --debug`, and `faroc run --debug` emit `#line` directives mapping generated C11 back to `.faro` source files for DWARF/LLDB/GDB debugging.
+- **Tier 3 SMT contract verification (`faroc verify`)**: Translates pure `i64`/`bool` functions with `contract { require ...; ensure ...; }` clauses into SMT-LIB (`QF_LIA`) and invokes `z3` to report `PROVED (Z3)`, `FAILED (counterexample)`, or `SKIPPED (non-linear/loop)`.
+- **Automatic documentation generator (`faroc doc`)**: Extracts `pub struct`, `pub enum`, and `pub fn` signatures and capability effects (`pure` vs `uses [...]`) into Markdown API reference files (`faroc doc [-o <out.md>] [--title <T>] <file_or_dir ...>`).
+- **4 new enterprise `std/` packages** (18 packages total, 65 `@test`s, 0 memory leaks):
+  - `std/regex` (`RegexMatch`, `regex_is_match`, `regex_find`, `regex_find_all`)
+  - `std/toml` (`TomlKind`, `TomlEntry`, `TomlDoc`, `toml_parse`, `toml_get_str`, `toml_get_int`, `toml_get_bool`, `toml_stringify`)
+  - `std/uuid` (`uuid_v4`, `uuid_v4_from_bytes`, `uuid_is_valid`, `uuid_is_v4`)
+  - `std/jwt` (`JwtVerifyResult`, `base64url_encode_bytes`, `base64url_encode_str`, `base64url_decode_str`, `jwt_sign_hs256`, `jwt_verify_hs256`)
+- **Documentation & release automation**:
+  - [Faro Language & Toolchain Guide](docs/guide.md)
+  - Auto-generated [Standard Library API Reference](docs/std-api.md)
+  - Multi-platform release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) for `linux-x64` and `macos-arm64` with `SHA256SUMS.txt`.
+
+### Changed
+- `faroc` version bumped to `0.5.0` with updated frozen 3-stage fixed-point seed (`bootstrap/faroc.c`).
+- Updated [std/README.md](std/README.md) and [README.md](README.md) for all 18 `std/` packages and new CLI subcommands.
+
+## [0.4.0] - 2026-12-22
+
+### Added
+- **Generics & closures**: Compile-time monomorphization of generic structs and functions (`Box<T>`, `fn identity<T>(x: T) -> T`), plus closure expressions (`|x: i64| x + 1`) and `fn(...) -> ...` values.
+- **Structured OS-thread parallelism**: `Task.scope_begin()`, `Task.spawn_parallel(scope, fn, arg)`, and `Task.scope_end(scope)` backed by deterministic POSIX pthreads and multi-threaded RC handoff (`faro_rc_mark_mt`).
+- **`faroc run` & automatic runtime discovery**: One-step compile-and-run command with automatic `runtime/` discovery relative to the executable or `PREFIX/share/faro/runtime`.
+- **Enhanced `faroc lsp` & Zed editor support**: Exact line/column diagnostics, dot/symbol completion, capability/contract inlay hints, hover, go-to-definition, and canonical formatting; added `editors/zed-faro` with Tree-sitter queries, gutter runnables, and tasks.
+- **Commercial showcase examples**: Multi-threaded JSON REST API microservice (`examples/api_server`) and RFC 4180 CSV CLI (`examples/csv_cli`).
+
+## [0.3.0] - 2026-12-22
+
+### Added
+- **Error propagation & deterministic cleanup**: `?` operator for `Result<T, E>` / `Option<T>`, `Ok`/`Err` codegen, `defer` LIFO scope cleanup, built-in `Map<K, V>`, `f32`/`f64`, `for ... in` loops, and `faro.toml` package/dependency resolution.
+- **CLI & toolchain**: `faroc init [--lib]`, `faroc fmt [--check]`, `faroc lsp` stdio JSON-RPC server, C ABI static library emitter (`faroc build --emit=lib --header ... --prefix ...` with `examples/c_abi_embed`), and `make install` / `make dist`.
+- **Synchronization & I/O runtime**: Thread-safe `AtomicI64`, `MutexI64`, `ChanI64`, `Fs` directory ops, `Clock`, `Rand` CSPRNG, and `Net` POSIX TCP.
+- **8 new `std/` packages**: `std/crypto`, `std/time`, `std/log`, `std/fs`, `std/net`, `std/sync`, `std/http`, and `std/csv`.
+
+## [0.2.0] - 2026-12-21
+
+### Added
+- **100% self-hosted zero-Rust cutover**: Replaced the Rust workspace with the pure-Faro compiler (`compiler/faroc/`), frozen ISO C11 bootstrap seed (`bootstrap/faroc.c`), and 3-stage deterministic fixed-point verification (`make verify-fixed-point`).
+- **Standalone C11 runtime**: Top-level `runtime/faro_rt.{h,c}` (Perceus exact RC + FBIP in-place reuse + `--check-leaks`) and zero-libc `runtime/faro_rt_freestanding.h`.
+- **Freestanding & `@test` support in `faroc`**: `faroc emit-c --freestanding` and `faroc test` native test runner.
+- **Initial 6 modular `std/` packages**: `std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, and `std/testing`.
+
+## [0.1.0] - 2026-12-21 (`v1-rust-bootstrap`)
+
+### Added
+- **Initial Rust bootstrap toolchain (`crates/`)**: Archived permanently at git tag **`v1-rust-bootstrap`**.
+- **Language specification & AI ergonomics**: Strict LL(1) grammar (`spec/grammar/faro.ebnf`), AI primer (`spec/ai-primer.md`), and std card (`spec/ai-std-card.md`).
+- **Targets & verification**: Native zero-dependency `faro-wasm` emitter, QEMU AArch64 PL011 UART bare-metal kernel (`examples/baremetal_qemu_arm64/`), and Phase 0a/0b benchmark suite.

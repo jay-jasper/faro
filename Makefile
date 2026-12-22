@@ -59,6 +59,10 @@ test-std: build/faroc
 	./build/faroc test --rt runtime -o build/test_sync std/sync
 	./build/faroc test --rt runtime -o build/test_http std/http
 	./build/faroc test --rt runtime -o build/test_csv std/csv
+	./build/faroc test --rt runtime -o build/test_regex std/regex
+	./build/faroc test --rt runtime -o build/test_toml std/toml
+	./build/faroc test --rt runtime -o build/test_uuid std/uuid
+	./build/faroc test --rt runtime -o build/test_jwt std/jwt
 	./build/faroc emit-c --freestanding -o build/std_core_fs.c std/core
 	$(CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/std_core_fs.c -o build/std_core_fs.o
 

@@ -1,0 +1,5 @@
+[package]
+name = "std_uuid"
+version = "0.1.0"
+kind = "lib"
+contracts = "pub"

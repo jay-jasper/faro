@@ -1,0 +1,126 @@
+@test
+fn test_regex_literals_dot_and_quantifiers() {
+    assert(regex_is_match("hello", "say hello world"))
+    assert(!regex_is_match("hello", "say hi world"))
+    assert(regex_is_match("", "anything"))
+    assert(regex_is_match("", ""))
+
+    assert(regex_is_match("a.c", "abc"))
+    assert(regex_is_match("a.c", "a-c"))
+    assert(!regex_is_match("a.c", "a\nc"))
+
+    assert(regex_is_match("ab*c", "ac"))
+    assert(regex_is_match("ab*c", "abbbc"))
+    assert(!regex_is_match("ab+c", "ac"))
+    assert(regex_is_match("ab+c", "abc"))
+    assert(regex_is_match("ab+c", "abbbc"))
+    assert(regex_is_match("ab?c", "ac"))
+    assert(regex_is_match("ab?c", "abc"))
+    assert(!regex_is_match("ab?c", "abbc"))
+}
+
+@test
+fn test_regex_alternation_groups_classes_and_escapes() {
+    assert(regex_is_match("cat|dog", "my dog"))
+    assert(regex_is_match("cat|dog", "my cat"))
+    assert(!regex_is_match("cat|dog", "my bird"))
+
+    assert(regex_is_match("(ab|cd)+ef", "abcdabef"))
+    assert(!regex_is_match("(ab|cd)+ef", "ef"))
+
+    assert(regex_is_match("^[a-z0-9_]+$", "faro_lang_2026"))
+    assert(!regex_is_match("^[a-z0-9_]+$", "Faro-2026"))
+    assert(regex_is_match("^[^0-9]+$", "abc-xyz!"))
+    assert(!regex_is_match("^[^0-9]+$", "abc9xyz"))
+
+    assert(regex_is_match("^\\d+\\.\\d+$", "3.14"))
+    assert(!regex_is_match("^\\d+\\.\\d+$", "3a14"))
+    assert(regex_is_match("^\\w+\\s+\\w+$", "hello \t world"))
+    assert(regex_is_match("a\\+b\\*c\\?d\\\\e", "a+b*c?d\\e"))
+}
+
+@test
+fn test_regex_anchors_find_and_find_all() {
+    assert(regex_is_match("^foo", "foobar"))
+    assert(!regex_is_match("^foo", "xfoobar"))
+    assert(regex_is_match("bar$", "foobar"))
+    assert(!regex_is_match("bar$", "foobarx"))
+    assert(regex_is_match("^exact$", "exact"))
+    assert(!regex_is_match("^exact$", "exact!"))
+
+    let m = regex_find("[a-z]+=[0-9]+", "host=localhost, port=8080, tls=1")
+    assert(m.matched)
+    assert(m.start == 16)
+    assert(m.end == 25)
+    assert(m.text.as_str().eq("port=8080"))
+
+    let miss = regex_find("xyz+", "abcdef")
+    assert(!miss.matched)
+    assert(miss.start == -1)
+    assert(miss.end == -1)
+    assert(miss.text.as_str().eq(""))
+
+    let nums = regex_find_all("\\d+", "id=42, port=8080, code=200")
+    assert(nums.len() == 3)
+    assert(nums[0].as_str().eq("42"))
+    assert(nums[1].as_str().eq("8080"))
+    assert(nums[2].as_str().eq("200"))
+
+    let words = regex_find_all("\\w+", "one, two! three_4.")
+    assert(words.len() == 3)
+    assert(words[0].as_str().eq("one"))
+    assert(words[1].as_str().eq("two"))
+    assert(words[2].as_str().eq("three_4"))
+
+    // Leftmost-longest, ^ in find_all, empty match termination, edge character classes
+    let lm = regex_find("a|ab", "xab")
+    assert(lm.matched && lm.start == 1 && lm.end == 3 && lm.text.as_str().eq("ab"))
+
+    let anchored_all = regex_find_all("^\\w+", "foo bar")
+    assert(anchored_all.len() == 1)
+    assert(anchored_all[0].as_str().eq("foo"))
+
+    let empty_all = regex_find_all("a*", "bab")
+    assert(empty_all.len() == 4)
+    assert(empty_all[0].as_str().eq(""))
+    assert(empty_all[1].as_str().eq("a"))
+    assert(empty_all[2].as_str().eq(""))
+    assert(empty_all[3].as_str().eq(""))
+
+    assert(regex_is_match("^[]a]+$", "]a]"))
+    assert(regex_is_match("^[-a]+$", "-a-"))
+    assert(regex_is_match("^[a-]+$", "a-a"))
+    assert(regex_is_match("^(a*)*b$", "aaab"))
+
+    // Invalid regex patterns fail cleanly with zero leaks
+    assert(!regex_is_match("(unclosed", "unclosed"))
+    assert(!regex_is_match("[unclosed", "unclosed"))
+    assert(!regex_is_match("*leading", "leading"))
+    assert(!regex_is_match("[z-a]", "m"))
+    assert(!regex_find("bad\\", "bad").matched)
+    assert(regex_find_all(")", "a)").is_empty())
+}
+
+@test
+fn test_regex_redos_linear_time() {
+    let pat = "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa"
+    let t0 = Clock.monotonic_ns()
+    let m = regex_find(pat, "aaaaaaaaaaaaaaaaaaaa")
+    let t1 = Clock.monotonic_ns()
+    assert(m.matched)
+    assert(m.start == 0)
+    assert(m.end == 20)
+    assert(m.text.as_str().eq("aaaaaaaaaaaaaaaaaaaa"))
+
+    // Non-matching case also must complete in milliseconds (exponential backtracking would take seconds/minutes)
+    let miss = regex_find(pat, "aaaaaaaaaaaaaaaaaaa")
+    assert(!miss.matched)
+
+    // Classic evil nested-quantifier ReDoS pattern
+    assert(!regex_is_match("^(a+)+b$", "aaaaaaaaaaaaaaaaaaaaaaaaaac"))
+    let t2 = Clock.monotonic_ns()
+
+    let elapsed_ms_total = (t2 - t0) / 1000000
+    assert(elapsed_ms_total < 500)
+    assert(t1 >= t0)
+}

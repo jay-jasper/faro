@@ -20,6 +20,10 @@ Modular, 100%-Faro standard library packages with explicit capability annotation
 | [`std/sync`](sync/faro.toml) | `std_sync` | `uses [Alloc]`, `uses []` | **Atomics & Mutex**: `atomic_counter_new`, `atomic_load`, `atomic_store`, `atomic_inc`, `atomic_dec`, `atomic_add`, `atomic_cas`, `mutex_counter_new`, `mutex_get`, `mutex_set`, `mutex_add`<br>**Channels**: `chan_new`, `chan_send`, `chan_try_recv`, `chan_recv`, `chan_close`, `chan_len`, `chan_drain_all` |
 | [`std/http`](http/faro.toml) | `std_http` | `uses [Alloc]`, `uses [Alloc, Net]` | **URL & Query**: `SplitUrl`, `url_encode`, `url_decode`, `split_path_and_query`, `parse_query_string` (`uses [Alloc]`)<br>**Router**: `RouteMatch`, `route_match` (`uses [Alloc]`)<br>**Client**: `http_format_get_request` (`uses [Alloc]`), `http_read_response`, `http_get` (`uses [Alloc, Net]`) |
 | [`std/csv`](csv/faro.toml) | `std_csv` | `uses [Alloc]` | **RFC 4180 CSV**: `CsvRow`, `csv_parse_line`, `csv_format_row`, `csv_parse_table`, `csv_format_table` |
+| [`std/regex`](regex/faro.toml) | `std_regex` | `uses [Alloc]` | **NFA Regular Expressions**: `RegexMatch`, `regex_is_match`, `regex_find`, `regex_find_all` |
+| [`std/toml`](toml/faro.toml) | `std_toml` | `uses [Alloc]`, `uses []` | **TOML Parser & Serializer**: `TomlKind`, `TomlEntry`, `TomlDoc`, `toml_parse`, `toml_get_str`, `toml_stringify` (`uses [Alloc]`), `toml_get_int`, `toml_get_bool` (`uses []`) |
+| [`std/uuid`](uuid/faro.toml) | `std_uuid` | `uses [Alloc, Rand]`, `uses [Alloc]`, `uses []` | **RFC 4122 UUID v4**: `uuid_v4` (`uses [Alloc, Rand]`), `uuid_v4_from_bytes` (`uses [Alloc]`), `uuid_is_valid`, `uuid_is_v4` (`uses []`) |
+| [`std/jwt`](jwt/faro.toml) | `std_jwt` | `uses [Alloc]` | **JWT (HS256) & Base64URL**: `JwtVerifyResult`, `base64url_encode_bytes`, `base64url_encode_str`, `base64url_decode_str`, `jwt_sign_hs256`, `jwt_verify_hs256` |
 
 ## Depending on `std/` Packages in `faro.toml`
 
@@ -47,6 +51,10 @@ std_net = { path = "../std/net" }
 std_sync = { path = "../std/sync" }
 std_http = { path = "../std/http" }
 std_csv = { path = "../std/csv" }
+std_regex = { path = "../std/regex" }
+std_toml = { path = "../std/toml" }
+std_uuid = { path = "../std/uuid" }
+std_jwt = { path = "../std/jwt" }
 ```
 
-Then run `faro check`, `faro test --backend=c11`, or `faro build` from your package directory (`faro-pkg` resolves transitive path dependencies topologically). For bare-metal targets (`--freestanding`), depend only on `uses []` packages such as `std_core`.
+Then run `faroc check .`, `faroc test .`, or `faroc build -o my_app .` from your package directory (`faroc` resolves transitive path dependencies topologically). For bare-metal targets (`--freestanding`), depend only on `uses []` packages such as `std_core`. See [docs/std-api.md](../docs/std-api.md) for the full generated API reference.

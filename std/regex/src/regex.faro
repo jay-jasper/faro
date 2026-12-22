@@ -1,0 +1,775 @@
+pub struct RegexMatch {
+    pub matched: bool,
+    pub start: i64,
+    pub end: i64,
+    pub text: String,
+}
+
+enum NfaOp {
+    Match,
+    Split,
+    Jump,
+    Literal,
+    Any,
+    Class,
+    AnchorStart,
+    AnchorEnd,
+}
+
+struct CharClass {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+}
+
+struct NfaState {
+    op: NfaOp,
+    lit: u8,
+    class_idx: i64,
+    out1: i64,
+    out2: i64,
+}
+
+struct Nfa {
+    ok: bool,
+    start: i64,
+    states: Vec<NfaState>,
+    classes: Vec<CharClass>,
+}
+
+struct Frag {
+    start: i64,
+    end: i64,
+}
+
+struct RegexParser {
+    pos: usize,
+    ok: bool,
+    states: Vec<NfaState>,
+    classes: Vec<CharClass>,
+}
+
+fn cc_empty() -> CharClass {
+    return CharClass(w0: 0, w1: 0, w2: 0, w3: 0)
+}
+
+fn cc_set_byte(inout cc: CharClass, b: u8) {
+    let one: u64 = 1
+    let idx = b / 64
+    let mask = one << u64.from_u8(b % 64)
+    if idx == 0 {
+        cc.w0 = cc.w0 | mask
+    } else if idx == 1 {
+        cc.w1 = cc.w1 | mask
+    } else if idx == 2 {
+        cc.w2 = cc.w2 | mask
+    } else {
+        cc.w3 = cc.w3 | mask
+    }
+}
+
+fn cc_set_range(inout cc: CharClass, lo: u8, hi: u8) {
+    let mut c = lo
+    while true {
+        cc_set_byte(inout cc, c)
+        if c == hi {
+            break
+        }
+        c = c + 1
+    }
+}
+
+fn cc_add_digits(inout cc: CharClass) {
+    cc_set_range(inout cc, 0x30, 0x39)
+}
+
+fn cc_add_word(inout cc: CharClass) {
+    cc_set_range(inout cc, 0x30, 0x39)
+    cc_set_range(inout cc, 0x41, 0x5A)
+    cc_set_range(inout cc, 0x61, 0x7A)
+    cc_set_byte(inout cc, 0x5F)
+}
+
+fn cc_add_space(inout cc: CharClass) {
+    cc_set_byte(inout cc, 0x20)
+    cc_set_byte(inout cc, 0x09)
+    cc_set_byte(inout cc, 0x0A)
+    cc_set_byte(inout cc, 0x0D)
+    cc_set_byte(inout cc, 0x0B)
+    cc_set_byte(inout cc, 0x0C)
+}
+
+fn cc_negate(cc: CharClass) -> CharClass {
+    let all: u64 = 0xFFFFFFFFFFFFFFFF
+    return CharClass(
+        w0: cc.w0 ^ all,
+        w1: cc.w1 ^ all,
+        w2: cc.w2 ^ all,
+        w3: cc.w3 ^ all,
+    )
+}
+
+fn cc_contains(cc: CharClass, b: u8) -> bool {
+    let one: u64 = 1
+    let idx = b / 64
+    let mask = one << u64.from_u8(b % 64)
+    if idx == 0 {
+        return (cc.w0 & mask) != 0
+    }
+    if idx == 1 {
+        return (cc.w1 & mask) != 0
+    }
+    if idx == 2 {
+        return (cc.w2 & mask) != 0
+    }
+    return (cc.w3 & mask) != 0
+}
+
+fn nfa_add_state(inout p: RegexParser, op: NfaOp, lit: u8, class_idx: i64, out1: i64, out2: i64) -> i64 {
+    let id = i64.from_usize(p.states.len())
+    p.states.push(NfaState(op: op, lit: lit, class_idx: class_idx, out1: out1, out2: out2))
+    return id
+}
+
+fn nfa_add_class(inout p: RegexParser, cc: CharClass) -> i64 {
+    let id = i64.from_usize(p.classes.len())
+    p.classes.push(cc)
+    return id
+}
+
+fn nfa_patch_out1(inout p: RegexParser, state_id: i64, target: i64) {
+    let idx = usize.from_i64(state_id)
+    let st = p.states[idx]
+    p.states[idx] = NfaState(op: st.op, lit: st.lit, class_idx: st.class_idx, out1: target, out2: st.out2)
+}
+
+fn nfa_frag_empty(inout p: RegexParser) -> Frag {
+    let s = nfa_add_state(inout p, NfaOp.Jump, 0, -1, -1, -1)
+    return Frag(start: s, end: s)
+}
+
+fn nfa_frag_single(inout p: RegexParser, op: NfaOp, lit: u8, class_idx: i64) -> Frag {
+    let e = nfa_add_state(inout p, NfaOp.Jump, 0, -1, -1, -1)
+    let s = nfa_add_state(inout p, op, lit, class_idx, e, -1)
+    return Frag(start: s, end: e)
+}
+
+fn nfa_frag_concat(inout p: RegexParser, a: Frag, b: Frag) -> Frag {
+    nfa_patch_out1(inout p, a.end, b.start)
+    return Frag(start: a.start, end: b.end)
+}
+
+fn nfa_frag_alt(inout p: RegexParser, a: Frag, b: Frag) -> Frag {
+    let s = nfa_add_state(inout p, NfaOp.Split, 0, -1, a.start, b.start)
+    let e = nfa_add_state(inout p, NfaOp.Jump, 0, -1, -1, -1)
+    nfa_patch_out1(inout p, a.end, e)
+    nfa_patch_out1(inout p, b.end, e)
+    return Frag(start: s, end: e)
+}
+
+fn nfa_frag_star(inout p: RegexParser, a: Frag) -> Frag {
+    let e = nfa_add_state(inout p, NfaOp.Jump, 0, -1, -1, -1)
+    let s = nfa_add_state(inout p, NfaOp.Split, 0, -1, a.start, e)
+    nfa_patch_out1(inout p, a.end, s)
+    return Frag(start: s, end: e)
+}
+
+fn nfa_frag_plus(inout p: RegexParser, a: Frag) -> Frag {
+    let e = nfa_add_state(inout p, NfaOp.Jump, 0, -1, -1, -1)
+    let loop_split = nfa_add_state(inout p, NfaOp.Split, 0, -1, a.start, e)
+    nfa_patch_out1(inout p, a.end, loop_split)
+    return Frag(start: a.start, end: e)
+}
+
+fn nfa_frag_quest(inout p: RegexParser, a: Frag) -> Frag {
+    let e = nfa_add_state(inout p, NfaOp.Jump, 0, -1, -1, -1)
+    let s = nfa_add_state(inout p, NfaOp.Split, 0, -1, a.start, e)
+    nfa_patch_out1(inout p, a.end, e)
+    return Frag(start: s, end: e)
+}
+
+fn parse_class(pat: str, inout p: RegexParser) -> Frag {
+    let n = pat.len()
+    // Caller already verified pat[p.pos] == '['
+    p.pos = p.pos + 1
+    let mut negated = false
+    if p.pos < n && pat.byte_at(p.pos) == 0x5E {
+        negated = true
+        p.pos = p.pos + 1
+    }
+
+    let mut cc = cc_empty()
+    let mut first = true
+    let mut closed = false
+
+    while p.pos < n {
+        let b = pat.byte_at(p.pos)
+        if b == 0x5D && !first {
+            p.pos = p.pos + 1
+            closed = true
+            break
+        }
+        first = false
+
+        let mut is_single = true
+        let mut ch: u8 = 0
+
+        if b == 0x5C {
+            p.pos = p.pos + 1
+            if p.pos >= n {
+                p.ok = false
+                return nfa_frag_empty(inout p)
+            }
+            let esc = pat.byte_at(p.pos)
+            p.pos = p.pos + 1
+            if esc == 0x64 {
+                cc_add_digits(inout cc)
+                is_single = false
+            } else if esc == 0x77 {
+                cc_add_word(inout cc)
+                is_single = false
+            } else if esc == 0x73 {
+                cc_add_space(inout cc)
+                is_single = false
+            } else if esc == 0x6E {
+                ch = 0x0A
+            } else if esc == 0x72 {
+                ch = 0x0D
+            } else if esc == 0x74 {
+                ch = 0x09
+            } else {
+                ch = esc
+            }
+        } else {
+            ch = b
+            p.pos = p.pos + 1
+        }
+
+        if is_single && p.pos + 1 < n && pat.byte_at(p.pos) == 0x2D && pat.byte_at(p.pos + 1) != 0x5D {
+            p.pos = p.pos + 1
+            let rb = pat.byte_at(p.pos)
+            let mut end_ch: u8 = 0
+            if rb == 0x5C {
+                p.pos = p.pos + 1
+                if p.pos >= n {
+                    p.ok = false
+                    return nfa_frag_empty(inout p)
+                }
+                let resc = pat.byte_at(p.pos)
+                p.pos = p.pos + 1
+                if resc == 0x64 || resc == 0x77 || resc == 0x73 {
+                    p.ok = false
+                    return nfa_frag_empty(inout p)
+                } else if resc == 0x6E {
+                    end_ch = 0x0A
+                } else if resc == 0x72 {
+                    end_ch = 0x0D
+                } else if resc == 0x74 {
+                    end_ch = 0x09
+                } else {
+                    end_ch = resc
+                }
+            } else {
+                end_ch = rb
+                p.pos = p.pos + 1
+            }
+            if ch > end_ch {
+                p.ok = false
+                return nfa_frag_empty(inout p)
+            }
+            cc_set_range(inout cc, ch, end_ch)
+        } else if is_single {
+            cc_set_byte(inout cc, ch)
+        }
+    }
+
+    if !closed {
+        p.ok = false
+        return nfa_frag_empty(inout p)
+    }
+
+    if negated {
+        cc = cc_negate(cc)
+    }
+    let cid = nfa_add_class(inout p, cc)
+    return nfa_frag_single(inout p, NfaOp.Class, 0, cid)
+}
+
+fn parse_atom(pat: str, inout p: RegexParser) -> Frag {
+    let n = pat.len()
+    if p.pos >= n {
+        p.ok = false
+        return nfa_frag_empty(inout p)
+    }
+    let b = pat.byte_at(p.pos)
+    if b == 0x28 {
+        p.pos = p.pos + 1
+        let inner = parse_expr(pat, inout p)
+        if !p.ok {
+            return inner
+        }
+        if p.pos >= n || pat.byte_at(p.pos) != 0x29 {
+            p.ok = false
+            return nfa_frag_empty(inout p)
+        }
+        p.pos = p.pos + 1
+        return inner
+    }
+    if b == 0x5B {
+        return parse_class(pat, inout p)
+    }
+    if b == 0x2E {
+        p.pos = p.pos + 1
+        return nfa_frag_single(inout p, NfaOp.Any, 0, -1)
+    }
+    if b == 0x5E {
+        p.pos = p.pos + 1
+        return nfa_frag_single(inout p, NfaOp.AnchorStart, 0, -1)
+    }
+    if b == 0x24 {
+        p.pos = p.pos + 1
+        return nfa_frag_single(inout p, NfaOp.AnchorEnd, 0, -1)
+    }
+    if b == 0x2A || b == 0x2B || b == 0x3F || b == 0x29 || b == 0x7C {
+        p.ok = false
+        return nfa_frag_empty(inout p)
+    }
+    if b == 0x5C {
+        p.pos = p.pos + 1
+        if p.pos >= n {
+            p.ok = false
+            return nfa_frag_empty(inout p)
+        }
+        let esc = pat.byte_at(p.pos)
+        p.pos = p.pos + 1
+        if esc == 0x64 {
+            let mut cc = cc_empty()
+            cc_add_digits(inout cc)
+            let cid = nfa_add_class(inout p, cc)
+            return nfa_frag_single(inout p, NfaOp.Class, 0, cid)
+        }
+        if esc == 0x77 {
+            let mut cc = cc_empty()
+            cc_add_word(inout cc)
+            let cid = nfa_add_class(inout p, cc)
+            return nfa_frag_single(inout p, NfaOp.Class, 0, cid)
+        }
+        if esc == 0x73 {
+            let mut cc = cc_empty()
+            cc_add_space(inout cc)
+            let cid = nfa_add_class(inout p, cc)
+            return nfa_frag_single(inout p, NfaOp.Class, 0, cid)
+        }
+        if esc == 0x6E {
+            return nfa_frag_single(inout p, NfaOp.Literal, 0x0A, -1)
+        }
+        if esc == 0x72 {
+            return nfa_frag_single(inout p, NfaOp.Literal, 0x0D, -1)
+        }
+        if esc == 0x74 {
+            return nfa_frag_single(inout p, NfaOp.Literal, 0x09, -1)
+        }
+        return nfa_frag_single(inout p, NfaOp.Literal, esc, -1)
+    }
+    p.pos = p.pos + 1
+    return nfa_frag_single(inout p, NfaOp.Literal, b, -1)
+}
+
+fn parse_piece(pat: str, inout p: RegexParser) -> Frag {
+    let mut f = parse_atom(pat, inout p)
+    if !p.ok {
+        return f
+    }
+    let n = pat.len()
+    while p.pos < n {
+        let b = pat.byte_at(p.pos)
+        if b == 0x2A {
+            p.pos = p.pos + 1
+            f = nfa_frag_star(inout p, f)
+        } else if b == 0x2B {
+            p.pos = p.pos + 1
+            f = nfa_frag_plus(inout p, f)
+        } else if b == 0x3F {
+            p.pos = p.pos + 1
+            f = nfa_frag_quest(inout p, f)
+        } else {
+            break
+        }
+    }
+    return f
+}
+
+fn parse_branch(pat: str, inout p: RegexParser) -> Frag {
+    let n = pat.len()
+    if p.pos >= n {
+        return nfa_frag_empty(inout p)
+    }
+    let first_b = pat.byte_at(p.pos)
+    if first_b == 0x7C || first_b == 0x29 {
+        return nfa_frag_empty(inout p)
+    }
+
+    let mut acc = parse_piece(pat, inout p)
+    if !p.ok {
+        return acc
+    }
+    while p.pos < n {
+        let b = pat.byte_at(p.pos)
+        if b == 0x7C || b == 0x29 {
+            break
+        }
+        let rhs = parse_piece(pat, inout p)
+        if !p.ok {
+            return acc
+        }
+        acc = nfa_frag_concat(inout p, acc, rhs)
+    }
+    return acc
+}
+
+fn parse_expr(pat: str, inout p: RegexParser) -> Frag {
+    let mut acc = parse_branch(pat, inout p)
+    if !p.ok {
+        return acc
+    }
+    let n = pat.len()
+    while p.pos < n && pat.byte_at(p.pos) == 0x7C {
+        p.pos = p.pos + 1
+        let rhs = parse_branch(pat, inout p)
+        if !p.ok {
+            return acc
+        }
+        acc = nfa_frag_alt(inout p, acc, rhs)
+    }
+    return acc
+}
+
+fn compile_nfa(pattern: str) -> Nfa uses [Alloc] {
+    let mut p = RegexParser(
+        pos: 0,
+        ok: true,
+        states: Vec.new(),
+        classes: Vec.new(),
+    )
+    let root = parse_expr(pattern, inout p)
+    if !p.ok || p.pos != pattern.len() {
+        return Nfa(
+            ok: false,
+            start: -1,
+            states: p.states,
+            classes: p.classes,
+        )
+    }
+    let match_id = nfa_add_state(inout p, NfaOp.Match, 0, -1, -1, -1)
+    nfa_patch_out1(inout p, root.end, match_id)
+    return Nfa(
+        ok: true,
+        start: root.start,
+        states: p.states,
+        classes: p.classes,
+    )
+}
+
+fn nfa_push_state(
+    nfa: Nfa,
+    sid: usize,
+    cand_start: i64,
+    gen_id: i64,
+    inout list: Vec<usize>,
+    inout gen: Vec<i64>,
+    inout starts: Vec<i64>,
+    inout stack: Vec<usize>,
+) {
+    if gen[sid] == gen_id {
+        if starts[sid] <= cand_start {
+            return
+        }
+        starts[sid] = cand_start
+        match nfa.states[sid].op {
+            NfaOp.Split => stack.push(sid),
+            NfaOp.Jump => stack.push(sid),
+            NfaOp.AnchorStart => stack.push(sid),
+            NfaOp.AnchorEnd => stack.push(sid),
+            _ => {},
+        }
+        return
+    }
+    gen[sid] = gen_id
+    starts[sid] = cand_start
+    match nfa.states[sid].op {
+        NfaOp.Split => stack.push(sid),
+        NfaOp.Jump => stack.push(sid),
+        NfaOp.AnchorStart => stack.push(sid),
+        NfaOp.AnchorEnd => stack.push(sid),
+        _ => list.push(sid),
+    }
+}
+
+fn nfa_add_epsilon(
+    nfa: Nfa,
+    entry_sid: usize,
+    cand_start: i64,
+    pos: usize,
+    text_len: usize,
+    gen_id: i64,
+    inout list: Vec<usize>,
+    inout gen: Vec<i64>,
+    inout starts: Vec<i64>,
+    inout stack: Vec<usize>,
+) {
+    nfa_push_state(nfa, entry_sid, cand_start, gen_id, inout list, inout gen, inout starts, inout stack)
+    while !stack.is_empty() {
+        let mut cur: usize = 0
+        let mut has_cur = false
+        match stack.pop() {
+            Some(v) => {
+                cur = v
+                has_cur = true
+            },
+            None => {},
+        }
+        if !has_cur {
+            break
+        }
+        let st = nfa.states[cur]
+        let cstart = starts[cur]
+        match st.op {
+            NfaOp.Split => {
+                if st.out1 >= 0 {
+                    nfa_push_state(nfa, usize.from_i64(st.out1), cstart, gen_id, inout list, inout gen, inout starts, inout stack)
+                }
+                if st.out2 >= 0 {
+                    nfa_push_state(nfa, usize.from_i64(st.out2), cstart, gen_id, inout list, inout gen, inout starts, inout stack)
+                }
+            },
+            NfaOp.Jump => {
+                if st.out1 >= 0 {
+                    nfa_push_state(nfa, usize.from_i64(st.out1), cstart, gen_id, inout list, inout gen, inout starts, inout stack)
+                }
+            },
+            NfaOp.AnchorStart => {
+                if pos == 0 && st.out1 >= 0 {
+                    nfa_push_state(nfa, usize.from_i64(st.out1), cstart, gen_id, inout list, inout gen, inout starts, inout stack)
+                }
+            },
+            NfaOp.AnchorEnd => {
+                if pos == text_len && st.out1 >= 0 {
+                    nfa_push_state(nfa, usize.from_i64(st.out1), cstart, gen_id, inout list, inout gen, inout starts, inout stack)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+struct MatchSpan {
+    matched: bool,
+    start: i64,
+    end: i64,
+}
+
+fn nfa_find_from(nfa: Nfa, text: str, search_from: usize, stop_on_first: bool) -> MatchSpan uses [Alloc] {
+    if !nfa.ok || nfa.start < 0 {
+        return MatchSpan(matched: false, start: -1, end: -1)
+    }
+    let nstates = nfa.states.len()
+    let n = text.len()
+    if search_from > n {
+        return MatchSpan(matched: false, start: -1, end: -1)
+    }
+
+    let mut curr_list: Vec<usize> = Vec.with_capacity(nstates)
+    let mut next_list: Vec<usize> = Vec.with_capacity(nstates)
+    let mut curr_start: Vec<i64> = Vec.with_capacity(nstates)
+    let mut next_gen: Vec<i64> = Vec.with_capacity(nstates)
+    let mut next_start: Vec<i64> = Vec.with_capacity(nstates)
+    let mut stack: Vec<usize> = Vec.with_capacity(nstates)
+
+    let mut init_i: usize = 0
+    while init_i < nstates {
+        curr_start.push(-1)
+        next_gen.push(0)
+        next_start.push(-1)
+        init_i = init_i + 1
+    }
+
+    let mut gen_id: i64 = 1
+    let start_sid = usize.from_i64(nfa.start)
+    nfa_add_epsilon(
+        nfa,
+        start_sid,
+        i64.from_usize(search_from),
+        search_from,
+        n,
+        gen_id,
+        inout next_list,
+        inout next_gen,
+        inout next_start,
+        inout stack,
+    )
+
+    let mut k: usize = 0
+    while k < next_list.len() {
+        let sid = next_list[k]
+        curr_list.push(sid)
+        curr_start[sid] = next_start[sid]
+        k = k + 1
+    }
+
+    let mut best_start: i64 = -1
+    let mut best_end: i64 = -1
+    let mut pos = search_from
+
+    while true {
+        let mut i: usize = 0
+        while i < curr_list.len() {
+            let sid = curr_list[i]
+            match nfa.states[sid].op {
+                NfaOp.Match => {
+                    if stop_on_first {
+                        return MatchSpan(matched: true, start: curr_start[sid], end: i64.from_usize(pos))
+                    }
+                    let cstart = curr_start[sid]
+                    let cend = i64.from_usize(pos)
+                    if best_start < 0 || cstart < best_start || (cstart == best_start && cend > best_end) {
+                        best_start = cstart
+                        best_end = cend
+                    }
+                },
+                _ => {},
+            }
+            i = i + 1
+        }
+
+        if pos >= n {
+            break
+        }
+
+        let b = text.byte_at(pos)
+        let next_pos = pos + 1
+        gen_id = gen_id + 1
+        next_list.clear()
+
+        let mut j: usize = 0
+        while j < curr_list.len() {
+            let sid = curr_list[j]
+            let cstart = curr_start[sid]
+            if best_start >= 0 && cstart > best_start {
+                j = j + 1
+                continue
+            }
+            let st = nfa.states[sid]
+            let mut byte_ok = false
+            match st.op {
+                NfaOp.Literal => {
+                    byte_ok = (b == st.lit)
+                },
+                NfaOp.Any => {
+                    byte_ok = (b != 0x0A)
+                },
+                NfaOp.Class => {
+                    byte_ok = cc_contains(nfa.classes[usize.from_i64(st.class_idx)], b)
+                },
+                _ => {},
+            }
+            if byte_ok && st.out1 >= 0 {
+                nfa_add_epsilon(
+                    nfa,
+                    usize.from_i64(st.out1),
+                    cstart,
+                    next_pos,
+                    n,
+                    gen_id,
+                    inout next_list,
+                    inout next_gen,
+                    inout next_start,
+                    inout stack,
+                )
+            }
+            j = j + 1
+        }
+
+        if best_start < 0 {
+            nfa_add_epsilon(
+                nfa,
+                start_sid,
+                i64.from_usize(next_pos),
+                next_pos,
+                n,
+                gen_id,
+                inout next_list,
+                inout next_gen,
+                inout next_start,
+                inout stack,
+            )
+        }
+
+        if next_list.is_empty() && best_start >= 0 {
+            break
+        }
+
+        curr_list.clear()
+        let mut c: usize = 0
+        while c < next_list.len() {
+            let sid = next_list[c]
+            curr_list.push(sid)
+            curr_start[sid] = next_start[sid]
+            c = c + 1
+        }
+
+        pos = next_pos
+    }
+
+    if best_start < 0 {
+        return MatchSpan(matched: false, start: -1, end: -1)
+    }
+    return MatchSpan(matched: true, start: best_start, end: best_end)
+}
+
+pub fn regex_is_match(pattern: str, text: str) -> bool uses [Alloc] {
+    let nfa = compile_nfa(pattern)
+    if !nfa.ok {
+        return false
+    }
+    let span = nfa_find_from(nfa, text, 0, true)
+    return span.matched
+}
+
+pub fn regex_find(pattern: str, text: str) -> RegexMatch uses [Alloc] {
+    let nfa = compile_nfa(pattern)
+    if !nfa.ok {
+        return RegexMatch(matched: false, start: -1, end: -1, text: "".to_string())
+    }
+    let span = nfa_find_from(nfa, text, 0, false)
+    if !span.matched {
+        return RegexMatch(matched: false, start: -1, end: -1, text: "".to_string())
+    }
+    let s_txt = text.slice(usize.from_i64(span.start), usize.from_i64(span.end)).to_string()
+    return RegexMatch(matched: true, start: span.start, end: span.end, text: s_txt)
+}
+
+pub fn regex_find_all(pattern: str, text: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let nfa = compile_nfa(pattern)
+    if !nfa.ok {
+        return out
+    }
+    let n = text.len()
+    let mut pos: usize = 0
+    while pos <= n {
+        let span = nfa_find_from(nfa, text, pos, false)
+        if !span.matched {
+            break
+        }
+        let ustart = usize.from_i64(span.start)
+        let uend = usize.from_i64(span.end)
+        out.push(text.slice(ustart, uend).to_string())
+        if uend > ustart {
+            pos = uend
+        } else {
+            pos = uend + 1
+        }
+    }
+    return out
+}

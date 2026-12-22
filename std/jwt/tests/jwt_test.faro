@@ -1,0 +1,126 @@
+@test
+fn test_base64url_rfc4648_roundtrip() {
+    // RFC 4648 §10 test vectors without '=' padding
+    assert(base64url_encode_str("").as_str().eq(""))
+    assert(base64url_encode_str("f").as_str().eq("Zg"))
+    assert(base64url_encode_str("fo").as_str().eq("Zm8"))
+    assert(base64url_encode_str("foo").as_str().eq("Zm9v"))
+    assert(base64url_encode_str("foob").as_str().eq("Zm9vYg"))
+    assert(base64url_encode_str("fooba").as_str().eq("Zm9vYmE"))
+    assert(base64url_encode_str("foobar").as_str().eq("Zm9vYmFy"))
+
+    // Verify '-' and '_' instead of '+' and '/'
+    let mut special: Vec<u8> = Vec.with_capacity(3)
+    special.push(0xFB)
+    special.push(0xFF)
+    special.push(0xBF)
+    let enc_special = base64url_encode_bytes(special)
+    assert(enc_special.as_str().eq("-_-_"))
+
+    match base64url_decode_str("") {
+        Some(v) => assert(v.as_str().eq("")),
+        None => assert(false),
+    }
+    match base64url_decode_str("Zg") {
+        Some(v) => assert(v.as_str().eq("f")),
+        None => assert(false),
+    }
+    match base64url_decode_str("Zm8") {
+        Some(v) => assert(v.as_str().eq("fo")),
+        None => assert(false),
+    }
+    match base64url_decode_str("Zm9vYmE") {
+        Some(v) => assert(v.as_str().eq("fooba")),
+        None => assert(false),
+    }
+
+    // Reject invalid length (n % 4 == 1), padding '=', and standard '+' / '/'
+    match base64url_decode_str("A") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match base64url_decode_str("Zg==") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match base64url_decode_str("ab+c") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match base64url_decode_str("ab/c") {
+        Some(_) => assert(false),
+        None => {},
+    }
+}
+
+@test
+fn test_jwt_rfc7519_vector() {
+    let payload = "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}"
+    let secret = "your-256-bit-secret"
+    let expected = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+
+    let token = jwt_sign_hs256(payload, secret)
+    assert(token.as_str().eq(expected))
+
+    let res = jwt_verify_hs256(token.as_str(), secret)
+    assert(res.valid)
+    assert(res.header_json.as_str().eq("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+    assert(res.payload_json.as_str().eq(payload))
+    assert(res.error.len() == 0)
+}
+
+@test
+fn test_jwt_verify_failures_and_edge_cases() {
+    let payload = "{\"sub\":\"42\",\"role\":\"admin\"}"
+    let secret = "super-secret-key"
+    let token = jwt_sign_hs256(payload, secret)
+
+    let ok_res = jwt_verify_hs256(token.as_str(), secret)
+    assert(ok_res.valid)
+    assert(ok_res.payload_json.as_str().eq(payload))
+
+    // Wrong secret
+    let wrong_secret = jwt_verify_hs256(token.as_str(), "wrong-secret-key")
+    assert(!wrong_secret.valid)
+    assert(wrong_secret.header_json.len() == 0)
+    assert(wrong_secret.payload_json.len() == 0)
+    assert(wrong_secret.error.len() > 0)
+
+    // Tampered payload (change 'admin' segment char)
+    let tampered = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsInJvbGUiOiJ1c2VyIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    let tampered_res = jwt_verify_hs256(tampered, secret)
+    assert(!tampered_res.valid)
+    assert(tampered_res.error.len() > 0)
+
+    // Malformed tokens: wrong number of dots or empty segments
+    assert(!jwt_verify_hs256("", secret).valid)
+    assert(!jwt_verify_hs256("abc.def", secret).valid)
+    assert(!jwt_verify_hs256("a.b.c.d", secret).valid)
+    assert(!jwt_verify_hs256("..sig", secret).valid)
+    assert(!jwt_verify_hs256("hdr..sig", secret).valid)
+    assert(!jwt_verify_hs256("hdr.pay.", secret).valid)
+
+    // Signed token with invalid base64url payload (triggers post-signature decode error path)
+    let bad_input = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.!"
+    let bad_sig_hex = hmac_sha256_hex(secret, bad_input)
+    let mut bad_sig_bytes: Vec<u8> = Vec.with_capacity(32)
+    let mut i: usize = 0
+    while i + 1 < bad_sig_hex.len() {
+        let b0 = bad_sig_hex.as_str().byte_at(i)
+        let b1 = bad_sig_hex.as_str().byte_at(i + 1)
+        let hi = if b0 >= 0x61 { i64.from_u8(b0 - 0x61) + 10 } else { i64.from_u8(b0 - 0x30) }
+        let lo = if b1 >= 0x61 { i64.from_u8(b1 - 0x61) + 10 } else { i64.from_u8(b1 - 0x30) }
+        bad_sig_bytes.push(u8.from_i64(hi * 16 + lo))
+        i = i + 2
+    }
+    let bad_sig_b64 = base64url_encode_bytes(bad_sig_bytes)
+    let mut bad_tok_sb = StringBuilder.new()
+    bad_tok_sb.push_str(bad_input)
+    bad_tok_sb.push_byte(0x2E)
+    bad_tok_sb.push_str(bad_sig_b64.as_str())
+    let bad_tok = bad_tok_sb.finish()
+    let bad_payload_res = jwt_verify_hs256(bad_tok.as_str(), secret)
+    assert(!bad_payload_res.valid)
+    assert(bad_payload_res.header_json.len() == 0)
+    assert(bad_payload_res.error.len() > 0)
+}

@@ -1,0 +1,169 @@
+@test
+fn test_toml_parse_sections_comments_and_types() {
+    let src = "# Top-level config\ntitle = \"Faro App\" # inline comment\nport = 8080\nnegative = -42\nzero = 0\nthousand = 1_000\ndebug = true\n\n[package]\nname = 'std_toml'\nversion = \"0.1.0\\nline2\"\n\n[server.tls]\nenabled = false\nport = 8443\n"
+    let doc = toml_parse(src)
+    assert(doc.ok)
+
+    match toml_get_str(doc, "", "title") {
+        Some(v) => assert(v.as_str().eq("Faro App")),
+        None => assert(false),
+    }
+    match toml_get_int(doc, "", "port") {
+        Some(v) => assert(v == 8080),
+        None => assert(false),
+    }
+    match toml_get_int(doc, "", "negative") {
+        Some(v) => assert(v == -42),
+        None => assert(false),
+    }
+    match toml_get_int(doc, "", "zero") {
+        Some(v) => assert(v == 0),
+        None => assert(false),
+    }
+    match toml_get_int(doc, "", "thousand") {
+        Some(v) => assert(v == 1000),
+        None => assert(false),
+    }
+    match toml_get_bool(doc, "", "debug") {
+        Some(v) => assert(v),
+        None => assert(false),
+    }
+
+    match toml_get_str(doc, "package", "name") {
+        Some(v) => assert(v.as_str().eq("std_toml")),
+        None => assert(false),
+    }
+    match toml_get_str(doc, "package", "version") {
+        Some(v) => assert(v.as_str().eq("0.1.0\nline2")),
+        None => assert(false),
+    }
+
+    match toml_get_bool(doc, "server.tls", "enabled") {
+        Some(v) => assert(!v),
+        None => assert(false),
+    }
+    match toml_get_int(doc, "server.tls", "port") {
+        Some(v) => assert(v == 8443),
+        None => assert(false),
+    }
+
+    // Type mismatches and missing keys return None
+    match toml_get_int(doc, "", "title") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match toml_get_str(doc, "package", "missing") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match toml_get_bool(doc, "package", "name") {
+        Some(_) => assert(false),
+        None => {},
+    }
+}
+
+@test
+fn test_toml_inline_tables_and_escapes() {
+    let src = "db = { host = \"127.0.0.1\", port = 5432, ssl = true }\r\nmax_i64 = 9223372036854775807\r\nmin_i64 = -9223372036854775808\r\n[app]\r\nmeta = { author = \"Ada \\\"L\\\"\", tag = \"\\u0041\\t\\n\", nested = { ok = true } }\r\nempty = {}\r\n# trailing comment without eol"
+    let doc = toml_parse(src)
+    assert(doc.ok)
+
+    match toml_get_str(doc, "db", "host") {
+        Some(v) => assert(v.as_str().eq("127.0.0.1")),
+        None => assert(false),
+    }
+    match toml_get_int(doc, "db", "port") {
+        Some(v) => assert(v == 5432),
+        None => assert(false),
+    }
+    match toml_get_bool(doc, "db", "ssl") {
+        Some(v) => assert(v),
+        None => assert(false),
+    }
+    match toml_get_int(doc, "", "max_i64") {
+        Some(v) => assert(v == 9223372036854775807),
+        None => assert(false),
+    }
+    match toml_get_int(doc, "", "min_i64") {
+        Some(v) => assert(v == -9223372036854775807 - 1),
+        None => assert(false),
+    }
+
+    match toml_get_str(doc, "app.meta", "author") {
+        Some(v) => assert(v.as_str().eq("Ada \"L\"")),
+        None => assert(false),
+    }
+    match toml_get_str(doc, "app.meta", "tag") {
+        Some(v) => assert(v.as_str().eq("A\t\n")),
+        None => assert(false),
+    }
+    match toml_get_bool(doc, "app.meta.nested", "ok") {
+        Some(v) => assert(v),
+        None => assert(false),
+    }
+}
+
+@test
+fn test_toml_errors_and_roundtrip() {
+    // Error cases
+    assert(!toml_parse("no_equals").ok)
+    assert(!toml_parse("[]").ok)
+    assert(!toml_parse("[unclosed").ok)
+    assert(!toml_parse("k = \"unclosed").ok)
+    assert(!toml_parse("k = 'unclosed").ok)
+    assert(!toml_parse("k = trueish").ok)
+    assert(!toml_parse("k = 01").ok)
+    assert(!toml_parse("k = 1__2").ok)
+    assert(!toml_parse("k = 9223372036854775808").ok)
+    assert(!toml_parse("k = -9223372036854775809").ok)
+    assert(!toml_parse("k = \"ok\" trailing").ok)
+    assert(!toml_parse("k = { a = 1, }").ok)
+    assert(!toml_parse("a = 1\na = 2\n").ok)
+
+    let bad = toml_parse("bad = 12abc")
+    assert(!bad.ok)
+    match toml_get_int(bad, "", "bad") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Stringify -> parse canonical roundtrip
+    let original = "# comment\nz = false\na = \"hi\\n\"\n\n[z_sec]\ncount = -7\n\n[a_sec]\nmsg = \"quoted \\\"ok\\\"\"\ninline = { k = 99, ok = true }\n"
+    let doc1 = toml_parse(original)
+    assert(doc1.ok)
+
+    let s1 = toml_stringify(doc1)
+    let doc2 = toml_parse(s1.as_str())
+    assert(doc2.ok)
+    let s2 = toml_stringify(doc2)
+    assert(s1.as_str().eq(s2.as_str()))
+
+    match toml_get_str(doc2, "", "a") {
+        Some(v) => assert(v.as_str().eq("hi\n")),
+        None => assert(false),
+    }
+    match toml_get_bool(doc2, "", "z") {
+        Some(v) => assert(!v),
+        None => assert(false),
+    }
+    match toml_get_str(doc2, "a_sec", "msg") {
+        Some(v) => assert(v.as_str().eq("quoted \"ok\"")),
+        None => assert(false),
+    }
+    match toml_get_int(doc2, "a_sec.inline", "k") {
+        Some(v) => assert(v == 99),
+        None => assert(false),
+    }
+    match toml_get_bool(doc2, "a_sec.inline", "ok") {
+        Some(v) => assert(v),
+        None => assert(false),
+    }
+    match toml_get_int(doc2, "z_sec", "count") {
+        Some(v) => assert(v == -7),
+        None => assert(false),
+    }
+
+    let empty_doc = toml_parse("")
+    assert(empty_doc.ok)
+    assert(toml_stringify(empty_doc).as_str().eq(""))
+}

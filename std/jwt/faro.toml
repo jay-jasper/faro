@@ -1,0 +1,8 @@
+[package]
+name = "std_jwt"
+version = "0.1.0"
+kind = "lib"
+contracts = "pub"
+
+[dependencies]
+std_crypto = { path = "../crypto" }

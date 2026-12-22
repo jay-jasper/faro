@@ -1,0 +1,91 @@
+fn is_lower_hex_or_dash(b: u8) -> bool {
+    return (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || b == 0x2D
+}
+
+@test
+fn test_uuid_v4_from_bytes_deterministic() {
+    let mut zeros: Vec<u8> = Vec.with_capacity(16)
+    let mut ones: Vec<u8> = Vec.with_capacity(16)
+    let mut seq: Vec<u8> = Vec.with_capacity(16)
+    let mut i: usize = 0
+    while i < 16 {
+        zeros.push(0x00)
+        ones.push(0xFF)
+        seq.push(u8.from_usize(i))
+        i = i + 1
+    }
+
+    let u_zero = uuid_v4_from_bytes(zeros)
+    assert(u_zero.len() == 36)
+    assert(u_zero.as_str().eq("00000000-0000-4000-8000-000000000000"))
+    assert(uuid_is_valid(u_zero.as_str()))
+    assert(uuid_is_v4(u_zero.as_str()))
+
+    let u_ones = uuid_v4_from_bytes(ones)
+    assert(u_ones.len() == 36)
+    assert(u_ones.as_str().eq("ffffffff-ffff-4fff-bfff-ffffffffffff"))
+    assert(uuid_is_valid(u_ones.as_str()))
+    assert(uuid_is_v4(u_ones.as_str()))
+
+    let u_seq = uuid_v4_from_bytes(seq)
+    assert(u_seq.len() == 36)
+    assert(u_seq.as_str().eq("00010203-0405-4607-8809-0a0b0c0d0e0f"))
+    assert(uuid_is_valid(u_seq.as_str()))
+    assert(uuid_is_v4(u_seq.as_str()))
+}
+
+@test
+fn test_uuid_v4_live_uniqueness_and_format() {
+    let u1 = uuid_v4()
+    let u2 = uuid_v4()
+    let u3 = uuid_v4()
+
+    assert(u1.len() == 36)
+    assert(u2.len() == 36)
+    assert(u3.len() == 36)
+
+    assert(uuid_is_valid(u1.as_str()))
+    assert(uuid_is_valid(u2.as_str()))
+    assert(uuid_is_valid(u3.as_str()))
+
+    assert(uuid_is_v4(u1.as_str()))
+    assert(uuid_is_v4(u2.as_str()))
+    assert(uuid_is_v4(u3.as_str()))
+
+    assert(!u1.as_str().eq(u2.as_str()))
+    assert(!u2.as_str().eq(u3.as_str()))
+    assert(!u1.as_str().eq(u3.as_str()))
+
+    let mut i: usize = 0
+    while i < 36 {
+        assert(is_lower_hex_or_dash(u1.as_str().byte_at(i)))
+        assert(is_lower_hex_or_dash(u2.as_str().byte_at(i)))
+        assert(is_lower_hex_or_dash(u3.as_str().byte_at(i)))
+        i = i + 1
+    }
+}
+
+@test
+fn test_uuid_validation_rejects_invalid() {
+    assert(!uuid_is_valid(""))
+    assert(!uuid_is_valid("550e8400-e29b-41d4-a716-44665544000"))
+    assert(!uuid_is_valid("550e8400-e29b-41d4-a716-4466554400000"))
+    assert(!uuid_is_valid("550e8400e29b41d4a7164466554400000000"))
+    assert(!uuid_is_valid("550e8400_e29b-41d4-a716-446655440000"))
+    assert(!uuid_is_valid("550e8400-e29b-41d4-a716-44665544000g"))
+    assert(!uuid_is_valid("550e8400-e29b-41d4-a716-4466554400-0"))
+
+    assert(!uuid_is_v4(""))
+    assert(!uuid_is_v4("550e8400-e29b-11d4-a716-446655440000"))
+    assert(uuid_is_valid("550e8400-e29b-11d4-a716-446655440000"))
+
+    // Variant nibble must be 8, 9, a, b, A, or B
+    assert(uuid_is_valid("550e8400-e29b-41d4-7716-446655440000"))
+    assert(!uuid_is_v4("550e8400-e29b-41d4-7716-446655440000"))
+    assert(uuid_is_valid("550e8400-e29b-41d4-c716-446655440000"))
+    assert(!uuid_is_v4("550e8400-e29b-41d4-c716-446655440000"))
+
+    // Uppercase hex & variant A/B should also be accepted
+    assert(uuid_is_v4("550E8400-E29B-41D4-A716-446655440000"))
+    assert(uuid_is_v4("550E8400-E29B-41D4-B716-446655440000"))
+}
