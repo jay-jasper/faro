@@ -207,3 +207,59 @@ fn test_json_parse_errors() {
     assert(!json_parse("\"unterminated").ok)
     assert(!json_parse("\"\\uD800\"").ok)
 }
+
+@test
+fn test_json_nesting_depth_limit() {
+    // 80 nested arrays must be rejected cleanly without stack overflow
+    let mut arr80 = StringBuilder.new()
+    let mut i: i64 = 0
+    while i < 80 {
+        arr80.push_byte(0x5B)
+        i = i + 1
+    }
+    arr80.push_byte(0x31)
+    i = 0
+    while i < 80 {
+        arr80.push_byte(0x5D)
+        i = i + 1
+    }
+    let arr80_s = arr80.finish()
+    let doc_arr80 = json_parse(arr80_s.as_str())
+    assert(!doc_arr80.ok)
+    assert(doc_arr80.root == -1)
+
+    // 80 nested objects must be rejected cleanly without stack overflow
+    let mut obj80 = StringBuilder.new()
+    i = 0
+    while i < 80 {
+        obj80.push_str("{\"a\":")
+        i = i + 1
+    }
+    obj80.push_byte(0x31)
+    i = 0
+    while i < 80 {
+        obj80.push_byte(0x7D)
+        i = i + 1
+    }
+    let obj80_s = obj80.finish()
+    let doc_obj80 = json_parse(obj80_s.as_str())
+    assert(!doc_obj80.ok)
+    assert(doc_obj80.root == -1)
+
+    // Depth 64 must still succeed
+    let mut arr64 = StringBuilder.new()
+    i = 0
+    while i < 64 {
+        arr64.push_byte(0x5B)
+        i = i + 1
+    }
+    arr64.push_byte(0x31)
+    i = 0
+    while i < 64 {
+        arr64.push_byte(0x5D)
+        i = i + 1
+    }
+    let arr64_s = arr64.finish()
+    let doc_arr64 = json_parse(arr64_s.as_str())
+    assert(doc_arr64.ok)
+}

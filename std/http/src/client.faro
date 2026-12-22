@@ -1,3 +1,29 @@
+fn http_client_has_bad_ctrl(s: str) -> bool {
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x00 || b == 0x0D || b == 0x0A {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn http_client_has_ctl_or_space(s: str) -> bool {
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b <= 0x20 || b == 0x7F {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 fn http_client_err_response() -> HttpResponse uses [Alloc] {
     return HttpResponse(
         ok: false,
@@ -10,6 +36,9 @@ fn http_client_err_response() -> HttpResponse uses [Alloc] {
 
 pub fn http_format_get_request(host: str, path: str) -> String uses [Alloc] {
     let target = if path.len() == 0 { "/" } else { path }
+    if target.len() > 2048 || http_client_has_ctl_or_space(target) || http_client_has_bad_ctrl(host) {
+        return "".to_string()
+    }
     let mut sb = StringBuilder.new()
     sb.push_str("GET ")
     sb.push_str(target)
@@ -21,6 +50,11 @@ pub fn http_format_get_request(host: str, path: str) -> String uses [Alloc] {
 
 pub fn http_format_request(method: str, host: str, path: str, content_type: str, body: str) -> String uses [Alloc] {
     let target = if path.len() == 0 { "/" } else { path }
+    if method.len() == 0 || http_client_has_ctl_or_space(method) ||
+        target.len() > 2048 || http_client_has_ctl_or_space(target) ||
+        http_client_has_bad_ctrl(host) || http_client_has_bad_ctrl(content_type) {
+        return "".to_string()
+    }
     let len_str = i64.from_usize(body.len()).to_string()
     let mut sb = StringBuilder.new()
     sb.push_str(method)
@@ -40,10 +74,13 @@ pub fn http_format_request(method: str, host: str, path: str, content_type: str,
 }
 
 pub fn http_format_cors_response(status: i64, content_type: str, body: str, allow_origin: str) -> String uses [Alloc] {
+    let origin = if allow_origin.len() == 0 { "*" } else { allow_origin }
+    if http_client_has_bad_ctrl(content_type) || http_client_has_bad_ctrl(origin) {
+        return "".to_string()
+    }
     let reason = http_status_reason(status)
     let status_str = status.to_string()
     let len_str = i64.from_usize(body.len()).to_string()
-    let origin = if allow_origin.len() == 0 { "*" } else { allow_origin }
     let mut sb = StringBuilder.new()
     sb.push_str("HTTP/1.1 ")
     sb.push_str(status_str.as_str())

@@ -167,3 +167,23 @@ fn test_toml_errors_and_roundtrip() {
     assert(empty_doc.ok)
     assert(toml_stringify(empty_doc).as_str().eq(""))
 }
+
+@test
+fn test_toml_nesting_depth_guard() {
+    let mut sb = StringBuilder.new()
+    sb.push_str("root = ")
+    let mut i: i64 = 0
+    while i < 80 {
+        sb.push_str("{ a = ")
+        i = i + 1
+    }
+    sb.push_byte(0x31)
+    i = 0
+    while i < 80 {
+        sb.push_str(" }")
+        i = i + 1
+    }
+    let deep = sb.finish()
+    let doc = toml_parse(deep.as_str())
+    assert(!doc.ok)
+}

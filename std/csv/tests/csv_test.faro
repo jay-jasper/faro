@@ -92,3 +92,23 @@ fn test_csv_table_crlf_and_roundtrip() {
     let empty_rows: Vec<CsvRow> = Vec.new()
     assert(csv_format_table(empty_rows).as_str().eq(""))
 }
+
+@test
+fn test_csv_bounded_limits() {
+    match csv_parse_line_bounded("a,b,c,d", 3) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match csv_parse_line_bounded("a,b,c", 3) {
+        Some(cols) => assert(cols.len() == 3),
+        None => assert(false),
+    }
+    match csv_parse_table_bounded("a,1\nb,2\nc,3\n", 2, 10) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match csv_parse_table_bounded("a,1\nb,2\n", 2, 10) {
+        Some(rows) => assert(rows.len() == 2),
+        None => assert(false),
+    }
+}

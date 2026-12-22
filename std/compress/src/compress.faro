@@ -110,7 +110,11 @@ pub fn compress_lz77(input: str) -> String uses [Alloc] {
     return sb.finish()
 }
 
-pub fn decompress_lz77(compressed: str) -> Option<String> uses [Alloc] {
+fn lz77_decompress_impl(compressed: str, max_output_bytes: i64) -> Result<String, String> uses [Alloc] {
+    if max_output_bytes < 0 {
+        return Err("invalid max_output_bytes".to_string())
+    }
+    let umax = usize.from_i64(max_output_bytes)
     let n = compressed.len()
     let mut out: Vec<u8> = Vec.new()
     let mut i: usize = 0
@@ -119,20 +123,26 @@ pub fn decompress_lz77(compressed: str) -> Option<String> uses [Alloc] {
         let tag = compressed.byte_at(i)
         if tag == 0x00 {
             if i + 1 >= n {
-                return None
+                return Err("truncated literal token".to_string())
+            }
+            if out.len() + 1 > umax {
+                return Err("decompressed output exceeds max_output_bytes".to_string())
             }
             out.push(compressed.byte_at(i + 1))
             i = i + 2
         } else if tag == 0x01 {
             if i + 3 >= n {
-                return None
+                return Err("truncated back-reference token".to_string())
             }
             let dist_hi = usize.from_u8(compressed.byte_at(i + 1))
             let dist_lo = usize.from_u8(compressed.byte_at(i + 2))
             let dist = (dist_hi << 8) | dist_lo
             let mlen = usize.from_u8(compressed.byte_at(i + 3))
             if dist == 0 || dist > 4095 || dist > out.len() || mlen < 4 {
-                return None
+                return Err("invalid back-reference parameters".to_string())
+            }
+            if mlen > umax || out.len() > umax - mlen {
+                return Err("decompressed output exceeds max_output_bytes".to_string())
             }
             let mut k: usize = 0
             while k < mlen {
@@ -142,7 +152,7 @@ pub fn decompress_lz77(compressed: str) -> Option<String> uses [Alloc] {
             }
             i = i + 4
         } else {
-            return None
+            return Err("invalid lz77 tag byte".to_string())
         }
     }
 
@@ -152,5 +162,17 @@ pub fn decompress_lz77(compressed: str) -> Option<String> uses [Alloc] {
         sb.push_byte(out[j])
         j = j + 1
     }
-    return Some(sb.finish())
+    return Ok(sb.finish())
+}
+
+pub fn lz77_decompress_bounded(data: String, max_output_bytes: i64) -> Result<String, String> uses [Alloc] {
+    return lz77_decompress_impl(data.as_str(), max_output_bytes)
+}
+
+pub fn decompress_lz77(compressed: str) -> Option<String> uses [Alloc] {
+    // Cap default decompression at 64 MiB to defend against zip bombs.
+    match lz77_decompress_impl(compressed, 67108864) {
+        Ok(out) => return Some(out),
+        Err(_) => return None,
+    }
 }

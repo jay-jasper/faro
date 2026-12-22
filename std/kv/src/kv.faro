@@ -63,6 +63,18 @@ fn kv_hex_decode(hex: str) -> Option<String> uses [Alloc] {
     return Some(out)
 }
 
+fn kv_crc32_hex(payload: str) -> String uses [Alloc] {
+    let sum = crc32(payload)
+    let mut sb = StringBuilder.new()
+    let mut shift: i64 = 28
+    while shift >= 0 {
+        let nib = u8.from_u32((sum >> u32.from_i64(shift)) & 0x0F)
+        sb.push_byte(kv_hex_nibble(nib))
+        shift = shift - 4
+    }
+    return sb.finish()
+}
+
 fn kv_record_checksum(payload: str) -> String uses [Alloc] {
     let digest = sha256_hex(payload)
     return digest.as_str().slice(0, 16).to_string()
@@ -74,18 +86,18 @@ fn kv_format_record(op: str, key: str, val: str) -> String uses [Alloc] {
 
     let mut body_sb = StringBuilder.new()
     body_sb.push_str(op)
-    body_sb.push_byte(0x09)
+    body_sb.push_byte(0x7C)
     body_sb.push_str(hk.as_str())
-    body_sb.push_byte(0x09)
+    body_sb.push_byte(0x7C)
     body_sb.push_str(hv.as_str())
     let body = body_sb.finish()
 
-    let csum = kv_record_checksum(body.as_str())
+    let csum = kv_crc32_hex(body.as_str())
 
     let mut rec_sb = StringBuilder.new()
-    rec_sb.push_str(body.as_str())
-    rec_sb.push_byte(0x09)
     rec_sb.push_str(csum.as_str())
+    rec_sb.push_byte(0x7C)
+    rec_sb.push_str(body.as_str())
     rec_sb.push_byte(0x0A)
     return rec_sb.finish()
 }
@@ -114,8 +126,94 @@ fn kv_keys_remove(inout keys: Vec<String>, key: str) {
     }
 }
 
+fn kv_apply_decoded_op(inout data: Map<String, String>, inout keys: Vec<String>, op: str, hk: str, hv: str) -> bool uses [Alloc] {
+    if op.eq("P") {
+        let mut key_str = "".to_string()
+        match kv_hex_decode(hk) {
+            Some(k) => { key_str = k },
+            None => return false,
+        }
+        let mut val_str = "".to_string()
+        match kv_hex_decode(hv) {
+            Some(v) => { val_str = v },
+            None => return false,
+        }
+        match data.get(key_str.as_str().to_string()) {
+            None => kv_keys_add(inout keys, key_str.as_str()),
+            Some(_) => {},
+        }
+        let _ = data.insert(key_str, val_str)
+        return true
+    }
+
+    if op.eq("D") {
+        if hv.len() != 0 {
+            return false
+        }
+        let mut key_str = "".to_string()
+        match kv_hex_decode(hk) {
+            Some(k) => { key_str = k },
+            None => return false,
+        }
+        let _ = data.remove(key_str.as_str().to_string())
+        kv_keys_remove(inout keys, key_str.as_str())
+        return true
+    }
+
+    return false
+}
+
 fn kv_apply_wal_line(inout data: Map<String, String>, inout keys: Vec<String>, line: str) -> bool uses [Alloc] {
     let n = line.len()
+
+    // Format v2: CRC32|OP|KEY|VAL
+    let mut p1: usize = n
+    let mut p2: usize = n
+    let mut p3: usize = n
+    let mut pipes: i64 = 0
+    let mut pi: usize = 0
+    while pi < n {
+        if line.byte_at(pi) == 0x7C {
+            if pipes == 0 {
+                p1 = pi
+            } else if pipes == 1 {
+                p2 = pi
+            } else if pipes == 2 {
+                p3 = pi
+            }
+            pipes = pipes + 1
+        }
+        pi = pi + 1
+    }
+    if pipes == 3 {
+        let crc_hex = line.slice(0, p1)
+        let op = line.slice(p1 + 1, p2)
+        let hk = line.slice(p2 + 1, p3)
+        let hv = line.slice(p3 + 1, n)
+        if crc_hex.len() != 8 {
+            return false
+        }
+        let mut crc_lower_sb = StringBuilder.new()
+        let mut ci: usize = 0
+        while ci < 8 {
+            let ch = crc_hex.byte_at(ci)
+            if ch >= 0x41 && ch <= 0x46 {
+                crc_lower_sb.push_byte(ch + 0x20)
+            } else {
+                crc_lower_sb.push_byte(ch)
+            }
+            ci = ci + 1
+        }
+        let crc_lower = crc_lower_sb.finish()
+        let body = line.slice(p1 + 1, n)
+        let expected_crc = kv_crc32_hex(body)
+        if !ct_eq_str(crc_lower.as_str(), expected_crc.as_str()) {
+            return false
+        }
+        return kv_apply_decoded_op(inout data, inout keys, op, hk, hv)
+    }
+
+    // Legacy v1: OP\tKEY\tVAL\tSHA256_16
     let mut tab1: usize = n
     let mut tab2: usize = n
     let mut tab3: usize = n
@@ -153,40 +251,7 @@ fn kv_apply_wal_line(inout data: Map<String, String>, inout keys: Vec<String>, l
         return false
     }
 
-    if op.eq("P") {
-        let mut key_str = "".to_string()
-        match kv_hex_decode(hk) {
-            Some(k) => { key_str = k },
-            None => return false,
-        }
-        let mut val_str = "".to_string()
-        match kv_hex_decode(hv) {
-            Some(v) => { val_str = v },
-            None => return false,
-        }
-        match data.get(key_str.as_str().to_string()) {
-            None => kv_keys_add(inout keys, key_str.as_str()),
-            Some(_) => {},
-        }
-        let _ = data.insert(key_str, val_str)
-        return true
-    }
-
-    if op.eq("D") {
-        if hv.len() != 0 {
-            return false
-        }
-        let mut key_str = "".to_string()
-        match kv_hex_decode(hk) {
-            Some(k) => { key_str = k },
-            None => return false,
-        }
-        let _ = data.remove(key_str.as_str().to_string())
-        kv_keys_remove(inout keys, key_str.as_str())
-        return true
-    }
-
-    return false
+    return kv_apply_decoded_op(inout data, inout keys, op, hk, hv)
 }
 
 pub fn kv_open(path: str) -> KvStore uses [Alloc, Fs] {

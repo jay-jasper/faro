@@ -21,6 +21,8 @@ pub struct TomlDoc {
 
 struct TomlParser {
     pos: usize,
+    depth: i64,
+    line_count: i64,
     section: String,
     doc: TomlDoc,
 }
@@ -274,6 +276,10 @@ fn toml_parse_key_path(src: str, inout p: TomlParser) -> Vec<String> {
     segs.push(first)
     let n = src.len()
     while true {
+        if segs.len() >= 32 {
+            toml_fail(inout p, "key path depth exceeded")
+            return segs
+        }
         toml_skip_hws(src, inout p)
         if p.pos < n && src.byte_at(p.pos) == 0x2E {
             p.pos = p.pos + 1
@@ -318,6 +324,10 @@ fn toml_has_entry(doc: TomlDoc, section: str, key: str) -> bool {
 }
 
 fn toml_add_entry(inout p: TomlParser, section: str, key: str, kind: TomlKind, str_val: String, int_val: i64, bool_val: bool) {
+    if p.doc.entries.len() >= 16384 {
+        toml_fail(inout p, "too many entries")
+        return
+    }
     if toml_has_entry(p.doc, section, key) {
         toml_fail(inout p, "duplicate key")
         return
@@ -480,6 +490,12 @@ fn toml_parse_inline_table(src: str, inout p: TomlParser, parent_section: str, t
     let n = src.len()
     // Caller verified src[p.pos] == '{'
     p.pos = p.pos + 1
+    p.depth = p.depth + 1
+    if p.depth > 64 {
+        toml_fail(inout p, "inline table nesting depth exceeded")
+        p.depth = p.depth - 1
+        return
+    }
     let sub_section = if parent_section.is_empty() {
         table_key.to_string()
     } else {
@@ -493,18 +509,28 @@ fn toml_parse_inline_table(src: str, inout p: TomlParser, parent_section: str, t
     toml_skip_hws(src, inout p)
     if p.pos < n && src.byte_at(p.pos) == 0x7D {
         p.pos = p.pos + 1
+        p.depth = p.depth - 1
         return
     }
 
+    let mut table_entries: i64 = 0
     while true {
+        if table_entries >= 1024 {
+            toml_fail(inout p, "inline table field limit exceeded")
+            p.depth = p.depth - 1
+            return
+        }
+        table_entries = table_entries + 1
         toml_skip_hws(src, inout p)
         let ksegs = toml_parse_key_path(src, inout p)
         if !p.doc.ok {
+            p.depth = p.depth - 1
             return
         }
         toml_skip_hws(src, inout p)
         if p.pos >= n || src.byte_at(p.pos) != 0x3D {
             toml_fail(inout p, "expected '=' in inline table")
+            p.depth = p.depth - 1
             return
         }
         p.pos = p.pos + 1
@@ -515,17 +541,20 @@ fn toml_parse_inline_table(src: str, inout p: TomlParser, parent_section: str, t
         let entry_key = ksegs[seg_len - 1].as_str().to_string()
         toml_parse_value_into(src, inout p, entry_sec.as_str(), entry_key.as_str())
         if !p.doc.ok {
+            p.depth = p.depth - 1
             return
         }
 
         toml_skip_hws(src, inout p)
         if p.pos >= n {
             toml_fail(inout p, "unterminated inline table")
+            p.depth = p.depth - 1
             return
         }
         let sep = src.byte_at(p.pos)
         if sep == 0x7D {
             p.pos = p.pos + 1
+            p.depth = p.depth - 1
             return
         }
         if sep == 0x2C {
@@ -533,10 +562,12 @@ fn toml_parse_inline_table(src: str, inout p: TomlParser, parent_section: str, t
             toml_skip_hws(src, inout p)
             if p.pos < n && src.byte_at(p.pos) == 0x7D {
                 toml_fail(inout p, "trailing comma in inline table")
+                p.depth = p.depth - 1
                 return
             }
         } else {
             toml_fail(inout p, "expected ',' or '}' in inline table")
+            p.depth = p.depth - 1
             return
         }
     }
@@ -545,6 +576,8 @@ fn toml_parse_inline_table(src: str, inout p: TomlParser, parent_section: str, t
 pub fn toml_parse(src: str) -> TomlDoc uses [Alloc] {
     let mut p = TomlParser(
         pos: 0,
+        depth: 0,
+        line_count: 0,
         section: "".to_string(),
         doc: TomlDoc(
             ok: true,
@@ -555,6 +588,11 @@ pub fn toml_parse(src: str) -> TomlDoc uses [Alloc] {
 
     let n = src.len()
     while p.pos < n && p.doc.ok {
+        p.line_count = p.line_count + 1
+        if p.line_count > 65536 {
+            toml_fail(inout p, "line limit exceeded")
+            break
+        }
         toml_skip_hws(src, inout p)
         if p.pos >= n {
             break

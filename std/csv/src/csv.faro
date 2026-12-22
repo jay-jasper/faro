@@ -2,11 +2,17 @@ pub struct CsvRow {
     pub cols: Vec<String>,
 }
 
-fn csv_parse_row_from(src: str, start: usize, stop_at_eol: bool, inout next_pos: usize) -> Vec<String> uses [Alloc] {
+fn csv_parse_row_from(src: str, start: usize, stop_at_eol: bool, max_fields: usize, inout next_pos: usize, inout ok: bool) -> Vec<String> uses [Alloc] {
     let mut fields: Vec<String> = Vec.new()
     let n = src.len()
     let mut i = start
+    ok = true
     while true {
+        if fields.len() >= max_fields {
+            ok = false
+            next_pos = n
+            return Vec.new()
+        }
         if i < n && src.byte_at(i) == 0x22 {
             i = i + 1
             let mut sb = StringBuilder.new()
@@ -62,12 +68,30 @@ fn csv_parse_row_from(src: str, start: usize, stop_at_eol: bool, inout next_pos:
     return fields
 }
 
+pub fn csv_parse_line_bounded(line: str, max_fields: usize) -> Option<Vec<String>> uses [Alloc] {
+    if line.len() == 0 {
+        return Some(Vec.new())
+    }
+    let mut next_pos: usize = 0
+    let mut ok = true
+    let fields = csv_parse_row_from(line, 0, false, max_fields, inout next_pos, inout ok)
+    if !ok {
+        return None
+    }
+    return Some(fields)
+}
+
 pub fn csv_parse_line(line: str) -> Vec<String> uses [Alloc] {
     if line.len() == 0 {
         return Vec.new()
     }
     let mut next_pos: usize = 0
-    return csv_parse_row_from(line, 0, false, inout next_pos)
+    let mut ok = true
+    let fields = csv_parse_row_from(line, 0, false, 4096, inout next_pos, inout ok)
+    if !ok {
+        return Vec.new()
+    }
+    return fields
 }
 
 fn csv_needs_quoting(field: str) -> bool {
@@ -112,20 +136,34 @@ pub fn csv_format_row(fields: Vec<String>) -> String uses [Alloc] {
     return sb.finish()
 }
 
-pub fn csv_parse_table(src: str) -> Vec<CsvRow> uses [Alloc] {
+pub fn csv_parse_table_bounded(src: str, max_rows: usize, max_fields: usize) -> Option<Vec<CsvRow>> uses [Alloc] {
     let mut rows: Vec<CsvRow> = Vec.new()
     let n = src.len()
     let mut pos: usize = 0
     while pos < n {
+        if rows.len() >= max_rows {
+            return None
+        }
         let mut next_pos: usize = pos
-        let cols = csv_parse_row_from(src, pos, true, inout next_pos)
+        let mut ok = true
+        let cols = csv_parse_row_from(src, pos, true, max_fields, inout next_pos, inout ok)
+        if !ok {
+            return None
+        }
         rows.push(CsvRow(cols: cols))
         if next_pos <= pos {
             break
         }
         pos = next_pos
     }
-    return rows
+    return Some(rows)
+}
+
+pub fn csv_parse_table(src: str) -> Vec<CsvRow> uses [Alloc] {
+    match csv_parse_table_bounded(src, 100000, 4096) {
+        Some(rows) => return rows,
+        None => return Vec.new(),
+    }
 }
 
 pub fn csv_format_table(rows: Vec<CsvRow>) -> String uses [Alloc] {

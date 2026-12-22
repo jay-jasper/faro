@@ -62,6 +62,133 @@ _Static_assert(sizeof(_Atomic int64_t) == sizeof(int64_t), "atomic int64_t size 
 _Static_assert((sizeof(FaroRcHeader) % 16u) == 0u, "FaroRcHeader must preserve 16-byte payload alignment");
 
 static _Atomic int64_t faro_g_live_allocs = 0;
+static _Atomic size_t faro_g_live_heap_bytes = 0;
+static size_t faro_g_max_heap_bytes = 0u;
+static uint64_t faro_g_hash_seed = 0u;
+
+#if FARO_HOST_POSIX
+static pthread_once_t faro_g_rt_init_once = PTHREAD_ONCE_INIT;
+static bool faro_read_urandom(uint8_t *dst, size_t len);
+#else
+static atomic_int faro_g_rt_init_state = 0;
+#endif
+
+static uint64_t faro_mix64(uint64_t x) {
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    x *= UINT64_C(0xc4ceb9fe1a85ec53);
+    x ^= x >> 33;
+    return x;
+}
+
+static size_t faro_parse_heap_limit_env(void) {
+    const char *env = getenv("FARO_MAX_HEAP_BYTES");
+    if (env == NULL || env[0] == '\0') {
+        return 0u;
+    }
+    /* Reject negative signs or leading non-digits. */
+    if (env[0] < '0' || env[0] > '9') {
+        return 0u;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(env, &end, 10);
+    if (errno == ERANGE || end == env || *end != '\0' || val == 0ULL) {
+        return 0u;
+    }
+    if (val > (unsigned long long)SIZE_MAX) {
+        return SIZE_MAX;
+    }
+    return (size_t)val;
+}
+
+static uint64_t faro_init_hash_seed_value(void) {
+    uint64_t seed = 0u;
+#if FARO_HOST_POSIX && (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
+    arc4random_buf(&seed, sizeof(seed));
+#elif FARO_HOST_POSIX
+    if (!faro_read_urandom((uint8_t *)&seed, sizeof(seed))) {
+        uint64_t t = (uint64_t)time(NULL);
+        uint64_t c = (uint64_t)clock();
+        uint64_t p = (uint64_t)getpid();
+        uint64_t a = (uint64_t)(uintptr_t)&seed;
+        seed = faro_mix64(t ^ (c << 21) ^ (p << 42) ^ a);
+    }
+#else
+    uint64_t t = (uint64_t)time(NULL);
+    uint64_t c = (uint64_t)clock();
+    uint64_t a = (uint64_t)(uintptr_t)&seed;
+    seed = faro_mix64(t ^ (c << 21) ^ a);
+#endif
+    if (seed == 0u) {
+        seed = UINT64_C(0x9e3779b97f4a7c15);
+    }
+    return seed;
+}
+
+static void faro_rt_init_once_impl(void) {
+    faro_g_max_heap_bytes = faro_parse_heap_limit_env();
+    faro_g_hash_seed = faro_init_hash_seed_value();
+}
+
+static inline void faro_rt_ensure_init(void) {
+#if FARO_HOST_POSIX
+    pthread_once(&faro_g_rt_init_once, faro_rt_init_once_impl);
+#else
+    int state = atomic_load_explicit(&faro_g_rt_init_state, memory_order_acquire);
+    if (state == 2) {
+        return;
+    }
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &faro_g_rt_init_state, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        faro_rt_init_once_impl();
+        atomic_store_explicit(&faro_g_rt_init_state, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&faro_g_rt_init_state, memory_order_acquire) != 2) {
+            faro_hw_pause();
+        }
+    }
+#endif
+}
+
+static inline void faro_heap_reserve(size_t bytes) {
+    faro_rt_ensure_init();
+    size_t limit = faro_g_max_heap_bytes;
+    if (limit == 0u) {
+        atomic_fetch_add_explicit(&faro_g_live_heap_bytes, bytes, memory_order_relaxed);
+        return;
+    }
+    size_t cur = atomic_load_explicit(&faro_g_live_heap_bytes, memory_order_relaxed);
+    for (;;) {
+        if (bytes > limit || cur > limit - bytes) {
+            faro_trap("oom", "heap limit exceeded", __FILE__, (uint32_t)__LINE__);
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &faro_g_live_heap_bytes, &cur, cur + bytes,
+                memory_order_relaxed, memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+static inline void faro_heap_release(size_t bytes) {
+    atomic_fetch_sub_explicit(&faro_g_live_heap_bytes, bytes, memory_order_relaxed);
+}
+
+void faro_secure_zero(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0u) {
+        return;
+    }
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len > 0u) {
+        *p = 0u;
+        p += 1;
+        len -= 1u;
+    }
+}
 
 static inline FaroRcHeader *faro_rc_hdr_mut(void *payload) {
     return (FaroRcHeader *)((char *)payload - sizeof(FaroRcHeader));
@@ -86,8 +213,10 @@ void *faro_rc_alloc(size_t payload_size, uint32_t tag, FaroDropFn drop_fn) {
         faro_trap("overflow", "allocation size overflow", __FILE__, (uint32_t)__LINE__);
     }
     size_t total = sizeof(FaroRcHeader) + payload_size;
+    faro_heap_reserve(total);
     FaroRcHeader *hdr = (FaroRcHeader *)malloc(total);
     if (hdr == NULL) {
+        faro_heap_release(total);
         faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
     }
     hdr->rc = 1;
@@ -126,11 +255,13 @@ void faro_rc_dec(void *payload) {
         should_free = (prev == 1);
     }
     if (should_free) {
+        size_t total = sizeof(FaroRcHeader) + hdr->alloc_size;
         FaroDropFn drop_fn = hdr->drop_fn;
         if (drop_fn != NULL) {
             drop_fn(payload);
         }
         atomic_fetch_sub_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
+        faro_heap_release(total);
         free(hdr);
     }
 }
@@ -185,8 +316,13 @@ int64_t faro_rt_live_allocs(void) {
     return atomic_load_explicit(&faro_g_live_allocs, memory_order_seq_cst);
 }
 
+size_t faro_rt_live_heap_bytes(void) {
+    return atomic_load_explicit(&faro_g_live_heap_bytes, memory_order_seq_cst);
+}
+
 void faro_rt_reset_stats(void) {
     atomic_store_explicit(&faro_g_live_allocs, 0, memory_order_seq_cst);
+    atomic_store_explicit(&faro_g_live_heap_bytes, 0, memory_order_seq_cst);
 }
 
 /* Checked signed arithmetic (no C signed-overflow UB) */
@@ -710,6 +846,10 @@ void faro_slice_bounds_check(size_t idx, size_t len, const char *file, uint32_t 
     }
 }
 
+typedef struct FaroHeapHdr {
+    _Alignas(max_align_t) size_t size;
+} FaroHeapHdr;
+
 /* Internal overflow-checked tracked heap allocation helpers */
 static size_t faro_rt_mul_size(size_t a, size_t b) {
     if (b != 0u && a > SIZE_MAX / b) {
@@ -722,31 +862,48 @@ static void *faro_rt_malloc(size_t size) {
     if (size == 0u) {
         return NULL;
     }
-    void *p = malloc(size);
-    if (p == NULL) {
+    if (size > SIZE_MAX - sizeof(FaroHeapHdr)) {
+        faro_trap("overflow", "allocation size overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    size_t total = sizeof(FaroHeapHdr) + size;
+    faro_heap_reserve(total);
+    FaroHeapHdr *hdr = (FaroHeapHdr *)malloc(total);
+    if (hdr == NULL) {
+        faro_heap_release(total);
         faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
     }
+    hdr->size = size;
     atomic_fetch_add_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
-    return p;
+    return (void *)(hdr + 1);
 }
 
 static void *faro_rt_calloc(size_t count, size_t elem_size) {
-    size_t total = faro_rt_mul_size(count, elem_size);
-    if (total == 0u) {
+    size_t payload = faro_rt_mul_size(count, elem_size);
+    if (payload == 0u) {
         return NULL;
     }
-    void *p = calloc(count, elem_size);
-    if (p == NULL) {
+    if (payload > SIZE_MAX - sizeof(FaroHeapHdr)) {
+        faro_trap("overflow", "allocation size overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    size_t total = sizeof(FaroHeapHdr) + payload;
+    faro_heap_reserve(total);
+    FaroHeapHdr *hdr = (FaroHeapHdr *)calloc(1u, total);
+    if (hdr == NULL) {
+        faro_heap_release(total);
         faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
     }
+    hdr->size = payload;
     atomic_fetch_add_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
-    return p;
+    return (void *)(hdr + 1);
 }
 
 static void faro_rt_free(void *ptr) {
     if (ptr != NULL) {
+        FaroHeapHdr *hdr = ((FaroHeapHdr *)ptr) - 1;
+        size_t total = sizeof(FaroHeapHdr) + hdr->size;
         atomic_fetch_sub_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
-        free(ptr);
+        faro_heap_release(total);
+        free(hdr);
     }
 }
 
@@ -758,22 +915,39 @@ static void *faro_rt_realloc(void *ptr, size_t new_size) {
     if (ptr == NULL) {
         return faro_rt_malloc(new_size);
     }
-    void *p = realloc(ptr, new_size);
-    if (p == NULL) {
+    if (new_size > SIZE_MAX - sizeof(FaroHeapHdr)) {
+        faro_trap("overflow", "allocation size overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroHeapHdr *hdr = ((FaroHeapHdr *)ptr) - 1;
+    size_t old_size = hdr->size;
+    if (new_size > old_size) {
+        faro_heap_reserve(new_size - old_size);
+    }
+    FaroHeapHdr *nhdr = (FaroHeapHdr *)realloc(hdr, sizeof(FaroHeapHdr) + new_size);
+    if (nhdr == NULL) {
+        if (new_size > old_size) {
+            faro_heap_release(new_size - old_size);
+        }
         faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
     }
-    return p;
+    nhdr->size = new_size;
+    if (new_size < old_size) {
+        faro_heap_release(old_size - new_size);
+    }
+    return (void *)(nhdr + 1);
 }
 
-/* FNV-1a 64-bit hash & FaroElemOps helpers */
+/* Keyed FNV-1a 64-bit hash (HashDoS protection) & FaroElemOps helpers */
 static uint64_t faro_fnv1a64(const void *data, size_t len) {
-    uint64_t h = UINT64_C(14695981039346656037);
+    faro_rt_ensure_init();
+    uint64_t seed = faro_g_hash_seed;
+    uint64_t h = UINT64_C(14695981039346656037) ^ seed;
     const uint8_t *bytes = (const uint8_t *)data;
     for (size_t i = 0u; i < len; i += 1u) {
         h ^= (uint64_t)bytes[i];
         h *= UINT64_C(1099511628211);
     }
-    return h;
+    return faro_mix64(h ^ seed);
 }
 
 static inline void faro_elem_move(size_t elem_size, void *dst, const void *src) {
@@ -808,7 +982,12 @@ static inline bool faro_elem_eq(const FaroElemOps *ops, const void *a, const voi
 
 static inline uint64_t faro_elem_hash(const FaroElemOps *ops, const void *elem) {
     if (ops->hash_elem != NULL) {
-        return ops->hash_elem(elem);
+        uint64_t h = ops->hash_elem(elem);
+        if (ops->hash_elem != faro_str_elem_hash) {
+            faro_rt_ensure_init();
+            h = faro_mix64(h ^ faro_g_hash_seed);
+        }
+        return h;
     }
     if (ops->elem_size == 0u) {
         return faro_fnv1a64(NULL, 0u);
@@ -4326,6 +4505,7 @@ uint64_t faro_rand_u64(void) {
     }
     uint64_t val = 0u;
     memcpy(&val, buf, sizeof(val));
+    faro_secure_zero(buf, sizeof(buf));
     return val;
 #else
     faro_trap("unsupported", "CSPRNG unavailable on this target", __FILE__, (uint32_t)__LINE__);

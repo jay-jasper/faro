@@ -323,8 +323,9 @@ fn json_parse_number(src: str, inout p: JsonParser) -> i64 {
 fn json_parse_array(src: str, inout p: JsonParser) -> i64 {
     p.pos = p.pos + 1
     p.depth = p.depth + 1
-    if p.depth > 256 {
+    if p.depth > 64 {
         json_fail(inout p, "nesting depth exceeded")
+        p.depth = p.depth - 1
         return -1
     }
     let mut items: Vec<i64> = Vec.new()
@@ -388,8 +389,9 @@ fn json_parse_array(src: str, inout p: JsonParser) -> i64 {
 fn json_parse_object(src: str, inout p: JsonParser) -> i64 {
     p.pos = p.pos + 1
     p.depth = p.depth + 1
-    if p.depth > 256 {
+    if p.depth > 64 {
         json_fail(inout p, "nesting depth exceeded")
+        p.depth = p.depth - 1
         return -1
     }
     let mut keys: Vec<String> = Vec.new()

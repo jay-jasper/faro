@@ -82,3 +82,37 @@ fn test_path_extension_stem_and_with_extension() {
     assert(path_with_extension("/", "md").as_str().eq("/"))
     assert(path_with_extension("", "md").as_str().eq(""))
 }
+
+@test
+fn test_path_safe_join() {
+    match path_safe_join("/srv/www", "sub/file.txt") {
+        Some(p) => assert(p.as_str().eq("/srv/www/sub/file.txt")),
+        None => assert(false),
+    }
+    match path_safe_join("/srv/www/", "a/../sub/file.txt") {
+        Some(p) => assert(p.as_str().eq("/srv/www/sub/file.txt")),
+        None => assert(false),
+    }
+    match path_safe_join("/srv/www", "../etc/passwd") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match path_safe_join("/srv/www", "/etc/passwd") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match path_safe_join("/srv/www", "a/../../b") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    let mut nul_sb = StringBuilder.new()
+    nul_sb.push_str("sub/file")
+    nul_sb.push_byte(0x00)
+    nul_sb.push_str(".txt")
+    let nul_rel = nul_sb.finish()
+    match path_safe_join("/srv/www", nul_rel.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+}

@@ -185,3 +185,79 @@ pub fn path_with_extension(p: str, ext: str) -> String uses [Alloc] {
     }
     return path_join(parent.as_str(), new_name.as_str())
 }
+
+fn path_has_nul(s: str) -> bool {
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        if s.byte_at(i) == 0x00 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn path_safe_join(base_dir: str, user_rel: str) -> Option<String> uses [Alloc] {
+    if path_has_nul(base_dir) || path_has_nul(user_rel) {
+        return None
+    }
+    if path_is_abs(user_rel) {
+        return None
+    }
+    let mut segs: Vec<String> = Vec.new()
+    let n = user_rel.len()
+    let mut i: usize = 0
+    while i < n {
+        while i < n && user_rel.byte_at(i) == 0x2F {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let seg_start = i
+        while i < n && user_rel.byte_at(i) != 0x2F {
+            i = i + 1
+        }
+        let seg = user_rel.slice(seg_start, i)
+        if seg.eq(".") {
+            continue
+        }
+        if seg.eq("..") {
+            if segs.is_empty() {
+                return None
+            }
+            let _ = segs.pop()
+        } else {
+            segs.push(seg.to_string())
+        }
+    }
+
+    let norm_base = if base_dir.is_empty() {
+        "".to_string()
+    } else {
+        path_normalize(base_dir)
+    }
+
+    if segs.is_empty() {
+        if norm_base.is_empty() {
+            return Some(".".to_string())
+        }
+        return Some(norm_base)
+    }
+
+    let mut sb = StringBuilder.new()
+    let mut k: usize = 0
+    while k < segs.len() {
+        if k > 0 {
+            sb.push_byte(0x2F)
+        }
+        sb.push_str(segs[k].as_str())
+        k = k + 1
+    }
+    let rel_clean = sb.finish()
+    if norm_base.is_empty() {
+        return Some(rel_clean)
+    }
+    return Some(path_join(norm_base.as_str(), rel_clean.as_str()))
+}

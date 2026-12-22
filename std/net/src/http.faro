@@ -80,8 +80,8 @@ fn http_match_at(hay: str, offset: usize, needle: str) -> bool {
     return true
 }
 
-fn http_find_sub(hay: str, needle: str, start: usize) -> i64 {
-    let hlen = hay.len()
+fn http_find_sub_bounded(hay: str, needle: str, start: usize, max_end: usize) -> i64 {
+    let hlen = if max_end < hay.len() { max_end } else { hay.len() }
     let nlen = needle.len()
     if nlen == 0 {
         if start <= hlen {
@@ -101,6 +101,10 @@ fn http_find_sub(hay: str, needle: str, start: usize) -> i64 {
         i = i + 1
     }
     return -1
+}
+
+fn http_find_sub(hay: str, needle: str, start: usize) -> i64 {
+    return http_find_sub_bounded(hay, needle, start, hay.len())
 }
 
 fn http_find_byte(s: str, b: u8, start: usize, end: usize) -> i64 {
@@ -145,12 +149,66 @@ fn http_has_crlf(s: str) -> bool {
     let mut i: usize = 0
     while i < n {
         let b = s.byte_at(i)
-        if b == 0x0D || b == 0x0A {
+        if b == 0x00 || b == 0x0D || b == 0x0A {
             return true
         }
         i = i + 1
     }
     return false
+}
+
+fn http_parse_content_length(s: str) -> i64 {
+    let n = s.len()
+    if n == 0 || n > 10 {
+        return -1
+    }
+    let mut val: i64 = 0
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            return -1
+        }
+        val = val * 10 + i64.from_u8(b - 0x30)
+        if val > 4194304 {
+            return -1
+        }
+        i = i + 1
+    }
+    return val
+}
+
+fn http_validate_headers_security(headers: Vec<HttpHeader>) -> bool {
+    let mut cl_count: i64 = 0
+    let mut te_count: i64 = 0
+    let mut i: usize = 0
+    while i < headers.len() {
+        let h = headers.at(i)
+        let name = h.name.as_str()
+        let val = h.value.as_str()
+        if http_has_ctl_or_space(name) || http_has_crlf(val) {
+            return false
+        }
+        if http_ascii_eq_ignore_case(name, "Content-Length") {
+            cl_count = cl_count + 1
+            if cl_count > 1 {
+                return false
+            }
+            if http_parse_content_length(val) < 0 {
+                return false
+            }
+        } else if http_ascii_eq_ignore_case(name, "Transfer-Encoding") {
+            te_count = te_count + 1
+            if te_count > 1 || val.is_empty() {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    if cl_count > 0 && te_count > 0 {
+        return false
+    }
+    return true
 }
 
 fn http_is_valid_version(v: str) -> bool {
@@ -194,11 +252,17 @@ fn http_parse_status_code(s: str) -> i64 {
 
 fn http_parse_headers_block(block: str, inout out: Vec<HttpHeader>) -> bool uses [Alloc] {
     let blen = block.len()
+    if blen > 8192 {
+        return false
+    }
     if blen == 0 {
         return true
     }
     let mut pos: usize = 0
     while pos <= blen {
+        if out.len() >= 100 {
+            return false
+        }
         let next_crlf = http_find_sub(block, "\r\n", pos)
         let line_end = if next_crlf < 0 { blen } else { usize.from_i64(next_crlf) }
         let line = block.slice(pos, line_end)
@@ -250,13 +314,19 @@ pub fn http_status_reason(status: i64) -> String uses [Alloc] {
 }
 
 pub fn http_parse_request(raw: str) -> HttpRequest uses [Alloc] {
-    let hdr_end = http_find_sub(raw, "\r\n\r\n", 0)
+    let hdr_end = http_find_sub_bounded(raw, "\r\n\r\n", 0, 8196)
     if hdr_end <= 0 {
         return http_invalid_request()
     }
     let uhdr_end = usize.from_i64(hdr_end)
+    if uhdr_end > 8192 {
+        return http_invalid_request()
+    }
     let head = raw.slice(0, uhdr_end)
     let body = raw.slice(uhdr_end + 4, raw.len())
+    if body.len() > 4194304 {
+        return http_invalid_request()
+    }
 
     let first_crlf = http_find_sub(head, "\r\n", 0)
     let req_line = if first_crlf < 0 { head } else { head.slice(0, usize.from_i64(first_crlf)) }
@@ -287,7 +357,7 @@ pub fn http_parse_request(raw: str) -> HttpRequest uses [Alloc] {
     if method.is_empty() || http_has_ctl_or_space(method) {
         return http_invalid_request()
     }
-    if path.is_empty() || http_has_ctl_or_space(path) {
+    if path.is_empty() || path.len() > 2048 || http_has_ctl_or_space(path) {
         return http_invalid_request()
     }
     if !http_is_valid_version(version) {
@@ -296,6 +366,9 @@ pub fn http_parse_request(raw: str) -> HttpRequest uses [Alloc] {
 
     let mut headers: Vec<HttpHeader> = Vec.new()
     if !http_parse_headers_block(headers_block, inout headers) {
+        return http_invalid_request()
+    }
+    if !http_validate_headers_security(headers) {
         return http_invalid_request()
     }
 
@@ -328,13 +401,19 @@ pub fn http_format_response(status: i64, content_type: str, body: str) -> String
 }
 
 pub fn http_parse_response(raw: str) -> HttpResponse uses [Alloc] {
-    let hdr_end = http_find_sub(raw, "\r\n\r\n", 0)
+    let hdr_end = http_find_sub_bounded(raw, "\r\n\r\n", 0, 8196)
     if hdr_end <= 0 {
         return http_invalid_response()
     }
     let uhdr_end = usize.from_i64(hdr_end)
+    if uhdr_end > 8192 {
+        return http_invalid_response()
+    }
     let head = raw.slice(0, uhdr_end)
     let body = raw.slice(uhdr_end + 4, raw.len())
+    if body.len() > 4194304 {
+        return http_invalid_response()
+    }
 
     let first_crlf = http_find_sub(head, "\r\n", 0)
     let status_line = if first_crlf < 0 { head } else { head.slice(0, usize.from_i64(first_crlf)) }
@@ -373,6 +452,9 @@ pub fn http_parse_response(raw: str) -> HttpResponse uses [Alloc] {
 
     let mut headers: Vec<HttpHeader> = Vec.new()
     if !http_parse_headers_block(headers_block, inout headers) {
+        return http_invalid_response()
+    }
+    if !http_validate_headers_security(headers) {
         return http_invalid_response()
     }
 

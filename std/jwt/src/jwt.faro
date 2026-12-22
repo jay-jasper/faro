@@ -172,6 +172,409 @@ pub fn jwt_sign_hs256(payload_json: str, secret: str) -> String uses [Alloc] {
     return out_sb.finish()
 }
 
+fn jwt_is_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+}
+
+fn jwt_skip_ws(s: str, inout pos: usize) {
+    let n = s.len()
+    while pos < n && jwt_is_ws(s.byte_at(pos)) {
+        pos = pos + 1
+    }
+}
+
+fn jwt_parse_json_str(s: str, inout pos: usize, inout ok: bool) -> String uses [Alloc] {
+    let n = s.len()
+    if pos >= n || s.byte_at(pos) != 0x22 {
+        ok = false
+        return "".to_string()
+    }
+    pos = pos + 1
+    let mut sb = StringBuilder.new()
+    let mut closed = false
+    while pos < n {
+        let b = s.byte_at(pos)
+        if b == 0x22 {
+            pos = pos + 1
+            closed = true
+            break
+        }
+        if b < 0x20 {
+            ok = false
+            return "".to_string()
+        }
+        if b == 0x5C {
+            pos = pos + 1
+            if pos >= n {
+                ok = false
+                return "".to_string()
+            }
+            let esc = s.byte_at(pos)
+            pos = pos + 1
+            if esc == 0x22 || esc == 0x5C || esc == 0x2F {
+                sb.push_byte(esc)
+            } else if esc == 0x62 {
+                sb.push_byte(0x08)
+            } else if esc == 0x66 {
+                sb.push_byte(0x0C)
+            } else if esc == 0x6E {
+                sb.push_byte(0x0A)
+            } else if esc == 0x72 {
+                sb.push_byte(0x0D)
+            } else if esc == 0x74 {
+                sb.push_byte(0x09)
+            } else if esc == 0x75 {
+                if pos + 4 > n {
+                    ok = false
+                    return "".to_string()
+                }
+                pos = pos + 4
+            } else {
+                ok = false
+                return "".to_string()
+            }
+        } else {
+            sb.push_byte(b)
+            pos = pos + 1
+        }
+    }
+    let out = sb.finish()
+    if !closed {
+        ok = false
+        return "".to_string()
+    }
+    ok = true
+    return out
+}
+
+fn jwt_skip_json_value(s: str, inout pos: usize, depth: i64) -> bool uses [Alloc] {
+    if depth > 64 {
+        return false
+    }
+    jwt_skip_ws(s, inout pos)
+    let n = s.len()
+    if pos >= n {
+        return false
+    }
+    let b = s.byte_at(pos)
+    if b == 0x22 {
+        let mut str_ok = true
+        let _ = jwt_parse_json_str(s, inout pos, inout str_ok)
+        return str_ok
+    }
+    if b == 0x7B {
+        pos = pos + 1
+        jwt_skip_ws(s, inout pos)
+        if pos < n && s.byte_at(pos) == 0x7D {
+            pos = pos + 1
+            return true
+        }
+        while true {
+            jwt_skip_ws(s, inout pos)
+            let mut k_ok = true
+            let _ = jwt_parse_json_str(s, inout pos, inout k_ok)
+            if !k_ok {
+                return false
+            }
+            jwt_skip_ws(s, inout pos)
+            if pos >= n || s.byte_at(pos) != 0x3A {
+                return false
+            }
+            pos = pos + 1
+            if !jwt_skip_json_value(s, inout pos, depth + 1) {
+                return false
+            }
+            jwt_skip_ws(s, inout pos)
+            if pos >= n {
+                return false
+            }
+            let sep = s.byte_at(pos)
+            if sep == 0x7D {
+                pos = pos + 1
+                return true
+            }
+            if sep != 0x2C {
+                return false
+            }
+            pos = pos + 1
+        }
+    }
+    if b == 0x5B {
+        pos = pos + 1
+        jwt_skip_ws(s, inout pos)
+        if pos < n && s.byte_at(pos) == 0x5D {
+            pos = pos + 1
+            return true
+        }
+        while true {
+            if !jwt_skip_json_value(s, inout pos, depth + 1) {
+                return false
+            }
+            jwt_skip_ws(s, inout pos)
+            if pos >= n {
+                return false
+            }
+            let sep = s.byte_at(pos)
+            if sep == 0x5D {
+                pos = pos + 1
+                return true
+            }
+            if sep != 0x2C {
+                return false
+            }
+            pos = pos + 1
+        }
+    }
+    if b == 0x74 && pos + 4 <= n && s.slice(pos, pos + 4).eq("true") {
+        pos = pos + 4
+        return true
+    }
+    if b == 0x66 && pos + 5 <= n && s.slice(pos, pos + 5).eq("false") {
+        pos = pos + 5
+        return true
+    }
+    if b == 0x6E && pos + 4 <= n && s.slice(pos, pos + 4).eq("null") {
+        pos = pos + 4
+        return true
+    }
+    if b == 0x2D || (b >= 0x30 && b <= 0x39) {
+        if b == 0x2D {
+            pos = pos + 1
+        }
+        if pos >= n || s.byte_at(pos) < 0x30 || s.byte_at(pos) > 0x39 {
+            return false
+        }
+        while pos < n && s.byte_at(pos) >= 0x30 && s.byte_at(pos) <= 0x39 {
+            pos = pos + 1
+        }
+        if pos < n && s.byte_at(pos) == 0x2E {
+            pos = pos + 1
+            if pos >= n || s.byte_at(pos) < 0x30 || s.byte_at(pos) > 0x39 {
+                return false
+            }
+            while pos < n && s.byte_at(pos) >= 0x30 && s.byte_at(pos) <= 0x39 {
+                pos = pos + 1
+            }
+        }
+        if pos < n && (s.byte_at(pos) == 0x65 || s.byte_at(pos) == 0x45) {
+            pos = pos + 1
+            if pos < n && (s.byte_at(pos) == 0x2B || s.byte_at(pos) == 0x2D) {
+                pos = pos + 1
+            }
+            if pos >= n || s.byte_at(pos) < 0x30 || s.byte_at(pos) > 0x39 {
+                return false
+            }
+            while pos < n && s.byte_at(pos) >= 0x30 && s.byte_at(pos) <= 0x39 {
+                pos = pos + 1
+            }
+        }
+        return true
+    }
+    return false
+}
+
+fn jwt_parse_json_i64(s: str, inout pos: usize, inout ok: bool) -> i64 {
+    let n = s.len()
+    jwt_skip_ws(s, inout pos)
+    if pos >= n {
+        ok = false
+        return 0
+    }
+    let mut neg = false
+    if s.byte_at(pos) == 0x2D {
+        neg = true
+        pos = pos + 1
+    }
+    if pos >= n || s.byte_at(pos) < 0x30 || s.byte_at(pos) > 0x39 {
+        ok = false
+        return 0
+    }
+    if s.byte_at(pos) == 0x30 {
+        pos = pos + 1
+        if pos < n && s.byte_at(pos) >= 0x30 && s.byte_at(pos) <= 0x39 {
+            ok = false
+            return 0
+        }
+        ok = true
+        return 0
+    }
+    let min_div10: i64 = -922337203685477580
+    let mut acc: i64 = 0
+    while pos < n && s.byte_at(pos) >= 0x30 && s.byte_at(pos) <= 0x39 {
+        let d = i64.from_u8(s.byte_at(pos) - 0x30)
+        if acc < min_div10 || (acc == min_div10 && d > 8) || (!neg && acc == min_div10 && d == 8) {
+            ok = false
+            return 0
+        }
+        acc = acc * 10 - d
+        pos = pos + 1
+    }
+    ok = true
+    if neg {
+        return acc
+    }
+    return -acc
+}
+
+fn jwt_extract_header_alg(header_json: str) -> Option<String> uses [Alloc] {
+    let n = header_json.len()
+    let mut pos: usize = 0
+    jwt_skip_ws(header_json, inout pos)
+    if pos >= n || header_json.byte_at(pos) != 0x7B {
+        return None
+    }
+    pos = pos + 1
+    jwt_skip_ws(header_json, inout pos)
+    if pos < n && header_json.byte_at(pos) == 0x7D {
+        return None
+    }
+
+    let mut has_alg = false
+    let mut alg_val = "".to_string()
+    while true {
+        jwt_skip_ws(header_json, inout pos)
+        let mut k_ok = true
+        let key = jwt_parse_json_str(header_json, inout pos, inout k_ok)
+        if !k_ok {
+            return None
+        }
+        jwt_skip_ws(header_json, inout pos)
+        if pos >= n || header_json.byte_at(pos) != 0x3A {
+            return None
+        }
+        pos = pos + 1
+        jwt_skip_ws(header_json, inout pos)
+
+        if key.as_str().eq("alg") {
+            if has_alg {
+                return None
+            }
+            let mut v_ok = true
+            let v = jwt_parse_json_str(header_json, inout pos, inout v_ok)
+            if !v_ok {
+                return None
+            }
+            alg_val = v
+            has_alg = true
+        } else {
+            if !jwt_skip_json_value(header_json, inout pos, 1) {
+                return None
+            }
+        }
+
+        jwt_skip_ws(header_json, inout pos)
+        if pos >= n {
+            return None
+        }
+        let sep = header_json.byte_at(pos)
+        if sep == 0x7D {
+            pos = pos + 1
+            break
+        }
+        if sep != 0x2C {
+            return None
+        }
+        pos = pos + 1
+    }
+
+    jwt_skip_ws(header_json, inout pos)
+    if pos != n || !has_alg {
+        return None
+    }
+    return Some(alg_val)
+}
+
+fn jwt_validate_time_claims(payload_json: str, now_unix: i64) -> Option<String> uses [Alloc] {
+    let n = payload_json.len()
+    let mut pos: usize = 0
+    jwt_skip_ws(payload_json, inout pos)
+    if pos >= n || payload_json.byte_at(pos) != 0x7B {
+        return Some("invalid payload json".to_string())
+    }
+    pos = pos + 1
+    jwt_skip_ws(payload_json, inout pos)
+    if pos < n && payload_json.byte_at(pos) == 0x7D {
+        pos = pos + 1
+        jwt_skip_ws(payload_json, inout pos)
+        if pos != n {
+            return Some("trailing payload json".to_string())
+        }
+        return None
+    }
+
+    let mut has_exp = false
+    let mut exp_val: i64 = 0
+    let mut has_nbf = false
+    let mut nbf_val: i64 = 0
+
+    while true {
+        jwt_skip_ws(payload_json, inout pos)
+        let mut k_ok = true
+        let key = jwt_parse_json_str(payload_json, inout pos, inout k_ok)
+        if !k_ok {
+            return Some("invalid payload json".to_string())
+        }
+        jwt_skip_ws(payload_json, inout pos)
+        if pos >= n || payload_json.byte_at(pos) != 0x3A {
+            return Some("invalid payload json".to_string())
+        }
+        pos = pos + 1
+        jwt_skip_ws(payload_json, inout pos)
+
+        if key.as_str().eq("exp") {
+            if has_exp {
+                return Some("duplicate exp claim".to_string())
+            }
+            let mut iv_ok = true
+            exp_val = jwt_parse_json_i64(payload_json, inout pos, inout iv_ok)
+            if !iv_ok {
+                return Some("invalid exp claim".to_string())
+            }
+            has_exp = true
+        } else if key.as_str().eq("nbf") {
+            if has_nbf {
+                return Some("duplicate nbf claim".to_string())
+            }
+            let mut iv_ok = true
+            nbf_val = jwt_parse_json_i64(payload_json, inout pos, inout iv_ok)
+            if !iv_ok {
+                return Some("invalid nbf claim".to_string())
+            }
+            has_nbf = true
+        } else {
+            if !jwt_skip_json_value(payload_json, inout pos, 1) {
+                return Some("invalid payload json".to_string())
+            }
+        }
+
+        jwt_skip_ws(payload_json, inout pos)
+        if pos >= n {
+            return Some("invalid payload json".to_string())
+        }
+        let sep = payload_json.byte_at(pos)
+        if sep == 0x7D {
+            pos = pos + 1
+            break
+        }
+        if sep != 0x2C {
+            return Some("invalid payload json".to_string())
+        }
+        pos = pos + 1
+    }
+
+    jwt_skip_ws(payload_json, inout pos)
+    if pos != n {
+        return Some("trailing payload json".to_string())
+    }
+    if has_exp && now_unix >= exp_val {
+        return Some("token expired".to_string())
+    }
+    if has_nbf && now_unix < nbf_val {
+        return Some("token not yet valid".to_string())
+    }
+    return None
+}
+
 pub fn jwt_verify_hs256(token: str, secret: str) -> JwtVerifyResult uses [Alloc] {
     let n = token.len()
     let mut dot1: usize = n
@@ -200,16 +603,25 @@ pub fn jwt_verify_hs256(token: str, secret: str) -> JwtVerifyResult uses [Alloc]
         return jwt_verify_err("malformed token: empty segment")
     }
 
-    let signing_input = token.slice(0, dot2)
-    let expected_sig = jwt_hmac_sha256_b64url(secret, signing_input)
-    if !ct_eq_str(sig_b64, expected_sig.as_str()) {
-        return jwt_verify_err("invalid signature")
-    }
-
     let mut header_json = "".to_string()
     match base64url_decode_str(header_b64) {
         Some(h) => { header_json = h },
         None => return jwt_verify_err("invalid base64url header"),
+    }
+
+    match jwt_extract_header_alg(header_json.as_str()) {
+        Some(alg) => {
+            if !alg.as_str().eq("HS256") {
+                return jwt_verify_err("unsupported or mismatched jwt alg: expected HS256")
+            }
+        },
+        None => return jwt_verify_err("missing or invalid jwt alg"),
+    }
+
+    let signing_input = token.slice(0, dot2)
+    let expected_sig = jwt_hmac_sha256_b64url(secret, signing_input)
+    if !ct_eq_str(sig_b64, expected_sig.as_str()) {
+        return jwt_verify_err("invalid signature")
     }
 
     let mut payload_json = "".to_string()
@@ -224,4 +636,15 @@ pub fn jwt_verify_hs256(token: str, secret: str) -> JwtVerifyResult uses [Alloc]
         payload_json: payload_json,
         error: "".to_string(),
     )
+}
+
+pub fn jwt_verify_hs256_strict(token: str, secret: str, now_unix: i64) -> JwtVerifyResult uses [Alloc] {
+    let res = jwt_verify_hs256(token, secret)
+    if !res.valid {
+        return res
+    }
+    match jwt_validate_time_claims(res.payload_json.as_str(), now_unix) {
+        Some(err_msg) => return jwt_verify_err(err_msg.as_str()),
+        None => return res,
+    }
 }

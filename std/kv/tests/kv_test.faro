@@ -271,3 +271,67 @@ fn test_kv_compact_reduces_wal_and_preserves_live_keys() {
         Err(_) => assert(false),
     }
 }
+
+@test
+fn test_kv_crc32_wal_and_torn_tail_recovery() {
+    let wal_path = kv_test_temp_path("crc32_torn")
+    if fs_exists(wal_path.as_str()) {
+        let _ = fs_remove_file(wal_path.as_str())
+    }
+
+    let mut db1 = kv_open(wal_path.as_str())
+    match kv_put(inout db1, "alpha", "one") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match kv_put(inout db1, "beta", "two") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    // Verify new WAL uses pipe-delimited CRC32|OP|KEY|VAL lines and append bad CRC32 + torn tail
+    match fs_read_text(wal_path.as_str()) {
+        Ok(raw) => {
+            assert(raw.as_str().contains("|P|"))
+            let mut sb = StringBuilder.new()
+            sb.push_str(raw.as_str())
+            sb.push_str("deadbeef|P|67616d6d61|7468726565\n")
+            sb.push_str("12345678|P|6465")
+            let broken = sb.finish()
+            match fs_write_text(wal_path.as_str(), broken.as_str()) {
+                Ok(_) => {},
+                Err(_) => assert(false),
+            }
+        },
+        Err(_) => assert(false),
+    }
+
+    let mut db2 = kv_open(wal_path.as_str())
+    assert(db2.recovered_corrupt == 2)
+    assert(kv_len(db2) == 2)
+    match kv_get(db2, "alpha") {
+        Some(v) => assert(v.as_str().eq("one")),
+        None => assert(false),
+    }
+    match kv_get(db2, "beta") {
+        Some(v) => assert(v.as_str().eq("two")),
+        None => assert(false),
+    }
+    match kv_get(db2, "gamma") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    match kv_compact(inout db2) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    let db3 = kv_open(wal_path.as_str())
+    assert(db3.recovered_corrupt == 0)
+    assert(kv_len(db3) == 2)
+
+    match fs_remove_file(wal_path.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}

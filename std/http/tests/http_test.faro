@@ -330,3 +330,71 @@ fn test_http_post_and_cors() {
 
     Task.scope_end(sc)
 }
+
+@test
+fn test_http_security_limits_crlf_and_smuggling() {
+    // 1. Oversized headers (> 8192 bytes)
+    let mut big_hdr = StringBuilder.new()
+    big_hdr.push_str("GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Pad: ")
+    let mut pi: i64 = 0
+    while pi < 8300 {
+        big_hdr.push_byte(0x41)
+        pi = pi + 1
+    }
+    big_hdr.push_str("\r\n\r\n")
+    let req_big_hdr = big_hdr.finish()
+    assert(!http_parse_request(req_big_hdr.as_str()).ok)
+
+    // 2. Too many headers (> 100)
+    let mut many_hdr = StringBuilder.new()
+    many_hdr.push_str("GET /ok HTTP/1.1\r\n")
+    let mut hi: i64 = 0
+    while hi < 101 {
+        many_hdr.push_str("X-H")
+        many_hdr.push_str(hi.to_string().as_str())
+        many_hdr.push_str(": v\r\n")
+        hi = hi + 1
+    }
+    many_hdr.push_str("\r\n")
+    let req_many_hdr = many_hdr.finish()
+    assert(!http_parse_request(req_many_hdr.as_str()).ok)
+
+    // 3. Oversized path (> 2048 bytes)
+    let mut long_path = StringBuilder.new()
+    long_path.push_str("GET /")
+    let mut lpi: i64 = 0
+    while lpi < 2050 {
+        long_path.push_byte(0x61)
+        lpi = lpi + 1
+    }
+    long_path.push_str(" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let req_long_path = long_path.finish()
+    assert(!http_parse_request(req_long_path.as_str()).ok)
+
+    // 4. Oversized body (> 4 MiB)
+    let mut big_body = StringBuilder.new()
+    big_body.push_str("POST /upload HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let mut bi: i64 = 0
+    while bi < 4194305 {
+        big_body.push_byte(0x62)
+        bi = bi + 1
+    }
+    let req_big_body = big_body.finish()
+    assert(!http_parse_request(req_big_body.as_str()).ok)
+
+    // 5. CRLF injection in path, header name, header value, and outbound formatter
+    assert(!http_parse_request("GET /a\r\nEvil: 1 HTTP/1.1\r\nHost: localhost\r\n\r\n").ok)
+    assert(!http_parse_request("GET /a HTTP/1.1\r\nX-Bad\nName: 1\r\n\r\n").ok)
+    assert(!http_parse_request("GET /a HTTP/1.1\r\nX-Ok: val\rX-Evil: 1\r\n\r\n").ok)
+    assert(!http_parse_request("GET /a HTTP/1.1\r\nX-Ok: val\nX-Evil: 1\r\n\r\n").ok)
+    assert(http_format_get_request("evil.com\r\nX-Inj: 1", "/").is_empty())
+    assert(http_format_get_request("localhost", "/ok\r\nX-Inj: 1").is_empty())
+    assert(http_format_request("POST", "localhost", "/ok", "text/plain\r\nX-Inj: 1", "hi").is_empty())
+
+    // 6. Request smuggling: Content-Length + Transfer-Encoding, duplicate Content-Length, bad Content-Length
+    assert(!http_parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").ok)
+    assert(!http_parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody").ok)
+    assert(!http_parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5, 10\r\n\r\n").ok)
+    assert(!http_parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n").ok)
+    assert(!http_parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000000\r\n\r\n").ok)
+}

@@ -124,3 +124,72 @@ fn test_jwt_verify_failures_and_edge_cases() {
     assert(bad_payload_res.header_json.len() == 0)
     assert(bad_payload_res.error.len() > 0)
 }
+
+fn jwt_test_sign_custom_hdr(header_json: str, payload_json: str, secret: str) -> String uses [Alloc] {
+    let h_b64 = base64url_encode_str(header_json)
+    let p_b64 = base64url_encode_str(payload_json)
+    let mut in_sb = StringBuilder.new()
+    in_sb.push_str(h_b64.as_str())
+    in_sb.push_byte(0x2E)
+    in_sb.push_str(p_b64.as_str())
+    let si = in_sb.finish()
+    let mac_hex = hmac_sha256_hex(secret, si.as_str())
+    let mut sig_bytes: Vec<u8> = Vec.with_capacity(32)
+    let mut i: usize = 0
+    while i + 1 < mac_hex.len() {
+        let b0 = mac_hex.as_str().byte_at(i)
+        let b1 = mac_hex.as_str().byte_at(i + 1)
+        let hi = if b0 >= 0x61 { i64.from_u8(b0 - 0x61) + 10 } else { i64.from_u8(b0 - 0x30) }
+        let lo = if b1 >= 0x61 { i64.from_u8(b1 - 0x61) + 10 } else { i64.from_u8(b1 - 0x30) }
+        sig_bytes.push(u8.from_i64(hi * 16 + lo))
+        i = i + 2
+    }
+    let sig_b64 = base64url_encode_bytes(sig_bytes)
+    let mut out_sb = StringBuilder.new()
+    out_sb.push_str(si.as_str())
+    out_sb.push_byte(0x2E)
+    out_sb.push_str(sig_b64.as_str())
+    return out_sb.finish()
+}
+
+@test
+fn test_jwt_alg_none_and_strict_claims() {
+    let secret = "strict-test-secret"
+    let payload = "{\"sub\":\"alice\",\"nbf\":1000,\"exp\":2000}"
+
+    // Reject alg: "none" (both unsigned and even if signed with secret)
+    let none_hdr_b64 = base64url_encode_str("{\"alg\":\"none\",\"typ\":\"JWT\"}")
+    let pay_b64 = base64url_encode_str(payload)
+    let mut unsigned_sb = StringBuilder.new()
+    unsigned_sb.push_str(none_hdr_b64.as_str())
+    unsigned_sb.push_byte(0x2E)
+    unsigned_sb.push_str(pay_b64.as_str())
+    unsigned_sb.push_byte(0x2E)
+    let unsigned_none = unsigned_sb.finish()
+    assert(!jwt_verify_hs256(unsigned_none.as_str(), secret).valid)
+    assert(!jwt_verify_hs256_strict(unsigned_none.as_str(), secret, 1500).valid)
+
+    let signed_none = jwt_test_sign_custom_hdr("{\"alg\":\"none\",\"typ\":\"JWT\"}", payload, secret)
+    assert(!jwt_verify_hs256(signed_none.as_str(), secret).valid)
+    assert(!jwt_verify_hs256_strict(signed_none.as_str(), secret, 1500).valid)
+
+    // Reject missing alg and mismatched alg
+    let missing_alg = jwt_test_sign_custom_hdr("{\"typ\":\"JWT\"}", payload, secret)
+    assert(!jwt_verify_hs256(missing_alg.as_str(), secret).valid)
+    let wrong_alg = jwt_test_sign_custom_hdr("{\"alg\":\"RS256\",\"typ\":\"JWT\"}", payload, secret)
+    assert(!jwt_verify_hs256(wrong_alg.as_str(), secret).valid)
+
+    // Strict exp/nbf checks
+    let tok = jwt_sign_hs256(payload, secret)
+    let ok_res = jwt_verify_hs256_strict(tok.as_str(), secret, 1500)
+    assert(ok_res.valid)
+
+    let not_yet = jwt_verify_hs256_strict(tok.as_str(), secret, 999)
+    assert(!not_yet.valid)
+
+    let expired_eq = jwt_verify_hs256_strict(tok.as_str(), secret, 2000)
+    assert(!expired_eq.valid)
+
+    let expired_past = jwt_verify_hs256_strict(tok.as_str(), secret, 2500)
+    assert(!expired_past.valid)
+}

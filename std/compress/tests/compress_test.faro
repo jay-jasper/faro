@@ -195,3 +195,58 @@ fn test_lz77_large_window_beyond_4095_and_adler32_wrap() {
         None => assert(false),
     }
 }
+
+@test
+fn test_lz77_zip_bomb_and_bounded_decompression() {
+    // Craft a compact LZ77 zip bomb: 1 literal 'A' + 20 back-refs of (dist=1, len=250) -> 5001 bytes
+    let mut bomb_sb = StringBuilder.new()
+    bomb_sb.push_byte(0x00)
+    bomb_sb.push_byte(0x41)
+    let mut k: i64 = 0
+    while k < 20 {
+        bomb_sb.push_byte(0x01)
+        bomb_sb.push_byte(0x00)
+        bomb_sb.push_byte(0x01)
+        bomb_sb.push_byte(250)
+        k = k + 1
+    }
+    let bomb = bomb_sb.finish()
+
+    // Bounded decompression rejects output > 1024 bytes
+    match lz77_decompress_bounded(bomb.as_str().to_string(), 1024) {
+        Ok(_) => assert(false),
+        Err(msg) => assert(msg.len() > 0),
+    }
+    // Negative bound rejected
+    match lz77_decompress_bounded(bomb.as_str().to_string(), -1) {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+    // Sufficient bound succeeds
+    match lz77_decompress_bounded(bomb.as_str().to_string(), 6000) {
+        Ok(out) => {
+            assert(out.len() == 5001)
+            assert(out.as_str().byte_at(0) == 0x41)
+            assert(out.as_str().byte_at(5000) == 0x41)
+        },
+        Err(_) => assert(false),
+    }
+
+    // Default decompress_lz77 rejects > 64 MiB zip bomb (264000 * 255 > 67.3 MB > 64 MiB)
+    let mut huge_sb = StringBuilder.new()
+    huge_sb.push_byte(0x00)
+    huge_sb.push_byte(0x41)
+    let mut hk: i64 = 0
+    while hk < 264000 {
+        huge_sb.push_byte(0x01)
+        huge_sb.push_byte(0x00)
+        huge_sb.push_byte(0x01)
+        huge_sb.push_byte(255)
+        hk = hk + 1
+    }
+    let huge_bomb = huge_sb.finish()
+    match decompress_lz77(huge_bomb.as_str()) {
+        Some(_) => assert(false),
+        None => {},
+    }
+}

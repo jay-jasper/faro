@@ -53,10 +53,43 @@ void *faro_rc_reset_reuse(void *payload, size_t new_size, uint32_t tag, FaroDrop
 void faro_rc_mark_mt(void *payload);
 
 int64_t faro_rt_live_allocs(void);
+size_t faro_rt_live_heap_bytes(void);
 void faro_rt_reset_stats(void);
+
+/* Compiler-optimization-proof memory wiping */
+void faro_secure_zero(void *ptr, size_t len);
 
 /* Deterministic runtime trap */
 _Noreturn void faro_trap(const char *kind, const char *msg, const char *file, uint32_t offset);
+
+/* Checked signed-to-unsigned integer conversions */
+static inline size_t faro_usize_from_i64(int64_t val) {
+    if (val < 0 || (uint64_t)val > (uint64_t)SIZE_MAX) {
+        faro_trap("overflow", "i64 to usize conversion out of range", __FILE__, (uint32_t)__LINE__);
+    }
+    return (size_t)val;
+}
+
+static inline uint64_t faro_u64_from_i64(int64_t val) {
+    if (val < 0) {
+        faro_trap("overflow", "negative i64 to u64 conversion", __FILE__, (uint32_t)__LINE__);
+    }
+    return (uint64_t)val;
+}
+
+static inline uint32_t faro_u32_from_i64(int64_t val) {
+    if (val < 0 || val > (int64_t)UINT32_MAX) {
+        faro_trap("overflow", "i64 to u32 conversion out of range", __FILE__, (uint32_t)__LINE__);
+    }
+    return (uint32_t)val;
+}
+
+static inline uint8_t faro_u8_from_i64(int64_t val) {
+    if (val < 0 || val > (int64_t)UINT8_MAX) {
+        faro_trap("overflow", "i64 to u8 conversion out of range", __FILE__, (uint32_t)__LINE__);
+    }
+    return (uint8_t)val;
+}
 
 /* Checked integer arithmetic */
 #define FARO_DECL_SIGNED_ARITH(SUFFIX, T)                                           \

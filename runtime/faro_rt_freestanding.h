@@ -78,6 +78,25 @@ _Noreturn static inline void faro_trap(
 #endif
 }
 
+static inline void faro_secure_zero(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0u) {
+        return;
+    }
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len > 0u) {
+        *p = 0u;
+        p += 1;
+        len -= 1u;
+    }
+}
+
+static inline size_t faro_usize_from_i64(int64_t val) {
+    if (val < 0 || (uint64_t)val > (uint64_t)SIZE_MAX) {
+        faro_trap("overflow", "i64 to usize conversion out of range", __FILE__, (uint32_t)__LINE__);
+    }
+    return (size_t)val;
+}
+
 /* Checked signed arithmetic (no C signed-overflow UB) */
 #define FARO_FS_IMPL_SIGNED_ARITH(SUFFIX, T, T_MIN, T_MAX)                                        \
     static inline T faro_add_##SUFFIX(T a, T b, const char *file, uint32_t offset) {              \
