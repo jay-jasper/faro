@@ -1,0 +1,145 @@
+pub struct UtcDateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millis: i64,
+}
+
+pub fn now_unix_ms() -> i64 uses [Clock] {
+    return Clock.now_unix_ms()
+}
+
+pub fn monotonic_ns() -> i64 uses [Clock] {
+    return Clock.monotonic_ns()
+}
+
+pub fn sleep_ms(ms: i64) uses [Clock] {
+    Clock.sleep_ms(ms)
+}
+
+pub fn elapsed_ms(start_ns: i64, end_ns: i64) -> i64 {
+    return (end_ns - start_ns) / 1000000
+}
+
+fn time_push_padded_digits(inout sb: StringBuilder, val: i64, width: i64) {
+    let s = val.to_string()
+    let mut len = i64.from_usize(s.len())
+    while len < width {
+        sb.push_byte(0x30)
+        len = len + 1
+    }
+    sb.push_str(s.as_str())
+}
+
+pub fn format_duration_ms(ms: i64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut mag = ms
+    if mag < 0 {
+        sb.push_byte(0x2D)
+        mag = -mag
+    }
+    if mag < 1000 {
+        let s = mag.to_string()
+        sb.push_str(s.as_str())
+        sb.push_str("ms")
+        return sb.finish()
+    }
+    if mag < 60000 {
+        let secs = mag / 1000
+        let rem_ms = mag % 1000
+        let s_str = secs.to_string()
+        sb.push_str(s_str.as_str())
+        sb.push_byte(0x2E)
+        time_push_padded_digits(inout sb, rem_ms, 3)
+        sb.push_byte(0x73)
+        return sb.finish()
+    }
+    let total_secs = mag / 1000
+    let rem_ms = mag % 1000
+    let hours = total_secs / 3600
+    let mins = (total_secs % 3600) / 60
+    let secs = total_secs % 60
+    if hours > 0 {
+        let h_str = hours.to_string()
+        sb.push_str(h_str.as_str())
+        sb.push_byte(0x68)
+    }
+    let m_str = mins.to_string()
+    sb.push_str(m_str.as_str())
+    sb.push_byte(0x6D)
+    let sec_str = secs.to_string()
+    sb.push_str(sec_str.as_str())
+    if rem_ms > 0 {
+        sb.push_byte(0x2E)
+        time_push_padded_digits(inout sb, rem_ms, 3)
+    }
+    sb.push_byte(0x73)
+    return sb.finish()
+}
+
+pub fn unix_ms_to_utc(unix_ms: i64) -> UtcDateTime {
+    let mut millis = unix_ms % 1000
+    let mut total_sec = unix_ms / 1000
+    if millis < 0 {
+        millis = millis + 1000
+        total_sec = total_sec - 1
+    }
+
+    let mut sec_of_day = total_sec % 86400
+    let mut days = total_sec / 86400
+    if sec_of_day < 0 {
+        sec_of_day = sec_of_day + 86400
+        days = days - 1
+    }
+
+    let hour = sec_of_day / 3600
+    let minute = (sec_of_day % 3600) / 60
+    let second = sec_of_day % 60
+
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y + (if month <= 2 { 1 } else { 0 })
+
+    return UtcDateTime(
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        millis: millis,
+    )
+}
+
+pub fn format_unix_ms_iso8601(unix_ms: i64) -> String uses [Alloc] {
+    let dt = unix_ms_to_utc(unix_ms)
+    let mut sb = StringBuilder.new()
+    if dt.year < 0 {
+        sb.push_byte(0x2D)
+        time_push_padded_digits(inout sb, -dt.year, 4)
+    } else {
+        time_push_padded_digits(inout sb, dt.year, 4)
+    }
+    sb.push_byte(0x2D)
+    time_push_padded_digits(inout sb, dt.month, 2)
+    sb.push_byte(0x2D)
+    time_push_padded_digits(inout sb, dt.day, 2)
+    sb.push_byte(0x54)
+    time_push_padded_digits(inout sb, dt.hour, 2)
+    sb.push_byte(0x3A)
+    time_push_padded_digits(inout sb, dt.minute, 2)
+    sb.push_byte(0x3A)
+    time_push_padded_digits(inout sb, dt.second, 2)
+    sb.push_byte(0x5A)
+    return sb.finish()
+}

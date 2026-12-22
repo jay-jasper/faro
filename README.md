@@ -20,8 +20,8 @@ make check-all
 # Individual targets
 make bootstrap          # cc -std=c11 bootstrap/faroc.c runtime/faro_rt.c -> build/faroc
 make verify-fixed-point # diff -u bootstrap/faroc.c build/faroc_next.c (byte-for-byte identical)
-make test-std           # runs all 6 std/* packages (25 @tests, 0 leaks) + freestanding std/core
-make test-compiler      # runs compiler/faroc unit tests (9 @tests, 0 leaks)
+make test-std           # runs all 11 std/* packages (40 @tests, 0 leaks) + freestanding std/core
+make test-compiler      # runs compiler/faroc unit tests (15 @tests, 0 leaks)
 make clean              # removes build/
 ```
 
@@ -45,7 +45,7 @@ make clean              # removes build/
 | `bootstrap/` | Frozen pure-ISO-C11 self-hosted seed (`bootstrap/faroc.c`) & bootstrap guide ([bootstrap/README.md](bootstrap/README.md)) |
 | `runtime/` | Zero-dependency ISO C11 hosted Perceus/FBIP runtime (`faro_rt.{h,c}`) & zero-libc freestanding header (`faro_rt_freestanding.h`) |
 | `compiler/` | 100%-Faro self-hosted compiler & tools (`faroc`, `faro_diag`, `faro_syntax`, `faro_check`, `faro_pkg`, `faro_audit`, `faro_fmt`) |
-| `std/` | Modular 100%-Faro standard library packages (`std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, `std/testing`; see [std/README.md](std/README.md)) |
+| `std/` | Modular 100%-Faro standard library packages (`std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, `std/testing`, `std/crypto`, `std/time`, `std/log`, `std/fs`, `std/net`; see [std/README.md](std/README.md)) |
 | `spec/` | Language specification, LL(1) EBNF grammar (`spec/grammar/faro.ebnf`), AI primer, prelude, and valid/invalid examples |
 | `examples/` | Bare-metal QEMU ARM64 PL011 UART kernel template (`examples/baremetal_qemu_arm64/`) |
 | `editors/` | VS Code extension (`editors/vscode-faro/`) with Faro TextMate grammar and LSP client |
@@ -59,7 +59,7 @@ make clean              # removes build/
 # Strict pedantic C11 runtime check
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
-# Full zero-Rust bootstrap, 3-stage fixed point, all 6 std/* packages, freestanding std/core, and compiler tests
+# Full zero-Rust bootstrap, 3-stage fixed point, all 11 std/* packages, freestanding std/core, and compiler tests
 make check-all && make clean
 
 # Grammar LL(1), primer budget, and Python tool tests

@@ -606,6 +606,23 @@ fn cg_gen_lvalue_ptr(prog: Program, inout cg: Cg, expr_id: i64, inout out: Strin
     return ExprRes(c_expr: "NULL".to_string(), ty: type_ref_unit())
 }
 
+fn cg_result_ok_ty(res_ty: TypeRef) -> TypeRef {
+    if res_ty.elem_kind == TypeKind.TyVec {
+        return TypeRef(
+            kind: TypeKind.TyVec,
+            name: "Vec".to_string(),
+            elem_name: "String".to_string(),
+            elem_kind: TypeKind.TyString,
+        )
+    }
+    return TypeRef(
+        kind: res_ty.elem_kind,
+        name: res_ty.elem_name,
+        elem_name: "".to_string(),
+        elem_kind: TypeKind.TyUnit,
+    )
+}
+
 fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
     if expr_id < 0 {
         return type_ref_unit()
@@ -662,7 +679,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
     }
     if e.kind == ExprKind.ExprIf {
         let t_ty = cg_infer_expr_ty(prog, cg, e.right)
-        if t_ty.kind != TypeKind.TyUnit && !(t_ty.kind == TypeKind.TyOption && t_ty.elem_kind == TypeKind.TyUnit) {
+        if t_ty.kind != TypeKind.TyUnit && !(t_ty.kind == TypeKind.TyOption && t_ty.elem_kind == TypeKind.TyUnit) && !(t_ty.kind == TypeKind.TyResult && t_ty.elem_kind == TypeKind.TyUnit && t_ty.elem_name.len() == 0) {
             return t_ty
         }
         if e.arg_start >= 0 {
@@ -678,7 +695,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
             if arm.tail_expr >= 0 {
                 let aty = cg_infer_expr_ty(prog, cg, arm.tail_expr)
                 if aty.kind != TypeKind.TyUnit {
-                    if !(aty.kind == TypeKind.TyOption && aty.elem_kind == TypeKind.TyUnit) {
+                    if !(aty.kind == TypeKind.TyOption && aty.elem_kind == TypeKind.TyUnit) && !(aty.kind == TypeKind.TyResult && aty.elem_kind == TypeKind.TyUnit && aty.elem_name.len() == 0) {
                         return aty
                     }
                     fallback = aty
@@ -727,6 +744,24 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                 name: "Option".to_string(),
                 elem_name: inner.name,
                 elem_kind: inner.kind,
+            )
+        }
+        if ast_str_eq(e.name.as_str(), "Ok") && e.arg_len == 1 {
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let inner = cg_infer_expr_ty(prog, cg, a0)
+            return TypeRef(
+                kind: TypeKind.TyResult,
+                name: "IoErr".to_string(),
+                elem_name: inner.name,
+                elem_kind: inner.kind,
+            )
+        }
+        if ast_str_eq(e.name.as_str(), "Err") && e.arg_len == 1 {
+            return TypeRef(
+                kind: TypeKind.TyResult,
+                name: "IoErr".to_string(),
+                elem_name: "".to_string(),
+                elem_kind: TypeKind.TyUnit,
             )
         }
         let fidx = cg_find_fn_idx(prog, e.name.as_str())
@@ -1694,6 +1729,70 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
             out.push_str(r0.c_expr.as_str())
             out.push_str(";\n")
             return ExprRes(c_expr: tmp, ty: opt_ty)
+        }
+        if ast_str_eq(e.name.as_str(), "Ok") && e.arg_len == 1 {
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let mut ok_exp = type_ref_unit()
+            if expected_ty.kind == TypeKind.TyResult {
+                ok_exp = cg_result_ok_ty(expected_ty)
+            } else {
+                ok_exp = cg_infer_expr_ty(prog, cg, a0)
+            }
+            let r0 = cg_gen_expr(prog, inout cg, a0, ok_exp, inout out, indent)
+            let mut res_ty = TypeRef(
+                kind: TypeKind.TyResult,
+                name: "IoErr".to_string(),
+                elem_name: r0.ty.name,
+                elem_kind: r0.ty.kind,
+            )
+            if expected_ty.kind == TypeKind.TyResult && !(expected_ty.elem_kind == TypeKind.TyUnit && expected_ty.elem_name.len() == 0) {
+                res_ty = expected_ty
+            }
+            let rc = cg_c_type(prog, res_ty)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(rc.as_str())
+            out.push_str(" ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = {0};\n")
+            cg_push_indent(inout out, indent)
+            out.push_str(tmp.as_str())
+            out.push_str(".is_ok = true;\n")
+            cg_push_indent(inout out, indent)
+            out.push_str(tmp.as_str())
+            out.push_str(".ok = ")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str(";\n")
+            return ExprRes(c_expr: tmp, ty: res_ty)
+        }
+        if ast_str_eq(e.name.as_str(), "Err") && e.arg_len == 1 {
+            let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI32, "i32"), inout out, indent)
+            let mut res_ty = TypeRef(
+                kind: TypeKind.TyResult,
+                name: "IoErr".to_string(),
+                elem_name: "()".to_string(),
+                elem_kind: TypeKind.TyUnit,
+            )
+            if expected_ty.kind == TypeKind.TyResult {
+                res_ty = expected_ty
+            }
+            let rc = cg_c_type(prog, res_ty)
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(rc.as_str())
+            out.push_str(" ")
+            out.push_str(tmp.as_str())
+            out.push_str(" = {0};\n")
+            cg_push_indent(inout out, indent)
+            out.push_str(tmp.as_str())
+            out.push_str(".is_ok = false;\n")
+            cg_push_indent(inout out, indent)
+            out.push_str(tmp.as_str())
+            out.push_str(".err = ")
+            out.push_str(r0.c_expr.as_str())
+            out.push_str(";\n")
+            return ExprRes(c_expr: tmp, ty: res_ty)
         }
         if ast_str_eq(e.name.as_str(), "println") && e.arg_len == 1 {
             let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]

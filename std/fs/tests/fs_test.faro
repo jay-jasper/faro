@@ -1,0 +1,174 @@
+fn fs_test_join(base: str, name: str) -> String uses [Alloc] {
+    if base.len() > 0 && base.byte_at(base.len() - 1) == 0x2F {
+        return String.concat([base, name])
+    }
+    return String.concat([base, "/", name])
+}
+
+@test
+fn test_fs_tree_lines_copy_list_and_walk() {
+    assert(fs_exists("Makefile"))
+    assert(!fs_is_dir("Makefile"))
+    assert(fs_is_dir("runtime"))
+
+    let tmp_base = Env.temp_dir()
+    assert(tmp_base.len() > 0)
+    let rid = Rand.u64()
+    let mut dir_sb = StringBuilder.new()
+    dir_sb.push_str(tmp_base.as_str())
+    dir_sb.push_str("/faro_std_fs_test_")
+    dir_sb.push_str(rid.to_string().as_str())
+    let root_dir = dir_sb.finish()
+
+    let sub_a = fs_test_join(root_dir.as_str(), "alpha")
+    let sub_b = fs_test_join(root_dir.as_str(), "beta")
+    let sub_nested = fs_test_join(sub_b.as_str(), "deep")
+
+    match fs_ensure_dir(sub_a.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_ensure_dir(sub_nested.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(fs_exists(root_dir.as_str()))
+    assert(fs_is_dir(sub_a.as_str()))
+    assert(fs_is_dir(sub_nested.as_str()))
+
+    let lines_file = fs_test_join(sub_b.as_str(), "lines.txt")
+    let copied_file = fs_test_join(sub_a.as_str(), "copy.txt")
+    let crlf_file = fs_test_join(sub_nested.as_str(), "crlf.txt")
+    let root_file = fs_test_join(root_dir.as_str(), "z_root.txt")
+
+    let mut input_lines: Vec<String> = Vec.new()
+    input_lines.push("first line".to_string())
+    input_lines.push("".to_string())
+    input_lines.push("third line".to_string())
+    match fs_write_lines(lines_file.as_str(), input_lines) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    match fs_read_lines(lines_file.as_str()) {
+        Ok(got) => {
+            assert(got.len() == 3)
+            assert(got.at(0).as_str().eq("first line"))
+            assert(got.at(1).as_str().eq(""))
+            assert(got.at(2).as_str().eq("third line"))
+        },
+        Err(_) => assert(false),
+    }
+
+    match fs_write_text(crlf_file.as_str(), "win1\r\nwin2\r\nlast") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_read_lines(crlf_file.as_str()) {
+        Ok(got) => {
+            assert(got.len() == 3)
+            assert(got.at(0).as_str().eq("win1"))
+            assert(got.at(1).as_str().eq("win2"))
+            assert(got.at(2).as_str().eq("last"))
+        },
+        Err(_) => assert(false),
+    }
+
+    match fs_copy_file(lines_file.as_str(), copied_file.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_read_text(copied_file.as_str()) {
+        Ok(text) => assert(text.as_str().eq("first line\n\nthird line\n")),
+        Err(_) => assert(false),
+    }
+
+    match fs_write_text(root_file.as_str(), "root") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    match fs_list_dir(root_dir.as_str()) {
+        Ok(entries) => {
+            assert(entries.len() == 3)
+            assert(entries.at(0).as_str().eq("alpha"))
+            assert(entries.at(1).as_str().eq("beta"))
+            assert(entries.at(2).as_str().eq("z_root.txt"))
+        },
+        Err(_) => assert(false),
+    }
+
+    let walked = fs_walk_files(root_dir.as_str())
+    assert(walked.len() == 4)
+    assert(walked.at(0).as_str().eq(copied_file.as_str()))
+    assert(walked.at(1).as_str().eq(crlf_file.as_str()))
+    assert(walked.at(2).as_str().eq(lines_file.as_str()))
+    assert(walked.at(3).as_str().eq(root_file.as_str()))
+
+    // Missing file/dir errors
+    let missing = fs_test_join(root_dir.as_str(), "does_not_exist.txt")
+    match fs_read_text(missing.as_str()) {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+    match fs_copy_file(missing.as_str(), copied_file.as_str()) {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+    match fs_list_dir(missing.as_str()) {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+    let missing_walk = fs_walk_files(missing.as_str())
+    assert(missing_walk.len() == 0)
+
+    // Empty file yields 0 lines
+    let empty_file = fs_test_join(root_dir.as_str(), "empty.txt")
+    match fs_write_text(empty_file.as_str(), "") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_read_lines(empty_file.as_str()) {
+        Ok(got) => assert(got.len() == 0),
+        Err(_) => assert(false),
+    }
+
+    // Clean up every temp file and directory
+    match fs_remove_file(empty_file.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_remove_file(copied_file.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_remove_file(crlf_file.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_remove_file(lines_file.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_remove_file(root_file.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_remove_dir(sub_nested.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_remove_dir(sub_b.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_remove_dir(sub_a.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match fs_remove_dir(root_dir.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(!fs_exists(root_dir.as_str()))
+}

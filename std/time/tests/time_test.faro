@@ -1,0 +1,49 @@
+@test
+fn test_unix_ms_to_utc_and_iso8601() {
+    let dt0 = unix_ms_to_utc(0)
+    assert(dt0.year == 1970 && dt0.month == 1 && dt0.day == 1)
+    assert(dt0.hour == 0 && dt0.minute == 0 && dt0.second == 0 && dt0.millis == 0)
+    assert(format_unix_ms_iso8601(0).as_str().eq("1970-01-01T00:00:00Z"))
+
+    // Y2K: 2000-01-01T00:00:00Z and 2000-02-29T00:00:00Z (leap year divisible by 400)
+    assert(format_unix_ms_iso8601(946684800000).as_str().eq("2000-01-01T00:00:00Z"))
+    assert(format_unix_ms_iso8601(951782400000).as_str().eq("2000-02-29T00:00:00Z"))
+
+    // Non-leap century year: 2100-03-01T00:00:00Z
+    assert(format_unix_ms_iso8601(4107542400000).as_str().eq("2100-03-01T00:00:00Z"))
+
+    // Leap day: 2024-02-29T12:34:56Z
+    let dt_leap = unix_ms_to_utc(1709210096789)
+    assert(dt_leap.year == 2024 && dt_leap.month == 2 && dt_leap.day == 29)
+    assert(dt_leap.hour == 12 && dt_leap.minute == 34 && dt_leap.second == 56 && dt_leap.millis == 789)
+    assert(format_unix_ms_iso8601(1709210096000).as_str().eq("2024-02-29T12:34:56Z"))
+
+    // Pre-epoch: 1969-12-31T23:59:59.500Z
+    let dt_pre = unix_ms_to_utc(-500)
+    assert(dt_pre.year == 1969 && dt_pre.month == 12 && dt_pre.day == 31)
+    assert(dt_pre.hour == 23 && dt_pre.minute == 59 && dt_pre.second == 59 && dt_pre.millis == 500)
+    assert(format_unix_ms_iso8601(-500).as_str().eq("1969-12-31T23:59:59Z"))
+}
+
+@test
+fn test_format_duration_ms() {
+    assert(format_duration_ms(0).as_str().eq("0ms"))
+    assert(format_duration_ms(250).as_str().eq("250ms"))
+    assert(format_duration_ms(1500).as_str().eq("1.500s"))
+    assert(format_duration_ms(123000).as_str().eq("2m3s"))
+    assert(format_duration_ms(3661000).as_str().eq("1h1m1s"))
+    assert(format_duration_ms(-42).as_str().eq("-42ms"))
+    assert(elapsed_ms(1000000, 26000000) == 25)
+}
+
+@test
+fn test_clock_live_monotonicity() {
+    let wall = now_unix_ms()
+    assert(wall > 1700000000000)
+
+    let t0 = monotonic_ns()
+    sleep_ms(2)
+    let t1 = monotonic_ns()
+    assert(t1 >= t0)
+    assert(elapsed_ms(t0, t1) >= 1)
+}

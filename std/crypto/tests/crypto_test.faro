@@ -1,0 +1,74 @@
+fn is_lower_hex_char(b: u8) -> bool {
+    return (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+}
+
+@test
+fn test_sha256_fips_vectors() {
+    let h_empty = sha256_hex("")
+    assert(h_empty.as_str().eq("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+
+    let h_abc = sha256_hex("abc")
+    assert(h_abc.as_str().eq("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+
+    let h_multi = sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert(h_multi.as_str().eq("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+
+    let b_abc = sha256_bytes("abc")
+    assert(b_abc.len() == 32)
+    assert(b_abc[0] == 0xba)
+    assert(b_abc[1] == 0x78)
+    assert(b_abc[31] == 0xad)
+
+    // 55-byte boundary (1 block) and 64-byte boundary (2 blocks)
+    let m55 = "0123456789012345678901234567890123456789012345678901234"
+    assert(m55.len() == 55)
+    assert(sha256_hex(m55).as_str().eq("f34d5a0f80c0cbf84c8c0b90218c22637abd199965249da736a20143c8c9c9d9"))
+
+    let m64 = "0123456789012345678901234567890123456789012345678901234567890123"
+    assert(m64.len() == 64)
+    assert(sha256_hex(m64).as_str().eq("9674d9e078535b7cec43284387a6ee39956188e735a85452b0050b55341cda56"))
+}
+
+@test
+fn test_hmac_sha256_rfc4231() {
+    let mac = hmac_sha256_hex("Jefe", "what do ya want for nothing?")
+    assert(mac.as_str().eq("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+
+    // Empty key & empty message
+    let mac_empty = hmac_sha256_hex("", "")
+    assert(mac_empty.as_str().eq("b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"))
+
+    // RFC 4231 Test Case 6: 131-byte 0xaa key (> 64 bytes)
+    let mut k_sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < 131 {
+        k_sb.push_byte(0xAA)
+        i = i + 1
+    }
+    let long_key = k_sb.finish()
+    let mac_tc6 = hmac_sha256_hex(long_key.as_str(), "Test Using Larger Than Block-Size Key - Hash Key First")
+    assert(mac_tc6.as_str().eq("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"))
+}
+
+@test
+fn test_ct_eq_and_random_hex() {
+    assert(ct_eq_str("", ""))
+    assert(ct_eq_str("secret-token-123", "secret-token-123"))
+    assert(!ct_eq_str("secret-token-123", "secret-token-124"))
+    assert(!ct_eq_str("abc", "abcd"))
+
+    let r1 = random_hex(16)
+    let r2 = random_hex(16)
+    assert(r1.len() == 32)
+    assert(r2.len() == 32)
+    assert(!r1.as_str().eq(r2.as_str()))
+
+    let mut i: usize = 0
+    while i < r1.len() {
+        assert(is_lower_hex_char(r1.as_str().byte_at(i)))
+        assert(is_lower_hex_char(r2.as_str().byte_at(i)))
+        i = i + 1
+    }
+
+    assert(random_hex(0).len() == 0)
+}

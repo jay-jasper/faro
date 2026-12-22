@@ -1,6 +1,6 @@
 # Faro Standard Library (`std/`)
 
-Modular, 100%-Faro standard library packages with explicit capability annotations (`uses []` vs `uses [Alloc]`) and verified zero-leak C11 compilation.
+Modular, 100%-Faro standard library packages with explicit capability annotations (`uses []`, `uses [Alloc]`, `uses [Alloc, Fs]`, `uses [Clock]`, `uses [Alloc, Rand]`, `uses [Alloc, Net]`, `uses [Alloc, Io]`) and verified zero-leak C11 compilation.
 
 ## Package Catalog
 
@@ -12,6 +12,11 @@ Modular, 100%-Faro standard library packages with explicit capability annotation
 | [`std/path`](path/faro.toml) | `std_path` | `uses [Alloc]` (`path_is_abs` is `uses []`) | `path_is_abs`, `path_join`, `path_normalize`, `path_parent`, `path_file_name`, `path_extension`, `path_stem`, `path_with_extension` |
 | [`std/cli`](cli/faro.toml) | `std_cli` | `uses [Alloc]` (`cli_has_flag`, `cli_positional_count` are `uses []`) | `CliOpt`, `CliArgs`, `cli_parse`, `cli_has_flag`, `cli_get_opt`, `cli_positional_count`, `cli_positional_at` |
 | [`std/testing`](testing/faro.toml) | `std_testing` | `uses []` | `assert_true`, `assert_false`, `assert_eq_i64`, `assert_ne_i64`, `assert_eq_u64`, `assert_eq_str`, `assert_ne_str`, `assert_str_contains` |
+| [`std/crypto`](crypto/faro.toml) | `std_crypto` | `uses [Alloc]`, `uses [Alloc, Rand]`, `uses []` (`ct_eq_str`) | **Hashing & MAC**: `sha256_bytes`, `sha256_hex`, `hmac_sha256_hex`<br>**Constant-Time & CSPRNG**: `ct_eq_str` (`uses []`), `random_hex` (`uses [Alloc, Rand]`) |
+| [`std/time`](time/faro.toml) | `std_time` | `uses [Clock]`, `uses [Alloc]`, `uses []` | **Clocks**: `now_unix_ms`, `monotonic_ns`, `sleep_ms` (`uses [Clock]`), `elapsed_ms` (`uses []`)<br>**UTC & Formatting**: `UtcDateTime`, `unix_ms_to_utc` (`uses []`), `format_duration_ms`, `format_unix_ms_iso8601` (`uses [Alloc]`) |
+| [`std/log`](log/faro.toml) | `std_log` | `uses []`, `uses [Alloc]`, `uses [Alloc, Io]` | **Levels**: `LogLevel`, `log_level_rank`, `log_should_emit` (`uses []`), `log_level_name` (`uses [Alloc]`)<br>**Structured Formatting & Sink**: `LogField`, `log_format_text`, `log_format_json` (`uses [Alloc]`), `log_emit` (`uses [Alloc, Io]`) |
+| [`std/fs`](fs/faro.toml) | `std_fs` | `uses [Fs]`, `uses [Alloc, Fs]` | **Queries & Mutations**: `fs_exists`, `fs_is_dir`, `fs_write_text`, `fs_ensure_dir`, `fs_remove_file`, `fs_remove_dir` (`uses [Fs]`)<br>**Files & Trees**: `fs_read_text`, `fs_list_dir`, `fs_read_lines`, `fs_write_lines`, `fs_copy_file`, `fs_walk_files` (`uses [Alloc, Fs]`) |
+| [`std/net`](net/faro.toml) | `std_net` | `uses [Net]`, `uses [Alloc, Net]`, `uses [Alloc]` | **TCP**: `tcp_listen_ephemeral`, `tcp_local_port`, `tcp_connect`, `tcp_accept`, `tcp_write_all`, `tcp_close` (`uses [Net]`), `tcp_read_chunk` (`uses [Alloc, Net]`)<br>**HTTP/1.1**: `HttpHeader`, `HttpRequest`, `HttpResponse`, `http_status_reason`, `http_parse_request`, `http_format_response`, `http_parse_response`, `http_get_header` (`uses [Alloc]`) |
 
 ## Depending on `std/` Packages in `faro.toml`
 
@@ -31,6 +36,11 @@ std_text = { path = "../std/text" }
 std_path = { path = "../std/path" }
 std_cli = { path = "../std/cli" }
 std_testing = { path = "../std/testing" }
+std_crypto = { path = "../std/crypto" }
+std_time = { path = "../std/time" }
+std_log = { path = "../std/log" }
+std_fs = { path = "../std/fs" }
+std_net = { path = "../std/net" }
 ```
 
 Then run `faro check`, `faro test --backend=c11`, or `faro build` from your package directory (`faro-pkg` resolves transitive path dependencies topologically). For bare-metal targets (`--freestanding`), depend only on `uses []` packages such as `std_core`.

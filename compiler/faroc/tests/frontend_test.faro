@@ -495,3 +495,65 @@ fn test_project_expand_input_paths() {
     assert(pkg_files.len() >= 2)
     assert(pkg_files[0].as_str().starts_with("compiler/faro_diag/src/"))
 }
+
+fn helper_res_unit(flag: bool) -> Result<(), IoErr> {
+    if flag {
+        return Ok(())
+    }
+    return Err(IoErr.InvalidInput)
+}
+
+fn helper_res_str(flag: bool) -> Result<String, IoErr> uses [Alloc] {
+    match flag {
+        true => {
+            let s = "hello-ok".to_string()
+            return Ok(s)
+        },
+        false => return Err(IoErr.NotFound),
+    }
+}
+
+fn helper_res_match_tail(flag: bool) -> Result<i64, IoErr> {
+    let r: Result<i64, IoErr> = match flag {
+        true => Ok(42),
+        false => Err(IoErr.PermissionDenied),
+    }
+    return r
+}
+
+@test
+fn test_ok_err_result_codegen() {
+    match helper_res_unit(true) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match helper_res_unit(false) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e == IoErr.InvalidInput),
+    }
+    match helper_res_str(true) {
+        Ok(s) => assert(ast_str_eq(s.as_str(), "hello-ok")),
+        Err(_) => assert(false),
+    }
+    match helper_res_str(false) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e == IoErr.NotFound),
+    }
+    match helper_res_match_tail(true) {
+        Ok(v) => assert(v == 42),
+        Err(_) => assert(false),
+    }
+    match helper_res_match_tail(false) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e == IoErr.PermissionDenied),
+    }
+
+    let src = "fn f(ok: bool) -> Result<String, IoErr> uses [Alloc] {\n    let r = match ok {\n        true => Ok(\"yes\".to_string()),\n        false => Err(IoErr.NotFound),\n    }\n    return r\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    let c_src = emit_c11_program(prog, true)
+    assert(c_src.as_str().contains("FaroRes_Str"))
+    assert(c_src.as_str().contains(".is_ok = true;"))
+    assert(c_src.as_str().contains(".is_ok = false;"))
+}

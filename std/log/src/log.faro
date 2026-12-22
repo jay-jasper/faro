@@ -1,0 +1,130 @@
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub struct LogField {
+    pub key: String,
+    pub val: String,
+}
+
+pub fn log_level_rank(lvl: LogLevel) -> i64 {
+    match lvl {
+        LogLevel.Debug => return 0,
+        LogLevel.Info => return 1,
+        LogLevel.Warn => return 2,
+        LogLevel.Error => return 3,
+    }
+    return 0
+}
+
+pub fn log_level_name(lvl: LogLevel) -> String uses [Alloc] {
+    match lvl {
+        LogLevel.Debug => return "DEBUG".to_string(),
+        LogLevel.Info => return "INFO".to_string(),
+        LogLevel.Warn => return "WARN".to_string(),
+        LogLevel.Error => return "ERROR".to_string(),
+    }
+    return "INFO".to_string()
+}
+
+pub fn log_should_emit(lvl: LogLevel, min_lvl: LogLevel) -> bool {
+    return log_level_rank(lvl) >= log_level_rank(min_lvl)
+}
+
+pub fn log_format_text(lvl: LogLevel, target: str, msg: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let lvl_name = log_level_name(lvl)
+    sb.push_byte(0x5B)
+    sb.push_str(lvl_name.as_str())
+    sb.push_byte(0x5D)
+    if target.len() > 0 {
+        sb.push_byte(0x20)
+        sb.push_str(target)
+        sb.push_byte(0x3A)
+    }
+    sb.push_byte(0x20)
+    sb.push_str(msg)
+    return sb.finish()
+}
+
+fn log_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn log_push_json_str(inout sb: StringBuilder, s: str) {
+    sb.push_byte(0x22)
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            sb.push_str("\\\"")
+        } else if b == 0x5C {
+            sb.push_str("\\\\")
+        } else if b == 0x08 {
+            sb.push_str("\\b")
+        } else if b == 0x0C {
+            sb.push_str("\\f")
+        } else if b == 0x0A {
+            sb.push_str("\\n")
+        } else if b == 0x0D {
+            sb.push_str("\\r")
+        } else if b == 0x09 {
+            sb.push_str("\\t")
+        } else if b < 0x20 {
+            sb.push_str("\\u00")
+            sb.push_byte(log_hex_nibble(b / 16))
+            sb.push_byte(log_hex_nibble(b % 16))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_byte(0x22)
+}
+
+pub fn log_format_json(lvl: LogLevel, target: str, msg: str, fields: Vec<LogField>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let lvl_name = log_level_name(lvl)
+    sb.push_str("{\"level\":")
+    log_push_json_str(inout sb, lvl_name.as_str())
+    sb.push_str(",\"target\":")
+    log_push_json_str(inout sb, target)
+    sb.push_str(",\"msg\":")
+    log_push_json_str(inout sb, msg)
+    if fields.len() > 0 {
+        sb.push_str(",\"fields\":{")
+        let mut i: usize = 0
+        while i < fields.len() {
+            if i > 0 {
+                sb.push_byte(0x2C)
+            }
+            let f = fields[i]
+            log_push_json_str(inout sb, f.key.as_str())
+            sb.push_byte(0x3A)
+            log_push_json_str(inout sb, f.val.as_str())
+            i = i + 1
+        }
+        sb.push_byte(0x7D)
+    }
+    sb.push_byte(0x7D)
+    return sb.finish()
+}
+
+pub fn log_emit(lvl: LogLevel, min_lvl: LogLevel, target: str, msg: str) uses [Alloc, Io] {
+    if !log_should_emit(lvl, min_lvl) {
+        return
+    }
+    let mut sb = StringBuilder.new()
+    let line = log_format_text(lvl, target, msg)
+    sb.push_str(line.as_str())
+    sb.push_byte(0x0A)
+    let out = sb.finish()
+    Io.eprint(out.as_str())
+}

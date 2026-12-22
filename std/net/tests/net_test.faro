@@ -1,0 +1,182 @@
+@test
+fn test_http_status_reason_and_format() {
+    assert(http_status_reason(200).as_str().eq("OK"))
+    assert(http_status_reason(201).as_str().eq("Created"))
+    assert(http_status_reason(400).as_str().eq("Bad Request"))
+    assert(http_status_reason(404).as_str().eq("Not Found"))
+    assert(http_status_reason(500).as_str().eq("Internal Server Error"))
+    assert(http_status_reason(418).as_str().eq("Unknown"))
+
+    let raw = http_format_response(201, "text/plain", "created!")
+    let expected = "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\ncreated!"
+    assert(raw.as_str().eq(expected))
+}
+
+@test
+fn test_http_parse_request_and_headers() {
+    let raw = "POST /api/items?q=1 HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nX-Custom-Header: \t hello world \t\r\n\r\n{\"id\":42}"
+    let req = http_parse_request(raw)
+    assert(req.ok)
+    assert(req.method.as_str().eq("POST"))
+    assert(req.path.as_str().eq("/api/items?q=1"))
+    assert(req.version.as_str().eq("HTTP/1.1"))
+    assert(req.headers.len() == 3)
+    assert(req.body.as_str().eq("{\"id\":42}"))
+
+    match http_get_header(req.headers, "x-custom-header") {
+        Some(v) => assert(v.as_str().eq("hello world")),
+        None => assert(false),
+    }
+    match http_get_header(req.headers, "HOST") {
+        Some(v) => assert(v.as_str().eq("example.com")),
+        None => assert(false),
+    }
+    match http_get_header(req.headers, "Content-Type") {
+        Some(v) => assert(v.as_str().eq("application/json")),
+        None => assert(false),
+    }
+    match http_get_header(req.headers, "X-Missing") {
+        Some(_) => assert(false),
+        None => {},
+    }
+
+    // Request with zero headers and empty body
+    let minimal = http_parse_request("GET / HTTP/1.0\r\n\r\n")
+    assert(minimal.ok)
+    assert(minimal.method.as_str().eq("GET"))
+    assert(minimal.path.as_str().eq("/"))
+    assert(minimal.version.as_str().eq("HTTP/1.0"))
+    assert(minimal.headers.len() == 0)
+    assert(minimal.body.as_str().eq(""))
+}
+
+@test
+fn test_http_parse_response_and_invalid_inputs() {
+    let formatted = http_format_response(404, "text/plain", "not found")
+    let resp = http_parse_response(formatted.as_str())
+    assert(resp.ok)
+    assert(resp.status == 404)
+    assert(resp.reason.as_str().eq("Not Found"))
+    assert(resp.body.as_str().eq("not found"))
+    match http_get_header(resp.headers, "connection") {
+        Some(v) => assert(v.as_str().eq("close")),
+        None => assert(false),
+    }
+
+    // Invalid HTTP requests must be rejected cleanly
+    assert(!http_parse_request("").ok)
+    assert(!http_parse_request("GET / HTTP/1.1").ok)
+    assert(!http_parse_request("GET\r\n\r\n").ok)
+    assert(!http_parse_request("GET /health\r\n\r\n").ok)
+    assert(!http_parse_request("GET /health HTTP/1.1 extra\r\n\r\n").ok)
+    assert(!http_parse_request("GET /health FTP/1.0\r\n\r\n").ok)
+    assert(!http_parse_request("GET /health HTTP/1.1\r\nMalformedHeader\r\n\r\n").ok)
+    assert(!http_parse_request("GET /health HTTP/1.1\r\n: empty-name\r\n\r\n").ok)
+    assert(!http_parse_request("GET /health HTTP/1.1\nHost: bad-lf\r\n\r\n").ok)
+
+    // Invalid HTTP responses must be rejected cleanly
+    assert(!http_parse_response("").ok)
+    assert(!http_parse_response("HTTP/1.1 abc OK\r\n\r\n").ok)
+    assert(!http_parse_response("FTP/1.0 200 OK\r\n\r\n").ok)
+}
+
+@test
+fn test_tcp_http_loopback() {
+    let mut listen_fd: i32 = -1
+    match tcp_listen_ephemeral("127.0.0.1") {
+        Ok(fd) => { listen_fd = fd },
+        Err(_) => assert(false),
+    }
+    assert(listen_fd >= 0)
+    let port = tcp_local_port(listen_fd)
+    assert(port > 0)
+
+    let mut client_fd: i32 = -1
+    match tcp_connect("127.0.0.1", port) {
+        Ok(fd) => { client_fd = fd },
+        Err(_) => assert(false),
+    }
+    assert(client_fd >= 0)
+
+    let mut server_fd: i32 = -1
+    match tcp_accept(listen_fd) {
+        Ok(fd) => { server_fd = fd },
+        Err(_) => assert(false),
+    }
+    assert(server_fd >= 0)
+
+    let raw_req = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Trace-Id: abc123\r\n\r\n"
+    match tcp_write_all(client_fd, raw_req) {
+        Ok(nw) => assert(nw == i64.from_usize(raw_req.len())),
+        Err(_) => assert(false),
+    }
+
+    let mut received_req = "".to_string()
+    while true {
+        match tcp_read_chunk(server_fd, 4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break
+                }
+                received_req = String.concat([received_req.as_str(), chunk.as_str()])
+                if received_req.as_str().contains("\r\n\r\n") {
+                    break
+                }
+            },
+            Err(_) => {
+                assert(false)
+                break
+            },
+        }
+    }
+    let req = http_parse_request(received_req.as_str())
+    assert(req.ok)
+    assert(req.method.as_str().eq("GET"))
+    assert(req.path.as_str().eq("/health"))
+    assert(req.version.as_str().eq("HTTP/1.1"))
+    match http_get_header(req.headers, "x-trace-id") {
+        Some(v) => assert(v.as_str().eq("abc123")),
+        None => assert(false),
+    }
+
+    let resp_str = http_format_response(200, "application/json", "{\"status\":\"ok\"}")
+    match tcp_write_all(server_fd, resp_str.as_str()) {
+        Ok(nw) => assert(nw == i64.from_usize(resp_str.len())),
+        Err(_) => assert(false),
+    }
+    tcp_close(server_fd)
+
+    let mut resp_sb = StringBuilder.new()
+    while true {
+        match tcp_read_chunk(client_fd, 4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break
+                }
+                resp_sb.push_str(chunk.as_str())
+            },
+            Err(_) => {
+                assert(false)
+                break
+            },
+        }
+    }
+    let received_resp = resp_sb.finish()
+    let resp = http_parse_response(received_resp.as_str())
+    assert(resp.ok)
+    assert(resp.status == 200)
+    assert(resp.reason.as_str().eq("OK"))
+    assert(resp.body.as_str().eq("{\"status\":\"ok\"}"))
+    match http_get_header(resp.headers, "content-type") {
+        Some(v) => assert(v.as_str().eq("application/json")),
+        None => assert(false),
+    }
+
+    match tcp_read_chunk(client_fd, -1) {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+
+    tcp_close(client_fd)
+    tcp_close(listen_fd)
+}

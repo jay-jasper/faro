@@ -1,0 +1,30 @@
+pub fn tcp_listen_ephemeral(host: str) -> Result<i32, IoErr> uses [Net] {
+    return Net.tcp_listen(host, 0)
+}
+
+pub fn tcp_local_port(fd: i32) -> i32 uses [Net] {
+    return Net.tcp_local_port(fd)
+}
+
+pub fn tcp_connect(host: str, port: i32) -> Result<i32, IoErr> uses [Net] {
+    return Net.tcp_connect(host, port)
+}
+
+pub fn tcp_accept(listener_fd: i32) -> Result<i32, IoErr> uses [Net] {
+    return Net.tcp_accept(listener_fd)
+}
+
+pub fn tcp_write_all(fd: i32, data: str) -> Result<i64, IoErr> uses [Net] {
+    return Net.tcp_write(fd, data)
+}
+
+pub fn tcp_read_chunk(fd: i32, max_bytes: i64) -> Result<String, IoErr> uses [Alloc, Net] {
+    if max_bytes < 0 {
+        return Net.tcp_read(-1, usize.from_i64(0))
+    }
+    return Net.tcp_read(fd, usize.from_i64(max_bytes))
+}
+
+pub fn tcp_close(fd: i32) uses [Net] {
+    Net.tcp_close(fd)
+}

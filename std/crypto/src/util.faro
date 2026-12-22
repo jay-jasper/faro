@@ -1,0 +1,37 @@
+fn util_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    if la != lb {
+        return false
+    }
+    let mut diff: u8 = 0
+    let mut i: usize = 0
+    while i < la {
+        diff = diff | (a.byte_at(i) ^ b.byte_at(i))
+        i = i + 1
+    }
+    return diff == 0
+}
+
+pub fn random_hex(byte_len: i64) -> String uses [Alloc, Rand] {
+    if byte_len <= 0 {
+        return "".to_string()
+    }
+    let raw = Rand.bytes(usize.from_i64(byte_len))
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < raw.len() {
+        let b = raw[i]
+        sb.push_byte(util_hex_nibble(b / 16))
+        sb.push_byte(util_hex_nibble(b % 16))
+        i = i + 1
+    }
+    return sb.finish()
+}

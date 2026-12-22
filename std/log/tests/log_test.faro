@@ -1,0 +1,44 @@
+@test
+fn test_log_levels_and_filtering() {
+    assert(log_level_rank(LogLevel.Debug) < log_level_rank(LogLevel.Info))
+    assert(log_level_rank(LogLevel.Info) < log_level_rank(LogLevel.Warn))
+    assert(log_level_rank(LogLevel.Warn) < log_level_rank(LogLevel.Error))
+
+    assert(log_level_name(LogLevel.Debug).as_str().eq("DEBUG"))
+    assert(log_level_name(LogLevel.Info).as_str().eq("INFO"))
+    assert(log_level_name(LogLevel.Warn).as_str().eq("WARN"))
+    assert(log_level_name(LogLevel.Error).as_str().eq("ERROR"))
+
+    assert(!log_should_emit(LogLevel.Debug, LogLevel.Info))
+    assert(log_should_emit(LogLevel.Info, LogLevel.Info))
+    assert(log_should_emit(LogLevel.Warn, LogLevel.Info))
+    assert(log_should_emit(LogLevel.Error, LogLevel.Error))
+}
+
+@test
+fn test_log_format_text() {
+    let t1 = log_format_text(LogLevel.Info, "http", "server started")
+    assert(t1.as_str().eq("[INFO] http: server started"))
+
+    let t2 = log_format_text(LogLevel.Error, "", "fatal failure")
+    assert(t2.as_str().eq("[ERROR] fatal failure"))
+}
+
+@test
+fn test_log_format_json() {
+    let empty_fields: Vec<LogField> = Vec.new()
+    let j1 = log_format_json(LogLevel.Warn, "auth", "bad \"token\"\nretry\\later\t!", empty_fields)
+    assert(j1.as_str().eq("{\"level\":\"WARN\",\"target\":\"auth\",\"msg\":\"bad \\\"token\\\"\\nretry\\\\later\\t!\"}"))
+
+    let mut fields: Vec<LogField> = Vec.new()
+    fields.push(LogField(key: "req_id", val: "r-42"))
+    fields.push(LogField(key: "note\"k", val: "line1\nline2"))
+    let j2 = log_format_json(LogLevel.Info, "api", "ok", fields)
+    assert(j2.as_str().eq("{\"level\":\"INFO\",\"target\":\"api\",\"msg\":\"ok\",\"fields\":{\"req_id\":\"r-42\",\"note\\\"k\":\"line1\\nline2\"}}"))
+}
+
+@test
+fn test_log_emit_filtered() {
+    // Below threshold should be a no-op without leaks
+    log_emit(LogLevel.Debug, LogLevel.Warn, "core", "ignored")
+}
