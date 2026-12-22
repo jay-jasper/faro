@@ -1551,7 +1551,8 @@ fn test_wasm_elide_bench_and_test_filter_codegen() {
 
     let elided = emit_c11_program_opts(prog, false, false, ["clamp_pos".to_string()])
     assert(elided.as_str().contains("/* contracts elided: Z3 PROVED */"))
-    assert(!elided.as_str().contains("require failed"))
+    // Unverified callers may still break `require`, so that check stays.
+    assert(elided.as_str().contains("require failed"))
     assert(!elided.as_str().contains("ensure failed"))
 
     let bench_c = emit_c11_bench_program(prog)
@@ -1695,6 +1696,10 @@ fn test_rattle_total_decreases_elide_and_audit_diff() {
     assert(prog.fns[1].dec_expr < 0)
     assert(check_program_diag(prog).msg.len() == 0)
 
+    // Only the checks that a proof marks are left out, not every check of a proved function.
+    let named_c = emit_c11_program_opts(prog, false, false, ["table_get".to_string()])
+    assert(named_c.as_str().contains("faro_slice_bounds_check("))
+    helper_mark_proved(inout prog)
     let elided_c = emit_c11_program_opts(prog, false, false, ["table_get".to_string()])
     assert(elided_c.as_str().contains("/* bounds elided: Z3 PROVED */"))
     assert(!elided_c.as_str().contains("faro_slice_bounds_check("))
@@ -1774,6 +1779,7 @@ fn test_phase1b_unsafe_constfold_tco_restrict_recursion_and_mcp() {
     assert(opt_c.as_str().contains("faro_sub_i64("))
     assert(opt_c.as_str().contains("faro_usize_from_i64("))
 
+    helper_mark_proved(inout opt_prog)
     let elided_c = emit_c11_program_opts(opt_prog, false, false, ["tail_sum".to_string()])
     assert(elided_c.as_str().contains("/* arith elided: Z3 PROVED */"))
 
@@ -1839,6 +1845,176 @@ fn test_phase1b_z3_bitvec_overflow_proof() {
     let bad_code = verify_program_z3_bitvec_report(bad_prog, true, inout bad_rep)
     assert(bad_code == 1)
     assert(bad_rep.as_str().contains("verify add_unbounded ... FAILED (64-bit overflow)"))
+}
+
+// Marks every arithmetic and index expression, as verify_mark_proved does after a proof.
+fn helper_mark_proved(inout prog: Program) {
+    let mut i: usize = 0
+    while i < prog.exprs.len() {
+        let mut e = prog.exprs[i]
+        if e.kind == ExprKind.ExprBinary || e.kind == ExprKind.ExprIndex {
+            e.bool_val = true
+            prog.exprs[i] = e
+        }
+        i = i + 1
+    }
+}
+
+fn helper_verify(src: str, bitvec: bool) -> String uses [Alloc, Clock, Env, Fs, Process] {
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    let mut report = "".to_string()
+    let _ = verify_program_z3_bitvec_report(prog, bitvec, inout report)
+    return report
+}
+
+@test
+fn test_phase3a_loop_clauses_in_every_backend() {
+    let src = "pub fn up<T>(n: i64, x: T) -> i64 {\n    let mut i: i64 = 0\n    while i < n\n        invariant i >= 0\n        invariant i <= n\n        decreases n - i\n    {\n        i = i + 1\n    }\n    return i\n}\npub fn g() -> i64 {\n    let invariant: i64 = 3\n    let decreases = invariant\n    let mut k = decreases\n    while k > 0 invariant k >= 0 decreases k { k = k - 1 }\n    return up(k, true)\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(check_program_semantics(prog).len() == 0)
+    let c = emit_c11_program(prog, false)
+    // Two clauses in up<bool>, one in g.
+    assert(helper_replace(c.as_str(), "loop invariant failed", "").len() + 3 * "loop invariant failed".len() == c.len())
+
+    let scalar = "pub fn f(n: i64) -> i64 {\n    let mut i: i64 = 0\n    while i < n invariant i != 3 { i = i + 1 }\n    return i\n}\n"
+    let plain = "pub fn f(n: i64) -> i64 {\n    let mut i: i64 = 0\n    while i < n { i = i + 1 }\n    return i\n}\n"
+    let mut a = program_new()
+    parse_into_program(scalar, inout a)
+    let mut b = program_new()
+    parse_into_program(plain, inout b)
+    let mut skipped: Vec<String> = Vec.new()
+    assert(emit_wasm_binary(a, inout skipped).len() > emit_wasm_binary(b, inout skipped).len())
+    assert(emit_arm64_macho_obj(a, inout skipped).len() > emit_arm64_macho_obj(b, inout skipped).len())
+    assert(skipped.len() == 0)
+
+    let mut twice = program_new()
+    parse_into_program("fn f() {\n    let mut i: i64 = 1\n    while i > 0 decreases i decreases i { i = i - 1 }\n}\n", inout twice)
+    assert(twice.error_msg.as_str().contains("only one 'decreases'"))
+    assert(helper_check_src("fn f() {\n    let mut i: i64 = 1\n    while i > 0 invariant Clock.monotonic_ns() > 0 { i = i - 1 }\n}\n").as_str().contains("E_MISSING_CAP"))
+}
+
+@test
+fn test_phase3a_verifier_proves_loops_and_rejects_false_contracts() {
+    if !verify_z3_available() {
+        return
+    }
+    let good = "@total\npub fn f(n: i64) -> i64 contract {\n    require n >= 0\n    ensure result == n\n} {\n    let mut i: i64 = 0\n    while i < n invariant i >= 0 && i <= n decreases n - i { i = i + 1 }\n    return i\n}\n"
+    assert(helper_verify(good, false).as_str().contains("verify f ... PROVED (Z3, @total"))
+    assert(helper_verify(good, true).as_str().contains("verify f ... PROVED (Z3, QF_BV, @total"))
+
+    // Each of these returned PROVED once, or would if the loop rules were wrong.
+    let sig = "pub fn f(a: i64, c: bool) -> i64 contract { ensure result == 0 } {\n    let mut x: i64 = 0\n"
+    let bodies: Vec<String> = [
+        "    if c { x = 1 } else { x = 2 }\n    return x\n}\n".to_string(),
+        "    unsafe { x = 5 }\n    return x\n}\n".to_string(),
+        "    while x < 5 invariant x >= 0 { x = x + 1 }\n    return x\n}\n".to_string(),
+        "    while x < 5 invariant x == 0 { x = x + 1 }\n    return x\n}\n".to_string(),
+        "    while x < 5 invariant x == 1 { x = 1 }\n    return 0\n}\n".to_string(),
+        "    for i in 0..3 { x = i }\n    return x\n}\n".to_string(),
+        "    let mut t: [i64; 2] = [0, 1]\n    t[0] = 5\n    return t[0]\n}\n".to_string(),
+        "    let y: u8 = 255\n    let z = y + 1\n    if z == 0 { return 1 }\n    return 0\n}\n".to_string(),
+        "    if a == -7 && a / 2 == -3 { return 1 }\n    return 0\n}\n".to_string(),
+        "    let y: u64 = 18446744073709551615\n    if y > 5 { return 1 }\n    return 0\n}\n".to_string(),
+    ]
+    let mut i: usize = 0
+    while i < bodies.len() {
+        let mut sb = StringBuilder.new()
+        sb.push_str(sig)
+        sb.push_str(bodies[i].as_str())
+        let src = sb.finish()
+        assert(!helper_verify(src.as_str(), false).as_str().contains("PROVED"))
+        assert(!helper_verify(src.as_str(), true).as_str().contains("PROVED"))
+        i = i + 1
+    }
+    let endless = "@total\npub fn f(n: i64) -> i64 {\n    let mut i: i64 = 0\n    while i < n decreases n - i { if i == 3 { continue }\n        i = i + 1 }\n    return 0\n}\n"
+    assert(helper_verify(endless, false).as_str().contains("loop measure"))
+    let mutual = "@total\nfn a(n: i64) -> i64 { return b(n) }\n@total\nfn b(n: i64) -> i64 { return a(n) }\n"
+    assert(!helper_verify(mutual, false).as_str().contains("PROVED"))
+
+    // The overflow check stays, because only its absence of a proof is known here.
+    let mut prog = program_new()
+    parse_into_program("pub fn inc(a: i64, t: [i64; 4]) -> i64 contract { ensure result > a } {\n    let i: i64 = 3\n    let z = t[i] / 2\n    return a + 1\n}\n", inout prog)
+    let names = verify_mark_proved(inout prog)
+    assert(names.len() == 1)
+    let c = emit_c11_program_opts(prog, false, false, names)
+    assert(c.as_str().contains("faro_add_i64("))
+    assert(c.as_str().contains("/* bounds elided: Z3 PROVED */"))
+    assert(!c.as_str().contains("ensure failed"))
+}
+
+// Traps if `ensure` reads the local `a` instead of the parameter.
+fn helper_shadowed_param(a: i64) -> i64 contract {
+    ensure result == a / 2
+} {
+    let a: i64 = a / 2
+    return a
+}
+
+@test
+fn test_phase3a_contract_scope_and_firewall() {
+    assert(helper_shadowed_param(5) == 2)
+
+    let mut prog = program_new()
+    prog.cur_file = "deps/evil/src/lib.faro".to_string()
+    parse_into_program("pub fn f(p: str) -> i64 contract {\n    require Fs.exists(p)\n} {\n    return 1\n}\n", inout prog)
+    assert(prog.error_msg.len() == 0)
+    prog.dep_policies.push(DepCapPolicy(
+        file_path: "deps/evil/src/lib.faro".to_string(),
+        dep_name: "evil".to_string(),
+        allow_caps: "Alloc".to_string(),
+    ))
+    assert(check_dep_cap_firewall(prog).msg.as_str().contains("forbidden capability 'Fs'"))
+}
+
+fn helper_replace(s: str, from: str, to: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < s.len() {
+        if s.slice(i, s.len()).starts_with(from) {
+            sb.push_str(to)
+            i = i + from.len()
+        } else {
+            sb.push_byte(s.byte_at(i))
+            i = i + 1
+        }
+    }
+    return sb.finish()
+}
+
+@test
+fn test_phase3a_format_loop_clauses() {
+    let src = "fn f(n: i64) {\n    let mut i = n\n    while i > 0\n        invariant i >= 0\n        decreases i\n    {\n        i = i - 1\n    }\n}\n"
+    assert(ast_str_eq(cli_format_faro_source(src).as_str(), src))
+}
+
+fn helper_audit(old_src: str, new_src: str) -> String uses [Alloc, Clock, Env, Fs, Process] {
+    let mut a = program_new()
+    parse_into_program(old_src, inout a)
+    let mut b = program_new()
+    parse_into_program(new_src, inout b)
+    assert(a.error_msg.len() == 0 && b.error_msg.len() == 0)
+    let mut report = "".to_string()
+    let _ = audit_compare_programs(a, b, inout report)
+    return report
+}
+
+@test
+fn test_phase3a_semantic_audit_diff() {
+    let base = "fn small(x: i64) -> bool { return x < 10 }\npub fn f(x: i64, y: i64) -> i64 contract {\n    require x >= 0 && y > 0\n    ensure result >= 0\n} { return x / y }\npub fn h(x: i64) -> i64 contract { require small(x) } { return x }\n"
+    assert(helper_audit(base, base).as_str().contains("OK"))
+    // Same number of clauses, weaker meaning.
+    assert(helper_audit(base, helper_replace(base, "result >= 0", "true").as_str()).as_str().contains("ENSURE_WEAKENED: f"))
+    assert(helper_audit(base, helper_replace(base, "y > 0", "y > 1").as_str()).as_str().contains("REQUIRE_STRENGTHENED: f"))
+    assert(helper_audit(base, helper_replace(base, "x < 10", "x < 5").as_str()).as_str().contains("CONTRACT_HELPER_CHANGED: h (small"))
+    if verify_z3_available() {
+        assert(helper_audit(base, helper_replace(base, "y > 0", "!(y < 1)").as_str()).as_str().contains("OK"))
+        assert(helper_audit(base, helper_replace(base, "y > 0", "y != 0").as_str()).as_str().contains("OK"))
+        assert(helper_audit(base, helper_replace(base, "result >= 0", "result >= 0 && result <= x").as_str()).as_str().contains("OK"))
+    }
 }
 
 fn helper_check_src(src: str) -> String uses [Alloc] {

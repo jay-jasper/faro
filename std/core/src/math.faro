@@ -54,7 +54,10 @@ contract {
 } {
     let mut x = a
     let mut y = b
-    while y != 0 {
+    while y != 0
+        invariant x >= 0 && y >= 0
+        decreases y
+    {
         let t = x % y
         x = y
         y = t

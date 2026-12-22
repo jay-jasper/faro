@@ -21,6 +21,7 @@ struct Arm64Ctx {
     ret_kind: TypeKind,
     ens_start: i64,
     ens_len: i64,
+    param_len: i64,
     unsupported: String,
 }
 
@@ -826,6 +827,13 @@ fn arm64_emit_ensures(prog: Program, inout ctx: Arm64Ctx, inout code: Vec<u32>) 
         return
     }
     let saved = ctx.local_names.len()
+    // A local that hides a parameter does not change what the contract means.
+    let saved_names = ctx.local_names
+    let mut hi = usize.from_i64(ctx.param_len)
+    while hi < saved {
+        ctx.local_names[hi] = "".to_string()
+        hi = hi + 1
+    }
     let mut slot: i64 = -1
     if ctx.ret_kind != TypeKind.TyUnit {
         slot = arm64_alloc_local(inout ctx, "result", ctx.ret_kind)
@@ -843,6 +851,7 @@ fn arm64_emit_ensures(prog: Program, inout ctx: Arm64Ctx, inout code: Vec<u32>) 
         }
     }
     arm64_pop_locals_to(inout ctx, saved)
+    ctx.local_names = saved_names
 }
 
 fn arm64_emit_for_range(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout code: Vec<u32>) uses [Alloc] {
@@ -995,6 +1004,11 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
     if s.kind == StmtKind.StmtWhile {
         let head = code.len()
         ctx.loop_depth = ctx.loop_depth + 1
+        let mut ii: i64 = 0
+        while ii < s.arm_len {
+            arm64_emit_trap_if_false(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout code)
+            ii = ii + 1
+        }
         let exits = arm64_emit_branch_false(prog, inout ctx, s.expr, inout code)
         arm64_emit_scope(prog, inout ctx, s.then_start, s.then_len, inout code)
         arm64_emit_b_to(inout ctx, inout code, head)
@@ -1071,6 +1085,7 @@ fn arm64_emit_fn(prog: Program, inout ctx: Arm64Ctx, fdef: FnDef, inout code: Ve
     ctx.ret_kind = fdef.ret_ty.kind
     ctx.ens_start = fdef.ens_start
     ctx.ens_len = fdef.ens_len
+    ctx.param_len = fdef.param_len
     ctx.unsupported = "".to_string()
     let first_call = ctx.call_sites.len()
 
@@ -1162,6 +1177,7 @@ pub fn emit_arm64_macho_obj(prog: Program, inout skipped: Vec<String>) -> String
         ret_kind: TypeKind.TyUnit,
         ens_start: 0,
         ens_len: 0,
+        param_len: 0,
         unsupported: "".to_string(),
     )
 

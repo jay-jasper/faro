@@ -568,6 +568,18 @@ fn chk_scan_expr_firewall(
     return CheckDiag(msg: "".to_string(), line: 0, col: 0)
 }
 
+fn chk_scan_expr_ids_firewall(prog: Program, pol: DepCapPolicy, local_vars: Vec<String>, start: i64, len: i64, line: i64) -> CheckDiag uses [Alloc] {
+    let mut i: i64 = 0
+    while i < len {
+        let d = chk_scan_expr_firewall(prog, pol, local_vars, prog.expr_ids[usize.from_i64(start + i)], line)
+        if d.msg.len() > 0 {
+            return d
+        }
+        i = i + 1
+    }
+    return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+}
+
 fn chk_scan_stmt_range_firewall(
     prog: Program,
     pol: DepCapPolicy,
@@ -583,6 +595,12 @@ fn chk_scan_stmt_range_firewall(
             let de = chk_scan_expr_firewall(prog, pol, local_vars, s.expr, s.line)
             if de.msg.len() > 0 {
                 return de
+            }
+            if s.kind == StmtKind.StmtWhile {
+                let dv = chk_scan_expr_ids_firewall(prog, pol, local_vars, s.arm_start, s.arm_len, s.line)
+                if dv.msg.len() > 0 {
+                    return dv
+                }
             }
             if s.kind == StmtKind.StmtLet {
                 local_vars.push(s.name)
@@ -706,6 +724,15 @@ pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
                 while ppi < fdef.param_len {
                     local_vars.push(prog.params[usize.from_i64(fdef.param_start + ppi)].name)
                     ppi = ppi + 1
+                }
+                // Contracts run too, so they get no more capabilities than the body.
+                let rdiag = chk_scan_expr_ids_firewall(prog, pol, local_vars, fdef.req_start, fdef.req_len, fdef.decl_line + 1)
+                if rdiag.msg.len() > 0 {
+                    return rdiag
+                }
+                let ediag = chk_scan_expr_ids_firewall(prog, pol, local_vars, fdef.ens_start, fdef.ens_len, fdef.decl_line + 1)
+                if ediag.msg.len() > 0 {
+                    return ediag
                 }
                 let fdiag = chk_scan_stmt_range_firewall(prog, pol, inout local_vars, fdef.body_stmt_start, fdef.body_stmt_len)
                 if fdiag.msg.len() > 0 {
@@ -1620,6 +1647,14 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
     }
     if s.kind == StmtKind.StmtWhile {
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
+        let mut ii: i64 = 0
+        while ii < s.arm_len {
+            chk_check_expr_mode(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + ii)], s.line, false)
+            ii = ii + 1
+        }
+        if s.idx_expr >= 0 {
+            chk_check_expr_mode(prog, inout ctx, s.idx_expr, s.line, false)
+        }
         chk_check_loop_body(prog, inout ctx, s, "", chk_is_true_lit(prog, s.expr))
         return
     }

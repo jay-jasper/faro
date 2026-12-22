@@ -1203,7 +1203,7 @@ fn cg_gen_lvalue_ptr(prog: Program, inout cg: Cg, expr_id: i64, inout out: Strin
             out.push_str(" = (size_t)(")
             out.push_str(idx_res.c_expr.as_str())
             out.push_str(");\n")
-            cg_emit_array_bounds_check(prog, cg, idx_tmp.as_str(), left_ty.array_len, inout out, indent)
+            cg_emit_array_bounds_check(e.bool_val, idx_tmp.as_str(), left_ty.array_len, inout out, indent)
             let mut sb = StringBuilder.new()
             sb.push_str("(&(")
             sb.push_str(arr_expr.as_str())
@@ -2213,16 +2213,6 @@ struct ConstBoolRes {
     val: bool,
 }
 
-fn cg_is_elided(prog: Program, cg: Cg) -> bool {
-    if cg.cur_fn_idx >= 0 {
-        let fdef = prog.fns[usize.from_i64(cg.cur_fn_idx)]
-        if cg_find_str_in(cg.elide_fns, fdef.name.as_str()) >= 0 {
-            return true
-        }
-    }
-    return false
-}
-
 fn cg_try_eval_const_int(prog: Program, expr_id: i64) -> ConstIntRes {
     if expr_id < 0 {
         return ConstIntRes(ok: false, val: 0)
@@ -2865,7 +2855,9 @@ fn cg_gen_binary_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ex
         res_ty = type_ref_simple(TypeKind.TyBool, "bool")
     }
     if !is_cmp && cg_is_int_kind(res_ty.kind) {
-        return ExprRes(c_expr: cg_int_arith_expr(prog, cg, op, e.right, res_ty, lhs.c_expr.as_str(), rhs.c_expr.as_str()), ty: res_ty)
+        // Two constants keep the check: C compilers reject an overflow they can see, even in dead code.
+        let proved = e.bool_val && !(cg_const_int_as(prog, e.left, res_ty.kind).ok && cg_const_int_as(prog, e.right, res_ty.kind).ok)
+        return ExprRes(c_expr: cg_int_arith_expr(prog, op, e.right, proved, res_ty, lhs.c_expr.as_str(), rhs.c_expr.as_str()), ty: res_ty)
     }
     let mut sb = StringBuilder.new()
     sb.push_str("((")
@@ -2906,7 +2898,7 @@ fn cg_int_suffix(k: TypeKind) -> str {
 // Signed + - * / % and negation trap on overflow; unsigned + - * wrap. Division by zero and
 // shifts by at least the bit width always trap. The ARM64 and Wasm backends follow this too.
 // shortcut: the spec also wants unsigned overflow to trap; needs `wrapping_*` methods for the hash code in std first.
-fn cg_int_arith_expr(prog: Program, cg: Cg, op: str, rhs_id: i64, ty: TypeRef, l: str, r: str) -> String {
+fn cg_int_arith_expr(prog: Program, op: str, rhs_id: i64, proved: bool, ty: TypeRef, l: str, r: str) -> String {
     let c_ty = cg_c_type(prog, ty)
     let is_signed = ty.kind == TypeKind.TyI64 || ty.kind == TypeKind.TyI32
     let is_div = ast_str_eq(op, "/") || ast_str_eq(op, "%")
@@ -2915,7 +2907,7 @@ fn cg_int_arith_expr(prog: Program, cg: Cg, op: str, rhs_id: i64, ty: TypeRef, l
     let rc = cg_const_int_as(prog, rhs_id, ty.kind)
     let mut sb = StringBuilder.new()
 
-    if ty.kind == TypeKind.TyI64 && is_arith && cg_is_elided(prog, cg) {
+    if ty.kind == TypeKind.TyI64 && is_arith && proved {
         sb.push_str("/* arith elided: Z3 PROVED */ ((")
         sb.push_str(l)
         sb.push_str(") ")
@@ -3122,7 +3114,15 @@ fn cg_scan_mutated_range(prog: Program, reads_pure: bool, start: i64, len: i64, 
         }
         cg_scan_mutated_range(prog, reads_pure, s.then_start, s.then_len, inout names)
         cg_scan_mutated_range(prog, reads_pure, s.else_start, s.else_len, inout names)
-        cg_scan_mutated_arms(prog, reads_pure, s.arm_start, s.arm_len, inout names)
+        if s.kind == StmtKind.StmtMatch {
+            cg_scan_mutated_arms(prog, reads_pure, s.arm_start, s.arm_len, inout names)
+        } else if s.kind == StmtKind.StmtWhile {
+            let mut ii: i64 = 0
+            while ii < s.arm_len {
+                cg_scan_mutated_expr(prog, reads_pure, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout names)
+                ii = ii + 1
+            }
+        }
     }
 }
 
@@ -3326,7 +3326,7 @@ fn cg_gen_index_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ino
         out.push_str(" = (size_t)(")
         out.push_str(idx_res.c_expr.as_str())
         out.push_str(");\n")
-        cg_emit_array_bounds_check(prog, cg, idx_tmp.as_str(), inferred_left_ty.array_len, inout out, indent)
+        cg_emit_array_bounds_check(e.bool_val, idx_tmp.as_str(), inferred_left_ty.array_len, inout out, indent)
         let elem_tmp = cg_next_tmp(inout cg)
         let mut get_sb = StringBuilder.new()
         get_sb.push_str("(")
@@ -4304,7 +4304,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
         let sub = cg_gen_expr(prog, inout cg, e.left, expected_ty, inout out, indent)
         let mut sb = StringBuilder.new()
         if sub.ty.kind == TypeKind.TyI64 {
-            if cg_is_elided(prog, cg) {
+            if e.bool_val {
                 sb.push_str("/* arith elided: Z3 PROVED */ (-(")
                 sb.push_str(sub.c_expr.as_str())
                 sb.push_str("))")
@@ -6986,7 +6986,9 @@ fn cg_emit_ensure_checks(prog: Program, inout cg: Cg, has_ret: bool, ret_tmp: st
         out.push_str("/* contracts elided: Z3 PROVED */\n")
         return
     }
-    let saved_len = cg.vars.len()
+    // A local that hides a parameter does not change what the contract means.
+    let saved_vars = cg.vars
+    cg_pop_vars_to(inout cg, usize.from_i64(fdef.param_len))
     if has_ret {
         cg.vars.push(VarEntry(
             name: "result".to_string(),
@@ -7007,7 +7009,28 @@ fn cg_emit_ensure_checks(prog: Program, inout cg: Cg, has_ret: bool, ret_tmp: st
         out.push_str(")) { faro_trap(\"contract\", \"ensure failed\", \"\", 0u); }\n")
         ei = ei + 1
     }
-    cg_pop_vars_to(inout cg, saved_len)
+    cg.vars = saved_vars
+}
+
+// `decreases` is only for the verifier, as it is on functions.
+fn cg_emit_invariant_checks(prog: Program, inout cg: Cg, s: StmtNode, inout out: StringBuilder, indent: i64) {
+    if s.arm_len == 0 {
+        return
+    }
+    if cg.cur_fn_idx >= 0 && cg_find_str_in(cg.elide_fns, prog.fns[usize.from_i64(cg.cur_fn_idx)].name.as_str()) >= 0 {
+        cg_push_indent(inout out, indent)
+        out.push_str("/* contracts elided: Z3 PROVED */\n")
+        return
+    }
+    let mut i: i64 = 0
+    while i < s.arm_len {
+        let cond = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(s.arm_start + i)], type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
+        cg_push_indent(inout out, indent)
+        out.push_str("if (!(")
+        out.push_str(cond.c_expr.as_str())
+        out.push_str(")) { faro_trap(\"contract\", \"loop invariant failed\", \"\", 0u); }\n")
+        i = i + 1
+    }
 }
 
 fn cg_gen_stmt_range(prog: Program, inout cg: Cg, start: i64, len: i64, inout out: StringBuilder, indent: i64) -> bool {
@@ -7269,7 +7292,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str(" = (size_t)(")
             out.push_str(idx_res.c_expr.as_str())
             out.push_str(");\n")
-            cg_emit_array_bounds_check(prog, cg, idx_tmp.as_str(), arr_ty.array_len, inout out, indent)
+            cg_emit_array_bounds_check(s.is_mut, idx_tmp.as_str(), arr_ty.array_len, inout out, indent)
             let rhs = cg_gen_expr(prog, inout cg, s.expr, elem_ty, inout out, indent)
             let rhs_tmp = cg_next_tmp(inout cg)
             let ec = cg_c_type(prog, elem_ty)
@@ -7381,6 +7404,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
     if s.kind == StmtKind.StmtWhile {
         cg_push_indent(inout out, indent)
         out.push_str("for (;;) {\n")
+        cg_emit_invariant_checks(prog, inout cg, s, inout out, indent + 4)
         let cond = cg_gen_expr(prog, inout cg, s.expr, type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent + 4)
         let cond_tmp = cg_next_tmp(inout cg)
         cg_push_indent(inout out, indent + 4)
@@ -9696,19 +9720,16 @@ fn cg_emit_fn_body(prog: Program, inout cg: Cg, fdef: FnDef, inout sb: StringBui
     }
 
     let mut body_sb = StringBuilder.new()
+    // A proof of this function assumes `require`, and callers may be unverified, so it stays.
     if fdef.req_len > 0 {
-        if cg_find_str_in(cg.elide_fns, fdef.name.as_str()) >= 0 {
-            body_sb.push_str("    /* contracts elided: Z3 PROVED */\n")
-        } else {
-            let mut ri: i64 = 0
-            while ri < fdef.req_len {
-                let rid = prog.expr_ids[usize.from_i64(fdef.req_start + ri)]
-                let cond = cg_gen_expr(prog, inout cg, rid, type_ref_simple(TypeKind.TyBool, "bool"), inout body_sb, 4)
-                body_sb.push_str("    if (!(")
-                body_sb.push_str(cond.c_expr.as_str())
-                body_sb.push_str(")) { faro_trap(\"contract\", \"require failed\", \"\", 0u); }\n")
-                ri = ri + 1
-            }
+        let mut ri: i64 = 0
+        while ri < fdef.req_len {
+            let rid = prog.expr_ids[usize.from_i64(fdef.req_start + ri)]
+            let cond = cg_gen_expr(prog, inout cg, rid, type_ref_simple(TypeKind.TyBool, "bool"), inout body_sb, 4)
+            body_sb.push_str("    if (!(")
+            body_sb.push_str(cond.c_expr.as_str())
+            body_sb.push_str(")) { faro_trap(\"contract\", \"require failed\", \"\", 0u); }\n")
+            ri = ri + 1
         }
     }
 
@@ -9982,14 +10003,11 @@ fn cg_find_str_in(xs: Vec<String>, target: str) -> i64 {
     return -1
 }
 
-fn cg_emit_array_bounds_check(prog: Program, cg: Cg, idx_tmp: str, arr_len: i64, inout out: StringBuilder, indent: i64) {
-    if cg.cur_fn_idx >= 0 {
-        let fdef = prog.fns[usize.from_i64(cg.cur_fn_idx)]
-        if cg_find_str_in(cg.elide_fns, fdef.name.as_str()) >= 0 {
-            cg_push_indent(inout out, indent)
-            out.push_str("/* bounds elided: Z3 PROVED */\n")
-            return
-        }
+fn cg_emit_array_bounds_check(proved: bool, idx_tmp: str, arr_len: i64, inout out: StringBuilder, indent: i64) {
+    if proved {
+        cg_push_indent(inout out, indent)
+        out.push_str("/* bounds elided: Z3 PROVED */\n")
+        return
     }
     cg_push_indent(inout out, indent)
     out.push_str("faro_slice_bounds_check(")
@@ -10186,6 +10204,11 @@ fn cg_collect_free_stmts(prog: Program, start: i64, len: i64, outer_vars: Vec<Va
             }
         } else if s.kind == StmtKind.StmtWhile {
             cg_collect_free_expr(prog, s.expr, outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
+            let mut ii: i64 = 0
+            while ii < s.arm_len {
+                cg_collect_free_expr(prog, prog.expr_ids[usize.from_i64(s.arm_start + ii)], outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
+                ii = ii + 1
+            }
             let saved = inner_vars.len()
             cg_collect_free_stmts(prog, s.then_start, s.then_len, outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
             cg_pop_str_vec_to(inout inner_vars, saved)
@@ -10511,6 +10534,11 @@ fn cg_resolve_stmts(inout prog: Program, inout cg: Cg, start: i64, len: i64, ino
             }
         } else if s.kind == StmtKind.StmtWhile {
             cg_resolve_expr(inout prog, inout cg, s.expr, inout resolved)
+            let mut ii: i64 = 0
+            while ii < s.arm_len {
+                cg_resolve_expr(inout prog, inout cg, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout resolved)
+                ii = ii + 1
+            }
             let saved = cg.vars.len()
             cg_resolve_stmts(inout prog, inout cg, s.then_start, s.then_len, inout resolved)
             cg_pop_vars_to(inout cg, saved)
@@ -11094,7 +11122,7 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
             kind: e.kind,
             int_val: 0,
             u64_val: 0,
-            bool_val: false,
+            bool_val: e.bool_val,
             str_val: "".to_string(),
             name: e.name,
             op: e.op,
@@ -11660,7 +11688,7 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
             kind: StmtKind.StmtIndexAssign,
             name: s.name,
             field_name: s.field_name,
-            is_mut: false,
+            is_mut: s.is_mut,
             has_ty: false,
             ty: type_ref_unit(),
             expr: new_expr,
@@ -11706,6 +11734,14 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
     }
     if s.kind == StmtKind.StmtWhile {
         let new_cond = mono_clone_expr(src, inout ms, inout cg, s.expr, type_ref_simple(TypeKind.TyBool, "bool"), tp_names, tp_args)
+        let mut inv_ids: Vec<i64> = Vec.new()
+        let mut ii: i64 = 0
+        while ii < s.arm_len {
+            inv_ids.push(mono_clone_expr(src, inout ms, inout cg, src.expr_ids[usize.from_i64(s.arm_start + ii)], type_ref_simple(TypeKind.TyBool, "bool"), tp_names, tp_args))
+            ii = ii + 1
+        }
+        let inv_start = mono_append_expr_ids(inout ms.dst, inv_ids)
+        let new_dec = mono_clone_expr(src, inout ms, inout cg, s.idx_expr, type_ref_unit(), tp_names, tp_args)
         let saved = cg.vars.len()
         let tstart = mono_clone_stmt_range(src, inout ms, inout cg, s.then_start, s.then_len, tp_names, tp_args)
         cg_pop_vars_to(inout cg, saved)
@@ -11717,14 +11753,14 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
             has_ty: false,
             ty: type_ref_unit(),
             expr: new_cond,
-            idx_expr: -1,
+            idx_expr: new_dec,
             target_expr: -1,
             then_start: tstart,
             then_len: s.then_len,
             else_start: 0,
             else_len: 0,
-            arm_start: 0,
-            arm_len: 0,
+            arm_start: inv_start,
+            arm_len: s.arm_len,
             line: s.line,
         ))
     }

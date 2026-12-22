@@ -1,0 +1,87 @@
+// Loops proved by `faroc verify`: `invariant` holds before every iteration and after the
+// last one, and `decreases` shows that the loop ends.
+@total
+pub fn count_up(n: i64) -> i64 contract {
+    require n >= 0
+    ensure result == n
+} {
+    let mut i: i64 = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        i = i + 1
+    }
+    return i
+}
+
+@total
+pub fn div_by_subtraction(a: i64, b: i64) -> i64 contract {
+    require a >= 0 && b > 0
+    ensure result >= 0 && result <= a
+} {
+    let mut q: i64 = 0
+    let mut r = a
+    while r >= b
+        invariant r >= 0 && q >= 0 && q + r <= a
+        decreases r
+    {
+        r = r - b
+        q = q + 1
+    }
+    return q
+}
+
+@total
+pub fn count_nonneg(t: [i64; 8]) -> i64 contract {
+    ensure result >= 0 && result <= 8
+} {
+    let mut n: i64 = 0
+    let mut i: usize = 0
+    while i < 8
+        invariant i <= 8
+        invariant n >= 0 && n <= i64.from_usize(i)
+        decreases 8 - i
+    {
+        if t[i] >= 0 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+@total
+pub fn triple(n: i64) -> i64 contract {
+    require n >= 0 && n <= 100
+    ensure result == n * 3
+} {
+    let mut i: i64 = 0
+    let mut acc: i64 = 0
+    while i < n
+        invariant i >= 0 && i <= n && acc == i * 3
+        decreases n - i
+    {
+        let mut j: i64 = 0
+        while j < 3
+            invariant j >= 0 && j <= 3 && acc == i * 3 + j
+            decreases 3 - j
+        {
+            acc = acc + 1
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+pub fn main() uses [Alloc, Io] {
+    let t: [i64; 8] = [1, 2, -3, 4, 5, 6, 7, 8]
+    let vals: Vec<i64> = [count_up(9), div_by_subtraction(17, 5), count_nonneg(t), triple(7)]
+    let mut i: usize = 0
+    while i < vals.len() {
+        Io.print(vals[i].to_string().as_str())
+        Io.print("\n")
+        i = i + 1
+    }
+}

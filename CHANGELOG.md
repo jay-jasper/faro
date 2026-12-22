@@ -4,6 +4,23 @@ All notable changes to the Faro programming language and `faroc` toolchain are d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `while` loops accept `invariant` and `decreases` clauses. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_ai/verified_loops.faro)).
+- `faroc audit --baseline` and the MCP tool `faro_audit_diff` compare contracts by meaning with Z3 instead of counting clauses, and report changed functions that contracts call (`CONTRACT_HELPER_CHANGED`).
+- `faroc build`, `run`, `test` and `bench` reuse C objects from `.faro-cache/obj`, keyed by the SHA-256 of the C source, runtime header, flags and C compiler version. With `--debug` on macOS the debug info stays in those objects; run `dsymutil` on the binary to keep a copy.
+- `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
+
+### Changed
+- `--verify-elide` removes only the individual checks that were proved. It used to remove every check in a proved function, including `require`.
+- `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
+
+### Fixed
+- `faroc verify` could report `PROVED` for functions that break their contract: assignments inside `if`, `else` and `unsafe` were ignored, as were array stores; unsigned wrap-around, division of negative numbers and `u64` literals above the `i64` maximum were modelled wrongly.
+- `ensure` read a local variable that shadowed a parameter instead of the parameter.
+- The dependency firewall (`allow_caps` in `faro.toml`) was not enforced inside contracts.
+
 ## [1.0.0] - 2026-12-22
 
 ### Added

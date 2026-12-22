@@ -179,6 +179,9 @@ pub enum StmtKind {
     StmtExpr,
 }
 
+// StmtWhile keeps its `invariant` clauses in expr_ids[arm_start..arm_start + arm_len] and its
+// `decreases` clause in idx_expr. A proof sets is_mut on a StmtIndexAssign, and bool_val on
+// an arithmetic or index expression, whose runtime check is redundant.
 pub struct StmtNode {
     pub kind: StmtKind,
     pub name: String,

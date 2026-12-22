@@ -13,6 +13,7 @@ struct WasmCtx {
     ret_kind: TypeKind,
     ens_start: i64,
     ens_len: i64,
+    param_len: i64,
     unsupported: String,
 }
 
@@ -855,6 +856,13 @@ fn wasm_emit_ensures(prog: Program, inout ctx: WasmCtx, inout out: StringBuilder
         return
     }
     let saved = ctx.local_names.len()
+    // A local that hides a parameter does not change what the contract means.
+    let saved_names = ctx.local_names
+    let mut hi = usize.from_i64(ctx.param_len)
+    while hi < saved {
+        ctx.local_names[hi] = "".to_string()
+        hi = hi + 1
+    }
     let has_ret = ctx.ret_kind != TypeKind.TyUnit
     let mut idx: u32 = 0
     if has_ret {
@@ -872,6 +880,7 @@ fn wasm_emit_ensures(prog: Program, inout ctx: WasmCtx, inout out: StringBuilder
         wasm_get(idx, inout out)
     }
     wasm_pop_locals_to(inout ctx, saved)
+    ctx.local_names = saved_names
 }
 
 fn wasm_emit_for_range(prog: Program, inout ctx: WasmCtx, s: StmtNode, inout out: StringBuilder) uses [Alloc] {
@@ -1061,6 +1070,13 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         ctx.loop_break_depths.push(break_abs)
         ctx.loop_cont_depths.push(cont_abs)
 
+        let mut ii: i64 = 0
+        while ii < s.arm_len {
+            let _ = wasm_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + ii)], TypeKind.TyBool, inout out)
+            out.push_byte(0x45)
+            wasm_trap_if(inout out)
+            ii = ii + 1
+        }
         let _ = wasm_emit_expr(prog, inout ctx, s.expr, TypeKind.TyBool, inout out)
         out.push_byte(0x45)
         out.push_byte(0x0D)
@@ -1147,6 +1163,7 @@ fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [
     ctx.free_types = Vec.new()
     ctx.ens_start = fdef.ens_start
     ctx.ens_len = fdef.ens_len
+    ctx.param_len = fdef.param_len
     ctx.unsupported = "".to_string()
     ctx.ctrl_depth = 0
     ctx.loop_break_depths = Vec.new()
@@ -1236,6 +1253,7 @@ pub fn emit_wasm_binary(prog: Program, inout skipped: Vec<String>) -> String use
         ret_kind: TypeKind.TyUnit,
         ens_start: 0,
         ens_len: 0,
+        param_len: 0,
         unsupported: "".to_string(),
     )
 

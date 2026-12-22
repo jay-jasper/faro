@@ -1801,6 +1801,16 @@ fn p_finish_assign_or_expr_stmt(inout p: Parser, inout prog: Program, lhs_id: i6
     return p_make_stmt_simple(inout prog, StmtKind.StmtExpr, lhs_id, line)
 }
 
+// `invariant` and `decreases` are ordinary identifiers elsewhere. They may start a new line.
+fn p_at_loop_clause(p: Parser) -> bool {
+    let mut off: usize = 0
+    while p_peek(p, off).kind == TokKind.Semi {
+        off = off + 1
+    }
+    let t = p_peek(p, off)
+    return t.kind == TokKind.Ident && (ast_str_eq(t.text.as_str(), "invariant") || ast_str_eq(t.text.as_str(), "decreases"))
+}
+
 fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
     if !p_enter_depth(inout p) {
         return -1
@@ -1851,6 +1861,24 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.KwWhile {
         let _ = p_bump(inout p)
         let cond = p_parse_expr(inout p, inout prog, false)
+        let mut inv_ids: Vec<i64> = Vec.new()
+        let mut dec_expr: i64 = -1
+        while !p.has_error && p_at_loop_clause(p) {
+            p_skip_semis(inout p)
+            let clause = p_bump(inout p)
+            let clause_expr = p_parse_expr(inout p, inout prog, false)
+            if ast_str_eq(clause.text.as_str(), "invariant") {
+                inv_ids.push(clause_expr)
+            } else if dec_expr >= 0 {
+                p_fail(inout p, clause, "a loop can have only one 'decreases' clause")
+            } else {
+                dec_expr = clause_expr
+            }
+            if !p_at_loop_clause(p) {
+                p_skip_semis(inout p)
+            }
+        }
+        let inv_range = p_append_expr_ids(inout prog, inv_ids)
         let body = p_parse_block(inout p, inout prog)
         return ast_add_stmt(inout prog, StmtNode(
             kind: StmtKind.StmtWhile,
@@ -1860,14 +1888,14 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
             has_ty: false,
             ty: type_ref_unit(),
             expr: cond,
-            idx_expr: -1,
+            idx_expr: dec_expr,
             target_expr: -1,
             then_start: body.start,
             then_len: body.len,
             else_start: 0,
             else_len: 0,
-            arm_start: 0,
-            arm_len: 0,
+            arm_start: inv_range.start,
+            arm_len: inv_range.len,
             line: stmt_line,
         ))
     }

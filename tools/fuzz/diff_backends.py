@@ -57,6 +57,12 @@ pub fn trap_only(a: i64, b: i64) -> i64 {
     let _ = guarded(a, b)
     return 1
 }
+pub fn hidden_param(a: i64) -> i64 contract {
+    ensure result != a
+} {
+    let a: i64 = a / 2
+    return a
+}
 pub fn fold_i32(a: i32) -> i32 {
     return a & ((7 + 2147483647) % 3)
 }
@@ -325,7 +331,7 @@ def main():
     src.write_text(FIXED + "".join(gen.function() for _ in range(a.functions)))
     i64 = "i64"
     sigs = [("for_sum", [i64], i64), ("for_incl_u8", ["u8"], i64), ("pick", [i64], i64), ("pick_bool", ["bool"], i64),
-            ("guarded", [i64, i64], i64), ("trap_only", [i64, i64], i64), ("fold_i32", ["i32"], "i32"), ("fold_u8", ["u8"], "u8"), ("fold_u32", ["u32"], "u32"), ("asserted", ["i32"], "i32"), ("fact", [i64], i64), ("many_locals", [i64, i64], i64),
+            ("guarded", [i64, i64], i64), ("trap_only", [i64, i64], i64), ("hidden_param", [i64], i64), ("fold_i32", ["i32"], "i32"), ("fold_u8", ["u8"], "u8"), ("fold_u32", ["u32"], "u32"), ("asserted", ["i32"], "i32"), ("fact", [i64], i64), ("many_locals", [i64, i64], i64),
             ("eight", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8"], i64)] + gen.fns
     cases = [(n, [edge(t, rng) for t in ps], ps, r) for n, ps, r in sigs for _ in range(a.calls)]
 

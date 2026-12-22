@@ -165,7 +165,7 @@ contract {
 
 ## 4. Tier 3 Z3 Contract Verification (`faroc verify`)
 
-`faroc verify` performs static SMT verification on pure `i64`/`bool` functions that carry `contract { ... }` blocks by translating them to SMT-LIB (`QF_LIA`) and invoking `z3`:
+`faroc verify` proves functions that carry a `contract { ... }` block or `@total`. It translates them to SMT-LIB and runs `z3`:
 
 ```bash
 faroc verify std/core
@@ -175,12 +175,45 @@ Example output:
 ```text
 verify clamp_i64 ... PROVED (Z3)
 verify abs_i64 ... PROVED (Z3)
-verify gcd_i64 ... SKIPPED (non-linear/loop)
-verify result: 2 proved; 0 failed; 1 skipped
+verify gcd_i64 ... PROVED (Z3)
+verify result: 3 proved; 0 failed; 0 skipped
 ```
 
+- `PROVED`: the contract holds for every input that satisfies `require`, on every path that does not trap.
+- `FAILED (counterexample)`: Z3 found values that break it. The command exits non-zero.
+- `SKIPPED`: the function uses something the verifier does not model (for example `match`, `defer` or strings), or Z3 gave no answer. Nothing is claimed about it.
+- `--bitvec` models machine integers bit by bit and also requires that no arithmetic overflows.
 - **Requirements**: `z3` installed in `PATH` (or `/opt/homebrew/bin/z3` on macOS).
-- Functions with loops or non-linear arithmetic are reported as `SKIPPED`; contract violations produce `FAILED (counterexample)` and exit non-zero.
+
+### Loops
+
+A `while` loop can state what holds before every iteration (`invariant`) and a value that shrinks but never drops below zero (`decreases`):
+
+```faro
+pub fn count_up(n: i64) -> i64 contract {
+    require n >= 0
+    ensure result == n
+} {
+    let mut i: i64 = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        i = i + 1
+    }
+    return i
+}
+```
+
+After a loop the verifier knows only the invariants and that the condition is false, so a proof about a loop needs invariants strong enough to imply the `ensure`. Invariants are also checked at run time and trap with `loop invariant failed`. `decreases` is used only by the verifier. `for` loops cannot carry invariants yet. More examples: [examples/verified_ai/verified_loops.faro](../examples/verified_ai/verified_loops.faro).
+
+### Leaving out proved checks (`--verify-elide`)
+
+`faroc build --verify-elide` removes a run-time check only where Z3 proved that this check cannot fail. `require` checks always stay, because callers may not be verified.
+
+### Comparing contracts (`faroc audit --baseline`)
+
+`faroc audit --baseline <old> <new>` exits non-zero if the new version promises less or demands more than the old one. Clauses are compared by meaning, so renaming a parameter or rewriting a condition is accepted, while replacing an `ensure` with `true` is reported as `ENSURE_WEAKENED`. A clause Z3 cannot compare must be unchanged. A changed function that a contract calls is reported as `CONTRACT_HELPER_CHANGED`.
 
 ---
 

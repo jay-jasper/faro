@@ -39,9 +39,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-pkg test-sanitizers test-fuzz install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-pkg test-sanitizers test-fuzz install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -121,13 +121,14 @@ test-examples: build/faroc
 
 test-verify-doc: build/faroc
 	@mkdir -p build
-	@if command -v z3 >/dev/null 2>&1 || [ -x /opt/homebrew/bin/z3 ]; then \
-		./build/faroc verify std/core | tee build/verify_core.out; \
+	@set -e; if command -v z3 >/dev/null 2>&1 || [ -x /opt/homebrew/bin/z3 ]; then \
+		./build/faroc verify --no-cache std/core | tee build/verify_core.out; \
 		grep -q "verify clamp_i64 ... PROVED (Z3)" build/verify_core.out; \
 		grep -q "verify abs_i64 ... PROVED (Z3)" build/verify_core.out; \
+		grep -q "verify gcd_i64 ... PROVED (Z3)" build/verify_core.out; \
 		./build/faroc emit-c --verify-elide -o build/core_elided.c std/core; \
 		grep -q "contracts elided: Z3 PROVED" build/core_elided.c; \
-		./build/faroc verify examples/production_service | tee build/verify_prod.out; \
+		./build/faroc verify --no-cache examples/production_service | tee build/verify_prod.out; \
 		grep -q "verify ledger_apply_delta ... PROVED (Z3)" build/verify_prod.out; \
 	else \
 		echo "z3 not found; skipping live Z3 assertion"; \
@@ -143,7 +144,7 @@ test-verify-doc: build/faroc
 
 test-rattle-verify: build/faroc
 	@mkdir -p build
-	@if command -v z3 >/dev/null 2>&1 || [ -x /opt/homebrew/bin/z3 ]; then \
+	@set -e; if command -v z3 >/dev/null 2>&1 || [ -x /opt/homebrew/bin/z3 ]; then \
 		rm -rf .faro-cache/verify; \
 		./build/faroc verify --no-cache examples/verified_ai/verified_math.faro | tee build/verify_rattle_1.out; \
 		grep -q "verify sum_down ... PROVED (Z3, @total)" build/verify_rattle_1.out; \
@@ -163,6 +164,10 @@ test-rattle-verify: build/faroc
 		grep -q "translation-check sum_down ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check safe_div ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check table_get ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
+		./build/faroc verify --no-cache examples/verified_ai/verified_loops.faro | tee build/verify_loops.out; \
+		grep -q "verify result: 4 proved; 0 failed; 0 skipped" build/verify_loops.out; \
+		./build/faroc build --verify-elide --check-leaks --rt runtime -o build/verified_loops_bin examples/verified_ai/verified_loops.faro; \
+		test "$$(./build/verified_loops_bin | tr '\n' ' ')" = "9 3 7 21 "; \
 		printf 'pub fn add_small(a: i64, b: i64) -> i64\ncontract {\n    require a >= 0 && a <= 1000 && b >= 0 && b <= 1000\n    ensure result >= 0\n} {\n    return a + b\n}\n' > build/bv_safe.faro; \
 		./build/faroc verify --no-cache --bitvec build/bv_safe.faro | tee build/verify_bv_safe.out; \
 		grep -q "verify add_small ... PROVED (Z3, QF_BV)" build/verify_bv_safe.out; \
@@ -172,7 +177,7 @@ test-rattle-verify: build/faroc
 			exit 1; \
 		fi; \
 		grep -q "64-bit overflow" build/verify_bv_bad.out; \
-		printf '@total\npub fn tail_acc(n: i64, acc: i64) -> i64\ncontract {\n    require n >= 0\n    decreases n\n    ensure result >= 0\n} {\n    if n <= 0 {\n        return acc\n    }\n    return tail_acc(n - 1, acc + n)\n}\npub fn main() uses [Alloc, Io] {\n    Io.print(tail_acc(10, 0).to_string().as_str())\n    Io.print("\\n")\n}\n' > build/tco_smoke.faro; \
+		printf '@total\npub fn tail_acc(n: i64, acc: i64) -> i64\ncontract {\n    require n >= 0 && acc >= 0\n    decreases n\n    ensure result >= 0\n} {\n    if n <= 0 {\n        return acc\n    }\n    return tail_acc(n - 1, acc + n)\n}\npub fn main() uses [Alloc, Io] {\n    Io.print(tail_acc(10, 0).to_string().as_str())\n    Io.print("\\n")\n}\n' > build/tco_smoke.faro; \
 		./build/faroc build --release --hardened --check-leaks --rt runtime -o build/tco_smoke_bin build/tco_smoke.faro; \
 		grep -q "goto faro_tco_start;" build/tco_smoke_bin.c; \
 		grep -q "arith elided: Z3 PROVED" build/tco_smoke_bin.c; \
@@ -296,6 +301,22 @@ test-arm64: build/faroc
 	fi
 
 # The C11, ARM64 and Wasm backends must agree on results and traps.
+# Seeds that catch planted verifier bugs: forgotten loop writes, swapped branches, missing wrap-around.
+test-verify-sound: build/faroc
+	python3 tools/fuzz/verify_sound.py --faroc ./build/faroc --cc $(CC) --seed 2
+	python3 tools/fuzz/verify_sound.py --faroc ./build/faroc --cc $(CC) --seed 6
+
+test-obj-cache: build/faroc
+	@rm -rf build/objcache && mkdir -p build/objcache && cp examples/verified_ai/verified_math.faro build/objcache/m.faro
+	@set -e; cd build/objcache; \
+		n() { ls .faro-cache/obj/*.o | wc -l | tr -d ' '; }; \
+		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 2; \
+		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 2; test "$$(./m)" = "15 42 30"; \
+		../faroc build --release --rt ../../runtime -o m m.faro; test "$$(n)" = 4; \
+		sed -i.bak 's/sum_down(5)/sum_down(4)/' m.faro; \
+		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 5; test "$$(./m)" = "10 42 30"; \
+		echo "obj cache: ok"
+
 test-diff: build/faroc
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 1
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 2
