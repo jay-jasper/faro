@@ -653,6 +653,20 @@ fn lsp_parse_package(uri: str, text: str) -> Program uses [Alloc, Fs] {
 }
 
 fn lsp_format_type_ref(ty: TypeRef) -> String uses [Alloc] {
+    if ty.kind == TypeKind.TyFn {
+        if ty.elem_name.len() > 0 {
+            return ty.elem_name.as_str().to_string()
+        }
+        return ty.name.as_str().to_string()
+    }
+    if ty.kind == TypeKind.TyNamed && ty.elem_name.len() > 0 {
+        let mut sb = StringBuilder.new()
+        sb.push_str(ty.name.as_str())
+        sb.push_str("<")
+        sb.push_str(ty.elem_name.as_str())
+        sb.push_str(">")
+        return sb.finish()
+    }
     if ty.kind == TypeKind.TyVec || ty.kind == TypeKind.TySlice || ty.kind == TypeKind.TyOption {
         let mut sb = StringBuilder.new()
         sb.push_str(ty.name.as_str())
@@ -1349,6 +1363,12 @@ pub fn lsp_completion_json(prog: Program, text: str, line: i64, character: i64) 
                 "tcp_write".to_string(),
                 "tcp_close".to_string(),
             ], 3)
+        } else if ast_str_eq(px, "Task") {
+            lsp_push_comp_list(inout sb, inout seen, inout count, [
+                "scope_begin".to_string(),
+                "spawn_parallel".to_string(),
+                "scope_end".to_string(),
+            ], 3)
         } else if ast_str_eq(px, "Vec") || ast_str_eq(px, "Map") || ast_str_eq(px, "StringBuilder") || ast_str_eq(px, "AtomicI64") || ast_str_eq(px, "MutexI64") || ast_str_eq(px, "ChanI64") {
             lsp_push_comp_item(inout sb, inout seen, inout count, "new", 3)
         } else {
@@ -1589,7 +1609,7 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
             let mut sb = StringBuilder.new()
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             sb.push_str(rid.as_str())
-            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.3.0\"}}}")
+            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.4.0\"}}}")
             let resp = sb.finish()
             lsp_send(resp.as_str())
         } else if ast_str_eq(method.as_str(), "initialized") {

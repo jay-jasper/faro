@@ -1,6 +1,7 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 PREFIX ?= /usr/local
+DIST_VERSION ?= 0.4.0
 
 COMPILER_SRCS := \
 	compiler/faroc/src/ast.faro \
@@ -78,14 +79,14 @@ install: build/faroc
 	cp -R std $(PREFIX)/share/faro/std
 
 dist: build/faroc
-	@rm -rf build/faro-0.3.0-dist build/faro-0.3.0-dist.tar.gz
-	@mkdir -p build/faro-0.3.0-dist/bin build/faro-0.3.0-dist/bootstrap build/faro-0.3.0-dist/editors
-	cp build/faroc build/faro-0.3.0-dist/bin/faroc
-	cp -R runtime std examples README.md Makefile build/faro-0.3.0-dist/
-	cp bootstrap/faroc.c build/faro-0.3.0-dist/bootstrap/faroc.c
-	cp -R editors/vscode-faro build/faro-0.3.0-dist/editors/vscode-faro
-	tar -czf build/faro-0.3.0-dist.tar.gz -C build faro-0.3.0-dist
-	@rm -rf build/faro-0.3.0-dist
+	@rm -rf build/faro-$(DIST_VERSION)-dist build/faro-$(DIST_VERSION)-dist.tar.gz
+	@mkdir -p build/faro-$(DIST_VERSION)-dist/bin build/faro-$(DIST_VERSION)-dist/bootstrap build/faro-$(DIST_VERSION)-dist/editors
+	cp build/faroc build/faro-$(DIST_VERSION)-dist/bin/faroc
+	cp -R runtime std examples README.md Makefile build/faro-$(DIST_VERSION)-dist/
+	cp bootstrap/faroc.c build/faro-$(DIST_VERSION)-dist/bootstrap/faroc.c
+	cp -R editors/vscode-faro build/faro-$(DIST_VERSION)-dist/editors/vscode-faro
+	tar -czf build/faro-$(DIST_VERSION)-dist.tar.gz -C build faro-$(DIST_VERSION)-dist
+	@rm -rf build/faro-$(DIST_VERSION)-dist
 
 clean:
 	rm -rf build

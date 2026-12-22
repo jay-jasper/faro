@@ -857,3 +857,114 @@ fn test_lsp_positions_completion_and_inlay_hints() {
     assert(hints.as_str().contains(" // uses [Alloc, Io]"))
     assert(hints.as_str().contains("contract"))
 }
+
+struct Box<T> {
+    val: T,
+}
+
+fn identity<T>(x: T) -> T {
+    return x
+}
+
+fn unbox_val<T>(b: Box<T>) -> T {
+    return b.val
+}
+
+@test
+fn test_generics_struct_and_fn() {
+    let bi = Box<i64> { val: 42 }
+    let bi_inferred = Box { val: 99 }
+    let bs = Box<String> { val: "hello-generics".to_string() }
+    assert(bi.val == 42)
+    assert(bi_inferred.val == 99)
+    assert(ast_str_eq(bs.val.as_str(), "hello-generics"))
+
+    let xi = identity(123)
+    let xs = identity("world".to_string())
+    assert(xi == 123)
+    assert(ast_str_eq(xs.as_str(), "world"))
+    assert(unbox_val(bi) == 42)
+    assert(ast_str_eq(unbox_val(bs).as_str(), "hello-generics"))
+
+    let mut gprog = program_new()
+    parse_into_program("struct Pair<A, B> { first: A, second: B }\nfn swap_first<A, B>(a: A, b: B) -> A { return a }\n", inout gprog)
+    assert(gprog.error_msg.len() == 0)
+    assert(check_program_semantics(gprog).len() == 0)
+}
+
+fn helper_add_ten(x: i64) -> i64 {
+    return x + 10
+}
+
+fn apply_twice(v: i64, f: fn(i64) -> i64) -> i64 {
+    return f(f(v))
+}
+
+fn apply_pred(a: i64, b: i64, pred: fn(i64, i64) -> bool) -> bool {
+    return pred(a, b)
+}
+
+@test
+fn test_closures_and_fn_values() {
+    let r1 = apply_twice(2, |x: i64| -> i64 { return x * 3 + 1 })
+    assert(r1 == 22)
+
+    let r2 = apply_twice(10, |x: i64| x + 5)
+    assert(r2 == 20)
+
+    let r3 = apply_twice(3, helper_add_ten)
+    assert(r3 == 23)
+
+    let dbl: fn(i64) -> i64 = |x: i64| x * 2
+    assert(dbl(21) == 42)
+
+    assert(apply_pred(10, 5, |a: i64, b: i64| -> bool { return a > b }))
+    assert(!apply_pred(3, 5, |a: i64, b: i64| a > b))
+}
+
+struct ParallelCtx {
+    id: i64,
+    counter: AtomicI64,
+    ch: ChanI64,
+}
+
+fn parallel_worker(ctx: ParallelCtx) {
+    for _ in 0..100 {
+        let _ = ctx.counter.fetch_add(1)
+    }
+    let _ = ctx.ch.send(ctx.id)
+}
+
+@test
+fn test_task_spawn_parallel_threads() {
+    let counter = AtomicI64.new(0)
+    let ch = ChanI64.new()
+    let sc = Task.scope_begin()
+    for i in 1..=4 {
+        let ctx = ParallelCtx(id: i, counter: counter, ch: ch)
+        Task.spawn_parallel(sc, parallel_worker, ctx)
+    }
+    Task.scope_end(sc)
+
+    assert(counter.load() == 400)
+
+    let mut sum: i64 = 0
+    for _ in 0..4 {
+        match ch.try_recv() {
+            Some(v) => { sum = sum + v },
+            None => assert(false),
+        }
+    }
+    assert(sum == 10)
+    assert(ch.len() == 0)
+
+    let c2 = AtomicI64.new(0)
+    let sc2 = Task.scope_begin()
+    for _ in 0..2 {
+        Task.spawn_parallel(sc2, |a: AtomicI64| {
+            let _ = a.fetch_add(10)
+        }, c2)
+    }
+    Task.scope_end(sc2)
+    assert(c2.load() == 20)
+}

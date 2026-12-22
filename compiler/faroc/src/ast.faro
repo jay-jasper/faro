@@ -21,6 +21,8 @@ pub enum TypeKind {
     TyOption,
     TyNamed,
     TyResult,
+    TyFn,
+    TyTaskScope,
 }
 
 pub struct TypeRef {
@@ -28,6 +30,8 @@ pub struct TypeRef {
     pub name: String,
     pub elem_name: String,
     pub elem_kind: TypeKind,
+    pub sig_start: i64,
+    pub sig_len: i64,
 }
 
 pub struct FieldDef {
@@ -37,6 +41,8 @@ pub struct FieldDef {
 
 pub struct StructDef {
     pub name: String,
+    pub tp_start: i64,
+    pub tp_len: i64,
     pub field_start: i64,
     pub field_len: i64,
     pub decl_line: i64,
@@ -69,6 +75,8 @@ pub struct FnDef {
     pub is_pub: bool,
     pub is_test: bool,
     pub export_name: String,
+    pub tp_start: i64,
+    pub tp_len: i64,
     pub param_start: i64,
     pub param_len: i64,
     pub ret_ty: TypeRef,
@@ -81,6 +89,8 @@ pub struct FnDef {
     pub body_stmt_len: i64,
     pub decl_line: i64,
     pub decl_col: i64,
+    pub fn_sig_start: i64,
+    pub fn_sig_len: i64,
 }
 
 pub enum StmtKind {
@@ -184,6 +194,8 @@ pub struct Program {
     pub enum_variants: Vec<EnumVariantDef>,
     pub fns: Vec<FnDef>,
     pub params: Vec<ParamDef>,
+    pub type_params: Vec<String>,
+    pub type_refs: Vec<TypeRef>,
     pub stmts: Vec<StmtNode>,
     pub stmt_ids: Vec<i64>,
     pub match_arms: Vec<MatchArm>,
@@ -191,6 +203,7 @@ pub struct Program {
     pub exprs: Vec<ExprNode>,
     pub expr_ids: Vec<i64>,
     pub field_inits: Vec<FieldInit>,
+    pub closure_count: i64,
     pub error_msg: String,
     pub error_line: i64,
     pub error_col: i64,
@@ -202,6 +215,8 @@ pub fn type_ref_unit() -> TypeRef uses [Alloc] {
         name: "()".to_string(),
         elem_name: "".to_string(),
         elem_kind: TypeKind.TyUnit,
+        sig_start: 0,
+        sig_len: 0,
     )
 }
 
@@ -211,6 +226,19 @@ pub fn type_ref_simple(kind: TypeKind, name: str) -> TypeRef uses [Alloc] {
         name: name.to_string(),
         elem_name: "".to_string(),
         elem_kind: TypeKind.TyUnit,
+        sig_start: 0,
+        sig_len: 0,
+    )
+}
+
+pub fn type_ref_elem(kind: TypeKind, name: str, elem_name: str, elem_kind: TypeKind) -> TypeRef uses [Alloc] {
+    return TypeRef(
+        kind: kind,
+        name: name.to_string(),
+        elem_name: elem_name.to_string(),
+        elem_kind: elem_kind,
+        sig_start: 0,
+        sig_len: 0,
     )
 }
 
@@ -222,6 +250,8 @@ pub fn program_new() -> Program uses [Alloc] {
         enum_variants: Vec.new(),
         fns: Vec.new(),
         params: Vec.new(),
+        type_params: Vec.new(),
+        type_refs: Vec.new(),
         stmts: Vec.new(),
         stmt_ids: Vec.new(),
         match_arms: Vec.new(),
@@ -229,6 +259,7 @@ pub fn program_new() -> Program uses [Alloc] {
         exprs: Vec.new(),
         expr_ids: Vec.new(),
         field_inits: Vec.new(),
+        closure_count: 0,
         error_msg: "".to_string(),
         error_line: 0,
         error_col: 0,
@@ -269,6 +300,22 @@ pub fn ast_push_fn(inout prog: Program, f: FnDef) uses [Alloc] {
 
 pub fn ast_push_param(inout prog: Program, p: ParamDef) uses [Alloc] {
     prog.params.push(p)
+}
+
+pub fn ast_push_type_param(inout prog: Program, name: String) uses [Alloc] {
+    prog.type_params.push(name)
+}
+
+pub fn ast_push_type_ref(inout prog: Program, tr: TypeRef) -> i64 uses [Alloc] {
+    let idx = i64.from_usize(prog.type_refs.len())
+    prog.type_refs.push(tr)
+    return idx
+}
+
+pub fn ast_next_closure_id(inout prog: Program) -> i64 {
+    let id = prog.closure_count
+    prog.closure_count = prog.closure_count + 1
+    return id
 }
 
 pub fn ast_push_stmt_id(inout prog: Program, id: i64) uses [Alloc] {
@@ -314,4 +361,241 @@ pub fn ast_str_eq(a: str, b: str) -> bool {
         i = i + 1
     }
     return true
+}
+
+pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
+    match ty.kind {
+        TypeKind.TyUnit => return "Unit".to_string(),
+        TypeKind.TyI64 => return "i64".to_string(),
+        TypeKind.TyI32 => return "i32".to_string(),
+        TypeKind.TyU64 => return "u64".to_string(),
+        TypeKind.TyU32 => return "u32".to_string(),
+        TypeKind.TyU8 => return "u8".to_string(),
+        TypeKind.TyUsize => return "usize".to_string(),
+        TypeKind.TyF64 => return "f64".to_string(),
+        TypeKind.TyF32 => return "f32".to_string(),
+        TypeKind.TyBool => return "bool".to_string(),
+        TypeKind.TyStr => return "str".to_string(),
+        TypeKind.TyString => return "String".to_string(),
+        TypeKind.TyStringBuilder => return "StringBuilder".to_string(),
+        TypeKind.TyAtomicI64 => return "AtomicI64".to_string(),
+        TypeKind.TyMutexI64 => return "MutexI64".to_string(),
+        TypeKind.TyChanI64 => return "ChanI64".to_string(),
+        TypeKind.TyTaskScope => return "TaskScope".to_string(),
+        TypeKind.TyVec => {
+            let mut sb = StringBuilder.new()
+            sb.push_str("Vec_")
+            if ty.sig_len >= 1 {
+                let inner = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                sb.push_str(inner.as_str())
+            } else if ty.elem_kind == TypeKind.TyUnit {
+                sb.push_str("Unit")
+            } else {
+                sb.push_str(ty.elem_name.as_str())
+            }
+            return sb.finish()
+        },
+        TypeKind.TySlice => {
+            let mut sb = StringBuilder.new()
+            sb.push_str("Slice_")
+            if ty.sig_len >= 1 {
+                let inner = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                sb.push_str(inner.as_str())
+            } else if ty.elem_kind == TypeKind.TyUnit {
+                sb.push_str("Unit")
+            } else {
+                sb.push_str(ty.elem_name.as_str())
+            }
+            return sb.finish()
+        },
+        TypeKind.TyOption => {
+            let mut sb = StringBuilder.new()
+            sb.push_str("Option_")
+            if ty.sig_len >= 1 {
+                let inner = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                sb.push_str(inner.as_str())
+            } else if ty.elem_kind == TypeKind.TyUnit {
+                sb.push_str("Unit")
+            } else {
+                sb.push_str(ty.elem_name.as_str())
+            }
+            return sb.finish()
+        },
+        TypeKind.TyResult => {
+            let mut sb = StringBuilder.new()
+            sb.push_str("Result_")
+            if ty.sig_len >= 2 {
+                let ok_m = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                let err_m = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + 1)])
+                sb.push_str(ok_m.as_str())
+                sb.push_str("_")
+                sb.push_str(err_m.as_str())
+            } else {
+                if ty.elem_kind == TypeKind.TyUnit {
+                    sb.push_str("Unit")
+                } else {
+                    sb.push_str(ty.elem_name.as_str())
+                }
+                sb.push_str("_")
+                sb.push_str(ty.name.as_str())
+            }
+            return sb.finish()
+        },
+        TypeKind.TyMap => {
+            let mut sb = StringBuilder.new()
+            sb.push_str("Map_")
+            if ty.sig_len >= 2 {
+                let k_m = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                let v_m = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + 1)])
+                sb.push_str(k_m.as_str())
+                sb.push_str("_")
+                sb.push_str(v_m.as_str())
+            } else {
+                sb.push_str(ty.name.as_str())
+                sb.push_str("_")
+                sb.push_str(ty.elem_name.as_str())
+            }
+            return sb.finish()
+        },
+        TypeKind.TyFn => {
+            return ast_fn_type_c_name(prog, ty.sig_start, ty.sig_len)
+        },
+        TypeKind.TyNamed => {
+            if ty.sig_len > 0 {
+                let mut sb = StringBuilder.new()
+                sb.push_str(ty.name.as_str())
+                let mut i: i64 = 0
+                while i < ty.sig_len {
+                    sb.push_str("__")
+                    let am = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + i)])
+                    sb.push_str(am.as_str())
+                    i = i + 1
+                }
+                return sb.finish()
+            }
+            if ty.elem_name.len() > 0 {
+                let mut sb = StringBuilder.new()
+                sb.push_str(ty.name.as_str())
+                sb.push_str("__")
+                sb.push_str(ty.elem_name.as_str())
+                return sb.finish()
+            }
+            return ty.name.as_str().to_string()
+        },
+    }
+}
+
+pub fn ast_fn_type_c_name(prog: Program, sig_start: i64, sig_len: i64) -> String uses [Alloc] {
+    if sig_len <= 0 {
+        return "FaroFn_0__Unit".to_string()
+    }
+    let param_count = sig_len - 1
+    let mut sb = StringBuilder.new()
+    sb.push_str("FaroFn_")
+    sb.push_str(param_count.to_string().as_str())
+    let mut i: i64 = 1
+    while i < sig_len {
+        sb.push_str("_")
+        let pm = ast_type_mangle(prog, prog.type_refs[usize.from_i64(sig_start + i)])
+        sb.push_str(pm.as_str())
+        i = i + 1
+    }
+    sb.push_str("__")
+    let rm = ast_type_mangle(prog, prog.type_refs[usize.from_i64(sig_start)])
+    sb.push_str(rm.as_str())
+    return sb.finish()
+}
+
+pub fn ast_type_human_name(prog: Program, ty: TypeRef) -> String uses [Alloc] {
+    if ty.kind == TypeKind.TyFn {
+        return ast_fn_type_human_name(prog, ty.sig_start, ty.sig_len)
+    }
+    if ty.kind == TypeKind.TyVec || ty.kind == TypeKind.TySlice || ty.kind == TypeKind.TyOption {
+        let mut sb = StringBuilder.new()
+        sb.push_str(ty.name.as_str())
+        sb.push_str("<")
+        if ty.sig_len >= 1 {
+            let s = ast_type_human_name(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+            sb.push_str(s.as_str())
+        } else {
+            sb.push_str(ty.elem_name.as_str())
+        }
+        sb.push_str(">")
+        return sb.finish()
+    }
+    if ty.kind == TypeKind.TyResult {
+        let mut sb = StringBuilder.new()
+        sb.push_str("Result<")
+        if ty.sig_len >= 2 {
+            let s0 = ast_type_human_name(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+            let s1 = ast_type_human_name(prog, prog.type_refs[usize.from_i64(ty.sig_start + 1)])
+            sb.push_str(s0.as_str())
+            sb.push_str(", ")
+            sb.push_str(s1.as_str())
+        } else {
+            sb.push_str(ty.elem_name.as_str())
+            sb.push_str(", ")
+            sb.push_str(ty.name.as_str())
+        }
+        sb.push_str(">")
+        return sb.finish()
+    }
+    if ty.kind == TypeKind.TyMap {
+        let mut sb = StringBuilder.new()
+        sb.push_str("Map<")
+        if ty.sig_len >= 2 {
+            let s0 = ast_type_human_name(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+            let s1 = ast_type_human_name(prog, prog.type_refs[usize.from_i64(ty.sig_start + 1)])
+            sb.push_str(s0.as_str())
+            sb.push_str(", ")
+            sb.push_str(s1.as_str())
+        } else {
+            sb.push_str(ty.name.as_str())
+            sb.push_str(", ")
+            sb.push_str(ty.elem_name.as_str())
+        }
+        sb.push_str(">")
+        return sb.finish()
+    }
+    if ty.kind == TypeKind.TyNamed && ty.sig_len > 0 {
+        let mut sb = StringBuilder.new()
+        sb.push_str(ty.name.as_str())
+        sb.push_str("<")
+        let mut i: i64 = 0
+        while i < ty.sig_len {
+            if i > 0 {
+                sb.push_str(", ")
+            }
+            let s = ast_type_human_name(prog, prog.type_refs[usize.from_i64(ty.sig_start + i)])
+            sb.push_str(s.as_str())
+            i = i + 1
+        }
+        sb.push_str(">")
+        return sb.finish()
+    }
+    return ty.name.as_str().to_string()
+}
+
+pub fn ast_fn_type_human_name(prog: Program, sig_start: i64, sig_len: i64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("fn(")
+    let mut i: i64 = 1
+    while i < sig_len {
+        if i > 1 {
+            sb.push_str(", ")
+        }
+        let ps = ast_type_human_name(prog, prog.type_refs[usize.from_i64(sig_start + i)])
+        sb.push_str(ps.as_str())
+        i = i + 1
+    }
+    sb.push_str(")")
+    if sig_len > 0 {
+        let ret = prog.type_refs[usize.from_i64(sig_start)]
+        if ret.kind != TypeKind.TyUnit {
+            sb.push_str(" -> ")
+            let rs = ast_type_human_name(prog, ret)
+            sb.push_str(rs.as_str())
+        }
+    }
+    return sb.finish()
 }
