@@ -114,7 +114,7 @@ fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc
 fn cli_diag_zero_based_line(diag: CheckDiag) -> i64 {
     let m = diag.msg.as_str()
     let mut line = diag.line
-    if m.starts_with("E_NON_EXHAUSTIVE_MATCH:") || m.starts_with("E_UNDEFINED_IDENT:") || m.starts_with("E_IMMUTABLE_ASSIGN:") {
+    if m.starts_with("E_NON_EXHAUSTIVE_MATCH:") || m.starts_with("E_UNDEFINED_IDENT:") || m.starts_with("E_IMMUTABLE_ASSIGN:") || m.starts_with("E_INOUT_ALIAS:") || m.starts_with("E_USE_AFTER_MOVE:") {
         if line > 0 {
             line = line - 1
         }
@@ -125,13 +125,48 @@ fn cli_diag_zero_based_line(diag: CheckDiag) -> i64 {
     return line
 }
 
-fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Io] {
+fn cli_verify_frozen_inputs(raw_files: Vec<String>, json_errors: bool) uses [Alloc, Fs, Process, Io] {
+    let mut verified_dir = false
+    let mut i: usize = 0
+    while i < raw_files.len() {
+        let p = raw_files[i]
+        if Fs.is_dir(p.as_str()) {
+            verified_dir = true
+            let mut lock_err = "".to_string()
+            if !proj_verify_lockfile(p.as_str(), true, inout lock_err) {
+                if json_errors {
+                    cli_print_error(lock_err.as_str())
+                } else {
+                    cli_eprint_err(lock_err.as_str())
+                }
+                Io.exit(1)
+            }
+        }
+        i = i + 1
+    }
+    if !verified_dir {
+        let mut lock_err = "".to_string()
+        if !proj_verify_lockfile(".", true, inout lock_err) {
+            if json_errors {
+                cli_print_error(lock_err.as_str())
+            } else {
+                cli_eprint_err(lock_err.as_str())
+            }
+            Io.exit(1)
+        }
+    }
+}
+
+fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
+    let mut frozen_mode = false
     let mut raw_files: Vec<String> = Vec.new()
     let mut i: usize = 0
     while i < raw_args.len() {
         let a = raw_args[i]
         if ast_str_eq(a.as_str(), "--json") {
             let _ = 0
+        } else if ast_str_eq(a.as_str(), "--frozen") {
+            frozen_mode = true
         } else if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
             let mut sb = StringBuilder.new()
             sb.push_str("unknown option for check: ")
@@ -146,15 +181,25 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Io] {
     }
 
     if raw_files.len() == 0 {
-        cli_print_error("usage: faroc check [--json] <file1.faro|pkg_dir ...>")
+        cli_print_error("usage: faroc check [--json] [--frozen] <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
-    let files = expand_input_paths(raw_files, false)
+    if frozen_mode {
+        cli_verify_frozen_inputs(raw_files, true)
+    }
+    let mut policies: Vec<DepCapPolicy> = Vec.new()
+    let mut exp_err = "".to_string()
+    let files = expand_input_paths_opts(raw_files, false, frozen_mode, inout policies, inout exp_err)
+    if exp_err.len() > 0 {
+        cli_print_error(exp_err.as_str())
+        Io.exit(1)
+    }
     if files.len() == 0 {
         cli_print_error("no .faro input files found")
         Io.exit(1)
     }
-    let prog = cli_parse_files(files, true)
+    let mut prog = cli_parse_files(files, true)
+    prog.dep_policies = policies
     let diag = check_program_diag(prog)
     if diag.msg.len() > 0 {
         let err_line = cli_diag_zero_based_line(diag)
@@ -600,6 +645,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
     let mut verify_elide = false
     let mut release_mode = false
     let mut hardened_mode = false
+    let mut frozen_mode = false
     let mut emit_lib = false
     let mut emit_wasm = false
     let mut emit_arm64_obj = false
@@ -624,6 +670,8 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
             release_mode = true
         } else if ast_str_eq(a.as_str(), "--hardened") {
             hardened_mode = true
+        } else if ast_str_eq(a.as_str(), "--frozen") {
+            frozen_mode = true
         } else if ast_str_eq(a.as_str(), "--emit=lib") {
             emit_lib = true
             emit_wasm = false
@@ -691,16 +739,31 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
     }
 
     if !has_out || raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm|arm64-obj] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
+        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm|arm64-obj] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
-    let files = expand_input_paths(raw_files, false)
+    if frozen_mode {
+        cli_verify_frozen_inputs(raw_files, false)
+    }
+    let mut policies: Vec<DepCapPolicy> = Vec.new()
+    let mut exp_err = "".to_string()
+    let files = expand_input_paths_opts(raw_files, false, frozen_mode, inout policies, inout exp_err)
+    if exp_err.len() > 0 {
+        cli_eprint_err(exp_err.as_str())
+        Io.exit(1)
+    }
     if files.len() == 0 {
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
     }
-    let prog = cli_parse_files(files, false)
+    let mut prog = cli_parse_files(files, false)
+    prog.dep_policies = policies
+    let fw_diag = check_dep_cap_firewall(prog)
+    if fw_diag.msg.len() > 0 {
+        cli_eprint_err(fw_diag.msg.as_str())
+        Io.exit(1)
+    }
 
     if emit_wasm {
         let wasm_bytes = emit_wasm_binary(prog)
@@ -787,6 +850,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proce
     let mut emit_c_only = false
     let mut check_leaks = true
     let mut json_out = false
+    let mut frozen_mode = false
     let mut filter_pat = "".to_string()
     let mut out_path = "".to_string()
     let mut has_out = false
@@ -802,6 +866,8 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proce
             check_leaks = true
         } else if ast_str_eq(a.as_str(), "--json") {
             json_out = true
+        } else if ast_str_eq(a.as_str(), "--frozen") {
+            frozen_mode = true
         } else if ast_str_eq(a.as_str(), "--filter") {
             if i + 1 >= args.len() {
                 cli_eprint_err("missing pattern after --filter")
@@ -838,16 +904,31 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proce
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] <file1.faro|pkg_dir ...>")
+        cli_eprint_err("usage: faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--frozen] <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
-    let files = expand_input_paths(raw_files, true)
+    if frozen_mode {
+        cli_verify_frozen_inputs(raw_files, false)
+    }
+    let mut policies: Vec<DepCapPolicy> = Vec.new()
+    let mut exp_err = "".to_string()
+    let files = expand_input_paths_opts(raw_files, true, frozen_mode, inout policies, inout exp_err)
+    if exp_err.len() > 0 {
+        cli_eprint_err(exp_err.as_str())
+        Io.exit(1)
+    }
     if files.len() == 0 {
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
     }
-    let prog = cli_parse_files(files, false)
+    let mut prog = cli_parse_files(files, false)
+    prog.dep_policies = policies
+    let fw_diag = check_dep_cap_firewall(prog)
+    if fw_diag.msg.len() > 0 {
+        cli_eprint_err(fw_diag.msg.as_str())
+        Io.exit(1)
+    }
     let c_src = emit_c11_test_program_opts(prog, check_leaks, filter_pat.as_str(), json_out)
 
     let mut base = "".to_string()
@@ -1177,6 +1258,7 @@ fn cli_cmd_init(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
 fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Process, Io] {
     let mut check_leaks = false
     let mut debug_lines = false
+    let mut frozen_mode = false
     let mut rt_dir = cli_default_rt_dir()
     let mut raw_files: Vec<String> = Vec.new()
 
@@ -1187,6 +1269,8 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proces
             check_leaks = true
         } else if ast_str_eq(a.as_str(), "--debug") {
             debug_lines = true
+        } else if ast_str_eq(a.as_str(), "--frozen") {
+            frozen_mode = true
         } else if ast_str_eq(a.as_str(), "--rt") {
             if i + 1 >= args.len() {
                 cli_eprint_err("missing runtime directory after --rt")
@@ -1208,16 +1292,31 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proces
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] <file_or_dir>")
+        cli_eprint_err("usage: faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--frozen] <file_or_dir>")
         Io.exit(1)
     }
 
-    let files = expand_input_paths(raw_files, false)
+    if frozen_mode {
+        cli_verify_frozen_inputs(raw_files, false)
+    }
+    let mut policies: Vec<DepCapPolicy> = Vec.new()
+    let mut exp_err = "".to_string()
+    let files = expand_input_paths_opts(raw_files, false, frozen_mode, inout policies, inout exp_err)
+    if exp_err.len() > 0 {
+        cli_eprint_err(exp_err.as_str())
+        Io.exit(1)
+    }
     if files.len() == 0 {
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
     }
-    let prog = cli_parse_files(files, false)
+    let mut prog = cli_parse_files(files, false)
+    prog.dep_policies = policies
+    let fw_diag = check_dep_cap_firewall(prog)
+    if fw_diag.msg.len() > 0 {
+        cli_eprint_err(fw_diag.msg.as_str())
+        Io.exit(1)
+    }
     let c_src = emit_c11_program_debug(prog, check_leaks, debug_lines)
 
     let td = Env.temp_dir()
@@ -1521,33 +1620,13 @@ fn cli_cmd_pkg(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Process, Io
     }
 
     if ast_str_eq(sub.as_str(), "verify") {
-        let mut existing = "".to_string()
-        let mut read_ok = false
-        match Fs.read_to_string(lock_path.as_str()) {
-            Ok(s) => {
-                existing = s
-                read_ok = true
-            },
-            Err(_) => {
-                read_ok = false
-            },
-        }
-        if !read_ok {
-            Io.print("ERROR: faro.lock mismatch (run faroc pkg lock)\n")
-            Io.exit(1)
-        }
-        let mut pkg_count: usize = 0
         let mut err_msg = "".to_string()
-        let expected = proj_generate_lockfile(dir.as_str(), inout pkg_count, inout err_msg)
-        if err_msg.len() > 0 {
-            cli_eprint_err(err_msg.as_str())
-            Io.exit(1)
-        }
-        if ast_str_eq(existing.as_str(), expected.as_str()) {
+        if proj_verify_lockfile(dir.as_str(), false, inout err_msg) {
             Io.print("OK: faro.lock verified\n")
             return
         }
-        Io.print("ERROR: faro.lock mismatch (run faroc pkg lock)\n")
+        Io.print(err_msg.as_str())
+        Io.print("\n")
         Io.exit(1)
     }
 

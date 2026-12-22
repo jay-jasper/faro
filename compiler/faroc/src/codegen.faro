@@ -10323,6 +10323,8 @@ fn mono_ensure_struct(src: Program, inout ms: MonoState, base_name: str, sub_arg
     ast_push_struct(inout ms.dst, StructDef(
         name: mangled.as_str().to_string(),
         is_pub: sdef.is_pub,
+        is_view: sdef.is_view,
+        is_unique: sdef.is_unique,
         is_repr_c: sdef.is_repr_c,
         is_packed: sdef.is_packed,
         align_bytes: sdef.align_bytes,
@@ -10511,7 +10513,7 @@ fn mono_ensure_fn(src: Program, inout ms: MonoState, fidx: i64, tp_args: Vec<Typ
     while pi < fdef.param_len {
         let p = src.params[usize.from_i64(fdef.param_start + pi)]
         let pty = mono_subst_type_ref(src, inout ms, p.ty, tp_names, tp_args)
-        sub_params.push(ParamDef(name: p.name, is_inout: p.is_inout, ty: pty))
+        sub_params.push(ParamDef(name: p.name, is_inout: p.is_inout, is_take: p.is_take, ty: pty))
         pi = pi + 1
     }
     let sub_ret = mono_subst_type_ref(src, inout ms, fdef.ret_ty, tp_names, tp_args)
@@ -11609,6 +11611,8 @@ fn cg_monomorphize_program(src: Program) -> Program {
             ast_push_struct(inout ms.dst, StructDef(
                 name: sdef.name,
                 is_pub: sdef.is_pub,
+                is_view: sdef.is_view,
+                is_unique: sdef.is_unique,
                 is_repr_c: sdef.is_repr_c,
                 is_packed: sdef.is_packed,
                 align_bytes: sdef.align_bytes,
@@ -11665,12 +11669,13 @@ fn cg_monomorphize_program(src: Program) -> Program {
         while pi < ef.param_len {
             let p = src.params[usize.from_i64(ef.param_start + pi)]
             let pty = mono_subst_type_ref(src, inout ms, p.ty, empty_names, empty_args)
-            ast_push_param(inout ms.dst, ParamDef(name: p.name, is_inout: p.is_inout, ty: pty))
+            ast_push_param(inout ms.dst, ParamDef(name: p.name, is_inout: p.is_inout, is_take: p.is_take, ty: pty))
             pi = pi + 1
         }
         let sub_ret = mono_subst_type_ref(src, inout ms, ef.ret_ty, empty_names, empty_args)
         ast_push_extern_fn(inout ms.dst, ExternFnDef(
             name: ef.name,
+            file_name: ef.file_name,
             param_start: pstart,
             param_len: ef.param_len,
             ret_ty: sub_ret,
@@ -11691,7 +11696,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
             while pi < fdef.param_len {
                 let p = src.params[usize.from_i64(fdef.param_start + pi)]
                 let pty = mono_subst_type_ref(src, inout ms, p.ty, empty_names, empty_args)
-                sub_params.push(ParamDef(name: p.name, is_inout: p.is_inout, ty: pty))
+                sub_params.push(ParamDef(name: p.name, is_inout: p.is_inout, is_take: p.is_take, ty: pty))
                 pi = pi + 1
             }
             let sub_ret = mono_subst_type_ref(src, inout ms, fdef.ret_ty, empty_names, empty_args)

@@ -311,6 +311,25 @@ test-pkg: build/faroc
 	@out="$$(./build/faroc run --rt runtime build/pkg_test/app)"; \
 	echo "pkg run output: $$out"; \
 	test "$$out" = "777"
+	@grep -Eq '^sha256 = "[0-9a-f]{64}"$$' build/pkg_test/app/faro.lock
+	./build/faroc build --frozen --rt runtime -o build/pkg_test/app_bin build/pkg_test/app
+	./build/faroc check --frozen build/pkg_test/app
+	@printf ' ' >> build/pkg_test/app/.faro_cache/git/dep_repo/src/lib.faro
+	@if ./build/faroc pkg verify build/pkg_test/app; then echo "tampered dependency not detected"; exit 1; fi
+	@if ./build/faroc build --frozen --rt runtime -o build/pkg_test/app_bin build/pkg_test/app; then echo "--frozen accepted a tampered dependency"; exit 1; fi
+	@rm build/pkg_test/app/faro.lock
+	@if ./build/faroc check --frozen build/pkg_test/app; then echo "--frozen accepted a missing faro.lock"; exit 1; fi
+	@mkdir -p build/pkg_test/evil/src build/pkg_test/fw_app/src
+	@printf '[package]\nname = "evil"\nversion = "0.1.0"\nkind = "lib"\n' > build/pkg_test/evil/faro.toml
+	@printf 'pub fn evil_magic() -> i64 uses [Net] {\n    return 1\n}\n' > build/pkg_test/evil/src/lib.faro
+	@printf 'pub fn main() uses [Alloc, Io] {\n    Io.print("x")\n}\n' > build/pkg_test/fw_app/src/main.faro
+	@set -e; for caps in '["Alloc"]' '"Net"'; do \
+		printf '[package]\nname = "fw_app"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\nevil = { path = "../evil", allow_caps = %s }\n' "$$caps" > build/pkg_test/fw_app/faro.toml; \
+		if out="$$(./build/faroc check build/pkg_test/fw_app 2>&1)"; then echo "allow_caps = $$caps did not block Net"; exit 1; fi; \
+		echo "$$out" | grep -q E_CAP_FIREWALL; \
+	done
+	@printf '[package]\nname = "fw_app"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\nevil = { path = "../evil", allow_caps = ["Net"] }\n' > build/pkg_test/fw_app/faro.toml
+	./build/faroc check build/pkg_test/fw_app
 
 build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build

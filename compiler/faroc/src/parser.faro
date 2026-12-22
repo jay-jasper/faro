@@ -912,7 +912,7 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
                 let pname = p_expect_ident(inout p, "closure parameter name")
                 let _ = p_expect(inout p, TokKind.Colon, "':'")
                 let pty = p_parse_type_ref(inout p, inout prog)
-                ast_push_param(inout prog, ParamDef(name: pname, is_inout: false, ty: pty))
+                ast_push_param(inout prog, ParamDef(name: pname, is_inout: false, is_take: false, ty: pty))
                 pcount = pcount + 1
                 if !p_eat(inout p, TokKind.Comma) {
                     break
@@ -2000,7 +2000,7 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
     return p_finish_assign_or_expr_stmt(inout p, inout prog, lhs_id, stmt_line)
 }
 
-fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, attrs: FnAttrs) {
+fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, is_view: bool, is_unique: bool, attrs: FnAttrs) {
     let _ = p_expect(inout p, TokKind.KwStruct, "'struct'")
     let name_tok = p_expect(inout p, TokKind.Ident, "struct name")
     let sname = name_tok.text
@@ -2022,6 +2022,8 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, attrs:
     ast_push_struct(inout prog, StructDef(
         name: sname,
         is_pub: is_pub,
+        is_view: is_view,
+        is_unique: is_unique,
         is_repr_c: attrs.is_repr_c,
         is_packed: attrs.is_packed,
         align_bytes: attrs.align_bytes,
@@ -2120,7 +2122,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
     let mut pcount: i64 = 0
     while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
         let is_inout = p_eat(inout p, TokKind.KwInout)
-        let _ = p_eat(inout p, TokKind.KwTake)
+        let is_take = p_eat(inout p, TokKind.KwTake)
         let pname = p_expect_ident(inout p, "parameter name")
         let mut pty = type_ref_unit()
         if impl_type.len() > 0 && ast_str_eq(pname.as_str(), "self") && !p_at(p, TokKind.Colon) {
@@ -2129,7 +2131,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
             let _ = p_expect(inout p, TokKind.Colon, "':'")
             pty = p_parse_type_ref(inout p, inout prog)
         }
-        ast_push_param(inout prog, ParamDef(name: pname, is_inout: is_inout, ty: pty))
+        ast_push_param(inout prog, ParamDef(name: pname, is_inout: is_inout, is_take: is_take, ty: pty))
         pcount = pcount + 1
         if !p_eat(inout p, TokKind.Comma) {
             break
@@ -2349,11 +2351,11 @@ fn p_parse_extern_fn_sig(inout p: Parser, inout prog: Program) {
     let mut pcount: i64 = 0
     while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
         let is_inout = p_eat(inout p, TokKind.KwInout)
-        let _ = p_eat(inout p, TokKind.KwTake)
+        let is_take = p_eat(inout p, TokKind.KwTake)
         let pname = p_expect_ident(inout p, "parameter name")
         let _ = p_expect(inout p, TokKind.Colon, "':'")
         let pty = p_parse_type_ref(inout p, inout prog)
-        ast_push_param(inout prog, ParamDef(name: pname, is_inout: is_inout, ty: pty))
+        ast_push_param(inout prog, ParamDef(name: pname, is_inout: is_inout, is_take: is_take, ty: pty))
         pcount = pcount + 1
         if !p_eat(inout p, TokKind.Comma) {
             break
@@ -2363,6 +2365,7 @@ fn p_parse_extern_fn_sig(inout p: Parser, inout prog: Program) {
     let ret_ty = p_parse_ret_type(inout p, inout prog)
     ast_push_extern_fn(inout prog, ExternFnDef(
         name: name_tok.text,
+        file_name: prog.cur_file.as_str().to_string(),
         param_start: pstart,
         param_len: pcount,
         ret_ty: ret_ty,
@@ -2561,7 +2564,16 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         return
     }
     let is_pub = p_eat(inout p, TokKind.KwPub)
+    let is_view = p_eat(inout p, TokKind.KwView)
+    let mut is_unique = false
+    if !is_view {
+        is_unique = p_eat(inout p, TokKind.KwUnique)
+    }
     let k = p_kind(p)
+    if (is_view || is_unique) && k != TokKind.KwStruct {
+        p_fail(inout p, p_cur(p), "expected 'struct' after 'view' or 'unique'")
+        return
+    }
     if k == TokKind.KwModule || k == TokKind.KwMod {
         let _ = p_bump(inout p)
         let _ = p_expect_ident(inout p, "module name")
@@ -2590,7 +2602,7 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         return
     }
     if k == TokKind.KwStruct {
-        p_parse_struct_def(inout p, inout prog, is_pub, attrs)
+        p_parse_struct_def(inout p, inout prog, is_pub, is_view, is_unique, attrs)
         return
     }
     if k == TokKind.KwEnum {

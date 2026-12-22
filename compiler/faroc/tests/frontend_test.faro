@@ -1835,3 +1835,138 @@ fn test_phase1b_z3_bitvec_overflow_proof() {
     assert(bad_code == 1)
     assert(bad_rep.as_str().contains("verify add_unbounded ... FAILED (64-bit overflow)"))
 }
+
+fn helper_check_src(src: str) -> String uses [Alloc] {
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    return check_program_semantics(prog)
+}
+
+@test
+fn test_phase2a_inout_alias_checks() {
+    let swap_fn = "fn swap2(inout a: i64, inout b: i64) {\n    let t = a\n    a = b\n    b = t\n}\nfn addto(inout a: i64, b: i64) {\n    a = a + b\n}\n"
+    let mut sb1 = StringBuilder.new()
+    sb1.push_str(swap_fn)
+    sb1.push_str("fn f() {\n    let mut x: i64 = 1\n    swap2(inout x, inout x)\n}\n")
+    assert(helper_check_src(sb1.finish().as_str()).as_str().contains("E_INOUT_ALIAS"))
+
+    let mut sb2 = StringBuilder.new()
+    sb2.push_str(swap_fn)
+    sb2.push_str("fn f() {\n    let mut x: i64 = 1\n    addto(inout x, x)\n}\n")
+    assert(helper_check_src(sb2.finish().as_str()).as_str().contains("E_INOUT_ALIAS"))
+
+    let mut sb3 = StringBuilder.new()
+    sb3.push_str(swap_fn)
+    sb3.push_str("fn f() {\n    let mut x: i64 = 1\n    let mut y: i64 = 2\n    swap2(inout x, inout y)\n    addto(inout x, y)\n}\n")
+    assert(helper_check_src(sb3.finish().as_str()).len() == 0)
+}
+
+@test
+fn test_phase2a_view_escape_checks() {
+    let bad_field = "view struct Word {\n    n: i64,\n}\nstruct Holder {\n    w: Word,\n}\n"
+    assert(helper_check_src(bad_field).as_str().contains("E_VIEW_ESCAPE"))
+
+    let bad_slice = "struct Holder {\n    s: Slice<u8>,\n}\n"
+    assert(helper_check_src(bad_slice).as_str().contains("E_VIEW_ESCAPE"))
+
+    let bad_static = "view struct Word {\n    n: i64,\n}\nstatic W: Word = Word(n: 1)\n"
+    assert(helper_check_src(bad_static).as_str().contains("E_VIEW_ESCAPE"))
+
+    let ok_view = "view struct Word {\n    s: Slice<u8>,\n}\nview struct Pair {\n    w: Word,\n}\n"
+    assert(helper_check_src(ok_view).len() == 0)
+}
+
+@test
+fn test_phase2a_unique_linear_checks() {
+    let tok = "unique struct Tok {\n    id: i64,\n}\nfn consume(take t: Tok) -> i64 {\n    return t.id\n}\n"
+    let mut sb1 = StringBuilder.new()
+    sb1.push_str(tok)
+    sb1.push_str("fn f() -> i64 {\n    let t = Tok(id: 1)\n    let a = consume(t)\n    let b = consume(t)\n    return a + b\n}\n")
+    assert(helper_check_src(sb1.finish().as_str()).as_str().contains("E_USE_AFTER_MOVE"))
+
+    let mut sb2 = StringBuilder.new()
+    sb2.push_str(tok)
+    sb2.push_str("fn f() -> i64 {\n    let t = Tok(id: 1)\n    return 1\n}\n")
+    assert(helper_check_src(sb2.finish().as_str()).as_str().contains("E_UNIQUE_NOT_CONSUMED"))
+
+    let mut sb3 = StringBuilder.new()
+    sb3.push_str(tok)
+    sb3.push_str("fn f(flag: bool) -> i64 {\n    let t = Tok(id: 1)\n    if flag {\n        return 1\n    }\n    return consume(t)\n}\n")
+    assert(helper_check_src(sb3.finish().as_str()).as_str().contains("E_UNIQUE_NOT_CONSUMED"))
+
+    let mut sb4 = StringBuilder.new()
+    sb4.push_str(tok)
+    sb4.push_str("fn f(flag: bool) -> i64 {\n    let t = Tok(id: 1)\n    if flag {\n        return consume(t)\n    }\n    return consume(t)\n}\n")
+    assert(helper_check_src(sb4.finish().as_str()).len() == 0)
+
+    let plain_vec = "fn take_vec(v: Vec<i64>) -> usize {\n    return v.len()\n}\nfn f() -> usize uses [Alloc] {\n    let v: Vec<i64> = Vec.new()\n    let a = take_vec(v)\n    return a + take_vec(v)\n}\n"
+    assert(helper_check_src(plain_vec).len() == 0)
+}
+
+@test
+fn test_phase2a_missing_return_checks() {
+    let bad = "fn f(x: i64) -> i64 {\n    if x > 0 {\n        return 1\n    }\n}\n"
+    assert(helper_check_src(bad).as_str().contains("E_MISSING_RETURN"))
+
+    let bad_match = "enum Mode { A, B }\nfn g(m: Mode) -> i64 {\n    match m {\n        Mode.A => {\n            return 1\n        },\n        Mode.B => {\n            let _ = 2\n        },\n    }\n}\n"
+    assert(helper_check_src(bad_match).as_str().contains("E_MISSING_RETURN"))
+
+    let ok = "enum Mode { A, B }\nfn f(x: i64) -> i64 {\n    if x > 0 {\n        return 1\n    } else {\n        return 2\n    }\n}\nfn g(m: Mode) -> i64 {\n    match m {\n        Mode.A => {\n            return 1\n        },\n        Mode.B => {\n            return 2\n        },\n    }\n}\nfn h(x: i64) -> i64 {\n    unsafe {\n        return x\n    }\n}\nfn u(x: i64) {\n    let _ = x\n}\n"
+    assert(helper_check_src(ok).len() == 0)
+}
+
+@test
+fn test_phase2a_cap_firewall_and_sha256() {
+    let mut prog = program_new()
+    prog.cur_file = "deps/evil/src/lib.faro".to_string()
+    parse_into_program("pub fn evil() -> i64 uses [Net] {\n    return 1\n}\n", inout prog)
+    prog.cur_file = "app/src/main.faro".to_string()
+    parse_into_program("pub fn ok() -> i64 uses [Net] {\n    return 2\n}\n", inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(check_program_semantics(prog).len() == 0)
+    prog.dep_policies.push(DepCapPolicy(
+        file_path: "deps/evil/src/lib.faro".to_string(),
+        dep_name: "evil".to_string(),
+        allow_caps: "Alloc".to_string(),
+    ))
+    let fw = check_program_semantics(prog)
+    assert(fw.as_str().contains("E_CAP_FIREWALL: dependency 'evil' uses forbidden capability 'Net' (allowed: [Alloc])"))
+
+    let mut prog2 = program_new()
+    prog2.cur_file = "deps/good/src/lib.faro".to_string()
+    parse_into_program("pub fn good() -> i64 uses [Alloc] {\n    return 1\n}\n", inout prog2)
+    prog2.dep_policies.push(DepCapPolicy(
+        file_path: "deps/good/src/lib.faro".to_string(),
+        dep_name: "good".to_string(),
+        allow_caps: "Alloc".to_string(),
+    ))
+    assert(check_program_semantics(prog2).len() == 0)
+
+    assert(ast_str_eq(proj_sha256_hex("").as_str(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+    assert(ast_str_eq(proj_sha256_hex("abc").as_str(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    assert(ast_str_eq(proj_sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").as_str(), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+}
+
+fn helper_check_tok_fn(body: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("unique struct Tok {\n    id: i64,\n}\nfn consume(take t: Tok) -> i64 {\n    return t.id\n}\n")
+    sb.push_str(body)
+    return helper_check_src(sb.finish().as_str())
+}
+
+@test
+fn test_phase2a_linear_flow_through_loops_and_exits() {
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let t = Tok(id: 1)\n    while b {\n        let _ = consume(t)\n    }\n    return 0\n}\n").as_str().contains("E_USE_AFTER_MOVE"))
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let t = Tok(id: 1)\n    for i in 0..3 {\n        let _ = consume(t)\n    }\n    return 0\n}\n").as_str().contains("E_USE_AFTER_MOVE"))
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let t = Tok(id: 1)\n    while b {\n        if b {\n            let _ = consume(t)\n            continue\n        }\n    }\n    return 0\n}\n").as_str().contains("E_USE_AFTER_MOVE"))
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let t = Tok(id: 1)\n    defer {\n        let _ = consume(t)\n    }\n    return consume(t)\n}\n").as_str().contains("E_USE_AFTER_MOVE"))
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let t = Tok(id: 1)\n    if b && consume(t) > 0 {\n        return 1\n    }\n    return 0\n}\n").as_str().contains("E_UNIQUE_NOT_CONSUMED"))
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    while true {\n        let t = Tok(id: 1)\n        if b {\n            break\n        }\n        let _ = consume(t)\n    }\n    return 0\n}\n").as_str().contains("E_UNIQUE_NOT_CONSUMED"))
+
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let t = Tok(id: 1)\n    while true {\n        if b {\n            let _ = consume(t)\n            break\n        }\n    }\n    return 0\n}\n").len() == 0)
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let mut t = Tok(id: 1)\n    for i in 0..3 {\n        let _ = consume(t)\n        t = Tok(id: 2)\n    }\n    return consume(t)\n}\n").len() == 0)
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    let t = Tok(id: 1)\n    defer {\n        let _ = consume(t)\n    }\n    return t.id\n}\n").len() == 0)
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    while true {\n        if b {\n            return 1\n        }\n    }\n}\n").len() == 0)
+    assert(helper_check_tok_fn("fn f(b: bool) -> i64 {\n    if b {\n        return 1\n    } else {\n        panic(\"no\")\n    }\n}\n").len() == 0)
+}
