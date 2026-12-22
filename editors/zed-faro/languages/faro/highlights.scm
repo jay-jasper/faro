@@ -14,11 +14,12 @@
 (boolean_literal) @boolean
 
 ; Core keywords
+(mutable_specifier) @keyword
+(visibility_modifier) @keyword
+
 [
   "fn"
   "let"
-  "mut"
-  "pub"
   "struct"
   "enum"
   "trait"

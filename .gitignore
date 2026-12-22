@@ -5,4 +5,5 @@ __pycache__/
 /build/
 /editors/zed-faro/target/
 /editors/zed-faro/Cargo.lock
+/editors/zed-faro/extension.wasm
 results/
