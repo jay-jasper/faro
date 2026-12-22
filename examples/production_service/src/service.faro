@@ -1,0 +1,282 @@
+pub fn ledger_apply_delta(balance: i64, delta: i64) -> i64
+contract {
+    require balance >= 0
+    require delta >= 0
+    ensure result >= balance
+} {
+    return balance + delta
+}
+
+fn prod_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn prod_push_json_str(inout sb: StringBuilder, s: str) {
+    sb.push_byte(0x22)
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            sb.push_str("\\\"")
+        } else if b == 0x5C {
+            sb.push_str("\\\\")
+        } else if b == 0x08 {
+            sb.push_str("\\b")
+        } else if b == 0x0C {
+            sb.push_str("\\f")
+        } else if b == 0x0A {
+            sb.push_str("\\n")
+        } else if b == 0x0D {
+            sb.push_str("\\r")
+        } else if b == 0x09 {
+            sb.push_str("\\t")
+        } else if b < 0x20 {
+            sb.push_str("\\u00")
+            sb.push_byte(prod_hex_nibble(b / 16))
+            sb.push_byte(prod_hex_nibble(b % 16))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_byte(0x22)
+}
+
+fn prod_extract_json_str(body: str, key: str) -> Option<String> uses [Alloc] {
+    let mut pat_sb = StringBuilder.new()
+    pat_sb.push_byte(0x22)
+    pat_sb.push_str(key)
+    pat_sb.push_byte(0x22)
+    let pat = pat_sb.finish()
+    let pat_s = pat.as_str()
+    let plen = pat_s.len()
+    let blen = body.len()
+    if plen == 0 || blen < plen + 3 {
+        return None
+    }
+
+    let mut i: usize = 0
+    while i + plen <= blen {
+        let mut matched = true
+        let mut k: usize = 0
+        while k < plen {
+            if body.byte_at(i + k) != pat_s.byte_at(k) {
+                matched = false
+                break
+            }
+            k = k + 1
+        }
+        if matched {
+            let mut j = i + plen
+            while j < blen && (body.byte_at(j) == 0x20 || body.byte_at(j) == 0x09 || body.byte_at(j) == 0x0A || body.byte_at(j) == 0x0D) {
+                j = j + 1
+            }
+            if j < blen && body.byte_at(j) == 0x3A {
+                j = j + 1
+                while j < blen && (body.byte_at(j) == 0x20 || body.byte_at(j) == 0x09 || body.byte_at(j) == 0x0A || body.byte_at(j) == 0x0D) {
+                    j = j + 1
+                }
+                if j < blen && body.byte_at(j) == 0x22 {
+                    j = j + 1
+                    let mut val_sb = StringBuilder.new()
+                    while j < blen {
+                        let c = body.byte_at(j)
+                        if c == 0x22 {
+                            return Some(val_sb.finish())
+                        }
+                        if c == 0x5C && j + 1 < blen {
+                            val_sb.push_byte(body.byte_at(j + 1))
+                            j = j + 2
+                        } else {
+                            val_sb.push_byte(c)
+                            j = j + 1
+                        }
+                    }
+                    let _ = val_sb.finish()
+                    return None
+                }
+            }
+        }
+        i = i + 1
+    }
+    return None
+}
+
+pub fn prod_handle_request(req: HttpRequest, inout db: Db, secret: str) -> String uses [Alloc, Clock, Fs, Rand] {
+    if !req.ok {
+        return http_format_cors_response(400, "application/json", "{\"error\":\"bad_request\"}", "*")
+    }
+
+    let method = req.method.as_str()
+    if method.eq("OPTIONS") {
+        return http_format_cors_response(200, "text/plain", "", "*")
+    }
+
+    let target = split_path_and_query(req.path.as_str())
+    let path = target.path.as_str()
+
+    if method.eq("GET") && path.eq("/health") {
+        let ts = format_unix_ms_iso8601(now_unix_ms())
+        let mut sb = StringBuilder.new()
+        sb.push_str("{\"status\":\"ok\",\"version\":\"1.0.0\",\"time\":")
+        prod_push_json_str(inout sb, ts.as_str())
+        sb.push_byte(0x7D)
+        let body = sb.finish()
+        return http_format_cors_response(200, "application/json", body.as_str(), "*")
+    }
+
+    if method.eq("POST") && path.eq("/users") {
+        let mut username = "user".to_string()
+        match prod_extract_json_str(req.body.as_str(), "username") {
+            Some(u) => {
+                if !u.is_empty() {
+                    username = u
+                }
+            },
+            None => {},
+        }
+
+        let mut password = "".to_string()
+        match prod_extract_json_str(req.body.as_str(), "password") {
+            Some(p) => { password = p },
+            None => {},
+        }
+        if password.is_empty() {
+            return http_format_cors_response(400, "application/json", "{\"error\":\"missing_password\"}", "*")
+        }
+
+        let user_id = uuid_v4()
+        let salt = random_hex(8)
+        let pw_hash = pbkdf2_hmac_sha256_hex(password.as_str(), salt.as_str(), 1000, 32)
+        let created_at = format_unix_ms_iso8601(now_unix_ms())
+
+        let mut doc_sb = StringBuilder.new()
+        doc_sb.push_str("{\"id\":")
+        prod_push_json_str(inout doc_sb, user_id.as_str())
+        doc_sb.push_str(",\"username\":")
+        prod_push_json_str(inout doc_sb, username.as_str())
+        doc_sb.push_str(",\"salt\":")
+        prod_push_json_str(inout doc_sb, salt.as_str())
+        doc_sb.push_str(",\"password_hash\":")
+        prod_push_json_str(inout doc_sb, pw_hash.as_str())
+        doc_sb.push_str(",\"balance\":0,\"created_at\":")
+        prod_push_json_str(inout doc_sb, created_at.as_str())
+        doc_sb.push_byte(0x7D)
+        let user_doc = doc_sb.finish()
+
+        match db_put(inout db, "users", user_id.as_str(), user_doc.as_str()) {
+            Ok(_) => {},
+            Err(_) => {
+                return http_format_cors_response(500, "application/json", "{\"error\":\"db_write_failed\"}", "*")
+            },
+        }
+
+        let mut payload_sb = StringBuilder.new()
+        payload_sb.push_str("{\"sub\":")
+        prod_push_json_str(inout payload_sb, user_id.as_str())
+        payload_sb.push_str(",\"username\":")
+        prod_push_json_str(inout payload_sb, username.as_str())
+        payload_sb.push_byte(0x7D)
+        let payload = payload_sb.finish()
+
+        let token = jwt_sign_hs256(payload.as_str(), secret)
+        let mut resp_sb = StringBuilder.new()
+        resp_sb.push_str("{\"id\":")
+        prod_push_json_str(inout resp_sb, user_id.as_str())
+        resp_sb.push_str(",\"token\":")
+        prod_push_json_str(inout resp_sb, token.as_str())
+        resp_sb.push_byte(0x7D)
+        let resp_body = resp_sb.finish()
+        return http_format_cors_response(201, "application/json", resp_body.as_str(), "*")
+    }
+
+    if method.eq("GET") && path.eq("/me") {
+        match http_get_header(req.headers, "authorization") {
+            Some(auth) => {
+                let auth_s = auth.as_str()
+                if auth_s.starts_with("Bearer ") && auth_s.len() > 7 {
+                    let token = auth_s.slice(7, auth_s.len())
+                    let vr = jwt_verify_hs256(token, secret)
+                    if vr.valid {
+                        return http_format_cors_response(200, "application/json", vr.payload_json.as_str(), "*")
+                    }
+                }
+            },
+            None => {},
+        }
+        return http_format_cors_response(401, "application/json", "{\"error\":\"unauthorized\"}", "*")
+    }
+
+    return http_format_cors_response(404, "application/json", "{\"error\":\"not_found\"}", "*")
+}
+
+fn prod_parse_dec_usize(s: str) -> usize {
+    let mut val: usize = 0
+    let mut i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            return 0
+        }
+        val = val * 10 + usize.from_u8(b - 0x30)
+        i = i + 1
+    }
+    return val
+}
+
+pub fn prod_serve_one(listener_fd: i32, inout db: Db, secret: str) uses [Alloc, Clock, Fs, Io, Net, Rand] {
+    let mut client_fd: i32 = -1
+    match tcp_accept(listener_fd) {
+        Ok(fd) => { client_fd = fd },
+        Err(_) => return,
+    }
+    defer tcp_close(client_fd)
+    let _ = Net.tcp_set_timeout_ms(client_fd, 5000)
+
+    let mut raw_req = "".to_string()
+    let mut expected_len: usize = 0
+    let mut got_headers = false
+    while true {
+        match tcp_read_chunk(client_fd, 4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break
+                }
+                raw_req = String.concat([raw_req.as_str(), chunk.as_str()])
+                if raw_req.as_str().contains("\r\n\r\n") {
+                    let parsed = http_parse_request(raw_req.as_str())
+                    if parsed.ok {
+                        if !got_headers {
+                            got_headers = true
+                            match http_get_header(parsed.headers, "Content-Length") {
+                                Some(cl) => { expected_len = prod_parse_dec_usize(cl.as_str()) },
+                                None => { expected_len = 0 },
+                            }
+                        }
+                        if parsed.body.len() >= expected_len {
+                            break
+                        }
+                    }
+                }
+            },
+            Err(_) => break,
+        }
+    }
+
+    let req = http_parse_request(raw_req.as_str())
+    let method_log = req.method.as_str().to_string()
+    let path_log = req.path.as_str().to_string()
+    let resp_wire = prod_handle_request(req, inout db, secret)
+    let _ = tcp_write_all(client_fd, resp_wire.as_str())
+
+    let mut fields: Vec<LogField> = Vec.new()
+    fields.push(LogField(key: "method".to_string(), val: method_log))
+    fields.push(LogField(key: "path".to_string(), val: path_log))
+    let log_line = log_format_json(LogLevel.Info, "production_service", "handled request", fields)
+    let out = String.concat([log_line.as_str(), "\n"])
+    Io.eprint(out.as_str())
+}

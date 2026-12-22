@@ -1,4 +1,4 @@
-# Faro Standard Library API Reference (v0.6.0)
+# Faro Standard Library API Reference (v1.0.0)
 
 ## Structs
 
@@ -136,6 +136,16 @@
 - `data: Map<String, String>`
 - `keys: Vec<String>`
 - `recovered_corrupt: i64`
+
+### `pub struct Db`
+
+- `kv: KvStore`
+
+### `pub struct DbRecord`
+
+- `collection: String`
+- `id: String`
+- `doc: String`
 
 ## Enums
 
@@ -287,6 +297,26 @@
 - Effects: `pure`
 
 ### `pub fn deque_peek_back(d: DequeI64) -> Option<i64>`
+
+- Effects: `pure`
+
+### `pub fn vec_map_i64(xs: Vec<i64>, f: fn(i64) -> i64) -> Vec<i64>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn vec_filter_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> Vec<i64>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn vec_fold_i64(xs: Vec<i64>, init: i64, f: fn(i64, i64) -> i64) -> i64`
+
+- Effects: `pure`
+
+### `pub fn vec_any_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool`
+
+- Effects: `pure`
+
+### `pub fn vec_all_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool`
 
 - Effects: `pure`
 
@@ -513,6 +543,18 @@
 ### `pub fn assert_str_contains(haystack: str, needle: str)`
 
 - Effects: `pure`
+
+### `pub fn crc32(s: str) -> u32`
+
+- Effects: `pure`
+
+### `pub fn pbkdf2_hmac_sha256_hex(password: str, salt: str, iterations: i64, dk_len: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn chacha20_xor(key: Vec<u8>, counter: u32, nonce: Vec<u8>, input: str) -> String`
+
+- Effects: `uses [Alloc]`
 
 ### `pub fn sha256_bytes(msg: str) -> Vec<u8>`
 
@@ -754,7 +796,43 @@
 
 - Effects: `uses [Alloc]`
 
+### `pub fn chan_str_new() -> ChanStr`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn chan_str_send(c: ChanStr, val: String) -> bool`
+
+- Effects: `pure`
+
+### `pub fn chan_str_try_recv(c: ChanStr) -> Option<String>`
+
+- Effects: `pure`
+
+### `pub fn chan_str_recv(c: ChanStr) -> Option<String>`
+
+- Effects: `pure`
+
+### `pub fn chan_str_close(c: ChanStr)`
+
+- Effects: `pure`
+
+### `pub fn chan_str_len(c: ChanStr) -> usize`
+
+- Effects: `pure`
+
+### `pub fn chan_str_drain_all(c: ChanStr) -> Vec<String>`
+
+- Effects: `uses [Alloc]`
+
 ### `pub fn http_format_get_request(host: str, path: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn http_format_request(method: str, host: str, path: str, content_type: str, body: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn http_format_cors_response(status: i64, content_type: str, body: str, allow_origin: str) -> String`
 
 - Effects: `uses [Alloc]`
 
@@ -763,6 +841,10 @@
 - Effects: `uses [Alloc, Net]`
 
 ### `pub fn http_get(host: str, port: i32, path: str) -> HttpResponse`
+
+- Effects: `uses [Alloc, Net]`
+
+### `pub fn http_post(host: str, port: i32, path: str, content_type: str, body: str) -> HttpResponse`
 
 - Effects: `uses [Alloc, Net]`
 
@@ -891,6 +973,50 @@
 - Effects: `pure`
 
 ### `pub fn kv_compact(inout db: KvStore) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+### `pub fn adler32(s: str) -> u32`
+
+- Effects: `pure`
+
+### `pub fn compress_lz77(input: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn decompress_lz77(compressed: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn db_open(path: str) -> Db`
+
+- Effects: `uses [Alloc, Fs]`
+
+### `pub fn db_put(inout db: Db, collection: str, id: str, doc: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+### `pub fn db_get(db: Db, collection: str, id: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn db_delete(inout db: Db, collection: str, id: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+### `pub fn db_list_collection(db: Db, collection: str) -> Vec<DbRecord>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn db_find_containing(db: Db, collection: str, needle: str) -> Vec<DbRecord>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn db_count(db: Db, collection: str) -> i64`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn db_compact(inout db: Db) -> Result<(), IoErr>`
 
 - Effects: `uses [Alloc, Fs]`
 

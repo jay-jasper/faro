@@ -1308,7 +1308,7 @@ pub fn main() uses [Alloc, Fs, Env, Process, Io] {
 
     let sub = args[1]
     if ast_str_eq(sub.as_str(), "--version") || ast_str_eq(sub.as_str(), "-V") {
-        Io.print("faroc 0.9.0\n")
+        Io.print("faroc 1.0.0\n")
         return
     }
     if ast_str_eq(sub.as_str(), "init") {

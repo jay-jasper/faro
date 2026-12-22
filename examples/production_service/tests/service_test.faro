@@ -1,0 +1,136 @@
+fn prod_test_temp_db_path() -> String uses [Alloc, Env, Rand] {
+    let tmp_base = Env.temp_dir()
+    let rid = Rand.u64()
+    let mut sb = StringBuilder.new()
+    sb.push_str(tmp_base.as_str())
+    if tmp_base.len() > 0 && tmp_base.as_str().byte_at(tmp_base.len() - 1) != 0x2F {
+        sb.push_byte(0x2F)
+    }
+    sb.push_str("faro_prod_svc_")
+    sb.push_str(rid.to_string().as_str())
+    sb.push_str(".db")
+    return sb.finish()
+}
+
+fn prod_test_extract_json_field(body: str, key: str) -> String uses [Alloc] {
+    let mut pat_sb = StringBuilder.new()
+    pat_sb.push_byte(0x22)
+    pat_sb.push_str(key)
+    pat_sb.push_str("\":\"")
+    let pat = pat_sb.finish()
+    let pat_s = pat.as_str()
+    let plen = pat_s.len()
+    let blen = body.len()
+    let mut i: usize = 0
+    while i + plen <= blen {
+        let mut ok = true
+        let mut k: usize = 0
+        while k < plen {
+            if body.byte_at(i + k) != pat_s.byte_at(k) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok {
+            let start = i + plen
+            let mut end = start
+            while end < blen && body.byte_at(end) != 0x22 {
+                end = end + 1
+            }
+            return body.slice(start, end).to_string()
+        }
+        i = i + 1
+    }
+    return "".to_string()
+}
+
+@test
+fn test_production_service_end_to_end() {
+    let db_path = prod_test_temp_db_path()
+    if fs_exists(db_path.as_str()) {
+        let _ = fs_remove_file(db_path.as_str())
+    }
+
+    let secret = "test-prod-jwt-secret"
+    let mut db = db_open(db_path.as_str())
+
+    // 1. POST /users -> creates UUIDv4 + PBKDF2 hash + std/db record + HS256 JWT
+    let post_wire = http_format_request(
+        "POST",
+        "localhost",
+        "/users",
+        "application/json",
+        "{\"username\":\"alice\",\"password\":\"hunter2-secure-pass\"}",
+    )
+    let req_post = http_parse_request(post_wire.as_str())
+    assert(req_post.ok)
+    let resp_post = http_parse_response(prod_handle_request(req_post, inout db, secret).as_str())
+    assert(resp_post.ok)
+    assert(resp_post.status == 201)
+    match http_get_header(resp_post.headers, "Access-Control-Allow-Origin") {
+        Some(orig) => assert(orig.as_str().eq("*")),
+        None => assert(false),
+    }
+
+    let user_id = prod_test_extract_json_field(resp_post.body.as_str(), "id")
+    let token = prod_test_extract_json_field(resp_post.body.as_str(), "token")
+    assert(uuid_is_v4(user_id.as_str()))
+    assert(token.len() > 0)
+
+    // 2. GET /me with valid Bearer JWT -> 200 with verified payload
+    let mut me_sb = StringBuilder.new()
+    me_sb.push_str("GET /me HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ")
+    me_sb.push_str(token.as_str())
+    me_sb.push_str("\r\n\r\n")
+    let me_raw = me_sb.finish()
+    let req_me = http_parse_request(me_raw.as_str())
+    assert(req_me.ok)
+    let resp_me = http_parse_response(prod_handle_request(req_me, inout db, secret).as_str())
+    assert(resp_me.ok)
+    assert(resp_me.status == 200)
+    assert(resp_me.body.as_str().contains(user_id.as_str()))
+    assert(resp_me.body.as_str().contains("alice"))
+
+    // 3. GET /me with invalid JWT -> 401 unauthorized
+    let req_bad = http_parse_request("GET /me HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bad.jwt.token\r\n\r\n")
+    let resp_bad = http_parse_response(prod_handle_request(req_bad, inout db, secret).as_str())
+    assert(resp_bad.ok)
+    assert(resp_bad.status == 401)
+    assert(resp_bad.body.as_str().eq("{\"error\":\"unauthorized\"}"))
+
+    // 4. GET /health -> 200 with CORS JSON, version 1.0.0, ISO-8601 time
+    let req_health = http_parse_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let resp_health = http_parse_response(prod_handle_request(req_health, inout db, secret).as_str())
+    assert(resp_health.ok)
+    assert(resp_health.status == 200)
+    assert(resp_health.body.as_str().contains("\"status\":\"ok\""))
+    assert(resp_health.body.as_str().contains("\"version\":\"1.0.0\""))
+    assert(resp_health.body.as_str().contains("\"time\":\""))
+    assert(resp_health.body.as_str().contains("Z\""))
+
+    // 5. GET /unknown -> 404 not_found
+    let req_404 = http_parse_request("GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let resp_404 = http_parse_response(prod_handle_request(req_404, inout db, secret).as_str())
+    assert(resp_404.ok)
+    assert(resp_404.status == 404)
+
+    // 6. Z3-verified ledger rule
+    assert(ledger_apply_delta(100, 50) == 150)
+
+    // 7. Reopen std/db from disk and confirm persisted user count == 1
+    let db2 = db_open(db_path.as_str())
+    assert(db_count(db2, "users") == 1)
+    match db_get(db2, "users", user_id.as_str()) {
+        Some(stored) => {
+            assert(stored.as_str().contains("\"username\":\"alice\""))
+            assert(stored.as_str().contains("\"password_hash\":\""))
+        },
+        None => assert(false),
+    }
+
+    match fs_remove_file(db_path.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}

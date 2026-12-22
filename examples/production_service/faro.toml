@@ -1,0 +1,17 @@
+[package]
+name = "faro_production_service"
+version = "1.0.0"
+kind = "bin"
+contracts = "pub"
+
+[dependencies]
+std_net = { path = "../../std/net" }
+std_http = { path = "../../std/http" }
+std_crypto = { path = "../../std/crypto" }
+std_jwt = { path = "../../std/jwt" }
+std_uuid = { path = "../../std/uuid" }
+std_db = { path = "../../std/db" }
+std_kv = { path = "../../std/kv" }
+std_fs = { path = "../../std/fs" }
+std_time = { path = "../../std/time" }
+std_log = { path = "../../std/log" }

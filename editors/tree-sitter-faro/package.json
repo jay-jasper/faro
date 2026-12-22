@@ -1,6 +1,6 @@
 {
   "name": "tree-sitter-faro",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "description": "Tree-sitter grammar for the Faro programming language",
   "main": "bindings/node",
   "keywords": [

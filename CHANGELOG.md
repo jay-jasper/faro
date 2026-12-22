@@ -4,6 +4,35 @@ All notable changes to the Faro programming language and `faroc` toolchain are d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-22
+
+### Added
+- **M1 (`v0.7.0`) — Static Type, Capability & Exhaustiveness Checker (`compiler/faroc/src/checker.faro`)**:
+  - Compile-time type checking (`E_TYPE_MISMATCH`, `E_ARG_MISMATCH`, `E_RET_MISMATCH`), undefined symbol/field/variant checks, and immutable binding assignment rejection (`E_IMMUTABLE_ASSIGN`).
+  - Transitive explicit capability enforcement (`E_MISSING_CAP` for `Alloc`, `Io`, `Fs`, `Net`, `Clock`, `Rand`, `Env`, `Process`), exhaustive `match` checking (`E_NON_EXHAUSTIVE_MATCH`), and nested generics (`Map<i64, ...>`, `Vec<Option<T>>`).
+- **M2 (`v0.7.5`) — Production POSIX Runtime Primitives (`runtime/faro_rt.{h,c}`)**:
+  - `Fs.append` (`O_APPEND`), `Fs.rename` (atomic replace), `Fs.file_size`, `Env.current_dir`, and `Env.set_var`, enabling `O(1)` WAL appends and atomic compaction in `std/kv`.
+  - DNS hostname resolution via `getaddrinfo` in `Net.tcp_connect`, `Net.tcp_set_timeout_ms` (`SO_RCVTIMEO`/`SO_SNDTIMEO`), `Process.install_sigint_handler()` / `Process.should_exit()`, and thread-safe `ChanStr` (`FaroChanStr`).
+- **M3 (`v0.8.0`) — Pure-Faro Wasm Backend, Z3 Elision & Benchmarks**:
+  - Zero-dependency pure-Faro WebAssembly 1.0 emitter (`compiler/faroc/src/wasm.faro`, `faroc build --emit=wasm`) verified via Node.js `WebAssembly.instantiate`.
+  - Perceus RC move optimization on return/borrowed paths, bare-metal `--freestanding` support for `Mmio<T>`/`Volatile<U>`/`@repr(C)`/`@section`/`@panic_handler`, `faroc emit-c --verify-elide`, `@bench` + `faroc bench`, and `faroc test --filter` / `--json`.
+- **M4 (`v0.8.5`) — 21-Package Enterprise Standard Library**:
+  - Higher-order collection combinators in `std/collections` (`vec_map_i64`, `vec_filter_i64`, `vec_fold_i64`, `vec_any_i64`, `vec_all_i64`, `vec_map_str`, `vec_filter_str`).
+  - `std/crypto` additions: `pbkdf2_hmac_sha256_hex` (RFC 2898 / 6070), `chacha20_xor` (RFC 8439), and `crc32` (IEEE 802.3).
+  - `std/http` additions: `http_format_request`, `http_post`, and `http_format_cors_response`.
+  - New packages: `std/compress` (LZ77 + Adler-32) and `std/db` (embedded WAL-backed document store with collections and secondary queries).
+- **M5 (`v0.9.0`) — 9-Provider LSP, VS Code Upgrade & Project Tooling**:
+  - Expanded `faroc lsp` with `textDocument/documentSymbol`, `textDocument/references`, `textDocument/rename`, and `textDocument/codeAction` (QuickFix for missing `uses [...]` capabilities & document formatting) alongside diagnostics, hover, definition, completion, formatting, and inlay hints.
+  - Upgraded `editors/vscode-faro` to wire all 9 LSP providers + commands (`Faro: Run File`, `Faro: Test Package`, `Faro: Verify File (Z3)`), plus `faroc check --json`, `faro.lock`, and recursive directory `faroc fmt <dir>`.
+- **M6 (`v1.0.0` GA) — Full-Stack Production Service, Zero-Rust Installer & Release Docs**:
+  - Added [`examples/production_service/`](examples/production_service/) combining HTTP `POST /users` & `GET /me` & `GET /health` (CORS), `std/uuid`, PBKDF2-HMAC-SHA256, HS256 JWT, `std/db` persistence, `std/log` JSON logging, `SIGINT` graceful shutdown, and Z3-proved `ledger_apply_delta`.
+  - Added [`scripts/install.sh`](scripts/install.sh) for zero-Rust one-step C11 installation (`$PREFIX/bin/faroc` + `$PREFIX/share/faro/{runtime,std}`).
+  - Added empirical performance report [`docs/benchmarks/v1_perf_report.md`](docs/benchmarks/v1_perf_report.md) and regenerated 21-package [`docs/std-api.md`](docs/std-api.md).
+
+### Changed
+- Bumped compiler (`compiler/faroc`), `faroc lsp`, `faroc mcp`, `Makefile` (`DIST_VERSION`), and editor packages (`editors/vscode-faro`, `editors/zed-faro`, `editors/tree-sitter-faro`) to `1.0.0`.
+- Refreshed 3-stage deterministic fixed-point seed [`bootstrap/faroc.c`](bootstrap/faroc.c) for `faroc 1.0.0`.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

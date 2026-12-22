@@ -1,0 +1,69 @@
+pub fn main() uses [Alloc, Clock, Env, Fs, Io, Net, Process, Rand] {
+    let args = Env.args()
+    let mut i: usize = 1
+    while i < args.len() {
+        let arg = args[i].as_str()
+        if arg.eq("--help") || arg.eq("-h") {
+            Io.print("Usage: faro_production_service [--help]\n")
+            Io.print("Listens on 127.0.0.1:8080 and serves GET /health, POST /users, and GET /me.\n")
+            return
+        }
+        i = i + 1
+    }
+
+    Process.install_sigint_handler()
+
+    let mut db_path = "production_service.db".to_string()
+    match Env.var("FARO_DB_PATH") {
+        Some(p) => {
+            if !p.is_empty() {
+                db_path = p
+            }
+        },
+        None => {},
+    }
+    let mut secret = "faro-v1-production-secret".to_string()
+    match Env.var("FARO_JWT_SECRET") {
+        Some(s) => {
+            if !s.is_empty() {
+                secret = s
+            }
+        },
+        None => {},
+    }
+
+    let mut db = db_open(db_path.as_str())
+
+    let mut listen_fd: i32 = -1
+    match Net.tcp_listen("127.0.0.1", 8080) {
+        Ok(fd) => { listen_fd = fd },
+        Err(_) => {
+            let mut fields: Vec<LogField> = Vec.new()
+            fields.push(LogField(key: "addr".to_string(), val: "127.0.0.1:8080".to_string()))
+            let err_line = log_format_json(LogLevel.Error, "production_service", "failed to bind listener", fields)
+            let out = String.concat([err_line.as_str(), "\n"])
+            Io.eprint(out.as_str())
+            Io.exit(1)
+        },
+    }
+    defer tcp_close(listen_fd)
+    let _ = Net.tcp_set_timeout_ms(listen_fd, 500)
+
+    let mut fields: Vec<LogField> = Vec.new()
+    fields.push(LogField(key: "addr".to_string(), val: "127.0.0.1:8080".to_string()))
+    fields.push(LogField(key: "version".to_string(), val: "1.0.0".to_string()))
+    fields.push(LogField(key: "db".to_string(), val: db_path))
+    let start_line = log_format_json(LogLevel.Info, "production_service", "listening", fields)
+    let start_out = String.concat([start_line.as_str(), "\n"])
+    Io.eprint(start_out.as_str())
+
+    while !Process.should_exit() {
+        prod_serve_one(listen_fd, inout db, secret.as_str())
+    }
+
+    let mut stop_fields: Vec<LogField> = Vec.new()
+    stop_fields.push(LogField(key: "reason".to_string(), val: "sigint".to_string()))
+    let stop_line = log_format_json(LogLevel.Info, "production_service", "shutting down gracefully", stop_fields)
+    let stop_out = String.concat([stop_line.as_str(), "\n"])
+    Io.eprint(stop_out.as_str())
+}
