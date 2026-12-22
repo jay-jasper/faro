@@ -158,6 +158,10 @@ struct ProjLockedPkg {
     files: usize,
     checksum: String,
     sha256: String,
+    // Left empty by proj_parse_lockfile: the SBOM uses them, faro.lock does not record them.
+    version: String,
+    dir: String,
+    dep_dirs: Vec<String>,
 }
 
 fn proj_str_lt(a: str, b: str) -> bool {
@@ -512,7 +516,7 @@ fn proj_intersect_caps(a: Vec<String>, b: Vec<String>) -> Vec<String> uses [Allo
     return out
 }
 
-fn proj_parse_manifest(src: str, inout pkg_name: String) -> Vec<ProjDepSpec> uses [Alloc] {
+fn proj_parse_manifest(src: str, inout pkg_name: String, inout pkg_version: String) -> Vec<ProjDepSpec> uses [Alloc] {
     let mut deps: Vec<ProjDepSpec> = Vec.new()
     let n = src.len()
     let mut pos: usize = 0
@@ -565,12 +569,14 @@ fn proj_parse_manifest(src: str, inout pkg_name: String) -> Vec<ProjDepSpec> use
                 let peq = proj_skip_ws(src, pk_end, trimmed_end)
                 if peq < trimmed_end && src.byte_at(peq) == 0x3D {
                     let pval = proj_skip_ws(src, peq + 1, trimmed_end)
-                    if pval < trimmed_end && src.byte_at(pval) == 0x22 && ast_str_eq(pkey, "name") {
+                    if pval < trimmed_end && src.byte_at(pval) == 0x22 && (ast_str_eq(pkey, "name") || ast_str_eq(pkey, "version")) {
                         let mut np: usize = pval
                         match proj_scan_string(src, pval, trimmed_end, inout np) {
-                            Some(pname) => {
-                                if pname.len() > 0 {
-                                    pkg_name = pname
+                            Some(sval) => {
+                                if ast_str_eq(pkey, "version") {
+                                    pkg_version = sval
+                                } else if sval.len() > 0 {
+                                    pkg_name = sval
                                 }
                             },
                             None => {},
@@ -1048,16 +1054,21 @@ fn proj_expand_pkg_dir(
                 files: fc,
                 checksum: csum,
                 sha256: sha,
+                version: "".to_string(),
+                dir: norm,
+                dep_dirs: Vec.new(),
             ))
         }
         return
     }
 
     let mut pkg_name = "".to_string()
+    let mut pkg_version = "".to_string()
+    let mut dep_dirs: Vec<String> = Vec.new()
     visiting.push(norm.as_str().to_string())
     match Fs.read_to_string(mpath.as_str()) {
         Ok(src) => {
-            let deps = proj_parse_manifest(src.as_str(), inout pkg_name)
+            let deps = proj_parse_manifest(src.as_str(), inout pkg_name, inout pkg_version)
             let mut di: usize = 0
             while di < deps.len() {
                 let dep = deps[di]
@@ -1077,6 +1088,7 @@ fn proj_expand_pkg_dir(
                         let _ = visiting.pop()
                         return
                     }
+                    dep_dirs.push(proj_normalize_path(dep_dir.as_str()))
                     proj_expand_pkg_dir(
                         dep_dir.as_str(),
                         eff_root,
@@ -1096,6 +1108,7 @@ fn proj_expand_pkg_dir(
                     )
                 } else {
                     let dep_dir = proj_join(norm.as_str(), dep.path_or_url.as_str())
+                    dep_dirs.push(proj_normalize_path(dep_dir.as_str()))
                     proj_expand_pkg_dir(
                         dep_dir.as_str(),
                         eff_root,
@@ -1166,6 +1179,9 @@ fn proj_expand_pkg_dir(
             files: fc,
             checksum: csum,
             sha256: sha,
+            version: pkg_version,
+            dir: norm,
+            dep_dirs: dep_dirs,
         ))
     }
 }
@@ -1280,6 +1296,153 @@ pub fn proj_generate_lockfile(dir: str, inout pkg_count: usize, inout err_msg: S
     return sb.finish()
 }
 
+fn proj_sbom_ref(p: ProjLockedPkg) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(p.name.as_str())
+    sb.push_str("@")
+    sb.push_str(p.version.as_str())
+    sb.push_str("#")
+    sb.push_str(p.sha256.as_str().slice(0, 16))
+    return sb.finish()
+}
+
+fn proj_sbom_property(inout sb: StringBuilder, name: str, value: str) {
+    sb.push_str("{\"name\":")
+    lsp_push_json_str(inout sb, name)
+    sb.push_str(",\"value\":")
+    lsp_push_json_str(inout sb, value)
+    sb.push_str("}")
+}
+
+// Capabilities are the ones that the functions of the package itself declare.
+fn proj_sbom_component(p: ProjLockedPkg, kind: str, inout err_msg: String) -> String uses [Alloc, Fs] {
+    let mut files: Vec<String> = Vec.new()
+    let src_dir = proj_join(p.dir.as_str(), "src")
+    if Fs.is_dir(src_dir.as_str()) {
+        proj_collect_faro_files(src_dir.as_str(), true, inout files)
+    } else {
+        proj_collect_faro_files(p.dir.as_str(), true, inout files)
+    }
+    let mut prog = program_new()
+    let mut i: usize = 0
+    while i < files.len() {
+        match Fs.read_to_string(files[i].as_str()) {
+            Ok(src) => { parse_into_program(src.as_str(), inout prog) },
+            Err(_) => { prog.error_msg = "cannot read file".to_string() },
+        }
+        if prog.error_msg.len() > 0 {
+            let mut esb = StringBuilder.new()
+            esb.push_str(files[i].as_str())
+            esb.push_str(": ")
+            esb.push_str(prog.error_msg.as_str())
+            err_msg = esb.finish()
+            return "".to_string()
+        }
+        i = i + 1
+    }
+    let mut caps: Vec<String> = Vec.new()
+    let mut contracted: i64 = 0
+    i = 0
+    while i < prog.fns.len() {
+        let f = prog.fns[i]
+        let declared = audit_split_caps(f.uses_caps.as_str())
+        let mut ci: usize = 0
+        while ci < declared.len() {
+            if !proj_contains_str(caps, declared[ci].as_str()) {
+                caps.push(declared[ci])
+            }
+            ci = ci + 1
+        }
+        if f.req_len > 0 || f.ens_len > 0 {
+            contracted = contracted + 1
+        }
+        i = i + 1
+    }
+    proj_sort_strings(inout caps)
+
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"type\":")
+    lsp_push_json_str(inout sb, kind)
+    sb.push_str(",\"bom-ref\":")
+    lsp_push_json_str(inout sb, proj_sbom_ref(p).as_str())
+    sb.push_str(",\"name\":")
+    lsp_push_json_str(inout sb, p.name.as_str())
+    sb.push_str(",\"version\":")
+    lsp_push_json_str(inout sb, p.version.as_str())
+    sb.push_str(",\"hashes\":[{\"alg\":\"SHA-256\",\"content\":")
+    lsp_push_json_str(inout sb, p.sha256.as_str())
+    sb.push_str("}],\"properties\":[")
+    proj_sbom_property(inout sb, "faro:source", p.source.as_str())
+    sb.push_str(",")
+    proj_sbom_property(inout sb, "faro:files", i64.from_usize(p.files).to_string().as_str())
+    sb.push_str(",")
+    proj_sbom_property(inout sb, "faro:capabilities", proj_join_caps(caps).as_str())
+    sb.push_str(",")
+    proj_sbom_property(inout sb, "faro:unsafe_blocks", ast_count_unsafe_blocks(prog).to_string().as_str())
+    sb.push_str(",")
+    proj_sbom_property(inout sb, "faro:contracted_fns", contracted.to_string().as_str())
+    sb.push_str("]}")
+    return sb.finish()
+}
+
+// CycloneDX 1.5 JSON for the package in dir. Has no timestamp or serial number, so the same
+// sources give the same bytes. The hash is the one that faro.lock records.
+pub fn proj_generate_sbom(dir: str, inout err_msg: String) -> String uses [Alloc, Fs, Process] {
+    let mut pkgs: Vec<ProjLockedPkg> = Vec.new()
+    proj_collect_locked_pkgs(dir, false, inout pkgs, inout err_msg)
+    if err_msg.len() == 0 && pkgs.len() == 0 {
+        err_msg = "no package found".to_string()
+    }
+    if err_msg.len() > 0 {
+        return "".to_string()
+    }
+    // Dependencies come before the packages that use them, so the root is last.
+    let root = pkgs.len() - 1
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{\"tools\":{\"components\":[{\"type\":\"application\",\"name\":\"faroc\",\"version\":\"1.0.0\"}]},\n\"component\":")
+    sb.push_str(proj_sbom_component(pkgs[root], "application", inout err_msg).as_str())
+    sb.push_str("},\n\"components\":[")
+    let mut i: usize = 0
+    while i < root {
+        if i > 0 {
+            sb.push_str(",")
+        }
+        sb.push_str("\n")
+        sb.push_str(proj_sbom_component(pkgs[i], "library", inout err_msg).as_str())
+        i = i + 1
+    }
+    sb.push_str("],\n\"dependencies\":[")
+    i = 0
+    while i < pkgs.len() {
+        if i > 0 {
+            sb.push_str(",")
+        }
+        sb.push_str("\n{\"ref\":")
+        lsp_push_json_str(inout sb, proj_sbom_ref(pkgs[i]).as_str())
+        sb.push_str(",\"dependsOn\":[")
+        let mut first = true
+        let mut j: usize = 0
+        while j < pkgs.len() {
+            if proj_contains_str(pkgs[i].dep_dirs, pkgs[j].dir.as_str()) {
+                if !first {
+                    sb.push_str(",")
+                }
+                first = false
+                lsp_push_json_str(inout sb, proj_sbom_ref(pkgs[j]).as_str())
+            }
+            j = j + 1
+        }
+        sb.push_str("]}")
+        i = i + 1
+    }
+    sb.push_str("]}\n")
+    let out = sb.finish()
+    if err_msg.len() > 0 {
+        return "".to_string()
+    }
+    return out
+}
+
 fn proj_parse_usize(s: str) -> usize {
     let mut acc: usize = 0
     let mut i: usize = 0
@@ -1334,6 +1497,9 @@ fn proj_parse_lockfile(src: str) -> Vec<ProjLockedPkg> uses [Alloc] {
                     files: cur_files,
                     checksum: cur_checksum,
                     sha256: cur_sha256,
+                    version: "".to_string(),
+                    dir: "".to_string(),
+                    dep_dirs: Vec.new(),
                 ))
             }
             in_pkg = true
@@ -1392,6 +1558,9 @@ fn proj_parse_lockfile(src: str) -> Vec<ProjLockedPkg> uses [Alloc] {
             files: cur_files,
             checksum: cur_checksum,
             sha256: cur_sha256,
+            version: "".to_string(),
+            dir: "".to_string(),
+            dep_dirs: Vec.new(),
         ))
     }
     return pkgs

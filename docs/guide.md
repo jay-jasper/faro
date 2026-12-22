@@ -215,6 +215,23 @@ After a loop the verifier knows only the invariants and that the condition is fa
 
 `faroc audit --baseline <old> <new>` exits non-zero if the new version promises less or demands more than the old one. Clauses are compared by meaning, so renaming a parameter or rewriting a condition is accepted, while replacing an `ensure` with `true` is reported as `ENSURE_WEAKENED`. A clause Z3 cannot compare must be unchanged. A changed function that a contract calls is reported as `CONTRACT_HELPER_CHANGED`.
 
+### Bill of materials (`faroc audit --sbom`)
+
+`faroc audit --sbom <pkg_dir>` prints a CycloneDX 1.5 JSON document that lists the package and all its dependencies. Each entry has the SHA-256 that `faro.lock` records, the capabilities its functions declare, and its number of `unsafe` blocks. The same sources always give the same bytes.
+
+### Property tests
+
+Where a proof is out of reach, `std/testing` checks a property on boundary values and random inputs:
+
+```faro
+@test
+fn test_split_and_join() {
+    prop_check_str(300, |s: str| str_join(str_split(s, ","), ",").as_str().eq(s))
+}
+```
+
+On failure it shrinks the input first, and then traps with a message such as `property failed for [100, 7]`. The inputs are the same on every run. `prop_find_*` takes a seed and returns the shrunk input instead.
+
 ---
 
 ## 5. Concurrency (`AtomicI64`, `MutexI64`, `ChanI64`, `Task`)

@@ -1,32 +1,3 @@
-fn str_contains(haystack: str, needle: str) -> bool {
-    let h_len = haystack.len()
-    let n_len = needle.len()
-    if n_len == 0 {
-        return true
-    }
-    if n_len > h_len {
-        return false
-    }
-    let limit = h_len - n_len
-    let mut i: usize = 0
-    while i <= limit {
-        let mut j: usize = 0
-        let mut matched = true
-        while j < n_len {
-            if haystack.byte_at(i + j) != needle.byte_at(j) {
-                matched = false
-                break
-            }
-            j = j + 1
-        }
-        if matched {
-            return true
-        }
-        i = i + 1
-    }
-    return false
-}
-
 pub fn assert_true(cond: bool) {
     assert(cond)
 }
@@ -56,5 +27,5 @@ pub fn assert_ne_str(actual: str, unexpected: str) {
 }
 
 pub fn assert_str_contains(haystack: str, needle: str) {
-    assert(str_contains(haystack, needle))
+    assert(haystack.contains(needle))
 }

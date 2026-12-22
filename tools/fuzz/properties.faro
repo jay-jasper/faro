@@ -1,0 +1,52 @@
+// Properties of std functions, run by `make test-properties`.
+
+@test
+fn test_encodings_round_trip() {
+    prop_check_str(300, |s: str| prop_same(base64_decode(base64_encode(s).as_str()), s))
+    prop_check_str(300, |s: str| prop_same(hex_decode(hex_encode(s).as_str()), s))
+    prop_check_str(300, |s: str| prop_same(decompress_lz77(compress_lz77(s).as_str()), s))
+}
+
+fn prop_same(got: Option<String>, want: str) -> bool {
+    match got {
+        Some(s) => { return s.as_str().eq(want) },
+        None => { return false },
+    }
+}
+
+@test
+fn test_text_round_trips() {
+    prop_check_str(300, |s: str| str_join(str_split(s, ","), ",").as_str().eq(s))
+    prop_check_str(300, |s: str| str_replace(s, "a", "a").as_str().eq(s))
+    prop_check_str(300, |s: str| prop_csv(s))
+    prop_check_str(300, |s: str| prop_json(s))
+}
+
+fn prop_csv(s: str) -> bool uses [Alloc] {
+    let back = csv_parse_line(csv_format_row([s.to_string(), "x".to_string()]).as_str())
+    return back.len() == 2 && back[0].as_str().eq(s) && back[1].as_str().eq("x")
+}
+
+fn prop_json(s: str) -> bool uses [Alloc] {
+    let quoted = json_escape(s)
+    let doc = json_parse(quoted.as_str())
+    return doc.ok && doc.vals[usize.from_i64(doc.root)].str_val.as_str().eq(s)
+}
+
+@test
+fn test_paths_and_math() {
+    prop_check_str(300, |s: str| path_normalize(path_normalize(s).as_str()).as_str().eq(path_normalize(s).as_str()))
+    prop_check_i64_pair(500, |a: i64, b: i64| prop_gcd(a, b))
+    prop_check_i64_pair(500, |a: i64, b: i64| min_i64(a, b) <= max_i64(a, b) && (min_i64(a, b) == a || max_i64(a, b) == a))
+}
+
+fn prop_gcd(a: i64, b: i64) -> bool {
+    if a < 0 || b < 0 {
+        return true
+    }
+    let g = gcd_i64(a, b)
+    if g == 0 {
+        return a == 0 && b == 0
+    }
+    return a % g == 0 && b % g == 0
+}

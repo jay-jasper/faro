@@ -7,16 +7,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `faroc build --release` (`-O3`, link-time optimization) and `--hardened` (stack protector, fortified libc calls, PIE); tail calls to the same function become loops, and constants are folded.
+- `unsafe { ... }` blocks, required for raw hardware access. `faroc audit` counts them.
+- Checker errors for aliased `inout` arguments, escaping views, use after move, unconsumed `unique` values and missing returns.
+- Dependencies can be limited with `allow_caps` in `faro.toml`. `faro.lock` records a SHA-256 per package, and `--frozen` refuses to build when it does not match.
+- `faroc verify --bitvec` also proves that arithmetic does not overflow.
+- `make test-sanitizers`, `make test-fuzz` and `make test-diff` (the C11, ARM64 and Wasm backends must agree on random programs).
 - `while` loops accept `invariant` and `decreases` clauses. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_ai/verified_loops.faro)).
 - `faroc audit --baseline` and the MCP tool `faro_audit_diff` compare contracts by meaning with Z3 instead of counting clauses, and report changed functions that contracts call (`CONTRACT_HELPER_CHANGED`).
 - `faroc build`, `run`, `test` and `bench` reuse C objects from `.faro-cache/obj`, keyed by the SHA-256 of the C source, runtime header, flags and C compiler version. With `--debug` on macOS the debug info stays in those objects; run `dsymutil` on the binary to keep a copy.
+- `std/testing` has property tests: `prop_check_i64`, `prop_check_i64_pair`, `prop_check_vec_i64` and `prop_check_str` try boundary values and random ones, and report a shrunk input on failure. `make test-properties` applies them to std packages.
+- `faroc audit --sbom <pkg_dir>` prints a reproducible CycloneDX 1.5 SBOM with the source hash, capabilities and unsafe blocks of every package.
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
 
 ### Changed
+- **Breaking:** signed `+`, `-`, `*`, division by zero and out-of-range shifts trap on every backend. Overflow used to wrap or was undefined in the generated C.
+- Reads that only borrow no longer touch reference counts, struct fields are ordered by alignment, and the ARM64 backend keeps locals in registers. See the [measurements](docs/benchmarks/safety_perf_report.md).
+- The runtime and std packages limit input sizes, nesting and memory use, and resist hash flooding.
 - `--verify-elide` removes only the individual checks that were proved. It used to remove every check in a proved function, including `require`.
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `std/testing` and `std/text` can be used in one program. Both defined `str_contains`.
 - `faroc verify` could report `PROVED` for functions that break their contract: assignments inside `if`, `else` and `unsafe` were ignored, as were array stores; unsigned wrap-around, division of negative numbers and `u64` literals above the `i64` maximum were modelled wrongly.
 - `ensure` read a local variable that shadowed a parameter instead of the parameter.
 - The dependency firewall (`allow_caps` in `faro.toml`) was not enforced inside contracts.

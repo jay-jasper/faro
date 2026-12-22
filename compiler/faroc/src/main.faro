@@ -226,6 +226,7 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
 
 fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Clock, Env, Fs, Io, Process] {
     let mut has_baseline = false
+    let mut sbom = false
     let mut baseline_raw: Vec<String> = Vec.new()
     let mut raw_files: Vec<String> = Vec.new()
     let mut i: usize = 0
@@ -239,6 +240,8 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Clock, Env, Fs, Io, Process
             i = i + 1
             has_baseline = true
             baseline_raw.push(raw_args[i])
+        } else if ast_str_eq(a.as_str(), "--sbom") {
+            sbom = true
         } else if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
             let mut sb = StringBuilder.new()
             sb.push_str("unknown option for audit: ")
@@ -252,11 +255,26 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Clock, Env, Fs, Io, Process
         i = i + 1
     }
 
+    if sbom {
+        if has_baseline || raw_files.len() != 1 || !Fs.is_dir(raw_files[0].as_str()) {
+            cli_eprint_err("usage: faroc audit --sbom <pkg_dir>")
+            Io.exit(1)
+        }
+        let mut err_msg = "".to_string()
+        let out = proj_generate_sbom(raw_files[0].as_str(), inout err_msg)
+        if err_msg.len() > 0 {
+            cli_eprint_err(err_msg.as_str())
+            Io.exit(1)
+        }
+        Io.print(out.as_str())
+        return
+    }
+
     if raw_files.len() == 0 {
         if has_baseline {
-            cli_eprint_err("usage: faroc audit [--baseline <old_file_or_dir>] <file1.faro|pkg_dir ...>")
+            cli_eprint_err("usage: faroc audit [--sbom | --baseline <old_file_or_dir>] <file1.faro|pkg_dir ...>")
         } else {
-            cli_print_error("usage: faroc audit [--baseline <old_file_or_dir>] <file1.faro|pkg_dir ...>")
+            cli_print_error("usage: faroc audit [--sbom | --baseline <old_file_or_dir>] <file1.faro|pkg_dir ...>")
         }
         Io.exit(1)
     }

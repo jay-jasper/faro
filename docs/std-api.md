@@ -50,6 +50,11 @@
 - `opts: Vec<CliOpt>`
 - `positionals: Vec<String>`
 
+### `pub struct I64Pair`
+
+- `a: i64`
+- `b: i64`
+
 ### `pub struct UtcDateTime`
 
 - `year: i64`
@@ -530,6 +535,10 @@
 
 - Effects: `uses [Alloc]`
 
+### `pub fn path_safe_join(base_dir: str, user_rel: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
 ### `pub fn cli_parse(argv: Vec<String>, value_flags: Vec<String>) -> CliArgs`
 
 - Effects: `uses [Alloc]`
@@ -581,6 +590,38 @@
 ### `pub fn assert_str_contains(haystack: str, needle: str)`
 
 - Effects: `pure`
+
+### `pub fn prop_find_i64(seed: u64, runs: usize, prop: fn(i64) -> bool) -> Option<i64>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn prop_find_i64_pair(seed: u64, runs: usize, prop: fn(i64, i64) -> bool) -> Option<I64Pair>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn prop_find_vec_i64(seed: u64, runs: usize, prop: fn(Vec<i64>) -> bool) -> Option<Vec<i64>>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn prop_find_str(seed: u64, runs: usize, prop: fn(str) -> bool) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn prop_check_i64(runs: usize, prop: fn(i64) -> bool)`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn prop_check_i64_pair(runs: usize, prop: fn(i64, i64) -> bool)`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn prop_check_vec_i64(runs: usize, prop: fn(Vec<i64>) -> bool)`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn prop_check_str(runs: usize, prop: fn(str) -> bool)`
+
+- Effects: `uses [Alloc]`
 
 ### `pub fn crc32(s: str) -> u32`
 
@@ -906,11 +947,19 @@
 
 - Effects: `uses [Alloc]`
 
+### `pub fn csv_parse_line_bounded(line: str, max_fields: usize) -> Option<Vec<String>>`
+
+- Effects: `uses [Alloc]`
+
 ### `pub fn csv_parse_line(line: str) -> Vec<String>`
 
 - Effects: `uses [Alloc]`
 
 ### `pub fn csv_format_row(fields: Vec<String>) -> String`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn csv_parse_table_bounded(src: str, max_rows: usize, max_fields: usize) -> Option<Vec<CsvRow>>`
 
 - Effects: `uses [Alloc]`
 
@@ -990,6 +1039,10 @@
 
 - Effects: `uses [Alloc]`
 
+### `pub fn jwt_verify_hs256_strict(token: str, secret: str, now_unix: i64) -> JwtVerifyResult`
+
+- Effects: `uses [Alloc]`
+
 ### `pub fn kv_open(path: str) -> KvStore`
 
 - Effects: `uses [Alloc, Fs]`
@@ -1019,6 +1072,10 @@
 - Effects: `pure`
 
 ### `pub fn compress_lz77(input: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+### `pub fn lz77_decompress_bounded(data: String, max_output_bytes: i64) -> Result<String, String>`
 
 - Effects: `uses [Alloc]`
 

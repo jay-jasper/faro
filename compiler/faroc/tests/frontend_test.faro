@@ -1595,7 +1595,9 @@ fn test_arm64_macho_obj_emit() {
 fn test_project_git_manifest_and_lockfile() {
     let manifest = "[package]\nname = \"my_app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlocal_dep = { path = \"../local\" }\ngit_head = { git = \"https://example.com/a.git\" }\ngit_pinned = { rev = \"v1.2.3\", git = \"../repo\" }\n"
     let mut pkg_name = "".to_string()
-    let deps = proj_parse_manifest(manifest, inout pkg_name)
+    let mut pkg_version = "".to_string()
+    let deps = proj_parse_manifest(manifest, inout pkg_name, inout pkg_version)
+    assert(ast_str_eq(pkg_version.as_str(), "0.1.0"))
     assert(ast_str_eq(pkg_name.as_str(), "my_app"))
     assert(deps.len() == 3)
     assert(!deps[0].is_git)
@@ -1630,6 +1632,13 @@ fn test_project_git_manifest_and_lockfile() {
     let lock2 = proj_generate_lockfile("compiler/faro_pkg", inout count2, inout err2)
     assert(err2.len() == 0)
     assert(ast_str_eq(lock1.as_str(), lock2.as_str()))
+
+    let mut err3 = "".to_string()
+    let sbom = proj_generate_sbom("compiler/faro_pkg", inout err3)
+    assert(err3.len() == 0)
+    assert(sbom.as_str().contains("\"bomFormat\":\"CycloneDX\""))
+    assert(sbom.as_str().contains("\"name\":\"faro_diag_selfhost\",\"version\":\"0.1.0\""))
+    assert(ast_str_eq(proj_generate_sbom("compiler/faro_pkg", inout err3).as_str(), sbom.as_str()))
 }
 
 @test

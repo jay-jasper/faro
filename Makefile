@@ -39,9 +39,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-pkg test-sanitizers test-fuzz install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -305,6 +305,17 @@ test-arm64: build/faroc
 test-verify-sound: build/faroc
 	python3 tools/fuzz/verify_sound.py --faroc ./build/faroc --cc $(CC) --seed 2
 	python3 tools/fuzz/verify_sound.py --faroc ./build/faroc --cc $(CC) --seed 6
+
+test-properties: build/faroc
+	@mkdir -p build
+	./build/faroc test --rt runtime -o build/test_properties std/testing/src std/core/src std/text/src std/path/src std/csv/src std/compress/src tools/fuzz/properties.faro
+
+# Same bytes on every run, valid JSON, and every dependency edge names a listed package.
+test-sbom: build/faroc
+	@mkdir -p build
+	./build/faroc audit --sbom examples/production_service > build/sbom.json
+	./build/faroc audit --sbom examples/production_service | cmp - build/sbom.json
+	python3 -c "import json; d = json.load(open('build/sbom.json')); c = d['components'] + [d['metadata']['component']]; r = {x['bom-ref'] for x in c}; assert len(r) == len(c) == 11 and all(len(x['hashes'][0]['content']) == 64 for x in c); assert {x['ref'] for x in d['dependencies']} == r and all(set(x['dependsOn']) <= r for x in d['dependencies'])"
 
 test-obj-cache: build/faroc
 	@rm -rf build/objcache && mkdir -p build/objcache && cp examples/verified_ai/verified_math.faro build/objcache/m.faro

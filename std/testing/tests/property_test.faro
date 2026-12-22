@@ -1,0 +1,118 @@
+@test
+fn test_prop_i64_shrinks_to_the_boundary() {
+    match prop_find_i64(1, 200, |x: i64| x < 1000) {
+        Some(x) => { assert(x == 1000) },
+        None => { assert(false) },
+    }
+    match prop_find_i64(1, 200, |x: i64| x > -37) {
+        Some(x) => { assert(x == -37) },
+        None => { assert(false) },
+    }
+    // Only the smallest i64 fails, which has no positive counterpart.
+    match prop_find_i64(1, 0, |x: i64| x >= -9223372036854775807) {
+        Some(x) => { assert(x + 9223372036854775807 == -1) },
+        None => { assert(false) },
+    }
+    // No boundary value fails here: random ones find it.
+    match prop_find_i64(1, 5000, |x: i64| x % 100 != 77) {
+        Some(x) => { assert(x % 100 == 77) },
+        None => { assert(false) },
+    }
+    prop_check_i64(500, |x: i64| x / 2 * 2 + x % 2 == x)
+}
+
+@test
+fn test_prop_pair_and_capture() {
+    let limit: i64 = 50
+    match prop_find_i64_pair(1, 200, |a: i64, b: i64| a < limit || b < 3) {
+        Some(p) => {
+            assert(p.a == 50)
+            assert(p.b == 3)
+        },
+        None => { assert(false) },
+    }
+    prop_check_i64_pair(500, |a: i64, b: i64| (a < b) == (b > a))
+}
+
+fn prop_test_sum_small(xs: Vec<i64>) -> bool {
+    let mut i: usize = 0
+    while i < xs.len() {
+        if xs[i] > 4 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn prop_test_has_repeat(xs: Vec<i64>) -> bool {
+    let mut i: usize = 1
+    while i < xs.len() {
+        if xs[i] == xs[i - 1] {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@test
+fn test_prop_vec_shrinks_length_and_elements() {
+    match prop_find_vec_i64(1, 200, |xs: Vec<i64>| prop_test_sum_small(xs)) {
+        Some(xs) => {
+            assert(xs.len() == 1)
+            assert(xs[0] == 5)
+        },
+        None => { assert(false) },
+    }
+    match prop_find_vec_i64(1, 200, |xs: Vec<i64>| !prop_test_has_repeat(xs)) {
+        Some(xs) => {
+            assert(xs.len() == 2)
+            // Changing one of two equal elements makes the property hold, so they stay as found.
+            assert(xs[0] == xs[1])
+        },
+        None => { assert(false) },
+    }
+    prop_check_vec_i64(200, |xs: Vec<i64>| xs.len() <= 32)
+}
+
+@test
+fn test_prop_str_stays_valid_and_shrinks() {
+    match prop_find_str(1, 300, |s: str| !s.contains("\\")) {
+        Some(s) => { assert(s.as_str().eq("\\")) },
+        None => { assert(false) },
+    }
+    // The first character of 2 bytes, not a cut one.
+    match prop_find_str(1, 300, |s: str| prop_test_is_ascii(s)) {
+        Some(s) => {
+            assert(s.len() == 2)
+            assert(s.as_str().byte_at(0) == 0xC2 && s.as_str().byte_at(1) == 0x80)
+        },
+        None => { assert(false) },
+    }
+    prop_check_str(200, |s: str| s.starts_with(s))
+}
+
+fn prop_test_is_ascii(s: str) -> bool {
+    let mut i: usize = 0
+    while i < s.len() {
+        if s.byte_at(i) > 0x7F {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@test
+fn test_prop_same_seed_same_inputs_and_report() {
+    let mut a: u64 = 9
+    let mut b: u64 = 9
+    let mut i: i64 = 0
+    while i < 50 {
+        assert(prop_gen_i64(inout a) == prop_gen_i64(inout b))
+        i = i + 1
+    }
+    assert(prop_show_vec([1, -2]).as_str().eq("[1, -2]"))
+    assert(prop_show_str("a\"\n").as_str().eq("\"a\\x22\\x0a\""))
+}

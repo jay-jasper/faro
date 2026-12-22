@@ -1,0 +1,340 @@
+// Property tests: run a predicate on boundary values and on random ones, then shrink the
+// first failing input. The same seed always gives the same inputs.
+
+pub struct I64Pair {
+    pub a: i64,
+    pub b: i64,
+}
+
+// SplitMix64. The state must not leave this file: it is no source of secure randomness.
+fn prop_next(inout state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15
+    let mut z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+fn prop_below(inout state: u64, n: u64) -> u64 {
+    return prop_next(inout state) % n
+}
+
+fn prop_boundaries_i64() -> Vec<i64> uses [Alloc] {
+    let max: i64 = 9223372036854775807
+    return [0, 1, -1, 2, -2, 10, 127, 128, -128, 255, 256, 65535, 2147483647, 2147483648, -2147483648, -2147483649, 4294967296, max - 1, max, -max, -max - 1]
+}
+
+// Picks a bit width first, so small values are as common as large ones.
+fn prop_gen_i64(inout state: u64) -> i64 {
+    let shift = prop_below(inout state, 64)
+    let v = i64.from_u64((prop_next(inout state) >> shift) >> 1)
+    if prop_below(inout state, 2) == 0 {
+        return v
+    }
+    return -v
+}
+
+fn prop_shrink_i64(start: i64, fails: fn(i64) -> bool) -> i64 {
+    let mut x = start
+    if x < 0 && x >= -9223372036854775807 && fails(-x) {
+        x = -x
+    }
+    let mut step = x
+    while step != 0 {
+        if fails(x - step) {
+            x = x - step
+            step = x
+        } else {
+            step = step / 2
+        }
+    }
+    return x
+}
+
+// A failing input close to 0, or None if every run passed.
+pub fn prop_find_i64(seed: u64, runs: usize, prop: fn(i64) -> bool) -> Option<i64> uses [Alloc] {
+    let mut state = seed
+    let edges = prop_boundaries_i64()
+    let mut i: usize = 0
+    while i < edges.len() + runs {
+        let x = if i < edges.len() { edges[i] } else { prop_gen_i64(inout state) }
+        if !prop(x) {
+            return Some(prop_shrink_i64(x, |v: i64| !prop(v)))
+        }
+        i = i + 1
+    }
+    return None
+}
+
+pub fn prop_find_i64_pair(seed: u64, runs: usize, prop: fn(i64, i64) -> bool) -> Option<I64Pair> uses [Alloc] {
+    let mut state = seed
+    let edges = prop_boundaries_i64()
+    let n = edges.len()
+    let mut i: usize = 0
+    while i < n * n + runs {
+        let mut a: i64 = 0
+        let mut b: i64 = 0
+        if i < n * n {
+            a = edges[i / n]
+            b = edges[i % n]
+        } else {
+            a = prop_gen_i64(inout state)
+            b = prop_gen_i64(inout state)
+        }
+        if !prop(a, b) {
+            // A smaller b can allow a smaller a, so repeat until neither moves.
+            let mut moved = true
+            while moved {
+                let fixed_b = b
+                let na = prop_shrink_i64(a, |v: i64| !prop(v, fixed_b))
+                let nb = prop_shrink_i64(b, |v: i64| !prop(na, v))
+                moved = na != a || nb != b
+                a = na
+                b = nb
+            }
+            return Some(I64Pair(a: a, b: b))
+        }
+        i = i + 1
+    }
+    return None
+}
+
+fn prop_without(xs: Vec<i64>, start: usize, count: usize) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    let mut i: usize = 0
+    while i < xs.len() {
+        if i < start || i >= start + count {
+            out.push(xs[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn prop_with(xs: Vec<i64>, at: usize, v: i64) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    let mut i: usize = 0
+    while i < xs.len() {
+        out.push(if i == at { v } else { xs[i] })
+        i = i + 1
+    }
+    return out
+}
+
+// Removes ever smaller blocks, then shrinks each element.
+fn prop_shrink_vec(start: Vec<i64>, fails: fn(Vec<i64>) -> bool) -> Vec<i64> uses [Alloc] {
+    let mut xs = start
+    let mut count = xs.len()
+    while count > 0 {
+        let mut at: usize = 0
+        while at + count <= xs.len() {
+            let shorter = prop_without(xs, at, count)
+            if fails(shorter) {
+                xs = shorter
+            } else {
+                at = at + 1
+            }
+        }
+        count = count / 2
+    }
+    let mut i: usize = 0
+    while i < xs.len() {
+        let cur = xs
+        let v = prop_shrink_i64(cur[i], |v: i64| fails(prop_with(cur, i, v)))
+        xs = prop_with(cur, i, v)
+        i = i + 1
+    }
+    return xs
+}
+
+// Lists of up to 32 values, starting with the empty one. Half of the lists use only a few
+// small values, so equal elements occur.
+pub fn prop_find_vec_i64(seed: u64, runs: usize, prop: fn(Vec<i64>) -> bool) -> Option<Vec<i64>> uses [Alloc] {
+    let mut state = seed
+    let mut i: usize = 0
+    while i <= runs {
+        let mut xs: Vec<i64> = Vec.new()
+        if i > 0 {
+            let len = prop_below(inout state, 33)
+            let small = prop_below(inout state, 2) == 0
+            let mut j: u64 = 0
+            while j < len {
+                xs.push(if small { i64.from_u64(prop_below(inout state, 7)) - 3 } else { prop_gen_i64(inout state) })
+                j = j + 1
+            }
+        }
+        if !prop(xs) {
+            return Some(prop_shrink_vec(xs, |v: Vec<i64>| !prop(v)))
+        }
+        i = i + 1
+    }
+    return None
+}
+
+// Code points from the ranges where text code tends to break: ASCII control characters,
+// quotes, and characters of 2, 3 and 4 bytes.
+fn prop_gen_char(inout state: u64) -> i64 {
+    let kind = prop_below(inout state, 8)
+    if kind == 0 {
+        return i64.from_u64(prop_below(inout state, 32))
+    }
+    if kind == 1 {
+        let marks: [i64; 8] = [0x22, 0x27, 0x5C, 0x2F, 0x25, 0x26, 0x3C, 0x20]
+        return marks[usize.from_u64(prop_below(inout state, 8))]
+    }
+    if kind == 2 {
+        return 0x80 + i64.from_u64(prop_below(inout state, 0x780))
+    }
+    if kind == 3 {
+        return 0x800 + i64.from_u64(prop_below(inout state, 0xD000))
+    }
+    if kind == 4 {
+        return 0x10000 + i64.from_u64(prop_below(inout state, 0x100000))
+    }
+    return 32 + i64.from_u64(prop_below(inout state, 95))
+}
+
+fn prop_text(points: Vec<i64>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < points.len() {
+        let c = points[i]
+        if c < 0x80 {
+            sb.push_byte(u8.from_i64(c))
+        } else if c < 0x800 {
+            sb.push_byte(u8.from_i64(0xC0 + c / 64))
+            sb.push_byte(u8.from_i64(0x80 + c % 64))
+        } else if c < 0x10000 {
+            sb.push_byte(u8.from_i64(0xE0 + c / 4096))
+            sb.push_byte(u8.from_i64(0x80 + c / 64 % 64))
+            sb.push_byte(u8.from_i64(0x80 + c % 64))
+        } else {
+            sb.push_byte(u8.from_i64(0xF0 + c / 262144))
+            sb.push_byte(u8.from_i64(0x80 + c / 4096 % 64))
+            sb.push_byte(u8.from_i64(0x80 + c / 64 % 64))
+            sb.push_byte(u8.from_i64(0x80 + c % 64))
+        }
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+fn prop_is_scalar(c: i64) -> bool {
+    return c >= 0 && c <= 0x10FFFF && (c < 0xD800 || c > 0xDFFF)
+}
+
+fn prop_all_scalar(points: Vec<i64>) -> bool {
+    let mut i: usize = 0
+    while i < points.len() {
+        if !prop_is_scalar(points[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Valid UTF-8 texts of up to 32 characters, starting with the empty one.
+pub fn prop_find_str(seed: u64, runs: usize, prop: fn(str) -> bool) -> Option<String> uses [Alloc] {
+    let mut state = seed
+    let mut i: usize = 0
+    while i <= runs {
+        let mut points: Vec<i64> = Vec.new()
+        if i > 0 {
+            let len = prop_below(inout state, 33)
+            let mut j: u64 = 0
+            while j < len {
+                points.push(prop_gen_char(inout state))
+                j = j + 1
+            }
+        }
+        let text = prop_text(points)
+        if !prop(text.as_str()) {
+            let least = prop_shrink_vec(points, |v: Vec<i64>| prop_fails_text(v, prop))
+            return Some(prop_text(least))
+        }
+        i = i + 1
+    }
+    return None
+}
+
+fn prop_fails_text(points: Vec<i64>, prop: fn(str) -> bool) -> bool uses [Alloc] {
+    if !prop_all_scalar(points) {
+        return false
+    }
+    let text = prop_text(points)
+    return !prop(text.as_str())
+}
+
+fn prop_fail(input: str) uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("property failed for ")
+    sb.push_str(input)
+    sb.push_str("\n")
+    let msg = sb.finish()
+    panic(msg.as_str())
+}
+
+pub fn prop_check_i64(runs: usize, prop: fn(i64) -> bool) uses [Alloc] {
+    match prop_find_i64(1, runs, prop) {
+        Some(x) => { prop_fail(x.to_string().as_str()) },
+        None => {},
+    }
+}
+
+pub fn prop_check_i64_pair(runs: usize, prop: fn(i64, i64) -> bool) uses [Alloc] {
+    match prop_find_i64_pair(1, runs, prop) {
+        Some(p) => { prop_fail(prop_show_vec([p.a, p.b]).as_str()) },
+        None => {},
+    }
+}
+
+pub fn prop_check_vec_i64(runs: usize, prop: fn(Vec<i64>) -> bool) uses [Alloc] {
+    match prop_find_vec_i64(1, runs, prop) {
+        Some(xs) => { prop_fail(prop_show_vec(xs).as_str()) },
+        None => {},
+    }
+}
+
+pub fn prop_check_str(runs: usize, prop: fn(str) -> bool) uses [Alloc] {
+    match prop_find_str(1, runs, prop) {
+        Some(s) => { prop_fail(prop_show_str(s.as_str()).as_str()) },
+        None => {},
+    }
+}
+
+fn prop_show_vec(xs: Vec<i64>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("[")
+    let mut i: usize = 0
+    while i < xs.len() {
+        if i > 0 {
+            sb.push_str(", ")
+        }
+        sb.push_str(xs[i].to_string().as_str())
+        i = i + 1
+    }
+    sb.push_str("]")
+    return sb.finish()
+}
+
+// Quoted, with every byte outside printable ASCII as \xNN.
+fn prop_show_str(s: str) -> String uses [Alloc] {
+    let hex = "0123456789abcdef"
+    let mut sb = StringBuilder.new()
+    sb.push_str("\"")
+    let mut i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 0x20 || b > 0x7E || b == 0x22 || b == 0x5C {
+            sb.push_str("\\x")
+            sb.push_byte(hex.byte_at(usize.from_u8(b / 16)))
+            sb.push_byte(hex.byte_at(usize.from_u8(b % 16)))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_str("\"")
+    return sb.finish()
+}
