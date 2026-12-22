@@ -161,6 +161,7 @@ struct ChkCtx {
     fn_decl_col: i64,
     uses_caps: String,
     skip_cap_check: bool,
+    in_unsafe: bool,
     vars: Vec<ChkVar>,
     scope_depth: i64,
     err_msg: String,
@@ -216,6 +217,17 @@ fn chk_find_static_idx(prog: Program, name: str) -> i64 {
     let mut i: usize = 0
     while i < prog.statics.len() {
         if ast_str_eq(prog.statics[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn chk_find_extern_fn_idx(prog: Program, name: str) -> i64 {
+    let mut i: usize = 0
+    while i < prog.extern_fns.len() {
+        if ast_str_eq(prog.extern_fns[i].name.as_str(), name) {
             return i64.from_usize(i)
         }
         i = i + 1
@@ -398,6 +410,13 @@ fn chk_check_expr(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i64)
     }
     if e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprArray {
         if e.kind == ExprKind.ExprCall {
+            if e.left >= 0 && !ctx.in_unsafe {
+                let callee = prog.exprs[usize.from_i64(e.left)]
+                if callee.kind == ExprKind.ExprIdent && chk_find_var(ctx, callee.name.as_str()) < 0 && chk_find_extern_fn_idx(prog, callee.name.as_str()) >= 0 {
+                    chk_set_err(inout ctx, "E_UNSAFE_REQUIRED: privileged hardware/FFI call requires an unsafe { ... } block".to_string(), cur_line, 0)
+                    return
+                }
+            }
             chk_check_expr(prog, inout ctx, e.left, cur_line)
         }
         let mut i: i64 = 0
@@ -408,20 +427,28 @@ fn chk_check_expr(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i64)
         return
     }
     if e.kind == ExprKind.ExprMethod {
-        if e.left >= 0 && !ctx.skip_cap_check {
+        if e.left >= 0 {
             let recv = prog.exprs[usize.from_i64(e.left)]
-            if recv.kind == ExprKind.ExprIdent && chk_find_var(ctx, recv.name.as_str()) < 0 && chk_is_cap_namespace(recv.name.as_str()) {
-                if !chk_has_cap(ctx.uses_caps.as_str(), recv.name.as_str()) {
-                    let mut sb = StringBuilder.new()
-                    sb.push_str("E_MISSING_CAP: function '")
-                    sb.push_str(ctx.fn_name.as_str())
-                    sb.push_str("' calls '")
-                    sb.push_str(recv.name.as_str())
-                    sb.push_str(".*' without 'uses [")
-                    sb.push_str(recv.name.as_str())
-                    sb.push_str("]'")
-                    chk_set_err(inout ctx, sb.finish(), ctx.fn_decl_line, ctx.fn_decl_col)
-                    return
+            if recv.kind == ExprKind.ExprIdent && chk_find_var(ctx, recv.name.as_str()) < 0 {
+                if ast_str_eq(recv.name.as_str(), "Hardware") && !ctx.in_unsafe {
+                    if e.name.as_str().starts_with("mmio_") || ast_str_eq(e.name.as_str(), "asm") {
+                        chk_set_err(inout ctx, "E_UNSAFE_REQUIRED: privileged hardware/FFI call requires an unsafe { ... } block".to_string(), cur_line, 0)
+                        return
+                    }
+                }
+                if !ctx.skip_cap_check && chk_is_cap_namespace(recv.name.as_str()) {
+                    if !chk_has_cap(ctx.uses_caps.as_str(), recv.name.as_str()) {
+                        let mut sb = StringBuilder.new()
+                        sb.push_str("E_MISSING_CAP: function '")
+                        sb.push_str(ctx.fn_name.as_str())
+                        sb.push_str("' calls '")
+                        sb.push_str(recv.name.as_str())
+                        sb.push_str(".*' without 'uses [")
+                        sb.push_str(recv.name.as_str())
+                        sb.push_str("]'")
+                        chk_set_err(inout ctx, sb.finish(), ctx.fn_decl_line, ctx.fn_decl_col)
+                        return
+                    }
                 }
             }
         }
@@ -451,8 +478,13 @@ fn chk_check_expr(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i64)
     if e.kind == ExprKind.ExprBlock {
         let saved_len = ctx.vars.len()
         ctx.scope_depth = ctx.scope_depth + 1
+        let was_unsafe = ctx.in_unsafe
+        if e.bool_val {
+            ctx.in_unsafe = true
+        }
         chk_check_stmt_range(prog, inout ctx, e.arg_start, e.arg_len)
         chk_check_expr(prog, inout ctx, e.left, cur_line)
+        ctx.in_unsafe = was_unsafe
         chk_pop_vars_to(inout ctx.vars, saved_len)
         ctx.scope_depth = ctx.scope_depth - 1
         return
@@ -597,6 +629,17 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         ctx.scope_depth = ctx.scope_depth - 1
         return
     }
+    if s.kind == StmtKind.StmtUnsafe {
+        let saved_len = ctx.vars.len()
+        ctx.scope_depth = ctx.scope_depth + 1
+        let was_unsafe = ctx.in_unsafe
+        ctx.in_unsafe = true
+        chk_check_stmt_range(prog, inout ctx, s.then_start, s.then_len)
+        ctx.in_unsafe = was_unsafe
+        chk_pop_vars_to(inout ctx.vars, saved_len)
+        ctx.scope_depth = ctx.scope_depth - 1
+        return
+    }
     if s.kind == StmtKind.StmtMatch {
         chk_check_expr(prog, inout ctx, s.expr, s.line)
         chk_check_match_arms(prog, inout ctx, s.arm_start, s.arm_len, s.line)
@@ -634,6 +677,7 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef) -> CheckDiag uses [Alloc] {
         fn_decl_col: fdef.decl_col,
         uses_caps: fdef.uses_caps,
         skip_cap_check: ast_str_eq(fdef.name.as_str(), "main") || fdef.is_test || fdef.is_bench,
+        in_unsafe: false,
         vars: Vec.new(),
         scope_depth: 0,
         err_msg: "".to_string(),

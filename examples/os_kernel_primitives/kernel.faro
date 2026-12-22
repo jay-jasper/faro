@@ -83,16 +83,17 @@ pub fn kernel_boot(uart_addr: usize) -> i64 uses [Hardware] {
     let n = msg.len()
     while i < n {
         let ch = u32.from_u8(msg.byte_at(i))
-        Hardware.mmio_write_u32(uart_addr + i * 4, ch)
+        unsafe { Hardware.mmio_write_u32(uart_addr + i * 4, ch) }
         i = i + 1
     }
-    if Hardware.mmio_read_u32(uart_addr) != 0x46 {
+    let first_word = unsafe { Hardware.mmio_read_u32(uart_addr) }
+    if first_word != 0x46 {
         Hardware.atomic_store_u64(lock_addr, 0)
         return -3
     }
 
     Hardware.fence()
-    Hardware.asm("nop")
+    unsafe { Hardware.asm("nop") }
 
     let p0 = alloc_page()
     let p1 = alloc_page()
@@ -107,7 +108,7 @@ pub fn kernel_boot(uart_addr: usize) -> i64 uses [Hardware] {
         return -5
     }
 
-    let sw = host_context_switch(1, 2)
+    let sw = unsafe { host_context_switch(1, 2) }
     if sw != 3 {
         Hardware.atomic_store_u64(lock_addr, 0)
         return -6

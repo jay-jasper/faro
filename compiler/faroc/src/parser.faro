@@ -1,6 +1,7 @@
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: i64,
     has_error: bool,
     error_msg: String,
     error_line: i64,
@@ -97,6 +98,24 @@ fn p_fail(inout p: Parser, tok: Token, msg: str) {
     p.error_msg = sb.finish()
 }
 
+fn p_enter_depth(inout p: Parser) -> bool {
+    if p.has_error {
+        return false
+    }
+    p.depth = p.depth + 1
+    if p.depth > 256 {
+        p_fail(inout p, p_cur(p), "E_RECURSION_LIMIT: maximum parser recursion depth (256) exceeded")
+        return false
+    }
+    return true
+}
+
+fn p_leave_depth(inout p: Parser) {
+    if p.depth > 0 {
+        p.depth = p.depth - 1
+    }
+}
+
 fn p_expect(inout p: Parser, k: TokKind, label: str) -> Token {
     let tok = p_cur(p)
     if tok.kind == k {
@@ -178,6 +197,7 @@ fn p_starts_expr(k: TokKind) -> bool {
         TokKind.LBracket => return true,
         TokKind.KwIf => return true,
         TokKind.KwMatch => return true,
+        TokKind.KwUnsafe => return true,
         TokKind.Pipe => return true,
         TokKind.PipePipe => return true,
         _ => return false,
@@ -293,6 +313,15 @@ fn p_parse_type_params(inout p: Parser, inout prog: Program) -> IdRange {
 }
 
 fn p_parse_type_ref(inout p: Parser, inout prog: Program) -> TypeRef {
+    if !p_enter_depth(inout p) {
+        return type_ref_unit()
+    }
+    let res = p_parse_type_ref_inner(inout p, inout prog)
+    p_leave_depth(inout p)
+    return res
+}
+
+fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
     if p_eat(inout p, TokKind.LBracket) {
         let elem = p_parse_type_ref(inout p, inout prog)
         let _ = p_expect(inout p, TokKind.Semi, "';'")
@@ -850,6 +879,30 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.KwMatch {
         return p_parse_match_expr(inout p, inout prog)
     }
+    if k == TokKind.KwUnsafe {
+        let _ = p_bump(inout p)
+        let eid = p_parse_block_expr(inout p, inout prog)
+        if eid >= 0 {
+            let enode = prog.exprs[usize.from_i64(eid)]
+            prog.exprs[usize.from_i64(eid)] = ExprNode(
+                kind: enode.kind,
+                int_val: enode.int_val,
+                u64_val: enode.u64_val,
+                bool_val: true,
+                str_val: enode.str_val,
+                name: enode.name,
+                op: enode.op,
+                left: enode.left,
+                right: enode.right,
+                arg_start: enode.arg_start,
+                arg_len: enode.arg_len,
+                field_init_start: enode.field_init_start,
+                field_init_len: enode.field_init_len,
+                cast_ty: enode.cast_ty,
+            )
+        }
+        return eid
+    }
     if k == TokKind.Pipe || k == TokKind.PipePipe {
         let _ = p_bump(inout p)
         let pstart = i64.from_usize(prog.params.len())
@@ -1164,6 +1217,15 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
 }
 
 fn p_parse_unary(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> i64 {
+    if !p_enter_depth(inout p) {
+        return -1
+    }
+    let res = p_parse_unary_inner(inout p, inout prog, allow_struct_lit)
+    p_leave_depth(inout p)
+    return res
+}
+
+fn p_parse_unary_inner(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> i64 {
     if p_eat(inout p, TokKind.Bang) {
         let operand = p_parse_unary(inout p, inout prog, allow_struct_lit)
         return p_make_expr_unary(inout prog, "!", operand)
@@ -1319,10 +1381,18 @@ fn p_parse_or(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> i
 }
 
 fn p_parse_expr(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> i64 {
-    return p_parse_or(inout p, inout prog, allow_struct_lit)
+    if !p_enter_depth(inout p) {
+        return -1
+    }
+    let res = p_parse_or(inout p, inout prog, allow_struct_lit)
+    p_leave_depth(inout p)
+    return res
 }
 
 fn p_parse_block(inout p: Parser, inout prog: Program) -> IdRange {
+    if !p_enter_depth(inout p) {
+        return IdRange(start: 0, len: 0)
+    }
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
     p_skip_semis(inout p)
     let mut ids: Vec<i64> = Vec.new()
@@ -1336,10 +1406,14 @@ fn p_parse_block(inout p: Parser, inout prog: Program) -> IdRange {
         }
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
+    p_leave_depth(inout p)
     return p_append_stmt_ids(inout prog, ids)
 }
 
 fn p_parse_block_expr(inout p: Parser, inout prog: Program) -> i64 {
+    if !p_enter_depth(inout p) {
+        return -1
+    }
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
     p_skip_semis(inout p)
     let mut ids: Vec<i64> = Vec.new()
@@ -1375,6 +1449,7 @@ fn p_parse_block_expr(inout p: Parser, inout prog: Program) -> i64 {
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
     let srange = p_append_stmt_ids(inout prog, ids)
+    p_leave_depth(inout p)
     return p_make_expr_node(inout prog, ExprKind.ExprBlock, tail_expr, -1, srange.start, srange.len)
 }
 
@@ -1727,6 +1802,15 @@ fn p_finish_assign_or_expr_stmt(inout p: Parser, inout prog: Program, lhs_id: i6
 }
 
 fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
+    if !p_enter_depth(inout p) {
+        return -1
+    }
+    let res = p_parse_stmt_inner(inout p, inout prog)
+    p_leave_depth(inout p)
+    return res
+}
+
+fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
     let start_tok = p_cur(p)
     let stmt_line = start_tok.line + 1
     let k = start_tok.kind
@@ -1888,6 +1972,28 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
     }
     if k == TokKind.KwMatch {
         return p_parse_match_stmt(inout p, inout prog)
+    }
+    if k == TokKind.KwUnsafe {
+        let _ = p_bump(inout p)
+        let body = p_parse_block(inout p, inout prog)
+        return ast_add_stmt(inout prog, StmtNode(
+            kind: StmtKind.StmtUnsafe,
+            name: "".to_string(),
+            field_name: "".to_string(),
+            is_mut: false,
+            has_ty: false,
+            ty: type_ref_unit(),
+            expr: -1,
+            idx_expr: -1,
+            target_expr: -1,
+            then_start: body.start,
+            then_len: body.len,
+            else_start: 0,
+            else_len: 0,
+            arm_start: 0,
+            arm_len: 0,
+            line: stmt_line,
+        ))
     }
 
     let lhs_id = p_parse_expr(inout p, inout prog, true)
@@ -2537,6 +2643,7 @@ pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
     let mut p = Parser(
         tokens: tokens,
         pos: 0,
+        depth: 0,
         has_error: false,
         error_msg: "".to_string(),
         error_line: 0,

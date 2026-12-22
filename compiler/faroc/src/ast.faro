@@ -171,6 +171,7 @@ pub enum StmtKind {
     StmtContinue,
     StmtMatch,
     StmtDefer,
+    StmtUnsafe,
     StmtExpr,
 }
 
@@ -452,6 +453,26 @@ pub fn ast_set_error_at(inout prog: Program, msg: str, line: i64, col: i64) uses
     prog.error_msg = msg.to_string()
     prog.error_line = line
     prog.error_col = col
+}
+
+pub fn ast_count_unsafe_blocks(prog: Program) -> i64 {
+    let mut count: i64 = 0
+    let mut si: usize = 0
+    while si < prog.stmts.len() {
+        if prog.stmts[si].kind == StmtKind.StmtUnsafe {
+            count = count + 1
+        }
+        si = si + 1
+    }
+    let mut ei: usize = 0
+    while ei < prog.exprs.len() {
+        let e = prog.exprs[ei]
+        if e.kind == ExprKind.ExprBlock && e.bool_val {
+            count = count + 1
+        }
+        ei = ei + 1
+    }
+    return count
 }
 
 pub fn ast_str_eq(a: str, b: str) -> bool {

@@ -256,6 +256,7 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Fs, Io] {
         }
         fi = fi + 1
     }
+    let unsafe_count = ast_count_unsafe_blocks(prog)
     let mut sb = StringBuilder.new()
     sb.push_str("{\"ok\":true,\"structs\":")
     sb.push_str(s_count.to_string().as_str())
@@ -265,6 +266,8 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Fs, Io] {
     sb.push_str(f_count.to_string().as_str())
     sb.push_str(",\"contracted_fns\":")
     sb.push_str(k_count.to_string().as_str())
+    sb.push_str(",\"unsafe_blocks\":")
+    sb.push_str(unsafe_count.to_string().as_str())
     sb.push_str("}\n")
     let out = sb.finish()
     Io.print(out.as_str())
@@ -379,7 +382,72 @@ fn cli_exec_checked(cmd: str, args: Vec<String>, fail_msg: str) uses [Alloc, Pro
     }
 }
 
-fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) uses [Alloc, Process, Io] {
+fn cli_try_exec(cmd: str, args: Vec<String>, inout out_stderr: String) -> i32 uses [Alloc, Process, Io] {
+    match Process.exec(cmd, args) {
+        Ok(out) => {
+            out_stderr = out.stderr
+            return i32.from_i64(i64.from_i32(out.code))
+        },
+        Err(_) => {
+            cli_eprint_err("failed to execute cc")
+            Io.exit(1)
+        },
+    }
+    return 1
+}
+
+fn cli_build_cc_args(
+    out_c: str,
+    rt_c: str,
+    inc_flag: str,
+    out_bin: str,
+    debug_lines: bool,
+    release_mode: bool,
+    use_lto: bool,
+    hardened_mode: bool,
+    use_pie: bool,
+) -> Vec<String> uses [Alloc] {
+    let mut cc_args: Vec<String> = Vec.new()
+    cc_args.push("-std=c11".to_string())
+    cc_args.push("-Wall".to_string())
+    cc_args.push("-Wextra".to_string())
+    cc_args.push("-Werror".to_string())
+    if release_mode {
+        cc_args.push("-O3".to_string())
+        if use_lto {
+            cc_args.push("-flto".to_string())
+        }
+        cc_args.push("-DNDEBUG".to_string())
+    } else if debug_lines && !hardened_mode {
+        cc_args.push("-g".to_string())
+        cc_args.push("-O0".to_string())
+    } else {
+        cc_args.push("-O2".to_string())
+    }
+    if hardened_mode {
+        cc_args.push("-fstack-protector-strong".to_string())
+        cc_args.push("-D_FORTIFY_SOURCE=2".to_string())
+        if use_pie {
+            cc_args.push("-fPIE".to_string())
+        }
+    }
+    cc_args.push(inc_flag.to_string())
+    cc_args.push(out_c.to_string())
+    cc_args.push(rt_c.to_string())
+    cc_args.push("-pthread".to_string())
+    cc_args.push("-o".to_string())
+    cc_args.push(out_bin.to_string())
+    return cc_args
+}
+
+fn cli_compile_c11_opts(
+    out_c: str,
+    rt_dir: str,
+    out_bin: str,
+    debug_lines: bool,
+    release_mode: bool,
+    hardened_mode: bool,
+) uses [Alloc, Process, Io] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -390,25 +458,28 @@ fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) use
     rt_sb.push_str("/faro_rt.c")
     let rt_c = rt_sb.finish()
 
-    let mut cc_args: Vec<String> = Vec.new()
-    cc_args.push("-std=c11".to_string())
-    cc_args.push("-Wall".to_string())
-    cc_args.push("-Wextra".to_string())
-    cc_args.push("-Werror".to_string())
-    if debug_lines {
-        cc_args.push("-g".to_string())
-        cc_args.push("-O0".to_string())
-    } else {
-        cc_args.push("-O2".to_string())
+    let mut use_lto = release_mode
+    let mut use_pie = hardened_mode
+    let mut err_out = "".to_string()
+    let mut code = cli_try_exec("cc", cli_build_cc_args(out_c, rt_c.as_str(), inc_flag.as_str(), out_bin, debug_lines, release_mode, use_lto, hardened_mode, use_pie), inout err_out)
+    if code != 0 && use_lto {
+        use_lto = false
+        err_out = "".to_string()
+        code = cli_try_exec("cc", cli_build_cc_args(out_c, rt_c.as_str(), inc_flag.as_str(), out_bin, debug_lines, release_mode, use_lto, hardened_mode, use_pie), inout err_out)
     }
-    cc_args.push(inc_flag)
-    cc_args.push(out_c.to_string())
-    cc_args.push(rt_c)
-    cc_args.push("-pthread".to_string())
-    cc_args.push("-o".to_string())
-    cc_args.push(out_bin.to_string())
+    if code != 0 && use_pie {
+        use_pie = false
+        err_out = "".to_string()
+        code = cli_try_exec("cc", cli_build_cc_args(out_c, rt_c.as_str(), inc_flag.as_str(), out_bin, debug_lines, release_mode, use_lto, hardened_mode, use_pie), inout err_out)
+    }
+    if code != 0 {
+        Io.eprint(err_out.as_str())
+        Io.exit(1)
+    }
+}
 
-    cli_exec_checked("cc", cc_args, "failed to execute cc")
+fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) uses [Alloc, Process, Io] {
+    cli_compile_c11_opts(out_c, rt_dir, out_bin, debug_lines, false, false)
 }
 
 fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Fs, Process, Io] {
@@ -527,6 +598,8 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
     let mut check_leaks = false
     let mut debug_lines = false
     let mut verify_elide = false
+    let mut release_mode = false
+    let mut hardened_mode = false
     let mut emit_lib = false
     let mut emit_wasm = false
     let mut emit_arm64_obj = false
@@ -547,6 +620,10 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
             debug_lines = true
         } else if ast_str_eq(a.as_str(), "--verify-elide") {
             verify_elide = true
+        } else if ast_str_eq(a.as_str(), "--release") {
+            release_mode = true
+        } else if ast_str_eq(a.as_str(), "--hardened") {
+            hardened_mode = true
         } else if ast_str_eq(a.as_str(), "--emit=lib") {
             emit_lib = true
             emit_wasm = false
@@ -614,7 +691,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
     }
 
     if !has_out || raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm|arm64-obj] [--check-leaks] [--debug] [--verify-elide] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
+        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm|arm64-obj] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
@@ -651,7 +728,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
         cli_build_c11_lib(out_c.as_str(), rt_dir.as_str(), out_bin.as_str())
     } else {
         let mut elide_fns: Vec<String> = Vec.new()
-        if verify_elide {
+        if verify_elide || (release_mode && verify_z3_available()) {
             elide_fns = verify_collect_proved_fns(prog)
         }
         let c_src = emit_c11_program_opts(prog, check_leaks, debug_lines, elide_fns)
@@ -660,7 +737,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proc
             let hdr_src = emit_c_abi_header(prog, prefix)
             cli_write_file(header_path.as_str(), hdr_src.as_str())
         }
-        cli_compile_c11(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), debug_lines)
+        cli_compile_c11_opts(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), debug_lines, release_mode, hardened_mode)
     }
 }
 
@@ -1269,6 +1346,7 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
 fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Process, Io] {
     let mut use_cache = true
     let mut translation_check = false
+    let mut bitvec_mode = false
     let mut raw_files: Vec<String> = Vec.new()
     let mut i = start_idx
     while i < args.len() {
@@ -1277,6 +1355,8 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Pro
             use_cache = false
         } else if ast_str_eq(a.as_str(), "--translation-check") {
             translation_check = true
+        } else if ast_str_eq(a.as_str(), "--bitvec") {
+            bitvec_mode = true
         } else if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
             let mut sb = StringBuilder.new()
             sb.push_str("unknown option for verify: ")
@@ -1291,7 +1371,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Pro
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc verify [--no-cache] [--translation-check] <file_or_dir ...>")
+        cli_eprint_err("usage: faroc verify [--no-cache] [--translation-check] [--bitvec] <file_or_dir ...>")
         Io.exit(1)
     }
 
@@ -1301,7 +1381,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Pro
         Io.exit(1)
     }
     let prog = cli_parse_files(files, false)
-    let code = verify_program_z3_opts(prog, use_cache, translation_check)
+    let code = verify_program_z3_bitvec_opts(prog, use_cache, translation_check, bitvec_mode)
     if code != 0 {
         Io.exit(code)
     }

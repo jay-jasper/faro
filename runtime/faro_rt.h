@@ -59,8 +59,25 @@ void faro_rt_reset_stats(void);
 /* Compiler-optimization-proof memory wiping */
 void faro_secure_zero(void *ptr, size_t len);
 
+/* Optimization hints */
+#ifndef FARO_PURE
+#if defined(__GNUC__) || defined(__clang__)
+#define FARO_PURE __attribute__((pure))
+#else
+#define FARO_PURE
+#endif
+#endif
+
+#ifndef FARO_COLD_NORETURN
+#if defined(__GNUC__) || defined(__clang__)
+#define FARO_COLD_NORETURN _Noreturn __attribute__((cold))
+#else
+#define FARO_COLD_NORETURN _Noreturn
+#endif
+#endif
+
 /* Deterministic runtime trap */
-_Noreturn void faro_trap(const char *kind, const char *msg, const char *file, uint32_t offset);
+FARO_COLD_NORETURN void faro_trap(const char *kind, const char *msg, const char *file, uint32_t offset);
 
 /* Checked signed-to-unsigned integer conversions */
 static inline size_t faro_usize_from_i64(int64_t val) {

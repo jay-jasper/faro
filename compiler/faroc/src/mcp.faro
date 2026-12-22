@@ -249,6 +249,8 @@ fn mcp_tool_audit(id_str: str, code: str) -> String uses [Alloc] {
     fns_sb.push_str("]")
     let fns_json = fns_sb.finish()
 
+    let unsafe_count = ast_count_unsafe_blocks(prog)
+
     let mut sb = StringBuilder.new()
     sb.push_str("{\"ok\":true,\"structs\":")
     sb.push_str(i64.from_usize(prog.structs.len()).to_string().as_str())
@@ -258,6 +260,8 @@ fn mcp_tool_audit(id_str: str, code: str) -> String uses [Alloc] {
     sb.push_str(i64.from_usize(prog.fns.len()).to_string().as_str())
     sb.push_str(",\"contracted_fns\":")
     sb.push_str(contracted_fns.to_string().as_str())
+    sb.push_str(",\"unsafe_blocks\":")
+    sb.push_str(unsafe_count.to_string().as_str())
     sb.push_str(",\"capabilities\":")
     mcp_push_str_array(inout sb, all_caps)
     sb.push_str(",\"struct_names\":")
@@ -386,6 +390,11 @@ fn mcp_tools_list_json() -> str {
 }
 
 pub fn mcp_handle_message(body: str) -> String uses [Alloc, Env, Fs, Process] {
+    if i64.from_usize(body.len()) > 524288 {
+        let head = body.slice(0, 4096)
+        let id_str = lsp_extract_id(head)
+        return mcp_wrap_error(id_str.as_str(), -32600, "Invalid Request: payload exceeds 524288 byte limit")
+    }
     let method = lsp_extract_str(body, "method")
     let id_str = lsp_extract_id(body)
 
@@ -479,6 +488,11 @@ pub fn run_mcp_server() -> i32 uses [Alloc, Env, Fs, Io, Process] {
             if content_length < 0 {
                 continue
             }
+            if content_length > 524288 {
+                let err_resp = mcp_wrap_error("", -32600, "Invalid Request: payload exceeds 524288 byte limit")
+                mcp_send(err_resp.as_str(), false)
+                break
+            }
             let mut read_ok = false
             match Io.read_exact(content_length) {
                 Some(payload) => {
@@ -492,6 +506,10 @@ pub fn run_mcp_server() -> i32 uses [Alloc, Env, Fs, Io, Process] {
             if !read_ok {
                 break
             }
+        } else if i64.from_usize(body.len()) > 524288 {
+            let err_resp = mcp_wrap_error("", -32600, "Invalid Request: payload exceeds 524288 byte limit")
+            mcp_send(err_resp.as_str(), true)
+            continue
         }
 
         let resp = mcp_handle_message(body.as_str())

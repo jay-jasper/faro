@@ -1629,7 +1629,7 @@ fn test_project_git_manifest_and_lockfile() {
 
 @test
 fn test_os_kernel_primitives_frontend_and_codegen() {
-    let src = "@repr(C) @packed\nstruct Regs {\n    tag: u8,\n    len: u32,\n}\n@align(64) @section(\".bss.kernel\")\nstatic mut BITMAP: [u64; 8] = [0; 8]\nstatic CONST_VAL: u64 = 7\nextern \"C\" {\n    fn ext_switch(a: i64, b: i64) -> i64;\n}\nextern \"C\" fn ext_ping()\n@interrupt\nfn irq_tick() uses [Hardware] {\n    let p = Hardware.addr_of(BITMAP)\n    let _ = Hardware.atomic_fetch_add_u64(p, 1)\n}\n@panic_handler\nfn kpanic() uses [Hardware] {\n    while true {\n        Hardware.pause()\n    }\n}\npub fn boot(uart: usize) -> u64 uses [Hardware] {\n    BITMAP[0] = 3\n    let x = BITMAP[0]\n    Hardware.mmio_write_u32(uart, u32.from_u64(x))\n    Hardware.fence()\n    Hardware.asm(\"nop\")\n    let _ = ext_switch(1, 2)\n    ext_ping()\n    return CONST_VAL + Hardware.atomic_load_u64(Hardware.addr_of(CONST_VAL))\n}\n"
+    let src = "@repr(C) @packed\nstruct Regs {\n    tag: u8,\n    len: u32,\n}\n@align(64) @section(\".bss.kernel\")\nstatic mut BITMAP: [u64; 8] = [0; 8]\nstatic CONST_VAL: u64 = 7\nextern \"C\" {\n    fn ext_switch(a: i64, b: i64) -> i64;\n}\nextern \"C\" fn ext_ping()\n@interrupt\nfn irq_tick() uses [Hardware] {\n    let p = Hardware.addr_of(BITMAP)\n    let _ = Hardware.atomic_fetch_add_u64(p, 1)\n}\n@panic_handler\nfn kpanic() uses [Hardware] {\n    while true {\n        Hardware.pause()\n    }\n}\npub fn boot(uart: usize) -> u64 uses [Hardware] {\n    BITMAP[0] = 3\n    let x = BITMAP[0]\n    unsafe {\n        Hardware.mmio_write_u32(uart, u32.from_u64(x))\n        Hardware.asm(\"nop\")\n        let _ = ext_switch(1, 2)\n        ext_ping()\n    }\n    Hardware.fence()\n    return CONST_VAL + Hardware.atomic_load_u64(Hardware.addr_of(CONST_VAL))\n}\n"
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
@@ -1723,4 +1723,115 @@ fn test_rattle_total_decreases_elide_and_audit_diff() {
     assert(weak_report.as_str().contains("DECREASES_REMOVED"))
     assert(weak_report.as_str().contains("CAPABILITY_EXPANDED"))
     assert(weak_report.as_str().contains("PUB_FN_REMOVED"))
+}
+
+@test
+fn test_phase1b_unsafe_constfold_tco_restrict_recursion_and_mcp() {
+    // 1. unsafe { ... } enforcement
+    let mut bad_mmio = program_new()
+    parse_into_program("fn f(a: usize) -> u32 uses [Hardware] {\n    return Hardware.mmio_read_u32(a)\n}\n", inout bad_mmio)
+    assert(bad_mmio.error_msg.len() == 0)
+    assert(check_program_semantics(bad_mmio).as_str().contains("E_UNSAFE_REQUIRED"))
+
+    let mut bad_asm = program_new()
+    parse_into_program("fn f() uses [Hardware] {\n    Hardware.asm(\"nop\")\n}\n", inout bad_asm)
+    assert(bad_asm.error_msg.len() == 0)
+    assert(check_program_semantics(bad_asm).as_str().contains("E_UNSAFE_REQUIRED"))
+
+    let mut bad_ffi = program_new()
+    parse_into_program("extern \"C\" fn c_hook() -> i64\nfn f() -> i64 {\n    return c_hook()\n}\n", inout bad_ffi)
+    assert(bad_ffi.error_msg.len() == 0)
+    assert(check_program_semantics(bad_ffi).as_str().contains("E_UNSAFE_REQUIRED"))
+
+    let ok_unsafe_src = "extern \"C\" fn c_hook() -> i64\npub fn f(a: usize) -> i64 uses [Hardware] {\n    let v = unsafe { Hardware.mmio_read_u32(a) }\n    unsafe {\n        Hardware.asm(\"nop\")\n        let _ = c_hook()\n    }\n    return i64.from_u32(v)\n}\n"
+    let mut ok_unsafe = program_new()
+    parse_into_program(ok_unsafe_src, inout ok_unsafe)
+    assert(ok_unsafe.error_msg.len() == 0)
+    assert(check_program_semantics(ok_unsafe).len() == 0)
+    assert(ast_count_unsafe_blocks(ok_unsafe) == 2)
+
+    // 2. AST constant folding, checked i64 math, TCO, restrict, FARO_PURE, and arith elision
+    let opt_src = "@total\npub fn tail_sum(n: i64, acc: i64) -> i64\ncontract {\n    require n >= 0\n    decreases n\n    ensure result >= 0\n} {\n    if n <= 0 {\n        return acc\n    }\n    return tail_sum(n - 1, acc + n)\n}\npub fn bump(inout x: i64) {\n    x = x + 1\n}\npub fn folded() -> i64 {\n    let ok = !false\n    if ok {\n        return 2 + 3 * 4\n    }\n    return 0\n}\npub fn idx_conv(n: i64) -> usize {\n    return usize.from_i64(n)\n}\n"
+    let mut opt_prog = program_new()
+    parse_into_program(opt_src, inout opt_prog)
+    assert(opt_prog.error_msg.len() == 0)
+    assert(check_program_semantics(opt_prog).len() == 0)
+
+    let opt_c = emit_c11_program(opt_prog, false)
+    assert(opt_c.as_str().contains("((int64_t)14LL)"))
+    assert(opt_c.as_str().contains("bool v_ok_"))
+    assert(opt_c.as_str().contains("= true;"))
+    assert(opt_c.as_str().contains("goto faro_tco_start;"))
+    assert(opt_c.as_str().contains("faro_tco_start:;"))
+    assert(opt_c.as_str().contains("int64_t * restrict v_x"))
+    assert(opt_c.as_str().contains("FARO_PURE "))
+    assert(opt_c.as_str().contains("faro_add_i64("))
+    assert(opt_c.as_str().contains("faro_sub_i64("))
+    assert(opt_c.as_str().contains("faro_usize_from_i64("))
+
+    let elided_c = emit_c11_program_opts(opt_prog, false, false, ["tail_sum".to_string()])
+    assert(elided_c.as_str().contains("/* arith elided: Z3 PROVED */"))
+
+    // 3. Parser recursion depth guard (max_depth = 256)
+    let mut deep_sb = StringBuilder.new()
+    deep_sb.push_str("fn deep() -> i64 {\n    return ")
+    let mut di: i64 = 0
+    while di < 300 {
+        deep_sb.push_str("(")
+        di = di + 1
+    }
+    deep_sb.push_str("1")
+    di = 0
+    while di < 300 {
+        deep_sb.push_str(")")
+        di = di + 1
+    }
+    deep_sb.push_str("\n}\n")
+    let deep_src = deep_sb.finish()
+    let mut deep_prog = program_new()
+    parse_into_program(deep_src.as_str(), inout deep_prog)
+    assert(deep_prog.error_msg.as_str().contains("E_RECURSION_LIMIT"))
+
+    // 4. MCP audit unsafe_blocks + 512 KiB guardrail
+    let audit_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_audit\",\"arguments\":{\"code\":\"pub fn u() { unsafe { } }\"}}}"
+    let audit_resp = mcp_handle_message(audit_req)
+    assert(audit_resp.as_str().contains("unsafe_blocks"))
+    assert(audit_resp.as_str().contains("\\\"unsafe_blocks\\\":1"))
+
+    let mut big_sb = StringBuilder.new()
+    big_sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"pad\":\"")
+    let mut bi: i64 = 0
+    while bi < 530000 {
+        big_sb.push_byte(0x61)
+        bi = bi + 1
+    }
+    big_sb.push_str("\"}")
+    let big_req = big_sb.finish()
+    let big_resp = mcp_handle_message(big_req.as_str())
+    assert(big_resp.as_str().contains("\"error\""))
+    assert(big_resp.as_str().contains("-32600"))
+}
+
+@test
+fn test_phase1b_z3_bitvec_overflow_proof() {
+    if !verify_z3_available() {
+        return
+    }
+    let safe_src = "pub fn add_small(a: i64, b: i64) -> i64\ncontract {\n    require a >= 0 && a <= 1000 && b >= 0 && b <= 1000\n    ensure result >= 0\n} {\n    return a + b\n}\n"
+    let mut safe_prog = program_new()
+    parse_into_program(safe_src, inout safe_prog)
+    assert(safe_prog.error_msg.len() == 0)
+    let mut safe_rep = "".to_string()
+    let safe_code = verify_program_z3_bitvec_report(safe_prog, true, inout safe_rep)
+    assert(safe_code == 0)
+    assert(safe_rep.as_str().contains("verify add_small ... PROVED (Z3, QF_BV)"))
+
+    let bad_src = "@total\npub fn add_unbounded(a: i64, b: i64) -> i64 {\n    return a + b\n}\n"
+    let mut bad_prog = program_new()
+    parse_into_program(bad_src, inout bad_prog)
+    assert(bad_prog.error_msg.len() == 0)
+    let mut bad_rep = "".to_string()
+    let bad_code = verify_program_z3_bitvec_report(bad_prog, true, inout bad_rep)
+    assert(bad_code == 1)
+    assert(bad_rep.as_str().contains("verify add_unbounded ... FAILED (64-bit overflow)"))
 }

@@ -33,11 +33,46 @@ fn vfy_is_param_supported(ty: TypeRef) -> bool {
     return false
 }
 
-fn vfy_smt_sort(ty: TypeRef) -> str {
+fn vfy_smt_sort_mode(ty: TypeRef, bitvec: bool) -> str {
     if ty.kind == TypeKind.TyBool {
         return "Bool"
     }
+    if bitvec {
+        return "(_ BitVec 64)"
+    }
     return "Int"
+}
+
+fn vfy_smt_sort(ty: TypeRef) -> str {
+    return vfy_smt_sort_mode(ty, false)
+}
+
+fn vfy_bv_u64_lit(v: u64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("(_ bv")
+    sb.push_str(v.to_string().as_str())
+    sb.push_str(" 64)")
+    return sb.finish()
+}
+
+fn vfy_bv_i64_lit(v: i64) -> String uses [Alloc] {
+    if v >= 0 {
+        let mut sb = StringBuilder.new()
+        sb.push_str("(_ bv")
+        sb.push_str(v.to_string().as_str())
+        sb.push_str(" 64)")
+        return sb.finish()
+    }
+    let i64_min: i64 = -9223372036854775807 - 1
+    if v == i64_min {
+        return "#x8000000000000000".to_string()
+    }
+    let pos = -v
+    let mut sb = StringBuilder.new()
+    sb.push_str("(bvneg (_ bv")
+    sb.push_str(pos.to_string().as_str())
+    sb.push_str(" 64))")
+    return sb.finish()
 }
 
 fn vfy_is_smt_reserved(name: str) -> bool {
@@ -184,6 +219,7 @@ pub fn vfy_fnv1a_hex(s: str) -> String uses [Alloc] {
 struct VfyCtx {
     prog: Program,
     cur_fn_idx: usize,
+    bitvec: bool,
     env_names: Vec<String>,
     env_vals: Vec<String>,
     param_names: Vec<String>,
@@ -198,6 +234,7 @@ struct VfyCtx {
     pc_stack: Vec<String>,
     obs: Vec<String>,
     ob_is_term: Vec<bool>,
+    ob_is_overflow: Vec<bool>,
     extra_decls: Vec<String>,
     extra_assumes: Vec<String>,
     next_id: i64,
@@ -226,7 +263,7 @@ fn vfy_build_pc_conj(pc_stack: Vec<String>) -> String uses [Alloc] {
     return sb.finish()
 }
 
-fn vfy_push_ob(inout ctx: VfyCtx, bad_cond: str, is_term: bool) uses [Alloc] {
+fn vfy_push_ob_kind(inout ctx: VfyCtx, bad_cond: str, is_term: bool, is_overflow: bool) uses [Alloc] {
     if ctx.pc_stack.len() == 0 {
         ctx.obs.push(bad_cond.to_string())
     } else {
@@ -244,6 +281,11 @@ fn vfy_push_ob(inout ctx: VfyCtx, bad_cond: str, is_term: bool) uses [Alloc] {
         ctx.obs.push(sb.finish())
     }
     ctx.ob_is_term.push(is_term)
+    ctx.ob_is_overflow.push(is_overflow)
+}
+
+fn vfy_push_ob(inout ctx: VfyCtx, bad_cond: str, is_term: bool) uses [Alloc] {
+    vfy_push_ob_kind(inout ctx, bad_cond, is_term, false)
 }
 
 fn vfy_push_assume(inout ctx: VfyCtx, pred: str) uses [Alloc] {
@@ -272,7 +314,7 @@ fn vfy_find_fn_idx(prog: Program, name: str) -> i64 {
     return -1
 }
 
-fn vfy_array_elem_sort(prog: Program, arr_ty: TypeRef) -> String uses [Alloc] {
+fn vfy_array_elem_sort(prog: Program, arr_ty: TypeRef, bitvec: bool) -> String uses [Alloc] {
     if arr_ty.sig_len >= 1 {
         let inner = prog.type_refs[usize.from_i64(arr_ty.sig_start)]
         if inner.kind == TypeKind.TyBool {
@@ -280,6 +322,9 @@ fn vfy_array_elem_sort(prog: Program, arr_ty: TypeRef) -> String uses [Alloc] {
         }
     } else if arr_ty.elem_kind == TypeKind.TyBool {
         return "Bool".to_string()
+    }
+    if bitvec {
+        return "(_ BitVec 64)".to_string()
     }
     return "Int".to_string()
 }
@@ -304,7 +349,7 @@ fn vfy_find_arr_info(ctx: VfyCtx, expr_id: i64, inout out_name: String, inout ou
             let st = ctx.prog.statics[si]
             if ast_str_eq(st.name.as_str(), e.name.as_str()) && st.ty.kind == TypeKind.TyArray && st.ty.array_len > 0 {
                 out_name = st.name
-                out_sort = vfy_array_elem_sort(ctx.prog, st.ty)
+                out_sort = vfy_array_elem_sort(ctx.prog, st.ty, ctx.bitvec)
                 return st.ty.array_len
             }
             si = si + 1
@@ -313,7 +358,11 @@ fn vfy_find_arr_info(ctx: VfyCtx, expr_id: i64, inout out_name: String, inout ou
     }
     if e.kind == ExprKind.ExprArray {
         out_name = "_lit_arr".to_string()
-        out_sort = "Int".to_string()
+        if ctx.bitvec {
+            out_sort = "(_ BitVec 64)".to_string()
+        } else {
+            out_sort = "Int".to_string()
+        }
         if e.int_val > 0 {
             return e.int_val
         }
@@ -332,7 +381,11 @@ fn vfy_ensure_arr_decl(inout ctx: VfyCtx, arr_name: str, elem_sort: str) -> Stri
         let mut dsb = StringBuilder.new()
         dsb.push_str("(declare-fun ")
         dsb.push_str(fn_sym.as_str())
-        dsb.push_str(" (Int) ")
+        if ctx.bitvec {
+            dsb.push_str(" ((_ BitVec 64)) ")
+        } else {
+            dsb.push_str(" (Int) ")
+        }
         dsb.push_str(elem_sort)
         dsb.push_str(")")
         ctx.fn_decls.push(dsb.finish())
@@ -357,11 +410,11 @@ fn vfy_ensure_fn_decl(inout ctx: VfyCtx, cfn: FnDef) -> String uses [Alloc] {
                 dsb.push_str(" ")
             }
             let p = ctx.prog.params[usize.from_i64(cfn.param_start + pi)]
-            dsb.push_str(vfy_smt_sort(p.ty))
+            dsb.push_str(vfy_smt_sort_mode(p.ty, ctx.bitvec))
             pi = pi + 1
         }
         dsb.push_str(") ")
-        dsb.push_str(vfy_smt_sort(cfn.ret_ty))
+        dsb.push_str(vfy_smt_sort_mode(cfn.ret_ty, ctx.bitvec))
         dsb.push_str(")")
         ctx.fn_decls.push(dsb.finish())
     }
@@ -398,6 +451,12 @@ fn vfy_expr_to_smt_inner(
     }
     let e = ctx.prog.exprs[usize.from_i64(expr_id)]
     if e.kind == ExprKind.ExprInt {
+        if ctx.bitvec {
+            if e.int_val >= 0 {
+                return SmtRes(ok: true, smt: vfy_bv_i64_lit(e.int_val))
+            }
+            return SmtRes(ok: true, smt: vfy_bv_u64_lit(e.u64_val))
+        }
         if e.int_val >= 0 {
             return SmtRes(ok: true, smt: e.int_val.to_string())
         }
@@ -425,6 +484,13 @@ fn vfy_expr_to_smt_inner(
             return sub
         }
         if ast_str_eq(e.op.as_str(), "-") {
+            if ctx.bitvec {
+                if collect_obs {
+                    let min_eq = vfy_wrap_binary("=", sub.smt.as_str(), "#x8000000000000000")
+                    vfy_push_ob_kind(inout ctx, min_eq.as_str(), false, true)
+                }
+                return SmtRes(ok: true, smt: vfy_wrap_unary("bvneg", sub.smt.as_str()))
+            }
             return SmtRes(ok: true, smt: vfy_wrap_unary("-", sub.smt.as_str()))
         }
         if ast_str_eq(e.op.as_str(), "!") {
@@ -452,6 +518,51 @@ fn vfy_expr_to_smt_inner(
         }
         if !r.ok {
             return r
+        }
+        if ctx.bitvec {
+            if ast_str_eq(op, "+") {
+                if collect_obs {
+                    vfy_push_ob_kind(inout ctx, vfy_wrap_binary("bvsaddo", l.smt.as_str(), r.smt.as_str()).as_str(), false, true)
+                }
+                return SmtRes(ok: true, smt: vfy_wrap_binary("bvadd", l.smt.as_str(), r.smt.as_str()))
+            }
+            if ast_str_eq(op, "-") {
+                if collect_obs {
+                    vfy_push_ob_kind(inout ctx, vfy_wrap_binary("bvssubo", l.smt.as_str(), r.smt.as_str()).as_str(), false, true)
+                }
+                return SmtRes(ok: true, smt: vfy_wrap_binary("bvsub", l.smt.as_str(), r.smt.as_str()))
+            }
+            if ast_str_eq(op, "*") {
+                if collect_obs {
+                    vfy_push_ob_kind(inout ctx, vfy_wrap_binary("bvsmulo", l.smt.as_str(), r.smt.as_str()).as_str(), false, true)
+                }
+                return SmtRes(ok: true, smt: vfy_wrap_binary("bvmul", l.smt.as_str(), r.smt.as_str()))
+            }
+            if ast_str_eq(op, "/") || ast_str_eq(op, "%") {
+                if collect_obs {
+                    let zero_eq = vfy_wrap_binary("=", r.smt.as_str(), "(_ bv0 64)")
+                    vfy_push_ob_kind(inout ctx, zero_eq.as_str(), false, false)
+                    let min_l = vfy_wrap_binary("=", l.smt.as_str(), "#x8000000000000000")
+                    let neg1_r = vfy_wrap_binary("=", r.smt.as_str(), "#xffffffffffffffff")
+                    vfy_push_ob_kind(inout ctx, vfy_wrap_binary("and", min_l.as_str(), neg1_r.as_str()).as_str(), false, true)
+                }
+                if ast_str_eq(op, "/") {
+                    return SmtRes(ok: true, smt: vfy_wrap_binary("bvsdiv", l.smt.as_str(), r.smt.as_str()))
+                }
+                return SmtRes(ok: true, smt: vfy_wrap_binary("bvsrem", l.smt.as_str(), r.smt.as_str()))
+            }
+            if ast_str_eq(op, "<") {
+                return SmtRes(ok: true, smt: vfy_wrap_binary("bvslt", l.smt.as_str(), r.smt.as_str()))
+            }
+            if ast_str_eq(op, "<=") {
+                return SmtRes(ok: true, smt: vfy_wrap_binary("bvsle", l.smt.as_str(), r.smt.as_str()))
+            }
+            if ast_str_eq(op, ">") {
+                return SmtRes(ok: true, smt: vfy_wrap_binary("bvsgt", l.smt.as_str(), r.smt.as_str()))
+            }
+            if ast_str_eq(op, ">=") {
+                return SmtRes(ok: true, smt: vfy_wrap_binary("bvsge", l.smt.as_str(), r.smt.as_str()))
+            }
         }
         if ast_str_eq(op, "*") {
             if !vfy_is_const_int(ctx.prog, e.left) && !vfy_is_const_int(ctx.prog, e.right) {
@@ -502,10 +613,17 @@ fn vfy_expr_to_smt_inner(
             return SmtRes(ok: false, smt: "".to_string())
         }
         if collect_obs {
-            let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
-            let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), arr_len.to_string().as_str())
-            let oob = vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str())
-            vfy_push_ob(inout ctx, oob.as_str(), false)
+            if ctx.bitvec {
+                let lt0 = vfy_wrap_binary("bvslt", idx_res.smt.as_str(), "(_ bv0 64)")
+                let ge_len = vfy_wrap_binary("bvsge", idx_res.smt.as_str(), vfy_bv_i64_lit(arr_len).as_str())
+                let oob = vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str())
+                vfy_push_ob(inout ctx, oob.as_str(), false)
+            } else {
+                let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
+                let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), arr_len.to_string().as_str())
+                let oob = vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str())
+                vfy_push_ob(inout ctx, oob.as_str(), false)
+            }
         }
         let fn_sym = vfy_ensure_arr_decl(inout ctx, arr_name.as_str(), elem_sort.as_str())
         return SmtRes(ok: true, smt: vfy_wrap_unary(fn_sym.as_str(), idx_res.smt.as_str()))
@@ -573,6 +691,11 @@ fn vfy_expr_to_smt_inner(
                     let dec_next = vfy_expr_with_env(inout ctx, cur_f.dec_expr, rec_names, arg_smts, false, "result")
                     if !dec_cur.ok || !dec_next.ok {
                         ctx.rec_dec_failed = true
+                    } else if ctx.bitvec {
+                        let neg_ob = vfy_wrap_binary("bvslt", dec_cur.smt.as_str(), "(_ bv0 64)")
+                        vfy_push_ob(inout ctx, neg_ob.as_str(), true)
+                        let nondec_ob = vfy_wrap_binary("bvsge", dec_next.smt.as_str(), dec_cur.smt.as_str())
+                        vfy_push_ob(inout ctx, nondec_ob.as_str(), true)
                     } else {
                         let neg_ob = vfy_wrap_binary("<", dec_cur.smt.as_str(), "0")
                         vfy_push_ob(inout ctx, neg_ob.as_str(), true)
@@ -721,6 +844,8 @@ fn vfy_walk_stmt_obs_only(inout ctx: VfyCtx, start: i64, len: i64) uses [Alloc] 
                     vfy_walk_stmt_obs_only(inout ctx, s.else_start, s.else_len)
                 }
             }
+        } else if s.kind == StmtKind.StmtUnsafe {
+            vfy_walk_stmt_obs_only(inout ctx, s.then_start, s.then_len)
         } else if s.kind == StmtKind.StmtLet || s.kind == StmtKind.StmtAssign || s.kind == StmtKind.StmtReturn || s.kind == StmtKind.StmtExpr {
             if s.expr >= 0 {
                 let _ = vfy_expr_to_smt_inner(inout ctx, s.expr, false, "result", true)
@@ -733,9 +858,15 @@ fn vfy_walk_stmt_obs_only(inout ctx: VfyCtx, start: i64, len: i64) uses [Alloc] 
                 let mut esort = "Int".to_string()
                 let alen = vfy_find_arr_info(ctx, s.target_expr, inout aname, inout esort)
                 if alen > 0 {
-                    let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
-                    let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), alen.to_string().as_str())
-                    vfy_push_ob(inout ctx, vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str()).as_str(), false)
+                    if ctx.bitvec {
+                        let lt0 = vfy_wrap_binary("bvslt", idx_res.smt.as_str(), "(_ bv0 64)")
+                        let ge_len = vfy_wrap_binary("bvsge", idx_res.smt.as_str(), vfy_bv_i64_lit(alen).as_str())
+                        vfy_push_ob(inout ctx, vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str()).as_str(), false)
+                    } else {
+                        let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
+                        let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), alen.to_string().as_str())
+                        vfy_push_ob(inout ctx, vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str()).as_str(), false)
+                    }
                 }
             }
         }
@@ -815,9 +946,15 @@ fn vfy_stmts_to_smt(
                 }
             }
             if alen > 0 {
-                let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
-                let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), alen.to_string().as_str())
-                vfy_push_ob(inout ctx, vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str()).as_str(), false)
+                if ctx.bitvec {
+                    let lt0 = vfy_wrap_binary("bvslt", idx_res.smt.as_str(), "(_ bv0 64)")
+                    let ge_len = vfy_wrap_binary("bvsge", idx_res.smt.as_str(), vfy_bv_i64_lit(alen).as_str())
+                    vfy_push_ob(inout ctx, vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str()).as_str(), false)
+                } else {
+                    let lt0 = vfy_wrap_binary("<", idx_res.smt.as_str(), "0")
+                    let ge_len = vfy_wrap_binary(">=", idx_res.smt.as_str(), alen.to_string().as_str())
+                    vfy_push_ob(inout ctx, vfy_wrap_binary("or", lt0.as_str(), ge_len.as_str()).as_str(), false)
+                }
             } else {
                 ctx.unsupported = true
             }
@@ -840,7 +977,7 @@ fn vfy_stmts_to_smt(
             }
             ctx.arr_names.push(s.name)
             ctx.arr_lens.push(s.ty.array_len)
-            ctx.arr_elem_sorts.push(vfy_array_elem_sort(ctx.prog, s.ty))
+            ctx.arr_elem_sorts.push(vfy_array_elem_sort(ctx.prog, s.ty, ctx.bitvec))
             let rest = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
             let _ = ctx.arr_names.pop()
             let _ = ctx.arr_lens.pop()
@@ -861,7 +998,11 @@ fn vfy_stmts_to_smt(
                 }
                 ctx.arr_names.push(s.name)
                 ctx.arr_lens.push(alen)
-                ctx.arr_elem_sorts.push("Int".to_string())
+                if ctx.bitvec {
+                    ctx.arr_elem_sorts.push("(_ BitVec 64)".to_string())
+                } else {
+                    ctx.arr_elem_sorts.push("Int".to_string())
+                }
                 let rest = vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
                 let _ = ctx.arr_names.pop()
                 let _ = ctx.arr_lens.pop()
@@ -884,6 +1025,9 @@ fn vfy_stmts_to_smt(
         let lname = lname_sb.finish()
 
         let mut lsort = "Int"
+        if ctx.bitvec {
+            lsort = "(_ BitVec 64)"
+        }
         if s.has_ty && s.ty.kind == TypeKind.TyBool {
             lsort = "Bool"
         }
@@ -1005,6 +1149,17 @@ fn vfy_stmts_to_smt(
         sb.push_str(else_res.smt.as_str())
         sb.push_str(")")
         return SmtRes(ok: true, smt: sb.finish())
+    }
+
+    if s.kind == StmtKind.StmtUnsafe {
+        let ures = vfy_stmts_to_smt(inout ctx, s.then_start, s.then_len, 0, -1)
+        if ures.ok {
+            return ures
+        }
+        if idx + 1 < len {
+            return vfy_stmts_to_smt(inout ctx, start, len, idx + 1, tail_expr)
+        }
+        return ures
     }
 
     return SmtRes(ok: false, smt: "".to_string())
@@ -1349,6 +1504,88 @@ fn vfy_c11_parse_primary(inout cp: C11Parser) -> String uses [Alloc] {
         if ast_str_eq(t.text.as_str(), "true") || ast_str_eq(t.text.as_str(), "false") {
             cp.pos = cp.pos + 1
             return t.text
+        }
+        if (ast_str_eq(t.text.as_str(), "faro_add_i64") ||
+            ast_str_eq(t.text.as_str(), "faro_sub_i64") ||
+            ast_str_eq(t.text.as_str(), "faro_mul_i64") ||
+            ast_str_eq(t.text.as_str(), "faro_div_i64") ||
+            ast_str_eq(t.text.as_str(), "faro_rem_i64")) && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "(") {
+            cp.pos = cp.pos + 2
+            let lhs = vfy_c11_parse_expr(inout cp)
+            if !cp.ok || !vfy_c11_eat(inout cp, ",") {
+                cp.ok = false
+                return "".to_string()
+            }
+            let rhs = vfy_c11_parse_expr(inout cp)
+            if !cp.ok {
+                return "".to_string()
+            }
+            let mut d: i64 = 1
+            while cp.pos < cp.toks.len() && d > 0 {
+                let ct = vfy_c11_cur(cp)
+                if ct.kind == 0 {
+                    cp.ok = false
+                    return "".to_string()
+                }
+                if ast_str_eq(ct.text.as_str(), "(") {
+                    d = d + 1
+                } else if ast_str_eq(ct.text.as_str(), ")") {
+                    d = d - 1
+                }
+                cp.pos = cp.pos + 1
+            }
+            if d != 0 {
+                cp.ok = false
+                return "".to_string()
+            }
+            if ast_str_eq(t.text.as_str(), "faro_add_i64") {
+                return vfy_wrap_binary("+", lhs.as_str(), rhs.as_str())
+            }
+            if ast_str_eq(t.text.as_str(), "faro_sub_i64") {
+                return vfy_wrap_binary("-", lhs.as_str(), rhs.as_str())
+            }
+            if ast_str_eq(t.text.as_str(), "faro_mul_i64") {
+                return vfy_wrap_binary("*", lhs.as_str(), rhs.as_str())
+            }
+            if ast_str_eq(t.text.as_str(), "faro_div_i64") {
+                return vfy_wrap_binary("div", lhs.as_str(), rhs.as_str())
+            }
+            return vfy_wrap_binary("mod", lhs.as_str(), rhs.as_str())
+        }
+        if ast_str_eq(t.text.as_str(), "faro_neg_i64") && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "(") {
+            cp.pos = cp.pos + 2
+            let sub = vfy_c11_parse_expr(inout cp)
+            if !cp.ok {
+                return "".to_string()
+            }
+            let mut d: i64 = 1
+            while cp.pos < cp.toks.len() && d > 0 {
+                let ct = vfy_c11_cur(cp)
+                if ct.kind == 0 {
+                    cp.ok = false
+                    return "".to_string()
+                }
+                if ast_str_eq(ct.text.as_str(), "(") {
+                    d = d + 1
+                } else if ast_str_eq(ct.text.as_str(), ")") {
+                    d = d - 1
+                }
+                cp.pos = cp.pos + 1
+            }
+            if d != 0 {
+                cp.ok = false
+                return "".to_string()
+            }
+            return vfy_wrap_unary("-", sub.as_str())
+        }
+        if ast_str_eq(t.text.as_str(), "faro_usize_from_i64") && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "(") {
+            cp.pos = cp.pos + 2
+            let sub = vfy_c11_parse_expr(inout cp)
+            if !cp.ok || !vfy_c11_eat(inout cp, ")") {
+                cp.ok = false
+                return "".to_string()
+            }
+            return sub
         }
         if t.text.as_str().starts_with("faro_fn_") && ast_str_eq(vfy_c11_peek(cp, 1).text.as_str(), "(") {
             let fname = t.text.as_str().slice(8, t.text.len())
@@ -1760,7 +1997,7 @@ fn vfy_exec_z3(smt_src: str, smt_path: str, inout out_stdout: String, inout out_
         return false
     }
     let mut exec_ok = false
-    match Process.exec("z3", ["-smt2".to_string(), smt_path.to_string()]) {
+    match Process.exec("z3", ["-T:5000".to_string(), "-t:5000".to_string(), "-smt2".to_string(), smt_path.to_string()]) {
         Ok(out) => {
             exec_ok = true
             out_code = out.code
@@ -1771,7 +2008,7 @@ fn vfy_exec_z3(smt_src: str, smt_path: str, inout out_stdout: String, inout out_
         },
     }
     if !exec_ok {
-        match Process.exec("/opt/homebrew/bin/z3", ["-smt2".to_string(), smt_path.to_string()]) {
+        match Process.exec("/opt/homebrew/bin/z3", ["-T:5000".to_string(), "-t:5000".to_string(), "-smt2".to_string(), smt_path.to_string()]) {
             Ok(out) => {
                 exec_ok = true
                 out_code = out.code
@@ -1787,6 +2024,26 @@ fn vfy_exec_z3(smt_src: str, smt_path: str, inout out_stdout: String, inout out_
         Err(_) => {},
     }
     return exec_ok
+}
+
+pub fn verify_z3_available() -> bool uses [Alloc, Process] {
+    match Process.exec("z3", ["-version".to_string()]) {
+        Ok(out) => {
+            if out.code == 0 {
+                return true
+            }
+        },
+        Err(_) => {},
+    }
+    match Process.exec("/opt/homebrew/bin/z3", ["-version".to_string()]) {
+        Ok(out) => {
+            if out.code == 0 {
+                return true
+            }
+        },
+        Err(_) => {},
+    }
+    return false
 }
 
 fn vfy_split_lines(s: str) -> Vec<String> uses [Alloc] {
@@ -1919,7 +2176,19 @@ fn vfy_build_cache_key(prog: Program, fdef: FnDef, called_fns: Vec<String>, smt_
     return vfy_fnv1a_hex(key_src.as_str())
 }
 
-fn vfy_proved_status(is_total: bool, cached: bool) -> str {
+fn vfy_proved_status_mode(is_total: bool, cached: bool, bitvec: bool) -> str {
+    if bitvec {
+        if is_total && cached {
+            return " ... PROVED (Z3, QF_BV, @total, cached)\n"
+        }
+        if is_total {
+            return " ... PROVED (Z3, QF_BV, @total)\n"
+        }
+        if cached {
+            return " ... PROVED (Z3, QF_BV, cached)\n"
+        }
+        return " ... PROVED (Z3, QF_BV)\n"
+    }
     if is_total && cached {
         return " ... PROVED (Z3, @total, cached)\n"
     }
@@ -1930,6 +2199,10 @@ fn vfy_proved_status(is_total: bool, cached: bool) -> str {
         return " ... PROVED (Z3, cached)\n"
     }
     return " ... PROVED (Z3)\n"
+}
+
+fn vfy_proved_status(is_total: bool, cached: bool) -> str {
+    return vfy_proved_status_mode(is_total, cached, false)
 }
 
 fn vfy_cache_path(fn_name: str, hash_hex: str) -> String uses [Alloc] {
@@ -1957,6 +2230,7 @@ fn verify_run_z3_opts(
     prog: Program,
     use_cache: bool,
     translation_check: bool,
+    bitvec_mode: bool,
     inout out_report: String,
     inout out_proved: Vec<String>,
 ) -> i32 uses [Alloc, Env, Fs, Process] {
@@ -1977,7 +2251,7 @@ fn verify_run_z3_opts(
     let mut fi: usize = 0
     while fi < prog.fns.len() {
         let fdef = prog.fns[fi]
-        if fdef.ens_len <= 0 && !fdef.is_total {
+        if fdef.ens_len <= 0 && !fdef.is_total && !(bitvec_mode && fdef.req_len > 0) {
             fi = fi + 1
             continue
         }
@@ -1987,6 +2261,7 @@ fn verify_run_z3_opts(
         let mut ctx = VfyCtx(
             prog: prog,
             cur_fn_idx: fi,
+            bitvec: bitvec_mode,
             env_names: Vec.new(),
             env_vals: Vec.new(),
             param_names: Vec.new(),
@@ -2001,6 +2276,7 @@ fn verify_run_z3_opts(
             pc_stack: Vec.new(),
             obs: Vec.new(),
             ob_is_term: Vec.new(),
+            ob_is_overflow: Vec.new(),
             extra_decls: Vec.new(),
             extra_assumes: Vec.new(),
             next_id: 0,
@@ -2022,7 +2298,7 @@ fn verify_run_z3_opts(
                 if p.ty.kind == TypeKind.TyArray {
                     ctx.arr_names.push(p.name)
                     ctx.arr_lens.push(p.ty.array_len)
-                    ctx.arr_elem_sorts.push(vfy_array_elem_sort(prog, p.ty))
+                    ctx.arr_elem_sorts.push(vfy_array_elem_sort(prog, p.ty, bitvec_mode))
                 } else {
                     let smt_id = vfy_smt_ident(p.name.as_str())
                     ctx.env_names.push(p.name)
@@ -2030,7 +2306,11 @@ fn verify_run_z3_opts(
                     ctx.param_names.push(p.name)
                     ctx.param_vals.push(smt_id.as_str().to_string())
                     if vfy_is_unsigned_type(p.ty) {
-                        unsigned_guards.push(vfy_wrap_binary(">=", smt_id.as_str(), "0"))
+                        if bitvec_mode {
+                            unsigned_guards.push(vfy_wrap_binary("bvsge", smt_id.as_str(), "(_ bv0 64)"))
+                        } else {
+                            unsigned_guards.push(vfy_wrap_binary(">=", smt_id.as_str(), "0"))
+                        }
                     }
                 }
                 pi = pi + 1
@@ -2095,7 +2375,15 @@ fn verify_run_z3_opts(
         }
 
         let mut smt_sb = StringBuilder.new()
-        smt_sb.push_str("(set-logic ALL)\n")
+        if bitvec_mode {
+            if ctx.fn_decls.len() > 0 {
+                smt_sb.push_str("(set-logic QF_UFBV)\n")
+            } else {
+                smt_sb.push_str("(set-logic QF_BV)\n")
+            }
+        } else {
+            smt_sb.push_str("(set-logic ALL)\n")
+        }
         let mut pi: i64 = 0
         while pi < fdef.param_len {
             let p = prog.params[usize.from_i64(fdef.param_start + pi)]
@@ -2103,14 +2391,14 @@ fn verify_run_z3_opts(
                 smt_sb.push_str("(declare-const ")
                 smt_sb.push_str(vfy_smt_ident(p.name.as_str()).as_str())
                 smt_sb.push_str(" ")
-                smt_sb.push_str(vfy_smt_sort(p.ty))
+                smt_sb.push_str(vfy_smt_sort_mode(p.ty, bitvec_mode))
                 smt_sb.push_str(")\n")
             }
             pi = pi + 1
         }
         if vfy_is_smt_type(fdef.ret_ty) {
             smt_sb.push_str("(declare-const result ")
-            smt_sb.push_str(vfy_smt_sort(fdef.ret_ty))
+            smt_sb.push_str(vfy_smt_sort_mode(fdef.ret_ty, bitvec_mode))
             smt_sb.push_str(")\n")
         }
         let mut di: usize = 0
@@ -2185,13 +2473,13 @@ fn verify_run_z3_opts(
 
         let mut fn_proved = false
         if use_cache && Fs.exists(cpath.as_str()) {
-            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status(fdef.is_total, true))
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status_mode(fdef.is_total, true, bitvec_mode))
             out_proved.push(fdef.name)
             proved = proved + 1
             fn_proved = true
-        } else if check_count == 0 && fdef.is_total {
+        } else if check_count == 0 && (fdef.is_total || bitvec_mode) {
             vfy_write_cache(cpath.as_str())
-            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status(true, false))
+            vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status_mode(fdef.is_total, false, bitvec_mode))
             out_proved.push(fdef.name)
             proved = proved + 1
             fn_proved = true
@@ -2203,6 +2491,7 @@ fn verify_run_z3_opts(
             let mut all_unsat = exec_ok && exit_code == 0 && lines.len() == check_count
             let mut saw_sat = false
             let mut saw_term_sat = false
+            let mut saw_overflow_sat = false
             let mut li: usize = 0
             while li < lines.len() {
                 let l = lines[li].as_str()
@@ -2212,6 +2501,9 @@ fn verify_run_z3_opts(
                     if li < ctx.ob_is_term.len() && ctx.ob_is_term[li] {
                         saw_term_sat = true
                     }
+                    if li < ctx.ob_is_overflow.len() && ctx.ob_is_overflow[li] {
+                        saw_overflow_sat = true
+                    }
                 } else if !ast_str_eq(l, "unsat") {
                     all_unsat = false
                 }
@@ -2220,12 +2512,15 @@ fn verify_run_z3_opts(
 
             if all_unsat {
                 vfy_write_cache(cpath.as_str())
-                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status(fdef.is_total, false))
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), vfy_proved_status_mode(fdef.is_total, false, bitvec_mode))
                 out_proved.push(fdef.name)
                 proved = proved + 1
                 fn_proved = true
             } else if saw_term_sat {
                 vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (@total loop/recursion unproved)\n")
+                failed = failed + 1
+            } else if saw_overflow_sat {
+                vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (64-bit overflow)\n")
                 failed = failed + 1
             } else if saw_sat {
                 vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (counterexample)\n")
@@ -2239,7 +2534,7 @@ fn verify_run_z3_opts(
             }
         }
 
-        if translation_check && fn_proved && body_res.ok && vfy_is_smt_type(fdef.ret_ty) {
+        if translation_check && !bitvec_mode && fn_proved && body_res.ok && vfy_is_smt_type(fdef.ret_ty) {
             let c11_res = vfy_c11_fn_to_smt(c11_src.as_str(), fdef, prog)
             if !c11_res.ok {
                 vfy_append_line(inout rep_sb, "translation-check ", fdef.name.as_str(), " ... MISMATCH\n")
@@ -2332,22 +2627,31 @@ fn verify_run_z3_opts(
 
 pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 uses [Alloc, Env, Fs, Process] {
     let mut proved_fns: Vec<String> = Vec.new()
-    return verify_run_z3_opts(prog, true, false, inout out_report, inout proved_fns)
+    return verify_run_z3_opts(prog, true, false, false, inout out_report, inout proved_fns)
+}
+
+pub fn verify_program_z3_bitvec_report(prog: Program, bitvec_mode: bool, inout out_report: String) -> i32 uses [Alloc, Env, Fs, Process] {
+    let mut proved_fns: Vec<String> = Vec.new()
+    return verify_run_z3_opts(prog, false, false, bitvec_mode, inout out_report, inout proved_fns)
 }
 
 pub fn verify_collect_proved_fns(prog: Program) -> Vec<String> uses [Alloc, Env, Fs, Process] {
     let mut report = "".to_string()
     let mut proved_fns: Vec<String> = Vec.new()
-    let _ = verify_run_z3_opts(prog, true, false, inout report, inout proved_fns)
+    let _ = verify_run_z3_opts(prog, true, false, false, inout report, inout proved_fns)
     return proved_fns
 }
 
-pub fn verify_program_z3_opts(prog: Program, use_cache: bool, translation_check: bool) -> i32 uses [Alloc, Env, Fs, Io, Process] {
+pub fn verify_program_z3_bitvec_opts(prog: Program, use_cache: bool, translation_check: bool, bitvec_mode: bool) -> i32 uses [Alloc, Env, Fs, Io, Process] {
     let mut report = "".to_string()
     let mut proved_fns: Vec<String> = Vec.new()
-    let code = verify_run_z3_opts(prog, use_cache, translation_check, inout report, inout proved_fns)
+    let code = verify_run_z3_opts(prog, use_cache, translation_check, bitvec_mode, inout report, inout proved_fns)
     Io.print(report.as_str())
     return code
+}
+
+pub fn verify_program_z3_opts(prog: Program, use_cache: bool, translation_check: bool) -> i32 uses [Alloc, Env, Fs, Io, Process] {
+    return verify_program_z3_bitvec_opts(prog, use_cache, translation_check, false)
 }
 
 pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process] {

@@ -149,12 +149,28 @@ test-rattle-verify: build/faroc
 		grep -q "verify table_get ... PROVED (Z3, @total, cached)" build/verify_rattle_2.out; \
 		./build/faroc emit-c --verify-elide -o build/verified_elided.c examples/verified_ai/verified_math.faro; \
 		grep -q "bounds elided: Z3 PROVED" build/verified_elided.c; \
+		grep -q "arith elided: Z3 PROVED" build/verified_elided.c; \
 		./build/faroc emit-c --freestanding --verify-elide -o build/verified_elided_fs.c examples/verified_ai/verified_math.faro; \
 		grep -q "bounds elided: Z3 PROVED" build/verified_elided_fs.c; \
+		grep -q "arith elided: Z3 PROVED" build/verified_elided_fs.c; \
 		./build/faroc verify --no-cache --translation-check examples/verified_ai/verified_math.faro | tee build/verify_tcheck.out; \
 		grep -q "translation-check sum_down ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check safe_div ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check table_get ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
+		printf 'pub fn add_small(a: i64, b: i64) -> i64\ncontract {\n    require a >= 0 && a <= 1000 && b >= 0 && b <= 1000\n    ensure result >= 0\n} {\n    return a + b\n}\n' > build/bv_safe.faro; \
+		./build/faroc verify --no-cache --bitvec build/bv_safe.faro | tee build/verify_bv_safe.out; \
+		grep -q "verify add_small ... PROVED (Z3, QF_BV)" build/verify_bv_safe.out; \
+		printf '@total\npub fn add_unbounded(a: i64, b: i64) -> i64 {\n    return a + b\n}\n' > build/bv_bad.faro; \
+		if ./build/faroc verify --no-cache --bitvec build/bv_bad.faro >build/verify_bv_bad.out 2>&1; then \
+			echo "ERROR: expected add_unbounded --bitvec verify to fail" >&2; \
+			exit 1; \
+		fi; \
+		grep -q "64-bit overflow" build/verify_bv_bad.out; \
+		printf '@total\npub fn tail_acc(n: i64, acc: i64) -> i64\ncontract {\n    require n >= 0\n    decreases n\n    ensure result >= 0\n} {\n    if n <= 0 {\n        return acc\n    }\n    return tail_acc(n - 1, acc + n)\n}\npub fn main() uses [Alloc, Io] {\n    Io.print(tail_acc(10, 0).to_string().as_str())\n    Io.print("\\n")\n}\n' > build/tco_smoke.faro; \
+		./build/faroc build --release --hardened --check-leaks --rt runtime -o build/tco_smoke_bin build/tco_smoke.faro; \
+		grep -q "goto faro_tco_start;" build/tco_smoke_bin.c; \
+		grep -q "arith elided: Z3 PROVED" build/tco_smoke_bin.c; \
+		test "$$(./build/tco_smoke_bin)" = "55"; \
 		./build/faroc build --verify-elide --check-leaks --rt runtime -o build/verified_math_bin examples/verified_ai/verified_math.faro; \
 		test "$$(./build/verified_math_bin)" = "15 42 30"; \
 		printf '@total\npub fn bad_div(a: i64, b: i64) -> i64 {\n    return a / b\n}\n' > build/bad_div.faro; \

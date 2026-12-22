@@ -147,7 +147,7 @@ fn arm64_count_lets_stmt(prog: Program, stmt_id: i64) -> i64 {
     if s.kind == StmtKind.StmtIf {
         return arm64_count_lets_range(prog, s.then_start, s.then_len) + arm64_count_lets_range(prog, s.else_start, s.else_len)
     }
-    if s.kind == StmtKind.StmtWhile {
+    if s.kind == StmtKind.StmtWhile || s.kind == StmtKind.StmtUnsafe {
         return arm64_count_lets_range(prog, s.then_start, s.then_len)
     }
     return 0
@@ -663,6 +663,11 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
             let cword = code.len()
             code.push(arm64_encode_b(i64.from_usize(target) - i64.from_usize(cword)))
         }
+        return
+    }
+
+    if s.kind == StmtKind.StmtUnsafe {
+        arm64_emit_stmt_range(prog, inout ctx, s.then_start, s.then_len, inout code)
         return
     }
 

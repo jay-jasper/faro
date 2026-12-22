@@ -653,6 +653,11 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         return
     }
 
+    if s.kind == StmtKind.StmtUnsafe {
+        wasm_emit_stmt_range(prog, inout ctx, s.then_start, s.then_len, inout out)
+        return
+    }
+
     if s.kind == StmtKind.StmtExpr {
         if s.expr >= 0 {
             let rk = wasm_emit_expr(prog, inout ctx, s.expr, TypeKind.TyUnit, inout out)

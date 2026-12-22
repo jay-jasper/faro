@@ -46,8 +46,25 @@ static inline size_t faro_fs_cstr_len(const char *s) {
 extern _Noreturn void faro_user_panic_handler(FaroPanicInfo info);
 #endif
 
+/* Optimization hints */
+#ifndef FARO_PURE
+#if defined(__GNUC__) || defined(__clang__)
+#define FARO_PURE __attribute__((pure))
+#else
+#define FARO_PURE
+#endif
+#endif
+
+#ifndef FARO_COLD_NORETURN
+#if defined(__GNUC__) || defined(__clang__)
+#define FARO_COLD_NORETURN _Noreturn __attribute__((cold))
+#else
+#define FARO_COLD_NORETURN _Noreturn
+#endif
+#endif
+
 /* Deterministic runtime trap */
-_Noreturn static inline void faro_trap(
+FARO_COLD_NORETURN static inline void faro_trap(
     const char *kind,
     const char *msg,
     const char *file,
@@ -95,6 +112,27 @@ static inline size_t faro_usize_from_i64(int64_t val) {
         faro_trap("overflow", "i64 to usize conversion out of range", __FILE__, (uint32_t)__LINE__);
     }
     return (size_t)val;
+}
+
+static inline uint64_t faro_u64_from_i64(int64_t val) {
+    if (val < 0) {
+        faro_trap("overflow", "negative i64 to u64 conversion", __FILE__, (uint32_t)__LINE__);
+    }
+    return (uint64_t)val;
+}
+
+static inline uint32_t faro_u32_from_i64(int64_t val) {
+    if (val < 0 || val > (int64_t)UINT32_MAX) {
+        faro_trap("overflow", "i64 to u32 conversion out of range", __FILE__, (uint32_t)__LINE__);
+    }
+    return (uint32_t)val;
+}
+
+static inline uint8_t faro_u8_from_i64(int64_t val) {
+    if (val < 0 || val > (int64_t)UINT8_MAX) {
+        faro_trap("overflow", "i64 to u8 conversion out of range", __FILE__, (uint32_t)__LINE__);
+    }
+    return (uint8_t)val;
 }
 
 /* Checked signed arithmetic (no C signed-overflow UB) */

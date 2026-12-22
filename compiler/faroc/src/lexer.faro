@@ -32,6 +32,7 @@ pub enum TokKind {
     KwMod,
     KwStatic,
     KwExtern,
+    KwUnsafe,
     Ident,
     IntLit,
     FloatLit,
@@ -239,6 +240,9 @@ fn lex_keyword_kind(s: str) -> TokKind {
     }
     if ast_str_eq(s, "extern") {
         return TokKind.KwExtern
+    }
+    if ast_str_eq(s, "unsafe") {
+        return TokKind.KwUnsafe
     }
     return TokKind.Ident
 }
