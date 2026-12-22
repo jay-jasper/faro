@@ -1317,6 +1317,9 @@ pub fn lsp_completion_json(prog: Program, text: str, line: i64, character: i64) 
             lsp_push_comp_list(inout sb, inout seen, inout count, [
                 "read_to_string".to_string(),
                 "write".to_string(),
+                "append".to_string(),
+                "rename".to_string(),
+                "file_size".to_string(),
                 "exists".to_string(),
                 "is_dir".to_string(),
                 "read_dir".to_string(),
@@ -1329,6 +1332,7 @@ pub fn lsp_completion_json(prog: Program, text: str, line: i64, character: i64) 
                 "args".to_string(),
                 "var".to_string(),
                 "temp_dir".to_string(),
+                "current_dir".to_string(),
             ], 3)
         } else if ast_str_eq(px, "Io") {
             lsp_push_comp_list(inout sb, inout seen, inout count, [
@@ -1341,6 +1345,8 @@ pub fn lsp_completion_json(prog: Program, text: str, line: i64, character: i64) 
         } else if ast_str_eq(px, "Process") {
             lsp_push_comp_list(inout sb, inout seen, inout count, [
                 "exec".to_string(),
+                "install_sigint_handler".to_string(),
+                "should_exit".to_string(),
             ], 3)
         } else if ast_str_eq(px, "Clock") {
             lsp_push_comp_list(inout sb, inout seen, inout count, [
@@ -1359,6 +1365,7 @@ pub fn lsp_completion_json(prog: Program, text: str, line: i64, character: i64) 
                 "tcp_local_port".to_string(),
                 "tcp_accept".to_string(),
                 "tcp_connect".to_string(),
+                "tcp_set_timeout_ms".to_string(),
                 "tcp_read".to_string(),
                 "tcp_write".to_string(),
                 "tcp_close".to_string(),
@@ -1369,7 +1376,7 @@ pub fn lsp_completion_json(prog: Program, text: str, line: i64, character: i64) 
                 "spawn_parallel".to_string(),
                 "scope_end".to_string(),
             ], 3)
-        } else if ast_str_eq(px, "Vec") || ast_str_eq(px, "Map") || ast_str_eq(px, "StringBuilder") || ast_str_eq(px, "AtomicI64") || ast_str_eq(px, "MutexI64") || ast_str_eq(px, "ChanI64") {
+        } else if ast_str_eq(px, "Vec") || ast_str_eq(px, "Map") || ast_str_eq(px, "StringBuilder") || ast_str_eq(px, "AtomicI64") || ast_str_eq(px, "MutexI64") || ast_str_eq(px, "ChanI64") || ast_str_eq(px, "ChanStr") {
             lsp_push_comp_item(inout sb, inout seen, inout count, "new", 3)
         } else {
             lsp_push_comp_list(inout sb, inout seen, inout count, [
@@ -1609,7 +1616,7 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
             let mut sb = StringBuilder.new()
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             sb.push_str(rid.as_str())
-            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.7.0\"}}}")
+            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.7.5\"}}}")
             let resp = sb.finish()
             lsp_send(resp.as_str())
         } else if ast_str_eq(method.as_str(), "initialized") {

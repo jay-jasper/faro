@@ -189,38 +189,46 @@ fn kv_apply_wal_line(inout data: Map<String, String>, inout keys: Vec<String>, l
     return false
 }
 
-fn kv_append_record(path: str, rec: str) -> Result<(), IoErr> uses [Alloc, Fs] {
-    if !fs_exists(path) {
-        return fs_write_text(path, rec)
-    }
-    let prev = fs_read_text(path)?
-    let mut sb = StringBuilder.new()
-    sb.push_str(prev.as_str())
-    if prev.len() > 0 && prev.as_str().byte_at(prev.len() - 1) != 0x0A {
-        sb.push_byte(0x0A)
-    }
-    sb.push_str(rec)
-    let next = sb.finish()
-    return fs_write_text(path, next.as_str())
-}
-
 pub fn kv_open(path: str) -> KvStore uses [Alloc, Fs] {
     let mut data: Map<String, String> = Map.new()
     let mut keys: Vec<String> = Vec.new()
     let mut recovered_corrupt: i64 = 0
 
-    if fs_exists(path) {
-        match fs_read_lines(path) {
-            Ok(lines) => {
+    if Fs.exists(path) {
+        match Fs.read_to_string(path) {
+            Ok(text) => {
+                let s = text.as_str()
+                let n = s.len()
+                let mut start: usize = 0
                 let mut i: usize = 0
-                while i < lines.len() {
-                    let line = lines.at(i).as_str()
-                    if line.len() > 0 {
-                        if !kv_apply_wal_line(inout data, inout keys, line) {
+                while i < n {
+                    if s.byte_at(i) == 0x0A {
+                        let mut end = i
+                        if end > start && s.byte_at(end - 1) == 0x0D {
+                            end = end - 1
+                        }
+                        if end > start {
+                            if !kv_apply_wal_line(inout data, inout keys, s.slice(start, end)) {
+                                recovered_corrupt = recovered_corrupt + 1
+                            }
+                        }
+                        start = i + 1
+                    }
+                    i = i + 1
+                }
+                if start < n {
+                    let mut end = n
+                    if end > start && s.byte_at(end - 1) == 0x0D {
+                        end = end - 1
+                    }
+                    if end > start {
+                        if !kv_apply_wal_line(inout data, inout keys, s.slice(start, end)) {
                             recovered_corrupt = recovered_corrupt + 1
                         }
                     }
-                    i = i + 1
+                }
+                if n > 0 && s.byte_at(n - 1) != 0x0A {
+                    let _ = Fs.append(path, "\n")
                 }
             },
             Err(_) => {},
@@ -237,7 +245,7 @@ pub fn kv_open(path: str) -> KvStore uses [Alloc, Fs] {
 
 pub fn kv_put(inout db: KvStore, key: str, val: str) -> Result<(), IoErr> uses [Alloc, Fs] {
     let rec = kv_format_record("P", key, val)
-    kv_append_record(db.path.as_str(), rec.as_str())?
+    Fs.append(db.path.as_str(), rec.as_str())?
 
     match db.data.get(key.to_string()) {
         None => kv_keys_add(inout db.keys, key),
@@ -253,7 +261,7 @@ pub fn kv_get(db: KvStore, key: str) -> Option<String> uses [Alloc] {
 
 pub fn kv_delete(inout db: KvStore, key: str) -> Result<(), IoErr> uses [Alloc, Fs] {
     let rec = kv_format_record("D", key, "")
-    kv_append_record(db.path.as_str(), rec.as_str())?
+    Fs.append(db.path.as_str(), rec.as_str())?
 
     let _ = db.data.remove(key.to_string())
     kv_keys_remove(inout db.keys, key)
@@ -279,7 +287,12 @@ pub fn kv_compact(inout db: KvStore) -> Result<(), IoErr> uses [Alloc, Fs] {
         i = i + 1
     }
     let compacted = sb.finish()
-    fs_write_text(db.path.as_str(), compacted.as_str())?
+    let mut tmp_sb = StringBuilder.new()
+    tmp_sb.push_str(db.path.as_str())
+    tmp_sb.push_str(".tmp")
+    let tmp_path = tmp_sb.finish()
+    Fs.write(tmp_path.as_str(), compacted.as_str())?
+    Fs.rename(tmp_path.as_str(), db.path.as_str())?
     db.recovered_corrupt = 0
     return Ok(())
 }

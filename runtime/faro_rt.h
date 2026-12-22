@@ -26,6 +26,7 @@ typedef void (*FaroDropFn)(void *payload);
 #define FARO_TAG_ATOMIC_I64 7u
 #define FARO_TAG_MUTEX_I64 8u
 #define FARO_TAG_CHAN_I64 9u
+#define FARO_TAG_CHAN_STR 10u
 
 typedef struct FaroRcHeader {
     _Alignas(16) _Alignas(max_align_t) union {
@@ -328,10 +329,14 @@ void faro_rt_set_args(int argc, char **argv);
 FaroVec faro_env_args(void);
 bool faro_env_var(FaroStr key, FaroStr *out);
 FaroStr faro_env_temp_dir(void);
+bool faro_env_current_dir(FaroStr *out, int32_t *err_code);
 
 /* Fs capability (err_code matches IoErr: 0=NotFound, 1=PermissionDenied, 2=AlreadyExists, 3=InvalidInput, 4=Other) */
 bool faro_fs_read_to_string(FaroStr path, FaroStr *out, int32_t *err_code);
 bool faro_fs_write(FaroStr path, FaroStr content, int32_t *err_code);
+bool faro_fs_append(FaroStr path, FaroStr content, int32_t *err_code);
+bool faro_fs_rename(FaroStr src, FaroStr dst, int32_t *err_code);
+bool faro_fs_file_size(FaroStr path, int64_t *out_size, int32_t *err_code);
 bool faro_fs_exists(FaroStr path);
 bool faro_fs_is_dir(FaroStr path);
 bool faro_fs_read_dir(FaroStr path, FaroVec *out_names, int32_t *err_code);
@@ -353,6 +358,7 @@ bool faro_net_tcp_listen(FaroStr host, int32_t port, int32_t *out_fd, int32_t *e
 int32_t faro_net_tcp_local_port(int32_t fd);
 bool faro_net_tcp_accept(int32_t listener_fd, int32_t *out_fd, int32_t *err_code);
 bool faro_net_tcp_connect(FaroStr host, int32_t port, int32_t *out_fd, int32_t *err_code);
+bool faro_net_tcp_set_timeout_ms(int32_t fd, int64_t timeout_ms, int32_t *err_code);
 bool faro_net_tcp_read(int32_t fd, size_t max_bytes, FaroStr *out_data, int32_t *err_code);
 bool faro_net_tcp_write(int32_t fd, FaroStr data, int64_t *out_written, int32_t *err_code);
 void faro_net_tcp_close(int32_t fd);
@@ -407,6 +413,21 @@ bool faro_chan_i64_recv(FaroChanI64 c, int64_t *out);
 void faro_chan_i64_close(FaroChanI64 c);
 size_t faro_chan_i64_len(FaroChanI64 c);
 
+typedef struct FaroChanStrInner FaroChanStrInner;
+
+typedef struct FaroChanStr {
+    FaroChanStrInner *inner;
+} FaroChanStr;
+
+FaroChanStr faro_chan_str_new(void);
+FaroChanStr faro_chan_str_dup(FaroChanStr c);
+void faro_chan_str_drop(FaroChanStr c);
+bool faro_chan_str_send(FaroChanStr c, FaroStr val);
+bool faro_chan_str_try_recv(FaroChanStr c, FaroStr *out);
+bool faro_chan_str_recv(FaroChanStr c, FaroStr *out);
+void faro_chan_str_close(FaroChanStr c);
+size_t faro_chan_str_len(FaroChanStr c);
+
 /* Process capability */
 bool faro_process_exec(
     FaroStr prog,
@@ -415,5 +436,7 @@ bool faro_process_exec(
     FaroStr *out_stdout,
     FaroStr *out_stderr,
     int32_t *err_code);
+void faro_process_install_sigint_handler(void);
+bool faro_process_should_exit(void);
 
 #endif /* FARO_RT_H */

@@ -17,6 +17,7 @@ pub enum TypeKind {
     TyAtomicI64,
     TyMutexI64,
     TyChanI64,
+    TyChanStr,
     TySlice,
     TyOption,
     TyNamed,
@@ -439,6 +440,7 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
         TypeKind.TyAtomicI64 => return "AtomicI64".to_string(),
         TypeKind.TyMutexI64 => return "MutexI64".to_string(),
         TypeKind.TyChanI64 => return "ChanI64".to_string(),
+        TypeKind.TyChanStr => return "ChanStr".to_string(),
         TypeKind.TyTaskScope => return "TaskScope".to_string(),
         TypeKind.TyVec => {
             let mut sb = StringBuilder.new()

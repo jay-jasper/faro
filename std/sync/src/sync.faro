@@ -76,3 +76,38 @@ pub fn chan_drain_all(c: ChanI64) -> Vec<i64> uses [Alloc] {
     }
     return out
 }
+
+pub fn chan_str_new() -> ChanStr uses [Alloc] {
+    return ChanStr.new()
+}
+
+pub fn chan_str_send(c: ChanStr, val: String) -> bool {
+    return c.send(val)
+}
+
+pub fn chan_str_try_recv(c: ChanStr) -> Option<String> {
+    return c.try_recv()
+}
+
+pub fn chan_str_recv(c: ChanStr) -> Option<String> {
+    return c.recv()
+}
+
+pub fn chan_str_close(c: ChanStr) {
+    c.close()
+}
+
+pub fn chan_str_len(c: ChanStr) -> usize {
+    return c.len()
+}
+
+pub fn chan_str_drain_all(c: ChanStr) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    while true {
+        match c.try_recv() {
+            Some(v) => out.push(v),
+            None => return out,
+        }
+    }
+    return out
+}

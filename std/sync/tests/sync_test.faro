@@ -123,3 +123,67 @@ fn test_chan_i64_fifo_growth_and_close() {
     vec.push(ch2)
     assert(vec.len() == 2)
 }
+
+struct ChanStrProdCtx {
+    ch: ChanStr,
+    count: i64,
+}
+
+fn chan_str_producer_worker(ctx: ChanStrProdCtx) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < ctx.count {
+        let mut sb = StringBuilder.new()
+        sb.push_str("msg-")
+        sb.push_str(i.to_string().as_str())
+        let msg = sb.finish()
+        let _ = ctx.ch.send(msg)
+        i = i + 1
+    }
+    ctx.ch.close()
+}
+
+@test
+fn test_chan_str_ops_and_parallel_producer_consumer() {
+    let ch = chan_str_new()
+    assert(chan_str_len(ch) == 0)
+    assert(chan_str_try_recv(ch).is_none())
+    assert(chan_str_send(ch, "alpha".to_string()))
+    assert(chan_str_send(ch, "beta".to_string()))
+    assert(chan_str_send(ch, "gamma".to_string()))
+    assert(chan_str_len(ch) == 3)
+    chan_str_close(ch)
+    assert(!chan_str_send(ch, "rejected".to_string()))
+    let drained = chan_str_drain_all(ch)
+    assert(drained.len() == 3)
+    assert(drained[0].as_str().eq("alpha"))
+    assert(drained[1].as_str().eq("beta"))
+    assert(drained[2].as_str().eq("gamma"))
+    assert(chan_str_recv(ch).is_none())
+
+    let mut vec: Vec<ChanStr> = Vec.new()
+    vec.push(ch)
+    assert(vec.len() == 1)
+
+    let ch_mt = ChanStr.new()
+    let sc = Task.scope_begin()
+    let ctx = ChanStrProdCtx(ch: ch_mt, count: 24)
+    Task.spawn_parallel(sc, chan_str_producer_worker, ctx)
+
+    let mut received: i64 = 0
+    while true {
+        match ch_mt.recv() {
+            Some(s) => {
+                let mut exp_sb = StringBuilder.new()
+                exp_sb.push_str("msg-")
+                exp_sb.push_str(received.to_string().as_str())
+                let exp = exp_sb.finish()
+                assert(s.as_str().eq(exp.as_str()))
+                received = received + 1
+            },
+            None => break,
+        }
+    }
+    Task.scope_end(sc)
+    assert(received == 24)
+    assert(ch_mt.len() == 0)
+}

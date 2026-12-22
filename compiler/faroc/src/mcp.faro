@@ -328,7 +328,7 @@ fn mcp_tool_std_list(id_str: str) -> String uses [Alloc] {
     mcp_push_std_pkg(inout sb, "std/log", "uses [], uses [Alloc], uses [Alloc, Io]", "Log levels, structured text/JSON log formatting and emission", false)
     mcp_push_std_pkg(inout sb, "std/fs", "uses [Fs], uses [Alloc, Fs]", "Filesystem read/write, line I/O, directory creation/walk, file copy", false)
     mcp_push_std_pkg(inout sb, "std/net", "uses [Net], uses [Alloc, Net], uses [Alloc]", "POSIX TCP listener/client and HTTP/1.1 request/response codecs", false)
-    mcp_push_std_pkg(inout sb, "std/sync", "uses [Alloc], uses []", "AtomicI64, MutexI64, and ChanI64 concurrency primitives", false)
+    mcp_push_std_pkg(inout sb, "std/sync", "uses [Alloc], uses []", "AtomicI64, MutexI64, ChanI64, and ChanStr concurrency primitives", false)
     mcp_push_std_pkg(inout sb, "std/http", "uses [Alloc], uses [Alloc, Net]", "URL encoding/decoding, query parser, path router, HTTP client", false)
     mcp_push_std_pkg(inout sb, "std/csv", "uses [Alloc]", "RFC 4180 CSV line and table parser/formatter", false)
     mcp_push_std_pkg(inout sb, "std/regex", "uses [Alloc]", "NFA regular expression matching and find_all", false)
@@ -350,7 +350,7 @@ pub fn mcp_handle_message(body: str) -> String uses [Alloc, Env, Fs, Process] {
     let id_str = lsp_extract_id(body)
 
     if ast_str_eq(method.as_str(), "initialize") {
-        return mcp_wrap_result(id_str.as_str(), "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"faroc-mcp\",\"version\":\"0.7.0\"}}")
+        return mcp_wrap_result(id_str.as_str(), "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"faroc-mcp\",\"version\":\"0.7.5\"}}")
     }
     if ast_str_eq(method.as_str(), "notifications/initialized") || ast_str_eq(method.as_str(), "initialized") {
         return "".to_string()

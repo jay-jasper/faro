@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 PREFIX ?= /usr/local
-DIST_VERSION ?= 0.7.0
+DIST_VERSION ?= 0.7.5
 
 COMPILER_SRCS := \
 	compiler/faroc/src/ast.faro \

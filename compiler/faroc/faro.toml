@@ -1,5 +1,5 @@
 [package]
 name = "faroc"
-version = "0.7.0"
+version = "0.7.5"
 kind = "bin"
 contracts = "none"

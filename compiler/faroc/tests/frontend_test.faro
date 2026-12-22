@@ -1375,3 +1375,124 @@ fn test_map_i64_keys_and_vec_of_option() {
     }
     assert(non_empty == 2)
 }
+
+@test
+fn test_m2_os_primitives_dns_timeout_append_rename_signals() {
+    match Env.current_dir() {
+        Ok(cwd) => {
+            assert(cwd.len() > 0)
+            assert(Fs.is_dir(cwd.as_str()))
+        },
+        Err(_) => assert(false),
+    }
+
+    let tmp_base = Env.temp_dir()
+    let rid = Rand.u64()
+    let mut p1_sb = StringBuilder.new()
+    p1_sb.push_str(tmp_base.as_str())
+    p1_sb.push_str("/faro_m2_")
+    p1_sb.push_str(rid.to_string().as_str())
+    p1_sb.push_str("_a.txt")
+    let p1 = p1_sb.finish()
+
+    let mut p2_sb = StringBuilder.new()
+    p2_sb.push_str(tmp_base.as_str())
+    p2_sb.push_str("/faro_m2_")
+    p2_sb.push_str(rid.to_string().as_str())
+    p2_sb.push_str("_b.txt")
+    let p2 = p2_sb.finish()
+
+    match Fs.append(p1.as_str(), "hello ") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match Fs.append(p1.as_str(), "faro\n") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match Fs.file_size(p1.as_str()) {
+        Ok(sz) => assert(sz == 11),
+        Err(_) => assert(false),
+    }
+    match Fs.read_to_string(p1.as_str()) {
+        Ok(txt) => assert(ast_str_eq(txt.as_str(), "hello faro\n")),
+        Err(_) => assert(false),
+    }
+    match Fs.rename(p1.as_str(), p2.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(!Fs.exists(p1.as_str()))
+    assert(Fs.exists(p2.as_str()))
+    match Fs.file_size(p2.as_str()) {
+        Ok(sz2) => assert(sz2 == 11),
+        Err(_) => assert(false),
+    }
+    match Fs.remove_file(p2.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let mut listen_fd: i32 = -1
+    match Net.tcp_listen("127.0.0.1", 0) {
+        Ok(fd) => { listen_fd = fd },
+        Err(_) => assert(false),
+    }
+    let port = Net.tcp_local_port(listen_fd)
+    assert(port > 0)
+
+    let mut client_fd: i32 = -1
+    match Net.tcp_connect("localhost", port) {
+        Ok(fd) => { client_fd = fd },
+        Err(_) => assert(false),
+    }
+    match Net.tcp_set_timeout_ms(client_fd, 500) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let mut server_fd: i32 = -1
+    match Net.tcp_accept(listen_fd) {
+        Ok(fd) => { server_fd = fd },
+        Err(_) => assert(false),
+    }
+    match Net.tcp_set_timeout_ms(server_fd, 500) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    match Net.tcp_write(client_fd, "dns-ok") {
+        Ok(n) => assert(n == 6),
+        Err(_) => assert(false),
+    }
+    match Net.tcp_read(server_fd, 64) {
+        Ok(msg) => assert(ast_str_eq(msg.as_str(), "dns-ok")),
+        Err(_) => assert(false),
+    }
+    Net.tcp_close(client_fd)
+    Net.tcp_close(server_fd)
+    Net.tcp_close(listen_fd)
+
+    Process.install_sigint_handler()
+    assert(!Process.should_exit())
+
+    let cs = ChanStr.new()
+    assert(cs.len() == 0)
+    assert(cs.try_recv().is_none())
+    assert(cs.send("msg-1".to_string()))
+    assert(cs.send("msg-2".to_string()))
+    assert(cs.len() == 2)
+    match cs.recv() {
+        Some(v) => assert(ast_str_eq(v.as_str(), "msg-1")),
+        None => assert(false),
+    }
+    cs.close()
+    assert(!cs.send("after-close".to_string()))
+    match cs.try_recv() {
+        Some(v) => assert(ast_str_eq(v.as_str(), "msg-2")),
+        None => assert(false),
+    }
+    assert(cs.recv().is_none())
+
+    let cs_unread = ChanStr.new()
+    assert(cs_unread.send("unread-heap-str".to_string()))
+}

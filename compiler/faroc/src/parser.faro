@@ -228,6 +228,9 @@ fn p_type_kind_from_name(name: str) -> TypeKind {
     if ast_str_eq(name, "ChanI64") {
         return TypeKind.TyChanI64
     }
+    if ast_str_eq(name, "ChanStr") {
+        return TypeKind.TyChanStr
+    }
     if ast_str_eq(name, "TaskScope") {
         return TypeKind.TyTaskScope
     }
