@@ -148,6 +148,472 @@ pub struct CheckDiag {
     pub col: i64,
 }
 
+struct ChkVar {
+    name: String,
+    is_mut: bool,
+    depth: i64,
+}
+
+struct ChkCtx {
+    fn_name: String,
+    fn_decl_line: i64,
+    fn_decl_col: i64,
+    uses_caps: String,
+    skip_cap_check: bool,
+    vars: Vec<ChkVar>,
+    scope_depth: i64,
+    err_msg: String,
+    err_line: i64,
+    err_col: i64,
+}
+
+fn chk_has_err(ctx: ChkCtx) -> bool {
+    return ctx.err_msg.len() > 0
+}
+
+fn chk_set_err(inout ctx: ChkCtx, msg: String, line: i64, col: i64) {
+    if ctx.err_msg.len() == 0 {
+        ctx.err_msg = msg
+        ctx.err_line = line
+        ctx.err_col = col
+    }
+}
+
+fn chk_find_var(ctx: ChkCtx, name: str) -> i64 {
+    let mut i = i64.from_usize(ctx.vars.len()) - 1
+    while i >= 0 {
+        if ast_str_eq(ctx.vars[usize.from_i64(i)].name.as_str(), name) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn chk_push_var(inout ctx: ChkCtx, name: str, is_mut: bool) uses [Alloc] {
+    if name.len() == 0 || ast_str_eq(name, "_") {
+        return
+    }
+    ctx.vars.push(ChkVar(
+        name: name.to_string(),
+        is_mut: is_mut,
+        depth: ctx.scope_depth,
+    ))
+}
+
+fn chk_pop_vars_to(inout vars: Vec<ChkVar>, target_len: usize) uses [Alloc] {
+    let mut kept: Vec<ChkVar> = Vec.new()
+    let mut i: usize = 0
+    while i < target_len && i < vars.len() {
+        kept.push(vars[i])
+        i = i + 1
+    }
+    vars = kept
+}
+
+fn chk_is_cap_namespace(name: str) -> bool {
+    return ast_str_eq(name, "Fs") ||
+        ast_str_eq(name, "Net") ||
+        ast_str_eq(name, "Clock") ||
+        ast_str_eq(name, "Rand") ||
+        ast_str_eq(name, "Process") ||
+        ast_str_eq(name, "Env") ||
+        ast_str_eq(name, "Io")
+}
+
+fn chk_has_cap(uses_caps: str, cap: str) -> bool {
+    let n = uses_caps.len()
+    let mut i: usize = 0
+    while i < n {
+        while i < n && (uses_caps.byte_at(i) == 0x20 || uses_caps.byte_at(i) == 0x09 || uses_caps.byte_at(i) == 0x2C) {
+            i = i + 1
+        }
+        let start = i
+        while i < n && uses_caps.byte_at(i) != 0x2C {
+            i = i + 1
+        }
+        let mut end = i
+        while end > start && (uses_caps.byte_at(end - 1) == 0x20 || uses_caps.byte_at(end - 1) == 0x09 || uses_caps.byte_at(end - 1) == 0x0D || uses_caps.byte_at(end - 1) == 0x0A) {
+            end = end - 1
+        }
+        if end > start && ast_str_eq(uses_caps.slice(start, end), cap) {
+            return true
+        }
+    }
+    return false
+}
+
+fn chk_check_match_arms(prog: Program, inout ctx: ChkCtx, arm_start: i64, arm_len: i64, match_line: i64) uses [Alloc] {
+    if chk_has_err(ctx) || arm_len <= 0 {
+        return
+    }
+    let mut has_wildcard = false
+    let mut has_some = false
+    let mut has_none = false
+    let mut has_ok = false
+    let mut has_err = false
+    let mut enum_name = "".to_string()
+    let mut seen_variants: Vec<String> = Vec.new()
+
+    let mut ai: i64 = 0
+    while ai < arm_len {
+        let arm = prog.match_arms[usize.from_i64(arm_start + ai)]
+        if arm.pat_kind == 0 {
+            has_wildcard = true
+        } else if arm.pat_kind == 6 {
+            has_some = true
+        } else if arm.pat_kind == 7 {
+            has_none = true
+        } else if arm.pat_kind == 2 {
+            has_ok = true
+        } else if arm.pat_kind == 3 {
+            has_err = true
+        } else if arm.pat_kind == 1 {
+            if enum_name.len() == 0 {
+                enum_name = arm.pat_enum
+            }
+            seen_variants.push(arm.pat_variant)
+        }
+        ai = ai + 1
+    }
+
+    if has_wildcard {
+        return
+    }
+
+    if has_some || has_none {
+        if !has_some {
+            chk_set_err(inout ctx, "E_NON_EXHAUSTIVE_MATCH: non-exhaustive match on Option (missing Some)".to_string(), match_line, 0)
+            return
+        }
+        if !has_none {
+            chk_set_err(inout ctx, "E_NON_EXHAUSTIVE_MATCH: non-exhaustive match on Option (missing None)".to_string(), match_line, 0)
+            return
+        }
+        return
+    }
+
+    if has_ok || has_err {
+        if !has_ok {
+            chk_set_err(inout ctx, "E_NON_EXHAUSTIVE_MATCH: non-exhaustive match on Result (missing Ok)".to_string(), match_line, 0)
+            return
+        }
+        if !has_err {
+            chk_set_err(inout ctx, "E_NON_EXHAUSTIVE_MATCH: non-exhaustive match on Result (missing Err)".to_string(), match_line, 0)
+            return
+        }
+        return
+    }
+
+    if enum_name.len() > 0 {
+        let mut ei: usize = 0
+        while ei < prog.enums.len() {
+            let edef = prog.enums[ei]
+            if ast_str_eq(edef.name.as_str(), enum_name.as_str()) {
+                let mut vi: i64 = 0
+                while vi < edef.var_len {
+                    let vdef = prog.enum_variants[usize.from_i64(edef.var_start + vi)]
+                    if !chk_has_str(seen_variants, vdef.name.as_str()) {
+                        let mut sb = StringBuilder.new()
+                        sb.push_str("E_NON_EXHAUSTIVE_MATCH: non-exhaustive match on enum ")
+                        sb.push_str(enum_name.as_str())
+                        sb.push_str(" (missing variant '")
+                        sb.push_str(vdef.name.as_str())
+                        sb.push_str("')")
+                        chk_set_err(inout ctx, sb.finish(), match_line, 0)
+                        return
+                    }
+                    vi = vi + 1
+                }
+                return
+            }
+            ei = ei + 1
+        }
+    }
+}
+
+fn chk_bind_match_arm(prog: Program, inout ctx: ChkCtx, arm: MatchArm) uses [Alloc] {
+    if arm.pat_kind == 2 || arm.pat_kind == 3 || arm.pat_kind == 6 {
+        chk_push_var(inout ctx, arm.pat_bind.as_str(), false)
+    } else if arm.pat_kind == 1 {
+        let mut bi: i64 = 0
+        while bi < arm.bind_len {
+            let bname = prog.match_binds[usize.from_i64(arm.bind_start + bi)]
+            chk_push_var(inout ctx, bname.as_str(), false)
+            bi = bi + 1
+        }
+    }
+}
+
+fn chk_check_expr(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i64) uses [Alloc] {
+    if expr_id < 0 || chk_has_err(ctx) {
+        return
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprIdent {
+        if e.name.as_str().starts_with("__closure_") {
+            let mut fi: usize = 0
+            while fi < prog.fns.len() {
+                let cfn = prog.fns[fi]
+                if cfn.is_closure && ast_str_eq(cfn.name.as_str(), e.name.as_str()) {
+                    let saved_len = ctx.vars.len()
+                    ctx.scope_depth = ctx.scope_depth + 1
+                    let mut pi: i64 = 0
+                    while pi < cfn.param_len {
+                        let p = prog.params[usize.from_i64(cfn.param_start + pi)]
+                        chk_push_var(inout ctx, p.name.as_str(), p.is_inout)
+                        pi = pi + 1
+                    }
+                    chk_check_stmt_range(prog, inout ctx, cfn.body_stmt_start, cfn.body_stmt_len)
+                    chk_pop_vars_to(inout ctx.vars, saved_len)
+                    ctx.scope_depth = ctx.scope_depth - 1
+                    break
+                }
+                fi = fi + 1
+            }
+        }
+        return
+    }
+    if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprCast || e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprInoutArg || e.kind == ExprKind.ExprTry {
+        chk_check_expr(prog, inout ctx, e.left, cur_line)
+        return
+    }
+    if e.kind == ExprKind.ExprBinary || e.kind == ExprKind.ExprIndex {
+        chk_check_expr(prog, inout ctx, e.left, cur_line)
+        chk_check_expr(prog, inout ctx, e.right, cur_line)
+        return
+    }
+    if e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprArray {
+        if e.kind == ExprKind.ExprCall {
+            chk_check_expr(prog, inout ctx, e.left, cur_line)
+        }
+        let mut i: i64 = 0
+        while i < e.arg_len && !chk_has_err(ctx) {
+            chk_check_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start + i)], cur_line)
+            i = i + 1
+        }
+        return
+    }
+    if e.kind == ExprKind.ExprMethod {
+        if e.left >= 0 && !ctx.skip_cap_check {
+            let recv = prog.exprs[usize.from_i64(e.left)]
+            if recv.kind == ExprKind.ExprIdent && chk_find_var(ctx, recv.name.as_str()) < 0 && chk_is_cap_namespace(recv.name.as_str()) {
+                if !chk_has_cap(ctx.uses_caps.as_str(), recv.name.as_str()) {
+                    let mut sb = StringBuilder.new()
+                    sb.push_str("E_MISSING_CAP: function '")
+                    sb.push_str(ctx.fn_name.as_str())
+                    sb.push_str("' calls '")
+                    sb.push_str(recv.name.as_str())
+                    sb.push_str(".*' without 'uses [")
+                    sb.push_str(recv.name.as_str())
+                    sb.push_str("]'")
+                    chk_set_err(inout ctx, sb.finish(), ctx.fn_decl_line, ctx.fn_decl_col)
+                    return
+                }
+            }
+        }
+        chk_check_expr(prog, inout ctx, e.left, cur_line)
+        let mut i: i64 = 0
+        while i < e.arg_len && !chk_has_err(ctx) {
+            chk_check_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start + i)], cur_line)
+            i = i + 1
+        }
+        return
+    }
+    if e.kind == ExprKind.ExprStructLit {
+        let mut i: i64 = 0
+        while i < e.field_init_len && !chk_has_err(ctx) {
+            let fi = prog.field_inits[usize.from_i64(e.field_init_start + i)]
+            chk_check_expr(prog, inout ctx, fi.expr, cur_line)
+            i = i + 1
+        }
+        return
+    }
+    if e.kind == ExprKind.ExprIf {
+        chk_check_expr(prog, inout ctx, e.left, cur_line)
+        chk_check_expr(prog, inout ctx, e.right, cur_line)
+        chk_check_expr(prog, inout ctx, e.arg_start, cur_line)
+        return
+    }
+    if e.kind == ExprKind.ExprBlock {
+        let saved_len = ctx.vars.len()
+        ctx.scope_depth = ctx.scope_depth + 1
+        chk_check_stmt_range(prog, inout ctx, e.arg_start, e.arg_len)
+        chk_check_expr(prog, inout ctx, e.left, cur_line)
+        chk_pop_vars_to(inout ctx.vars, saved_len)
+        ctx.scope_depth = ctx.scope_depth - 1
+        return
+    }
+    if e.kind == ExprKind.ExprMatch {
+        chk_check_expr(prog, inout ctx, e.left, cur_line)
+        chk_check_match_arms(prog, inout ctx, e.arg_start, e.arg_len, cur_line)
+        let mut ai: i64 = 0
+        while ai < e.arg_len && !chk_has_err(ctx) {
+            let arm = prog.match_arms[usize.from_i64(e.arg_start + ai)]
+            let saved_len = ctx.vars.len()
+            ctx.scope_depth = ctx.scope_depth + 1
+            chk_bind_match_arm(prog, inout ctx, arm)
+            chk_check_expr(prog, inout ctx, arm.tail_expr, cur_line)
+            chk_pop_vars_to(inout ctx.vars, saved_len)
+            ctx.scope_depth = ctx.scope_depth - 1
+            ai = ai + 1
+        }
+        return
+    }
+}
+
+fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
+    if sid < 0 || chk_has_err(ctx) {
+        return
+    }
+    let s = prog.stmts[usize.from_i64(sid)]
+    if s.kind == StmtKind.StmtLet {
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        chk_push_var(inout ctx, s.name.as_str(), s.is_mut)
+        return
+    }
+    if s.kind == StmtKind.StmtAssign {
+        let vidx = chk_find_var(ctx, s.name.as_str())
+        if vidx < 0 {
+            let mut sb = StringBuilder.new()
+            sb.push_str("E_UNDEFINED_IDENT: undefined variable '")
+            sb.push_str(s.name.as_str())
+            sb.push_str("'")
+            chk_set_err(inout ctx, sb.finish(), s.line, 0)
+            return
+        }
+        if !ctx.vars[usize.from_i64(vidx)].is_mut {
+            let mut sb = StringBuilder.new()
+            sb.push_str("E_IMMUTABLE_ASSIGN: cannot assign to immutable binding '")
+            sb.push_str(s.name.as_str())
+            sb.push_str("'")
+            chk_set_err(inout ctx, sb.finish(), s.line, 0)
+            return
+        }
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        return
+    }
+    if s.kind == StmtKind.StmtFieldAssign {
+        chk_check_expr(prog, inout ctx, s.idx_expr, s.line)
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        return
+    }
+    if s.kind == StmtKind.StmtIndexAssign {
+        chk_check_expr(prog, inout ctx, s.target_expr, s.line)
+        chk_check_expr(prog, inout ctx, s.idx_expr, s.line)
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        return
+    }
+    if s.kind == StmtKind.StmtIf {
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        let saved_then = ctx.vars.len()
+        ctx.scope_depth = ctx.scope_depth + 1
+        chk_check_stmt_range(prog, inout ctx, s.then_start, s.then_len)
+        chk_pop_vars_to(inout ctx.vars, saved_then)
+        ctx.scope_depth = ctx.scope_depth - 1
+
+        let saved_else = ctx.vars.len()
+        ctx.scope_depth = ctx.scope_depth + 1
+        chk_check_stmt_range(prog, inout ctx, s.else_start, s.else_len)
+        chk_pop_vars_to(inout ctx.vars, saved_else)
+        ctx.scope_depth = ctx.scope_depth - 1
+        return
+    }
+    if s.kind == StmtKind.StmtWhile {
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        let saved_len = ctx.vars.len()
+        ctx.scope_depth = ctx.scope_depth + 1
+        chk_check_stmt_range(prog, inout ctx, s.then_start, s.then_len)
+        chk_pop_vars_to(inout ctx.vars, saved_len)
+        ctx.scope_depth = ctx.scope_depth - 1
+        return
+    }
+    if s.kind == StmtKind.StmtForRange {
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        chk_check_expr(prog, inout ctx, s.idx_expr, s.line)
+        let saved_len = ctx.vars.len()
+        ctx.scope_depth = ctx.scope_depth + 1
+        chk_push_var(inout ctx, s.name.as_str(), false)
+        chk_check_stmt_range(prog, inout ctx, s.then_start, s.then_len)
+        chk_pop_vars_to(inout ctx.vars, saved_len)
+        ctx.scope_depth = ctx.scope_depth - 1
+        return
+    }
+    if s.kind == StmtKind.StmtForEach {
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        let saved_len = ctx.vars.len()
+        ctx.scope_depth = ctx.scope_depth + 1
+        chk_push_var(inout ctx, s.name.as_str(), false)
+        chk_check_stmt_range(prog, inout ctx, s.then_start, s.then_len)
+        chk_pop_vars_to(inout ctx.vars, saved_len)
+        ctx.scope_depth = ctx.scope_depth - 1
+        return
+    }
+    if s.kind == StmtKind.StmtDefer {
+        let saved_len = ctx.vars.len()
+        ctx.scope_depth = ctx.scope_depth + 1
+        chk_check_stmt_range(prog, inout ctx, s.then_start, s.then_len)
+        chk_pop_vars_to(inout ctx.vars, saved_len)
+        ctx.scope_depth = ctx.scope_depth - 1
+        return
+    }
+    if s.kind == StmtKind.StmtMatch {
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        chk_check_match_arms(prog, inout ctx, s.arm_start, s.arm_len, s.line)
+        let mut ai: i64 = 0
+        while ai < s.arm_len && !chk_has_err(ctx) {
+            let arm = prog.match_arms[usize.from_i64(s.arm_start + ai)]
+            let saved_len = ctx.vars.len()
+            ctx.scope_depth = ctx.scope_depth + 1
+            chk_bind_match_arm(prog, inout ctx, arm)
+            chk_check_stmt_range(prog, inout ctx, arm.body_start, arm.body_len)
+            chk_pop_vars_to(inout ctx.vars, saved_len)
+            ctx.scope_depth = ctx.scope_depth - 1
+            ai = ai + 1
+        }
+        return
+    }
+    if s.kind == StmtKind.StmtReturn || s.kind == StmtKind.StmtExpr {
+        chk_check_expr(prog, inout ctx, s.expr, s.line)
+        return
+    }
+}
+
+fn chk_check_stmt_range(prog: Program, inout ctx: ChkCtx, start: i64, len: i64) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < len && !chk_has_err(ctx) {
+        chk_check_stmt(prog, inout ctx, prog.stmt_ids[usize.from_i64(start + i)])
+        i = i + 1
+    }
+}
+
+fn chk_check_fn_body(prog: Program, fdef: FnDef) -> CheckDiag uses [Alloc] {
+    let mut ctx = ChkCtx(
+        fn_name: fdef.name,
+        fn_decl_line: fdef.decl_line,
+        fn_decl_col: fdef.decl_col,
+        uses_caps: fdef.uses_caps,
+        skip_cap_check: ast_str_eq(fdef.name.as_str(), "main") || fdef.is_test,
+        vars: Vec.new(),
+        scope_depth: 0,
+        err_msg: "".to_string(),
+        err_line: 0,
+        err_col: 0,
+    )
+    let mut pi: i64 = 0
+    while pi < fdef.param_len {
+        let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+        chk_push_var(inout ctx, p.name.as_str(), p.is_inout)
+        pi = pi + 1
+    }
+    chk_check_stmt_range(prog, inout ctx, fdef.body_stmt_start, fdef.body_stmt_len)
+    return CheckDiag(
+        msg: ctx.err_msg,
+        line: ctx.err_line,
+        col: ctx.err_col,
+    )
+}
+
 pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
     let mut seen_types: Vec<String> = Vec.new()
     let mut si: usize = 0
@@ -369,6 +835,18 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
             mi = mi + 1
         }
         iti = iti + 1
+    }
+
+    fni = 0
+    while fni < prog.fns.len() {
+        let fdef = prog.fns[fni]
+        if !fdef.is_closure {
+            let bdiag = chk_check_fn_body(prog, fdef)
+            if bdiag.msg.len() > 0 {
+                return bdiag
+            }
+        }
+        fni = fni + 1
     }
 
     return CheckDiag(

@@ -247,7 +247,7 @@ fn test_c_abi_header_and_library_codegen() {
     assert(lib_c.as_str().contains("int64_t demo_lib_live_allocs(void) {\n    return faro_rt_live_allocs();\n}"))
 }
 
-fn helper_read_dir_ok(path: str) -> Result<Vec<String>, IoErr> {
+fn helper_read_dir_ok(path: str) -> Result<Vec<String>, IoErr> uses [Alloc, Fs] {
     return Fs.read_dir(path)
 }
 
@@ -1197,4 +1197,181 @@ fn test_mcp_server_dispatch() {
     let std_r = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_std_list\",\"arguments\":{}}}")
     assert(std_r.as_str().contains("std/kv"))
     assert(std_r.as_str().contains("std/core"))
+}
+
+@test
+fn test_checker_immutable_assign_and_missing_cap() {
+    let mut imm_prog = program_new()
+    parse_into_program("fn bad_imm(a: i64) -> i64 {\n    let x = a + 1\n    x = 5\n    return x\n}\n", inout imm_prog)
+    assert(imm_prog.error_msg.len() == 0)
+    let imm_diag = check_program_diag(imm_prog)
+    assert(imm_diag.msg.as_str().contains("E_IMMUTABLE_ASSIGN"))
+    assert(imm_diag.msg.as_str().contains("'x'"))
+    assert(imm_diag.line == 3)
+
+    let mut param_imm_prog = program_new()
+    parse_into_program("fn bad_param(a: i64) -> i64 {\n    a = 9\n    return a\n}\n", inout param_imm_prog)
+    assert(param_imm_prog.error_msg.len() == 0)
+    let param_diag = check_program_diag(param_imm_prog)
+    assert(param_diag.msg.as_str().contains("E_IMMUTABLE_ASSIGN"))
+    assert(param_diag.msg.as_str().contains("'a'"))
+    assert(param_diag.line == 2)
+
+    let mut ok_mut_prog = program_new()
+    parse_into_program("fn good_mut(inout a: i64) -> i64 {\n    let mut x = a\n    x = x + 1\n    a = x\n    return a\n}\n", inout ok_mut_prog)
+    assert(ok_mut_prog.error_msg.len() == 0)
+    assert(check_program_semantics(ok_mut_prog).len() == 0)
+
+    let mut cap_prog = program_new()
+    parse_into_program("fn pure_bad() {\n    Io.print(\"hi\")\n}\n", inout cap_prog)
+    assert(cap_prog.error_msg.len() == 0)
+    let cap_diag = check_program_diag(cap_prog)
+    assert(cap_diag.msg.as_str().contains("E_MISSING_CAP"))
+    assert(cap_diag.msg.as_str().contains("Io"))
+    assert(cap_diag.line == 0)
+
+    let mut cap_fs_prog = program_new()
+    parse_into_program("fn ok_hdr() -> i64 { return 1 }\nfn fs_bad() uses [Alloc] {\n    let _ = Fs.exists(\"Makefile\")\n}\n", inout cap_fs_prog)
+    assert(cap_fs_prog.error_msg.len() == 0)
+    let cap_fs_diag = check_program_diag(cap_fs_prog)
+    assert(cap_fs_diag.msg.as_str().contains("E_MISSING_CAP"))
+    assert(cap_fs_diag.msg.as_str().contains("Fs"))
+    assert(cap_fs_diag.line == 1)
+
+    let mut cap_ok_prog = program_new()
+    parse_into_program("pub fn main() {\n    Io.print(\"ok\")\n}\n@test\nfn t_cap() {\n    let _ = Fs.exists(\"Makefile\")\n}\n", inout cap_ok_prog)
+    assert(cap_ok_prog.error_msg.len() == 0)
+    assert(check_program_semantics(cap_ok_prog).len() == 0)
+}
+
+@test
+fn test_checker_match_exhaustiveness() {
+    let mut opt_bad = program_new()
+    parse_into_program("fn f(o: Option<i64>) -> i64 {\n    match o {\n        Some(v) => return v\n    }\n    return 0\n}\n", inout opt_bad)
+    assert(opt_bad.error_msg.len() == 0)
+    let opt_diag = check_program_diag(opt_bad)
+    assert(opt_diag.msg.as_str().contains("E_NON_EXHAUSTIVE_MATCH"))
+    assert(opt_diag.msg.as_str().contains("None"))
+    assert(opt_diag.line == 2)
+
+    let mut res_bad = program_new()
+    parse_into_program("fn f(r: Result<i64, String>) -> i64 {\n    let v = match r {\n        Ok(x) => x,\n    }\n    return v\n}\n", inout res_bad)
+    assert(res_bad.error_msg.len() == 0)
+    let res_diag = check_program_diag(res_bad)
+    assert(res_diag.msg.as_str().contains("E_NON_EXHAUSTIVE_MATCH"))
+    assert(res_diag.msg.as_str().contains("Err"))
+    assert(res_diag.line == 2)
+
+    let mut enum_bad = program_new()
+    parse_into_program("enum Color { Red, Green, Blue }\nfn f(c: Color) -> i64 {\n    match c {\n        Color.Red => return 1,\n        Color.Green => return 2,\n    }\n    return 0\n}\n", inout enum_bad)
+    assert(enum_bad.error_msg.len() == 0)
+    let enum_diag = check_program_diag(enum_bad)
+    assert(enum_diag.msg.as_str().contains("E_NON_EXHAUSTIVE_MATCH"))
+    assert(enum_diag.msg.as_str().contains("Blue"))
+    assert(enum_diag.line == 3)
+
+    let mut ok_matches = program_new()
+    parse_into_program("enum Color { Red, Green, Blue }\nfn f(o: Option<i64>, r: Result<i64, String>, c: Color) -> i64 {\n    match o {\n        Some(v) => { let _ = v },\n        None => {},\n    }\n    match r {\n        Ok(x) => { let _ = x },\n        Err(_) => {},\n    }\n    match c {\n        Color.Red => return 1,\n        _ => return 0,\n    }\n}\n", inout ok_matches)
+    assert(ok_matches.error_msg.len() == 0)
+    assert(check_program_semantics(ok_matches).len() == 0)
+}
+
+@test
+fn test_checker_undefined_ident_and_scopes() {
+    let mut undef_prog = program_new()
+    parse_into_program("fn f() -> i64 {\n    if true {\n        let mut scoped = 1\n        scoped = 2\n    }\n    scoped = 3\n    return 0\n}\n", inout undef_prog)
+    assert(undef_prog.error_msg.len() == 0)
+    let undef_diag = check_program_diag(undef_prog)
+    assert(undef_diag.msg.as_str().contains("E_UNDEFINED_IDENT"))
+    assert(undef_diag.msg.as_str().contains("'scoped'"))
+    assert(undef_diag.line == 6)
+
+    let mut match_bind_prog = program_new()
+    parse_into_program("fn f(o: Option<i64>) -> i64 {\n    match o {\n        Some(v) => {\n            v = 10\n            return v\n        },\n        None => return 0,\n    }\n}\n", inout match_bind_prog)
+    assert(match_bind_prog.error_msg.len() == 0)
+    let mb_diag = check_program_diag(match_bind_prog)
+    assert(mb_diag.msg.as_str().contains("E_IMMUTABLE_ASSIGN"))
+    assert(mb_diag.msg.as_str().contains("'v'"))
+    assert(mb_diag.line == 4)
+}
+
+@test
+fn test_map_i64_keys_and_vec_of_option() {
+    let mut mis: Map<i64, String> = Map.new()
+    assert(mis.insert(10, "ten".to_string()))
+    assert(mis.insert(20, "twenty".to_string()))
+    assert(!mis.insert(10, "ten-v2".to_string()))
+    assert(mis.len() == 2)
+    assert(mis.contains(10))
+    assert(!mis.contains(99))
+    match mis.get(10) {
+        Some(v) => assert(ast_str_eq(v.as_str(), "ten-v2")),
+        None => assert(false),
+    }
+    match mis.get(99) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    assert(mis.remove(20))
+    assert(!mis.contains(20))
+    assert(mis.len() == 1)
+
+    let mut mii: Map<i64, i64> = Map.new()
+    assert(mii.insert(1, 100))
+    assert(mii.insert(-5, 500))
+    assert(!mii.insert(1, 101))
+    assert(mii.len() == 2)
+    match mii.get(1) {
+        Some(v) => assert(v == 101),
+        None => assert(false),
+    }
+    match mii.get(-5) {
+        Some(v) => assert(v == 500),
+        None => assert(false),
+    }
+    assert(mii.remove(-5))
+    assert(!mii.contains(-5))
+
+    let mut voi: Vec<Option<i64>> = Vec.new()
+    voi.push(Some(7))
+    voi.push(None)
+    voi.push(Some(42))
+    assert(voi.len() == 3)
+    match voi[0] {
+        Some(v) => assert(v == 7),
+        None => assert(false),
+    }
+    match voi[1] {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match voi[2] {
+        Some(v) => assert(v == 42),
+        None => assert(false),
+    }
+
+    let mut vos: Vec<Option<String>> = Vec.new()
+    vos.push(Some("alpha".to_string()))
+    vos.push(None)
+    vos.push(Some("beta".to_string()))
+    assert(vos.len() == 3)
+    match vos[0] {
+        Some(s) => assert(ast_str_eq(s.as_str(), "alpha")),
+        None => assert(false),
+    }
+    match vos[1] {
+        Some(_) => assert(false),
+        None => {},
+    }
+    let mut non_empty: i64 = 0
+    for item in vos {
+        match item {
+            Some(s) => {
+                assert(s.len() > 0)
+                non_empty = non_empty + 1
+            },
+            None => {},
+        }
+    }
+    assert(non_empty == 2)
 }

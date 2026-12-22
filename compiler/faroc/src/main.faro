@@ -33,7 +33,7 @@ fn cli_push_json_str(inout sb: StringBuilder, s: str) {
     sb.push_byte(0x22)
 }
 
-fn cli_print_error(msg: str) {
+fn cli_print_error(msg: str) uses [Alloc, Io] {
     let mut sb = StringBuilder.new()
     sb.push_str("{\"ok\":false,\"error\":")
     cli_push_json_str(inout sb, msg)
@@ -42,7 +42,7 @@ fn cli_print_error(msg: str) {
     Io.print(out.as_str())
 }
 
-fn cli_eprint_err(msg: str) {
+fn cli_eprint_err(msg: str) uses [Alloc, Io] {
     let mut sb = StringBuilder.new()
     sb.push_str("faroc: error: ")
     sb.push_str(msg)
@@ -51,7 +51,7 @@ fn cli_eprint_err(msg: str) {
     Io.eprint(out.as_str())
 }
 
-fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program {
+fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc, Fs, Io] {
     let mut prog = program_new()
     let mut idx: usize = 0
     while idx < files.len() {
@@ -95,7 +95,7 @@ fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program {
     return prog
 }
 
-fn cli_cmd_check(raw_files: Vec<String>) {
+fn cli_cmd_check(raw_files: Vec<String>) uses [Alloc, Fs, Io] {
     if raw_files.len() == 0 {
         cli_print_error("usage: faroc check <file1.faro|pkg_dir ...>")
         Io.exit(1)
@@ -126,7 +126,7 @@ fn cli_cmd_check(raw_files: Vec<String>) {
     Io.print(out.as_str())
 }
 
-fn cli_cmd_audit(raw_files: Vec<String>) {
+fn cli_cmd_audit(raw_files: Vec<String>) uses [Alloc, Fs, Io] {
     if raw_files.len() == 0 {
         cli_print_error("usage: faroc audit <file1.faro|pkg_dir ...>")
         Io.exit(1)
@@ -163,7 +163,7 @@ fn cli_cmd_audit(raw_files: Vec<String>) {
     Io.print(out.as_str())
 }
 
-fn cli_write_file(path: str, content: str) {
+fn cli_write_file(path: str, content: str) uses [Alloc, Fs, Io] {
     let mut write_ok = false
     match Fs.write(path, content) {
         Ok(_) => {
@@ -183,7 +183,7 @@ fn cli_write_file(path: str, content: str) {
     }
 }
 
-fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
+fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     let mut check_leaks = false
     let mut freestanding = false
     let mut debug_lines = false
@@ -241,7 +241,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
     cli_write_file(out_path.as_str(), c_src.as_str())
 }
 
-fn cli_exec_checked(cmd: str, args: Vec<String>, fail_msg: str) {
+fn cli_exec_checked(cmd: str, args: Vec<String>, fail_msg: str) uses [Alloc, Process, Io] {
     let mut exec_ok = false
     let mut exit_code: i32 = 1
     let mut err_out = "".to_string()
@@ -265,7 +265,7 @@ fn cli_exec_checked(cmd: str, args: Vec<String>, fail_msg: str) {
     }
 }
 
-fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) {
+fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) uses [Alloc, Process, Io] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -297,7 +297,7 @@ fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) {
     cli_exec_checked("cc", cc_args, "failed to execute cc")
 }
 
-fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) {
+fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Fs, Process, Io] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -409,7 +409,7 @@ fn cli_default_rt_dir() -> String uses [Alloc, Env, Fs] {
     return "runtime".to_string()
 }
 
-fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
+fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Process, Io] {
     let mut check_leaks = false
     let mut debug_lines = false
     let mut emit_lib = false
@@ -560,7 +560,7 @@ fn cli_test_temp_base(files: Vec<String>) -> String {
     return sb.finish()
 }
 
-fn cli_cmd_test(args: Vec<String>, start_idx: usize) {
+fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Process, Io] {
     let mut emit_c_only = false
     let mut check_leaks = true
     let mut out_path = "".to_string()
@@ -713,7 +713,7 @@ fn cli_sanitize_pkg_name(raw_dir: str) -> String {
     return sb.finish()
 }
 
-fn cli_create_dir_all(path: str) {
+fn cli_create_dir_all(path: str) uses [Alloc, Fs, Io] {
     let mut ok = false
     match Fs.create_dir_all(path) {
         Ok(_) => { ok = true },
@@ -729,7 +729,7 @@ fn cli_create_dir_all(path: str) {
     }
 }
 
-fn cli_cmd_init(args: Vec<String>, start_idx: usize) {
+fn cli_cmd_init(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     let mut is_lib = false
     let mut dir = "".to_string()
     let mut has_dir = false
@@ -835,7 +835,7 @@ fn cli_cmd_init(args: Vec<String>, start_idx: usize) {
     }
 }
 
-fn cli_cmd_run(args: Vec<String>, start_idx: usize) {
+fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Process, Io] {
     let mut check_leaks = false
     let mut debug_lines = false
     let mut rt_dir = cli_default_rt_dir()
@@ -928,7 +928,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) {
     }
 }
 
-fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) {
+fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     let mut check_only = false
     let mut files: Vec<String> = Vec.new()
     let mut i = start_idx
@@ -998,7 +998,7 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) {
     }
 }
 
-fn cli_cmd_verify(args: Vec<String>, start_idx: usize) {
+fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Process, Io] {
     let mut raw_files: Vec<String> = Vec.new()
     let mut i = start_idx
     while i < args.len() {
@@ -1033,7 +1033,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) {
     }
 }
 
-fn cli_cmd_doc(args: Vec<String>, start_idx: usize) {
+fn cli_cmd_doc(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     let mut out_path = "".to_string()
     let mut has_out = false
     let mut title = "".to_string()
@@ -1107,7 +1107,7 @@ pub fn main() uses [Alloc, Fs, Env, Process, Io] {
 
     let sub = args[1]
     if ast_str_eq(sub.as_str(), "--version") || ast_str_eq(sub.as_str(), "-V") {
-        Io.print("faroc 0.6.0\n")
+        Io.print("faroc 0.7.0\n")
         return
     }
     if ast_str_eq(sub.as_str(), "init") {
