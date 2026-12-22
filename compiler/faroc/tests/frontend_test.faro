@@ -1197,6 +1197,35 @@ fn test_mcp_server_dispatch() {
     let std_r = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"faro_std_list\",\"arguments\":{}}}")
     assert(std_r.as_str().contains("std/kv"))
     assert(std_r.as_str().contains("std/core"))
+    assert(std_r.as_str().contains("std/compress"))
+    assert(std_r.as_str().contains("std/db"))
+    assert(std_r.as_str().contains("\\\"count\\\":21"))
+}
+
+@test
+fn test_lsp_m5_symbols_refs_and_code_actions() {
+    let doc = "struct Pt { x: i64 }\nenum Kind { A, B }\ntrait Show { fn show(self) -> i64 }\npub fn calc(p: Pt) -> i64 uses [Alloc] contract {\n    require p.x >= 0\n} {\n    return p.x\n}\n"
+    let syms = lsp_document_symbols_json(doc)
+    assert(syms.as_str().contains("\"name\":\"Pt\",\"kind\":23"))
+    assert(syms.as_str().contains("\"name\":\"Kind\",\"kind\":10"))
+    assert(syms.as_str().contains("\"name\":\"Show\",\"kind\":11"))
+    assert(syms.as_str().contains("\"name\":\"calc\",\"kind\":12"))
+    assert(syms.as_str().contains("\"line\":3,\"character\":7"))
+
+    let ca_src1 = "fn pure_bad() {\n    Io.print(\"hi\")\n}\n"
+    let ca1 = lsp_code_actions_json("file:///ca1.faro", ca_src1)
+    assert(ca1.as_str().contains("Add 'Io' to uses [...]"))
+    assert(ca1.as_str().contains("\"kind\":\"quickfix\""))
+    assert(ca1.as_str().contains("\"newText\":\" uses [Io]\""))
+
+    let ca_src2 = "fn fs_bad() uses [Alloc] {\n    let _ = Fs.exists(\"Makefile\")\n}\n"
+    let ca2 = lsp_code_actions_json("file:///ca2.faro", ca_src2)
+    assert(ca2.as_str().contains("Add 'Fs' to uses [...]"))
+    assert(ca2.as_str().contains("\"newText\":\", Fs\""))
+
+    let ca_clean = lsp_code_actions_json("file:///clean.faro", "pub fn ok() -> i64 {\nreturn 1\n}\n")
+    assert(ca_clean.as_str().contains("\"title\":\"Format Document\""))
+    assert(ca_clean.as_str().contains("    return 1"))
 }
 
 @test

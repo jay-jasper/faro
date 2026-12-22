@@ -33,13 +33,29 @@ fn cli_push_json_str(inout sb: StringBuilder, s: str) {
     sb.push_byte(0x22)
 }
 
-fn cli_print_error(msg: str) uses [Alloc, Io] {
+fn cli_print_error_at(msg: str, line: i64, col: i64) uses [Alloc, Io] {
+    let mut err_line = line
+    if err_line < 0 {
+        err_line = 0
+    }
+    let mut err_col = col
+    if err_col < 0 {
+        err_col = 0
+    }
     let mut sb = StringBuilder.new()
     sb.push_str("{\"ok\":false,\"error\":")
     cli_push_json_str(inout sb, msg)
+    sb.push_str(",\"line\":")
+    sb.push_str(err_line.to_string().as_str())
+    sb.push_str(",\"col\":")
+    sb.push_str(err_col.to_string().as_str())
     sb.push_str("}\n")
     let out = sb.finish()
     Io.print(out.as_str())
+}
+
+fn cli_print_error(msg: str) uses [Alloc, Io] {
+    cli_print_error_at(msg, 0, 0)
 }
 
 fn cli_eprint_err(msg: str) uses [Alloc, Io] {
@@ -84,7 +100,7 @@ fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc
         parse_into_program(src.as_str(), inout prog)
         if prog.error_msg.len() > 0 {
             if json_errors {
-                cli_print_error(prog.error_msg.as_str())
+                cli_print_error_at(prog.error_msg.as_str(), prog.error_line, prog.error_col)
             } else {
                 cli_eprint_err(prog.error_msg.as_str())
             }
@@ -95,9 +111,42 @@ fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc
     return prog
 }
 
-fn cli_cmd_check(raw_files: Vec<String>) uses [Alloc, Fs, Io] {
+fn cli_diag_zero_based_line(diag: CheckDiag) -> i64 {
+    let m = diag.msg.as_str()
+    let mut line = diag.line
+    if m.starts_with("E_NON_EXHAUSTIVE_MATCH:") || m.starts_with("E_UNDEFINED_IDENT:") || m.starts_with("E_IMMUTABLE_ASSIGN:") {
+        if line > 0 {
+            line = line - 1
+        }
+    }
+    if line < 0 {
+        line = 0
+    }
+    return line
+}
+
+fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Io] {
+    let mut raw_files: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < raw_args.len() {
+        let a = raw_args[i]
+        if ast_str_eq(a.as_str(), "--json") {
+            let _ = 0
+        } else if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
+            let mut sb = StringBuilder.new()
+            sb.push_str("unknown option for check: ")
+            sb.push_str(a.as_str())
+            let err = sb.finish()
+            cli_print_error(err.as_str())
+            Io.exit(1)
+        } else {
+            raw_files.push(a)
+        }
+        i = i + 1
+    }
+
     if raw_files.len() == 0 {
-        cli_print_error("usage: faroc check <file1.faro|pkg_dir ...>")
+        cli_print_error("usage: faroc check [--json] <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
     let files = expand_input_paths(raw_files, false)
@@ -106,14 +155,16 @@ fn cli_cmd_check(raw_files: Vec<String>) uses [Alloc, Fs, Io] {
         Io.exit(1)
     }
     let prog = cli_parse_files(files, true)
-    let sem_err = check_program_semantics(prog)
-    if sem_err.len() > 0 {
-        cli_print_error(sem_err.as_str())
+    let diag = check_program_diag(prog)
+    if diag.msg.len() > 0 {
+        let err_line = cli_diag_zero_based_line(diag)
+        cli_print_error_at(diag.msg.as_str(), err_line, diag.col)
         Io.exit(1)
     }
     let s_count = i64.from_usize(prog.structs.len())
     let e_count = i64.from_usize(prog.enums.len())
     let f_count = i64.from_usize(prog.fns.len())
+    let t_count = i64.from_usize(prog.traits.len())
     let mut sb = StringBuilder.new()
     sb.push_str("{\"ok\":true,\"structs\":")
     sb.push_str(s_count.to_string().as_str())
@@ -121,6 +172,8 @@ fn cli_cmd_check(raw_files: Vec<String>) uses [Alloc, Fs, Io] {
     sb.push_str(e_count.to_string().as_str())
     sb.push_str(",\"fns\":")
     sb.push_str(f_count.to_string().as_str())
+    sb.push_str(",\"traits\":")
+    sb.push_str(t_count.to_string().as_str())
     sb.push_str("}\n")
     let out = sb.finish()
     Io.print(out.as_str())
@@ -1072,7 +1125,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Env, Fs, Proces
 
 fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     let mut check_only = false
-    let mut files: Vec<String> = Vec.new()
+    let mut raw_files: Vec<String> = Vec.new()
     let mut i = start_idx
     while i < args.len() {
         let a = args[i]
@@ -1086,13 +1139,19 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
             cli_eprint_err(err.as_str())
             Io.exit(1)
         } else {
-            files.push(a)
+            raw_files.push(a)
         }
         i = i + 1
     }
 
+    if raw_files.len() == 0 {
+        cli_eprint_err("usage: faroc fmt [--check] <file1.faro|pkg_dir ...>")
+        Io.exit(1)
+    }
+
+    let files = expand_input_paths(raw_files, true)
     if files.len() == 0 {
-        cli_eprint_err("usage: faroc fmt [--check] <file1.faro ...>")
+        cli_eprint_err("no .faro input files found")
         Io.exit(1)
     }
 
@@ -1249,7 +1308,7 @@ pub fn main() uses [Alloc, Fs, Env, Process, Io] {
 
     let sub = args[1]
     if ast_str_eq(sub.as_str(), "--version") || ast_str_eq(sub.as_str(), "-V") {
-        Io.print("faroc 0.8.0\n")
+        Io.print("faroc 0.9.0\n")
         return
     }
     if ast_str_eq(sub.as_str(), "init") {

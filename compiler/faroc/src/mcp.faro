@@ -316,7 +316,7 @@ fn mcp_push_std_pkg(inout sb: StringBuilder, pkg: str, caps: str, desc: str, fir
 
 fn mcp_tool_std_list(id_str: str) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
-    sb.push_str("{\"count\":19,\"packages\":[")
+    sb.push_str("{\"count\":21,\"packages\":[")
     mcp_push_std_pkg(inout sb, "std/core", "uses [] (pure, freestanding-safe)", "Math, ASCII predicates/conversions, and binary search over slices", true)
     mcp_push_std_pkg(inout sb, "std/collections", "uses [Alloc] (queries uses [])", "DequeI64, OrderedMap, StringSet, sort_i64, sort_strings", false)
     mcp_push_std_pkg(inout sb, "std/text", "uses [Alloc] (predicates uses [])", "String helpers, hex/base64 codecs, JSON parser and serializer", false)
@@ -336,13 +336,15 @@ fn mcp_tool_std_list(id_str: str) -> String uses [Alloc] {
     mcp_push_std_pkg(inout sb, "std/uuid", "uses [Alloc, Rand], uses [Alloc], uses []", "RFC 4122 UUID v4 generator and validator", false)
     mcp_push_std_pkg(inout sb, "std/jwt", "uses [Alloc]", "Base64URL and HS256 JWT signing and verification", false)
     mcp_push_std_pkg(inout sb, "std/kv", "uses [Alloc, Fs], uses [Alloc], uses []", "Embedded persistent/in-memory key-value store with WAL/snapshot", false)
+    mcp_push_std_pkg(inout sb, "std/compress", "uses [Alloc], uses []", "Adler-32 checksum and LZ77 compression/decompression", false)
+    mcp_push_std_pkg(inout sb, "std/db", "uses [Alloc, Fs], uses [Alloc]", "Embedded document database over std/kv with collections and queries", false)
     sb.push_str("]}")
     let payload = sb.finish()
     return mcp_wrap_tool_text(id_str, payload.as_str(), false)
 }
 
 fn mcp_tools_list_json() -> str {
-    return "{\"tools\":[{\"name\":\"faro_check\",\"description\":\"Check Faro source code for syntax and semantic errors with exact line and column diagnostics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to check\"}},\"required\":[\"code\"]}},{\"name\":\"faro_audit\",\"description\":\"Audit Faro source code, returning structs, enums, functions, contracts, and capabilities summary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to audit\"}},\"required\":[\"code\"]}},{\"name\":\"faro_verify\",\"description\":\"Run Tier 3 Z3 mathematical proof on contract require/ensure clauses in Faro source code.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code containing contracts to verify\"}},\"required\":[\"code\"]}},{\"name\":\"faro_doc\",\"description\":\"Generate Markdown API documentation for Faro source code or a file/package path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to document\"},\"path\":{\"type\":\"string\",\"description\":\"Path to a .faro file or package directory\"}},\"required\":[]}},{\"name\":\"faro_std_list\",\"description\":\"List all 19 std/* standard library packages and their required capabilities.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}]}"
+    return "{\"tools\":[{\"name\":\"faro_check\",\"description\":\"Check Faro source code for syntax and semantic errors with exact line and column diagnostics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to check\"}},\"required\":[\"code\"]}},{\"name\":\"faro_audit\",\"description\":\"Audit Faro source code, returning structs, enums, functions, contracts, and capabilities summary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to audit\"}},\"required\":[\"code\"]}},{\"name\":\"faro_verify\",\"description\":\"Run Tier 3 Z3 mathematical proof on contract require/ensure clauses in Faro source code.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code containing contracts to verify\"}},\"required\":[\"code\"]}},{\"name\":\"faro_doc\",\"description\":\"Generate Markdown API documentation for Faro source code or a file/package path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Faro source code to document\"},\"path\":{\"type\":\"string\",\"description\":\"Path to a .faro file or package directory\"}},\"required\":[]}},{\"name\":\"faro_std_list\",\"description\":\"List all 21 std/* standard library packages and their required capabilities.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}]}"
 }
 
 pub fn mcp_handle_message(body: str) -> String uses [Alloc, Env, Fs, Process] {
@@ -350,7 +352,7 @@ pub fn mcp_handle_message(body: str) -> String uses [Alloc, Env, Fs, Process] {
     let id_str = lsp_extract_id(body)
 
     if ast_str_eq(method.as_str(), "initialize") {
-        return mcp_wrap_result(id_str.as_str(), "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"faroc-mcp\",\"version\":\"0.8.0\"}}")
+        return mcp_wrap_result(id_str.as_str(), "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"faroc-mcp\",\"version\":\"0.9.0\"}}")
     }
     if ast_str_eq(method.as_str(), "notifications/initialized") || ast_str_eq(method.as_str(), "initialized") {
         return "".to_string()

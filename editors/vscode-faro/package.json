@@ -2,7 +2,7 @@
   "name": "vscode-faro",
   "displayName": "Faro Language Support",
   "description": "Syntax highlighting and Language Server Protocol (faroc lsp) support for the Faro programming language.",
-  "version": "0.1.0",
+  "version": "0.9.0",
   "publisher": "faro-lang",
   "license": "MIT",
   "engines": {
@@ -12,10 +12,27 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:faro"
+    "onLanguage:faro",
+    "onCommand:faro.runFile",
+    "onCommand:faro.testPackage",
+    "onCommand:faro.verifyFile"
   ],
   "main": "./extension.js",
   "contributes": {
+    "commands": [
+      {
+        "command": "faro.runFile",
+        "title": "Faro: Run Current File"
+      },
+      {
+        "command": "faro.testPackage",
+        "title": "Faro: Test Current Package"
+      },
+      {
+        "command": "faro.verifyFile",
+        "title": "Faro: Verify Current File (Z3)"
+      }
+    ],
     "languages": [
       {
         "id": "faro",

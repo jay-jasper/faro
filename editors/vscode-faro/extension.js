@@ -1,6 +1,8 @@
 "use strict";
 
 const vscode = require("vscode");
+const fs = require("fs");
+const path = require("path");
 const { spawn } = require("child_process");
 
 /**
@@ -152,6 +154,80 @@ function toLspRange(range) {
   return { start: toLspPos(range.start), end: toLspPos(range.end) };
 }
 
+function quoteShellArg(arg) {
+  return `'${String(arg).replace(/'/g, "'\\''")}'`;
+}
+
+function findFaroPackageRoot(filePath) {
+  let dir = path.dirname(filePath);
+  for (let i = 0; i < 6; i++) {
+    if (fs.existsSync(path.join(dir, "faro.toml"))) {
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return path.dirname(filePath);
+}
+
+function runInFaroTerminal(cmdLine) {
+  let terminal = vscode.window.terminals.find((t) => t.name === "Faro");
+  if (!terminal) {
+    terminal = vscode.window.createTerminal("Faro");
+  }
+  terminal.show(true);
+  terminal.sendText(cmdLine);
+}
+
+function toVscodeSymbolKind(kind) {
+  switch (kind) {
+    case 23:
+      return vscode.SymbolKind.Struct;
+    case 10:
+      return vscode.SymbolKind.Enum;
+    case 11:
+      return vscode.SymbolKind.Interface;
+    case 12:
+      return vscode.SymbolKind.Function;
+    default:
+      return vscode.SymbolKind.Variable;
+  }
+}
+
+function toVscodeCompletionKind(kind) {
+  switch (kind) {
+    case 2:
+      return vscode.CompletionItemKind.Method;
+    case 3:
+      return vscode.CompletionItemKind.Function;
+    case 5:
+      return vscode.CompletionItemKind.Field;
+    case 7:
+      return vscode.CompletionItemKind.Struct;
+    case 13:
+      return vscode.CompletionItemKind.Enum;
+    case 14:
+      return vscode.CompletionItemKind.Keyword;
+    case 20:
+      return vscode.CompletionItemKind.EnumMember;
+    default:
+      return vscode.CompletionItemKind.Text;
+  }
+}
+
+function toVscodeWorkspaceEdit(wsEditJson) {
+  if (!wsEditJson || !wsEditJson.changes) return null;
+  const wsEdit = new vscode.WorkspaceEdit();
+  for (const [uriStr, edits] of Object.entries(wsEditJson.changes)) {
+    const targetUri = vscode.Uri.parse(uriStr);
+    for (const edit of edits) {
+      wsEdit.replace(targetUri, toVscodeRange(edit.range), edit.newText);
+    }
+  }
+  return wsEdit;
+}
+
 let client = null;
 
 async function activate(context) {
@@ -162,6 +238,39 @@ async function activate(context) {
 
   client = new FaroLspClient(serverPath, diagnostics, output);
   context.subscriptions.push(output, diagnostics);
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("faro.runFile", () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.uri.scheme !== "file") {
+        vscode.window.showWarningMessage("Open a saved .faro file to run.");
+        return;
+      }
+      runInFaroTerminal(`${quoteShellArg(serverPath)} run ${quoteShellArg(editor.document.uri.fsPath)}`);
+    }),
+    vscode.commands.registerCommand("faro.testPackage", () => {
+      const editor = vscode.window.activeTextEditor;
+      let targetDir = null;
+      if (editor && editor.document.uri.scheme === "file") {
+        targetDir = findFaroPackageRoot(editor.document.uri.fsPath);
+      } else if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
+        targetDir = vscode.workspace.workspaceFolders[0].uri.fsPath;
+      }
+      if (!targetDir) {
+        vscode.window.showWarningMessage("Open a Faro file or workspace folder to run tests.");
+        return;
+      }
+      runInFaroTerminal(`${quoteShellArg(serverPath)} test ${quoteShellArg(targetDir)}`);
+    }),
+    vscode.commands.registerCommand("faro.verifyFile", () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.uri.scheme !== "file") {
+        vscode.window.showWarningMessage("Open a saved .faro file to verify.");
+        return;
+      }
+      runInFaroTerminal(`${quoteShellArg(serverPath)} verify ${quoteShellArg(editor.document.uri.fsPath)}`);
+    })
+  );
 
   try {
     await client.start();
@@ -263,19 +372,84 @@ async function activate(context) {
           context: { diagnostics: [] },
         });
         return (actions || []).map((a) => {
-          const action = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
+          const kind =
+            a.kind === "source.format"
+              ? vscode.CodeActionKind.Source.append("format")
+              : vscode.CodeActionKind.QuickFix;
+          const action = new vscode.CodeAction(a.title, kind);
           action.isPreferred = Boolean(a.isPreferred);
-          if (a.edit && a.edit.changes) {
-            const wsEdit = new vscode.WorkspaceEdit();
-            for (const [uriStr, edits] of Object.entries(a.edit.changes)) {
-              const targetUri = vscode.Uri.parse(uriStr);
-              for (const edit of edits) {
-                wsEdit.replace(targetUri, toVscodeRange(edit.range), edit.newText);
-              }
-            }
+          const wsEdit = toVscodeWorkspaceEdit(a.edit);
+          if (wsEdit) {
             action.edit = wsEdit;
           }
           return action;
+        });
+      },
+    }),
+    vscode.languages.registerDocumentSymbolProvider("faro", {
+      async provideDocumentSymbols(doc) {
+        const symbols = await client.request("textDocument/documentSymbol", {
+          textDocument: { uri: doc.uri.toString() },
+        });
+        return (symbols || []).map(
+          (s) =>
+            new vscode.DocumentSymbol(
+              s.name,
+              s.detail || "",
+              toVscodeSymbolKind(s.kind),
+              toVscodeRange(s.range),
+              toVscodeRange(s.selectionRange || s.range)
+            )
+        );
+      },
+    }),
+    vscode.languages.registerReferenceProvider("faro", {
+      async provideReferences(doc, position, ctx) {
+        const locs = await client.request("textDocument/references", {
+          textDocument: { uri: doc.uri.toString() },
+          position: toLspPos(position),
+          context: { includeDeclaration: Boolean(ctx && ctx.includeDeclaration) },
+        });
+        return (locs || []).map((l) => new vscode.Location(vscode.Uri.parse(l.uri), toVscodeRange(l.range)));
+      },
+    }),
+    vscode.languages.registerRenameProvider("faro", {
+      async provideRenameEdits(doc, position, newName) {
+        const edit = await client.request("textDocument/rename", {
+          textDocument: { uri: doc.uri.toString() },
+          position: toLspPos(position),
+          newName,
+        });
+        return toVscodeWorkspaceEdit(edit);
+      },
+    }),
+    vscode.languages.registerCompletionItemProvider(
+      "faro",
+      {
+        async provideCompletionItems(doc, position) {
+          const items = await client.request("textDocument/completion", {
+            textDocument: { uri: doc.uri.toString() },
+            position: toLspPos(position),
+          });
+          return (items || []).map((it) => new vscode.CompletionItem(it.label, toVscodeCompletionKind(it.kind)));
+        },
+      },
+      "."
+    ),
+    vscode.languages.registerInlayHintsProvider("faro", {
+      async provideInlayHints(doc, range) {
+        const hints = await client.request("textDocument/inlayHint", {
+          textDocument: { uri: doc.uri.toString() },
+          range: toLspRange(range),
+        });
+        return (hints || []).map((h) => {
+          const ih = new vscode.InlayHint(
+            new vscode.Position(h.position.line, h.position.character),
+            h.label,
+            vscode.InlayHintKind.Type
+          );
+          ih.paddingLeft = Boolean(h.paddingLeft);
+          return ih;
         });
       },
     })
