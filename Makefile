@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 PREFIX ?= /usr/local
-DIST_VERSION ?= 0.7.5
+DIST_VERSION ?= 0.8.0
 
 COMPILER_SRCS := \
 	compiler/faroc/src/ast.faro \
@@ -14,6 +14,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/mcp.faro \
+	compiler/faroc/src/wasm.faro \
 	compiler/faroc/src/main.faro
 
 COMPILER_TEST_SRCS := \
@@ -27,11 +28,12 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/mcp.faro \
+	compiler/faroc/src/wasm.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-mcp test-examples test-verify-doc test-wasm
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -96,6 +98,8 @@ test-verify-doc: build/faroc
 		./build/faroc verify std/core | tee build/verify_core.out; \
 		grep -q "verify clamp_i64 ... PROVED (Z3)" build/verify_core.out; \
 		grep -q "verify abs_i64 ... PROVED (Z3)" build/verify_core.out; \
+		./build/faroc emit-c --verify-elide -o build/core_elided.c std/core; \
+		grep -q "contracts elided: Z3 PROVED" build/core_elided.c; \
 	else \
 		echo "z3 not found; skipping live Z3 assertion"; \
 	fi
@@ -103,6 +107,44 @@ test-verify-doc: build/faroc
 	grep -q "clamp_i64" build/core_doc.md
 	./build/faroc build --debug --rt runtime -o build/debug_smoke examples/csv_cli
 	grep -q "#line " build/debug_smoke.c
+	./build/faroc bench --rt runtime std/core | tee build/bench_core.out
+	grep -q "bench bench_clamp_and_gcd ... " build/bench_core.out
+	./build/faroc test --rt runtime --filter math --json -o build/test_core_math_json std/core | tee build/test_math.json
+	grep -q '"ok":true,"passed":2,"failed":0' build/test_math.json
+
+test-wasm: build/faroc
+	@mkdir -p build
+	@printf '%s\n' \
+		'pub fn add(a: i64, b: i64) -> i64 {' \
+		'    return a + b' \
+		'}' \
+		'pub fn fib(n: i64) -> i64 {' \
+		'    if n <= 1 {' \
+		'        return n' \
+		'    }' \
+		'    return fib(n - 1) + fib(n - 2)' \
+		'}' \
+		'pub fn gcd(a: i64, b: i64) -> i64 {' \
+		'    let mut x = a' \
+		'    let mut y = b' \
+		'    while y != 0 {' \
+		'        let t = x % y' \
+		'        x = y' \
+		'        y = t' \
+		'    }' \
+		'    return x' \
+		'}' \
+		'pub fn sum_to(n: i64) -> i64 {' \
+		'    let mut i: i64 = 1' \
+		'    let mut acc: i64 = 0' \
+		'    while i <= n {' \
+		'        acc = acc + i' \
+		'        i = i + 1' \
+		'    }' \
+		'    return acc' \
+		'}' > build/wasm_smoke.faro
+	./build/faroc build --emit=wasm -o build/smoke.wasm build/wasm_smoke.faro
+	node -e 'const fs=require("fs"), assert=require("assert"); WebAssembly.instantiate(fs.readFileSync("build/smoke.wasm")).then(({instance})=>{const e=instance.exports; assert.strictEqual(e.add(19n,23n),42n); assert.strictEqual(e.fib(10n),55n); assert.strictEqual(e.gcd(48n,18n),6n); assert.strictEqual(e.sum_to(10n),55n); console.log("wasm smoke ok:", e.add(19n,23n), e.fib(10n), e.gcd(48n,18n), e.sum_to(10n));}).catch(err=>{console.error(err); process.exit(1);});'
 
 install: build/faroc
 	install -d $(PREFIX)/bin $(PREFIX)/share/faro

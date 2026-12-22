@@ -594,7 +594,7 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef) -> CheckDiag uses [Alloc] {
         fn_decl_line: fdef.decl_line,
         fn_decl_col: fdef.decl_col,
         uses_caps: fdef.uses_caps,
-        skip_cap_check: ast_str_eq(fdef.name.as_str(), "main") || fdef.is_test,
+        skip_cap_check: ast_str_eq(fdef.name.as_str(), "main") || fdef.is_test || fdef.is_bench,
         vars: Vec.new(),
         scope_depth: 0,
         err_msg: "".to_string(),

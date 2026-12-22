@@ -1496,3 +1496,35 @@ fn test_m2_os_primitives_dns_timeout_append_rename_signals() {
     let cs_unread = ChanStr.new()
     assert(cs_unread.send("unread-heap-str".to_string()))
 }
+
+@test
+fn test_wasm_elide_bench_and_test_filter_codegen() {
+    let src = "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\npub fn clamp_pos(x: i64) -> i64 contract {\n    require x >= 0\n    ensure result >= 0\n} {\n    return x + 1\n}\n@bench\nfn bench_add() {\n    assert(add(1, 2) == 3)\n}\n@test\nfn test_alpha() {\n    assert(true)\n}\n@test\nfn test_beta() {\n    assert(true)\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.fns[2].is_bench)
+
+    let wasm = emit_wasm_binary(prog)
+    assert(wasm.len() > 8)
+    assert(wasm.as_str().byte_at(0) == 0x00)
+    assert(wasm.as_str().byte_at(1) == 0x61)
+    assert(wasm.as_str().byte_at(2) == 0x73)
+    assert(wasm.as_str().byte_at(3) == 0x6D)
+    assert(wasm.as_str().byte_at(4) == 0x01)
+
+    let elided = emit_c11_program_opts(prog, false, false, ["clamp_pos".to_string()])
+    assert(elided.as_str().contains("/* contracts elided: Z3 PROVED */"))
+    assert(!elided.as_str().contains("require failed"))
+    assert(!elided.as_str().contains("ensure failed"))
+
+    let bench_c = emit_c11_bench_program(prog)
+    assert(bench_c.as_str().contains("faro_clock_monotonic_ns()"))
+    assert(bench_c.as_str().contains("bench bench_add ... "))
+    assert(bench_c.as_str().contains("faro_rt_live_allocs()"))
+
+    let test_c = emit_c11_test_program_opts(prog, true, "alpha", true)
+    assert(test_c.as_str().contains("faro_fn_test_alpha()"))
+    assert(!test_c.as_str().contains("faro_fn_test_beta()"))
+    assert(test_c.as_str().contains("{\\\"ok\\\":true,\\\"passed\\\":%lld,\\\"failed\\\":0}"))
+}

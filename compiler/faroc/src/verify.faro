@@ -315,7 +315,7 @@ fn vfy_append_line(inout sb: StringBuilder, prefix: str, fn_name: str, status: s
     sb.push_str(status)
 }
 
-pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 uses [Alloc, Env, Fs, Process] {
+fn verify_run_z3(prog: Program, inout out_report: String, inout out_proved: Vec<String>) -> i32 uses [Alloc, Env, Fs, Process] {
     let mut proved: i64 = 0
     let mut failed: i64 = 0
     let mut skipped: i64 = 0
@@ -486,6 +486,7 @@ pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 
         let trimmed = stdout_s.as_str().trim()
         if exec_ok && exit_code == 0 && trimmed.starts_with("unsat") {
             vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... PROVED (Z3)\n")
+            out_proved.push(fdef.name)
             proved = proved + 1
         } else if exec_ok && exit_code == 0 && trimmed.starts_with("sat") {
             vfy_append_line(inout rep_sb, "verify ", fdef.name.as_str(), " ... FAILED (counterexample)\n")
@@ -511,6 +512,18 @@ pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 
         return 0
     }
     return 1
+}
+
+pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 uses [Alloc, Env, Fs, Process] {
+    let mut proved_fns: Vec<String> = Vec.new()
+    return verify_run_z3(prog, inout out_report, inout proved_fns)
+}
+
+pub fn verify_collect_proved_fns(prog: Program) -> Vec<String> uses [Alloc, Env, Fs, Process] {
+    let mut report = "".to_string()
+    let mut proved_fns: Vec<String> = Vec.new()
+    let _ = verify_run_z3(prog, inout report, inout proved_fns)
+    return proved_fns
 }
 
 pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process] {

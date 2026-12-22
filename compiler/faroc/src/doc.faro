@@ -116,7 +116,7 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
     let mut fi: usize = 0
     while fi < prog.fns.len() {
         let fdef = prog.fns[fi]
-        if fdef.is_pub && !fdef.is_test {
+        if fdef.is_pub && !fdef.is_test && !fdef.is_bench {
             has_pub_fns = true
             break
         }
@@ -128,7 +128,7 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
         fi = 0
         while fi < prog.fns.len() {
             let fdef = prog.fns[fi]
-            if fdef.is_pub && !fdef.is_test {
+            if fdef.is_pub && !fdef.is_test && !fdef.is_bench {
                 sb.push_str("### `pub fn ")
                 sb.push_str(fdef.name.as_str())
                 doc_push_type_params(prog, fdef.tp_start, fdef.tp_len, inout sb)

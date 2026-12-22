@@ -160,3 +160,14 @@ fn test_search_sorted_unsorted_and_bounds() {
     bad.push(2)
     assert(!is_sorted_i64(bad.as_slice()))
 }
+
+@bench
+fn bench_clamp_and_gcd() {
+    let mut acc: i64 = 0
+    let mut i: i64 = 1
+    while i <= 64 {
+        acc = acc + clamp_i64(i, 10, 50) + gcd_i64(i * 3, 42)
+        i = i + 1
+    }
+    assert(acc > 0)
+}

@@ -1,0 +1,853 @@
+struct WasmCtx {
+    fn_prog_idxs: Vec<usize>,
+    local_names: Vec<String>,
+    local_idxs: Vec<u32>,
+    local_tys: Vec<TypeKind>,
+    decl_locals: Vec<u8>,
+    ctrl_depth: i64,
+    loop_break_depths: Vec<i64>,
+    loop_cont_depths: Vec<i64>,
+    param_count: u32,
+    ret_kind: TypeKind,
+}
+
+fn wasm_push_u32(inout sb: StringBuilder, val: u32) {
+    let mut v: u32 = val
+    while true {
+        let mut b = u8.from_u32(v & 0x7F)
+        v = v >> 7
+        if v != 0 {
+            b = b | 0x80
+        }
+        sb.push_byte(b)
+        if v == 0 {
+            break
+        }
+    }
+}
+
+fn wasm_push_i64(inout sb: StringBuilder, val: i64) {
+    let mut v: i64 = val
+    while true {
+        let mut b = u8.from_i64(v & 0x7F)
+        let sign_bit = (v & 0x40) != 0
+        if v < 0 {
+            let uv = u64.from_i64(v)
+            v = i64.from_u64((uv >> 7) | 0xFE00000000000000)
+        } else {
+            v = v >> 7
+        }
+        let done = (v == 0 && !sign_bit) || (v == -1 && sign_bit)
+        if !done {
+            b = b | 0x80
+        }
+        sb.push_byte(b)
+        if done {
+            break
+        }
+    }
+}
+
+fn wasm_push_i32(inout sb: StringBuilder, val: i32) {
+    wasm_push_i64(inout sb, i64.from_i32(val))
+}
+
+fn wasm_push_name(inout sb: StringBuilder, name: str) {
+    wasm_push_u32(inout sb, u32.from_usize(name.len()))
+    sb.push_str(name)
+}
+
+fn wasm_push_section(inout mod_sb: StringBuilder, id: u8, body: str) {
+    if body.len() == 0 {
+        return
+    }
+    mod_sb.push_byte(id)
+    wasm_push_u32(inout mod_sb, u32.from_usize(body.len()))
+    mod_sb.push_str(body)
+}
+
+fn wasm_is_val_type(k: TypeKind) -> bool {
+    match k {
+        TypeKind.TyI64 => return true,
+        TypeKind.TyI32 => return true,
+        TypeKind.TyU64 => return true,
+        TypeKind.TyU32 => return true,
+        TypeKind.TyU8 => return true,
+        TypeKind.TyF64 => return true,
+        TypeKind.TyF32 => return true,
+        TypeKind.TyBool => return true,
+        _ => return false,
+    }
+}
+
+fn wasm_is_ret_type(k: TypeKind) -> bool {
+    return k == TypeKind.TyUnit || wasm_is_val_type(k)
+}
+
+fn wasm_valtype_byte(k: TypeKind) -> u8 {
+    match k {
+        TypeKind.TyI64 => return 0x7E,
+        TypeKind.TyU64 => return 0x7E,
+        TypeKind.TyI32 => return 0x7F,
+        TypeKind.TyU32 => return 0x7F,
+        TypeKind.TyU8 => return 0x7F,
+        TypeKind.TyBool => return 0x7F,
+        TypeKind.TyF64 => return 0x7C,
+        TypeKind.TyF32 => return 0x7D,
+        _ => return 0x7E,
+    }
+}
+
+fn wasm_is_i64_family(k: TypeKind) -> bool {
+    return k == TypeKind.TyI64 || k == TypeKind.TyU64
+}
+
+fn wasm_is_i32_family(k: TypeKind) -> bool {
+    return k == TypeKind.TyI32 || k == TypeKind.TyU32 || k == TypeKind.TyU8 || k == TypeKind.TyBool
+}
+
+fn wasm_is_unsigned(k: TypeKind) -> bool {
+    return k == TypeKind.TyU64 || k == TypeKind.TyU32 || k == TypeKind.TyU8
+}
+
+fn wasm_fn_compatible(prog: Program, fdef: FnDef) -> bool {
+    if fdef.is_test || fdef.is_bench || fdef.is_closure || fdef.tp_len > 0 {
+        return false
+    }
+    if !wasm_is_ret_type(fdef.ret_ty.kind) {
+        return false
+    }
+    let mut pi: i64 = 0
+    while pi < fdef.param_len {
+        let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+        if p.is_inout || !wasm_is_val_type(p.ty.kind) {
+            return false
+        }
+        pi = pi + 1
+    }
+    return true
+}
+
+fn wasm_find_fn_idx(prog: Program, ctx: WasmCtx, name: str) -> i64 {
+    let mut wi: usize = 0
+    while wi < ctx.fn_prog_idxs.len() {
+        let fdef = prog.fns[ctx.fn_prog_idxs[wi]]
+        if ast_str_eq(fdef.name.as_str(), name) {
+            return i64.from_usize(wi)
+        }
+        wi = wi + 1
+    }
+    return -1
+}
+
+fn wasm_find_local(ctx: WasmCtx, name: str) -> i64 {
+    if name.len() == 0 {
+        return -1
+    }
+    let mut i = i64.from_usize(ctx.local_names.len()) - 1
+    while i >= 0 {
+        if ast_str_eq(ctx.local_names[usize.from_i64(i)].as_str(), name) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn wasm_alloc_local(inout ctx: WasmCtx, name: str, k: TypeKind) -> u32 uses [Alloc] {
+    let idx = ctx.param_count + u32.from_usize(ctx.decl_locals.len())
+    ctx.decl_locals.push(wasm_valtype_byte(k))
+    ctx.local_names.push(name.to_string())
+    ctx.local_idxs.push(idx)
+    ctx.local_tys.push(k)
+    return idx
+}
+
+fn wasm_pop_locals_to(inout ctx: WasmCtx, saved_len: usize) {
+    while ctx.local_names.len() > saved_len {
+        let _ = ctx.local_names.pop()
+        let _ = ctx.local_idxs.pop()
+        let _ = ctx.local_tys.pop()
+    }
+}
+
+fn wasm_infer_expr_kind(prog: Program, ctx: WasmCtx, expr_id: i64, expected_kind: TypeKind) -> TypeKind {
+    if expr_id < 0 {
+        return TypeKind.TyUnit
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprUnit {
+        return TypeKind.TyUnit
+    }
+    if e.kind == ExprKind.ExprInt {
+        if wasm_is_i32_family(expected_kind) || wasm_is_i64_family(expected_kind) {
+            return expected_kind
+        }
+        return TypeKind.TyI64
+    }
+    if e.kind == ExprKind.ExprFloat {
+        if expected_kind == TypeKind.TyF32 {
+            return TypeKind.TyF32
+        }
+        return TypeKind.TyF64
+    }
+    if e.kind == ExprKind.ExprBool {
+        return TypeKind.TyBool
+    }
+    if e.kind == ExprKind.ExprIdent {
+        let li = wasm_find_local(ctx, e.name.as_str())
+        if li >= 0 {
+            return ctx.local_tys[usize.from_i64(li)]
+        }
+        return expected_kind
+    }
+    if e.kind == ExprKind.ExprUnary {
+        if ast_str_eq(e.op.as_str(), "!") {
+            return TypeKind.TyBool
+        }
+        return wasm_infer_expr_kind(prog, ctx, e.left, expected_kind)
+    }
+    if e.kind == ExprKind.ExprCast {
+        return e.cast_ty.kind
+    }
+    if e.kind == ExprKind.ExprBinary {
+        let op = e.op.as_str()
+        if ast_str_eq(op, "&&") || ast_str_eq(op, "||") || ast_str_eq(op, "==") || ast_str_eq(op, "!=") || ast_str_eq(op, "<") || ast_str_eq(op, "<=") || ast_str_eq(op, ">") || ast_str_eq(op, ">=") {
+            return TypeKind.TyBool
+        }
+        let lnode = prog.exprs[usize.from_i64(e.left)]
+        if lnode.kind == ExprKind.ExprInt && expected_kind == TypeKind.TyUnit {
+            return wasm_infer_expr_kind(prog, ctx, e.right, TypeKind.TyUnit)
+        }
+        return wasm_infer_expr_kind(prog, ctx, e.left, expected_kind)
+    }
+    if e.kind == ExprKind.ExprCall {
+        let wi = wasm_find_fn_idx(prog, ctx, e.name.as_str())
+        if wi >= 0 {
+            return prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]].ret_ty.kind
+        }
+        return expected_kind
+    }
+    if e.kind == ExprKind.ExprIf {
+        return wasm_infer_expr_kind(prog, ctx, e.right, expected_kind)
+    }
+    return expected_kind
+}
+
+fn wasm_emit_conv(from_k: TypeKind, to_k: TypeKind, inout out: StringBuilder) {
+    if wasm_valtype_byte(from_k) == wasm_valtype_byte(to_k) {
+        return
+    }
+    if wasm_is_i32_family(to_k) && wasm_is_i64_family(from_k) {
+        out.push_byte(0xA7)
+    } else if wasm_is_i64_family(to_k) && wasm_is_i32_family(from_k) {
+        if wasm_is_unsigned(from_k) {
+            out.push_byte(0xAD)
+        } else {
+            out.push_byte(0xAC)
+        }
+    } else if to_k == TypeKind.TyF64 && wasm_is_i64_family(from_k) {
+        if wasm_is_unsigned(from_k) {
+            out.push_byte(0xBA)
+        } else {
+            out.push_byte(0xB9)
+        }
+    } else if to_k == TypeKind.TyF64 && wasm_is_i32_family(from_k) {
+        if wasm_is_unsigned(from_k) {
+            out.push_byte(0xB8)
+        } else {
+            out.push_byte(0xB7)
+        }
+    } else if wasm_is_i64_family(to_k) && from_k == TypeKind.TyF64 {
+        if wasm_is_unsigned(to_k) {
+            out.push_byte(0xB1)
+        } else {
+            out.push_byte(0xB0)
+        }
+    } else if wasm_is_i32_family(to_k) && from_k == TypeKind.TyF64 {
+        if wasm_is_unsigned(to_k) {
+            out.push_byte(0xAB)
+        } else {
+            out.push_byte(0xAA)
+        }
+    }
+}
+
+fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind: TypeKind, inout out: StringBuilder) -> TypeKind uses [Alloc] {
+    if expr_id < 0 {
+        return TypeKind.TyUnit
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+
+    if e.kind == ExprKind.ExprUnit {
+        return TypeKind.TyUnit
+    }
+
+    if e.kind == ExprKind.ExprInt {
+        if wasm_is_i32_family(expected_kind) {
+            out.push_byte(0x41)
+            wasm_push_i32(inout out, i32.from_i64(e.int_val))
+            return expected_kind
+        }
+        out.push_byte(0x42)
+        if e.u64_val > 9223372036854775807 {
+            wasm_push_i64(inout out, i64.from_u64(e.u64_val))
+        } else {
+            wasm_push_i64(inout out, e.int_val)
+        }
+        if expected_kind == TypeKind.TyU64 {
+            return TypeKind.TyU64
+        }
+        return TypeKind.TyI64
+    }
+
+    if e.kind == ExprKind.ExprBool {
+        out.push_byte(0x41)
+        if e.bool_val {
+            out.push_byte(0x01)
+        } else {
+            out.push_byte(0x00)
+        }
+        return TypeKind.TyBool
+    }
+
+    if e.kind == ExprKind.ExprIdent {
+        let li = wasm_find_local(ctx, e.name.as_str())
+        if li >= 0 {
+            out.push_byte(0x20)
+            wasm_push_u32(inout out, ctx.local_idxs[usize.from_i64(li)])
+            return ctx.local_tys[usize.from_i64(li)]
+        }
+        return TypeKind.TyUnit
+    }
+
+    if e.kind == ExprKind.ExprUnary {
+        if ast_str_eq(e.op.as_str(), "!") {
+            let _ = wasm_emit_expr(prog, inout ctx, e.left, TypeKind.TyBool, inout out)
+            out.push_byte(0x45)
+            return TypeKind.TyBool
+        }
+        let sub_k = wasm_infer_expr_kind(prog, ctx, e.left, expected_kind)
+        if sub_k == TypeKind.TyF64 {
+            let _ = wasm_emit_expr(prog, inout ctx, e.left, TypeKind.TyF64, inout out)
+            out.push_byte(0x9A)
+            return TypeKind.TyF64
+        }
+        if wasm_is_i32_family(sub_k) {
+            out.push_byte(0x41)
+            out.push_byte(0x00)
+            let lk = wasm_emit_expr(prog, inout ctx, e.left, sub_k, inout out)
+            out.push_byte(0x6B)
+            return lk
+        }
+        out.push_byte(0x42)
+        out.push_byte(0x00)
+        let lk = wasm_emit_expr(prog, inout ctx, e.left, sub_k, inout out)
+        out.push_byte(0x7D)
+        return lk
+    }
+
+    if e.kind == ExprKind.ExprCast {
+        let lk = wasm_emit_expr(prog, inout ctx, e.left, e.cast_ty.kind, inout out)
+        wasm_emit_conv(lk, e.cast_ty.kind, inout out)
+        return e.cast_ty.kind
+    }
+
+    if e.kind == ExprKind.ExprBinary {
+        let op = e.op.as_str()
+        if ast_str_eq(op, "&&") {
+            let _ = wasm_emit_expr(prog, inout ctx, e.left, TypeKind.TyBool, inout out)
+            out.push_byte(0x04)
+            out.push_byte(0x7F)
+            ctx.ctrl_depth = ctx.ctrl_depth + 1
+            let _ = wasm_emit_expr(prog, inout ctx, e.right, TypeKind.TyBool, inout out)
+            out.push_byte(0x05)
+            out.push_byte(0x41)
+            out.push_byte(0x00)
+            out.push_byte(0x0B)
+            ctx.ctrl_depth = ctx.ctrl_depth - 1
+            return TypeKind.TyBool
+        }
+        if ast_str_eq(op, "||") {
+            let _ = wasm_emit_expr(prog, inout ctx, e.left, TypeKind.TyBool, inout out)
+            out.push_byte(0x04)
+            out.push_byte(0x7F)
+            ctx.ctrl_depth = ctx.ctrl_depth + 1
+            out.push_byte(0x41)
+            out.push_byte(0x01)
+            out.push_byte(0x05)
+            let _ = wasm_emit_expr(prog, inout ctx, e.right, TypeKind.TyBool, inout out)
+            out.push_byte(0x0B)
+            ctx.ctrl_depth = ctx.ctrl_depth - 1
+            return TypeKind.TyBool
+        }
+
+        let is_cmp = ast_str_eq(op, "==") || ast_str_eq(op, "!=") || ast_str_eq(op, "<") || ast_str_eq(op, "<=") || ast_str_eq(op, ">") || ast_str_eq(op, ">=")
+        let mut op_exp = expected_kind
+        if is_cmp {
+            op_exp = TypeKind.TyUnit
+        }
+
+        let left_node = prog.exprs[usize.from_i64(e.left)]
+        let mut lhs_k = TypeKind.TyI64
+        if left_node.kind == ExprKind.ExprInt && op_exp == TypeKind.TyUnit {
+            let r_inferred = wasm_infer_expr_kind(prog, ctx, e.right, TypeKind.TyUnit)
+            lhs_k = wasm_emit_expr(prog, inout ctx, e.left, r_inferred, inout out)
+            let _ = wasm_emit_expr(prog, inout ctx, e.right, lhs_k, inout out)
+        } else {
+            lhs_k = wasm_emit_expr(prog, inout ctx, e.left, op_exp, inout out)
+            let _ = wasm_emit_expr(prog, inout ctx, e.right, lhs_k, inout out)
+        }
+
+        let uns = wasm_is_unsigned(lhs_k)
+        if lhs_k == TypeKind.TyF64 {
+            if ast_str_eq(op, "+") { out.push_byte(0xA0) }
+            else if ast_str_eq(op, "-") { out.push_byte(0xA1) }
+            else if ast_str_eq(op, "*") { out.push_byte(0xA2) }
+            else if ast_str_eq(op, "/") { out.push_byte(0xA3) }
+            else if ast_str_eq(op, "==") { out.push_byte(0x61) }
+            else if ast_str_eq(op, "!=") { out.push_byte(0x62) }
+            else if ast_str_eq(op, "<") { out.push_byte(0x63) }
+            else if ast_str_eq(op, ">") { out.push_byte(0x64) }
+            else if ast_str_eq(op, "<=") { out.push_byte(0x65) }
+            else if ast_str_eq(op, ">=") { out.push_byte(0x66) }
+        } else if wasm_is_i32_family(lhs_k) {
+            if ast_str_eq(op, "+") { out.push_byte(0x6A) }
+            else if ast_str_eq(op, "-") { out.push_byte(0x6B) }
+            else if ast_str_eq(op, "*") { out.push_byte(0x6C) }
+            else if ast_str_eq(op, "/") {
+                if uns { out.push_byte(0x6E) } else { out.push_byte(0x6D) }
+            } else if ast_str_eq(op, "%") {
+                if uns { out.push_byte(0x70) } else { out.push_byte(0x6F) }
+            } else if ast_str_eq(op, "&") { out.push_byte(0x71) }
+            else if ast_str_eq(op, "|") { out.push_byte(0x72) }
+            else if ast_str_eq(op, "^") { out.push_byte(0x73) }
+            else if ast_str_eq(op, "<<") { out.push_byte(0x74) }
+            else if ast_str_eq(op, ">>") {
+                if uns { out.push_byte(0x76) } else { out.push_byte(0x75) }
+            } else if ast_str_eq(op, "==") { out.push_byte(0x46) }
+            else if ast_str_eq(op, "!=") { out.push_byte(0x47) }
+            else if ast_str_eq(op, "<") {
+                if uns { out.push_byte(0x49) } else { out.push_byte(0x48) }
+            } else if ast_str_eq(op, ">") {
+                if uns { out.push_byte(0x4B) } else { out.push_byte(0x4A) }
+            } else if ast_str_eq(op, "<=") {
+                if uns { out.push_byte(0x4D) } else { out.push_byte(0x4C) }
+            } else if ast_str_eq(op, ">=") {
+                if uns { out.push_byte(0x4F) } else { out.push_byte(0x4E) }
+            }
+        } else {
+            if ast_str_eq(op, "+") { out.push_byte(0x7C) }
+            else if ast_str_eq(op, "-") { out.push_byte(0x7D) }
+            else if ast_str_eq(op, "*") { out.push_byte(0x7E) }
+            else if ast_str_eq(op, "/") {
+                if uns { out.push_byte(0x80) } else { out.push_byte(0x7F) }
+            } else if ast_str_eq(op, "%") {
+                if uns { out.push_byte(0x82) } else { out.push_byte(0x81) }
+            } else if ast_str_eq(op, "&") { out.push_byte(0x83) }
+            else if ast_str_eq(op, "|") { out.push_byte(0x84) }
+            else if ast_str_eq(op, "^") { out.push_byte(0x85) }
+            else if ast_str_eq(op, "<<") { out.push_byte(0x86) }
+            else if ast_str_eq(op, ">>") {
+                if uns { out.push_byte(0x88) } else { out.push_byte(0x87) }
+            } else if ast_str_eq(op, "==") { out.push_byte(0x51) }
+            else if ast_str_eq(op, "!=") { out.push_byte(0x52) }
+            else if ast_str_eq(op, "<") {
+                if uns { out.push_byte(0x54) } else { out.push_byte(0x53) }
+            } else if ast_str_eq(op, ">") {
+                if uns { out.push_byte(0x56) } else { out.push_byte(0x55) }
+            } else if ast_str_eq(op, "<=") {
+                if uns { out.push_byte(0x58) } else { out.push_byte(0x57) }
+            } else if ast_str_eq(op, ">=") {
+                if uns { out.push_byte(0x5A) } else { out.push_byte(0x59) }
+            }
+        }
+
+        if is_cmp {
+            return TypeKind.TyBool
+        }
+        return lhs_k
+    }
+
+    if e.kind == ExprKind.ExprCall {
+        let wi = wasm_find_fn_idx(prog, ctx, e.name.as_str())
+        if wi >= 0 {
+            let fdef = prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]]
+            let mut ai: i64 = 0
+            while ai < e.arg_len {
+                let aid = prog.expr_ids[usize.from_i64(e.arg_start + ai)]
+                let mut exp_k = TypeKind.TyI64
+                if ai < fdef.param_len {
+                    exp_k = prog.params[usize.from_i64(fdef.param_start + ai)].ty.kind
+                }
+                let _ = wasm_emit_expr(prog, inout ctx, aid, exp_k, inout out)
+                ai = ai + 1
+            }
+            out.push_byte(0x10)
+            wasm_push_u32(inout out, u32.from_i64(wi))
+            return fdef.ret_ty.kind
+        }
+        return TypeKind.TyUnit
+    }
+
+    if e.kind == ExprKind.ExprMethod {
+        if e.left >= 0 && e.arg_len == 1 {
+            let recv = prog.exprs[usize.from_i64(e.left)]
+            if recv.kind == ExprKind.ExprIdent {
+                let rname = recv.name.as_str()
+                let mut to_k = TypeKind.TyUnit
+                if ast_str_eq(rname, "i64") { to_k = TypeKind.TyI64 }
+                else if ast_str_eq(rname, "u64") { to_k = TypeKind.TyU64 }
+                else if ast_str_eq(rname, "i32") { to_k = TypeKind.TyI32 }
+                else if ast_str_eq(rname, "u32") { to_k = TypeKind.TyU32 }
+                else if ast_str_eq(rname, "u8") { to_k = TypeKind.TyU8 }
+                else if ast_str_eq(rname, "f64") { to_k = TypeKind.TyF64 }
+                else if ast_str_eq(rname, "f32") { to_k = TypeKind.TyF32 }
+                if to_k != TypeKind.TyUnit {
+                    let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                    let ak = wasm_emit_expr(prog, inout ctx, a0, to_k, inout out)
+                    wasm_emit_conv(ak, to_k, inout out)
+                    return to_k
+                }
+            }
+        }
+        return TypeKind.TyUnit
+    }
+
+    if e.kind == ExprKind.ExprIf {
+        let res_k = wasm_infer_expr_kind(prog, ctx, e.right, expected_kind)
+        let _ = wasm_emit_expr(prog, inout ctx, e.left, TypeKind.TyBool, inout out)
+        out.push_byte(0x04)
+        if res_k == TypeKind.TyUnit {
+            out.push_byte(0x40)
+        } else {
+            out.push_byte(wasm_valtype_byte(res_k))
+        }
+        ctx.ctrl_depth = ctx.ctrl_depth + 1
+        let _ = wasm_emit_expr(prog, inout ctx, e.right, res_k, inout out)
+        out.push_byte(0x05)
+        let _ = wasm_emit_expr(prog, inout ctx, e.arg_start, res_k, inout out)
+        out.push_byte(0x0B)
+        ctx.ctrl_depth = ctx.ctrl_depth - 1
+        return res_k
+    }
+
+    return TypeKind.TyUnit
+}
+
+fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: StringBuilder) uses [Alloc] {
+    let s = prog.stmts[usize.from_i64(stmt_id)]
+
+    if s.kind == StmtKind.StmtLet {
+        let mut exp_k = TypeKind.TyUnit
+        if s.has_ty {
+            exp_k = s.ty.kind
+        }
+        let vk = wasm_emit_expr(prog, inout ctx, s.expr, exp_k, inout out)
+        let mut var_k = vk
+        if s.has_ty {
+            var_k = s.ty.kind
+        }
+        if var_k != TypeKind.TyUnit {
+            let lidx = wasm_alloc_local(inout ctx, s.name.as_str(), var_k)
+            out.push_byte(0x21)
+            wasm_push_u32(inout out, lidx)
+        }
+        return
+    }
+
+    if s.kind == StmtKind.StmtAssign {
+        let li = wasm_find_local(ctx, s.name.as_str())
+        if li < 0 {
+            return
+        }
+        let lty = ctx.local_tys[usize.from_i64(li)]
+        let lidx = ctx.local_idxs[usize.from_i64(li)]
+        let _ = wasm_emit_expr(prog, inout ctx, s.expr, lty, inout out)
+        out.push_byte(0x21)
+        wasm_push_u32(inout out, lidx)
+        return
+    }
+
+    if s.kind == StmtKind.StmtReturn {
+        if s.expr >= 0 {
+            let _ = wasm_emit_expr(prog, inout ctx, s.expr, ctx.ret_kind, inout out)
+        }
+        out.push_byte(0x0F)
+        return
+    }
+
+    if s.kind == StmtKind.StmtIf {
+        let _ = wasm_emit_expr(prog, inout ctx, s.expr, TypeKind.TyBool, inout out)
+        out.push_byte(0x04)
+        out.push_byte(0x40)
+        ctx.ctrl_depth = ctx.ctrl_depth + 1
+
+        let saved_then = ctx.local_names.len()
+        wasm_emit_stmt_range(prog, inout ctx, s.then_start, s.then_len, inout out)
+        wasm_pop_locals_to(inout ctx, saved_then)
+
+        if s.else_len > 0 {
+            out.push_byte(0x05)
+            let saved_else = ctx.local_names.len()
+            wasm_emit_stmt_range(prog, inout ctx, s.else_start, s.else_len, inout out)
+            wasm_pop_locals_to(inout ctx, saved_else)
+        }
+
+        out.push_byte(0x0B)
+        ctx.ctrl_depth = ctx.ctrl_depth - 1
+        return
+    }
+
+    if s.kind == StmtKind.StmtWhile {
+        out.push_byte(0x02)
+        out.push_byte(0x40)
+        ctx.ctrl_depth = ctx.ctrl_depth + 1
+        let break_abs = ctx.ctrl_depth
+
+        out.push_byte(0x03)
+        out.push_byte(0x40)
+        ctx.ctrl_depth = ctx.ctrl_depth + 1
+        let cont_abs = ctx.ctrl_depth
+
+        ctx.loop_break_depths.push(break_abs)
+        ctx.loop_cont_depths.push(cont_abs)
+
+        let _ = wasm_emit_expr(prog, inout ctx, s.expr, TypeKind.TyBool, inout out)
+        out.push_byte(0x45)
+        out.push_byte(0x0D)
+        wasm_push_u32(inout out, 1)
+
+        let saved_body = ctx.local_names.len()
+        wasm_emit_stmt_range(prog, inout ctx, s.then_start, s.then_len, inout out)
+        wasm_pop_locals_to(inout ctx, saved_body)
+
+        out.push_byte(0x0C)
+        wasm_push_u32(inout out, u32.from_i64(ctx.ctrl_depth - cont_abs))
+
+        out.push_byte(0x0B)
+        ctx.ctrl_depth = ctx.ctrl_depth - 1
+        out.push_byte(0x0B)
+        ctx.ctrl_depth = ctx.ctrl_depth - 1
+
+        let _ = ctx.loop_break_depths.pop()
+        let _ = ctx.loop_cont_depths.pop()
+        return
+    }
+
+    if s.kind == StmtKind.StmtBreak {
+        if ctx.loop_break_depths.len() > 0 {
+            let target = ctx.loop_break_depths[ctx.loop_break_depths.len() - 1]
+            out.push_byte(0x0C)
+            wasm_push_u32(inout out, u32.from_i64(ctx.ctrl_depth - target))
+        }
+        return
+    }
+
+    if s.kind == StmtKind.StmtContinue {
+        if ctx.loop_cont_depths.len() > 0 {
+            let target = ctx.loop_cont_depths[ctx.loop_cont_depths.len() - 1]
+            out.push_byte(0x0C)
+            wasm_push_u32(inout out, u32.from_i64(ctx.ctrl_depth - target))
+        }
+        return
+    }
+
+    if s.kind == StmtKind.StmtExpr {
+        if s.expr >= 0 {
+            let rk = wasm_emit_expr(prog, inout ctx, s.expr, TypeKind.TyUnit, inout out)
+            if rk != TypeKind.TyUnit {
+                out.push_byte(0x1A)
+            }
+        }
+        return
+    }
+}
+
+fn wasm_emit_stmt_range(prog: Program, inout ctx: WasmCtx, start: i64, len: i64, inout out: StringBuilder) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < len {
+        let sid = prog.stmt_ids[usize.from_i64(start + i)]
+        wasm_emit_stmt(prog, inout ctx, sid, inout out)
+        i = i + 1
+    }
+}
+
+pub fn emit_wasm_binary(prog: Program) -> String uses [Alloc] {
+    let mut fn_prog_idxs: Vec<usize> = Vec.new()
+    let mut fi: usize = 0
+    while fi < prog.fns.len() {
+        if wasm_fn_compatible(prog, prog.fns[fi]) {
+            fn_prog_idxs.push(fi)
+        }
+        fi = fi + 1
+    }
+
+    let mut ctx = WasmCtx(
+        fn_prog_idxs: fn_prog_idxs,
+        local_names: Vec.new(),
+        local_idxs: Vec.new(),
+        local_tys: Vec.new(),
+        decl_locals: Vec.new(),
+        ctrl_depth: 0,
+        loop_break_depths: Vec.new(),
+        loop_cont_depths: Vec.new(),
+        param_count: 0,
+        ret_kind: TypeKind.TyUnit,
+    )
+
+    // Section 1: Type section
+    let mut type_sb = StringBuilder.new()
+    if ctx.fn_prog_idxs.len() > 0 {
+        wasm_push_u32(inout type_sb, u32.from_usize(ctx.fn_prog_idxs.len()))
+        let mut wi: usize = 0
+        while wi < ctx.fn_prog_idxs.len() {
+            let fdef = prog.fns[ctx.fn_prog_idxs[wi]]
+            type_sb.push_byte(0x60)
+            wasm_push_u32(inout type_sb, u32.from_i64(fdef.param_len))
+            let mut pi: i64 = 0
+            while pi < fdef.param_len {
+                let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+                type_sb.push_byte(wasm_valtype_byte(p.ty.kind))
+                pi = pi + 1
+            }
+            if fdef.ret_ty.kind == TypeKind.TyUnit {
+                wasm_push_u32(inout type_sb, 0)
+            } else {
+                wasm_push_u32(inout type_sb, 1)
+                type_sb.push_byte(wasm_valtype_byte(fdef.ret_ty.kind))
+            }
+            wi = wi + 1
+        }
+    }
+
+    // Section 3: Function section
+    let mut func_sb = StringBuilder.new()
+    if ctx.fn_prog_idxs.len() > 0 {
+        wasm_push_u32(inout func_sb, u32.from_usize(ctx.fn_prog_idxs.len()))
+        let mut wi: usize = 0
+        while wi < ctx.fn_prog_idxs.len() {
+            wasm_push_u32(inout func_sb, u32.from_usize(wi))
+            wi = wi + 1
+        }
+    }
+
+    // Section 7: Export section
+    let mut exp_sb = StringBuilder.new()
+    if ctx.fn_prog_idxs.len() > 0 {
+        wasm_push_u32(inout exp_sb, u32.from_usize(ctx.fn_prog_idxs.len()))
+        let mut wi: usize = 0
+        while wi < ctx.fn_prog_idxs.len() {
+            let fdef = prog.fns[ctx.fn_prog_idxs[wi]]
+            if fdef.export_name.len() > 0 {
+                wasm_push_name(inout exp_sb, fdef.export_name.as_str())
+            } else {
+                wasm_push_name(inout exp_sb, fdef.name.as_str())
+            }
+            exp_sb.push_byte(0x00)
+            wasm_push_u32(inout exp_sb, u32.from_usize(wi))
+            wi = wi + 1
+        }
+    }
+
+    // Section 10: Code section
+    let mut code_sb = StringBuilder.new()
+    if ctx.fn_prog_idxs.len() > 0 {
+        wasm_push_u32(inout code_sb, u32.from_usize(ctx.fn_prog_idxs.len()))
+        let mut wi: usize = 0
+        while wi < ctx.fn_prog_idxs.len() {
+            let fdef = prog.fns[ctx.fn_prog_idxs[wi]]
+            ctx.local_names = Vec.new()
+            ctx.local_idxs = Vec.new()
+            ctx.local_tys = Vec.new()
+            ctx.decl_locals = Vec.new()
+            ctx.ctrl_depth = 0
+            ctx.loop_break_depths = Vec.new()
+            ctx.loop_cont_depths = Vec.new()
+            ctx.param_count = u32.from_i64(fdef.param_len)
+            ctx.ret_kind = fdef.ret_ty.kind
+
+            let mut pi: i64 = 0
+            while pi < fdef.param_len {
+                let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+                ctx.local_names.push(p.name)
+                ctx.local_idxs.push(u32.from_i64(pi))
+                ctx.local_tys.push(p.ty.kind)
+                pi = pi + 1
+            }
+
+            let mut body_sb = StringBuilder.new()
+            let mut ri: i64 = 0
+            while ri < fdef.req_len {
+                let rid = prog.expr_ids[usize.from_i64(fdef.req_start + ri)]
+                let _ = wasm_emit_expr(prog, inout ctx, rid, TypeKind.TyBool, inout body_sb)
+                body_sb.push_byte(0x45)
+                body_sb.push_byte(0x04)
+                body_sb.push_byte(0x40)
+                body_sb.push_byte(0x00)
+                body_sb.push_byte(0x0B)
+                ri = ri + 1
+            }
+            wasm_emit_stmt_range(prog, inout ctx, fdef.body_stmt_start, fdef.body_stmt_len, inout body_sb)
+            if fdef.ret_ty.kind != TypeKind.TyUnit {
+                body_sb.push_byte(0x00)
+            }
+            body_sb.push_byte(0x0B)
+            let body_bytes = body_sb.finish()
+
+            // Run-length encode declared locals
+            let mut run_counts: Vec<u32> = Vec.new()
+            let mut run_types: Vec<u8> = Vec.new()
+            let mut di: usize = 0
+            while di < ctx.decl_locals.len() {
+                let vt = ctx.decl_locals[di]
+                let nruns = run_types.len()
+                if nruns > 0 && run_types[nruns - 1] == vt {
+                    run_counts[nruns - 1] = run_counts[nruns - 1] + 1
+                } else {
+                    run_counts.push(1)
+                    run_types.push(vt)
+                }
+                di = di + 1
+            }
+
+            let mut fn_sb = StringBuilder.new()
+            wasm_push_u32(inout fn_sb, u32.from_usize(run_counts.len()))
+            let mut rki: usize = 0
+            while rki < run_counts.len() {
+                wasm_push_u32(inout fn_sb, run_counts[rki])
+                fn_sb.push_byte(run_types[rki])
+                rki = rki + 1
+            }
+            fn_sb.push_str(body_bytes.as_str())
+            let fn_bytes = fn_sb.finish()
+
+            wasm_push_u32(inout code_sb, u32.from_usize(fn_bytes.len()))
+            code_sb.push_str(fn_bytes.as_str())
+            wi = wi + 1
+        }
+    }
+
+    let type_sec = type_sb.finish()
+    let func_sec = func_sb.finish()
+    let exp_sec = exp_sb.finish()
+    let code_sec = code_sb.finish()
+
+    let mut mod_sb = StringBuilder.new()
+    // Wasm 1.0 magic & version: \0asm + 1
+    mod_sb.push_byte(0x00)
+    mod_sb.push_byte(0x61)
+    mod_sb.push_byte(0x73)
+    mod_sb.push_byte(0x6D)
+    mod_sb.push_byte(0x01)
+    mod_sb.push_byte(0x00)
+    mod_sb.push_byte(0x00)
+    mod_sb.push_byte(0x00)
+
+    wasm_push_section(inout mod_sb, 1, type_sec.as_str())
+    wasm_push_section(inout mod_sb, 3, func_sec.as_str())
+    wasm_push_section(inout mod_sb, 7, exp_sec.as_str())
+    wasm_push_section(inout mod_sb, 10, code_sec.as_str())
+
+    return mod_sb.finish()
+}
