@@ -269,4 +269,66 @@ static inline void faro_slice_bounds_check(
     }
 }
 
+/* Freestanding / kernel MMIO, zero-heap raw atomics, barriers, and CPU pause */
+static inline uint8_t faro_mmio_read_u8(size_t addr) {
+    return *(volatile const uint8_t *)(uintptr_t)addr;
+}
+
+static inline void faro_mmio_write_u8(size_t addr, uint8_t v) {
+    *(volatile uint8_t *)(uintptr_t)addr = v;
+}
+
+static inline uint32_t faro_mmio_read_u32(size_t addr) {
+    return *(volatile const uint32_t *)(uintptr_t)addr;
+}
+
+static inline void faro_mmio_write_u32(size_t addr, uint32_t v) {
+    *(volatile uint32_t *)(uintptr_t)addr = v;
+}
+
+static inline uint64_t faro_mmio_read_u64(size_t addr) {
+    return *(volatile const uint64_t *)(uintptr_t)addr;
+}
+
+static inline void faro_mmio_write_u64(size_t addr, uint64_t v) {
+    *(volatile uint64_t *)(uintptr_t)addr = v;
+}
+
+static inline uint64_t faro_atomic_raw_load_u64(size_t addr) {
+    return atomic_load_explicit((_Atomic uint64_t *)(uintptr_t)addr, memory_order_seq_cst);
+}
+
+static inline void faro_atomic_raw_store_u64(size_t addr, uint64_t v) {
+    atomic_store_explicit((_Atomic uint64_t *)(uintptr_t)addr, v, memory_order_seq_cst);
+}
+
+static inline bool faro_atomic_raw_cas_u64(size_t addr, uint64_t expected, uint64_t desired) {
+    uint64_t exp = expected;
+    return atomic_compare_exchange_strong_explicit(
+        (_Atomic uint64_t *)(uintptr_t)addr,
+        &exp,
+        desired,
+        memory_order_seq_cst,
+        memory_order_seq_cst
+    );
+}
+
+static inline uint64_t faro_atomic_raw_fetch_add_u64(size_t addr, uint64_t delta) {
+    return atomic_fetch_add_explicit((_Atomic uint64_t *)(uintptr_t)addr, delta, memory_order_seq_cst);
+}
+
+static inline void faro_hw_fence(void) {
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
+static inline void faro_hw_pause(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause");
+#else
+    atomic_signal_fence(memory_order_seq_cst);
+#endif
+}
+
 #endif /* FARO_RT_FREESTANDING_H */

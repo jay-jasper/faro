@@ -662,6 +662,15 @@ fn lsp_format_type_ref(ty: TypeRef) -> String uses [Alloc] {
         }
         return ty.name.as_str().to_string()
     }
+    if ty.kind == TypeKind.TyArray {
+        let mut sb = StringBuilder.new()
+        sb.push_str("[")
+        sb.push_str(ty.elem_name.as_str())
+        sb.push_str("; ")
+        sb.push_str(ty.array_len.to_string().as_str())
+        sb.push_str("]")
+        return sb.finish()
+    }
     if ty.kind == TypeKind.TyNamed && ty.elem_name.len() > 0 {
         let mut sb = StringBuilder.new()
         sb.push_str(ty.name.as_str())

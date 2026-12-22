@@ -1621,3 +1621,54 @@ fn test_project_git_manifest_and_lockfile() {
     assert(err2.len() == 0)
     assert(ast_str_eq(lock1.as_str(), lock2.as_str()))
 }
+
+@test
+fn test_os_kernel_primitives_frontend_and_codegen() {
+    let src = "@repr(C) @packed\nstruct Regs {\n    tag: u8,\n    len: u32,\n}\n@align(64) @section(\".bss.kernel\")\nstatic mut BITMAP: [u64; 8] = [0; 8]\nstatic CONST_VAL: u64 = 7\nextern \"C\" {\n    fn ext_switch(a: i64, b: i64) -> i64;\n}\nextern \"C\" fn ext_ping()\n@interrupt\nfn irq_tick() uses [Hardware] {\n    let p = Hardware.addr_of(BITMAP)\n    let _ = Hardware.atomic_fetch_add_u64(p, 1)\n}\n@panic_handler\nfn kpanic() uses [Hardware] {\n    while true {\n        Hardware.pause()\n    }\n}\npub fn boot(uart: usize) -> u64 uses [Hardware] {\n    BITMAP[0] = 3\n    let x = BITMAP[0]\n    Hardware.mmio_write_u32(uart, u32.from_u64(x))\n    Hardware.fence()\n    Hardware.asm(\"nop\")\n    let _ = ext_switch(1, 2)\n    ext_ping()\n    return CONST_VAL + Hardware.atomic_load_u64(Hardware.addr_of(CONST_VAL))\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.structs.len() == 1)
+    assert(prog.structs[0].is_repr_c)
+    assert(prog.structs[0].is_packed)
+    assert(prog.statics.len() == 2)
+    assert(prog.statics[0].is_mut)
+    assert(prog.statics[0].align_bytes == 64)
+    assert(ast_str_eq(prog.statics[0].section_name.as_str(), ".bss.kernel"))
+    assert(prog.statics[0].ty.kind == TypeKind.TyArray)
+    assert(prog.statics[0].ty.array_len == 8)
+    assert(!prog.statics[1].is_mut)
+    assert(prog.extern_fns.len() == 2)
+    assert(prog.fns[0].is_interrupt)
+    assert(prog.fns[1].is_panic_handler)
+
+    let diag = check_program_diag(prog)
+    assert(diag.msg.len() == 0)
+
+    let fs_c = emit_c11_freestanding(prog)
+    assert(fs_c.as_str().contains("#define FARO_HAS_PANIC_HANDLER 1"))
+    assert(fs_c.as_str().contains("#include \"faro_rt_freestanding.h\""))
+    assert(fs_c.as_str().contains("struct __attribute__((packed)) Faro_Regs"))
+    assert(fs_c.as_str().contains("_Alignas(64) __attribute__((section(\".bss.kernel\"))) uint64_t faro_stat_BITMAP[8] = {0};"))
+    assert(fs_c.as_str().contains("extern int64_t ext_switch(int64_t v_a, int64_t v_b);"))
+    assert(fs_c.as_str().contains("extern void ext_ping(void);"))
+    assert(fs_c.as_str().contains("__attribute__((used)) FaroUnit irq_tick(void)"))
+    assert(fs_c.as_str().contains("_Noreturn void faro_user_panic_handler(FaroPanicInfo info)"))
+    assert(fs_c.as_str().contains("faro_mmio_write_u32"))
+    assert(fs_c.as_str().contains("faro_hw_fence()"))
+    assert(fs_c.as_str().contains("__asm__ volatile(\"nop\")"))
+    assert(fs_c.as_str().contains("ext_switch("))
+    assert(fs_c.as_str().contains("ext_ping()"))
+
+    // Reject immutable static assignment
+    let mut bad1 = program_new()
+    parse_into_program("static RO: u64 = 1\nfn f() {\n    RO = 2\n}\n", inout bad1)
+    assert(bad1.error_msg.len() == 0)
+    assert(check_program_semantics(bad1).as_str().contains("E_IMMUTABLE_ASSIGN"))
+
+    // Reject Hardware.* without uses [Hardware]
+    let mut bad2 = program_new()
+    parse_into_program("fn f() {\n    Hardware.fence()\n}\n", inout bad2)
+    assert(bad2.error_msg.len() == 0)
+    assert(check_program_semantics(bad2).as_str().contains("E_MISSING_CAP"))
+}

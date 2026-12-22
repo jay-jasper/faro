@@ -16,6 +16,12 @@ struct FnAttrs {
     is_test: bool,
     is_bench: bool,
     export_name: String,
+    is_repr_c: bool,
+    is_packed: bool,
+    align_bytes: i64,
+    section_name: String,
+    is_panic_handler: bool,
+    is_interrupt: bool,
 }
 
 fn p_eof_token(p: Parser) -> Token {
@@ -286,6 +292,28 @@ fn p_parse_type_params(inout p: Parser, inout prog: Program) -> IdRange {
 }
 
 fn p_parse_type_ref(inout p: Parser, inout prog: Program) -> TypeRef {
+    if p_eat(inout p, TokKind.LBracket) {
+        let elem = p_parse_type_ref(inout p, inout prog)
+        let _ = p_expect(inout p, TokKind.Semi, "';'")
+        let len_tok = p_expect(inout p, TokKind.IntLit, "array length")
+        let _ = p_expect(inout p, TokKind.RBracket, "']'")
+        let sig_start = ast_push_type_ref(inout prog, elem)
+        let mut arr_name_sb = StringBuilder.new()
+        arr_name_sb.push_str("[")
+        arr_name_sb.push_str(elem.name.as_str())
+        arr_name_sb.push_str("; ")
+        arr_name_sb.push_str(len_tok.int_val.to_string().as_str())
+        arr_name_sb.push_str("]")
+        return TypeRef(
+            kind: TypeKind.TyArray,
+            name: arr_name_sb.finish(),
+            elem_name: elem.name,
+            elem_kind: elem.kind,
+            sig_start: sig_start,
+            sig_len: 1,
+            array_len: len_tok.int_val,
+        )
+    }
     if p_eat(inout p, TokKind.LParen) {
         let _ = p_expect(inout p, TokKind.RParen, "')'")
         return type_ref_unit()
@@ -317,6 +345,7 @@ fn p_parse_type_ref(inout p: Parser, inout prog: Program) -> TypeRef {
             elem_kind: ret_ty.kind,
             sig_start: sig_start,
             sig_len: sig_len,
+            array_len: 0,
         )
     }
     let name = p_expect_ident(inout p, "type name")
@@ -333,6 +362,7 @@ fn p_parse_type_ref(inout p: Parser, inout prog: Program) -> TypeRef {
             elem_kind: elem.kind,
             sig_start: sig_start,
             sig_len: 1,
+            array_len: 0,
         )
     }
     if kind == TypeKind.TyResult {
@@ -350,6 +380,7 @@ fn p_parse_type_ref(inout p: Parser, inout prog: Program) -> TypeRef {
             elem_kind: ok_ty.kind,
             sig_start: sig_start,
             sig_len: 2,
+            array_len: 0,
         )
     }
     if kind == TypeKind.TyMap {
@@ -367,6 +398,7 @@ fn p_parse_type_ref(inout p: Parser, inout prog: Program) -> TypeRef {
             elem_kind: val_ty.kind,
             sig_start: sig_start,
             sig_len: 2,
+            array_len: 0,
         )
     }
     if p_eat(inout p, TokKind.Lt) {
@@ -392,6 +424,7 @@ fn p_parse_type_ref(inout p: Parser, inout prog: Program) -> TypeRef {
                 elem_kind: targs[0].kind,
                 sig_start: sig_start,
                 sig_len: i64.from_usize(targs.len()),
+                array_len: 0,
             )
         }
     }
@@ -414,6 +447,7 @@ fn p_parse_ret_type(inout p: Parser, inout prog: Program) -> TypeRef {
             elem_kind: ret.kind,
             sig_start: sig_start,
             sig_len: 2,
+            array_len: 0,
         )
     }
     return ret
@@ -856,7 +890,10 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
             is_pub: false,
             is_test: false,
             is_bench: false,
+            is_panic_handler: false,
+            is_interrupt: false,
             export_name: "".to_string(),
+            section_name: "".to_string(),
             file_name: prog.cur_file.as_str().to_string(),
             tp_start: 0,
             tp_len: 0,
@@ -883,15 +920,39 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.LBracket {
         let _ = p_bump(inout p)
         let mut elems: Vec<i64> = Vec.new()
-        while !p.has_error && !p_at(p, TokKind.RBracket) && !p_at(p, TokKind.Eof) {
+        let mut repeat_count: i64 = 0
+        if !p_at(p, TokKind.RBracket) && !p_at(p, TokKind.Eof) {
             elems.push(p_parse_expr(inout p, inout prog, true))
-            if !p_eat(inout p, TokKind.Comma) {
-                break
+            if p_eat(inout p, TokKind.Semi) {
+                let len_tok = p_expect(inout p, TokKind.IntLit, "array repeat count")
+                repeat_count = len_tok.int_val
+            } else if p_eat(inout p, TokKind.Comma) {
+                while !p.has_error && !p_at(p, TokKind.RBracket) && !p_at(p, TokKind.Eof) {
+                    elems.push(p_parse_expr(inout p, inout prog, true))
+                    if !p_eat(inout p, TokKind.Comma) {
+                        break
+                    }
+                }
             }
         }
         let _ = p_expect(inout p, TokKind.RBracket, "']'")
         let erange = p_append_expr_ids(inout prog, elems)
-        return p_make_expr_call(inout prog, ExprKind.ExprArray, -1, "".to_string(), erange)
+        return ast_add_expr(inout prog, ExprNode(
+            kind: ExprKind.ExprArray,
+            int_val: repeat_count,
+            u64_val: 0,
+            bool_val: false,
+            str_val: "".to_string(),
+            name: "".to_string(),
+            op: "".to_string(),
+            left: -1,
+            right: -1,
+            arg_start: erange.start,
+            arg_len: erange.len,
+            field_init_start: 0,
+            field_init_len: 0,
+            cast_ty: type_ref_unit(),
+        ))
     }
     p_fail(inout p, tok, "expected expression")
     return -1
@@ -1052,6 +1113,7 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
                     elem_kind: targs[0].kind,
                     sig_start: sig_start,
                     sig_len: i64.from_usize(targs.len()),
+                    array_len: 0,
                 )
             }
             if p_at(p, TokKind.LBrace) && allow_struct_lit {
@@ -1829,7 +1891,7 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
     return p_finish_assign_or_expr_stmt(inout p, inout prog, lhs_id, stmt_line)
 }
 
-fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool) {
+fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, attrs: FnAttrs) {
     let _ = p_expect(inout p, TokKind.KwStruct, "'struct'")
     let name_tok = p_expect(inout p, TokKind.Ident, "struct name")
     let sname = name_tok.text
@@ -1851,6 +1913,9 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool) {
     ast_push_struct(inout prog, StructDef(
         name: sname,
         is_pub: is_pub,
+        is_repr_c: attrs.is_repr_c,
+        is_packed: attrs.is_packed,
+        align_bytes: attrs.align_bytes,
         tp_start: tp_range.start,
         tp_len: tp_range.len,
         field_start: fstart,
@@ -1913,7 +1978,7 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program, is_pub: bool) {
     ))
 }
 
-fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, impl_tps: Vec<String>, impl_self_ty: TypeRef, is_pub: bool, is_test: bool, is_bench: bool, export_name: str) {
+fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, impl_tps: Vec<String>, impl_self_ty: TypeRef, is_pub: bool, attrs: FnAttrs) {
     let _ = p_expect(inout p, TokKind.KwFn, "'fn'")
     let raw_fname_tok = p_expect(inout p, TokKind.Ident, "function name")
     let mut fname = raw_fname_tok.text
@@ -2014,9 +2079,12 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
     ast_push_fn(inout prog, FnDef(
         name: fname,
         is_pub: is_pub,
-        is_test: is_test,
-        is_bench: is_bench,
-        export_name: export_name.to_string(),
+        is_test: attrs.is_test,
+        is_bench: attrs.is_bench,
+        is_panic_handler: attrs.is_panic_handler,
+        is_interrupt: attrs.is_interrupt,
+        export_name: attrs.export_name,
+        section_name: attrs.section_name,
         file_name: prog.cur_file.as_str().to_string(),
         tp_start: tp_start,
         tp_len: tp_len,
@@ -2040,15 +2108,21 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
     ))
 }
 
-fn p_parse_fn_def(inout p: Parser, inout prog: Program, is_pub: bool, is_test: bool, is_bench: bool, export_name: str) {
+fn p_parse_fn_def(inout p: Parser, inout prog: Program, is_pub: bool, attrs: FnAttrs) {
     let empty_tps: Vec<String> = Vec.new()
-    p_parse_fn_def_named(inout p, inout prog, "", empty_tps, type_ref_unit(), is_pub, is_test, is_bench, export_name)
+    p_parse_fn_def_named(inout p, inout prog, "", empty_tps, type_ref_unit(), is_pub, attrs)
 }
 
 fn p_parse_attrs(inout p: Parser) -> FnAttrs {
     let mut is_test = false
     let mut is_bench = false
     let mut export_name = "".to_string()
+    let mut is_repr_c = false
+    let mut is_packed = false
+    let mut align_bytes: i64 = 0
+    let mut section_name = "".to_string()
+    let mut is_panic_handler = false
+    let mut is_interrupt = false
     while !p.has_error && p_eat(inout p, TokKind.At) {
         let attr_name = p_expect_ident(inout p, "attribute name")
         if ast_str_eq(attr_name.as_str(), "test") {
@@ -2066,12 +2140,128 @@ fn p_parse_attrs(inout p: Parser) -> FnAttrs {
             let sym_tok = p_expect(inout p, TokKind.StrLit, "export symbol string")
             export_name = sym_tok.text
             let _ = p_expect(inout p, TokKind.RParen, "')'")
+        } else if ast_str_eq(attr_name.as_str(), "repr") {
+            let _ = p_expect(inout p, TokKind.LParen, "'('")
+            while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
+                let rmode = p_expect_ident(inout p, "repr mode")
+                if ast_str_eq(rmode.as_str(), "C") {
+                    is_repr_c = true
+                } else if ast_str_eq(rmode.as_str(), "packed") {
+                    is_packed = true
+                }
+                if !p_eat(inout p, TokKind.Comma) {
+                    break
+                }
+            }
+            let _ = p_expect(inout p, TokKind.RParen, "')'")
+        } else if ast_str_eq(attr_name.as_str(), "packed") {
+            is_packed = true
+            if p_at(p, TokKind.LParen) {
+                p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
+            }
+        } else if ast_str_eq(attr_name.as_str(), "align") {
+            let _ = p_expect(inout p, TokKind.LParen, "'('")
+            let align_tok = p_expect(inout p, TokKind.IntLit, "alignment integer")
+            align_bytes = align_tok.int_val
+            let _ = p_expect(inout p, TokKind.RParen, "')'")
+        } else if ast_str_eq(attr_name.as_str(), "section") {
+            let _ = p_expect(inout p, TokKind.LParen, "'('")
+            let sec_tok = p_expect(inout p, TokKind.StrLit, "section name string")
+            section_name = sec_tok.text
+            let _ = p_expect(inout p, TokKind.RParen, "')'")
+        } else if ast_str_eq(attr_name.as_str(), "panic_handler") {
+            is_panic_handler = true
+            if p_at(p, TokKind.LParen) {
+                p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
+            }
+        } else if ast_str_eq(attr_name.as_str(), "interrupt") {
+            is_interrupt = true
+            if p_at(p, TokKind.LParen) {
+                p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
+            }
         } else if p_at(p, TokKind.LParen) {
             p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
         }
         p_skip_semis(inout p)
     }
-    return FnAttrs(is_test: is_test, is_bench: is_bench, export_name: export_name)
+    return FnAttrs(
+        is_test: is_test,
+        is_bench: is_bench,
+        export_name: export_name,
+        is_repr_c: is_repr_c,
+        is_packed: is_packed,
+        align_bytes: align_bytes,
+        section_name: section_name,
+        is_panic_handler: is_panic_handler,
+        is_interrupt: is_interrupt,
+    )
+}
+
+fn p_parse_static_def(inout p: Parser, inout prog: Program, is_pub: bool, attrs: FnAttrs) {
+    let _ = p_expect(inout p, TokKind.KwStatic, "'static'")
+    let is_mut = p_eat(inout p, TokKind.KwMut)
+    let name_tok = p_expect(inout p, TokKind.Ident, "static name")
+    let _ = p_expect(inout p, TokKind.Colon, "':'")
+    let ty = p_parse_type_ref(inout p, inout prog)
+    let _ = p_expect(inout p, TokKind.Eq, "'='")
+    let init_expr = p_parse_expr(inout p, inout prog, true)
+    ast_push_static(inout prog, StaticDef(
+        name: name_tok.text,
+        is_pub: is_pub,
+        is_mut: is_mut,
+        ty: ty,
+        init_expr: init_expr,
+        align_bytes: attrs.align_bytes,
+        section_name: attrs.section_name,
+        decl_line: name_tok.line,
+        decl_col: name_tok.col,
+    ))
+}
+
+fn p_parse_extern_fn_sig(inout p: Parser, inout prog: Program) {
+    let _ = p_eat(inout p, TokKind.KwPub)
+    let _ = p_expect(inout p, TokKind.KwFn, "'fn'")
+    let name_tok = p_expect(inout p, TokKind.Ident, "extern function name")
+    let _ = p_expect(inout p, TokKind.LParen, "'('")
+    let pstart = i64.from_usize(prog.params.len())
+    let mut pcount: i64 = 0
+    while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
+        let is_inout = p_eat(inout p, TokKind.KwInout)
+        let _ = p_eat(inout p, TokKind.KwTake)
+        let pname = p_expect_ident(inout p, "parameter name")
+        let _ = p_expect(inout p, TokKind.Colon, "':'")
+        let pty = p_parse_type_ref(inout p, inout prog)
+        ast_push_param(inout prog, ParamDef(name: pname, is_inout: is_inout, ty: pty))
+        pcount = pcount + 1
+        if !p_eat(inout p, TokKind.Comma) {
+            break
+        }
+    }
+    let _ = p_expect(inout p, TokKind.RParen, "')'")
+    let ret_ty = p_parse_ret_type(inout p, inout prog)
+    ast_push_extern_fn(inout prog, ExternFnDef(
+        name: name_tok.text,
+        param_start: pstart,
+        param_len: pcount,
+        ret_ty: ret_ty,
+        decl_line: name_tok.line,
+        decl_col: name_tok.col,
+    ))
+}
+
+fn p_parse_extern_def(inout p: Parser, inout prog: Program) {
+    let _ = p_expect(inout p, TokKind.KwExtern, "'extern'")
+    let _ = p_expect(inout p, TokKind.StrLit, "ABI string literal")
+    if p_eat(inout p, TokKind.LBrace) {
+        p_skip_semis(inout p)
+        while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
+            p_parse_extern_fn_sig(inout p, inout prog)
+            p_skip_semis(inout p)
+        }
+        let _ = p_expect(inout p, TokKind.RBrace, "'}'")
+    } else {
+        p_parse_extern_fn_sig(inout p, inout prog)
+    }
 }
 
 fn p_parse_trait_def(inout p: Parser, inout prog: Program, is_pub: bool) {
@@ -2192,6 +2382,7 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
                         elem_kind: targs[0].kind,
                         sig_start: sig_start2,
                         sig_len: i64.from_usize(targs.len()),
+                        array_len: 0,
                     )
                 }
             }
@@ -2209,6 +2400,7 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
                 elem_kind: args[0].kind,
                 sig_start: sig_start,
                 sig_len: i64.from_usize(args.len()),
+                array_len: 0,
             )
         }
     }
@@ -2235,7 +2427,7 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
             break
         }
         let is_pub = p_eat(inout p, TokKind.KwPub)
-        p_parse_fn_def_named(inout p, inout prog, type_name.as_str(), impl_tps, impl_self_ty, is_pub, attrs.is_test, attrs.is_bench, attrs.export_name.as_str())
+        p_parse_fn_def_named(inout p, inout prog, type_name.as_str(), impl_tps, impl_self_ty, is_pub, attrs)
         p_skip_semis(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
@@ -2276,7 +2468,7 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         return
     }
     if k == TokKind.KwStruct {
-        p_parse_struct_def(inout p, inout prog, is_pub)
+        p_parse_struct_def(inout p, inout prog, is_pub, attrs)
         return
     }
     if k == TokKind.KwEnum {
@@ -2291,11 +2483,19 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         p_parse_impl_def(inout p, inout prog)
         return
     }
-    if k == TokKind.KwFn {
-        p_parse_fn_def(inout p, inout prog, is_pub, attrs.is_test, attrs.is_bench, attrs.export_name.as_str())
+    if k == TokKind.KwStatic {
+        p_parse_static_def(inout p, inout prog, is_pub, attrs)
         return
     }
-    p_fail(inout p, p_cur(p), "expected top-level item (struct, enum, trait, impl, or fn)")
+    if k == TokKind.KwExtern {
+        p_parse_extern_def(inout p, inout prog)
+        return
+    }
+    if k == TokKind.KwFn {
+        p_parse_fn_def(inout p, inout prog, is_pub, attrs)
+        return
+    }
+    p_fail(inout p, p_cur(p), "expected top-level item (struct, enum, trait, impl, static, extern, or fn)")
 }
 
 pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {

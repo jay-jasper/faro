@@ -24,6 +24,7 @@ pub enum TypeKind {
     TyResult,
     TyFn,
     TyTaskScope,
+    TyArray,
 }
 
 pub struct TypeRef {
@@ -33,6 +34,7 @@ pub struct TypeRef {
     pub elem_kind: TypeKind,
     pub sig_start: i64,
     pub sig_len: i64,
+    pub array_len: i64,
 }
 
 pub struct FieldDef {
@@ -43,6 +45,9 @@ pub struct FieldDef {
 pub struct StructDef {
     pub name: String,
     pub is_pub: bool,
+    pub is_repr_c: bool,
+    pub is_packed: bool,
+    pub align_bytes: i64,
     pub tp_start: i64,
     pub tp_len: i64,
     pub field_start: i64,
@@ -78,7 +83,10 @@ pub struct FnDef {
     pub is_pub: bool,
     pub is_test: bool,
     pub is_bench: bool,
+    pub is_panic_handler: bool,
+    pub is_interrupt: bool,
     pub export_name: String,
+    pub section_name: String,
     pub file_name: String,
     pub tp_start: i64,
     pub tp_len: i64,
@@ -99,6 +107,27 @@ pub struct FnDef {
     pub is_closure: bool,
     pub cap_start: i64,
     pub cap_len: i64,
+}
+
+pub struct StaticDef {
+    pub name: String,
+    pub is_pub: bool,
+    pub is_mut: bool,
+    pub ty: TypeRef,
+    pub init_expr: i64,
+    pub align_bytes: i64,
+    pub section_name: String,
+    pub decl_line: i64,
+    pub decl_col: i64,
+}
+
+pub struct ExternFnDef {
+    pub name: String,
+    pub param_start: i64,
+    pub param_len: i64,
+    pub ret_ty: TypeRef,
+    pub decl_line: i64,
+    pub decl_col: i64,
 }
 
 pub struct TraitMethodDef {
@@ -227,6 +256,8 @@ pub struct Program {
     pub enums: Vec<EnumDef>,
     pub enum_variants: Vec<EnumVariantDef>,
     pub fns: Vec<FnDef>,
+    pub statics: Vec<StaticDef>,
+    pub extern_fns: Vec<ExternFnDef>,
     pub params: Vec<ParamDef>,
     pub traits: Vec<TraitDef>,
     pub trait_methods: Vec<TraitMethodDef>,
@@ -256,6 +287,7 @@ pub fn type_ref_unit() -> TypeRef uses [Alloc] {
         elem_kind: TypeKind.TyUnit,
         sig_start: 0,
         sig_len: 0,
+        array_len: 0,
     )
 }
 
@@ -267,6 +299,7 @@ pub fn type_ref_simple(kind: TypeKind, name: str) -> TypeRef uses [Alloc] {
         elem_kind: TypeKind.TyUnit,
         sig_start: 0,
         sig_len: 0,
+        array_len: 0,
     )
 }
 
@@ -278,6 +311,7 @@ pub fn type_ref_elem(kind: TypeKind, name: str, elem_name: str, elem_kind: TypeK
         elem_kind: elem_kind,
         sig_start: 0,
         sig_len: 0,
+        array_len: 0,
     )
 }
 
@@ -288,6 +322,8 @@ pub fn program_new() -> Program uses [Alloc] {
         enums: Vec.new(),
         enum_variants: Vec.new(),
         fns: Vec.new(),
+        statics: Vec.new(),
+        extern_fns: Vec.new(),
         params: Vec.new(),
         traits: Vec.new(),
         trait_methods: Vec.new(),
@@ -340,6 +376,14 @@ pub fn ast_push_enum_variant(inout prog: Program, v: EnumVariantDef) uses [Alloc
 
 pub fn ast_push_fn(inout prog: Program, f: FnDef) uses [Alloc] {
     prog.fns.push(f)
+}
+
+pub fn ast_push_static(inout prog: Program, s: StaticDef) uses [Alloc] {
+    prog.statics.push(s)
+}
+
+pub fn ast_push_extern_fn(inout prog: Program, ef: ExternFnDef) uses [Alloc] {
+    prog.extern_fns.push(ef)
 }
 
 pub fn ast_push_param(inout prog: Program, p: ParamDef) uses [Alloc] {
@@ -521,6 +565,19 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
         TypeKind.TyFn => {
             return ast_fn_type_c_name(prog, ty.sig_start, ty.sig_len)
         },
+        TypeKind.TyArray => {
+            let mut sb = StringBuilder.new()
+            sb.push_str("Arr_")
+            sb.push_str(ty.array_len.to_string().as_str())
+            sb.push_str("_")
+            if ty.sig_len >= 1 {
+                let inner = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                sb.push_str(inner.as_str())
+            } else {
+                sb.push_str(ty.elem_name.as_str())
+            }
+            return sb.finish()
+        },
         TypeKind.TyNamed => {
             if ty.sig_len > 0 {
                 let mut sb = StringBuilder.new()
@@ -577,6 +634,20 @@ pub fn ast_fn_type_c_name(prog: Program, sig_start: i64, sig_len: i64) -> String
 pub fn ast_type_human_name(prog: Program, ty: TypeRef) -> String uses [Alloc] {
     if ty.kind == TypeKind.TyFn {
         return ast_fn_type_human_name(prog, ty.sig_start, ty.sig_len)
+    }
+    if ty.kind == TypeKind.TyArray {
+        let mut sb = StringBuilder.new()
+        sb.push_str("[")
+        if ty.sig_len >= 1 {
+            let s = ast_type_human_name(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+            sb.push_str(s.as_str())
+        } else {
+            sb.push_str(ty.elem_name.as_str())
+        }
+        sb.push_str("; ")
+        sb.push_str(ty.array_len.to_string().as_str())
+        sb.push_str("]")
+        return sb.finish()
     }
     if ty.kind == TypeKind.TyVec || ty.kind == TypeKind.TySlice || ty.kind == TypeKind.TyOption {
         let mut sb = StringBuilder.new()

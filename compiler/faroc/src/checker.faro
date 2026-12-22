@@ -105,7 +105,7 @@ fn chk_check_type_ref(prog: Program, ty: TypeRef, tparams: Vec<String>) -> Strin
         }
         return "".to_string()
     }
-    if ty.kind == TypeKind.TyVec || ty.kind == TypeKind.TySlice || ty.kind == TypeKind.TyOption {
+    if ty.kind == TypeKind.TyVec || ty.kind == TypeKind.TySlice || ty.kind == TypeKind.TyOption || ty.kind == TypeKind.TyArray {
         if ty.sig_len > 0 {
             return chk_check_type_ref(prog, prog.type_refs[usize.from_i64(ty.sig_start)], tparams)
         }
@@ -212,6 +212,17 @@ fn chk_pop_vars_to(inout vars: Vec<ChkVar>, target_len: usize) uses [Alloc] {
     vars = kept
 }
 
+fn chk_find_static_idx(prog: Program, name: str) -> i64 {
+    let mut i: usize = 0
+    while i < prog.statics.len() {
+        if ast_str_eq(prog.statics[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
 fn chk_is_cap_namespace(name: str) -> bool {
     return ast_str_eq(name, "Fs") ||
         ast_str_eq(name, "Net") ||
@@ -219,7 +230,8 @@ fn chk_is_cap_namespace(name: str) -> bool {
         ast_str_eq(name, "Rand") ||
         ast_str_eq(name, "Process") ||
         ast_str_eq(name, "Env") ||
-        ast_str_eq(name, "Io")
+        ast_str_eq(name, "Io") ||
+        ast_str_eq(name, "Hardware")
 }
 
 fn chk_has_cap(uses_caps: str, cap: str) -> bool {
@@ -476,6 +488,19 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
     if s.kind == StmtKind.StmtAssign {
         let vidx = chk_find_var(ctx, s.name.as_str())
         if vidx < 0 {
+            let st_idx = chk_find_static_idx(prog, s.name.as_str())
+            if st_idx >= 0 {
+                if !prog.statics[usize.from_i64(st_idx)].is_mut {
+                    let mut sb = StringBuilder.new()
+                    sb.push_str("E_IMMUTABLE_ASSIGN: cannot assign to immutable static '")
+                    sb.push_str(s.name.as_str())
+                    sb.push_str("'")
+                    chk_set_err(inout ctx, sb.finish(), s.line, 0)
+                    return
+                }
+                chk_check_expr(prog, inout ctx, s.expr, s.line)
+                return
+            }
             let mut sb = StringBuilder.new()
             sb.push_str("E_UNDEFINED_IDENT: undefined variable '")
             sb.push_str(s.name.as_str())
@@ -500,6 +525,20 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         return
     }
     if s.kind == StmtKind.StmtIndexAssign {
+        if s.target_expr >= 0 {
+            let t = prog.exprs[usize.from_i64(s.target_expr)]
+            if t.kind == ExprKind.ExprIdent && chk_find_var(ctx, t.name.as_str()) < 0 {
+                let st_idx = chk_find_static_idx(prog, t.name.as_str())
+                if st_idx >= 0 && !prog.statics[usize.from_i64(st_idx)].is_mut {
+                    let mut sb = StringBuilder.new()
+                    sb.push_str("E_IMMUTABLE_ASSIGN: cannot assign to immutable static '")
+                    sb.push_str(t.name.as_str())
+                    sb.push_str("'")
+                    chk_set_err(inout ctx, sb.finish(), s.line, 0)
+                    return
+                }
+            }
+        }
         chk_check_expr(prog, inout ctx, s.target_expr, s.line)
         chk_check_expr(prog, inout ctx, s.idx_expr, s.line)
         chk_check_expr(prog, inout ctx, s.expr, s.line)
@@ -782,6 +821,66 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
             }
         }
         fni = fni + 1
+    }
+
+    let empty_tparams: Vec<String> = Vec.new()
+    let mut seen_statics: Vec<String> = Vec.new()
+    let mut sti: usize = 0
+    while sti < prog.statics.len() {
+        let sdef = prog.statics[sti]
+        if chk_has_str(seen_statics, sdef.name.as_str()) {
+            return CheckDiag(
+                msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate static", sdef.name.as_str()),
+                line: sdef.decl_line,
+                col: sdef.decl_col,
+            )
+        }
+        seen_statics.push(sdef.name)
+        let st_err = chk_check_type_ref(prog, sdef.ty, empty_tparams)
+        if st_err.len() > 0 {
+            return CheckDiag(
+                msg: st_err,
+                line: sdef.decl_line,
+                col: sdef.decl_col,
+            )
+        }
+        sti = sti + 1
+    }
+
+    let mut seen_externs: Vec<String> = Vec.new()
+    let mut exi: usize = 0
+    while exi < prog.extern_fns.len() {
+        let ef = prog.extern_fns[exi]
+        if chk_has_str(seen_externs, ef.name.as_str()) {
+            return CheckDiag(
+                msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate extern fn", ef.name.as_str()),
+                line: ef.decl_line,
+                col: ef.decl_col,
+            )
+        }
+        seen_externs.push(ef.name)
+        let mut pi: i64 = 0
+        while pi < ef.param_len {
+            let p = prog.params[usize.from_i64(ef.param_start + pi)]
+            let perr = chk_check_type_ref(prog, p.ty, empty_tparams)
+            if perr.len() > 0 {
+                return CheckDiag(
+                    msg: perr,
+                    line: ef.decl_line,
+                    col: ef.decl_col,
+                )
+            }
+            pi = pi + 1
+        }
+        let rerr = chk_check_type_ref(prog, ef.ret_ty, empty_tparams)
+        if rerr.len() > 0 {
+            return CheckDiag(
+                msg: rerr,
+                line: ef.decl_line,
+                col: ef.decl_col,
+            )
+        }
+        exi = exi + 1
     }
 
     let mut iti: usize = 0

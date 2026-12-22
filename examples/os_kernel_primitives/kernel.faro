@@ -1,0 +1,118 @@
+@repr(C) @packed
+struct UartPacket {
+    tag: u8,
+    len: u32,
+}
+
+@align(64)
+static mut PAGE_BITMAP: [u64; 8] = [0; 8]
+
+static mut KERNEL_LOCK: u64 = 0
+static mut IRQ_TICKS: u64 = 0
+
+extern "C" {
+    fn host_context_switch(from_id: i64, to_id: i64) -> i64;
+}
+
+@interrupt
+fn timer_isr() uses [Hardware] {
+    let ticks_addr = Hardware.addr_of(IRQ_TICKS)
+    let _ = Hardware.atomic_fetch_add_u64(ticks_addr, 1)
+}
+
+@panic_handler
+fn kernel_panic() uses [Hardware] {
+    while true {
+        Hardware.pause()
+    }
+}
+
+fn alloc_page() -> i64 {
+    let mut word_idx: i64 = 0
+    while word_idx < 8 {
+        let w = PAGE_BITMAP[word_idx]
+        if w != 0xFFFFFFFFFFFFFFFF {
+            let mut bit: i64 = 0
+            while bit < 64 {
+                let one: u64 = 1
+                let mask = one << u64.from_i64(bit)
+                if (w & mask) == 0 {
+                    PAGE_BITMAP[word_idx] = w | mask
+                    return word_idx * 64 + bit
+                }
+                bit = bit + 1
+            }
+        }
+        word_idx = word_idx + 1
+    }
+    return -1
+}
+
+fn free_page(idx: i64) {
+    if idx < 0 || idx >= 512 {
+        return
+    }
+    let word_idx = idx / 64
+    let bit = u64.from_i64(idx % 64)
+    let one: u64 = 1
+    let mask = one << bit
+    let w = PAGE_BITMAP[word_idx]
+    PAGE_BITMAP[word_idx] = w & (mask ^ 0xFFFFFFFFFFFFFFFF)
+}
+
+@export("kernel_irq_ticks")
+pub fn kernel_irq_ticks() -> u64 uses [Hardware] {
+    return Hardware.atomic_load_u64(Hardware.addr_of(IRQ_TICKS))
+}
+
+@export("kernel_boot")
+pub fn kernel_boot(uart_addr: usize) -> i64 uses [Hardware] {
+    let lock_addr = Hardware.addr_of(KERNEL_LOCK)
+    while !Hardware.atomic_cas_u64(lock_addr, 0, 1) {
+        Hardware.pause()
+    }
+
+    let msg = "FARO KERNEL OK\n"
+    let pkt = UartPacket(tag: 0x55, len: u32.from_usize(msg.len()))
+    if pkt.tag != 0x55 || pkt.len != 15 {
+        Hardware.atomic_store_u64(lock_addr, 0)
+        return -2
+    }
+
+    let mut i: usize = 0
+    let n = msg.len()
+    while i < n {
+        let ch = u32.from_u8(msg.byte_at(i))
+        Hardware.mmio_write_u32(uart_addr + i * 4, ch)
+        i = i + 1
+    }
+    if Hardware.mmio_read_u32(uart_addr) != 0x46 {
+        Hardware.atomic_store_u64(lock_addr, 0)
+        return -3
+    }
+
+    Hardware.fence()
+    Hardware.asm("nop")
+
+    let p0 = alloc_page()
+    let p1 = alloc_page()
+    if p0 != 0 || p1 != 1 {
+        Hardware.atomic_store_u64(lock_addr, 0)
+        return -4
+    }
+    free_page(p0)
+    let p2 = alloc_page()
+    if p2 != 0 {
+        Hardware.atomic_store_u64(lock_addr, 0)
+        return -5
+    }
+
+    let sw = host_context_switch(1, 2)
+    if sw != 3 {
+        Hardware.atomic_store_u64(lock_addr, 0)
+        return -6
+    }
+
+    Hardware.atomic_store_u64(lock_addr, 0)
+    return 42
+}

@@ -30,6 +30,8 @@ pub enum TokKind {
     KwUse,
     KwModule,
     KwMod,
+    KwStatic,
+    KwExtern,
     Ident,
     IntLit,
     FloatLit,
@@ -231,6 +233,12 @@ fn lex_keyword_kind(s: str) -> TokKind {
     }
     if ast_str_eq(s, "mod") {
         return TokKind.KwMod
+    }
+    if ast_str_eq(s, "static") {
+        return TokKind.KwStatic
+    }
+    if ast_str_eq(s, "extern") {
+        return TokKind.KwExtern
     }
     return TokKind.Ident
 }
