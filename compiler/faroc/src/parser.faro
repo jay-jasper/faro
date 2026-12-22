@@ -1578,7 +1578,7 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program) {
     ))
 }
 
-fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, is_test: bool, export_name: str) {
+fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, is_pub: bool, is_test: bool, export_name: str) {
     let _ = p_expect(inout p, TokKind.KwFn, "'fn'")
     let raw_fname = p_expect_ident(inout p, "function name")
     let mut fname = raw_fname
@@ -1646,6 +1646,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, is
     let body = p_parse_block(inout p, inout prog)
     ast_push_fn(inout prog, FnDef(
         name: fname,
+        is_pub: is_pub,
         is_test: is_test,
         export_name: export_name.to_string(),
         param_start: pstart,
@@ -1660,8 +1661,8 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, is
     ))
 }
 
-fn p_parse_fn_def(inout p: Parser, inout prog: Program, is_test: bool, export_name: str) {
-    p_parse_fn_def_named(inout p, inout prog, "", is_test, export_name)
+fn p_parse_fn_def(inout p: Parser, inout prog: Program, is_pub: bool, is_test: bool, export_name: str) {
+    p_parse_fn_def_named(inout p, inout prog, "", is_pub, is_test, export_name)
 }
 
 fn p_parse_attrs(inout p: Parser) -> FnAttrs {
@@ -1707,8 +1708,8 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
         if p.has_error || p_at(p, TokKind.RBrace) || p_at(p, TokKind.Eof) {
             break
         }
-        let _ = p_eat(inout p, TokKind.KwPub)
-        p_parse_fn_def_named(inout p, inout prog, type_name.as_str(), attrs.is_test, attrs.export_name.as_str())
+        let is_pub = p_eat(inout p, TokKind.KwPub)
+        p_parse_fn_def_named(inout p, inout prog, type_name.as_str(), is_pub, attrs.is_test, attrs.export_name.as_str())
         p_skip_semis(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
@@ -1719,7 +1720,7 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
     if p.has_error || p_at(p, TokKind.Eof) {
         return
     }
-    let _ = p_eat(inout p, TokKind.KwPub)
+    let is_pub = p_eat(inout p, TokKind.KwPub)
     let k = p_kind(p)
     if k == TokKind.KwModule || k == TokKind.KwMod {
         let _ = p_bump(inout p)
@@ -1761,7 +1762,7 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         return
     }
     if k == TokKind.KwFn {
-        p_parse_fn_def(inout p, inout prog, attrs.is_test, attrs.export_name.as_str())
+        p_parse_fn_def(inout p, inout prog, is_pub, attrs.is_test, attrs.export_name.as_str())
         return
     }
     p_fail(inout p, p_cur(p), "expected top-level item (struct, enum, impl, or fn)")

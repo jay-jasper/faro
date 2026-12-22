@@ -214,6 +214,39 @@ fn test_freestanding_export_and_codegen() {
     assert(fs_c.as_str().contains("int64_t custom_entry("))
 }
 
+@test
+fn test_c_abi_header_and_library_codegen() {
+    let src = "fn priv_helper(x: i64) -> i64 {\n    return x * 2\n}\npub fn add_vals(a: i64, b: i64) -> i64 {\n    return priv_helper(a) + b\n}\npub fn touch_unit(flag: bool) -> () {\n    let _ = flag\n}\npub fn skip_slice(xs: Slice<i64>) -> i64 {\n    return 0\n}\n@export(\"custom_c_sym\")\npub fn custom_fn(v: u8) -> bool {\n    return v == 0x37\n}\n@test\nfn ignored_test() {\n    assert(true)\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(!prog.fns[0].is_pub)
+    assert(prog.fns[1].is_pub)
+
+    let hdr = emit_c_abi_header(prog, "demo_lib".to_string())
+    assert(hdr.as_str().contains("#ifndef DEMO_LIB_API_H"))
+    assert(hdr.as_str().contains("extern \"C\""))
+    assert(!hdr.as_str().contains("faro_rt.h"))
+    assert(!hdr.as_str().contains("FaroUnit"))
+    assert(!hdr.as_str().contains("priv_helper"))
+    assert(!hdr.as_str().contains("skip_slice"))
+    assert(!hdr.as_str().contains("ignored_test"))
+    assert(hdr.as_str().contains("int64_t demo_lib_add_vals(int64_t a, int64_t b);"))
+    assert(hdr.as_str().contains("void demo_lib_touch_unit(bool flag);"))
+    assert(hdr.as_str().contains("bool custom_c_sym(uint8_t v);"))
+    assert(hdr.as_str().contains("int64_t demo_lib_live_allocs(void);"))
+
+    let lib_c = emit_c_abi_library_c(prog, "demo_lib".to_string())
+    assert(!lib_c.as_str().contains("int main("))
+    assert(!lib_c.as_str().contains("ignored_test"))
+    assert(lib_c.as_str().contains("static int64_t faro_fn_priv_helper("))
+    assert(lib_c.as_str().contains("static int64_t faro_fn_add_vals("))
+    assert(lib_c.as_str().contains("int64_t demo_lib_add_vals(int64_t a, int64_t b) {\n    return faro_fn_add_vals(a, b);\n}"))
+    assert(lib_c.as_str().contains("void demo_lib_touch_unit(bool flag) {\n    (void)faro_fn_touch_unit(flag);\n}"))
+    assert(lib_c.as_str().contains("bool custom_c_sym(uint8_t v) {\n    return faro_fn_custom_fn(v);\n}"))
+    assert(lib_c.as_str().contains("int64_t demo_lib_live_allocs(void) {\n    return faro_rt_live_allocs();\n}"))
+}
+
 fn helper_read_dir_ok(path: str) -> Result<Vec<String>, IoErr> {
     return Fs.read_dir(path)
 }

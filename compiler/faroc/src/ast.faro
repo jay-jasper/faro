@@ -59,6 +59,7 @@ pub struct ParamDef {
 
 pub struct FnDef {
     pub name: String,
+    pub is_pub: bool,
     pub is_test: bool,
     pub export_name: String,
     pub param_start: i64,

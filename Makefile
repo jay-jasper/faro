@@ -19,9 +19,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -54,6 +54,12 @@ test-std: build/faroc
 test-compiler: build/faroc
 	@mkdir -p build
 	./build/faroc test --rt runtime -o build/test_faroc $(COMPILER_TEST_SRCS)
+
+test-c-abi: build/faroc
+	@mkdir -p build
+	./build/faroc build --emit=lib --rt runtime --prefix faro_core --header build/faro_core_api.h -o build/libfaro_core.a std/core
+	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild examples/c_abi_embed/host.c build/libfaro_core.a -pthread -o build/c_abi_host
+	./build/c_abi_host
 
 clean:
 	rm -rf build
