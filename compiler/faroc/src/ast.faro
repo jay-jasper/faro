@@ -41,6 +41,7 @@ pub struct FieldDef {
 
 pub struct StructDef {
     pub name: String,
+    pub is_pub: bool,
     pub tp_start: i64,
     pub tp_len: i64,
     pub field_start: i64,
@@ -57,6 +58,7 @@ pub struct EnumVariantDef {
 
 pub struct EnumDef {
     pub name: String,
+    pub is_pub: bool,
     pub var_start: i64,
     pub var_len: i64,
     pub has_payload: bool,
@@ -75,6 +77,7 @@ pub struct FnDef {
     pub is_pub: bool,
     pub is_test: bool,
     pub export_name: String,
+    pub file_name: String,
     pub tp_start: i64,
     pub tp_len: i64,
     pub param_start: i64,
@@ -126,6 +129,7 @@ pub struct StmtNode {
     pub else_len: i64,
     pub arm_start: i64,
     pub arm_len: i64,
+    pub line: i64,
 }
 
 pub struct MatchArm {
@@ -204,6 +208,7 @@ pub struct Program {
     pub expr_ids: Vec<i64>,
     pub field_inits: Vec<FieldInit>,
     pub closure_count: i64,
+    pub cur_file: String,
     pub error_msg: String,
     pub error_line: i64,
     pub error_col: i64,
@@ -260,6 +265,7 @@ pub fn program_new() -> Program uses [Alloc] {
         expr_ids: Vec.new(),
         field_inits: Vec.new(),
         closure_count: 0,
+        cur_file: "".to_string(),
         error_msg: "".to_string(),
         error_line: 0,
         error_col: 0,

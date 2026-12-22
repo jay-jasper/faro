@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 PREFIX ?= /usr/local
-DIST_VERSION ?= 0.4.0
+DIST_VERSION ?= 0.5.0
 
 COMPILER_SRCS := \
 	compiler/faroc/src/ast.faro \
@@ -11,6 +11,8 @@ COMPILER_SRCS := \
 	compiler/faroc/src/checker.faro \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/src/lsp.faro \
+	compiler/faroc/src/verify.faro \
+	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/main.faro
 
 COMPILER_TEST_SRCS := \
@@ -21,11 +23,13 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/checker.faro \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/src/lsp.faro \
+	compiler/faroc/src/verify.faro \
+	compiler/faroc/src/doc.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-examples install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-examples test-verify-doc install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-examples
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-examples test-verify-doc
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -75,6 +79,20 @@ test-examples: build/faroc
 	@mkdir -p build
 	./build/faroc test --rt runtime -o build/test_api_server examples/api_server
 	./build/faroc test --rt runtime -o build/test_csv_cli examples/csv_cli
+
+test-verify-doc: build/faroc
+	@mkdir -p build
+	@if command -v z3 >/dev/null 2>&1 || [ -x /opt/homebrew/bin/z3 ]; then \
+		./build/faroc verify std/core | tee build/verify_core.out; \
+		grep -q "verify clamp_i64 ... PROVED (Z3)" build/verify_core.out; \
+		grep -q "verify abs_i64 ... PROVED (Z3)" build/verify_core.out; \
+	else \
+		echo "z3 not found; skipping live Z3 assertion"; \
+	fi
+	./build/faroc doc -o build/core_doc.md std/core
+	grep -q "clamp_i64" build/core_doc.md
+	./build/faroc build --debug --rt runtime -o build/debug_smoke examples/csv_cli
+	grep -q "#line " build/debug_smoke.c
 
 install: build/faroc
 	install -d $(PREFIX)/bin $(PREFIX)/share/faro

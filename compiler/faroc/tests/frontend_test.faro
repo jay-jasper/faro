@@ -968,3 +968,50 @@ fn test_task_spawn_parallel_threads() {
     Task.scope_end(sc2)
     assert(c2.load() == 20)
 }
+
+@test
+fn test_debug_line_directives_codegen() {
+    let src = "pub fn calc(x: i64) -> i64 {\n    let y = x + 1\n    if y > 0 {\n        return y\n    }\n    return 0\n}\n"
+    let mut prog = program_new()
+    prog.cur_file = "demo_debug.faro".to_string()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+    assert(prog.fns.len() == 1)
+    assert(ast_str_eq(prog.fns[0].file_name.as_str(), "demo_debug.faro"))
+    assert(prog.stmts.len() >= 4)
+    assert(prog.stmts[0].line == 2)
+
+    let dbg_c = emit_c11_program_debug(prog, false, true)
+    assert(dbg_c.as_str().contains("#line 1 \"demo_debug.faro\""))
+    assert(dbg_c.as_str().contains("#line 2 \"demo_debug.faro\""))
+    assert(dbg_c.as_str().contains("#line 3 \"demo_debug.faro\""))
+    assert(dbg_c.as_str().contains("#line 4 \"demo_debug.faro\""))
+    assert(dbg_c.as_str().contains("#line 6 \"demo_debug.faro\""))
+
+    let rel_c = emit_c11_program(prog, false)
+    assert(!rel_c.as_str().contains("#line "))
+}
+
+@test
+fn test_generate_markdown_doc() {
+    let src = "struct PrivS { a: i64 }\npub struct Config {\n    pub host: String,\n    pub port: i64,\n}\nenum PrivE { A }\npub enum Outcome {\n    OkVal(i64),\n    Empty,\n}\nfn helper(x: i64) -> i64 { return x }\npub fn clamp_pos(x: i64) -> i64\ncontract {\n    require x >= 0\n    ensure result >= 0\n} {\n    return x\n}\npub fn log_msg(msg: str) uses [Alloc, Io] {\n    Io.print(msg)\n}\n@test\nfn doc_skip_test() {\n    assert(true)\n}\n"
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(prog.error_msg.len() == 0)
+
+    let md = generate_markdown_doc(prog, "Demo API".to_string())
+    assert(md.as_str().starts_with("# Demo API\n\n"))
+    assert(md.as_str().contains("pub struct Config"))
+    assert(md.as_str().contains("host: String"))
+    assert(!md.as_str().contains("PrivS"))
+    assert(md.as_str().contains("pub enum Outcome"))
+    assert(md.as_str().contains("OkVal(i64)"))
+    assert(!md.as_str().contains("PrivE"))
+    assert(md.as_str().contains("pub fn clamp_pos(x: i64) -> i64"))
+    assert(md.as_str().contains("`pure`"))
+    assert(md.as_str().contains("`contract`"))
+    assert(md.as_str().contains("pub fn log_msg(msg: str)"))
+    assert(md.as_str().contains("uses [Alloc, Io]"))
+    assert(!md.as_str().contains("helper("))
+    assert(!md.as_str().contains("doc_skip_test"))
+}

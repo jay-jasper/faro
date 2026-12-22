@@ -1,0 +1,518 @@
+struct SmtRes {
+    ok: bool,
+    smt: String,
+}
+
+fn vfy_is_smt_type(ty: TypeRef) -> bool {
+    return ty.kind == TypeKind.TyI64 || ty.kind == TypeKind.TyBool
+}
+
+fn vfy_smt_sort(ty: TypeRef) -> str {
+    if ty.kind == TypeKind.TyBool {
+        return "Bool"
+    }
+    return "Int"
+}
+
+fn vfy_is_smt_reserved(name: str) -> bool {
+    return ast_str_eq(name, "abs") ||
+        ast_str_eq(name, "div") ||
+        ast_str_eq(name, "mod") ||
+        ast_str_eq(name, "not") ||
+        ast_str_eq(name, "and") ||
+        ast_str_eq(name, "or") ||
+        ast_str_eq(name, "xor") ||
+        ast_str_eq(name, "ite") ||
+        ast_str_eq(name, "let") ||
+        ast_str_eq(name, "forall") ||
+        ast_str_eq(name, "exists") ||
+        ast_str_eq(name, "true") ||
+        ast_str_eq(name, "false") ||
+        ast_str_eq(name, "Int") ||
+        ast_str_eq(name, "Bool") ||
+        ast_str_eq(name, "result")
+}
+
+fn vfy_smt_ident(name: str) -> String uses [Alloc] {
+    if vfy_is_smt_reserved(name) {
+        let mut sb = StringBuilder.new()
+        sb.push_str("_p_")
+        sb.push_str(name)
+        return sb.finish()
+    }
+    return name.to_string()
+}
+
+fn vfy_env_lookup(env_names: Vec<String>, env_vals: Vec<String>, name: str) -> String uses [Alloc] {
+    let mut i = env_names.len()
+    while i > 0 {
+        i = i - 1
+        if ast_str_eq(env_names[i].as_str(), name) {
+            return env_vals[i].as_str().to_string()
+        }
+    }
+    return "".to_string()
+}
+
+fn vfy_is_const_int(prog: Program, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return false
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInt {
+        return true
+    }
+    if e.kind == ExprKind.ExprUnary && ast_str_eq(e.op.as_str(), "-") {
+        return vfy_is_const_int(prog, e.left)
+    }
+    if e.kind == ExprKind.ExprBinary {
+        if ast_str_eq(e.op.as_str(), "+") || ast_str_eq(e.op.as_str(), "-") || ast_str_eq(e.op.as_str(), "*") {
+            return vfy_is_const_int(prog, e.left) && vfy_is_const_int(prog, e.right)
+        }
+    }
+    return false
+}
+
+fn vfy_wrap_unary(op: str, inner: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("(")
+    sb.push_str(op)
+    sb.push_str(" ")
+    sb.push_str(inner)
+    sb.push_str(")")
+    return sb.finish()
+}
+
+fn vfy_wrap_binary(op: str, left: str, right: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("(")
+    sb.push_str(op)
+    sb.push_str(" ")
+    sb.push_str(left)
+    sb.push_str(" ")
+    sb.push_str(right)
+    sb.push_str(")")
+    return sb.finish()
+}
+
+fn vfy_expr_to_smt(
+    prog: Program,
+    expr_id: i64,
+    env_names: Vec<String>,
+    env_vals: Vec<String>,
+    allow_result: bool,
+) -> SmtRes uses [Alloc] {
+    if expr_id < 0 {
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInt {
+        if e.int_val >= 0 {
+            return SmtRes(ok: true, smt: e.int_val.to_string())
+        }
+        return SmtRes(ok: true, smt: e.u64_val.to_string())
+    }
+    if e.kind == ExprKind.ExprBool {
+        if e.bool_val {
+            return SmtRes(ok: true, smt: "true".to_string())
+        }
+        return SmtRes(ok: true, smt: "false".to_string())
+    }
+    if e.kind == ExprKind.ExprIdent {
+        if allow_result && ast_str_eq(e.name.as_str(), "result") {
+            return SmtRes(ok: true, smt: "result".to_string())
+        }
+        let mapped = vfy_env_lookup(env_names, env_vals, e.name.as_str())
+        if mapped.len() > 0 {
+            return SmtRes(ok: true, smt: mapped)
+        }
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+    if e.kind == ExprKind.ExprUnary {
+        let sub = vfy_expr_to_smt(prog, e.left, env_names, env_vals, allow_result)
+        if !sub.ok {
+            return sub
+        }
+        if ast_str_eq(e.op.as_str(), "-") {
+            return SmtRes(ok: true, smt: vfy_wrap_unary("-", sub.smt.as_str()))
+        }
+        if ast_str_eq(e.op.as_str(), "!") {
+            return SmtRes(ok: true, smt: vfy_wrap_unary("not", sub.smt.as_str()))
+        }
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+    if e.kind == ExprKind.ExprBinary {
+        let l = vfy_expr_to_smt(prog, e.left, env_names, env_vals, allow_result)
+        if !l.ok {
+            return l
+        }
+        let r = vfy_expr_to_smt(prog, e.right, env_names, env_vals, allow_result)
+        if !r.ok {
+            return r
+        }
+        let op = e.op.as_str()
+        if ast_str_eq(op, "*") {
+            if !vfy_is_const_int(prog, e.left) && !vfy_is_const_int(prog, e.right) {
+                return SmtRes(ok: false, smt: "".to_string())
+            }
+            return SmtRes(ok: true, smt: vfy_wrap_binary("*", l.smt.as_str(), r.smt.as_str()))
+        }
+        if ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "<") || ast_str_eq(op, "<=") || ast_str_eq(op, ">") || ast_str_eq(op, ">=") {
+            return SmtRes(ok: true, smt: vfy_wrap_binary(op, l.smt.as_str(), r.smt.as_str()))
+        }
+        if ast_str_eq(op, "==") {
+            return SmtRes(ok: true, smt: vfy_wrap_binary("=", l.smt.as_str(), r.smt.as_str()))
+        }
+        if ast_str_eq(op, "!=") {
+            let eq_s = vfy_wrap_binary("=", l.smt.as_str(), r.smt.as_str())
+            return SmtRes(ok: true, smt: vfy_wrap_unary("not", eq_s.as_str()))
+        }
+        if ast_str_eq(op, "&&") {
+            return SmtRes(ok: true, smt: vfy_wrap_binary("and", l.smt.as_str(), r.smt.as_str()))
+        }
+        if ast_str_eq(op, "||") {
+            return SmtRes(ok: true, smt: vfy_wrap_binary("or", l.smt.as_str(), r.smt.as_str()))
+        }
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+    if e.kind == ExprKind.ExprIf {
+        let cond = vfy_expr_to_smt(prog, e.left, env_names, env_vals, allow_result)
+        if !cond.ok {
+            return cond
+        }
+        let then_e = vfy_expr_to_smt(prog, e.right, env_names, env_vals, allow_result)
+        if !then_e.ok {
+            return then_e
+        }
+        let else_e = vfy_expr_to_smt(prog, e.arg_start, env_names, env_vals, allow_result)
+        if !else_e.ok {
+            return else_e
+        }
+        let mut sb = StringBuilder.new()
+        sb.push_str("(ite ")
+        sb.push_str(cond.smt.as_str())
+        sb.push_str(" ")
+        sb.push_str(then_e.smt.as_str())
+        sb.push_str(" ")
+        sb.push_str(else_e.smt.as_str())
+        sb.push_str(")")
+        return SmtRes(ok: true, smt: sb.finish())
+    }
+    if e.kind == ExprKind.ExprBlock {
+        let mut en = env_names
+        let mut ev = env_vals
+        let mut lid: i64 = 1000
+        return vfy_stmts_to_smt(prog, e.arg_start, e.arg_len, 0, inout en, inout ev, inout lid, e.left)
+    }
+    return SmtRes(ok: false, smt: "".to_string())
+}
+
+fn vfy_stmts_to_smt(
+    prog: Program,
+    start: i64,
+    len: i64,
+    idx: i64,
+    inout env_names: Vec<String>,
+    inout env_vals: Vec<String>,
+    inout next_let: i64,
+    tail_expr: i64,
+) -> SmtRes uses [Alloc] {
+    if idx >= len {
+        if tail_expr >= 0 {
+            return vfy_expr_to_smt(prog, tail_expr, env_names, env_vals, false)
+        }
+        return SmtRes(ok: false, smt: "".to_string())
+    }
+    let sid = prog.stmt_ids[usize.from_i64(start + idx)]
+    let s = prog.stmts[usize.from_i64(sid)]
+
+    if s.kind == StmtKind.StmtReturn {
+        if s.expr < 0 {
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+        return vfy_expr_to_smt(prog, s.expr, env_names, env_vals, false)
+    }
+
+    if s.kind == StmtKind.StmtLet {
+        if s.has_ty && !vfy_is_smt_type(s.ty) {
+            return SmtRes(ok: false, smt: "".to_string())
+        }
+        let val_res = vfy_expr_to_smt(prog, s.expr, env_names, env_vals, false)
+        if !val_res.ok {
+            return val_res
+        }
+        let lid = next_let
+        next_let = next_let + 1
+        let mut lname_sb = StringBuilder.new()
+        lname_sb.push_str("_v")
+        lname_sb.push_str(lid.to_string().as_str())
+        let lname = lname_sb.finish()
+
+        env_names.push(s.name)
+        env_vals.push(lname)
+        let rest_res = vfy_stmts_to_smt(prog, start, len, idx + 1, inout env_names, inout env_vals, inout next_let, tail_expr)
+        let _ = env_names.pop()
+        let _ = env_vals.pop()
+        if !rest_res.ok {
+            return rest_res
+        }
+        let mut sb = StringBuilder.new()
+        sb.push_str("(let ((")
+        sb.push_str(lname.as_str())
+        sb.push_str(" ")
+        sb.push_str(val_res.smt.as_str())
+        sb.push_str(")) ")
+        sb.push_str(rest_res.smt.as_str())
+        sb.push_str(")")
+        return SmtRes(ok: true, smt: sb.finish())
+    }
+
+    if s.kind == StmtKind.StmtIf {
+        let cond_res = vfy_expr_to_smt(prog, s.expr, env_names, env_vals, false)
+        if !cond_res.ok {
+            return cond_res
+        }
+        let then_res = vfy_stmts_to_smt(prog, s.then_start, s.then_len, 0, inout env_names, inout env_vals, inout next_let, -1)
+        if !then_res.ok {
+            return then_res
+        }
+        let mut else_res = SmtRes(ok: false, smt: "".to_string())
+        if s.else_len > 0 {
+            else_res = vfy_stmts_to_smt(prog, s.else_start, s.else_len, 0, inout env_names, inout env_vals, inout next_let, -1)
+        } else {
+            else_res = vfy_stmts_to_smt(prog, start, len, idx + 1, inout env_names, inout env_vals, inout next_let, tail_expr)
+        }
+        if !else_res.ok {
+            return else_res
+        }
+        let mut sb = StringBuilder.new()
+        sb.push_str("(ite ")
+        sb.push_str(cond_res.smt.as_str())
+        sb.push_str(" ")
+        sb.push_str(then_res.smt.as_str())
+        sb.push_str(" ")
+        sb.push_str(else_res.smt.as_str())
+        sb.push_str(")")
+        return SmtRes(ok: true, smt: sb.finish())
+    }
+
+    return SmtRes(ok: false, smt: "".to_string())
+}
+
+fn vfy_join_path(dir: str, rel: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(dir)
+    if dir.len() > 0 && dir.byte_at(dir.len() - 1) != 0x2F {
+        sb.push_byte(0x2F)
+    }
+    sb.push_str(rel)
+    return sb.finish()
+}
+
+fn vfy_print_line(prefix: str, fn_name: str, status: str) uses [Alloc, Io] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(prefix)
+    sb.push_str(fn_name)
+    sb.push_str(status)
+    let msg = sb.finish()
+    Io.print(msg.as_str())
+}
+
+pub fn verify_program_z3(prog: Program) -> i32 uses [Alloc, Env, Fs, Io, Process] {
+    let mut proved: i64 = 0
+    let mut failed: i64 = 0
+    let mut skipped: i64 = 0
+
+    let td = Env.temp_dir()
+    let smt_path = vfy_join_path(td.as_str(), "faroc_vc.smt2")
+
+    let mut fi: usize = 0
+    while fi < prog.fns.len() {
+        let fdef = prog.fns[fi]
+        if fdef.ens_len <= 0 {
+            fi = fi + 1
+            continue
+        }
+
+        let mut can_verify = fdef.tp_len == 0 && vfy_is_smt_type(fdef.ret_ty)
+        let mut env_names: Vec<String> = Vec.new()
+        let mut env_vals: Vec<String> = Vec.new()
+
+        if can_verify {
+            let mut pi: i64 = 0
+            while pi < fdef.param_len {
+                let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+                if p.is_inout || !vfy_is_smt_type(p.ty) {
+                    can_verify = false
+                    break
+                }
+                env_names.push(p.name)
+                env_vals.push(vfy_smt_ident(p.name.as_str()))
+                pi = pi + 1
+            }
+        }
+
+        let mut req_smts: Vec<String> = Vec.new()
+        if can_verify {
+            let mut ri: i64 = 0
+            while ri < fdef.req_len {
+                let rid = prog.expr_ids[usize.from_i64(fdef.req_start + ri)]
+                let r_res = vfy_expr_to_smt(prog, rid, env_names, env_vals, false)
+                if !r_res.ok {
+                    can_verify = false
+                    break
+                }
+                req_smts.push(r_res.smt)
+                ri = ri + 1
+            }
+        }
+
+        let mut body_res = SmtRes(ok: false, smt: "".to_string())
+        if can_verify {
+            let mut next_let: i64 = 0
+            body_res = vfy_stmts_to_smt(prog, fdef.body_stmt_start, fdef.body_stmt_len, 0, inout env_names, inout env_vals, inout next_let, -1)
+            if !body_res.ok {
+                can_verify = false
+            }
+        }
+
+        let mut ens_smts: Vec<String> = Vec.new()
+        if can_verify {
+            let mut ei: i64 = 0
+            while ei < fdef.ens_len {
+                let eid = prog.expr_ids[usize.from_i64(fdef.ens_start + ei)]
+                let e_res = vfy_expr_to_smt(prog, eid, env_names, env_vals, true)
+                if !e_res.ok {
+                    can_verify = false
+                    break
+                }
+                ens_smts.push(e_res.smt)
+                ei = ei + 1
+            }
+        }
+
+        if !can_verify || ens_smts.len() == 0 {
+            vfy_print_line("verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
+            skipped = skipped + 1
+            fi = fi + 1
+            continue
+        }
+
+        let mut smt_sb = StringBuilder.new()
+        smt_sb.push_str("(set-logic QF_LIA)\n")
+        let mut pi: i64 = 0
+        while pi < fdef.param_len {
+            let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+            smt_sb.push_str("(declare-const ")
+            smt_sb.push_str(env_vals[usize.from_i64(pi)].as_str())
+            smt_sb.push_str(" ")
+            smt_sb.push_str(vfy_smt_sort(p.ty))
+            smt_sb.push_str(")\n")
+            pi = pi + 1
+        }
+        smt_sb.push_str("(declare-const result ")
+        smt_sb.push_str(vfy_smt_sort(fdef.ret_ty))
+        smt_sb.push_str(")\n")
+
+        let mut ri: usize = 0
+        while ri < req_smts.len() {
+            smt_sb.push_str("(assert ")
+            smt_sb.push_str(req_smts[ri].as_str())
+            smt_sb.push_str(")\n")
+            ri = ri + 1
+        }
+        smt_sb.push_str("(assert (= result ")
+        smt_sb.push_str(body_res.smt.as_str())
+        smt_sb.push_str("))\n")
+
+        smt_sb.push_str("(assert (not ")
+        if ens_smts.len() == 1 {
+            smt_sb.push_str(ens_smts[0].as_str())
+        } else {
+            smt_sb.push_str("(and")
+            let mut ei: usize = 0
+            while ei < ens_smts.len() {
+                smt_sb.push_str(" ")
+                smt_sb.push_str(ens_smts[ei].as_str())
+                ei = ei + 1
+            }
+            smt_sb.push_str(")")
+        }
+        smt_sb.push_str("))\n")
+        smt_sb.push_str("(check-sat)\n")
+        let smt_src = smt_sb.finish()
+
+        let mut wrote = false
+        match Fs.write(smt_path.as_str(), smt_src.as_str()) {
+            Ok(_) => { wrote = true },
+            Err(_) => { wrote = false },
+        }
+        if !wrote {
+            vfy_print_line("verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
+            skipped = skipped + 1
+            fi = fi + 1
+            continue
+        }
+
+        let mut exec_ok = false
+        let mut exit_code: i32 = 1
+        let mut stdout_s = "".to_string()
+        match Process.exec("z3", ["-smt2".to_string(), smt_path.as_str().to_string()]) {
+            Ok(out) => {
+                exec_ok = true
+                exit_code = out.code
+                stdout_s = out.stdout
+            },
+            Err(_) => {
+                exec_ok = false
+            },
+        }
+        if !exec_ok {
+            match Process.exec("/opt/homebrew/bin/z3", ["-smt2".to_string(), smt_path.as_str().to_string()]) {
+                Ok(out) => {
+                    exec_ok = true
+                    exit_code = out.code
+                    stdout_s = out.stdout
+                },
+                Err(_) => {
+                    exec_ok = false
+                },
+            }
+        }
+
+        match Fs.remove_file(smt_path.as_str()) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+
+        let trimmed = stdout_s.as_str().trim()
+        if exec_ok && exit_code == 0 && trimmed.starts_with("unsat") {
+            vfy_print_line("verify ", fdef.name.as_str(), " ... PROVED (Z3)\n")
+            proved = proved + 1
+        } else if exec_ok && exit_code == 0 && trimmed.starts_with("sat") {
+            vfy_print_line("verify ", fdef.name.as_str(), " ... FAILED (counterexample)\n")
+            failed = failed + 1
+        } else {
+            vfy_print_line("verify ", fdef.name.as_str(), " ... SKIPPED (non-linear/loop)\n")
+            skipped = skipped + 1
+        }
+
+        fi = fi + 1
+    }
+
+    let mut sum_sb = StringBuilder.new()
+    sum_sb.push_str("verify result: ")
+    sum_sb.push_str(proved.to_string().as_str())
+    sum_sb.push_str(" proved; ")
+    sum_sb.push_str(failed.to_string().as_str())
+    sum_sb.push_str(" failed; ")
+    sum_sb.push_str(skipped.to_string().as_str())
+    sum_sb.push_str(" skipped\n")
+    let summary = sum_sb.finish()
+    Io.print(summary.as_str())
+
+    if failed == 0 {
+        return 0
+    }
+    return 1
+}

@@ -80,6 +80,7 @@ fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program {
             Io.exit(1)
         }
 
+        prog.cur_file = path.as_str().to_string()
         parse_into_program(src.as_str(), inout prog)
         if prog.error_msg.len() > 0 {
             if json_errors {
@@ -185,6 +186,7 @@ fn cli_write_file(path: str, content: str) {
 fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
     let mut check_leaks = false
     let mut freestanding = false
+    let mut debug_lines = false
     let mut out_path = "".to_string()
     let mut has_out = false
     let mut raw_files: Vec<String> = Vec.new()
@@ -196,6 +198,8 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
             check_leaks = true
         } else if ast_str_eq(a.as_str(), "--freestanding") {
             freestanding = true
+        } else if ast_str_eq(a.as_str(), "--debug") {
+            debug_lines = true
         } else if ast_str_eq(a.as_str(), "-o") {
             if i + 1 >= args.len() {
                 cli_eprint_err("missing output path after -o")
@@ -218,7 +222,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
     }
 
     if !has_out || raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc emit-c [--check-leaks] [--freestanding] -o <out.c> <file1.faro|pkg_dir ...>")
+        cli_eprint_err("usage: faroc emit-c [--check-leaks] [--freestanding] [--debug] -o <out.c> <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
@@ -232,7 +236,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) {
     if freestanding {
         c_src = emit_c11_freestanding(prog)
     } else {
-        c_src = emit_c11_program(prog, check_leaks)
+        c_src = emit_c11_program_debug(prog, check_leaks, debug_lines)
     }
     cli_write_file(out_path.as_str(), c_src.as_str())
 }
@@ -261,7 +265,7 @@ fn cli_exec_checked(cmd: str, args: Vec<String>, fail_msg: str) {
     }
 }
 
-fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str) {
+fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -272,19 +276,25 @@ fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str) {
     rt_sb.push_str("/faro_rt.c")
     let rt_c = rt_sb.finish()
 
-    cli_exec_checked("cc", [
-        "-std=c11".to_string(),
-        "-Wall".to_string(),
-        "-Wextra".to_string(),
-        "-Werror".to_string(),
-        "-O2".to_string(),
-        inc_flag,
-        out_c.to_string(),
-        rt_c,
-        "-pthread".to_string(),
-        "-o".to_string(),
-        out_bin.to_string(),
-    ], "failed to execute cc")
+    let mut cc_args: Vec<String> = Vec.new()
+    cc_args.push("-std=c11".to_string())
+    cc_args.push("-Wall".to_string())
+    cc_args.push("-Wextra".to_string())
+    cc_args.push("-Werror".to_string())
+    if debug_lines {
+        cc_args.push("-g".to_string())
+        cc_args.push("-O0".to_string())
+    } else {
+        cc_args.push("-O2".to_string())
+    }
+    cc_args.push(inc_flag)
+    cc_args.push(out_c.to_string())
+    cc_args.push(rt_c)
+    cc_args.push("-pthread".to_string())
+    cc_args.push("-o".to_string())
+    cc_args.push(out_bin.to_string())
+
+    cli_exec_checked("cc", cc_args, "failed to execute cc")
 }
 
 fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) {
@@ -401,6 +411,7 @@ fn cli_default_rt_dir() -> String uses [Alloc, Env, Fs] {
 
 fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
     let mut check_leaks = false
+    let mut debug_lines = false
     let mut emit_lib = false
     let mut out_bin = "".to_string()
     let mut has_out = false
@@ -415,6 +426,8 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
         let a = args[i]
         if ast_str_eq(a.as_str(), "--check-leaks") {
             check_leaks = true
+        } else if ast_str_eq(a.as_str(), "--debug") {
+            debug_lines = true
         } else if ast_str_eq(a.as_str(), "--emit=lib") {
             emit_lib = true
         } else if ast_str_eq(a.as_str(), "--emit=bin") {
@@ -470,7 +483,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
     }
 
     if !has_out || raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc build [--emit=bin|lib] [--check-leaks] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
+        cli_eprint_err("usage: faroc build [--emit=bin|lib] [--check-leaks] [--debug] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
@@ -495,13 +508,13 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) {
         }
         cli_build_c11_lib(out_c.as_str(), rt_dir.as_str(), out_bin.as_str())
     } else {
-        let c_src = emit_c11_program(prog, check_leaks)
+        let c_src = emit_c11_program_debug(prog, check_leaks, debug_lines)
         cli_write_file(out_c.as_str(), c_src.as_str())
         if has_header {
             let hdr_src = emit_c_abi_header(prog, prefix)
             cli_write_file(header_path.as_str(), hdr_src.as_str())
         }
-        cli_compile_c11(out_c.as_str(), rt_dir.as_str(), out_bin.as_str())
+        cli_compile_c11(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), debug_lines)
     }
 }
 
@@ -630,7 +643,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) {
     let out_c = c_sb.finish()
 
     cli_write_file(out_c.as_str(), c_src.as_str())
-    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str())
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str(), false)
 
     let mut run_ok = false
     let mut run_code: i32 = 1
@@ -824,6 +837,7 @@ fn cli_cmd_init(args: Vec<String>, start_idx: usize) {
 
 fn cli_cmd_run(args: Vec<String>, start_idx: usize) {
     let mut check_leaks = false
+    let mut debug_lines = false
     let mut rt_dir = cli_default_rt_dir()
     let mut raw_files: Vec<String> = Vec.new()
 
@@ -832,6 +846,8 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) {
         let a = args[i]
         if ast_str_eq(a.as_str(), "--check-leaks") {
             check_leaks = true
+        } else if ast_str_eq(a.as_str(), "--debug") {
+            debug_lines = true
         } else if ast_str_eq(a.as_str(), "--rt") {
             if i + 1 >= args.len() {
                 cli_eprint_err("missing runtime directory after --rt")
@@ -853,7 +869,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) {
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc run [--rt <runtime_dir>] [--check-leaks] <file_or_dir>")
+        cli_eprint_err("usage: faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] <file_or_dir>")
         Io.exit(1)
     }
 
@@ -863,14 +879,14 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) {
         Io.exit(1)
     }
     let prog = cli_parse_files(files, false)
-    let c_src = emit_c11_program(prog, check_leaks)
+    let c_src = emit_c11_program_debug(prog, check_leaks, debug_lines)
 
     let td = Env.temp_dir()
     let tmp_c = cli_join_path(td.as_str(), "faroc_run_tmp.c")
     let tmp_bin = cli_join_path(td.as_str(), "faroc_run_tmp")
 
     cli_write_file(tmp_c.as_str(), c_src.as_str())
-    cli_compile_c11(tmp_c.as_str(), rt_dir.as_str(), tmp_bin.as_str())
+    cli_compile_c11(tmp_c.as_str(), rt_dir.as_str(), tmp_bin.as_str(), debug_lines)
 
     let mut run_ok = false
     let mut run_code: i32 = 1
@@ -982,6 +998,106 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) {
     }
 }
 
+fn cli_cmd_verify(args: Vec<String>, start_idx: usize) {
+    let mut raw_files: Vec<String> = Vec.new()
+    let mut i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
+            let mut sb = StringBuilder.new()
+            sb.push_str("unknown option for verify: ")
+            sb.push_str(a.as_str())
+            let err = sb.finish()
+            cli_eprint_err(err.as_str())
+            Io.exit(1)
+        } else {
+            raw_files.push(a)
+        }
+        i = i + 1
+    }
+
+    if raw_files.len() == 0 {
+        cli_eprint_err("usage: faroc verify <file_or_dir ...>")
+        Io.exit(1)
+    }
+
+    let files = expand_input_paths(raw_files, false)
+    if files.len() == 0 {
+        cli_eprint_err("no .faro input files found")
+        Io.exit(1)
+    }
+    let prog = cli_parse_files(files, false)
+    let code = verify_program_z3(prog)
+    if code != 0 {
+        Io.exit(code)
+    }
+}
+
+fn cli_cmd_doc(args: Vec<String>, start_idx: usize) {
+    let mut out_path = "".to_string()
+    let mut has_out = false
+    let mut title = "".to_string()
+    let mut has_title = false
+    let mut raw_files: Vec<String> = Vec.new()
+
+    let mut i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if ast_str_eq(a.as_str(), "-o") {
+            if i + 1 >= args.len() {
+                cli_eprint_err("missing output path after -o")
+                Io.exit(1)
+            }
+            i = i + 1
+            out_path = args[i]
+            has_out = true
+        } else if ast_str_eq(a.as_str(), "--title") {
+            if i + 1 >= args.len() {
+                cli_eprint_err("missing title after --title")
+                Io.exit(1)
+            }
+            i = i + 1
+            title = args[i]
+            has_title = true
+        } else if a.len() > 0 && a.as_str().byte_at(0) == 0x2D {
+            let mut sb = StringBuilder.new()
+            sb.push_str("unknown option for doc: ")
+            sb.push_str(a.as_str())
+            let err = sb.finish()
+            cli_eprint_err(err.as_str())
+            Io.exit(1)
+        } else {
+            raw_files.push(a)
+        }
+        i = i + 1
+    }
+
+    if raw_files.len() == 0 {
+        cli_eprint_err("usage: faroc doc [-o <out.md>] [--title <T>] <file_or_dir ...>")
+        Io.exit(1)
+    }
+
+    let files = expand_input_paths(raw_files, false)
+    if files.len() == 0 {
+        cli_eprint_err("no .faro input files found")
+        Io.exit(1)
+    }
+    let prog = cli_parse_files(files, false)
+    if !has_title {
+        if raw_files.len() == 1 {
+            title = raw_files[0]
+        } else {
+            title = "Faro API Documentation".to_string()
+        }
+    }
+    let md = generate_markdown_doc(prog, title)
+    if has_out {
+        cli_write_file(out_path.as_str(), md.as_str())
+    } else {
+        Io.print(md.as_str())
+    }
+}
+
 pub fn main() uses [Alloc, Fs, Env, Process, Io] {
     let args = Env.args()
     if args.len() < 2 {
@@ -991,7 +1107,7 @@ pub fn main() uses [Alloc, Fs, Env, Process, Io] {
 
     let sub = args[1]
     if ast_str_eq(sub.as_str(), "--version") || ast_str_eq(sub.as_str(), "-V") {
-        Io.print("faroc 0.4.0\n")
+        Io.print("faroc 0.5.0\n")
         return
     }
     if ast_str_eq(sub.as_str(), "init") {
@@ -1043,6 +1159,14 @@ pub fn main() uses [Alloc, Fs, Env, Process, Io] {
     }
     if ast_str_eq(sub.as_str(), "run") {
         cli_cmd_run(args, 2)
+        return
+    }
+    if ast_str_eq(sub.as_str(), "verify") {
+        cli_cmd_verify(args, 2)
+        return
+    }
+    if ast_str_eq(sub.as_str(), "doc") {
+        cli_cmd_doc(args, 2)
         return
     }
 

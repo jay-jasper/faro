@@ -837,7 +837,7 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
             body = p_parse_block(inout p, inout prog)
         } else {
             let expr_id = p_parse_expr(inout p, inout prog, true)
-            let ret_sid = p_make_stmt_simple(inout prog, StmtKind.StmtReturn, expr_id)
+            let ret_sid = p_make_stmt_simple(inout prog, StmtKind.StmtReturn, expr_id, tok.line + 1)
             let mut single: Vec<i64> = Vec.new()
             single.push(ret_sid)
             body = p_append_stmt_ids(inout prog, single)
@@ -852,6 +852,7 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
             is_pub: false,
             is_test: false,
             export_name: "".to_string(),
+            file_name: prog.cur_file.as_str().to_string(),
             tp_start: 0,
             tp_len: 0,
             param_start: pstart,
@@ -1280,9 +1281,10 @@ fn p_parse_block_expr(inout p: Parser, inout prog: Program) -> i64 {
                 p_fail(inout p, p_cur(p), "expected newline or ';' between statements")
             }
         } else {
+            let expr_tok = p_cur(p)
             let expr_id = p_parse_expr(inout p, inout prog, true)
             if p_at(p, TokKind.Eq) {
-                ids.push(p_finish_assign_or_expr_stmt(inout p, inout prog, expr_id))
+                ids.push(p_finish_assign_or_expr_stmt(inout p, inout prog, expr_id, expr_tok.line + 1))
                 if p_at(p, TokKind.Semi) {
                     p_skip_semis(inout p)
                 } else if !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
@@ -1293,7 +1295,7 @@ fn p_parse_block_expr(inout p: Parser, inout prog: Program) -> i64 {
                 if p_at(p, TokKind.RBrace) {
                     tail_expr = expr_id
                 } else {
-                    ids.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, expr_id))
+                    ids.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, expr_id, expr_tok.line + 1))
                 }
             }
         }
@@ -1317,7 +1319,7 @@ fn p_parse_if_expr(inout p: Parser, inout prog: Program) -> i64 {
     return p_make_expr_node(inout prog, ExprKind.ExprIf, cond, then_blk, else_blk, 0)
 }
 
-fn p_make_stmt_simple(inout prog: Program, kind: StmtKind, expr_id: i64) -> i64 {
+fn p_make_stmt_simple(inout prog: Program, kind: StmtKind, expr_id: i64, line: i64) -> i64 {
     return ast_add_stmt(inout prog, StmtNode(
         kind: kind,
         name: "".to_string(),
@@ -1334,10 +1336,12 @@ fn p_make_stmt_simple(inout prog: Program, kind: StmtKind, expr_id: i64) -> i64 
         else_len: 0,
         arm_start: 0,
         arm_len: 0,
+        line: line,
     ))
 }
 
 fn p_parse_if_stmt(inout p: Parser, inout prog: Program) -> i64 {
+    let if_tok = p_cur(p)
     let _ = p_expect(inout p, TokKind.KwIf, "'if'")
     let cond = p_parse_expr(inout p, inout prog, false)
     let then_range = p_parse_block(inout p, inout prog)
@@ -1373,6 +1377,7 @@ fn p_parse_if_stmt(inout p: Parser, inout prog: Program) -> i64 {
         else_len: else_len,
         arm_start: 0,
         arm_len: 0,
+        line: if_tok.line + 1,
     ))
 }
 
@@ -1524,6 +1529,7 @@ fn p_parse_match_expr(inout p: Parser, inout prog: Program) -> i64 {
 }
 
 fn p_parse_match_stmt(inout p: Parser, inout prog: Program) -> i64 {
+    let match_tok = p_cur(p)
     let _ = p_expect(inout p, TokKind.KwMatch, "'match'")
     let scrutinee = p_parse_expr(inout p, inout prog, false)
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
@@ -1555,14 +1561,15 @@ fn p_parse_match_stmt(inout p: Parser, inout prog: Program) -> i64 {
         else_len: 0,
         arm_start: arm_range.start,
         arm_len: arm_range.len,
+        line: match_tok.line + 1,
     ))
 }
 
-fn p_finish_assign_or_expr_stmt(inout p: Parser, inout prog: Program, lhs_id: i64) -> i64 {
+fn p_finish_assign_or_expr_stmt(inout p: Parser, inout prog: Program, lhs_id: i64, line: i64) -> i64 {
     if p_eat(inout p, TokKind.Eq) {
         let rhs_id = p_parse_expr(inout p, inout prog, true)
         if lhs_id < 0 {
-            return p_make_stmt_simple(inout prog, StmtKind.StmtExpr, -1)
+            return p_make_stmt_simple(inout prog, StmtKind.StmtExpr, -1, line)
         }
         let lhs = prog.exprs[usize.from_i64(lhs_id)]
         if lhs.kind == ExprKind.ExprIdent {
@@ -1582,6 +1589,7 @@ fn p_finish_assign_or_expr_stmt(inout p: Parser, inout prog: Program, lhs_id: i6
                 else_len: 0,
                 arm_start: 0,
                 arm_len: 0,
+                line: line,
             ))
         }
         if lhs.kind == ExprKind.ExprField {
@@ -1608,6 +1616,7 @@ fn p_finish_assign_or_expr_stmt(inout p: Parser, inout prog: Program, lhs_id: i6
                 else_len: 0,
                 arm_start: 0,
                 arm_len: 0,
+                line: line,
             ))
         }
         if lhs.kind == ExprKind.ExprIndex {
@@ -1634,17 +1643,20 @@ fn p_finish_assign_or_expr_stmt(inout p: Parser, inout prog: Program, lhs_id: i6
                 else_len: 0,
                 arm_start: 0,
                 arm_len: 0,
+                line: line,
             ))
         }
         p_fail(inout p, p_cur(p), "invalid assignment target")
-        return p_make_stmt_simple(inout prog, StmtKind.StmtExpr, -1)
+        return p_make_stmt_simple(inout prog, StmtKind.StmtExpr, -1, line)
     }
 
-    return p_make_stmt_simple(inout prog, StmtKind.StmtExpr, lhs_id)
+    return p_make_stmt_simple(inout prog, StmtKind.StmtExpr, lhs_id, line)
 }
 
 fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
-    let k = p_kind(p)
+    let start_tok = p_cur(p)
+    let stmt_line = start_tok.line + 1
+    let k = start_tok.kind
     if k == TokKind.KwLet {
         let _ = p_bump(inout p)
         let is_mut = p_eat(inout p, TokKind.KwMut)
@@ -1673,6 +1685,7 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
             else_len: 0,
             arm_start: 0,
             arm_len: 0,
+            line: stmt_line,
         ))
     }
     if k == TokKind.KwIf {
@@ -1698,6 +1711,7 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
             else_len: 0,
             arm_start: 0,
             arm_len: 0,
+            line: stmt_line,
         ))
     }
     if k == TokKind.KwFor {
@@ -1730,6 +1744,7 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
                 else_len: 0,
                 arm_start: 0,
                 arm_len: 0,
+                line: stmt_line,
             ))
         }
         let body = p_parse_block(inout p, inout prog)
@@ -1749,6 +1764,7 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
             else_len: 0,
             arm_start: 0,
             arm_len: 0,
+            line: stmt_line,
         ))
     }
     if k == TokKind.KwReturn {
@@ -1757,15 +1773,15 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
         if p_starts_expr(p_kind(p)) {
             val = p_parse_expr(inout p, inout prog, true)
         }
-        return p_make_stmt_simple(inout prog, StmtKind.StmtReturn, val)
+        return p_make_stmt_simple(inout prog, StmtKind.StmtReturn, val, stmt_line)
     }
     if k == TokKind.KwBreak {
         let _ = p_bump(inout p)
-        return p_make_stmt_simple(inout prog, StmtKind.StmtBreak, -1)
+        return p_make_stmt_simple(inout prog, StmtKind.StmtBreak, -1, stmt_line)
     }
     if k == TokKind.KwContinue {
         let _ = p_bump(inout p)
-        return p_make_stmt_simple(inout prog, StmtKind.StmtContinue, -1)
+        return p_make_stmt_simple(inout prog, StmtKind.StmtContinue, -1, stmt_line)
     }
     if k == TokKind.KwDefer {
         let _ = p_bump(inout p)
@@ -1794,6 +1810,7 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
             else_len: 0,
             arm_start: 0,
             arm_len: 0,
+            line: stmt_line,
         ))
     }
     if k == TokKind.KwMatch {
@@ -1801,10 +1818,10 @@ fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
     }
 
     let lhs_id = p_parse_expr(inout p, inout prog, true)
-    return p_finish_assign_or_expr_stmt(inout p, inout prog, lhs_id)
+    return p_finish_assign_or_expr_stmt(inout p, inout prog, lhs_id, stmt_line)
 }
 
-fn p_parse_struct_def(inout p: Parser, inout prog: Program) {
+fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool) {
     let _ = p_expect(inout p, TokKind.KwStruct, "'struct'")
     let name_tok = p_expect(inout p, TokKind.Ident, "struct name")
     let sname = name_tok.text
@@ -1825,6 +1842,7 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program) {
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
     ast_push_struct(inout prog, StructDef(
         name: sname,
+        is_pub: is_pub,
         tp_start: tp_range.start,
         tp_len: tp_range.len,
         field_start: fstart,
@@ -1834,7 +1852,7 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program) {
     ))
 }
 
-fn p_parse_enum_def(inout p: Parser, inout prog: Program) {
+fn p_parse_enum_def(inout p: Parser, inout prog: Program, is_pub: bool) {
     let _ = p_expect(inout p, TokKind.KwEnum, "'enum'")
     let name_tok = p_expect(inout p, TokKind.Ident, "enum name")
     let ename = name_tok.text
@@ -1878,6 +1896,7 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program) {
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
     ast_push_enum(inout prog, EnumDef(
         name: ename,
+        is_pub: is_pub,
         var_start: vstart,
         var_len: vcount,
         has_payload: has_payload,
@@ -1989,6 +2008,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
         is_pub: is_pub,
         is_test: is_test,
         export_name: export_name.to_string(),
+        file_name: prog.cur_file.as_str().to_string(),
         tp_start: tp_start,
         tp_len: tp_len,
         param_start: pstart,
@@ -2135,11 +2155,11 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         return
     }
     if k == TokKind.KwStruct {
-        p_parse_struct_def(inout p, inout prog)
+        p_parse_struct_def(inout p, inout prog, is_pub)
         return
     }
     if k == TokKind.KwEnum {
-        p_parse_enum_def(inout p, inout prog)
+        p_parse_enum_def(inout p, inout prog, is_pub)
         return
     }
     if k == TokKind.KwImpl {

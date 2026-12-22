@@ -1,0 +1,180 @@
+fn doc_push_type_params(prog: Program, tp_start: i64, tp_len: i64, inout sb: StringBuilder) {
+    if tp_len <= 0 {
+        return
+    }
+    sb.push_str("<")
+    let mut i: i64 = 0
+    while i < tp_len {
+        if i > 0 {
+            sb.push_str(", ")
+        }
+        sb.push_str(prog.type_params[usize.from_i64(tp_start + i)].as_str())
+        i = i + 1
+    }
+    sb.push_str(">")
+}
+
+pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("# ")
+    if title.len() > 0 {
+        sb.push_str(title.as_str())
+    } else {
+        sb.push_str("Faro API Documentation")
+    }
+    sb.push_str("\n\n")
+
+    let mut has_pub_structs = false
+    let mut si: usize = 0
+    while si < prog.structs.len() {
+        if prog.structs[si].is_pub {
+            has_pub_structs = true
+            break
+        }
+        si = si + 1
+    }
+
+    if has_pub_structs {
+        sb.push_str("## Structs\n\n")
+        si = 0
+        while si < prog.structs.len() {
+            let sdef = prog.structs[si]
+            if sdef.is_pub {
+                sb.push_str("### `pub struct ")
+                sb.push_str(sdef.name.as_str())
+                doc_push_type_params(prog, sdef.tp_start, sdef.tp_len, inout sb)
+                sb.push_str("`\n\n")
+                let mut fi: i64 = 0
+                while fi < sdef.field_len {
+                    let f = prog.fields[usize.from_i64(sdef.field_start + fi)]
+                    let fty = ast_type_human_name(prog, f.ty)
+                    sb.push_str("- `")
+                    sb.push_str(f.name.as_str())
+                    sb.push_str(": ")
+                    sb.push_str(fty.as_str())
+                    sb.push_str("`\n")
+                    fi = fi + 1
+                }
+                if sdef.field_len > 0 {
+                    sb.push_str("\n")
+                }
+            }
+            si = si + 1
+        }
+    }
+
+    let mut has_pub_enums = false
+    let mut ei: usize = 0
+    while ei < prog.enums.len() {
+        if prog.enums[ei].is_pub {
+            has_pub_enums = true
+            break
+        }
+        ei = ei + 1
+    }
+
+    if has_pub_enums {
+        sb.push_str("## Enums\n\n")
+        ei = 0
+        while ei < prog.enums.len() {
+            let edef = prog.enums[ei]
+            if edef.is_pub {
+                sb.push_str("### `pub enum ")
+                sb.push_str(edef.name.as_str())
+                sb.push_str("`\n\n")
+                let mut vi: i64 = 0
+                while vi < edef.var_len {
+                    let vdef = prog.enum_variants[usize.from_i64(edef.var_start + vi)]
+                    sb.push_str("- `")
+                    sb.push_str(vdef.name.as_str())
+                    if vdef.field_len > 0 {
+                        sb.push_str("(")
+                        let mut pfi: i64 = 0
+                        while pfi < vdef.field_len {
+                            if pfi > 0 {
+                                sb.push_str(", ")
+                            }
+                            let pf = prog.fields[usize.from_i64(vdef.field_start + pfi)]
+                            let pty = ast_type_human_name(prog, pf.ty)
+                            sb.push_str(pty.as_str())
+                            pfi = pfi + 1
+                        }
+                        sb.push_str(")")
+                    }
+                    sb.push_str("`\n")
+                    vi = vi + 1
+                }
+                if edef.var_len > 0 {
+                    sb.push_str("\n")
+                }
+            }
+            ei = ei + 1
+        }
+    }
+
+    let mut has_pub_fns = false
+    let mut fi: usize = 0
+    while fi < prog.fns.len() {
+        let fdef = prog.fns[fi]
+        if fdef.is_pub && !fdef.is_test {
+            has_pub_fns = true
+            break
+        }
+        fi = fi + 1
+    }
+
+    if has_pub_fns {
+        sb.push_str("## Functions\n\n")
+        fi = 0
+        while fi < prog.fns.len() {
+            let fdef = prog.fns[fi]
+            if fdef.is_pub && !fdef.is_test {
+                sb.push_str("### `pub fn ")
+                sb.push_str(fdef.name.as_str())
+                doc_push_type_params(prog, fdef.tp_start, fdef.tp_len, inout sb)
+                sb.push_str("(")
+                let mut pi: i64 = 0
+                while pi < fdef.param_len {
+                    if pi > 0 {
+                        sb.push_str(", ")
+                    }
+                    let p = prog.params[usize.from_i64(fdef.param_start + pi)]
+                    if p.is_inout {
+                        sb.push_str("inout ")
+                    }
+                    sb.push_str(p.name.as_str())
+                    sb.push_str(": ")
+                    let pty = ast_type_human_name(prog, p.ty)
+                    sb.push_str(pty.as_str())
+                    pi = pi + 1
+                }
+                sb.push_str(")")
+                if fdef.ret_ty.kind != TypeKind.TyUnit {
+                    sb.push_str(" -> ")
+                    let rty = ast_type_human_name(prog, fdef.ret_ty)
+                    sb.push_str(rty.as_str())
+                }
+                sb.push_str("`\n\n")
+
+                if fdef.uses_caps.len() > 0 {
+                    sb.push_str("- Effects: `uses [")
+                    sb.push_str(fdef.uses_caps.as_str())
+                    sb.push_str("]`\n")
+                } else {
+                    sb.push_str("- Effects: `pure`\n")
+                }
+                if fdef.req_len > 0 || fdef.ens_len > 0 {
+                    sb.push_str("- Contract: `contract` (")
+                    sb.push_str(fdef.req_len.to_string().as_str())
+                    sb.push_str(" require, ")
+                    sb.push_str(fdef.ens_len.to_string().as_str())
+                    sb.push_str(" ensure)\n")
+                }
+                sb.push_str("\n")
+            }
+            fi = fi + 1
+        }
+    }
+
+    return sb.finish()
+}
