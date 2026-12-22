@@ -55,7 +55,7 @@ make clean              # removes build/
 | `std/` | Modular 100%-Faro standard library across 14 packages (`std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, `std/testing`, `std/crypto`, `std/time`, `std/log`, `std/fs`, `std/net`, `std/sync`, `std/http`, `std/csv`; see [std/README.md](std/README.md)) |
 | `spec/` | Language specification, LL(1) EBNF grammar (`spec/grammar/faro.ebnf`), AI primer, prelude, and valid/invalid examples |
 | `examples/` | Bare-metal QEMU ARM64 PL011 UART kernel (`examples/baremetal_qemu_arm64/`) & `--emit=lib` C ABI embedding host (`examples/c_abi_embed/`) |
-| `editors/` | VS Code extension (`editors/vscode-faro/`) with Faro TextMate grammar and `faroc lsp` stdio client |
+| `editors/` | VS Code (`editors/vscode-faro/`) & Zed (`editors/zed-faro/`) extensions wired to `faroc lsp` |
 | `bench/` & `tools/` | Phase 0a/0b benchmark suites, Human Audit study kit, LL(1) checker, and baseline report generator (`tools/bench_report.py`) |
 
 ---

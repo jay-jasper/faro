@@ -3,4 +3,6 @@ __pycache__/
 .superpowers/
 /target/
 /build/
+/editors/zed-faro/target/
+/editors/zed-faro/Cargo.lock
 results/
