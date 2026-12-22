@@ -94,6 +94,34 @@ pub struct FnDef {
     pub decl_col: i64,
     pub fn_sig_start: i64,
     pub fn_sig_len: i64,
+    pub is_closure: bool,
+    pub cap_start: i64,
+    pub cap_len: i64,
+}
+
+pub struct TraitMethodDef {
+    pub name: String,
+}
+
+pub struct TraitDef {
+    pub name: String,
+    pub is_pub: bool,
+    pub method_start: i64,
+    pub method_len: i64,
+    pub decl_line: i64,
+    pub decl_col: i64,
+}
+
+pub struct ImplTraitRecord {
+    pub trait_name: String,
+    pub type_name: String,
+    pub decl_line: i64,
+    pub decl_col: i64,
+}
+
+pub struct ClosureCap {
+    pub name: String,
+    pub ty: TypeRef,
 }
 
 pub enum StmtKind {
@@ -198,6 +226,10 @@ pub struct Program {
     pub enum_variants: Vec<EnumVariantDef>,
     pub fns: Vec<FnDef>,
     pub params: Vec<ParamDef>,
+    pub traits: Vec<TraitDef>,
+    pub trait_methods: Vec<TraitMethodDef>,
+    pub impl_traits: Vec<ImplTraitRecord>,
+    pub closure_caps: Vec<ClosureCap>,
     pub type_params: Vec<String>,
     pub type_refs: Vec<TypeRef>,
     pub stmts: Vec<StmtNode>,
@@ -255,6 +287,10 @@ pub fn program_new() -> Program uses [Alloc] {
         enum_variants: Vec.new(),
         fns: Vec.new(),
         params: Vec.new(),
+        traits: Vec.new(),
+        trait_methods: Vec.new(),
+        impl_traits: Vec.new(),
+        closure_caps: Vec.new(),
         type_params: Vec.new(),
         type_refs: Vec.new(),
         stmts: Vec.new(),
@@ -306,6 +342,22 @@ pub fn ast_push_fn(inout prog: Program, f: FnDef) uses [Alloc] {
 
 pub fn ast_push_param(inout prog: Program, p: ParamDef) uses [Alloc] {
     prog.params.push(p)
+}
+
+pub fn ast_push_trait(inout prog: Program, t: TraitDef) uses [Alloc] {
+    prog.traits.push(t)
+}
+
+pub fn ast_push_trait_method(inout prog: Program, m: TraitMethodDef) uses [Alloc] {
+    prog.trait_methods.push(m)
+}
+
+pub fn ast_push_impl_trait(inout prog: Program, r: ImplTraitRecord) uses [Alloc] {
+    prog.impl_traits.push(r)
+}
+
+pub fn ast_push_closure_cap(inout prog: Program, c: ClosureCap) uses [Alloc] {
+    prog.closure_caps.push(c)
 }
 
 pub fn ast_push_type_param(inout prog: Program, name: String) uses [Alloc] {
@@ -491,13 +543,12 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
     }
 }
 
-pub fn ast_fn_type_c_name(prog: Program, sig_start: i64, sig_len: i64) -> String uses [Alloc] {
+pub fn ast_fn_type_sig_name(prog: Program, sig_start: i64, sig_len: i64) -> String uses [Alloc] {
     if sig_len <= 0 {
-        return "FaroFn_0__Unit".to_string()
+        return "0__Unit".to_string()
     }
     let param_count = sig_len - 1
     let mut sb = StringBuilder.new()
-    sb.push_str("FaroFn_")
     sb.push_str(param_count.to_string().as_str())
     let mut i: i64 = 1
     while i < sig_len {
@@ -509,6 +560,14 @@ pub fn ast_fn_type_c_name(prog: Program, sig_start: i64, sig_len: i64) -> String
     sb.push_str("__")
     let rm = ast_type_mangle(prog, prog.type_refs[usize.from_i64(sig_start)])
     sb.push_str(rm.as_str())
+    return sb.finish()
+}
+
+pub fn ast_fn_type_c_name(prog: Program, sig_start: i64, sig_len: i64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("FaroClosure_")
+    let sig = ast_fn_type_sig_name(prog, sig_start, sig_len)
+    sb.push_str(sig.as_str())
     return sb.finish()
 }
 

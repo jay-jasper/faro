@@ -869,6 +869,9 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
             decl_col: tok.col,
             fn_sig_start: -1,
             fn_sig_len: 0,
+            is_closure: true,
+            cap_start: 0,
+            cap_len: 0,
         ))
         return p_make_expr_ident(inout prog, cname)
     }
@@ -2025,6 +2028,9 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
         decl_col: raw_fname_tok.col,
         fn_sig_start: -1,
         fn_sig_len: 0,
+        is_closure: false,
+        cap_start: 0,
+        cap_len: 0,
     ))
 }
 
@@ -2056,6 +2062,61 @@ fn p_parse_attrs(inout p: Parser) -> FnAttrs {
     return FnAttrs(is_test: is_test, export_name: export_name)
 }
 
+fn p_parse_trait_def(inout p: Parser, inout prog: Program, is_pub: bool) {
+    let _ = p_expect(inout p, TokKind.KwTrait, "'trait'")
+    let name_tok = p_expect(inout p, TokKind.Ident, "trait name")
+    if p_at(p, TokKind.Lt) {
+        p_skip_balanced(inout p, TokKind.Lt, TokKind.Gt)
+    }
+    let _ = p_expect(inout p, TokKind.LBrace, "'{'")
+    p_skip_semis(inout p)
+    let mstart = i64.from_usize(prog.trait_methods.len())
+    let mut mcount: i64 = 0
+    while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
+        let _ = p_eat(inout p, TokKind.KwPub)
+        let _ = p_expect(inout p, TokKind.KwFn, "'fn'")
+        let mname = p_expect_ident(inout p, "method name")
+        if p_at(p, TokKind.Lt) {
+            p_skip_balanced(inout p, TokKind.Lt, TokKind.Gt)
+        }
+        let _ = p_expect(inout p, TokKind.LParen, "'('")
+        while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
+            let _ = p_eat(inout p, TokKind.KwInout)
+            let _ = p_eat(inout p, TokKind.KwTake)
+            let pname = p_expect_ident(inout p, "parameter name")
+            if ast_str_eq(pname.as_str(), "self") && !p_at(p, TokKind.Colon) {
+            } else {
+                let _ = p_expect(inout p, TokKind.Colon, "':'")
+                let _ = p_parse_type_ref(inout p, inout prog)
+            }
+            if !p_eat(inout p, TokKind.Comma) {
+                break
+            }
+        }
+        let _ = p_expect(inout p, TokKind.RParen, "')'")
+        let _ = p_parse_ret_type(inout p, inout prog)
+        if p_eat(inout p, TokKind.KwUses) {
+            if p_at(p, TokKind.LBracket) {
+                p_skip_balanced(inout p, TokKind.LBracket, TokKind.RBracket)
+            } else {
+                let _ = p_expect_ident(inout p, "capability name")
+            }
+        }
+        ast_push_trait_method(inout prog, TraitMethodDef(name: mname))
+        mcount = mcount + 1
+        p_skip_semis(inout p)
+    }
+    let _ = p_expect(inout p, TokKind.RBrace, "'}'")
+    ast_push_trait(inout prog, TraitDef(
+        name: name_tok.text,
+        is_pub: is_pub,
+        method_start: mstart,
+        method_len: mcount,
+        decl_line: name_tok.line,
+        decl_col: name_tok.col,
+    ))
+}
+
 fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
     let _ = p_expect(inout p, TokKind.KwImpl, "'impl'")
     let mut impl_tps: Vec<String> = Vec.new()
@@ -2067,7 +2128,15 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
             ti = ti + 1
         }
     }
-    let type_name = p_expect_ident(inout p, "type name")
+    let first_tok = p_expect(inout p, TokKind.Ident, "type or trait name")
+    let mut trait_name = "".to_string()
+    let mut has_trait = false
+    let mut type_name = first_tok.text
+    if p_eat(inout p, TokKind.KwFor) {
+        has_trait = true
+        trait_name = first_tok.text
+        type_name = p_expect_ident(inout p, "type name")
+    }
     let mut impl_self_ty = type_ref_simple(TypeKind.TyNamed, type_name.as_str())
     if p_eat(inout p, TokKind.Lt) {
         let mut args: Vec<TypeRef> = Vec.new()
@@ -2082,7 +2151,39 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
             }
         }
         p_expect_gt(inout p)
-        if args.len() > 0 {
+        if !has_trait && p_eat(inout p, TokKind.KwFor) {
+            has_trait = true
+            trait_name = first_tok.text
+            type_name = p_expect_ident(inout p, "type name")
+            impl_self_ty = type_ref_simple(TypeKind.TyNamed, type_name.as_str())
+            if p_eat(inout p, TokKind.Lt) {
+                let mut targs: Vec<TypeRef> = Vec.new()
+                while !p.has_error && !p_at(p, TokKind.Gt) && !p_at(p, TokKind.Shr) && !p_at(p, TokKind.Eof) {
+                    let aty2 = p_parse_type_ref(inout p, inout prog)
+                    targs.push(aty2)
+                    if !p_eat(inout p, TokKind.Comma) {
+                        break
+                    }
+                }
+                p_expect_gt(inout p)
+                if targs.len() > 0 {
+                    let sig_start2 = i64.from_usize(prog.type_refs.len())
+                    let mut ai2: usize = 0
+                    while ai2 < targs.len() {
+                        let _ = ast_push_type_ref(inout prog, targs[ai2])
+                        ai2 = ai2 + 1
+                    }
+                    impl_self_ty = TypeRef(
+                        kind: TypeKind.TyNamed,
+                        name: type_name.as_str().to_string(),
+                        elem_name: targs[0].name,
+                        elem_kind: targs[0].kind,
+                        sig_start: sig_start2,
+                        sig_len: i64.from_usize(targs.len()),
+                    )
+                }
+            }
+        } else if args.len() > 0 {
             let sig_start = i64.from_usize(prog.type_refs.len())
             let mut ai: usize = 0
             while ai < args.len() {
@@ -2098,6 +2199,14 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
                 sig_len: i64.from_usize(args.len()),
             )
         }
+    }
+    if has_trait {
+        ast_push_impl_trait(inout prog, ImplTraitRecord(
+            trait_name: trait_name,
+            type_name: type_name.as_str().to_string(),
+            decl_line: first_tok.line,
+            decl_col: first_tok.col,
+        ))
     }
     if p_eat(inout p, TokKind.KwUses) {
         if p_at(p, TokKind.LBracket) {
@@ -2162,6 +2271,10 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         p_parse_enum_def(inout p, inout prog, is_pub)
         return
     }
+    if k == TokKind.KwTrait {
+        p_parse_trait_def(inout p, inout prog, is_pub)
+        return
+    }
     if k == TokKind.KwImpl {
         p_parse_impl_def(inout p, inout prog)
         return
@@ -2170,7 +2283,7 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         p_parse_fn_def(inout p, inout prog, is_pub, attrs.is_test, attrs.export_name.as_str())
         return
     }
-    p_fail(inout p, p_cur(p), "expected top-level item (struct, enum, impl, or fn)")
+    p_fail(inout p, p_cur(p), "expected top-level item (struct, enum, trait, impl, or fn)")
 }
 
 pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {

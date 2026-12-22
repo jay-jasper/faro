@@ -242,6 +242,40 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
         ei = ei + 1
     }
 
+    let mut seen_traits: Vec<String> = Vec.new()
+    let mut tri: usize = 0
+    while tri < prog.traits.len() {
+        let tdef = prog.traits[tri]
+        if chk_has_str(seen_traits, tdef.name.as_str()) {
+            return CheckDiag(
+                msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate trait", tdef.name.as_str()),
+                line: tdef.decl_line,
+                col: tdef.decl_col,
+            )
+        }
+        seen_traits.push(tdef.name)
+        let mut seen_tmethods: Vec<String> = Vec.new()
+        let mut mi: i64 = 0
+        while mi < tdef.method_len {
+            let tm = prog.trait_methods[usize.from_i64(tdef.method_start + mi)]
+            if chk_has_str(seen_tmethods, tm.name.as_str()) {
+                let mut sb = StringBuilder.new()
+                sb.push_str("E_DUPLICATE_DEF: duplicate method ")
+                sb.push_str(tm.name.as_str())
+                sb.push_str(" in trait ")
+                sb.push_str(tdef.name.as_str())
+                return CheckDiag(
+                    msg: sb.finish(),
+                    line: tdef.decl_line,
+                    col: tdef.decl_col,
+                )
+            }
+            seen_tmethods.push(tm.name)
+            mi = mi + 1
+        }
+        tri = tri + 1
+    }
+
     let mut seen_fns: Vec<String> = Vec.new()
     let mut fni: usize = 0
     while fni < prog.fns.len() {
@@ -281,6 +315,60 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
             }
         }
         fni = fni + 1
+    }
+
+    let mut iti: usize = 0
+    while iti < prog.impl_traits.len() {
+        let irec = prog.impl_traits[iti]
+        let mut tidx: i64 = -1
+        let mut ti: usize = 0
+        while ti < prog.traits.len() {
+            if ast_str_eq(prog.traits[ti].name.as_str(), irec.trait_name.as_str()) {
+                tidx = i64.from_usize(ti)
+                break
+            }
+            ti = ti + 1
+        }
+        if tidx < 0 {
+            return CheckDiag(
+                msg: chk_err_msg("E_UNKNOWN_TRAIT", "unknown trait", irec.trait_name.as_str()),
+                line: irec.decl_line,
+                col: irec.decl_col,
+            )
+        }
+        if !chk_has_str(seen_types, irec.type_name.as_str()) {
+            return CheckDiag(
+                msg: chk_err_msg("E_UNKNOWN_TYPE", "unknown type", irec.type_name.as_str()),
+                line: irec.decl_line,
+                col: irec.decl_col,
+            )
+        }
+        let tdef = prog.traits[usize.from_i64(tidx)]
+        let mut mi: i64 = 0
+        while mi < tdef.method_len {
+            let tm = prog.trait_methods[usize.from_i64(tdef.method_start + mi)]
+            let mut full_sb = StringBuilder.new()
+            full_sb.push_str(irec.type_name.as_str())
+            full_sb.push_str("__")
+            full_sb.push_str(tm.name.as_str())
+            let full_name = full_sb.finish()
+            if !chk_has_str(seen_fns, full_name.as_str()) {
+                let mut sb = StringBuilder.new()
+                sb.push_str("E_MISSING_TRAIT_METHOD: missing method ")
+                sb.push_str(tm.name.as_str())
+                sb.push_str(" for trait ")
+                sb.push_str(irec.trait_name.as_str())
+                sb.push_str(" on type ")
+                sb.push_str(irec.type_name.as_str())
+                return CheckDiag(
+                    msg: sb.finish(),
+                    line: irec.decl_line,
+                    col: irec.decl_col,
+                )
+            }
+            mi = mi + 1
+        }
+        iti = iti + 1
     }
 
     return CheckDiag(

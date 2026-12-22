@@ -1015,3 +1015,149 @@ fn test_generate_markdown_doc() {
     assert(!md.as_str().contains("helper("))
     assert(!md.as_str().contains("doc_skip_test"))
 }
+
+struct ResUser {
+    name: String,
+    age: i64,
+}
+
+enum MyErr {
+    NotFound(String),
+    Invalid(i64),
+}
+
+fn parse_pos_i64(flag: bool, val: i64) -> Result<i64, String> uses [Alloc] {
+    if flag {
+        return Ok(val)
+    }
+    return Err("bad-i64".to_string())
+}
+
+fn try_double_pos(flag: bool, val: i64) -> Result<i64, String> uses [Alloc] {
+    let x = parse_pos_i64(flag, val)?
+    return Ok(x * 2)
+}
+
+fn make_res_user(ok: bool) -> Result<ResUser, MyErr> uses [Alloc] {
+    if ok {
+        return Ok(ResUser(name: "alice".to_string(), age: 30))
+    }
+    return Err(MyErr.NotFound("missing-user".to_string()))
+}
+
+fn try_user_name(ok: bool) -> Result<String, MyErr> uses [Alloc] {
+    let u = make_res_user(ok)?
+    return Ok(u.name)
+}
+
+@test
+fn test_arbitrary_result_types_and_try() {
+    match try_double_pos(true, 21) {
+        Ok(v) => assert(v == 42),
+        Err(_) => assert(false),
+    }
+    match try_double_pos(false, 21) {
+        Ok(_) => assert(false),
+        Err(e) => assert(ast_str_eq(e.as_str(), "bad-i64")),
+    }
+
+    match try_user_name(true) {
+        Ok(s) => assert(ast_str_eq(s.as_str(), "alice")),
+        Err(_) => assert(false),
+    }
+    match try_user_name(false) {
+        Ok(_) => assert(false),
+        Err(e) => {
+            match e {
+                MyErr.NotFound(msg) => assert(ast_str_eq(msg.as_str(), "missing-user")),
+                MyErr.Invalid(_) => assert(false),
+            }
+        },
+    }
+
+    let r_match: Result<i64, String> = match true {
+        true => Ok(77),
+        false => Err("nope".to_string()),
+    }
+    match r_match {
+        Ok(v) => assert(v == 77),
+        Err(_) => assert(false),
+    }
+
+    let mut prog = program_new()
+    parse_into_program("struct U { s: String }\nenum E { Fail(String) }\nfn f() -> Result<U, E> { return Err(E.Fail(\"x\".to_string())) }\n", inout prog)
+    assert(prog.error_msg.len() == 0)
+    let c_src = emit_c11_program(prog, true)
+    assert(c_src.as_str().contains("FaroRes_U__E"))
+    assert(c_src.as_str().contains("faro_dup_res_U__E"))
+    assert(c_src.as_str().contains("faro_drop_res_U__E"))
+}
+
+trait Describable {
+    fn describe(self) -> String
+}
+
+struct TraitItem {
+    label: String,
+    qty: i64,
+}
+
+impl Describable for TraitItem {
+    pub fn describe(self) -> String uses [Alloc] {
+        let mut sb = StringBuilder.new()
+        sb.push_str(self.label.as_str())
+        sb.push_str(":")
+        sb.push_str(self.qty.to_string().as_str())
+        return sb.finish()
+    }
+}
+
+@test
+fn test_trait_and_impl_trait_for_type() {
+    let it = TraitItem(label: "widget".to_string(), qty: 5)
+    let desc = it.describe()
+    assert(ast_str_eq(desc.as_str(), "widget:5"))
+
+    let mut ok_prog = program_new()
+    parse_into_program("trait Printable {\n    fn show(self) -> String;\n    fn tag(self) -> i64\n}\nstruct Doc { title: String }\nimpl Printable for Doc {\n    pub fn show(self) -> String { return self.title }\n    pub fn tag(self) -> i64 { return 1 }\n}\n", inout ok_prog)
+    assert(ok_prog.error_msg.len() == 0)
+    assert(ok_prog.traits.len() == 1)
+    assert(ok_prog.impl_traits.len() == 1)
+    assert(check_program_semantics(ok_prog).len() == 0)
+
+    let mut bad_prog = program_new()
+    parse_into_program("trait Printable {\n    fn show(self) -> String\n    fn tag(self) -> i64\n}\nstruct Doc { title: String }\nimpl Printable for Doc {\n    pub fn show(self) -> String { return self.title }\n}\n", inout bad_prog)
+    assert(bad_prog.error_msg.len() == 0)
+    let sem_err = check_program_semantics(bad_prog)
+    assert(sem_err.as_str().contains("E_MISSING_TRAIT_METHOD"))
+    assert(sem_err.as_str().contains("tag"))
+}
+
+fn apply_fmt_fn(v: i64, f: fn(i64) -> String) -> String uses [Alloc] {
+    return f(v)
+}
+
+@test
+fn test_capturing_closures_with_rc_env() {
+    let offset: i64 = 100
+    let prefix = "val=".to_string()
+    let r1 = apply_fmt_fn(23, |x: i64| -> String {
+        let mut sb = StringBuilder.new()
+        sb.push_str(prefix.as_str())
+        sb.push_str((x + offset).to_string().as_str())
+        return sb.finish()
+    })
+    assert(ast_str_eq(r1.as_str(), "val=123"))
+
+    let fmt = |x: i64| {
+        let mut sb = StringBuilder.new()
+        sb.push_str(prefix.as_str())
+        sb.push_str((x + offset * 2).to_string().as_str())
+        return sb.finish()
+    }
+    assert(ast_str_eq(fmt(5).as_str(), "val=205"))
+    assert(ast_str_eq(apply_fmt_fn(7, fmt).as_str(), "val=207"))
+
+    let add_off = |x: i64| x + offset
+    assert(apply_twice(5, add_off) == 205)
+}

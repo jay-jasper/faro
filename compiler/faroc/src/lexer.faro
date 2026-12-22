@@ -3,6 +3,7 @@ pub enum TokKind {
     KwFn,
     KwStruct,
     KwEnum,
+    KwTrait,
     KwImpl,
     KwLet,
     KwMut,
@@ -149,6 +150,9 @@ fn lex_keyword_kind(s: str) -> TokKind {
     }
     if ast_str_eq(s, "enum") {
         return TokKind.KwEnum
+    }
+    if ast_str_eq(s, "trait") {
+        return TokKind.KwTrait
     }
     if ast_str_eq(s, "impl") {
         return TokKind.KwImpl

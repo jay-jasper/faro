@@ -1609,7 +1609,7 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
             let mut sb = StringBuilder.new()
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             sb.push_str(rid.as_str())
-            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.5.0\"}}}")
+            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"0.6.0\"}}}")
             let resp = sb.finish()
             lsp_send(resp.as_str())
         } else if ast_str_eq(method.as_str(), "initialized") {
