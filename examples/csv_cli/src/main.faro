@@ -1,0 +1,79 @@
+pub fn main() uses [Alloc, Env, Fs, Io] {
+    let raw_args = Env.args()
+    let mut argv: Vec<String> = Vec.new()
+    let mut i: usize = 1
+    while i < raw_args.len() {
+        argv.push(raw_args[i])
+        i = i + 1
+    }
+
+    let mut vflags: Vec<String> = Vec.new()
+    vflags.push("file".to_string())
+    vflags.push("filter-col".to_string())
+    vflags.push("filter-val".to_string())
+    vflags.push("sum-col".to_string())
+
+    let parsed = cli_parse(argv, vflags)
+    if cli_has_flag(parsed, "help") || cli_has_flag(parsed, "h") {
+        Io.print("Usage: faro_csv_cli --file <path> [--filter-col <idx>] [--filter-val <str>] [--sum-col <idx>]\n")
+        return
+    }
+
+    let mut file_path = "".to_string()
+    match cli_get_opt(parsed, "file") {
+        Some(p) => { file_path = p },
+        None => {
+            Io.eprint("error: missing required --file <path> argument\n")
+            Io.exit(1)
+        },
+    }
+
+    let mut filter_col: i64 = -1
+    match cli_get_opt(parsed, "filter-col") {
+        Some(s) => {
+            match csv_parse_i64(s.as_str()) {
+                Some(v) => { filter_col = v },
+                None => {
+                    Io.eprint("error: invalid integer for --filter-col\n")
+                    Io.exit(1)
+                },
+            }
+        },
+        None => {},
+    }
+
+    let mut filter_val = "".to_string()
+    match cli_get_opt(parsed, "filter-val") {
+        Some(v) => { filter_val = v },
+        None => {},
+    }
+
+    let mut sum_col: i64 = 0
+    match cli_get_opt(parsed, "sum-col") {
+        Some(s) => {
+            match csv_parse_i64(s.as_str()) {
+                Some(v) => { sum_col = v },
+                None => {
+                    Io.eprint("error: invalid integer for --sum-col\n")
+                    Io.exit(1)
+                },
+            }
+        },
+        None => {},
+    }
+
+    let mut csv_src = "".to_string()
+    match fs_read_text(file_path.as_str()) {
+        Ok(text) => { csv_src = text },
+        Err(_) => {
+            let msg = String.concat(["error: failed to read file: ", file_path.as_str(), "\n"])
+            Io.eprint(msg.as_str())
+            Io.exit(1)
+        },
+    }
+
+    let summary = csv_summarize(csv_src.as_str(), filter_col, filter_val.as_str(), sum_col)
+    let json = csv_summary_json(summary)
+    let out = String.concat([json.as_str(), "\n"])
+    Io.print(out.as_str())
+}

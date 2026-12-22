@@ -1,0 +1,12 @@
+[package]
+name = "faro_api_server"
+version = "0.1.0"
+kind = "bin"
+contracts = "pub"
+
+[dependencies]
+std_net = { path = "../../std/net" }
+std_http = { path = "../../std/http" }
+std_crypto = { path = "../../std/crypto" }
+std_time = { path = "../../std/time" }
+std_log = { path = "../../std/log" }

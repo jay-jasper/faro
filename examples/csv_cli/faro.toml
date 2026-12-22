@@ -1,0 +1,10 @@
+[package]
+name = "faro_csv_cli"
+version = "0.1.0"
+kind = "bin"
+contracts = "pub"
+
+[dependencies]
+std_csv = { path = "../../std/csv" }
+std_fs = { path = "../../std/fs" }
+std_cli = { path = "../../std/cli" }

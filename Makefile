@@ -23,9 +23,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/lsp.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-examples install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp
+check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-lsp test-examples
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h
 	@mkdir -p build
@@ -70,6 +70,11 @@ test-c-abi: build/faroc
 
 test-lsp: build/faroc
 	python3 -c 'import json, subprocess; frame=lambda o: (lambda b: f"Content-Length: {len(b)}\r\n\r\n".encode("ascii")+b)(json.dumps(o).encode("utf-8")); doc="pub fn add(a: i64, b: i64) -> i64 {\nreturn a + b\n}\nfn caller() -> i64 {\n    return add(1, 2)\n}\n"; comp_doc="fn f() {\n    Fs.\n}\n"; msgs=b"".join([frame({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),frame({"jsonrpc":"2.0","method":"initialized","params":{}}),frame({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ok.faro","languageId":"faro","version":1,"text":doc}}}),frame({"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ok.faro"},"position":{"line":4,"character":12}}}),frame({"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ok.faro"},"position":{"line":4,"character":12}}}),frame({"jsonrpc":"2.0","id":4,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///ok.faro"}}}),frame({"jsonrpc":"2.0","id":8,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///ok.faro"},"range":{"start":{"line":0,"character":0},"end":{"line":6,"character":0}}}}),frame({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///comp.faro","languageId":"faro","version":1,"text":comp_doc}}}),frame({"jsonrpc":"2.0","id":7,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///comp.faro"},"position":{"line":1,"character":7}}}),frame({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///ok.faro","version":2},"contentChanges":[{"text":"fn dup() {}\nfn dup() {}\n"}]}}),frame({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///ok.faro"}}}),frame({"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ok.faro"},"position":{"line":0,"character":4}}}),frame({"jsonrpc":"2.0","id":6,"method":"shutdown","params":None}),frame({"jsonrpc":"2.0","method":"exit","params":None})]); p=subprocess.run(["./build/faroc","lsp"],input=msgs,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out=p.stdout.decode("utf-8"); assert p.returncode==0, f"lsp exit {p.returncode}: {p.stderr.decode()}"; assert "faroc-lsp" in out, out; assert "hoverProvider" in out and "definitionProvider" in out and "documentFormattingProvider" in out and "completionProvider" in out and "inlayHintProvider" in out, out; assert "\"diagnostics\":[]" in out, out; assert "pub fn add(a: i64, b: i64) -> i64" in out, out; assert "\"line\":0,\"character\":7" in out, out; assert "    return a + b" in out, out; assert "pure" in out, out; assert "read_to_string" in out, out; assert "E_DUPLICATE_DEF" in out and "\"line\":1" in out, out; assert "\"id\":5,\"result\":null" in out, out; print("faroc lsp smoke test ok")'
+
+test-examples: build/faroc
+	@mkdir -p build
+	./build/faroc test --rt runtime -o build/test_api_server examples/api_server
+	./build/faroc test --rt runtime -o build/test_csv_cli examples/csv_cli
 
 install: build/faroc
 	install -d $(PREFIX)/bin $(PREFIX)/share/faro

@@ -1,0 +1,145 @@
+fn api_hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 0x30 + v
+    }
+    return 0x61 + (v - 10)
+}
+
+fn api_push_json_str(inout sb: StringBuilder, s: str) {
+    sb.push_byte(0x22)
+    let n = s.len()
+    let mut i: usize = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 0x22 {
+            sb.push_str("\\\"")
+        } else if b == 0x5C {
+            sb.push_str("\\\\")
+        } else if b == 0x08 {
+            sb.push_str("\\b")
+        } else if b == 0x0C {
+            sb.push_str("\\f")
+        } else if b == 0x0A {
+            sb.push_str("\\n")
+        } else if b == 0x0D {
+            sb.push_str("\\r")
+        } else if b == 0x09 {
+            sb.push_str("\\t")
+        } else if b < 0x20 {
+            sb.push_str("\\u00")
+            sb.push_byte(api_hex_nibble(b / 16))
+            sb.push_byte(api_hex_nibble(b % 16))
+        } else {
+            sb.push_byte(b)
+        }
+        i = i + 1
+    }
+    sb.push_byte(0x22)
+}
+
+pub fn api_handle_request(req: HttpRequest) -> String uses [Alloc, Clock] {
+    if !req.ok {
+        return http_format_response(400, "application/json", "{\"error\":\"bad_request\"}")
+    }
+    if !req.method.as_str().eq("GET") {
+        return http_format_response(404, "application/json", "{\"error\":\"not_found\"}")
+    }
+
+    let target = split_path_and_query(req.path.as_str())
+    let path = target.path.as_str()
+
+    if path.eq("/health") {
+        let ts = format_unix_ms_iso8601(now_unix_ms())
+        let mut sb = StringBuilder.new()
+        sb.push_str("{\"status\":\"ok\",\"timestamp\":")
+        api_push_json_str(inout sb, ts.as_str())
+        sb.push_byte(0x7D)
+        let body = sb.finish()
+        return http_format_response(200, "application/json", body.as_str())
+    }
+
+    let user_rm = route_match("/users/:id", path)
+    if user_rm.matched {
+        let mut id_val = "".to_string()
+        match user_rm.params.get("id") {
+            Some(v) => { id_val = v },
+            None => {},
+        }
+        let qs = parse_query_string(target.query.as_str())
+        let mut role_val = "guest".to_string()
+        match qs.get("role") {
+            Some(v) => {
+                if !v.is_empty() {
+                    role_val = v
+                }
+            },
+            None => {},
+        }
+        let mut sb = StringBuilder.new()
+        sb.push_str("{\"id\":")
+        api_push_json_str(inout sb, id_val.as_str())
+        sb.push_str(",\"role\":")
+        api_push_json_str(inout sb, role_val.as_str())
+        sb.push_byte(0x7D)
+        let body = sb.finish()
+        return http_format_response(200, "application/json", body.as_str())
+    }
+
+    if path.eq("/hash") {
+        let qs = parse_query_string(target.query.as_str())
+        match qs.get("q") {
+            Some(q) => {
+                let digest = sha256_hex(q.as_str())
+                let mut sb = StringBuilder.new()
+                sb.push_str("{\"sha256\":")
+                api_push_json_str(inout sb, digest.as_str())
+                sb.push_byte(0x7D)
+                let body = sb.finish()
+                return http_format_response(200, "application/json", body.as_str())
+            },
+            None => {
+                return http_format_response(400, "application/json", "{\"error\":\"missing_q\"}")
+            },
+        }
+    }
+
+    return http_format_response(404, "application/json", "{\"error\":\"not_found\"}")
+}
+
+pub fn api_serve_one(listener_fd: i32) uses [Alloc, Clock, Io, Net] {
+    let mut client_fd: i32 = -1
+    match tcp_accept(listener_fd) {
+        Ok(fd) => { client_fd = fd },
+        Err(_) => return,
+    }
+    defer tcp_close(client_fd)
+
+    let mut raw_req = "".to_string()
+    while true {
+        match tcp_read_chunk(client_fd, 4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break
+                }
+                raw_req = String.concat([raw_req.as_str(), chunk.as_str()])
+                if raw_req.as_str().contains("\r\n\r\n") {
+                    break
+                }
+            },
+            Err(_) => break,
+        }
+    }
+
+    let req = http_parse_request(raw_req.as_str())
+    let method_log = req.method.as_str().to_string()
+    let path_log = req.path.as_str().to_string()
+    let resp_wire = api_handle_request(req)
+    let _ = tcp_write_all(client_fd, resp_wire.as_str())
+
+    let mut fields: Vec<LogField> = Vec.new()
+    fields.push(LogField(key: "method".to_string(), val: method_log))
+    fields.push(LogField(key: "path".to_string(), val: path_log))
+    let log_line = log_format_json(LogLevel.Info, "api_server", "handled request", fields)
+    let out = String.concat([log_line.as_str(), "\n"])
+    Io.eprint(out.as_str())
+}

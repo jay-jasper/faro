@@ -1,0 +1,66 @@
+@test
+fn test_api_routes_unit() {
+    let req_health = http_parse_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert(req_health.ok)
+    let resp_health = http_parse_response(api_handle_request(req_health).as_str())
+    assert(resp_health.ok)
+    assert(resp_health.status == 200)
+    match http_get_header(resp_health.headers, "content-type") {
+        Some(ct) => assert(ct.as_str().eq("application/json")),
+        None => assert(false),
+    }
+    assert(resp_health.body.as_str().contains("\"status\":\"ok\""))
+    assert(resp_health.body.as_str().contains("\"timestamp\":\""))
+    assert(resp_health.body.as_str().contains("Z\""))
+
+    let req_user = http_parse_request("GET /users/42?role=admin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let resp_user = http_parse_response(api_handle_request(req_user).as_str())
+    assert(resp_user.ok)
+    assert(resp_user.status == 200)
+    assert(resp_user.body.as_str().eq("{\"id\":\"42\",\"role\":\"admin\"}"))
+
+    let req_user_guest = http_parse_request("GET /users/99 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let resp_user_guest = http_parse_response(api_handle_request(req_user_guest).as_str())
+    assert(resp_user_guest.ok)
+    assert(resp_user_guest.status == 200)
+    assert(resp_user_guest.body.as_str().eq("{\"id\":\"99\",\"role\":\"guest\"}"))
+
+    let req_hash = http_parse_request("GET /hash?q=abc HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let resp_hash = http_parse_response(api_handle_request(req_hash).as_str())
+    assert(resp_hash.ok)
+    assert(resp_hash.status == 200)
+    assert(resp_hash.body.as_str().eq("{\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}"))
+
+    let req_hash_missing = http_parse_request("GET /hash HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let resp_hash_missing = http_parse_response(api_handle_request(req_hash_missing).as_str())
+    assert(resp_hash_missing.ok)
+    assert(resp_hash_missing.status == 400)
+
+    let req_unknown = http_parse_request("GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let resp_unknown = http_parse_response(api_handle_request(req_unknown).as_str())
+    assert(resp_unknown.ok)
+    assert(resp_unknown.status == 404)
+    assert(resp_unknown.body.as_str().eq("{\"error\":\"not_found\"}"))
+}
+
+@test
+fn test_api_live_multithreaded_http_get() {
+    let mut listener_fd: i32 = -1
+    match tcp_listen_ephemeral("127.0.0.1") {
+        Ok(fd) => { listener_fd = fd },
+        Err(_) => assert(false),
+    }
+    let port = tcp_local_port(listener_fd)
+    assert(port > 0)
+
+    let sc = Task.scope_begin()
+    Task.spawn_parallel(sc, api_serve_one, listener_fd)
+
+    let resp = http_get("127.0.0.1", port, "/users/7?role=owner")
+    assert(resp.ok)
+    assert(resp.status == 200)
+    assert(resp.body.as_str().eq("{\"id\":\"7\",\"role\":\"owner\"}"))
+
+    Task.scope_end(sc)
+    tcp_close(listener_fd)
+}

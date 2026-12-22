@@ -1,0 +1,126 @@
+pub struct CsvSummary {
+    pub total_rows: i64,
+    pub matched_rows: i64,
+    pub sum_val: i64,
+    pub min_val: i64,
+    pub max_val: i64,
+}
+
+pub fn csv_parse_i64(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0 {
+        return None
+    }
+    let mut neg = false
+    let mut i: usize = 0
+    let first = s.byte_at(0)
+    if first == 0x2D {
+        neg = true
+        i = 1
+    } else if first == 0x2B {
+        i = 1
+    }
+    if i >= n {
+        return None
+    }
+    let mut acc: i64 = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            return None
+        }
+        let d = i64.from_u8(b - 0x30)
+        if neg {
+            acc = acc * 10 - d
+        } else {
+            acc = acc * 10 + d
+        }
+        i = i + 1
+    }
+    return Some(acc)
+}
+
+pub fn csv_summarize(src: str, filter_col: i64, filter_val: str, sum_col: i64) -> CsvSummary uses [Alloc] {
+    let rows = csv_parse_table(src)
+    if rows.len() <= 1 {
+        return CsvSummary(
+            total_rows: 0,
+            matched_rows: 0,
+            sum_val: 0,
+            min_val: 0,
+            max_val: 0,
+        )
+    }
+
+    let total_rows = i64.from_usize(rows.len() - 1)
+    let mut matched_rows: i64 = 0
+    let mut sum_val: i64 = 0
+    let mut min_val: i64 = 0
+    let mut max_val: i64 = 0
+
+    let mut i: usize = 1
+    while i < rows.len() {
+        let cols = rows.at(i).cols
+        if filter_col >= 0 {
+            let u_fcol = usize.from_i64(filter_col)
+            if u_fcol >= cols.len() {
+                i = i + 1
+                continue
+            }
+            if !cols.at(u_fcol).as_str().eq(filter_val) {
+                i = i + 1
+                continue
+            }
+        }
+
+        if sum_col >= 0 {
+            let u_scol = usize.from_i64(sum_col)
+            if u_scol < cols.len() {
+                match csv_parse_i64(cols.at(u_scol).as_str()) {
+                    Some(v) => {
+                        sum_val = sum_val + v
+                        if matched_rows == 0 {
+                            min_val = v
+                            max_val = v
+                        } else {
+                            if v < min_val {
+                                min_val = v
+                            }
+                            if v > max_val {
+                                max_val = v
+                            }
+                        }
+                        matched_rows = matched_rows + 1
+                    },
+                    None => {},
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    return CsvSummary(
+        total_rows: total_rows,
+        matched_rows: matched_rows,
+        sum_val: sum_val,
+        min_val: min_val,
+        max_val: max_val,
+    )
+}
+
+pub fn csv_summary_json(s: CsvSummary) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"total_rows\":")
+    sb.push_str(s.total_rows.to_string().as_str())
+    sb.push_str(",\"matched_rows\":")
+    sb.push_str(s.matched_rows.to_string().as_str())
+    sb.push_str(",\"sum_val\":")
+    sb.push_str(s.sum_val.to_string().as_str())
+    sb.push_str(",\"min_val\":")
+    sb.push_str(s.min_val.to_string().as_str())
+    sb.push_str(",\"max_val\":")
+    sb.push_str(s.max_val.to_string().as_str())
+    sb.push_byte(0x7D)
+    return sb.finish()
+}

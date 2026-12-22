@@ -1,0 +1,66 @@
+@test
+fn test_csv_summarize_and_filter() {
+    let table = "name,dept,amount\n\"Doe, Jane\",eng,120\nBob,sales,-20\n\"Alice \"\"A\"\"\",eng,80\nCarol,ops,50\n"
+
+    let all_s = csv_summarize(table, -1, "", 2)
+    assert(all_s.total_rows == 4)
+    assert(all_s.matched_rows == 4)
+    assert(all_s.sum_val == 230)
+    assert(all_s.min_val == -20)
+    assert(all_s.max_val == 120)
+    assert(csv_summary_json(all_s).as_str().eq("{\"total_rows\":4,\"matched_rows\":4,\"sum_val\":230,\"min_val\":-20,\"max_val\":120}"))
+
+    let eng_s = csv_summarize(table, 1, "eng", 2)
+    assert(eng_s.total_rows == 4)
+    assert(eng_s.matched_rows == 2)
+    assert(eng_s.sum_val == 200)
+    assert(eng_s.min_val == 80)
+    assert(eng_s.max_val == 120)
+
+    let none_s = csv_summarize(table, 1, "legal", 2)
+    assert(none_s.total_rows == 4)
+    assert(none_s.matched_rows == 0)
+    assert(none_s.sum_val == 0)
+    assert(none_s.min_val == 0)
+    assert(none_s.max_val == 0)
+}
+
+@test
+fn test_csv_file_pipeline() {
+    let td = Env.temp_dir()
+    let rid = Rand.u64()
+    let mut path_sb = StringBuilder.new()
+    path_sb.push_str(td.as_str())
+    if td.len() > 0 && td.as_str().byte_at(td.len() - 1) != 0x2F {
+        path_sb.push_byte(0x2F)
+    }
+    path_sb.push_str("faro_csv_cli_test_")
+    path_sb.push_str(rid.to_string().as_str())
+    path_sb.push_str(".csv")
+    let tmp_path = path_sb.finish()
+
+    let csv_data = "region,score\r\nus-east,10\r\neu-west,25\r\nus-east,30\r\n"
+    match fs_write_text(tmp_path.as_str(), csv_data) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let mut loaded = "".to_string()
+    match fs_read_text(tmp_path.as_str()) {
+        Ok(s) => { loaded = s },
+        Err(_) => assert(false),
+    }
+
+    let summary = csv_summarize(loaded.as_str(), 0, "us-east", 1)
+    assert(summary.total_rows == 3)
+    assert(summary.matched_rows == 2)
+    assert(summary.sum_val == 40)
+    assert(summary.min_val == 10)
+    assert(summary.max_val == 30)
+    assert(csv_summary_json(summary).as_str().eq("{\"total_rows\":3,\"matched_rows\":2,\"sum_val\":40,\"min_val\":10,\"max_val\":30}"))
+
+    match fs_remove_file(tmp_path.as_str()) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}

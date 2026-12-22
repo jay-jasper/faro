@@ -1,0 +1,37 @@
+pub fn main() uses [Alloc, Clock, Env, Io, Net] {
+    let args = Env.args()
+    let mut i: usize = 1
+    while i < args.len() {
+        let arg = args[i].as_str()
+        if arg.eq("--help") || arg.eq("-h") {
+            Io.print("Usage: faro_api_server [--help]\n")
+            Io.print("Listens on 127.0.0.1:8080 and serves GET /health, GET /users/:id, and GET /hash?q=...\n")
+            return
+        }
+        i = i + 1
+    }
+
+    let mut listen_fd: i32 = -1
+    match Net.tcp_listen("127.0.0.1", 8080) {
+        Ok(fd) => { listen_fd = fd },
+        Err(_) => {
+            let mut fields: Vec<LogField> = Vec.new()
+            fields.push(LogField(key: "addr".to_string(), val: "127.0.0.1:8080".to_string()))
+            let err_line = log_format_json(LogLevel.Error, "api_server", "failed to bind listener", fields)
+            let out = String.concat([err_line.as_str(), "\n"])
+            Io.eprint(out.as_str())
+            Io.exit(1)
+        },
+    }
+    defer tcp_close(listen_fd)
+
+    let mut fields: Vec<LogField> = Vec.new()
+    fields.push(LogField(key: "addr".to_string(), val: "127.0.0.1:8080".to_string()))
+    let start_line = log_format_json(LogLevel.Info, "api_server", "listening", fields)
+    let start_out = String.concat([start_line.as_str(), "\n"])
+    Io.eprint(start_out.as_str())
+
+    while true {
+        api_serve_one(listen_fd)
+    }
+}

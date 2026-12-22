@@ -11,10 +11,10 @@
 
 ---
 
-## Quick Start (`faroc 0.3.0`, Pure C11, Zero Rust Required)
+## Quick Start (`faroc 0.4.0`, Pure C11, Zero Rust Required)
 
 ```bash
-# Bootstrap build/faroc, verify 3-stage fixed point, and run all std/, compiler/, C ABI, and LSP tests
+# Bootstrap build/faroc, verify 3-stage fixed point, and run all std/, compiler/, C ABI, LSP, and example tests
 make check-all
 
 # Individual targets
@@ -24,8 +24,9 @@ make test-std           # runs all 14 std/* packages (54 @tests, 0 leaks) + free
 make test-compiler      # runs compiler/faroc unit tests (19 @tests, 0 leaks)
 make test-c-abi         # builds --emit=lib static library + C11 host embed test
 make test-lsp           # runs pure-Faro faroc lsp JSON-RPC stdio smoke test (0 leaks)
+make test-examples      # runs commercial showcase examples (examples/api_server, examples/csv_cli, 0 leaks)
 make install            # installs faroc, runtime/, and std/ into $(PREFIX) (/usr/local)
-make dist               # creates build/faro-0.3.0-dist.tar.gz release bundle
+make dist               # creates build/faro-0.4.0-dist.tar.gz release bundle
 make clean              # removes build/
 ```
 
@@ -54,7 +55,7 @@ make clean              # removes build/
 | `compiler/` | 100%-Faro self-hosted compiler & tools (`faroc` with `init`/`fmt`/`check`/`audit`/`emit-c`/`build`/`test`/`lsp`, plus `faro_diag`, `faro_syntax`, `faro_check`, `faro_pkg`, `faro_audit`, `faro_fmt`) |
 | `std/` | Modular 100%-Faro standard library across 14 packages (`std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, `std/testing`, `std/crypto`, `std/time`, `std/log`, `std/fs`, `std/net`, `std/sync`, `std/http`, `std/csv`; see [std/README.md](std/README.md)) |
 | `spec/` | Language specification, LL(1) EBNF grammar (`spec/grammar/faro.ebnf`), AI primer, prelude, and valid/invalid examples |
-| `examples/` | Bare-metal QEMU ARM64 PL011 UART kernel (`examples/baremetal_qemu_arm64/`) & `--emit=lib` C ABI embedding host (`examples/c_abi_embed/`) |
+| `examples/` | Commercial JSON REST API server (`examples/api_server/`), CSV data-processing CLI (`examples/csv_cli/`), bare-metal QEMU ARM64 PL011 UART kernel (`examples/baremetal_qemu_arm64/`), & `--emit=lib` C ABI embedding host (`examples/c_abi_embed/`) |
 | `editors/` | VS Code (`editors/vscode-faro/`) & Zed (`editors/zed-faro/`) extensions wired to `faroc lsp` |
 | `bench/` & `tools/` | Phase 0a/0b benchmark suites, Human Audit study kit, LL(1) checker, and baseline report generator (`tools/bench_report.py`) |
 
@@ -66,7 +67,7 @@ make clean              # removes build/
 # Strict pedantic C11 runtime check
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
-# Full zero-Rust bootstrap, 3-stage fixed point, all 14 std/* packages, freestanding std/core, compiler, C ABI, and LSP tests
+# Full zero-Rust bootstrap, 3-stage fixed point, all 14 std/* packages, freestanding std/core, compiler, C ABI, LSP, and example tests
 make check-all && make dist && make clean
 
 # Grammar LL(1), primer budget, and Python tool tests
