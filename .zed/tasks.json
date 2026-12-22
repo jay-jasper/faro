@@ -1,0 +1,52 @@
+[
+  {
+    "label": "Faro: Run Current File",
+    "command": "faroc",
+    "args": ["run", "$ZED_FILE"],
+    "tags": ["faro-run"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "Faro: Test Current Package",
+    "command": "faroc",
+    "args": ["test", "$ZED_DIRNAME/.."],
+    "tags": ["faro-test"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "Faro: Test Current File",
+    "command": "faroc",
+    "args": ["test", "$ZED_FILE"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "Faro: Check Current File",
+    "command": "faroc",
+    "args": ["check", "$ZED_FILE"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "Faro: Format Current File",
+    "command": "faroc",
+    "args": ["fmt", "$ZED_FILE"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "no_focus"
+  },
+  {
+    "label": "Faro: Verify All (make check-all)",
+    "command": "make",
+    "args": ["check-all"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  }
+]
