@@ -386,9 +386,10 @@ fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
     p.keep_uses = false
     if p_eat(inout p, TokKind.KwStatic) {
         let mut ty = p_parse_type_ref(inout p, inout prog)
-        if ty.kind == TypeKind.TyStr {
-            ty.array_len = 1
+        if ty.kind != TypeKind.TyStr && ty.kind != TypeKind.TySlice {
+            p_fail(inout p, p_cur(p), "'static' goes with str and Slice only")
         }
+        ty.array_len = 1
         return ty
     }
     if p_eat(inout p, TokKind.LBracket) {

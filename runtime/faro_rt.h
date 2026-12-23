@@ -554,6 +554,9 @@ static inline void faro_hw_fence(void) {
     atomic_thread_fence(memory_order_seq_cst);
 }
 
+/* Lets other threads run while a Mutex<T> is held. */
+void faro_rt_yield(void);
+
 static inline void faro_hw_pause(void) {
 #if defined(__aarch64__)
     __asm__ volatile("yield");

@@ -106,7 +106,8 @@ fn tc_head(t: str) -> str {
     if t.starts_with("fn(") {
         return "fn"
     }
-    return t.slice(0, tc_find_byte(t, 0x3C, 0))
+    let from: usize = if t.starts_with("static Slice<") { 7 } else { 0 }
+    return t.slice(from, tc_find_byte(t, 0x3C, 0))
 }
 
 fn tc_split(s: str) -> Vec<String> uses [Alloc] {
@@ -164,7 +165,7 @@ fn tc_args(t: str) -> Vec<String> uses [Alloc] {
     if head.len() == n {
         return Vec.new()
     }
-    return tc_split(t.slice(head.len() + 1, n - 1))
+    return tc_split(t.slice(tc_find_byte(t, 0x3C, 0) + 1, n - 1))
 }
 
 fn tc_arg0(t: str) -> String uses [Alloc] {
@@ -277,6 +278,9 @@ fn tc_fits(want: str, have: str) -> bool uses [Alloc] {
     if tc_is_text(want) && tc_is_text(have) {
         return !ast_str_eq(want, "static str") || ast_str_eq(have, "$str")
     }
+    if want.starts_with("static Slice<") && !have.starts_with("static Slice<") {
+        return false
+    }
     if !ast_str_eq(tc_head(want), tc_head(have)) {
         return false
     }
@@ -297,7 +301,7 @@ fn tc_fits(want: str, have: str) -> bool uses [Alloc] {
 
 // The type that two branches share, taking from each side what the other leaves open.
 fn tc_join(a: str, b: str) -> String uses [Alloc] {
-    if ast_str_eq(b, "?") || ast_str_eq(b, "!") {
+    if ast_str_eq(a, b) || ast_str_eq(b, "?") || ast_str_eq(b, "!") {
         return a.to_string()
     }
     if ast_str_eq(a, "?") || ast_str_eq(a, "!") || (ast_str_eq(a, "int") && (tc_is_int(b) || tc_is_float(b))) || (ast_str_eq(a, "float") && tc_is_float(b)) || (ast_str_eq(a, "$str") && tc_is_text(b)) || (ast_str_eq(a, "static str") && tc_is_text(b) && !ast_str_eq(b, "$str")) {
@@ -1806,7 +1810,7 @@ fn tc_check_thread_caps(prog: Program, inout cx: TcCx) uses [Alloc] {
                 if !ast_str_eq(rec.trait_name.as_str(), cap) || el_cap_idx(prog, cap) < 0 || chk_has_str(need.bound, cap) {
                     continue
                 }
-                let mut bad = !tc_sendable(prog, cx, rec.type_name.as_str(), 0)
+                let mut bad = tc_holds(prog, cx, rec.type_name.as_str(), ",fn,Signal,Mmio,Volatile,TaskScope,", 0) || tc_holds(prog, cx, rec.type_name.as_str(), "unique", 0)
                 let mut k = rec.fn_start
                 while k < rec.fn_start + rec.fn_len {
                     let m = prog.fns[usize.from_i64(k)]
@@ -1961,20 +1965,34 @@ fn tc_fill_body(inout prog: Program, from: usize, by: i64) uses [Alloc] {
     }
 }
 
-// Whether a value of type `t` may be used by two threads at once.
-fn tc_sendable(prog: Program, cx: TcCx, t: str, depth: i64) -> bool uses [Alloc] {
+// Whether two threads may use a copy each of a value of type `t`.
+fn tc_sendable(prog: Program, cx: TcCx, t: str) -> bool uses [Alloc] {
+    return !tc_holds(prog, cx, t, ",fn,Signal,Mmio,Volatile,TaskScope,Atomic,SpinLock,Mutex,", 0) && !tc_holds(prog, cx, t, "unique", 0)
+}
+
+// Whether a value of type `t` can change in place; copies of one would go separate ways.
+fn tc_has_cell(prog: Program, cx: TcCx, t: str) -> bool uses [Alloc] {
+    return tc_holds(prog, cx, t, ",Atomic,SpinLock,Mutex,", 0)
+}
+
+// Whether `t` is, or has inside, one of `heads`, or a `unique` struct when that is "unique".
+fn tc_holds(prog: Program, cx: TcCx, t: str, heads: str, depth: i64) -> bool uses [Alloc] {
     let head = tc_head(t)
-    if ast_str_eq(head, "fn") || ast_str_eq(head, "Signal") || ast_str_eq(head, "Mmio") || ast_str_eq(head, "Volatile") || ast_str_eq(head, "TaskScope") || chk_is_unique_struct_name(prog, head) {
-        return false
+    if ast_str_eq(heads, "unique") {
+        if chk_is_unique_struct_name(prog, head) {
+            return true
+        }
+    } else if heads.contains(tc_cat(",", head, ",", "", "").as_str()) {
+        return true
     }
     if depth > 8 {
-        return true
+        return false
     }
     let args = tc_args(t)
     let mut i: usize = 0
     while i < args.len() {
-        if !tc_sendable(prog, cx, args[i].as_str(), depth + 1) {
-            return false
+        if tc_holds(prog, cx, args[i].as_str(), heads, depth + 1) {
+            return true
         }
         i = i + 1
     }
@@ -1998,12 +2016,12 @@ fn tc_sendable(prog: Program, cx: TcCx, t: str, depth: i64) -> bool uses [Alloc]
     }
     let mut k: i64 = 0
     while k < len {
-        if !tc_sendable(prog, cx, tc_ty(prog, prog.fields[usize.from_i64(from + k)].ty).as_str(), depth + 1) {
-            return false
+        if tc_holds(prog, cx, tc_ty(prog, prog.fields[usize.from_i64(from + k)].ty).as_str(), heads, depth + 1) {
+            return true
         }
         k = k + 1
     }
-    return true
+    return false
 }
 
 // `Task.spawn_parallel(scope, worker, value)` hands over the variables that its arguments mention.
@@ -2019,7 +2037,7 @@ fn tc_check_handoff(prog: Program, inout cx: TcCx, expr_id: i64) uses [Alloc] {
     }
     for n in names {
         let ty = tc_var_ty(cx, n.as_str())
-        if !ast_str_eq(tc_head(ty.as_str()), "fn") && !tc_sendable(prog, cx, ty.as_str(), 0) {
+        if !ast_str_eq(tc_head(ty.as_str()), "fn") && !tc_sendable(prog, cx, ty.as_str()) {
             tc_err(prog, inout cx, expr_id, tc_cat("E_NOT_SENDABLE: a parallel task cannot use '", n.as_str(), "' of type ", ty.as_str(), ""))
         }
     }
@@ -2113,7 +2131,7 @@ fn tc_thread(inout prog: Program, inout cx: TcCx, expr_id: i64, body: i64, is_re
             tc_err(prog, inout cx, expr_id, tc_cat("E_CANNOT_INFER: write the type of '", n, "', which a parallel task uses", "", ""))
             return "".to_string()
         }
-        if !tc_sendable(prog, cx, ty.as_str(), 0) {
+        if !tc_sendable(prog, cx, ty.as_str()) {
             tc_err(prog, inout cx, expr_id, tc_cat("E_NOT_SENDABLE: a parallel task cannot use '", n, "' of type ", ty.as_str(), ""))
             return "".to_string()
         }
@@ -2335,7 +2353,26 @@ fn tc_ident(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, expect
         return if f.tp_len > 0 { "?".to_string() } else { tc_fn_ty(prog, f.param_start, f.param_len, f.ret_ty) }
     }
     let st = tc_lookup(cx.statics, name)
-    return if st >= 0 { tc_ty(prog, prog.statics[usize.from_i64(st)].ty) } else { "?".to_string() }
+    return if st >= 0 { tc_static(prog, inout cx, expr_id, st) } else { "?".to_string() }
+}
+
+// The type of a static, and what it takes to use it here.
+fn tc_static(prog: Program, inout cx: TcCx, expr_id: i64, idx: i64) -> String uses [Alloc] {
+    let st = prog.statics[usize.from_i64(idx)]
+    let ty = tc_ty(prog, st.ty)
+    if st.is_mut {
+        tc_raw_mem(prog, inout cx, expr_id, st.name.as_str())
+    } else if tc_has_cell(prog, cx, ty.as_str()) {
+        tc_need_cap(prog, inout cx, expr_id, "Global", st.name.as_str())
+    }
+    return ty
+}
+
+fn tc_check_static(prog: Program, inout cx: TcCx, st: StaticDef) uses [Alloc] {
+    let ty = tc_ty(prog, st.ty)
+    if tc_holds(prog, cx, ty.as_str(), ",Vec,String,Map,StringBuilder,AtomicI64,MutexI64,ChanI64,ChanStr,Store,Shared,Signal,fn,TaskScope,", 0) {
+        tc_err(prog, inout cx, -1, tc_cat("E_STATIC_TYPE: static '", st.name.as_str(), "' of type ", ty.as_str(), " would need memory from the heap; a static holds plain data, 'static str', 'static Slice<T>' or an Atomic"))
+    }
 }
 
 fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
@@ -2456,6 +2493,10 @@ fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
             tc_visit_args(inout prog, inout cx, e)
             return if ast_str_eq(name, "__ptr_read") { tc_arg0(tc_ty(prog, e.cast_ty).as_str()) } else if ast_str_eq(name, "__ptr_size") { "usize".to_string() } else { "()".to_string() }
         }
+        if name.starts_with("__atomic_") {
+            tc_visit_args(inout prog, inout cx, e)
+            return if e.arg_len == 0 || name.starts_with("__atomic_store") { "()".to_string() } else { tc_expr(inout prog, inout cx, first, "?") }
+        }
         if name.starts_with("__cell_") {
             let cell = tc_expr(inout prog, inout cx, first, "?")
             if e.arg_len > 1 {
@@ -2530,6 +2571,15 @@ fn tc_call_value(inout prog: Program, inout cx: TcCx, expr_id: i64, callee: str,
     }
     let sig = tc_args(callee)
     let count = i64.from_usize(sig.len()) - 1
+    if count == 1 && e.arg_len == 1 && prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])].kind == ExprKind.ExprInoutArg && tc_eq(sig[0], sig[1].as_str()) {
+        // A closure with an `inout` parameter gives the changed value back.
+        let apply = tc_make_fn(inout prog, inout cx, "apply", "fn @<T>(inout at: T, f: fn(T) -> T) { at = f(at) }")
+        let mut args: Vec<i64> = Vec.new()
+        args.push(prog.expr_ids[usize.from_i64(e.arg_start)])
+        args.push(if e.kind == ExprKind.ExprMethod { p_make_expr_field(inout prog, e.left, name.to_string()) } else { tc_ident_node(inout prog, name) })
+        tc_replace_call(inout prog, expr_id, apply.as_str(), args)
+        return tc_expr(inout prog, inout cx, expr_id, "?")
+    }
     if tc_check_count(prog, inout cx, expr_id, name, count, e.arg_len) {
         let mut i: i64 = 0
         while i < e.arg_len {
@@ -2583,11 +2633,14 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
             tc_replace_call(inout prog, expr_id, direct.as_str(), args)
             return tc_call_fn(inout prog, inout cx, expr_id, didx, shown.as_str(), "", expected)
         }
-        if ast_str_eq(rname, "Atomic") && ast_str_eq(m, "new") && tc_lookup(cx.structs, "Atomic") >= 0 && e.arg_len == 1 {
+        if (ast_str_eq(rname, "Atomic") || ast_str_eq(rname, "SpinLock") || ast_str_eq(rname, "Mutex")) && ast_str_eq(m, "new") && tc_lookup(cx.structs, "Atomic") >= 0 && e.arg_len == 1 {
             let mut inits: Vec<FieldInit> = Vec.new()
+            if !ast_str_eq(rname, "Atomic") {
+                inits.push(FieldInit(name: "__held".to_string(), expr: p_make_expr_bool(inout prog, false)))
+            }
             inits.push(FieldInit(name: "__value".to_string(), expr: prog.expr_ids[usize.from_i64(e.arg_start)]))
             let range = p_append_field_inits(inout prog, inits)
-            let lit = p_make_expr_struct_lit(inout prog, "Atomic".to_string(), range)
+            let lit = p_make_expr_struct_lit(inout prog, rname.to_string(), range)
             tc_replace(inout prog, expr_id, lit)
             return tc_expr(inout prog, inout cx, expr_id, expected)
         }
@@ -2595,6 +2648,13 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
             Some(sig) => {
                 if chk_is_cap_namespace(rname) {
                     tc_check_pure(prog, inout cx, expr_id, shown.as_str(), rname)
+                }
+                if ast_str_eq(shown.as_str(), "Hardware.addr_of") && e.arg_len == 1 {
+                    let of = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])]
+                    if of.kind == ExprKind.ExprIdent && tc_var_ty(cx, of.name.as_str()).len() == 0 && tc_lookup(cx.statics, of.name.as_str()) >= 0 {
+                        // Where a static lies is no secret; only going there is up to the program.
+                        return "usize".to_string()
+                    }
                 }
                 let ret = tc_builtin_call(inout prog, inout cx, expr_id, shown.as_str(), sig.as_str(), none)
                 if ast_str_eq(shown.as_str(), "Task.spawn_parallel") {
@@ -2683,6 +2743,9 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     if ast_str_eq(head, "Atomic") {
         return tc_atomic(inout prog, inout cx, expr_id, r)
     }
+    if (ast_str_eq(head, "SpinLock") || ast_str_eq(head, "Mutex")) && tc_lookup(cx.fns, "__spin_with") >= 0 {
+        return tc_lock(inout prog, inout cx, expr_id, r, expected)
+    }
     let fidx = tc_lookup(cx.fns, tc_cat(head, "__", m, "", "").as_str())
     if fidx >= 0 {
         return tc_call_fn(inout prog, inout cx, expr_id, fidx, m, r, expected)
@@ -2754,43 +2817,104 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     return "?".to_string()
 }
 
+// The name that C has for the memory order that argument `at` spells.
+fn tc_order(inout prog: Program, inout cx: TcCx, at: i64, bad_a: str, bad_b: str, what: str) -> str uses [Alloc] {
+    tc_want(inout prog, inout cx, at, "Ordering", "E_ARG_MISMATCH", "the memory order")
+    let e = prog.exprs[usize.from_i64(at)]
+    if e.kind != ExprKind.ExprEnumLit {
+        // Only known while running; the strongest order is right for all.
+        return "SEQ_CST"
+    }
+    let n = e.name.as_str()
+    if ast_str_eq(n, bad_a) || ast_str_eq(n, bad_b) {
+        tc_err(prog, inout cx, at, tc_cat("E_ARG_MISMATCH: ", what, " cannot have the order Ordering.", n, ""))
+    }
+    return if ast_str_eq(n, "Relaxed") { "RELAXED" } else if ast_str_eq(n, "Acquire") { "ACQUIRE" } else if ast_str_eq(n, "Release") { "RELEASE" } else if ast_str_eq(n, "AcqRel") { "ACQ_REL" } else { "SEQ_CST" }
+}
+
 // Atomic operations work on the static itself, not on a copy of it.
 fn tc_atomic(inout prog: Program, inout cx: TcCx, expr_id: i64, ty: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let m = e.name.as_str()
     let t = tc_arg0(ty)
+    let is_cas = ast_str_eq(m, "compare_exchange")
     let mut to = ""
-    let mut count: i64 = 2
+    let mut values: i64 = 1
+    let mut bad_a = ""
     if ast_str_eq(m, "load") {
-        to = "__atomic_load_n"
-        count = 1
+        to = "__atomic_load_n__"
+        values = 0
+        bad_a = "Release"
     } else if ast_str_eq(m, "store") {
-        to = "__atomic_store_n"
+        to = "__atomic_store_n__"
+        bad_a = "Acquire"
     } else if ast_str_eq(m, "swap") {
-        to = "__atomic_exchange_n"
-    } else if ast_str_eq(m, "fetch_add") {
-        to = "__atomic_fetch_add"
-    } else if ast_str_eq(m, "fetch_sub") {
-        to = "__atomic_fetch_sub"
+        to = "__atomic_exchange_n__"
+    } else if is_cas {
+        to = "__atomic_compare_exchange_n__"
+        values = 2
+    } else if ast_str_eq(m, "fetch_add") && tc_is_int(t.as_str()) {
+        to = "__atomic_fetch_add__"
+    } else if ast_str_eq(m, "fetch_sub") && tc_is_int(t.as_str()) {
+        to = "__atomic_fetch_sub__"
     }
-    if to.len() == 0 || !tc_is_int(t.as_str()) {
+    if to.len() == 0 || !(tc_is_int(t.as_str()) || tc_eq(t, "bool")) {
         tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", ty, " has no method '", m, "'"))
         return "?".to_string()
     }
-    if !tc_check_count(prog, inout cx, expr_id, m, count, e.arg_len) {
-        return t
+    let result = if is_cas { tc_cat("Result<", t.as_str(), ", ", t.as_str(), ">") } else if ast_str_eq(m, "store") { "()".to_string() } else { t }
+    if !tc_check_count(prog, inout cx, expr_id, m, if is_cas { 4 } else { values + 1 }, e.arg_len) {
+        return result
     }
-    tc_want(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + count - 1)], "Ordering", "E_ARG_MISMATCH", "the last argument")
+    let what = tc_cat("'", m, "'", "", "")
     let place = p_make_expr_field(inout prog, e.left, "__value".to_string())
     let mut args: Vec<i64> = Vec.new()
     args.push(p_make_expr_inout(inout prog, place))
-    if count == 2 {
-        let value = prog.expr_ids[usize.from_i64(e.arg_start)]
-        tc_want(inout prog, inout cx, value, t.as_str(), "E_ARG_MISMATCH", tc_cat("'", m, "'", "", "").as_str())
+    let mut i: i64 = 0
+    while i < values {
+        let value = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+        tc_want(inout prog, inout cx, value, t.as_str(), "E_ARG_MISMATCH", what.as_str())
         args.push(value)
+        i = i + 1
     }
-    tc_replace_call(inout prog, expr_id, to, args)
-    return if ast_str_eq(m, "store") { "()".to_string() } else { t }
+    let order = tc_order(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + values)], bad_a, if bad_a.len() > 0 { "AcqRel" } else { "" }, what.as_str())
+    if !is_cas {
+        tc_replace_call(inout prog, expr_id, tc_cat(to, order, "", "", "").as_str(), args)
+        return result
+    }
+    let after = tc_order(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + 3)], "Release", "AcqRel", "a failed 'compare_exchange'")
+    let call = tc_cat(to, order, "__", after, "")
+    let head = tc_cat("fn @(inout at: T, want: T, new: T) -> ", result.as_str(), " {\nlet was = ", call.as_str(), "(inout at, want, new)\nif was == want { return Ok(was) }\nreturn Err(was)\n}")
+    let mut names: Vec<String> = Vec.new()
+    names.push("T".to_string())
+    let mut tys: Vec<String> = Vec.new()
+    tys.push(t)
+    let f = tc_make_fn(inout prog, inout cx, tc_cat(call.as_str(), ":", t.as_str(), "", "").as_str(), tc_subst(head.as_str(), names, tys).as_str())
+    tc_replace_call(inout prog, expr_id, f.as_str(), args)
+    return result
+}
+
+// `lock.with(|inout data| ...)` runs the closure while no other thread is in one of this lock.
+// `lock.with(|data| ...)` only looks at the data, and gives what the closure gives.
+fn tc_lock(inout prog: Program, inout cx: TcCx, expr_id: i64, ty: str, expected: str) -> String uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if !ast_str_eq(e.name.as_str(), "with") {
+        tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", ty, " has no method '", e.name.as_str(), "'"))
+        tc_visit_args(inout prog, inout cx, e)
+        return "?".to_string()
+    }
+    if !tc_check_count(prog, inout cx, expr_id, "with", 1, e.arg_len) {
+        return "?".to_string()
+    }
+    let mut args: Vec<i64> = Vec.new()
+    args.push(p_make_expr_inout(inout prog, e.left))
+    let f = prog.expr_ids[usize.from_i64(e.arg_start)]
+    args.push(f)
+    let fidx = tc_lookup(cx.fns, prog.exprs[usize.from_i64(f)].name.as_str())
+    let writes = fidx >= 0 && prog.fns[usize.from_i64(fidx)].param_len > 0 && tc_eq(prog.params[usize.from_i64(prog.fns[usize.from_i64(fidx)].param_start)].name, "__given")
+    let kind = if ast_str_eq(tc_head(ty), "Mutex") { "__mutex_" } else { "__spin_" }
+    tc_replace_call(inout prog, expr_id, tc_cat(kind, if writes { "with" } else { "read" }, "", "", "").as_str(), args)
+    return tc_expr(inout prog, inout cx, expr_id, expected)
 }
 
 // Checks one pattern against the scrutinee and brings its bindings into scope.
@@ -2945,6 +3069,11 @@ fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
                     let whole = tc_ident_node(inout prog, ename)
                     return tc_register(inout prog, inout cx, expr_id, whole, base.as_str(), e.name.as_str())
                 }
+                if tc_var_ty(cx, ename).len() == 0 {
+                    let whole = tc_ident_node(inout prog, ename)
+                    let place = p_make_expr_field(inout prog, whole, e.name)
+                    tc_replace(inout prog, expr_id, place)
+                }
                 return tc_field_ty(prog, inout cx, expr_id, base.as_str(), e.name.as_str())
             }
             if tc_lookup(cx.enums, ename) < 0 {
@@ -3006,6 +3135,18 @@ fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
                 args.push(elem)
                 args.push(n.to_string())
                 return tc_build("[", args)
+            }
+            if expected.starts_with("static Slice<") {
+                let mut k: i64 = 0
+                while k < e.arg_len {
+                    let aid = prog.expr_ids[usize.from_i64(e.arg_start + k)]
+                    let err = el_static_value(inout prog, aid)
+                    if err.len() > 0 {
+                        tc_err(prog, inout cx, aid, tc_cat("E_COMPTIME: a static Slice lists values that are known while compiling: ", err.as_str(), "", "", ""))
+                    }
+                    k = k + 1
+                }
+                return tc_wrap("static Slice", elem.as_str())
             }
             return tc_wrap(if ast_str_eq(head, "Slice") { "Slice" } else { "Vec" }, elem.as_str())
         },
@@ -3113,6 +3254,12 @@ fn tc_measure(inout prog: Program, inout cx: TcCx, expr_id: i64) uses [Alloc] {
     cx.in_contract = was
 }
 
+fn tc_no_cell(prog: Program, inout cx: TcCx, expr_id: i64, ty: str) uses [Alloc] {
+    if tc_has_cell(prog, cx, ty) && !ast_str_eq(cx.file.as_str(), ast_made_file()) {
+        tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: ", ty, " lives in a static, since a copy would not change with it; AtomicI64 is one that variables can share", "", ""))
+    }
+}
+
 fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
     if sid < 0 {
         return
@@ -3131,11 +3278,13 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             }
             if s.has_ty {
                 let want = tc_ty(prog, s.ty)
+                tc_no_cell(prog, inout cx, s.expr, want.as_str())
                 tc_want(inout prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("'", s.name.as_str(), "'", "", "").as_str())
                 tc_push(inout cx, s.name.as_str(), want.as_str())
             } else {
                 let t = tc_default(tc_expr(inout prog, inout cx, s.expr, "?").as_str())
                 tc_literal_range(prog, inout cx, s.expr, t.as_str())
+                tc_no_cell(prog, inout cx, s.expr, t.as_str())
                 tc_push(inout cx, s.name.as_str(), t.as_str())
                 let k = if s.expr < 0 { ExprKind.ExprUnit } else { prog.exprs[usize.from_i64(s.expr)].kind }
                 let init = prog.exprs[usize.from_i64(s.expr)]
@@ -3144,9 +3293,6 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                     let known = parse_type_text(t.as_str(), inout prog)
                     prog.stmts[usize.from_i64(sid)].has_ty = true
                     prog.stmts[usize.from_i64(sid)].ty = known
-                }
-                if ast_str_eq(tc_head(t.as_str()), "Atomic") {
-                    tc_err(prog, inout cx, s.expr, "E_TYPE_MISMATCH: an Atomic lives in a static; use AtomicI64 for one that tasks share".to_string())
                 }
                 if (k == ExprKind.ExprMatch || k == ExprKind.ExprIf || k == ExprKind.ExprBlock) && tc_is_known(t.as_str()) && !tc_eq(t, "()") {
                     // The backends see less through branches, so tell them.
@@ -3160,7 +3306,7 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             let mut want = tc_var_ty(cx, s.name.as_str())
             if want.len() == 0 {
                 let st = tc_lookup(cx.statics, s.name.as_str())
-                want = if st >= 0 { tc_ty(prog, prog.statics[usize.from_i64(st)].ty) } else { "?".to_string() }
+                want = if st >= 0 { tc_static(prog, inout cx, -1, st) } else { "?".to_string() }
             }
             tc_want(inout prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("'", s.name.as_str(), "'", "", "").as_str())
         },
@@ -3373,6 +3519,8 @@ pub fn check_types(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
     while i < prog.statics.len() {
         let st = prog.statics[i]
         cx.line = st.decl_line + 1
+        cx.file = st.file_name
+        tc_check_static(prog, inout cx, st)
         tc_want(inout prog, inout cx, st.init_expr, tc_ty(prog, st.ty).as_str(), "E_TYPE_MISMATCH", tc_cat("static '", st.name.as_str(), "'", "", "").as_str())
         i = i + 1
     }
@@ -3400,6 +3548,7 @@ pub fn check_types(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
             let mut pi: i64 = 0
             while pi < f.param_len {
                 let p = prog.params[usize.from_i64(f.param_start + pi)]
+                tc_no_cell(prog, inout cx, -1, tc_ty(prog, p.ty).as_str())
                 tc_push(inout cx, p.name.as_str(), tc_ty(prog, p.ty).as_str())
                 pi = pi + 1
             }

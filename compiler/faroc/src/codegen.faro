@@ -874,7 +874,34 @@ fn cg_emit_static_init_expr(prog: Program, expr_id: i64, ty: TypeRef, inout sb: 
         sb.push_str("{0}")
         return
     }
-    let e = prog.exprs[usize.from_i64(expr_id)]
+    cg_emit_static_init_node(prog, prog.exprs[usize.from_i64(expr_id)], ty, inout sb)
+}
+
+fn cg_emit_static_init_node(prog: Program, e: ExprNode, ty: TypeRef, inout sb: StringBuilder) {
+    if ty.kind == TypeKind.TySlice && e.kind == ExprKind.ExprArray {
+        let n = if e.int_val > 0 { e.int_val } else { e.arg_len }
+        if n == 0 {
+            sb.push_str("{0}")
+            return
+        }
+        let mut table = ty
+        table.kind = TypeKind.TyArray
+        table.array_len = n
+        sb.push_str(tc_cat("{ .ptr = (const ", cg_c_type(prog, cg_elem_ty_of(prog, ty)).as_str(), "[", n.to_string().as_str(), "])").as_str())
+        cg_emit_static_init_node(prog, e, table, inout sb)
+        sb.push_str(tc_cat(", .len = ", n.to_string().as_str(), "u }", "", "").as_str())
+        return
+    }
+    if ty.kind == TypeKind.TyOption {
+        if e.kind == ExprKind.ExprCall {
+            sb.push_str("{ .is_some = true, .val = ")
+            cg_emit_static_init_expr(prog, prog.expr_ids[usize.from_i64(e.arg_start)], cg_elem_ty_of(prog, ty), inout sb)
+            sb.push_str(" }")
+        } else {
+            sb.push_str("{0}")
+        }
+        return
+    }
     if ty.kind == TypeKind.TyArray && e.kind == ExprKind.ExprArray {
         let elem_ty = cg_elem_ty_of(prog, ty)
         if e.int_val > 0 && e.arg_len >= 1 {
@@ -1334,6 +1361,21 @@ fn cg_is_intrinsic(name: str) -> bool {
     return name.starts_with("__cap_") || name.starts_with("__cell_") || name.starts_with("__atomic_") || name.starts_with("__ptr_")
 }
 
+fn cg_split_orders(s: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let mut from: usize = 0
+    let mut i: usize = 0
+    while i + 1 < s.len() {
+        if s.slice(i, i + 2).eq("__") {
+            out.push(s.slice(from, i).to_string())
+            from = i + 2
+        }
+        i = i + 1
+    }
+    out.push(s.slice(from, s.len()).to_string())
+    return out
+}
+
 fn cg_gen_intrinsic(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
     let name = e.name.as_str()
     let unit = ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
@@ -1399,32 +1441,49 @@ fn cg_gen_intrinsic(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringB
         out.push_str(");\n")
         return unit
     }
+    if ast_str_eq(name, "__atomic_pause") || ast_str_eq(name, "__atomic_yield") {
+        cg_push_indent(inout out, indent)
+        out.push_str(if ast_str_eq(name, "__atomic_pause") { "faro_hw_pause();\n" } else { "faro_rt_yield();\n" })
+        return unit
+    }
     if name.starts_with("__atomic_") {
+        // The name ends in the orders: `__atomic_load_n__ACQUIRE`.
+        let mut at: usize = 9
+        while !name.slice(at, name.len()).starts_with("__") {
+            at = at + 1
+        }
+        let orders = cg_split_orders(name.slice(at + 2, name.len()))
         let place = cg_gen_lvalue_ptr(prog, inout cg, prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])].left, inout out, indent)
-        let is_store = ast_str_eq(name, "__atomic_store_n")
-        let mut call = StringBuilder.new()
-        call.push_str(name)
-        call.push_str("(")
-        call.push_str(place.c_expr.as_str())
+        let is_store = name.starts_with("__atomic_store")
+        let is_cas = name.starts_with("__atomic_compare")
+        let c_ty = cg_c_type(prog, place.ty)
+        let tmp = cg_next_tmp(inout cg)
+        let mut args = StringBuilder.new()
         let mut ai: i64 = 1
         while ai < e.arg_len {
             let v = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + ai)], place.ty, inout out, indent)
-            call.push_str(", ")
-            call.push_str(v.c_expr.as_str())
+            if is_cas && ai == 1 {
+                // C leaves the value that was there in the one that was expected.
+                cg_push_indent(inout out, indent)
+                out.push_str(tc_cat(c_ty.as_str(), " ", tmp.as_str(), " = ", tc_cat(v.c_expr.as_str(), ";\n", "", "", "").as_str()).as_str())
+                args.push_str(tc_cat(", &", tmp.as_str(), "", "", "").as_str())
+            } else {
+                args.push_str(tc_cat(", ", v.c_expr.as_str(), "", "", "").as_str())
+            }
             ai = ai + 1
         }
-        // shortcut: always the strongest order, which is also right for the weaker ones.
-        call.push_str(", __ATOMIC_SEQ_CST)")
         cg_push_indent(inout out, indent)
-        let tmp = cg_next_tmp(inout cg)
-        if !is_store {
-            out.push_str(cg_c_type(prog, place.ty).as_str())
-            out.push_str(" ")
-            out.push_str(tmp.as_str())
-            out.push_str(" = ")
+        if is_cas {
+            out.push_str("(void)")
+            args.push_str(", false")
+        } else if !is_store {
+            out.push_str(tc_cat(c_ty.as_str(), " ", tmp.as_str(), " = ", "").as_str())
         }
-        out.push_str(call.finish().as_str())
-        out.push_str(";\n")
+        out.push_str(tc_cat(name.slice(0, at), "(", place.c_expr.as_str(), args.finish().as_str(), "").as_str())
+        for o in orders {
+            out.push_str(tc_cat(", __ATOMIC_", o, "", "", "").as_str())
+        }
+        out.push_str(");\n")
         return if is_store { unit } else { ExprRes(c_expr: tmp, ty: place.ty) }
     }
     if ast_str_eq(name, "__cap_self") || ast_str_eq(name, "__cap_tag") {
@@ -4300,6 +4359,13 @@ fn cg_gen_array_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
     let mut elem_ty = type_ref_simple(TypeKind.TyStr, "str")
     if expected_ty.kind == TypeKind.TyVec || expected_ty.kind == TypeKind.TyArray {
         elem_ty = cg_elem_ty_of(prog, expected_ty)
+    }
+    if ast_is_static_slice(expected_ty) {
+        let name = tc_cat("faro_table_", cg_next_id(inout cg).to_string().as_str(), "", "", "")
+        let mut table = StringBuilder.new()
+        cg_emit_static_init_node(prog, e, expected_ty, inout table)
+        cg.extra_decls.push_str(tc_cat("static const FaroSlice ", name.as_str(), " = ", table.finish().as_str(), ";\n").as_str())
+        return ExprRes(c_expr: name, ty: expected_ty)
     }
     let arr_tmp = cg_next_tmp(inout cg)
     if e.int_val > 0 && e.arg_len >= 1 {

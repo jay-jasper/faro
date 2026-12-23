@@ -141,7 +141,7 @@ unique struct Lease { id: i64 }
 static mut RELEASED: i64 = 0
 impl Lease {
     fn id_of(self) -> i64 { return self.id }
-    fn discard(take self) { RELEASED = RELEASED * 10 + self.id }
+    fn discard(take self) uses [RawMem] { unsafe { RELEASED = RELEASED * 10 + self.id } }
 }
 fn open(id: i64) -> Lease ! MoveErr {
     if id == 0 { fail MoveErr.Short }
@@ -158,15 +158,15 @@ fn both(a: i64, b: i64, stop: bool) -> i64 ! MoveErr {
 }
 @test
 fn errors_release_unique_values() {
-    RELEASED = 0
+    unsafe { RELEASED = 0 }
     assert(both(1, 2, false) == Ok(3))
-    assert_eq(RELEASED, 21)
-    RELEASED = 0
+    assert_eq(unsafe { RELEASED }, 21)
+    unsafe { RELEASED = 0 }
     assert(both(1, 2, true) == Err(MoveErr.Same))
-    assert_eq(RELEASED, 21)
-    RELEASED = 0
+    assert_eq(unsafe { RELEASED }, 21)
+    unsafe { RELEASED = 0 }
     assert(both(1, 0, false) == Err(MoveErr.Short))
-    assert_eq(RELEASED, 1)
+    assert_eq(unsafe { RELEASED }, 1)
 }
 
 static HITS: Atomic<u64> = Atomic.new(5)

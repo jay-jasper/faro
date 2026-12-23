@@ -762,12 +762,24 @@ pub fn ast_is_static_str(ty: TypeRef) -> bool {
     return ty.kind == TypeKind.TyStr && ty.array_len == 1
 }
 
+pub fn ast_is_static_slice(ty: TypeRef) -> bool {
+    return ty.kind == TypeKind.TySlice && ty.array_len == 1
+}
+
 pub fn ast_type_human_name(prog: Program, ty: TypeRef) -> String uses [Alloc] {
     if ty.kind == TypeKind.TyFn {
         return ast_fn_type_human_name(prog, ty.sig_start, ty.sig_len)
     }
     if ast_is_static_str(ty) {
         return "static str".to_string()
+    }
+    if ast_is_static_slice(ty) {
+        let mut plain = ty
+        plain.array_len = 0
+        let mut sb = StringBuilder.new()
+        sb.push_str("static ")
+        sb.push_str(ast_type_human_name(prog, plain).as_str())
+        return sb.finish()
     }
     if ty.kind == TypeKind.TyArray {
         let mut sb = StringBuilder.new()

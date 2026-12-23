@@ -473,7 +473,25 @@ task.scope(|s| {
 - What a parallel task changes belongs to it until the scope ends (`E_INOUT_ALIAS`), and the new value is there after the scope. Such a task starts directly in the scope, not in a loop. In a loop, collect through an `AtomicI64` or a channel.
 - A parallel task cannot use a `Signal`, a register, a `unique` value or a closure from outside, nor a capability whose value changes itself (`E_NOT_SENDABLE`).
 
-A `static` can be an `Atomic<T>` of any integer type, with `load`, `store`, `swap`, `fetch_add` and `fetch_sub`.
+A `static` holds plain data that the compiler can compute: numbers, structs, enums without values, arrays, `static str`, and tables of type `static Slice<T>`. For state that threads share there are three types. Using one needs `uses [Global]`:
+
+```faro
+static TICKS: Atomic<u64> = Atomic.new(0)
+static TOTALS: Mutex<Totals> = Mutex.new(Totals(sum: 0, count: 0))
+
+fn record(n: i64) uses [Global] {
+    let _ = TICKS.fetch_add(1, Ordering.Relaxed)
+    TOTALS.with(|inout t| { t.sum = t.sum + n })
+}
+
+fn sum() -> i64 uses [Global] {
+    return TOTALS.with(|t| t.sum)
+}
+```
+
+- `Atomic<T>` of an integer type or `bool` has `load`, `store`, `swap` and `compare_exchange(expected, new, on_success, on_failure)`, which gives `Ok(old)` or `Err(found)`. Integers also have `fetch_add` and `fetch_sub`. The orders are those of C11.
+- `Mutex<T>` lets other threads run while it waits. `SpinLock<T>` does not, and also works without an operating system. A lock inside its own `with` waits forever.
+- A `static mut` can only be used in `unsafe { ... }` and with `uses [RawMem]`. `Hardware.addr_of(X)` needs neither.
 
 See [examples/api_server/](../examples/api_server/) for a complete multi-threaded HTTP microservice using `Task.spawn_parallel` and `std/net`.
 

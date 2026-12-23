@@ -3,7 +3,7 @@
 
 fn prelude_has(name: str) -> bool {
     return ast_str_eq(name, "Handle") || ast_str_eq(name, "Store") || ast_str_eq(name, "Signal") || ast_str_eq(name, "View") ||
-        ast_str_eq(name, "ui") || ast_str_eq(name, "Ui") || ast_str_eq(name, "Shared") || ast_str_eq(name, "Atomic") ||
+        ast_str_eq(name, "ui") || ast_str_eq(name, "Ui") || ast_str_eq(name, "Shared") || ast_str_eq(name, "Atomic") || ast_str_eq(name, "SpinLock") || ast_str_eq(name, "Mutex") ||
         ast_str_eq(name, "Ordering") || ast_str_eq(name, "Mmio") || ast_str_eq(name, "Volatile") ||
         ast_str_eq(name, "Ptr") || ast_str_eq(name, "MutPtr") || ast_str_eq(name, "PanicInfo")
 }
@@ -82,7 +82,9 @@ fn el_prelude(inout prog: Program) uses [Alloc] {
     el_add(inout prog, "View,ui", "pub enum View {\nText(String),\nVStack(u32, Vec<View>),\nHStack(u32, Vec<View>),\nButton(String, fn()),\nInput(String, fn(String)),\nCheckbox(bool, fn(bool)),\n}\npub fn ui__text(content: String) -> View { return View.Text(content) }\npub fn ui__vstack(gap: u32, children: Vec<View>) -> View { return View.VStack(gap, children) }\npub fn ui__hstack(gap: u32, children: Vec<View>) -> View { return View.HStack(gap, children) }\npub fn ui__button(label: String, on_click: fn()) -> View { return View.Button(label, on_click) }\npub fn ui__input(value: String, on_change: fn(String)) -> View { return View.Input(value, on_change) }\npub fn ui__checkbox(checked: bool, on_toggle: fn(bool)) -> View { return View.Checkbox(checked, on_toggle) }\n")
     el_add(inout prog, "Shared", "pub struct Shared<T> { cell: Vec<T> }\nimpl<T> Shared<T> {\npub fn new(value: T) -> Shared<T> uses [Alloc] {\nlet mut cell: Vec<T> = Vec.new()\ncell.push(value)\nreturn Shared(cell: cell)\n}\npub fn get(self) -> T { return self.cell[0] }\npub fn update(s: Shared<T>, f: fn(T) -> T) -> Shared<T> uses [Alloc] {\nlet next = f(s.cell[0])\nreturn Shared.new(next)\n}\n}\n")
     el_add(inout prog, "Ordering", "pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }\n")
-    el_add(inout prog, "Atomic", "pub struct Atomic<T> { __value: T }\n")
+    el_add(inout prog, "Atomic,SpinLock,Mutex", "pub struct Atomic<T> { __value: T }\n")
+    // One waits by spinning, the other lets other threads run.
+    el_add(inout prog, "SpinLock,Mutex", "pub struct SpinLock<T> { __held: bool, __value: T }\npub struct Mutex<T> { __held: bool, __value: T }\npub fn __spin_with<T>(inout l: SpinLock<T>, f: fn(inout T)) {\nwhile __atomic_exchange_n__ACQUIRE(inout l.__held, true) { __atomic_pause() }\nf(inout l.__value)\n__atomic_store_n__RELEASE(inout l.__held, false)\n}\npub fn __spin_read<T, R>(inout l: SpinLock<T>, f: fn(T) -> R) -> R {\nwhile __atomic_exchange_n__ACQUIRE(inout l.__held, true) { __atomic_pause() }\nlet out = f(l.__value)\n__atomic_store_n__RELEASE(inout l.__held, false)\nreturn out\n}\npub fn __mutex_with<T>(inout l: Mutex<T>, f: fn(inout T)) {\nwhile __atomic_exchange_n__ACQUIRE(inout l.__held, true) { __atomic_yield() }\nf(inout l.__value)\n__atomic_store_n__RELEASE(inout l.__held, false)\n}\npub fn __mutex_read<T, R>(inout l: Mutex<T>, f: fn(T) -> R) -> R {\nwhile __atomic_exchange_n__ACQUIRE(inout l.__held, true) { __atomic_yield() }\nlet out = f(l.__value)\n__atomic_store_n__RELEASE(inout l.__held, false)\nreturn out\n}\n")
     el_add(inout prog, "Ptr,MutPtr", "pub struct Ptr<T> { __addr: usize }\nimpl<T> Ptr<T> {\npub fn from_addr(addr: usize) -> Ptr<T> { return Ptr(__addr: addr) }\npub fn null() -> Ptr<T> { return Ptr(__addr: 0) }\npub fn addr(self) -> usize { return self.__addr }\npub fn is_null(self) -> bool { return self.__addr == 0 }\npub fn offset(self, n: isize) -> Ptr<T> { return Ptr(__addr: usize.wrapping_add(self.__addr, usize.wrapping_mul(usize.from_isize(n), __ptr_size<T>(0)))) }\npub fn read(self) -> T { return __ptr_read<T>(self.__addr) }\n}\npub struct MutPtr<T> { __addr: usize }\nimpl<T> MutPtr<T> {\npub fn from_addr(addr: usize) -> MutPtr<T> { return MutPtr(__addr: addr) }\npub fn null() -> MutPtr<T> { return MutPtr(__addr: 0) }\npub fn addr(self) -> usize { return self.__addr }\npub fn is_null(self) -> bool { return self.__addr == 0 }\npub fn offset(self, n: isize) -> MutPtr<T> { return MutPtr(__addr: usize.wrapping_add(self.__addr, usize.wrapping_mul(usize.from_isize(n), __ptr_size<T>(0)))) }\npub fn read(self) -> T { return __ptr_read<T>(self.__addr) }\npub fn write(self, value: T) { __ptr_write<T>(self.__addr, value) }\npub fn as_ptr(self) -> Ptr<T> { return Ptr(__addr: self.__addr) }\n}\n")
     el_add(inout prog, "PanicInfo", "pub struct PanicInfo { pub message: static str, pub file: static str, pub line: u32 }\n")
     el_add(inout prog, "Mmio,Volatile", "pub unique struct Mmio<T> { __addr: usize }\npub struct Volatile<T> { __addr: usize }\npub fn Hardware__map<T>(addr: usize) -> Mmio<T> { return Mmio(__addr: addr) }\npub fn Mmio__at(addr: usize, i: usize, n: usize, size: usize) -> usize {\nif i >= n { panic(\"register index out of bounds\") }\nreturn addr + i * size\n}\n")
@@ -659,7 +661,7 @@ fn el_is_literal(prog: Program, expr_id: i64) -> bool {
     let e = prog.exprs[usize.from_i64(expr_id)]
     return e.kind == ExprKind.ExprInt || e.kind == ExprKind.ExprFloat || e.kind == ExprKind.ExprBool || e.kind == ExprKind.ExprStr ||
         e.kind == ExprKind.ExprArray || e.kind == ExprKind.ExprStructLit || e.kind == ExprKind.ExprEnumLit ||
-        (e.kind == ExprKind.ExprUnary && el_is_literal(prog, e.left)) || e.kind == ExprKind.ExprMethod
+        (e.kind == ExprKind.ExprUnary && el_is_literal(prog, e.left))
 }
 
 // C computes these forms itself, also where they need more than 64 signed bits, or floats.
@@ -671,15 +673,49 @@ fn el_is_plain(prog: Program, expr_id: i64) -> bool {
     return el_is_literal(prog, expr_id) || (e.kind == ExprKind.ExprCast && el_is_plain(prog, e.left))
 }
 
+// Computes the parts of a value that goes into the program image. The message is empty when that worked.
+fn el_static_value(inout prog: Program, expr_id: i64) -> String uses [Alloc] {
+    if expr_id < 0 {
+        return "".to_string()
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let is_new = e.kind == ExprKind.ExprMethod && ast_str_eq(e.name.as_str(), "new") && e.arg_len == 1
+    if e.kind == ExprKind.ExprArray || (e.kind == ExprKind.ExprCall && ast_str_eq(e.name.as_str(), "Some")) || is_new {
+        let mut i: i64 = 0
+        while i < e.arg_len {
+            let err = el_static_value(inout prog, prog.expr_ids[usize.from_i64(e.arg_start + i)])
+            if err.len() > 0 {
+                return err
+            }
+            i = i + 1
+        }
+        return "".to_string()
+    }
+    if e.kind == ExprKind.ExprStructLit {
+        let mut i: i64 = 0
+        while i < e.field_init_len {
+            let err = el_static_value(inout prog, prog.field_inits[usize.from_i64(e.field_init_start + i)].expr)
+            if err.len() > 0 {
+                return err
+            }
+            i = i + 1
+        }
+        return "".to_string()
+    }
+    if el_is_literal(prog, expr_id) || (e.kind == ExprKind.ExprIdent && ast_str_eq(e.name.as_str(), "None")) {
+        return "".to_string()
+    }
+    let err = ct_fold(inout prog, expr_id)
+    return if el_is_plain(prog, expr_id) { "".to_string() } else { err }
+}
+
 fn el_constants(inout prog: Program, inout names: Vec<String>, inout texts: Vec<String>, inout errs: Vec<CheckDiag>) uses [Alloc] {
     let mut i: usize = 0
     while i < prog.statics.len() {
         let st = prog.statics[i]
-        if !el_is_literal(prog, st.init_expr) {
-            let err = ct_fold(inout prog, st.init_expr)
-            if err.len() > 0 && !el_is_plain(prog, st.init_expr) {
-                el_err(inout errs, tc_cat("E_COMPTIME: cannot compute '", st.name.as_str(), "': ", err.as_str(), ""), st.decl_line, st.file_name.as_str())
-            }
+        let err = el_static_value(inout prog, st.init_expr)
+        if err.len() > 0 {
+            el_err(inout errs, tc_cat("E_COMPTIME: cannot compute '", st.name.as_str(), "': ", err.as_str(), ""), st.decl_line, st.file_name.as_str())
         }
         if st.init_expr >= 0 && !st.is_mut {
             let e = prog.exprs[usize.from_i64(st.init_expr)]

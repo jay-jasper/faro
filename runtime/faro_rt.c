@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -46,6 +47,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2227,6 +2229,10 @@ void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
     pthread_mutex_unlock(&scope->mu);
 }
 
+void faro_rt_yield(void) {
+    (void)sched_yield();
+}
+
 void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
     if (scope == NULL || fn == NULL) {
         if (env != NULL) {
@@ -2425,6 +2431,10 @@ void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
     tasks[scope->coop_len].fn = fn;
     tasks[scope->coop_len].env = env;
     scope->coop_len += 1u;
+}
+
+/* Without threads nobody else can hold a lock. */
+void faro_rt_yield(void) {
 }
 
 void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *env) {

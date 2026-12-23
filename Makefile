@@ -392,7 +392,7 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/f
 
 # Independent parts, so `make -j` runs them side by side.
 SAN_STD := $(addprefix san-std-,core collections text http crypto kv compress sync)
-SAN_LANG := $(addprefix san-lang-,caps generic_enum ints parallel pointers static_str syntax)
+SAN_LANG := $(addprefix san-lang-,caps generic_enum ints parallel pointers static_str statics syntax)
 .PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-c-abi san-os-primitives san-compiler
 test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-c-abi san-os-primitives san-compiler
 
@@ -407,10 +407,11 @@ $(SAN_LANG): san-lang-%: build/faroc_san
 	$(SAN_ENV) ./build/san_lang_$*
 
 # ThreadSanitizer cannot share a binary with AddressSanitizer.
-san-threads: build/faroc_san
-	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_threads.c compiler/faroc/tests/lang/parallel_test.faro
-	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Iruntime build/san_threads.c runtime/faro_rt.c -pthread -o build/san_threads
-	TSAN_OPTIONS=halt_on_error=1 ./build/san_threads
+san-threads: san-threads-parallel san-threads-statics
+san-threads-%: build/faroc_san
+	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_threads_$*.c compiler/faroc/tests/lang/$*_test.faro
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Iruntime build/san_threads_$*.c runtime/faro_rt.c -pthread -o build/san_threads_$*
+	TSAN_OPTIONS=halt_on_error=1 ./build/san_threads_$*
 
 san-c-abi: build/faroc_san
 	@mkdir -p build/c_abi_san

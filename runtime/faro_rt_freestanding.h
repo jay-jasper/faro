@@ -297,4 +297,8 @@ static inline void faro_hw_pause(void) {
 #endif
 }
 
+static inline void faro_rt_yield(void) {
+    faro_hw_pause();
+}
+
 #endif /* FARO_RT_FREESTANDING_H */

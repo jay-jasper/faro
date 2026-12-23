@@ -344,7 +344,7 @@ fn chk_is_unique_struct_name(prog: Program, name: str) -> bool {
 }
 
 fn chk_is_view_type(prog: Program, ty: TypeRef) -> bool {
-    if ty.kind == TypeKind.TySlice || (ty.kind == TypeKind.TyStr && !ast_is_static_str(ty)) {
+    if (ty.kind == TypeKind.TySlice && !ast_is_static_slice(ty)) || (ty.kind == TypeKind.TyStr && !ast_is_static_str(ty)) {
         return true
     }
     if ty.kind == TypeKind.TyNamed {

@@ -27,17 +27,17 @@ fn kernel_panic() uses [Hardware] {
     }
 }
 
-fn alloc_page() -> i64 {
+fn alloc_page() -> i64 uses [RawMem] {
     let mut word_idx: i64 = 0
     while word_idx < 8 {
-        let w = PAGE_BITMAP[word_idx]
+        let w = unsafe { PAGE_BITMAP[word_idx] }
         if w != 0xFFFFFFFFFFFFFFFF {
             let mut bit: i64 = 0
             while bit < 64 {
                 let one: u64 = 1
                 let mask = one << u64.from_i64(bit)
                 if (w & mask) == 0 {
-                    PAGE_BITMAP[word_idx] = w | mask
+                    unsafe { PAGE_BITMAP[word_idx] = w | mask }
                     return word_idx * 64 + bit
                 }
                 bit = bit + 1
@@ -48,7 +48,7 @@ fn alloc_page() -> i64 {
     return -1
 }
 
-fn free_page(idx: i64) {
+fn free_page(idx: i64) uses [RawMem] {
     if idx < 0 || idx >= 512 {
         return
     }
@@ -56,8 +56,8 @@ fn free_page(idx: i64) {
     let bit = u64.from_i64(idx % 64)
     let one: u64 = 1
     let mask = one << bit
-    let w = PAGE_BITMAP[word_idx]
-    PAGE_BITMAP[word_idx] = w & (mask ^ 0xFFFFFFFFFFFFFFFF)
+    let w = unsafe { PAGE_BITMAP[word_idx] }
+    unsafe { PAGE_BITMAP[word_idx] = w & (mask ^ 0xFFFFFFFFFFFFFFFF) }
 }
 
 @export("kernel_irq_ticks")
@@ -66,7 +66,7 @@ pub fn kernel_irq_ticks() -> u64 uses [Hardware] {
 }
 
 @export("kernel_boot")
-pub fn kernel_boot(uart_addr: usize) -> i64 uses [Hardware, Ffi] {
+pub fn kernel_boot(uart_addr: usize) -> i64 uses [Hardware, Ffi, RawMem] {
     let lock_addr = Hardware.addr_of(KERNEL_LOCK)
     while !Hardware.atomic_cas_u64(lock_addr, 0, 1) {
         Hardware.pause()

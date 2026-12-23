@@ -37,7 +37,7 @@ fn reads_and_writes() {
 }
 @test
 fn calls_c() {
-    assert(fill(5) == 5 && TEXT[4] == 65)
+    assert(fill(5) == 5 && unsafe { TEXT[4] } == 65)
     unsafe {
         let p: Ptr<u8> = Ptr.from_addr(Hardware.addr_of(TEXT))
         assert(same(p, p, 8) && !same(p, p.offset(4), 4))

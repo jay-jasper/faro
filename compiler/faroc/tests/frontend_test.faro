@@ -1666,7 +1666,7 @@ fn test_project_git_manifest_and_lockfile() {
 
 @test
 fn test_os_kernel_primitives_frontend_and_codegen() {
-    let src = "@repr(C) @packed\nstruct Regs {\n    tag: u8,\n    len: u32,\n}\n@align(64) @section(\".bss.kernel\")\nstatic mut BITMAP: [u64; 8] = [0; 8]\nstatic CONST_VAL: u64 = 7\nextern \"C\" {\n    fn ext_switch(a: i64, b: i64) -> i64;\n}\nextern \"C\" fn ext_ping()\n@interrupt\nfn irq_tick() uses [Hardware] {\n    let p = Hardware.addr_of(BITMAP)\n    let _ = Hardware.atomic_fetch_add_u64(p, 1)\n}\n@panic_handler\nfn kpanic() uses [Hardware] {\n    while true {\n        Hardware.pause()\n    }\n}\npub fn boot(uart: usize) -> u64 uses [Hardware] {\n    BITMAP[0] = 3\n    let x = BITMAP[0]\n    unsafe {\n        Hardware.mmio_write_u32(uart, u32.from_u64(x))\n        Hardware.asm(\"nop\")\n        let _ = ext_switch(1, 2)\n        ext_ping()\n    }\n    Hardware.fence()\n    return CONST_VAL + Hardware.atomic_load_u64(Hardware.addr_of(CONST_VAL))\n}\n"
+    let src = "@repr(C) @packed\nstruct Regs {\n    tag: u8,\n    len: u32,\n}\n@align(64) @section(\".bss.kernel\")\nstatic mut BITMAP: [u64; 8] = [0; 8]\nstatic CONST_VAL: u64 = 7\nextern \"C\" {\n    fn ext_switch(a: i64, b: i64) -> i64;\n}\nextern \"C\" fn ext_ping()\n@interrupt\nfn irq_tick() uses [Hardware] {\n    let p = Hardware.addr_of(BITMAP)\n    let _ = Hardware.atomic_fetch_add_u64(p, 1)\n}\n@panic_handler\nfn kpanic() uses [Hardware] {\n    while true {\n        Hardware.pause()\n    }\n}\npub fn boot(uart: usize) -> u64 uses [Hardware, RawMem] {\n    unsafe { BITMAP[0] = 3 }\n    let x = unsafe { BITMAP[0] }\n    unsafe {\n        Hardware.mmio_write_u32(uart, u32.from_u64(x))\n        Hardware.asm(\"nop\")\n        let _ = ext_switch(1, 2)\n        ext_ping()\n    }\n    Hardware.fence()\n    return CONST_VAL + Hardware.atomic_load_u64(Hardware.addr_of(CONST_VAL))\n}\n"
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
@@ -2536,6 +2536,34 @@ fn helper_first_error(src: str) -> String {
     parse_into_program(src, inout prog)
     let errs = check_program_all(inout prog)
     return if errs.len() == 0 { "".to_string() } else { errs[0].msg }
+}
+
+@test
+fn test_errors_of_statics() {
+    let cases = [
+        "static mut X: i64 = 0\nfn main() { X = 3 }", "E_UNSAFE_REQUIRED",
+        "static mut X: i64 = 0\npub fn f() -> i64 { return unsafe { X } }\nfn main() {}", "without 'uses [RawMem]'",
+        "static H: Atomic<i64> = Atomic.new(0)\npub fn f() -> i64 { return H.load(Ordering.Relaxed) }\nfn main() {}", "without 'uses [Global]'",
+        "static H: Atomic<i64> = Atomic.new(0)\nfn main() { H.store(1, Ordering.Acquire) }", "'store' cannot have the order Ordering.Acquire",
+        "static H: Atomic<i64> = Atomic.new(0)\nfn main() { let _ = H.compare_exchange(1, 2, Ordering.SeqCst, Ordering.Release) }", "cannot have the order Ordering.Release",
+        "static H: Atomic<i64> = Atomic.new(0)\nfn main() { let k = H }", "lives in a static",
+        "fn f(a: Atomic<i64>) {}\nfn main() {}", "lives in a static",
+        "static F: Atomic<bool> = Atomic.new(true)\nfn main() { let _ = F.fetch_add(true, Ordering.Relaxed) }", "has no method 'fetch_add'",
+        "static V: Vec<i64> = [1]\nfn main() {}", "E_STATIC_TYPE",
+        "fn f(n: i64) -> static Slice<i64> { return [n] }\nfn main() {}", "known while compiling",
+        "fn f(xs: Slice<i64>) -> static Slice<i64> { return xs }\nfn main() {}", "expects static Slice<i64>, found Slice<i64>",
+        "static L: Mutex<i64> = Mutex.new(1)\nfn main() { let _ = L.get() }", "has no method 'get'",
+    ]
+    let mut i: usize = 0
+    while i < cases.len() {
+        let msg = helper_first_error(cases[i])
+        if !msg.as_str().contains(cases[i + 1]) {
+            println(cases[i])
+            println(msg.as_str())
+            assert(false)
+        }
+        i = i + 2
+    }
 }
 
 @test

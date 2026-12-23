@@ -1,0 +1,85 @@
+// What a static holds, memory orders, locks, and tables that the compiler puts into the program.
+fn sq(n: i64) -> i64 { return n * n }
+enum Kind { A, B }
+struct Row { id: i64, name: static str, k: Kind, o: Option<i64>, xs: static Slice<u8> }
+static ROWS: static Slice<Row> = [
+    Row(id: sq(3), name: "a", k: Kind.B, o: Some(sq(2)), xs: [1, 2]),
+    Row(id: 1, name: "b", k: Kind.A, o: None, xs: []),
+]
+static ONE: Row = Row(id: 5, name: "one", k: Kind.B, o: Some(6), xs: [7])
+static ZERO: static Slice<u32> = [0; 5]
+struct Holder { t: static Slice<i64> }
+
+static F: Atomic<bool> = Atomic.new(false)
+static N: Atomic<i64> = Atomic.new(3)
+struct Unit { base: i64, hits: Atomic<u64> }
+static U: Unit = Unit(base: 1, hits: Atomic.new(3))
+struct Acc { sum: i64, n: i64 }
+static L: SpinLock<Acc> = SpinLock.new(Acc(sum: 0, n: 0))
+static M: Mutex<i64> = Mutex.new(1)
+
+fn pick() -> static Slice<i64> { return [1, sq(4), 3] }
+fn total(xs: Slice<i64>) -> i64 {
+    let mut t = 0
+    for x in xs { t = t + x }
+    return t
+}
+fn cas(want: i64) -> Result<i64, i64> uses [Global] {
+    return N.compare_exchange(want, 9, Ordering.AcqRel, Ordering.Acquire)
+}
+
+@test
+fn tables_and_structs() {
+    let h = Holder(t: pick())
+    let part = h.t[1..3]
+    assert(total(h.t) == 20 && h.t[1] == 16 && part.len() == 2 && part[0] == 16)
+    assert(ROWS.len() == 2 && ROWS[0].id == 9 && ROWS[0].name == "a")
+    assert(ROWS[0].o == Some(4) && ROWS[1].o.is_none())
+    assert(ROWS[0].xs[1] == 2 && ROWS[1].xs.is_empty())
+    assert(ONE.xs[0] == 7 && ONE.id == 5 && ONE.name == "one" && ONE.k == Kind.B)
+    assert(ZERO.len() == 5 && ZERO[4] == 0)
+}
+
+@test
+fn atomics() {
+    F.store(true, Ordering.Release)
+    assert(F.load(Ordering.Acquire) && F.swap(false, Ordering.AcqRel) && !F.load(Ordering.Relaxed))
+    assert(cas(4) == Err(3) && cas(3) == Ok(3) && N.load(Ordering.SeqCst) == 9)
+    assert(F.compare_exchange(false, true, Ordering.SeqCst, Ordering.Relaxed) == Ok(false))
+    let _ = U.hits.fetch_add(2, Ordering.Relaxed)
+    assert(U.hits.load(Ordering.Relaxed) == 5 && U.base == 1)
+}
+
+@test
+fn locks_keep_threads_apart() {
+    task.scope(|s| {
+        for t in 0..4 {
+            s.spawn_parallel(|| {
+                for i in 0..2000 {
+                    L.with(|inout a| {
+                        a.sum = a.sum + i
+                        a.n = a.n + 1
+                    })
+                    M.with(|inout m| { m = m + 1 })
+                }
+            })
+        }
+    })
+    assert(L.with(|a| a.n) == 8000 && L.with(|a| a.sum) == 4 * 1999000 && M.with(|m| m) == 8001)
+}
+
+struct P { v: i64, w: String }
+fn change(inout p: P, f: fn(inout i64), g: fn(inout String)) {
+    f(inout p.v)
+    g(inout p.w)
+}
+fn change_one<T>(inout p: T, f: fn(inout T)) { f(inout p) }
+@test
+fn closures_change_places() {
+    let mut p = P(v: 1, w: "a".to_string())
+    change(inout p, |inout x| { x = x + 1 }, |inout s| { s = "b".to_string() })
+    change_one(inout p.v, |inout x| { x = x + 1 })
+    let mut xs = [1, 2]
+    change_one(inout xs[1], |inout x| { x = x + 5 })
+    assert(p.v == 3 && p.w == "b" && xs[1] == 7)
+}
