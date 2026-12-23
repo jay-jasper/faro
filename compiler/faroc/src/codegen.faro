@@ -3328,7 +3328,27 @@ fn cg_read_methods_are_pure(prog: Program) -> bool {
     return true
 }
 
-fn cg_scan_mutated_expr(prog: Program, reads_pure: bool, expr_id: i64, inout names: Vec<String>) {
+// Whether a method of this name changes its receiver on some type.
+fn cg_method_writes(prog: Program, name: str) -> bool {
+    if ast_str_eq(name, "push") || ast_str_eq(name, "pop") || ast_str_eq(name, "clear") || ast_str_eq(name, "swap") || ast_str_eq(name, "take_at") ||
+        ast_str_eq(name, "insert") || ast_str_eq(name, "remove") || name.starts_with("push_") {
+        return true
+    }
+    let ending = tc_cat("__", name, "", "", "")
+    let mut i: usize = 0
+    while i < prog.fns.len() {
+        let f = prog.fns[i]
+        if f.param_len > 0 && prog.params[usize.from_i64(f.param_start)].is_inout && f.name.as_str().ends_with(ending.as_str()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// `rule`: 0 takes every method for one that writes, 1 all but the known readers, 2 only those that
+// can, which needs a program that passed the type checker.
+fn cg_scan_mutated_expr(prog: Program, rule: i64, expr_id: i64, inout names: Vec<String>) {
     if expr_id < 0 {
         return
     }
@@ -3336,62 +3356,62 @@ fn cg_scan_mutated_expr(prog: Program, reads_pure: bool, expr_id: i64, inout nam
     if e.kind == ExprKind.ExprInoutArg {
         cg_note_mutated(prog, e.left, inout names)
     }
-    if e.kind == ExprKind.ExprMethod && !(reads_pure && cg_is_read_method(e.name.as_str())) {
+    if e.kind == ExprKind.ExprMethod && (rule == 0 || !cg_is_read_method(e.name.as_str())) && (rule < 2 || cg_method_writes(prog, e.name.as_str())) {
         cg_note_mutated(prog, e.left, inout names)
     }
     if e.kind == ExprKind.ExprMatch {
-        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
-        cg_scan_mutated_arms(prog, reads_pure, e.arg_start, e.arg_len, inout names)
+        cg_scan_mutated_expr(prog, rule, e.left, inout names)
+        cg_scan_mutated_arms(prog, rule, e.arg_start, e.arg_len, inout names)
         return
     }
     if e.kind == ExprKind.ExprBlock {
-        cg_scan_mutated_range(prog, reads_pure, e.arg_start, e.arg_len, inout names)
-        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
+        cg_scan_mutated_range(prog, rule, e.arg_start, e.arg_len, inout names)
+        cg_scan_mutated_expr(prog, rule, e.left, inout names)
         return
     }
     if e.kind == ExprKind.ExprIf {
-        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
-        cg_scan_mutated_expr(prog, reads_pure, e.right, inout names)
-        cg_scan_mutated_expr(prog, reads_pure, e.arg_start, inout names)
+        cg_scan_mutated_expr(prog, rule, e.left, inout names)
+        cg_scan_mutated_expr(prog, rule, e.right, inout names)
+        cg_scan_mutated_expr(prog, rule, e.arg_start, inout names)
         return
     }
     if e.kind == ExprKind.ExprStructLit {
         let mut fi: i64 = 0
         while fi < e.field_init_len {
-            cg_scan_mutated_expr(prog, reads_pure, prog.field_inits[usize.from_i64(e.field_init_start + fi)].expr, inout names)
+            cg_scan_mutated_expr(prog, rule, prog.field_inits[usize.from_i64(e.field_init_start + fi)].expr, inout names)
             fi = fi + 1
         }
         return
     }
     // Unused child slots hold 0, not -1, so only follow the ones this kind defines.
     if e.kind == ExprKind.ExprBinary || e.kind == ExprKind.ExprIndex {
-        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
-        cg_scan_mutated_expr(prog, reads_pure, e.right, inout names)
+        cg_scan_mutated_expr(prog, rule, e.left, inout names)
+        cg_scan_mutated_expr(prog, rule, e.right, inout names)
         return
     }
     if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprCast || e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprInoutArg || e.kind == ExprKind.ExprTry || e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprMethod {
-        cg_scan_mutated_expr(prog, reads_pure, e.left, inout names)
+        cg_scan_mutated_expr(prog, rule, e.left, inout names)
     }
     if e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprMethod || e.kind == ExprKind.ExprArray || e.kind == ExprKind.ExprEnumLit {
         let mut ai: i64 = 0
         while ai < e.arg_len {
-            cg_scan_mutated_expr(prog, reads_pure, prog.expr_ids[usize.from_i64(e.arg_start + ai)], inout names)
+            cg_scan_mutated_expr(prog, rule, prog.expr_ids[usize.from_i64(e.arg_start + ai)], inout names)
             ai = ai + 1
         }
     }
 }
 
-fn cg_scan_mutated_arms(prog: Program, reads_pure: bool, start: i64, len: i64, inout names: Vec<String>) {
+fn cg_scan_mutated_arms(prog: Program, rule: i64, start: i64, len: i64, inout names: Vec<String>) {
     let mut ai: i64 = 0
     while ai < len {
         let arm = prog.match_arms[usize.from_i64(start + ai)]
-        cg_scan_mutated_range(prog, reads_pure, arm.body_start, arm.body_len, inout names)
-        cg_scan_mutated_expr(prog, reads_pure, arm.tail_expr, inout names)
+        cg_scan_mutated_range(prog, rule, arm.body_start, arm.body_len, inout names)
+        cg_scan_mutated_expr(prog, rule, arm.tail_expr, inout names)
         ai = ai + 1
     }
 }
 
-fn cg_scan_mutated_range(prog: Program, reads_pure: bool, start: i64, len: i64, inout names: Vec<String>) {
+fn cg_scan_mutated_range(prog: Program, rule: i64, start: i64, len: i64, inout names: Vec<String>) {
     let mut i: i64 = 0
     while i < len {
         let sid = prog.stmt_ids[usize.from_i64(start + i)]
@@ -3414,22 +3434,22 @@ fn cg_scan_mutated_range(prog: Program, reads_pure: bool, start: i64, len: i64, 
             }
         }
         if s.kind != StmtKind.StmtBreak && s.kind != StmtKind.StmtContinue && s.kind != StmtKind.StmtDefer && s.kind != StmtKind.StmtUnsafe {
-            cg_scan_mutated_expr(prog, reads_pure, s.expr, inout names)
+            cg_scan_mutated_expr(prog, rule, s.expr, inout names)
         }
         if s.kind == StmtKind.StmtForRange || s.kind == StmtKind.StmtFieldAssign || s.kind == StmtKind.StmtIndexAssign {
-            cg_scan_mutated_expr(prog, reads_pure, s.idx_expr, inout names)
+            cg_scan_mutated_expr(prog, rule, s.idx_expr, inout names)
         }
         if s.kind == StmtKind.StmtIndexAssign {
-            cg_scan_mutated_expr(prog, reads_pure, s.target_expr, inout names)
+            cg_scan_mutated_expr(prog, rule, s.target_expr, inout names)
         }
-        cg_scan_mutated_range(prog, reads_pure, s.then_start, s.then_len, inout names)
-        cg_scan_mutated_range(prog, reads_pure, s.else_start, s.else_len, inout names)
+        cg_scan_mutated_range(prog, rule, s.then_start, s.then_len, inout names)
+        cg_scan_mutated_range(prog, rule, s.else_start, s.else_len, inout names)
         if s.kind == StmtKind.StmtMatch {
-            cg_scan_mutated_arms(prog, reads_pure, s.arm_start, s.arm_len, inout names)
+            cg_scan_mutated_arms(prog, rule, s.arm_start, s.arm_len, inout names)
         } else if s.kind == StmtKind.StmtWhile || s.kind == StmtKind.StmtForRange {
             let mut ii: i64 = 0
             while ii < s.arm_len {
-                cg_scan_mutated_expr(prog, reads_pure, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout names)
+                cg_scan_mutated_expr(prog, rule, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout names)
                 ii = ii + 1
             }
         }
@@ -4417,6 +4437,8 @@ fn cg_gen_block_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
             out.push_str(" = ")
             out.push_str(tail_r.c_expr.as_str())
             out.push_str(";\n")
+        } else {
+            cg_emit_branch_value(res_ty, "", tail_r.c_expr.as_str(), inout out, indent)
         }
     }
     if !blk_term {
@@ -4430,12 +4452,12 @@ fn cg_gen_block_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
 
 // A branch that leaves the function or the loop has no value to store.
 fn cg_emit_branch_value(res_ty: TypeRef, res_tmp: str, value: str, inout out: StringBuilder, indent: i64) {
-    if res_ty.kind != TypeKind.TyUnit && !ast_str_eq(value, "((FaroUnit){0})") {
+    if !ast_str_eq(value, "((FaroUnit){0})") {
         cg_push_indent(inout out, indent)
-        out.push_str(res_tmp)
-        out.push_str(" = ")
+        out.push_str(if res_ty.kind == TypeKind.TyUnit { "(void)" } else { res_tmp })
+        out.push_str(if res_ty.kind == TypeKind.TyUnit { "(" } else { " = (" })
         out.push_str(value)
-        out.push_str(";\n")
+        out.push_str(");\n")
     }
 }
 
@@ -5004,6 +5026,8 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     let tid = cg_next_id(inout cg)
                     let tid_s = tid.to_string()
                     let is_copy = cg_is_copy_type(prog, arg_ty)
+                    // A task of the program's own code finds the capabilities that were bound where it started.
+                    let with_caps = wf.name.as_str().starts_with("__task_") && cg_has_caps(prog)
                     if !is_copy {
                         cg.extra_decls.push_str("static void faro_task_drop_")
                         cg.extra_decls.push_str(tid_s.as_str())
@@ -5020,6 +5044,9 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     cg.extra_decls.push_str("static void faro_task_tramp_")
                     cg.extra_decls.push_str(tid_s.as_str())
                     cg.extra_decls.push_str("(void *raw) {\n    (void)raw;\n")
+                    if with_caps {
+                        cg.extra_decls.push_str(tc_cat("    memcpy(faro_caps, (char *)raw + sizeof(", arg_c.as_str(), "), sizeof(faro_caps));\n", "", "").as_str())
+                    }
                     let w_cname = cg_fn_c_name(wf, cg.freestanding)
                     let ret_is_copy = cg_is_copy_type(prog, wf.ret_ty)
                     let ret_c = cg_c_type(prog, wf.ret_ty)
@@ -5090,7 +5117,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     out.push_str(arg_c.as_str())
                     out.push_str(" *)faro_rc_alloc(sizeof(")
                     out.push_str(arg_c.as_str())
-                    out.push_str("), FARO_TAG_RAW, ")
+                    out.push_str(if with_caps { ") + sizeof(faro_caps), FARO_TAG_RAW, " } else { "), FARO_TAG_RAW, " })
                     if is_copy {
                         out.push_str("NULL")
                     } else {
@@ -5106,6 +5133,10 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     out.push_str(", sizeof(")
                     out.push_str(arg_c.as_str())
                     out.push_str("));\n")
+                    if with_caps {
+                        cg_push_indent(inout out, indent)
+                        out.push_str(tc_cat("memcpy(", env_tmp.as_str(), " + 1, faro_caps, sizeof(faro_caps));\n", "", "").as_str())
+                    }
                     cg_push_indent(inout out, indent)
                     out.push_str("faro_task_scope_spawn_parallel(")
                     out.push_str(sc_tmp.as_str())
@@ -8306,6 +8337,12 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_Slice = { sizeof(FaroSlice), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_str = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n")
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_String = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_vec_elem_dup(void *dst, const void *src) {\n    FaroVec tmp;\n    memcpy(&tmp, src, sizeof(FaroVec));\n    tmp = faro_vec_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroVec));\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_vec_elem_drop(void *elem) {\n    FaroVec tmp;\n    memcpy(&tmp, elem, sizeof(FaroVec));\n    faro_vec_drop(tmp);\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_Vec = { sizeof(FaroVec), faro_vec_elem_dup, faro_vec_elem_drop, NULL, NULL, NULL };\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_sb_elem_dup(void *dst, const void *src) {\n    FaroStringBuilder tmp;\n    memcpy(&tmp, src, sizeof(FaroStringBuilder));\n    tmp = faro_sb_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroStringBuilder));\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_sb_elem_drop(void *elem) {\n    FaroStringBuilder tmp;\n    memcpy(&tmp, elem, sizeof(FaroStringBuilder));\n    faro_sb_drop(tmp);\n}\n")
+    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_StringBuilder = { sizeof(FaroStringBuilder), faro_sb_elem_dup, faro_sb_elem_drop, NULL, NULL, NULL };\n")
     sb.push_str("FARO_MAYBE_UNUSED static void faro_map_elem_dup(void *dst, const void *src) {\n    FaroMap tmp;\n    memcpy(&tmp, src, sizeof(FaroMap));\n    tmp = faro_map_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroMap));\n}\n")
     sb.push_str("FARO_MAYBE_UNUSED static void faro_map_elem_drop(void *elem) {\n    FaroMap tmp;\n    memcpy(&tmp, elem, sizeof(FaroMap));\n    faro_map_drop(tmp);\n}\n")
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_Map = { sizeof(FaroMap), faro_map_elem_dup, faro_map_elem_drop, NULL, NULL, NULL };\n")
@@ -12801,19 +12838,20 @@ fn cg_prepare_program(prog: Program) -> Program {
     return cg_monomorphize_program(p)
 }
 
+fn cg_has_caps(prog: Program) -> bool {
+    for t in prog.traits {
+        if t.is_cap {
+            return true
+        }
+    }
+    return false
+}
+
 fn cg_emit_statics_and_externs(prog: Program, inout sb: StringBuilder) {
-    if prog.traits.len() > 0 {
-        let mut has_cap = false
-        let mut ti: usize = 0
-        while ti < prog.traits.len() {
-            has_cap = has_cap || prog.traits[ti].is_cap
-            ti = ti + 1
-        }
-        if has_cap {
-            sb.push_str("typedef struct FaroCap { void *self; int64_t tag; } FaroCap;\nFARO_MAYBE_UNUSED static FARO_THREAD_LOCAL FaroCap faro_caps[")
-            sb.push_str(prog.traits.len().to_string().as_str())
-            sb.push_str("];\n\n")
-        }
+    if cg_has_caps(prog) {
+        sb.push_str("typedef struct FaroCap { void *self; int64_t tag; } FaroCap;\nFARO_MAYBE_UNUSED static FARO_THREAD_LOCAL FaroCap faro_caps[")
+        sb.push_str(prog.traits.len().to_string().as_str())
+        sb.push_str("];\n\n")
     }
     let mut i: usize = 0
     while i < prog.statics.len() {
@@ -12959,7 +12997,7 @@ fn cg_emit_c11_impl(
         if !((freestanding || lib_mode) && (fdef.is_test || fdef.is_bench)) {
             cg.cur_fn_idx = i64.from_usize(i)
             let mut mutated: Vec<String> = Vec.new()
-            cg_scan_mutated_range(prog, reads_pure, fdef.body_stmt_start, fdef.body_stmt_len, inout mutated)
+            cg_scan_mutated_range(prog, if reads_pure { 1 } else { 0 }, fdef.body_stmt_start, fdef.body_stmt_len, inout mutated)
             cg.mutated = mutated
             cg.cur_file_name = fdef.file_name
             if debug_lines && fdef.file_name.len() > 0 && !ast_str_eq(fdef.file_name.as_str(), ast_made_file()) {

@@ -1218,7 +1218,7 @@ fn vfy_is_opaque(ctx: VfyCtx, expr_id: i64) -> bool uses [Alloc] {
             return false
         }
         let mut names: Vec<String> = Vec.new()
-        cg_scan_mutated_expr(ctx.prog, false, expr_id, inout names)
+        cg_scan_mutated_expr(ctx.prog, 0, expr_id, inout names)
         let mut ni: usize = 0
         while ni < names.len() {
             let vi = vfy_find_var(ctx.env, names[ni].as_str())
@@ -1329,9 +1329,9 @@ fn vfy_loop_next(inout ctx: VfyCtx) uses [Alloc] {
 // Forgets every variable the loop may write.
 fn vfy_havoc(inout ctx: VfyCtx, s: StmtNode) uses [Alloc] {
     let mut names: Vec<String> = Vec.new()
-    cg_scan_mutated_range(ctx.prog, false, s.then_start, s.then_len, inout names)
+    cg_scan_mutated_range(ctx.prog, 0, s.then_start, s.then_len, inout names)
     if s.kind == StmtKind.StmtWhile {
-        cg_scan_mutated_expr(ctx.prog, false, s.expr, inout names)
+        cg_scan_mutated_expr(ctx.prog, 0, s.expr, inout names)
     }
     let mut i: usize = 0
     while i < ctx.env.len() {

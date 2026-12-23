@@ -2539,6 +2539,29 @@ fn helper_first_error(src: str) -> String {
 }
 
 @test
+fn test_errors_of_parallel_tasks() {
+    let cases = [
+        "fn main() { let mut a = 0\n task.scope(|s| { s.spawn_parallel(|| { a = 1 }); s.spawn_parallel(|| { a = 2 }) }) }", "nothing else in this scope can use it",
+        "fn main() { let mut a = 0\n task.scope(|s| { s.spawn_parallel(|| { a = 1 }); let b = a }) }", "nothing else in this scope can use it",
+        "fn main() { let mut a = 0\n task.scope(|s| { for i in 0..3 { s.spawn_parallel(|| { a = i }) } }) }", "not in a loop or a branch",
+        "fn main() { let g = Ui.signal(1)\n task.scope(|s| { s.spawn_parallel(|| { let _ = Ui.read(g) }) }) }", "of type Signal<i64>",
+        "fn w(g: Signal<i64>) {}\nfn main() { let g = Ui.signal(1)\n let s = Task.scope_begin()\n Task.spawn_parallel(s, w, g)\n Task.scope_end(s) }", "E_NOT_SENDABLE",
+        "cap Log { fn put(inout self) }\nstruct C { n: i64 }\nimpl Log for C { fn put(inout self) { self.n = 1 } }\nfn main() { let mut c = C(n: 0)\n with { Log: inout c } { task.scope(|s| { s.spawn_parallel(|| { Log.put() }) }) } }", "cannot use capability 'Log'",
+        "cap Log { fn put(inout self) }\nstruct C { n: i64 }\nimpl Log for C { fn put(inout self) { self.n = 1 } }\nfn h() uses [Log] { Log.put() }\nfn g() uses [Log] { task.scope(|s| { s.spawn_parallel(|| { h() }) }) }\nfn main() {}", "cannot use capability 'Log'",
+    ]
+    let mut i: usize = 0
+    while i < cases.len() {
+        let msg = helper_first_error(cases[i])
+        if !msg.as_str().contains(cases[i + 1]) {
+            println(cases[i])
+            println(msg.as_str())
+            assert(false)
+        }
+        i = i + 2
+    }
+}
+
+@test
 fn test_errors_of_narrow_types_pointers_and_generic_enums() {
     let cases = [
         "fn main() { let a: i8 = 128 }", "does not fit in i8",

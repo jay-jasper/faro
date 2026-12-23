@@ -239,12 +239,20 @@ static void faro_rc_free(void *payload) {
     free(hdr);
 }
 
+/* Set before the first thread starts and never cleared. From then on every count is atomic: marking
+ * single objects misses what they refer to, such as the vectors inside a vector. */
+static _Atomic bool faro_g_threads = false;
+
+static inline bool faro_rc_is_shared(const FaroRcHeader *hdr) {
+    return (hdr->flags & FARO_RC_MT) != 0u || atomic_load_explicit(&faro_g_threads, memory_order_relaxed);
+}
+
 void faro_rc_inc(void *payload) {
     if (payload == NULL) {
         return;
     }
     FaroRcHeader *hdr = (FaroRcHeader *)((char *)payload - sizeof(FaroRcHeader));
-    if ((hdr->flags & FARO_RC_MT) == 0u) {
+    if (!faro_rc_is_shared(hdr)) {
         hdr->rc += 1;
     } else {
         atomic_fetch_add_explicit(&hdr->atomic_rc, 1, memory_order_relaxed);
@@ -256,7 +264,7 @@ void faro_rc_dec(void *payload) {
         return;
     }
     FaroRcHeader *hdr = (FaroRcHeader *)((char *)payload - sizeof(FaroRcHeader));
-    if ((hdr->flags & FARO_RC_MT) == 0u) {
+    if (!faro_rc_is_shared(hdr)) {
         hdr->rc -= 1;
         if (hdr->rc != 0) {
             return;
@@ -272,7 +280,7 @@ bool faro_rc_is_unique(const void *payload) {
         return false;
     }
     const FaroRcHeader *hdr = faro_rc_hdr_const(payload);
-    if ((hdr->flags & FARO_RC_MT) == 0u) {
+    if (!faro_rc_is_shared(hdr)) {
         return hdr->rc == 1;
     }
     /* Cast away const for C11 atomic_load_explicit (C11 accepts non-const, some headers differ). */
@@ -2226,10 +2234,8 @@ void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *e
         }
         faro_trap("null", "null scope or task fn in faro_task_scope_spawn_parallel", __FILE__, (uint32_t)__LINE__);
     }
-    if (env != NULL) {
-        /* Must mark RC atomic while still thread-confined before pthread_create handoff. */
-        faro_rc_mark_mt(env);
-    }
+    /* Before pthread_create, which makes it visible to the new thread. */
+    atomic_store_explicit(&faro_g_threads, true, memory_order_relaxed);
     FaroParallelArg *arg = (FaroParallelArg *)faro_rt_malloc(sizeof(FaroParallelArg));
     arg->fn = fn;
     arg->env = env;

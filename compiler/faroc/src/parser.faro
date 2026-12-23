@@ -1538,8 +1538,7 @@ fn p_parse_quantifier(inout p: Parser, inout prog: Program, what: str, at: Token
 }
 
 // `task.scope(|s| ...)`, and `s.spawn(|| ...)` inside it, as blocks marked with what they are.
-// shortcut: tasks run one after another in the order they are spawned; real threads need closures
-// that can change what they capture.
+// The type checker gives the parallel ones threads; those of `spawn` run in order, on this thread.
 fn p_parse_scope(inout p: Parser, inout prog: Program, recv: i64, member: str) -> i64 {
     if recv < 0 || !p_at(p, TokKind.LParen) || prog.exprs[usize.from_i64(recv)].kind != ExprKind.ExprIdent {
         return -1
@@ -1570,7 +1569,7 @@ fn p_parse_scope(inout p: Parser, inout prog: Program, recv: i64, member: str) -
     p_mark_pos(inout prog, at)
     let range = p_append_stmt_ids(inout prog, none)
     let id = p_make_expr_node(inout prog, ExprKind.ExprBlock, body, -1, range.start, range.len)
-    prog.exprs[usize.from_i64(id)].op = if is_scope { "scope".to_string() } else { "task".to_string() }
+    prog.exprs[usize.from_i64(id)].op = if is_scope { "scope".to_string() } else if ast_str_eq(member, "spawn") { "task".to_string() } else { "thread".to_string() }
     return id
 }
 
@@ -1950,6 +1949,30 @@ fn p_parse_block(inout p: Parser, inout prog: Program) -> IdRange {
     return p_append_stmt_ids(inout prog, ids)
 }
 
+// Whether an `if` starts here that has no last `else`, so that it is a statement and has no value.
+fn p_at_if_stmt(p: Parser) -> bool {
+    let mut at = p.pos
+    while at < p.tokens.len() && p.tokens[at].kind == TokKind.KwIf {
+        let mut depth: i64 = 0
+        let mut open = true
+        while open && at < p.tokens.len() {
+            let k = p.tokens[at].kind
+            if k == TokKind.LBrace || k == TokKind.LParen || k == TokKind.LBracket {
+                depth = depth + 1
+            } else if k == TokKind.RBrace || k == TokKind.RParen || k == TokKind.RBracket {
+                depth = depth - 1
+                open = depth > 0 || k != TokKind.RBrace
+            }
+            at = at + 1
+        }
+        if at >= p.tokens.len() || p.tokens[at].kind != TokKind.KwElse {
+            return true
+        }
+        at = at + 1
+    }
+    return false
+}
+
 fn p_parse_block_expr(inout p: Parser, inout prog: Program) -> i64 {
     if !p_enter_depth(inout p) {
         return -1
@@ -1960,7 +1983,7 @@ fn p_parse_block_expr(inout p: Parser, inout prog: Program) -> i64 {
     let mut tail_expr: i64 = -1
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
         let k = p_kind(p)
-        if k == TokKind.KwLet || k == TokKind.KwWhile || k == TokKind.KwFor || k == TokKind.KwReturn || k == TokKind.KwBreak || k == TokKind.KwContinue || k == TokKind.KwDefer || p_at_fail(p) || p_at_with(p) {
+        if k == TokKind.KwLet || k == TokKind.KwWhile || k == TokKind.KwFor || k == TokKind.KwReturn || k == TokKind.KwBreak || k == TokKind.KwContinue || k == TokKind.KwDefer || p_at_fail(p) || p_at_with(p) || p_at_if_stmt(p) {
             p_push_stmt(inout p, inout prog, inout ids)
             if p_at(p, TokKind.Semi) {
                 p_skip_semis(inout p)
@@ -2878,8 +2901,8 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, is_vie
     let sname = name_tok.text
     let tp_range = p_parse_type_params(inout p, inout prog)
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
-    let fstart = i64.from_usize(prog.fields.len())
-    let mut fcount: i64 = 0
+    // Reading a type can add fields of its own, those of a tuple, so these come after it.
+    let mut fields: Vec<FieldDef> = Vec.new()
     p_skip_seps(inout p)
     let mut truths: Vec<i64> = Vec.new()
     let mut used: Vec<String> = Vec.new()
@@ -2902,11 +2925,15 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, is_vie
         let fname = p_expect_ident(inout p, "field name")
         let _ = p_expect(inout p, TokKind.Colon, "':'")
         let fty = p_parse_type_ref(inout p, inout prog)
-        ast_push_field(inout prog, FieldDef(name: fname, ty: fty))
-        fcount = fcount + 1
+        fields.push(FieldDef(name: fname, ty: fty))
         p_skip_seps(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
+    let fstart = i64.from_usize(prog.fields.len())
+    let fcount = i64.from_usize(fields.len())
+    for f in fields {
+        ast_push_field(inout prog, f)
+    }
     ast_push_struct(inout prog, StructDef(
         name: sname,
         is_pub: is_pub,
@@ -3004,45 +3031,41 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program, is_pub: bool) {
     let ename = name_tok.text
     let tps = p_parse_type_params(inout p, inout prog)
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
-    let vstart = i64.from_usize(prog.enum_variants.len())
-    let mut vcount: i64 = 0
+    let mut variants: Vec<EnumVariantDef> = Vec.new()
     let mut has_payload = false
     p_skip_seps(inout p)
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
         let vname = p_expect_ident(inout p, "variant name")
-        let vfield_start = i64.from_usize(prog.fields.len())
-        let mut vfield_len: i64 = 0
+        let mut fields: Vec<FieldDef> = Vec.new()
         if p_eat(inout p, TokKind.LParen) {
             while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
                 let fty = p_parse_type_ref(inout p, inout prog)
-                let mut fname_sb = StringBuilder.new()
-                fname_sb.push_str("f")
-                fname_sb.push_str(vfield_len.to_string().as_str())
-                ast_push_field(inout prog, FieldDef(name: fname_sb.finish(), ty: fty))
-                vfield_len = vfield_len + 1
+                fields.push(FieldDef(name: p_numbered("f", i64.from_usize(fields.len())), ty: fty))
                 if !p_eat(inout p, TokKind.Comma) {
                     break
                 }
             }
             let _ = p_expect(inout p, TokKind.RParen, "')'")
-            if vfield_len > 0 {
+            if fields.len() > 0 {
                 has_payload = true
             }
         }
-        ast_push_enum_variant(inout prog, EnumVariantDef(
-            name: vname,
-            field_start: vfield_start,
-            field_len: vfield_len,
-        ))
-        vcount = vcount + 1
+        variants.push(EnumVariantDef(name: vname, field_start: i64.from_usize(prog.fields.len()), field_len: i64.from_usize(fields.len())))
+        for f in fields {
+            ast_push_field(inout prog, f)
+        }
         p_skip_seps(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
+    let vstart = i64.from_usize(prog.enum_variants.len())
+    for v in variants {
+        ast_push_enum_variant(inout prog, v)
+    }
     ast_push_enum(inout prog, EnumDef(
         name: ename,
         is_pub: is_pub,
         var_start: vstart,
-        var_len: vcount,
+        var_len: i64.from_usize(variants.len()),
         has_payload: has_payload,
         tp_start: tps.start,
         tp_len: tps.len,

@@ -16,7 +16,22 @@ struct TcCapNeed {
     err: CheckDiag,
 }
 
+// The `task.scope` around this point.
+struct TcScope {
+    on: bool,
+    // Names of the variables for the first error and for the threads.
+    failed: String,
+    threads: String,
+    err: String,
+    // Faro source that goes before and after the tasks once there is a thread.
+    before: String,
+    after: String,
+    // What threads change; nothing else may touch it before the scope ends.
+    lent: Vec<VarEntry>,
+}
+
 struct TcCx {
+    scope: TcScope,
     sigs: Map<String, String>,
     fns: Map<String, i64>,
     externs: Map<String, i64>,
@@ -40,6 +55,9 @@ struct TcCx {
     in_unsafe: bool,
     fn_idx: i64,
     needs: Vec<TcCapNeed>,
+    // What parallel tasks use, and how many of `bound` lie outside the one around this point, or -1.
+    thread_needs: Vec<TcCapNeed>,
+    thread_from: i64,
     // Traits that each of `tparams` implements.
     bounds: Vec<String>,
     // `comptime` expressions that still wait for their value.
@@ -451,16 +469,26 @@ fn tc_make_fn(inout prog: Program, inout cx: TcCx, key: str, src: str) -> String
     let name = tc_cat("__made_", first.to_string().as_str(), "", "", "")
     let _ = cx.made.insert(key, name.as_str())
     let at = tc_find_byte(src, 0x40, 0)
-    let file = prog.cur_file
-    prog.cur_file = ast_made_file().to_string()
-    parse_into_program(tc_cat(src.slice(0, at), name.as_str(), src.slice(at + 1, src.len()), "", "").as_str(), inout prog)
-    prog.cur_file = file
-    let mut i = first
-    while i < prog.fns.len() {
-        let _ = cx.fns.insert(prog.fns[i].name.as_str(), i64.from_usize(i))
-        i = i + 1
-    }
+    tc_parse_items(inout prog, inout cx, tc_cat(src.slice(0, at), name.as_str(), src.slice(at + 1, src.len()), "", "").as_str(), ast_made_file())
     return name
+}
+
+// Adds the functions of `src`, and the tuple types that it is the first to use, as code of `file`.
+fn tc_parse_items(inout prog: Program, inout cx: TcCx, src: str, file: str) uses [Alloc] {
+    let had = prog.cur_file
+    let mut fi = prog.fns.len()
+    let mut si = prog.structs.len()
+    prog.cur_file = file.to_string()
+    parse_into_program(src, inout prog)
+    prog.cur_file = had
+    while fi < prog.fns.len() {
+        let _ = cx.fns.insert(prog.fns[fi].name.as_str(), i64.from_usize(fi))
+        fi = fi + 1
+    }
+    while si < prog.structs.len() {
+        let _ = cx.structs.insert(prog.structs[si].name.as_str(), i64.from_usize(si))
+        si = si + 1
+    }
 }
 
 // `<T, U>` when `ty` mentions the type parameters T and U of the function around it.
@@ -1702,6 +1730,15 @@ fn tc_add_need(prog: Program, inout cx: TcCx, expr_id: i64, cap: str, callee: i6
     if callee >= 0 && !cx.has_caps {
         return
     }
+    if cx.thread_from >= 0 {
+        let mut bound: Vec<String> = Vec.new()
+        let mut i = usize.from_i64(cx.thread_from)
+        while i < cx.bound.len() {
+            bound.push(cx.bound[i])
+            i = i + 1
+        }
+        cx.thread_needs.push(TcCapNeed(fn_idx: cx.fn_idx, cap: cap.to_string(), callee: callee, bound: bound, err: CheckDiag(msg: "".to_string(), line: prog.expr_pos[usize.from_i64(expr_id)] / 4096, col: prog.expr_pos[usize.from_i64(expr_id)] % 4096, file: cx.file)))
+    }
     if cx.free_caps || chk_has_str(cx.bound, cap) || chk_has_cap(cx.caps.as_str(), cap) {
         return
     }
@@ -1721,7 +1758,7 @@ fn tc_settle_caps(inout prog: Program, inout cx: TcCx) uses [Alloc] {
     let mut infers: Vec<bool> = Vec.new()
     let mut i: usize = 0
     while i < prog.fns.len() {
-        infers.push(!prog.fns[i].is_pub && prog.fns[i].uses_caps.len() == 0)
+        infers.push(!prog.fns[i].is_pub && (prog.fns[i].uses_caps.len() == 0 || prog.fns[i].name.as_str().starts_with("__task_")))
         i = i + 1
     }
     let mut changed = true
@@ -1752,6 +1789,37 @@ fn tc_settle_caps(inout prog: Program, inout cx: TcCx) uses [Alloc] {
                 c = c + 1
             }
             i = i + 1
+        }
+    }
+}
+
+// A thread shares the value of a capability with those around it, so the value must be one that they
+// can share, and that no method changes.
+fn tc_check_thread_caps(prog: Program, inout cx: TcCx) uses [Alloc] {
+    let mut i: usize = 0
+    while i < cx.thread_needs.len() {
+        let need = cx.thread_needs[i]
+        i = i + 1
+        let caps = if need.callee < 0 { tc_split(need.cap.as_str()) } else { tc_split(prog.fns[usize.from_i64(need.callee)].uses_caps.as_str()) }
+        for cap in caps {
+            for rec in prog.impl_traits {
+                if !ast_str_eq(rec.trait_name.as_str(), cap) || el_cap_idx(prog, cap) < 0 || chk_has_str(need.bound, cap) {
+                    continue
+                }
+                let mut bad = !tc_sendable(prog, cx, rec.type_name.as_str(), 0)
+                let mut k = rec.fn_start
+                while k < rec.fn_start + rec.fn_len {
+                    let m = prog.fns[usize.from_i64(k)]
+                    bad = bad || (m.param_len > 0 && prog.params[usize.from_i64(m.param_start)].is_inout)
+                    k = k + 1
+                }
+                if bad {
+                    let mut err = need.err
+                    err.msg = tc_cat("E_NOT_SENDABLE: a parallel task cannot use capability '", cap, "', since threads cannot share a value of ", rec.type_name.as_str(), "")
+                    cx.errs.push(err)
+                    break
+                }
+            }
         }
     }
 }
@@ -1860,8 +1928,262 @@ fn tc_match_in_place(inout prog: Program, inout cx: TcCx, scrut: i64, arm_start:
     return p_make_expr_node(inout prog, ExprKind.ExprBlock, tail, -1, all.start, all.len)
 }
 
-// Tasks that can fail make their scope fail with the first error; the tasks after it do not start.
-fn tc_scope_errors(inout prog: Program, inout cx: TcCx, body: i64) uses [Alloc] {
+fn tc_no_scope() -> TcScope uses [Alloc] {
+    return TcScope(on: false, failed: "".to_string(), threads: "".to_string(), err: "".to_string(), before: "".to_string(), after: "".to_string(), lent: Vec.new())
+}
+
+// The statements that `src` spells.
+fn tc_parse_stmts(inout prog: Program, inout cx: TcCx, src: str) -> Vec<i64> uses [Alloc] {
+    tc_parse_items(inout prog, inout cx, tc_cat("fn __stmts() {\n", src, "\n}", "", "").as_str(), ast_made_file())
+    let mut ids: Vec<i64> = Vec.new()
+    match prog.fns.pop() {
+        Some(f) => {
+            let mut i: i64 = 0
+            while i < f.body_stmt_len {
+                ids.push(prog.stmt_ids[usize.from_i64(f.body_stmt_start + i)])
+                i = i + 1
+            }
+        },
+        None => {},
+    }
+    return ids
+}
+
+// Puts expression `by` where the code parsed since expression `from` calls `__task_body()`.
+fn tc_fill_body(inout prog: Program, from: usize, by: i64) uses [Alloc] {
+    let mut i = from
+    while i < prog.exprs.len() {
+        if prog.exprs[i].kind == ExprKind.ExprCall && ast_str_eq(prog.exprs[i].name.as_str(), "__task_body") {
+            prog.exprs[i] = prog.exprs[usize.from_i64(by)]
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Whether a value of type `t` may be used by two threads at once.
+fn tc_sendable(prog: Program, cx: TcCx, t: str, depth: i64) -> bool uses [Alloc] {
+    let head = tc_head(t)
+    if ast_str_eq(head, "fn") || ast_str_eq(head, "Signal") || ast_str_eq(head, "Mmio") || ast_str_eq(head, "Volatile") || ast_str_eq(head, "TaskScope") || chk_is_unique_struct_name(prog, head) {
+        return false
+    }
+    if depth > 8 {
+        return true
+    }
+    let args = tc_args(t)
+    let mut i: usize = 0
+    while i < args.len() {
+        if !tc_sendable(prog, cx, args[i].as_str(), depth + 1) {
+            return false
+        }
+        i = i + 1
+    }
+    let mut from: i64 = 0
+    let mut len: i64 = 0
+    let sidx = tc_lookup(cx.structs, head)
+    let eidx = tc_lookup(cx.enums, head)
+    if sidx >= 0 {
+        from = prog.structs[usize.from_i64(sidx)].field_start
+        len = prog.structs[usize.from_i64(sidx)].field_len
+    } else if eidx >= 0 {
+        // The values of the variants lie one after the other.
+        let ed = prog.enums[usize.from_i64(eidx)]
+        let mut vi: i64 = 0
+        while vi < ed.var_len {
+            let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)]
+            from = if vi == 0 { v.field_start } else { from }
+            len = v.field_start + v.field_len - from
+            vi = vi + 1
+        }
+    }
+    let mut k: i64 = 0
+    while k < len {
+        if !tc_sendable(prog, cx, tc_ty(prog, prog.fields[usize.from_i64(from + k)].ty).as_str(), depth + 1) {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// `Task.spawn_parallel(scope, worker, value)` hands over the variables that its arguments mention.
+// shortcut: a closure in a variable passes, since its type does not say what it holds; `task.scope`
+// has no such gap.
+fn tc_check_handoff(prog: Program, inout cx: TcCx, expr_id: i64) uses [Alloc] {
+    let mut inner: Vec<String> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    let mut unused: Vec<TypeRef> = Vec.new()
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    for i in 1..e.arg_len {
+        cg_collect_free_expr(prog, prog.expr_ids[usize.from_i64(e.arg_start + i)], tc_as_vars(cx.vars), inout inner, inout names, inout unused)
+    }
+    for n in names {
+        let ty = tc_var_ty(cx, n.as_str())
+        if !ast_str_eq(tc_head(ty.as_str()), "fn") && !tc_sendable(prog, cx, ty.as_str(), 0) {
+            tc_err(prog, inout cx, expr_id, tc_cat("E_NOT_SENDABLE: a parallel task cannot use '", n.as_str(), "' of type ", ty.as_str(), ""))
+        }
+    }
+}
+
+fn tc_as_vars(names: Vec<TcVar>) -> Vec<VarEntry> uses [Alloc] {
+    let mut out: Vec<VarEntry> = Vec.new()
+    let mut i: usize = 0
+    while i < names.len() {
+        out.push(VarEntry(name: names[i].name, c_name: names[i].name, ty: type_ref_unit(), is_inout: false, is_borrowed: false, scope_depth: 0))
+        i = i + 1
+    }
+    return out
+}
+
+// `(a, b)`, with zeros so that it is a tuple.
+fn tc_tuple_of(parts: Vec<String>, pad: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < parts.len() || i < 2 {
+        sb.push_str(if i == 0 { "(" } else { ", " })
+        sb.push_str(if i < parts.len() { parts[i].as_str() } else { pad })
+        i = i + 1
+    }
+    sb.push_str(")")
+    return sb.finish()
+}
+
+fn tc_set_scope_err(prog: Program, inout cx: TcCx, expr_id: i64, ty: str) uses [Alloc] {
+    let of = tc_args(ty)[1]
+    if cx.scope.err.len() > 0 && !tc_eq(cx.scope.err, of.as_str()) {
+        tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: the tasks of one scope fail with ", cx.scope.err.as_str(), " and ", of.as_str(), ""))
+    }
+    cx.scope.err = of
+}
+
+// Turns a task into statements that run it. A task that fails keeps the ones after it from starting.
+fn tc_task(inout prog: Program, inout cx: TcCx, expr_id: i64, direct: bool) -> Vec<i64> uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let thread_from = cx.thread_from
+    if ast_str_eq(e.op.as_str(), "thread") {
+        cx.thread_from = i64.from_usize(cx.bound.len())
+    }
+    let ty = tc_default(tc_expr(inout prog, inout cx, e.left, "?").as_str())
+    cx.thread_from = thread_from
+    let is_result = ast_str_eq(tc_head(ty.as_str()), "Result")
+    let had_err = cx.scope.err.len() > 0
+    if is_result {
+        tc_set_scope_err(prog, inout cx, e.left, ty.as_str())
+    }
+    let failed = cx.scope.failed
+    let mut src = "__task_body()".to_string()
+    if ast_str_eq(e.op.as_str(), "thread") {
+        src = tc_thread(inout prog, inout cx, expr_id, e.left, is_result, direct)
+    } else if is_result {
+        src = tc_cat("match __task_body() {\nOk(_) => {},\nErr(__e) => { ", failed.as_str(), " = Some(__e) },\n}", "", "")
+    }
+    if had_err || is_result {
+        src = tc_cat("if ", failed.as_str(), ".is_none() {\n", src.as_str(), "\n}")
+    }
+    let from = prog.exprs.len()
+    let ids = tc_parse_stmts(inout prog, inout cx, src.as_str())
+    tc_fill_body(inout prog, from, e.left)
+    return ids
+}
+
+// Makes a function of a task and gives the source that starts it on a thread of its own. The function
+// gets copies of what the task reads. What it changes comes back through a cell when the scope ends.
+fn tc_thread(inout prog: Program, inout cx: TcCx, expr_id: i64, body: i64, is_result: bool, direct: bool) -> String uses [Alloc] {
+    let mut names: Vec<String> = Vec.new()
+    let mut inner: Vec<String> = Vec.new()
+    let mut unused: Vec<TypeRef> = Vec.new()
+    cg_collect_free_expr(prog, body, tc_as_vars(cx.vars), inout inner, inout names, inout unused)
+    let mut written: Vec<String> = Vec.new()
+    cg_scan_mutated_expr(prog, 2, body, inout written)
+    let id = i64.from_usize(prog.stmts.len())
+    let name = p_numbered("__task_", id)
+    let cells = p_numbered("__cells_", id)
+    let mut tys: Vec<String> = Vec.new()
+    let mut binds: Vec<String> = Vec.new()
+    let mut out_names: Vec<String> = Vec.new()
+    let mut out_tys: Vec<String> = Vec.new()
+    let mut out_binds: Vec<String> = Vec.new()
+    let mut first = StringBuilder.new()
+    let mut back = StringBuilder.new()
+    let mut i: usize = 0
+    while i < names.len() {
+        let n = names[i].as_str()
+        let ty = tc_default(tc_var_ty(cx, n).as_str())
+        if !tc_is_known(ty.as_str()) {
+            tc_err(prog, inout cx, expr_id, tc_cat("E_CANNOT_INFER: write the type of '", n, "', which a parallel task uses", "", ""))
+            return "".to_string()
+        }
+        if !tc_sendable(prog, cx, ty.as_str(), 0) {
+            tc_err(prog, inout cx, expr_id, tc_cat("E_NOT_SENDABLE: a parallel task cannot use '", n, "' of type ", ty.as_str(), ""))
+            return "".to_string()
+        }
+        tys.push(ty)
+        if chk_has_str(written, n) {
+            if !direct {
+                tc_err(prog, inout cx, expr_id, tc_cat("E_INOUT_ALIAS: '", n, "' can only change in a parallel task that starts directly in the scope, not in a loop or a branch", "", ""))
+            }
+            binds.push(tc_cat("__in_", n, "", "", ""))
+            first.push_str(tc_cat("let mut ", n, " = __in_", n, "\n").as_str())
+            out_names.push(names[i])
+            out_tys.push(ty)
+            out_binds.push(tc_cat("__out_", n, "", "", ""))
+            back.push_str(tc_cat(n, " = __out_", n, "\n", "").as_str())
+            cx.scope.lent.push(VarEntry(name: names[i], c_name: names[i], ty: type_ref_unit(), is_inout: false, is_borrowed: false, scope_depth: 0))
+        } else {
+            binds.push(names[i])
+        }
+        i = i + 1
+    }
+    let has_cell = out_names.len() > 0 || is_result
+    let mut args = names
+    if has_cell {
+        let opt = tc_wrap("Option", cx.scope.err.as_str())
+        out_names.push(if is_result { "__failed" } else { "0" }.to_string())
+        out_tys.push(if is_result { opt } else { "i64".to_string() })
+        out_binds.push(if is_result { "__failed" } else { "_" }.to_string())
+        let cell_ty = tc_cat("Vec<Option<", tc_tuple_of(out_tys, "i64").as_str(), ">>", "", "")
+        tys.push(cell_ty)
+        binds.push("__cell".to_string())
+        args.push("__cell".to_string())
+        cx.scope.before = tc_cat(cx.scope.before.as_str(), "let mut ", cells.as_str(), tc_cat(": Vec<", cell_ty.as_str(), "> = []\n", "", "").as_str(), "")
+        if is_result {
+            back.push_str(tc_cat("match __failed {\nSome(__x) => { if ", cx.scope.failed.as_str(), ".is_none() { ", cx.scope.failed.as_str(), " = Some(__x) } },\nNone => {},\n}\n").as_str())
+        }
+        cx.scope.after = tc_cat(cx.scope.after.as_str(), "for __cell in ", cells.as_str(), tc_cat(" {\nmatch __cell[0] {\nSome(", tc_tuple_of(out_binds, "_").as_str(), ") => {\n", back.finish().as_str(), "},\nNone => {},\n}\n}\n").as_str(), "")
+    }
+    let all_tys = tc_tuple_of(tys, "i64")
+    let mut run = "__task_body()".to_string()
+    if cx.in_unsafe {
+        run = "unsafe { __task_body() }".to_string()
+    }
+    if is_result {
+        run = tc_cat("let __failed: ", tc_wrap("Option", cx.scope.err.as_str()).as_str(), " = match ", run.as_str(), " { Ok(_) => None, Err(__e) => Some(__e) }")
+    }
+    let mut src = StringBuilder.new()
+    src.push_str(tc_cat("fn ", name.as_str(), tc_generics_of(cx, all_tys.as_str()).as_str(), "(__all: ", all_tys.as_str()).as_str())
+    src.push_str(tc_cat(") uses [Alloc, Async, Global, Fs, Net, Clock, Rand, Process, Env, Io, Hardware, Ffi, RawMem] {\nlet ", tc_tuple_of(binds, "_").as_str(), " = __all\n", first.finish().as_str(), run.as_str()).as_str())
+    if has_cell {
+        src.push_str(tc_cat("\n__cell_set(__cell, Some(", tc_tuple_of(out_names, "0").as_str(), "))", "", "").as_str())
+    }
+    src.push_str("\n}")
+    let from = prog.exprs.len()
+    let fidx = prog.fns.len()
+    // Its body is the program's own code, with the rules that apply there.
+    let file = cx.file
+    tc_parse_items(inout prog, inout cx, src.finish().as_str(), file.as_str())
+    prog.fns[fidx].decl_line = cx.line - 1
+    tc_fill_body(inout prog, from, body)
+    if cx.scope.threads.len() == 0 {
+        cx.scope.threads = p_numbered("__threads_", id)
+        cx.scope.before = tc_cat("let ", cx.scope.threads.as_str(), " = Task.scope_begin()\n", cx.scope.before.as_str(), "")
+    }
+    let start = tc_cat("Task.spawn_parallel(", cx.scope.threads.as_str(), ", ", name.as_str(), tc_cat(", ", tc_tuple_of(args, "0").as_str(), ")", "", "").as_str())
+    return if has_cell { tc_cat("if true {\nlet __cell: ", tys[tys.len() - 1].as_str(), " = [None]\n", cells.as_str(), tc_cat(".push(__cell)\n", start.as_str(), "\n}", "", "").as_str()) } else { start }
+}
+
+// Types the tasks of a scope and puts around them what they need: a variable for the first error,
+// which becomes the result of the scope, and the end of its threads.
+fn tc_scope(inout prog: Program, inout cx: TcCx, body: i64) uses [Alloc] {
     if body < 0 || prog.exprs[usize.from_i64(body)].kind != ExprKind.ExprBlock || prog.exprs[usize.from_i64(body)].op.len() > 0 {
         return
     }
@@ -1876,87 +2198,78 @@ fn tc_scope_errors(inout prog: Program, inout cx: TcCx, body: i64) uses [Alloc] 
     if e.left >= 0 {
         ids.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, e.left, cx.line))
     }
-    let failed = p_numbered("__failed", i64.from_usize(prog.stmts.len()))
+    let around = cx.scope
+    cx.scope = tc_no_scope()
+    cx.scope.on = true
+    cx.scope.failed = p_numbered("__failed", i64.from_usize(prog.stmts.len()))
     let saved = cx.vars.len()
-    let mut err = "".to_string()
-    let mut out: Vec<i64> = Vec.new()
-    out.push(-1)
+    let mut run: Vec<i64> = Vec.new()
     let mut n: usize = 0
     while n < ids.len() {
         let s = prog.stmts[usize.from_i64(ids[n])]
-        let is_task = s.kind == StmtKind.StmtExpr && s.expr >= 0 && prog.exprs[usize.from_i64(s.expr)].kind == ExprKind.ExprBlock && ast_str_eq(prog.exprs[usize.from_i64(s.expr)].op.as_str(), "task")
-        if !is_task {
-            tc_stmt(inout prog, inout cx, ids[n])
-            out.push(ids[n])
-            n = n + 1
-            continue
-        }
-        let ty = tc_expr(inout prog, inout cx, s.expr, "?")
-        let is_result = ast_str_eq(tc_head(ty.as_str()), "Result")
-        if is_result {
-            let of = tc_args(ty.as_str())[1]
-            if err.len() > 0 && !tc_eq(err, of.as_str()) {
-                tc_err(prog, inout cx, s.expr, tc_cat("E_TYPE_MISMATCH: the tasks of one scope fail with ", err.as_str(), " and ", of.as_str(), ""))
+        if cx.scope.lent.len() > 0 {
+            let mut one: Vec<i64> = Vec.new()
+            one.push(ids[n])
+            let range = p_append_stmt_ids(inout prog, one)
+            let mut inner: Vec<String> = Vec.new()
+            let mut used: Vec<String> = Vec.new()
+            let mut unused: Vec<TypeRef> = Vec.new()
+            cg_collect_free_stmts(prog, range.start, range.len, cx.scope.lent, inout inner, inout used, inout unused)
+            if used.len() > 0 {
+                tc_err(prog, inout cx, s.expr, tc_cat("E_INOUT_ALIAS: a parallel task changes '", used[0].as_str(), "', so nothing else in this scope can use it after the task starts", "", ""))
             }
-            err = of
         }
-        let mut run = ids[n]
-        if is_result {
-            let none: Vec<i64> = Vec.new()
-            let e_name = p_numbered("__e", i64.from_usize(prog.stmts.len()))
-            let mut value: Vec<i64> = Vec.new()
-            value.push(tc_ident_node(inout prog, e_name.as_str()))
-            let set = p_make_stmt_simple(inout prog, StmtKind.StmtAssign, p_call_name(inout prog, "Some", value), s.line)
-            prog.stmts[usize.from_i64(set)].name = failed
-            let mut one: Vec<i64> = Vec.new()
-            one.push(set)
-            let set_range = p_append_stmt_ids(inout prog, one)
-            let mut arms: Vec<MatchArm> = Vec.new()
-            let mut any: Vec<i64> = Vec.new()
-            any.push(p_add_pat(inout prog, 0, "", "", 0, none))
-            let ok = p_add_pat(inout prog, 2, "", "", 0, any)
-            arms.push(p_finish_match_arm(ast_arm_of_pat(inout prog, ok), 0, 0, -1))
-            let mut name_it: Vec<i64> = Vec.new()
-            name_it.push(p_add_pat(inout prog, 8, "", e_name.as_str(), 0, none))
-            let bad = p_add_pat(inout prog, 3, "", "", 0, name_it)
-            arms.push(p_finish_match_arm(ast_arm_of_pat(inout prog, bad), set_range.start, set_range.len, -1))
-            let arm_range = p_append_match_arms(inout prog, arms)
-            run = p_make_stmt_simple(inout prog, StmtKind.StmtMatch, s.expr, s.line)
-            prog.stmts[usize.from_i64(run)].arm_start = arm_range.start
-            prog.stmts[usize.from_i64(run)].arm_len = arm_range.len
+        if s.kind == StmtKind.StmtExpr && tc_is_task(prog, s.expr) {
+            let steps = tc_task(inout prog, inout cx, s.expr, true)
+            let mut k: usize = 0
+            while k < steps.len() {
+                run.push(steps[k])
+                k = k + 1
+            }
+        } else {
+            tc_stmt(inout prog, inout cx, ids[n])
+            run.push(ids[n])
         }
-        if err.len() > 0 {
-            let none: Vec<i64> = Vec.new()
-            let whole = tc_ident_node(inout prog, failed.as_str())
-            let test = p_make_expr_call(inout prog, ExprKind.ExprMethod, whole, "is_none".to_string(), p_append_expr_ids(inout prog, none))
-            let guard = p_make_stmt_simple(inout prog, StmtKind.StmtIf, test, s.line)
-            let mut one: Vec<i64> = Vec.new()
-            one.push(run)
-            let run_range = p_append_stmt_ids(inout prog, one)
-            prog.stmts[usize.from_i64(guard)].then_start = run_range.start
-            prog.stmts[usize.from_i64(guard)].then_len = run_range.len
-            run = guard
-        }
-        out.push(run)
         n = n + 1
     }
     tc_pop_to(inout cx, saved)
-    if err.len() == 0 {
-        return
+    let done = cx.scope
+    cx.scope = around
+    let err = done.err.as_str()
+    let mut out: Vec<i64> = Vec.new()
+    if err.len() > 0 {
+        out = tc_parse_stmts(inout prog, inout cx, tc_cat("let mut ", done.failed.as_str(), ": Option<", err, "> = None").as_str())
     }
-    let first = p_make_let(inout prog, failed.as_str().to_string(), true, tc_ident_node(inout prog, "None"), cx.line)
-    let opt = parse_type_text(tc_wrap("Option", err.as_str()).as_str(), inout prog)
-    prog.stmts[usize.from_i64(first)].has_ty = true
-    prog.stmts[usize.from_i64(first)].ty = opt
-    out[0] = first
+    tc_append(inout out, tc_parse_stmts(inout prog, inout cx, done.before.as_str()))
+    tc_append(inout out, run)
+    if done.threads.len() > 0 {
+        tc_append(inout out, tc_parse_stmts(inout prog, inout cx, tc_cat("Task.scope_end(", done.threads.as_str(), ")\n", done.after.as_str(), "").as_str()))
+    }
     let range = p_append_stmt_ids(inout prog, out)
     prog.exprs[usize.from_i64(body)].arg_start = range.start
     prog.exprs[usize.from_i64(body)].arg_len = range.len
-    let src = tc_cat("fn @(e: Option<", err.as_str(), ">) -> Result<(), ", err.as_str(), "> { match e { Some(x) => return Err(x), None => return Ok(()) } }")
-    let f = tc_make_fn(inout prog, inout cx, tc_cat("scope:", err.as_str(), "", "", "").as_str(), src.as_str())
-    let mut args: Vec<i64> = Vec.new()
-    args.push(tc_ident_node(inout prog, failed.as_str()))
-    prog.exprs[usize.from_i64(body)].left = p_call_name(inout prog, f.as_str(), args)
+    prog.exprs[usize.from_i64(body)].left = -1
+    if err.len() > 0 {
+        let src = tc_cat("fn @(e: Option<", err, ">) -> Result<(), ", err, "> { match e { Some(x) => return Err(x), None => return Ok(()) } }")
+        let f = tc_make_fn(inout prog, inout cx, tc_cat("scope:", err, "", "", "").as_str(), src.as_str())
+        let mut args: Vec<i64> = Vec.new()
+        args.push(tc_ident_node(inout prog, done.failed.as_str()))
+        prog.exprs[usize.from_i64(body)].left = p_call_name(inout prog, f.as_str(), args)
+    }
+}
+
+fn tc_append(inout to: Vec<i64>, more: Vec<i64>) uses [Alloc] {
+    for id in more {
+        to.push(id)
+    }
+}
+
+fn tc_is_task(prog: Program, expr_id: i64) -> bool {
+    if expr_id < 0 || prog.exprs[usize.from_i64(expr_id)].kind != ExprKind.ExprBlock {
+        return false
+    }
+    let op = prog.exprs[usize.from_i64(expr_id)].op.as_str()
+    return ast_str_eq(op, "task") || ast_str_eq(op, "thread")
 }
 
 fn tc_is_known(t: str) -> bool {
@@ -2283,7 +2596,11 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
                 if chk_is_cap_namespace(rname) {
                     tc_check_pure(prog, inout cx, expr_id, shown.as_str(), rname)
                 }
-                return tc_builtin_call(inout prog, inout cx, expr_id, shown.as_str(), sig.as_str(), none)
+                let ret = tc_builtin_call(inout prog, inout cx, expr_id, shown.as_str(), sig.as_str(), none)
+                if ast_str_eq(shown.as_str(), "Task.spawn_parallel") {
+                    tc_check_handoff(prog, inout cx, expr_id)
+                }
+                return ret
             },
             None => {},
         }
@@ -2694,7 +3011,13 @@ fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
         },
         ExprKind.ExprBlock => {
             if ast_str_eq(e.op.as_str(), "scope") {
-                tc_scope_errors(inout prog, inout cx, e.left)
+                tc_scope(inout prog, inout cx, e.left)
+            }
+            if tc_is_task(prog, expr_id) && cx.scope.on {
+                let steps = p_append_stmt_ids(inout prog, tc_task(inout prog, inout cx, expr_id, false))
+                let block = p_make_expr_node(inout prog, ExprKind.ExprBlock, -1, -1, steps.start, steps.len)
+                tc_replace(inout prog, expr_id, block)
+                return "()".to_string()
             }
             if ast_str_eq(e.op.as_str(), "comptime") {
                 cx.pending.push(expr_id)
@@ -2978,6 +3301,7 @@ fn tc_sig_map() -> Map<String, String> uses [Alloc] {
 
 fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
     let mut cx = TcCx(
+        scope: tc_no_scope(),
         sigs: sigs,
         fns: Map.new(),
         externs: Map.new(),
@@ -2998,6 +3322,8 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
         in_unsafe: false,
         fn_idx: -1,
         needs: Vec.new(),
+        thread_needs: Vec.new(),
+        thread_from: -1,
         bounds: Vec.new(),
         pending: Vec.new(),
         file: "".to_string(),
@@ -3125,6 +3451,7 @@ pub fn check_types(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
         i = i + 1
     }
     tc_settle_caps(inout prog, inout cx)
+    tc_check_thread_caps(prog, inout cx)
     i = 0
     while i < prog.fns.len() {
         if tc_eq(tc_ty(prog, prog.fns[i].ret_ty), "!") {

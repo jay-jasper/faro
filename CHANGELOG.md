@@ -32,7 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `static str` as a type of its own that structs, enums and statics can hold; only literals and other `static str` values fit it.
 - `Ptr<T>` and `MutPtr<T>` for functions of C and raw memory, `PanicInfo` for `@panic_handler`, and 16-bit registers.
 - Functions that return `Never`; the checker makes sure that they cannot reach their end.
-- `task.scope(|s| { s.spawn(...) })`. Its tasks run one after the other for now; the first error ends the scope.
+- `task.scope(|s| { ... })` with `s.spawn(|| ...)` on the same thread and `s.spawn_parallel(|| ...)` on a thread of its own. Parallel tasks can change variables around them; the checker rejects two uses of such a variable (`E_INOUT_ALIAS`) and values that threads cannot share (`E_NOT_SENDABLE`). The first error ends the scope.
 - `String.fmt`, `parse_u64` and `parse_i64` on text, and methods on values of generic types.
 - `while` loops accept `invariant` and `decreases` clauses, and `for i in a..b` accepts `invariant`. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_loops/verified_loops.faro)).
 - `faroc audit --baseline` and the MCP tool `faro_audit_diff` compare contracts by meaning with Z3 instead of counting clauses, and report changed functions that contracts call (`CONTRACT_HELPER_CHANGED`).
@@ -52,6 +52,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- Threads raced on the reference counts of values inside a shared value, such as the vectors in a `Vec<Row>`, and could free one that was still in use. All counts are atomic from the moment a program starts its first thread.
+- `Vec<Vec<T>>` and `Vec<StringBuilder>` did not compile, a struct field or enum payload that was the first use of a tuple size got the wrong fields, and an `if` without `else` on one line was an error inside a block with a value.
 - `unique` values from a call with `?` were not tracked, so nothing reported one that was never consumed. A plain `self` method no longer counts as consuming the value; `take self` does.
 - Struct literals with an array field, closures inside generic functions and `Option<Option<T>>` of a struct did not compile.
 - `--emit=lib` tried to export a public generic function when its parameters were plain numbers, and the library did not compile.

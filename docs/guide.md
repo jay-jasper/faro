@@ -456,8 +456,22 @@ Task.spawn_parallel(sc, worker_fn, listener_fd)
 Task.scope_end(sc)
 ```
 
-`task.scope(|s| { s.spawn(|| ...) })` has the shape of the specification, but for now its tasks run one after
-the other. A task that fails ends the scope with its error.
+`task.scope` starts tasks from closures and waits for all of them. A task can change variables around it:
+
+```faro
+let mut total = 0
+let mut names: Vec<String> = []
+task.scope(|s| {
+    s.spawn_parallel(|| { total = add_up(numbers) })
+    s.spawn_parallel(|| { names.push("done") })
+    s.spawn_parallel(|| check(numbers))    // Result<i64, CheckErr>
+})?
+```
+
+- `s.spawn_parallel` runs the task on a thread of its own. `s.spawn` runs it in place, on the thread of the scope.
+- A task that gives an `Err` ends the scope with that error. Tasks after it that have not started do not start. Threads that run already are waited for; of their errors the first in the order of the code counts, unless an `s.spawn` failed.
+- What a parallel task changes belongs to it until the scope ends (`E_INOUT_ALIAS`), and the new value is there after the scope. Such a task starts directly in the scope, not in a loop. In a loop, collect through an `AtomicI64` or a channel.
+- A parallel task cannot use a `Signal`, a register, a `unique` value or a closure from outside, nor a capability whose value changes itself (`E_NOT_SENDABLE`).
 
 A `static` can be an `Atomic<T>` of any integer type, with `load`, `store`, `swap`, `fetch_add` and `fetch_sub`.
 

@@ -1,0 +1,155 @@
+// `task.scope` with tasks on their own threads. The sanitizer run also uses ThreadSanitizer.
+enum E { Bad(i64) }
+
+struct Row { cells: Vec<i64> }
+struct Job { rows: Vec<Row>, sum: AtomicI64 }
+
+cap Rate { fn of(self, n: i64) -> i64 }
+struct Twice { by: i64 }
+impl Rate for Twice { fn of(self, n: i64) -> i64 { return n * self.by } }
+
+fn sum_to(n: i64) -> i64 {
+    let mut s = 0
+    for i in 0..n { s = s + i }
+    return s
+}
+
+fn check(n: i64) -> Result<i64, E> {
+    if n > 5 { return Err(E.Bad(n)) }
+    return Ok(n)
+}
+
+fn fan(k: i64) -> Result<i64, E> uses [Alloc, Async] {
+    let mut a = 0
+    let mut names: Vec<String> = Vec.new()
+    let base = [k, k + 1]
+    task.scope(|s| {
+        s.spawn_parallel(|| { a = sum_to(1000) + base[0] })
+        s.spawn_parallel(|| {
+            names.push(base[1].to_string())
+            names.push("x")
+        })
+        s.spawn_parallel(|| check(base[0]))
+    })?
+    return Ok(a + i64.from_usize(names.len()))
+}
+
+fn both<T>(a: T, b: T) -> Vec<T> uses [Alloc, Async] {
+    let mut x: Vec<T> = []
+    let mut y: Vec<T> = []
+    task.scope(|s| {
+        s.spawn_parallel(|| { x.push(a) })
+        s.spawn_parallel(|| { y.push(b) })
+    })
+    return [x[0], y[0]]
+}
+
+fn rates() -> i64 uses [Alloc, Async, Rate] {
+    let mut r = 0
+    task.scope(|s| {
+        s.spawn_parallel(|| { r = Rate.of(21) })
+    })
+    return r
+}
+
+fn walk(j: Job) {
+    for k in 0..5000 {
+        let row = j.rows[k % 2]
+        let copy = row
+        let _ = j.sum.fetch_add(copy.cells[0])
+    }
+}
+
+@test
+fn values_and_errors_come_back() {
+    match fan(1) {
+        Ok(v) => assert(v == sum_to(1000) + 3),
+        Err(_) => assert(false),
+    }
+    match fan(9) {
+        Ok(_) => assert(false),
+        Err(E.Bad(n)) => assert(n == 9),
+    }
+}
+
+@test
+fn tasks_of_generic_functions_and_capabilities() {
+    let w = both("x", "y")
+    assert(w[0] == "x" && w[1] == "y")
+    with { Rate: Twice(by: 2) } { assert(rates() == 42) }
+}
+
+@test
+fn scopes_nest_and_tasks_start_in_loops() {
+    let hits = AtomicI64.new(0)
+    let mut t = 0
+    let mut n = 0
+    task.scope(|s| {
+        for i in 0..8 { s.spawn_parallel(|| { let _ = hits.fetch_add(i) }) }
+        s.spawn_parallel(|| {
+            task.scope(|r| { r.spawn_parallel(|| { t = sum_to(4) }) })
+        })
+        s.spawn(|| { n = n + 1 })
+        if n == 1 { s.spawn_parallel(|| { let _ = hits.fetch_add(100) }) }
+    })
+    assert(hits.load() == 128 && t == 6 && n == 1)
+}
+
+@test
+fn a_channel_joins_two_tasks() {
+    let mut out: Vec<i64> = []
+    let c = ChanI64.new()
+    task.scope(|s| {
+        s.spawn_parallel(|| {
+            for i in 0..100 { let _ = c.send(i) }
+            c.close()
+        })
+        s.spawn_parallel(|| {
+            while true {
+                match c.recv() {
+                    Some(v) => out.push(v),
+                    None => break,
+                }
+            }
+        })
+    })
+    assert(out.len() == 100 && out[99] == 99)
+}
+
+// Counts of values deep inside a shared one used to change without atomics.
+@test
+fn threads_share_nested_values() {
+    let j = Job(rows: [Row(cells: [1, 2]), Row(cells: [3])], sum: AtomicI64.new(0))
+    let sc = Task.scope_begin()
+    Task.spawn_parallel(sc, walk, j)
+    Task.spawn_parallel(sc, walk, j)
+    Task.spawn_parallel(sc, walk, j)
+    Task.scope_end(sc)
+    assert(j.sum.load() == 30000)
+    assert(j.rows[0].cells[1] == 2 && j.rows[1].cells[0] == 3)
+}
+
+@test
+fn lists_hold_lists_and_builders() {
+    let mut grid: Vec<Vec<i64>> = [[1], [2, 3]]
+    let first = grid[0]
+    grid.push(first)
+    assert(grid.len() == 3 && grid[2][0] == 1 && grid[1][1] == 3)
+    let mut b = StringBuilder.new()
+    b.push_str("a")
+    let parts: Vec<StringBuilder> = [b]
+    assert(parts[0].len() == 1)
+}
+
+struct Pair { v: (i64, Vec<i64>), w: bool }
+
+@test
+fn a_field_can_be_the_first_tuple() {
+    let p = Pair(v: (1, [2]), w: true)
+    let k = {
+        if p.w { assert(p.w) }
+        3
+    }
+    let (a, b) = p.v
+    assert(k == 3 && a == 1 && b[0] == 2)
+}
