@@ -4,7 +4,8 @@
 // order, `str` an address and a length, an enum its variant number and then the payloads of all
 // variants. A function takes its parameters part by part and returns every part of its result,
 // followed by the final parts of its `inout` parameters. Nothing here needs a heap, so types that
-// do (String, Vec, Map, closures) make a function fall out with a reason.
+// do (String, Vec, Map, closures) make a function fall out with a reason. Only a WASI program has
+// one, for text: there `String` and `StringBuilder` are an address and a length as well.
 
 struct LwVar {
     name: String,
@@ -31,6 +32,8 @@ struct LwCx {
     ret_kinds: Vec<TypeKind>,
     inout_parts: Vec<String>,
     jobs: Vec<LwJob>,
+    // For a WASI program, which has a console and memory of its own.
+    wasi: bool,
 }
 
 fn lw_fail(inout cx: LwCx, why: str) uses [Alloc] {
@@ -75,7 +78,7 @@ fn lw_add_kinds(prog: Program, inout cx: LwCx, t: str, depth: i64, inout out: Ve
         out.push(k)
         return
     }
-    if ast_str_eq(t, "str") || ast_str_eq(t, "$str") || ast_str_eq(t, "static str") {
+    if ast_str_eq(t, "str") || ast_str_eq(t, "$str") || ast_str_eq(t, "static str") || (cx.wasi && (ast_str_eq(t, "String") || ast_str_eq(t, "StringBuilder"))) {
         out.push(TypeKind.TyU64)
         out.push(TypeKind.TyUsize)
         return
@@ -807,7 +810,7 @@ fn lw_two(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> uses [Alloc] {
 }
 
 fn lw_is_text(t: str) -> bool {
-    return ast_str_eq(t, "str") || ast_str_eq(t, "$str") || ast_str_eq(t, "static str")
+    return ast_str_eq(t, "str") || ast_str_eq(t, "$str") || ast_str_eq(t, "static str") || ast_str_eq(t, "String")
 }
 
 // The methods of `str` that need no memory.
@@ -827,7 +830,8 @@ fn lw_str_method(inout prog: Program, inout cx: LwCx, e: ExprNode, inout buf: Ve
     if cx.why.len() > 0 {
         return Vec.new()
     }
-    if ast_str_eq(m, "as_str") {
+    if ast_str_eq(m, "as_str") || (cx.wasi && ast_str_eq(m, "to_string")) {
+        // Nothing changes a text once it is there, so the copy can be the same one.
         return s
     }
     if ast_str_eq(m, "len") {
@@ -875,6 +879,151 @@ fn lw_str_method(inout prog: Program, inout cx: LwCx, e: ExprNode, inout buf: Ve
     return Vec.new()
 }
 
+fn lw_text_const(inout prog: Program, text: str) -> i64 uses [Alloc] {
+    let at = p_make_expr_str(inout prog, text.to_string())
+    prog.exprs[usize.from_i64(at)].cast_ty = lw_kind_ty(TypeKind.TyU64)
+    return at
+}
+
+// Writes a text to standard output (1) or to standard error (2).
+fn lw_print(inout prog: Program, inout cx: LwCx, name: str, fd: i64, text: i64, inout buf: Vec<i64>) uses [Alloc] {
+    let mut args = lw_one(lw_int(inout prog, fd, TypeKind.TyI32))
+    for id in lw_settled(inout prog, inout cx, text, "str", inout buf) {
+        args.push(id)
+    }
+    let call = lw_call(inout prog, name, args)
+    buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, cx.line))
+}
+
+fn lw_exit(inout prog: Program, inout cx: LwCx, code: i64, inout buf: Vec<i64>) uses [Alloc] {
+    let call = lw_call(inout prog, "__proc_exit", lw_one(code))
+    buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, cx.line))
+    lw_trap(inout prog, cx, inout buf)
+}
+
+// The text of a number, which the helpers put behind its length.
+fn lw_number_text(inout prog: Program, inout cx: LwCx, k: TypeKind, of: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let v = lw_scalar(inout prog, inout cx, of)
+    if k == TypeKind.TyBool {
+        let bare = lw_settle(inout prog, inout cx, lw_one(v), lw_one_kind(k), inout buf)
+        let at = lw_call(inout prog, "__bool_text", bare)
+        let len = lw_call(inout prog, "__bool_len", bare)
+        return lw_two(lw_one(at), lw_one(len))
+    }
+    let is_signed = !wasm_is_unsigned(k)
+    let mut args = lw_one(p_make_expr_cast(inout prog, v, lw_kind_ty(if is_signed { TypeKind.TyI64 } else { TypeKind.TyU64 })))
+    if !is_signed {
+        args.push(p_make_expr_bool(inout prog, false))
+    }
+    let call = lw_call(inout prog, if is_signed { "__i64_text" } else { "__u64_text" }, args)
+    let at = lw_settle(inout prog, inout cx, lw_one(call), lw_one_kind(TypeKind.TyU64), inout buf)
+    let len = lw_call(inout prog, "__load64", at)
+    let eight = lw_int(inout prog, 8, TypeKind.TyU64)
+    let from = p_make_expr_binary(inout prog, "+", at[0], eight)
+    return lw_two(lw_one(from), lw_one(p_make_expr_cast(inout prog, len, lw_kind_ty(TypeKind.TyUsize))))
+}
+
+fn lw_one_kind(k: TypeKind) -> Vec<TypeKind> uses [Alloc] {
+    let mut out: Vec<TypeKind> = Vec.new()
+    out.push(k)
+    return out
+}
+
+// `StringBuilder` is the address and the length of a text that `__text_room` can make longer.
+fn lw_builder_method(inout prog: Program, inout cx: LwCx, e: ExprNode, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let m = e.name.as_str()
+    let mut more: Vec<i64> = Vec.new()
+    if e.arg_len == 1 {
+        let is_byte = ast_str_eq(m, "push_byte")
+        more = lw_settled(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start)], if is_byte { "u8" } else { "str" }, inout buf)
+    }
+    let place = lw_place(prog, inout cx, e.left)
+    if cx.why.len() > 0 {
+        return Vec.new()
+    }
+    let now = lw_place_vals(inout prog, inout cx, place)
+    let zero = lw_int(inout prog, 0, TypeKind.TyUsize)
+    if ast_str_eq(m, "len") {
+        return lw_one(now[1])
+    }
+    if ast_str_eq(m, "is_empty") {
+        return lw_one(p_make_expr_binary(inout prog, "==", now[1], zero))
+    }
+    if ast_str_eq(m, "clear") {
+        lw_set(inout prog, cx, place.parts[1], zero, inout buf)
+        return Vec.new()
+    }
+    if ast_str_eq(m, "finish") {
+        let out = lw_settle(inout prog, inout cx, now, lw_kinds(prog, inout cx, "StringBuilder"), inout buf)
+        lw_set(inout prog, cx, place.parts[1], zero, inout buf)
+        return out
+    }
+    let is_byte = ast_str_eq(m, "push_byte")
+    let call = lw_call(inout prog, if is_byte { "__text_byte" } else { "__text_add" }, lw_two(now, more))
+    lw_set(inout prog, cx, place.parts[0], call, inout buf)
+    let by = if is_byte { lw_int(inout prog, 1, TypeKind.TyUsize) } else { more[1] }
+    let longer = p_make_expr_binary(inout prog, "+", now[1], by)
+    lw_set(inout prog, cx, place.parts[1], longer, inout buf)
+    return Vec.new()
+}
+
+// What only a WASI program can do. `done` tells whether this was such a call.
+fn lw_wasi_method(inout prog: Program, inout cx: LwCx, e: ExprNode, head: str, is_type: bool, args: Vec<i64>, inout buf: Vec<i64>, inout done: bool) -> Vec<i64> uses [Alloc] {
+    let m = e.name.as_str()
+    done = true
+    if is_type && ast_str_eq(head, "StringBuilder") && ast_str_eq(m, "new") {
+        let at = lw_int(inout prog, 0, TypeKind.TyU64)
+        return lw_two(lw_one(at), lw_one(lw_int(inout prog, 0, TypeKind.TyUsize)))
+    }
+    if is_type && ast_str_eq(head, "Io") && (ast_str_eq(m, "print") || ast_str_eq(m, "eprint")) {
+        lw_print(inout prog, inout cx, "__wasi_write", if ast_str_eq(m, "print") { 1 } else { 2 }, args[0], inout buf)
+        return Vec.new()
+    }
+    if is_type && ast_str_eq(head, "Io") && ast_str_eq(m, "exit") {
+        let code = lw_scalar(inout prog, inout cx, args[0])
+        lw_exit(inout prog, inout cx, code, inout buf)
+        return Vec.new()
+    }
+    if is_type && lw_is_text(head) && ast_str_eq(m, "concat") {
+        let mut texts = args
+        let list = prog.exprs[usize.from_i64(args[0])]
+        if args.len() == 1 && list.kind == ExprKind.ExprArray {
+            texts = Vec.new()
+            let mut i: i64 = 0
+            while i < list.arg_len {
+                texts.push(prog.expr_ids[usize.from_i64(list.arg_start + i)])
+                i = i + 1
+            }
+        } else if args.len() == 1 {
+            lw_fail(inout cx, "calls `String.concat` on a list that is not written there")
+            return Vec.new()
+        }
+        let mut sum: Vec<i64> = Vec.new()
+        sum.push(lw_int(inout prog, 0, TypeKind.TyU64))
+        sum.push(lw_int(inout prog, 0, TypeKind.TyUsize))
+        for a in texts {
+            let part = lw_settled(inout prog, inout cx, a, "str", inout buf)
+            if cx.why.len() > 0 {
+                return Vec.new()
+            }
+            let mut next: Vec<i64> = Vec.new()
+            next.push(lw_call(inout prog, "__text_add", lw_two(sum, part)))
+            next.push(p_make_expr_binary(inout prog, "+", sum[1], part[1]))
+            sum = lw_settle(inout prog, inout cx, next, lw_kinds(prog, inout cx, "str"), inout buf)
+        }
+        return sum
+    }
+    if !is_type && ast_str_eq(head, "StringBuilder") {
+        return lw_builder_method(inout prog, inout cx, e, inout buf)
+    }
+    let k = lw_scalar_kind(head)
+    if !is_type && ast_str_eq(m, "to_string") && (k == TypeKind.TyBool || cg_is_int_kind(k)) {
+        return lw_number_text(inout prog, inout cx, k, args[0], inout buf)
+    }
+    done = false
+    return Vec.new()
+}
+
 fn lw_method(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let mut args: Vec<i64> = Vec.new()
@@ -918,6 +1067,13 @@ fn lw_method(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i
     if fidx >= 0 {
         return lw_call_fn(inout prog, inout cx, expr_id, usize.from_i64(fidx), args, inout buf)
     }
+    if cx.wasi {
+        let mut done = false
+        let out = lw_wasi_method(inout prog, inout cx, e, head, is_type, args, inout buf, inout done)
+        if done {
+            return out
+        }
+    }
     if !is_type && lw_is_text(head) {
         return lw_str_method(inout prog, inout cx, e, inout buf)
     }
@@ -943,8 +1099,18 @@ fn lw_call_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Ve
         return lw_enum_value(inout prog, inout cx, t.as_str(), name, tag, payloads)
     }
     if ast_str_eq(name, "panic") {
-        // Only a backend with a console could show the message.
+        if cx.wasi && args.len() == 1 {
+            lw_print(inout prog, inout cx, "__wasi_line", 2, args[0], inout buf)
+            let code = lw_int(inout prog, 101, TypeKind.TyI32)
+            lw_exit(inout prog, inout cx, code, inout buf)
+            return Vec.new()
+        }
+        // Without a console nobody could see the message.
         lw_trap(inout prog, cx, inout buf)
+        return Vec.new()
+    }
+    if cx.wasi && ast_str_eq(name, "println") && args.len() == 1 {
+        lw_print(inout prog, inout cx, "__wasi_line", 1, args[0], inout buf)
         return Vec.new()
     }
     if ast_str_eq(name, "assert") && args.len() == 1 {
@@ -1467,9 +1633,17 @@ fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] 
     return low
 }
 
-// What `str` needs, on scalars already. `__load8` is the backends' own.
+// What `str` needs, on scalars already. `__load8` and `__diff16` are the backends' own.
 fn lw_helpers() -> str {
-    return "fn __str_same(a: u64, b: u64, n: usize) -> bool {\nlet mut i: u64 = 0\nwhile i < u64.from_usize(n) {\nif __load8(a + i) != __load8(b + i) { return false }\ni = i + 1\n}\nreturn true\n}\nfn __str_eq(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an == bn && __str_same(a, b, an)\n}\nfn __str_at(a: u64, n: usize, i: usize) -> u8 {\nassert(i < n)\nreturn __load8(a + u64.from_usize(i))\n}\nfn __str_starts_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a, b, bn)\n}\nfn __str_ends_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a + u64.from_usize(an - bn), b, bn)\n}\nfn __str_contains(a: u64, an: usize, b: u64, bn: usize) -> bool {\nif an < bn { return false }\nfor i in 0..=an - bn {\nif __str_same(a + u64.from_usize(i), b, bn) { return true }\n}\nreturn false\n}\nfn __str_whole(a: u64, n: usize, i: usize) -> bool {\nreturn i >= n || (__load8(a + u64.from_usize(i)) & 192) != 128\n}\nfn __str_cut(a: u64, n: usize, from: usize, to: usize) {\nassert(from <= to && to <= n && __str_whole(a, n, from) && __str_whole(a, n, to))\n}\nfn __str_space(b: u8) -> bool {\nreturn b == 32 || (b >= 9 && b <= 13)\n}\nfn __str_trim_start(a: u64, n: usize) -> usize {\nlet mut i: usize = 0\nwhile i < n && __str_space(__load8(a + u64.from_usize(i))) { i = i + 1 }\nreturn i\n}\nfn __str_trim_end(a: u64, n: usize) -> usize {\nlet from = __str_trim_start(a, n)\nlet mut i: usize = n\nwhile i > from && __str_space(__load8(a + u64.from_usize(i - 1))) { i = i - 1 }\nreturn i\n}\n"
+    return "fn __str_same(a: u64, b: u64, n: usize) -> bool {\nlet all: u64 = u64.from_usize(n)\nlet mut i: u64 = 0\nif all >= 16 {\nwhile i + 16 <= all {\nif __diff16(a + i, b + i) { return false }\ni = i + 16\n}\nreturn !__diff16(a + (all - 16), b + (all - 16))\n}\nwhile i < all {\nif __load8(a + i) != __load8(b + i) { return false }\ni = i + 1\n}\nreturn true\n}\nfn __str_eq(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an == bn && __str_same(a, b, an)\n}\nfn __str_at(a: u64, n: usize, i: usize) -> u8 {\nassert(i < n)\nreturn __load8(a + u64.from_usize(i))\n}\nfn __str_starts_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a, b, bn)\n}\nfn __str_ends_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a + u64.from_usize(an - bn), b, bn)\n}\nfn __str_contains(a: u64, an: usize, b: u64, bn: usize) -> bool {\nif an < bn { return false }\nfor i in 0..=an - bn {\nif __str_same(a + u64.from_usize(i), b, bn) { return true }\n}\nreturn false\n}\nfn __str_whole(a: u64, n: usize, i: usize) -> bool {\nreturn i >= n || (__load8(a + u64.from_usize(i)) & 192) != 128\n}\nfn __str_cut(a: u64, n: usize, from: usize, to: usize) {\nassert(from <= to && to <= n && __str_whole(a, n, from) && __str_whole(a, n, to))\n}\nfn __str_space(b: u8) -> bool {\nreturn b == 32 || (b >= 9 && b <= 13)\n}\nfn __str_trim_start(a: u64, n: usize) -> usize {\nlet mut i: usize = 0\nwhile i < n && __str_space(__load8(a + u64.from_usize(i))) { i = i + 1 }\nreturn i\n}\nfn __str_trim_end(a: u64, n: usize) -> usize {\nlet from = __str_trim_start(a, n)\nlet mut i: usize = n\nwhile i > from && __str_space(__load8(a + u64.from_usize(i - 1))) { i = i - 1 }\nreturn i\n}\n"
+}
+
+// Text and the console of a WASI program. Address 8 holds where free memory starts, 16 to 27 are
+// for `fd_write`. A text that can grow has its length and its room before its first byte, so that
+// of two copies only the first to grow does so in place.
+// shortcut: memory is never given back; needs reference counts once programs run for long.
+fn lw_wasi_helpers() -> str {
+    return "fn __alloc(n: usize) -> u64 {\nlet mut at: u64 = __load64(8)\nif at == 0 { at = __heap_base() }\nlet end: u64 = at + (u64.from_usize(n) + 7) / 8 * 8\nlet have: u64 = __pages() * 65536\nif end > have {\nlet need: u64 = (end - have + 65535) / 65536\nassert(need < 65536)\nassert(__grow(need + 16) || __grow(need))\n}\n__store64(8, end)\nreturn at\n}\nfn __text_room(a: u64, n: usize, more: usize) -> u64 {\nlet all: usize = n + more\nif a != 0 && __load64(a - 16) == u64.from_usize(n) && __load64(a - 8) >= u64.from_usize(all) {\n__store64(a - 16, u64.from_usize(all))\nreturn a\n}\nlet to: u64 = __alloc(all * 2 + 40) + 16\n__store64(to - 16, u64.from_usize(all))\n__store64(to - 8, u64.from_usize(all * 2 + 24))\n__copy(to, a, u64.from_usize(n))\nreturn to\n}\nfn __text_add(a: u64, n: usize, b: u64, bn: usize) -> u64 {\nif bn == 0 { return a }\nlet to: u64 = __text_room(a, n, bn)\n__copy(to + u64.from_usize(n), b, u64.from_usize(bn))\nreturn to\n}\nfn __text_byte(a: u64, n: usize, b: u8) -> u64 {\nlet to: u64 = __text_room(a, n, 1)\n__store8(to + u64.from_usize(n), b)\nreturn to\n}\nfn __u64_text(v: u64, minus: bool) -> u64 {\nlet end: u64 = __alloc(40) + 32\nlet mut rest: u64 = v / 10\nlet mut at: u64 = end - 1\n__store8(at, u8.from_u64(48 + v % 10))\nwhile rest != 0 {\nat = at - 1\n__store8(at, u8.from_u64(48 + rest % 10))\nrest = rest / 10\n}\nif minus {\nat = at - 1\n__store8(at, 45)\n}\n__store64(at - 8, end - at)\nreturn at - 8\n}\nfn __i64_text(v: i64) -> u64 {\nif v < 0 { return __u64_text(u64.from_i64(-(v + 1)) + 1, true) }\nreturn __u64_text(u64.from_i64(v), false)\n}\nfn __bool_text(b: bool) -> u64 {\nif b { return \"true\" }\nreturn \"false\"\n}\nfn __bool_len(b: bool) -> usize {\nif b { return 4 }\nreturn 5\n}\nfn __wasi_write(fd: i32, a: u64, n: usize) {\nlet mut at: u64 = a\nlet mut left: u64 = u64.from_usize(n)\nwhile left > 0 {\n__store64(16, at | (left << 32))\nif __fd_write(fd, 16, 1, 24) != 0 { return }\nlet done: u64 = __load64(24) & 4294967295\nif done == 0 { return }\nat = at + done\nleft = left - done\n}\n}\nfn __wasi_line(fd: i32, a: u64, n: usize) {\n__wasi_write(fd, a, n)\n__wasi_write(fd, \"\\n\", 1)\n}\n"
 }
 
 fn lw_calls_in_expr(prog: Program, expr_id: i64, inout out: Vec<String>) uses [Alloc] {
@@ -1536,7 +1710,8 @@ fn lw_callees(prog: Program, at: usize) -> Vec<String> uses [Alloc] {
     return out
 }
 
-fn low_program(checked: Program, inout skipped: Vec<String>) -> Program uses [Alloc] {
+// For a WASI program only what `main` reaches is kept, otherwise what any public function does.
+fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Program uses [Alloc] {
     let mut prog = checked
     let none: Vec<String> = Vec.new()
     let mut cx = LwCx(
@@ -1550,6 +1725,7 @@ fn low_program(checked: Program, inout skipped: Vec<String>) -> Program uses [Al
         ret_kinds: Vec.new(),
         inout_parts: none,
         jobs: Vec.new(),
+        wasi: wasi,
     )
     let mut fns: Vec<FnDef> = Vec.new()
     let mut fi: usize = 0
@@ -1575,6 +1751,9 @@ fn low_program(checked: Program, inout skipped: Vec<String>) -> Program uses [Al
     }
     let first = prog.fns.len()
     parse_into_program(lw_helpers(), inout prog)
+    if wasi {
+        parse_into_program(lw_wasi_helpers(), inout prog)
+    }
     let mut hi = first
     while hi < prog.fns.len() {
         fns.push(prog.fns[hi])
@@ -1587,7 +1766,7 @@ fn low_program(checked: Program, inout skipped: Vec<String>) -> Program uses [Al
     let mut i: usize = 0
     while i < fns.len() {
         let _ = by_name.insert(fns[i].name.as_str(), i64.from_usize(i))
-        wanted.push(backend_is_public(fns[i]))
+        wanted.push(if wasi { ast_str_eq(fns[i].name.as_str(), "main") } else { backend_is_public(fns[i]) })
         if wanted[i] {
             work.push(i)
         }

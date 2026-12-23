@@ -531,18 +531,20 @@ cc -std=c11 -Wall -Wextra -Werror -Ibuild examples/c_abi_embed/host.c build/libf
 
 See [examples/c_abi_embed/](../examples/c_abi_embed/) for the complete host example.
 
-### WebAssembly and native objects (`--emit=wasm`, `--emit=arm64-obj`)
+### WebAssembly and native objects (`--emit=wasm`, `wasi`, `arm64-obj`, `x64-obj`, `arm64-elf`, `x64-elf`)
 
-These two write machine code themselves, without a C compiler:
+These write machine code themselves, without a C compiler:
 
 ```bash
-faroc build --emit=wasm -o app.wasm app.faro
-faroc build --emit=arm64-obj -o app.o app.faro    # Mach-O, for Apple silicon
+faroc build --emit=wasm -o app.wasm app.faro      # functions for a host such as a browser
+faroc build --emit=wasi -o app.wasm app.faro      # a program for a WASI host, started from `main`
+faroc build --emit=arm64-obj -o app.o app.faro    # Mach-O for Apple silicon; `x64-obj` for Intel Macs
+faroc build --emit=x64-elf -o app.o app.faro      # ELF for Linux on x86-64; `arm64-elf` for ARM64
 ```
 
 They compile functions on numbers, `bool`, `char`, `str`, structs, enums, tuples, `Option` and `Result`, with generics, methods, `match`, `?`, `inout` and contracts. Checks trap as they do through C. What needs the heap (`String`, `Vec`, `Map`, closures) or `defer` is left out, and `faroc` says which public function was left out and why.
 
-Only `pub` functions are exported. Each number is passed on its own: a struct is its fields in order, a `str` is an address and a length, an enum is the number of its variant followed by the values of all variants, and `Option` and `Result` begin with a `bool`. A function with several results returns them as WebAssembly's multiple values, and in `x0`, `x1`, … and `d0`, `d1`, … on ARM64, where the ninth and later ones go on the stack above the arguments. An `inout` parameter is passed in and returned after the result.
+Only `pub` functions are exported. Each number is passed on its own: a struct is its fields in order, a `str` is an address and a length, an enum is the number of its variant followed by the values of all variants, and `Option` and `Result` begin with a `bool`. A function with several results returns them as WebAssembly's multiple values, and in `x0`, `x1`, … and `d0`, `d1`, … on ARM64, where the ninth and later ones go on the stack above the arguments. On x86-64 they are in `rax`, `rdx`, `rsi`, `rdi`, `r8`, `r9` and `xmm0` to `xmm7`. An `inout` parameter is passed in and returned after the result.
 
 Every module exports its `memory`. Addresses from the exported global `__heap_base` on are free for the host:
 
@@ -554,6 +556,10 @@ const bytes = new TextEncoder().encode("banana");      // pub fn count(text: str
 new Uint8Array(exports.memory.buffer).set(bytes, exports.__heap_base.value);
 exports.count(BigInt(exports.__heap_base.value), BigInt(bytes.length), 97);
 ```
+
+A WASI program also has `println`, `Io.print`, `Io.eprint`, `Io.exit`, `panic` with its message, and text of its own: `String`, `StringBuilder`, `String.concat([...])` and `to_string()` on integers and `bool`. `Vec` and `Map` are not there yet, and memory is not given back before the program ends. When `main` needs something that is missing, `faroc` says what and writes nothing. [examples/wasi_text/](../examples/wasi_text/) runs one with Node.js.
+
+The modules use the bulk memory and SIMD instructions, which every current engine has.
 
 ### Calling C, and raw pointers
 

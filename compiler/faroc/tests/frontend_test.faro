@@ -1599,7 +1599,7 @@ fn test_arm64_macho_obj_emit() {
 
     let mut skipped: Vec<String> = Vec.new()
     assert(check_types(inout prog).len() == 0)
-    let obj = emit_arm64_macho_obj(prog, inout skipped)
+    let obj = emit_native_obj(prog, "arm64-obj", inout skipped)
     assert(skipped.len() == 0)
     assert(obj.len() > 208)
     // MH_MAGIC_64 = 0xFEEDFACF (little-endian)
@@ -1923,7 +1923,7 @@ fn test_phase3a_loop_clauses_in_every_backend() {
     let mut skipped: Vec<String> = Vec.new()
     assert(check_types(inout a).len() == 0 && check_types(inout b).len() == 0)
     assert(emit_wasm_binary(a, inout skipped).len() > emit_wasm_binary(b, inout skipped).len())
-    assert(emit_arm64_macho_obj(a, inout skipped).len() > emit_arm64_macho_obj(b, inout skipped).len())
+    assert(emit_native_obj(a, "arm64-obj", inout skipped).len() > emit_native_obj(b, "arm64-obj", inout skipped).len())
     assert(skipped.len() == 0)
 
     let ranged = "pub fn up<T>(n: i64, x: T) -> i64 {\n    let mut s: i64 = 0\n    for i in 0..n\n        invariant s == i\n    {\n        s = s + 1\n    }\n    let run = |k: i64| { for j in 0..k invariant j <= n { } }\n    run(n)\n    return s\n}\npub fn g() -> i64 { return up(3, true) }\n"
@@ -1937,7 +1937,7 @@ fn test_phase3a_loop_clauses_in_every_backend() {
     parse_into_program("pub fn f(n: u8) -> i64 {\n    let mut s: i64 = 0\n    for i in n..=255 invariant i > 0 && s < 9 { s = s + 1 }\n    return s\n}\n", inout incl)
     assert(incl.error_msg.len() == 0)
     assert(check_types(inout incl).len() == 0)
-    assert(emit_wasm_binary(incl, inout skipped).len() > 0 && emit_arm64_macho_obj(incl, inout skipped).len() > 0)
+    assert(emit_wasm_binary(incl, inout skipped).len() > 0 && emit_native_obj(incl, "arm64-obj", inout skipped).len() > 0)
     assert(skipped.len() == 0)
     assert(emit_c11_program(incl, false).as_str().contains("loop invariant failed"))
     let mut dec = program_new()
@@ -2391,7 +2391,7 @@ fn test_phase2b_field_order_and_backend_notes() {
     assert(!wasm.as_str().contains("calls_len"))
     assert(notes.len() == 3)
     let mut notes2: Vec<String> = Vec.new()
-    let obj = emit_arm64_macho_obj(prog, inout notes2)
+    let obj = emit_native_obj(prog, "arm64-obj", inout notes2)
     assert(obj.as_str().contains("_ok"))
     assert(!obj.as_str().contains("len_of"))
     assert(notes2.len() == 3)
@@ -2697,6 +2697,9 @@ fn test_errors_of_narrow_types_pointers_and_generic_enums() {
         "fn f(p: Ptr<String>) uses [RawMem] { let s = unsafe { p.read() } }\nfn main() {}", "only plain data",
         "extern \"C\" { fn h() }\nfn f() { unsafe { h() } }\nfn main() {}", "E_MISSING_CAP",
         "@panic_handler\nfn f(n: i64) { while true {} }\nfn main() {}", "E_ARG_MISMATCH",
+        "fn main() { let s = String.concat(\"a\", \"b\", \"c\") }", "'String.concat' takes 1 argument, found 3",
+        "fn main() { let s = String.concat(3) }", "takes a list of texts or two texts, found an integer",
+        "fn main() { let s = String.concat(\"a\", 2) }", "expects str, found an integer",
     ]
     let mut i: usize = 0
     while i < cases.len() {
@@ -2718,4 +2721,48 @@ fn test_export_c_uses_the_name_of_the_function() {
     let hdr = emit_c_abi_header(prog, "x".to_string())
     assert(hdr.as_str().contains("\nvoid * skip(void * p, intptr_t n);"))
     assert(!hdr.as_str().contains("offset"))
+}
+
+@test
+fn test_string_builder_clear() {
+    let mut sb = StringBuilder.new()
+    sb.push_str("abc")
+    let kept = sb
+    sb.clear()
+    assert(sb.is_empty() && kept.len() == 3)
+    sb.push_str("xy")
+    assert_eq(sb.finish().as_str(), "xy")
+    assert_eq(kept.finish().as_str(), "abc")
+}
+
+fn helper_native(src: str, kind: str) -> String {
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    assert(check_types(inout prog).len() == 0)
+    let mut notes: Vec<String> = Vec.new()
+    let out = if kind == "wasi" { emit_wasi_binary(prog, inout notes) } else { emit_native_obj(prog, kind, inout notes) }
+    assert(notes.len() == 0 || kind == "wasi")
+    return if out.len() == 0 { notes[0] } else { out }
+}
+
+@test
+fn test_native_containers() {
+    let src = "pub fn add(a: i64, b: i64) -> i64 { return a + b }\n"
+    // The machine is the second word of Mach-O, and the word at 18 of ELF.
+    let mac_arm = helper_native(src, "arm64-obj")
+    let mac_x64 = helper_native(src, "x64-obj")
+    assert(mac_arm.as_str().byte_at(0) == 0xCF && mac_arm.as_str().byte_at(4) == 0x0C)
+    assert(mac_x64.as_str().byte_at(0) == 0xCF && mac_x64.as_str().byte_at(4) == 0x07)
+    let elf_arm = helper_native(src, "arm64-elf")
+    let elf_x64 = helper_native(src, "x64-elf")
+    assert(elf_arm.as_str().byte_at(0) == 0x7F && elf_arm.as_str().byte_at(18) == 0xB7)
+    assert(elf_x64.as_str().byte_at(0) == 0x7F && elf_x64.as_str().byte_at(18) == 0x3E)
+}
+
+@test
+fn test_wasi_needs_a_main_that_compiles() {
+    let ok = helper_native("pub fn main() uses [Io] { println(\"hi\") }\n", "wasi")
+    assert(ok.as_str().contains("wasi_snapshot_preview1") && ok.as_str().contains("_start"))
+    let bad = helper_native("pub fn main() uses [Alloc] { let v: Vec<i64> = Vec.new() }\n", "wasi")
+    assert(bad.as_str().contains("`main` calls `Vec.new`"))
 }

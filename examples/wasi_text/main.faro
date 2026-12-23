@@ -1,0 +1,70 @@
+// Text, numbers and errors printed by a WASI program; `make test-wasi` compares it with the C build.
+enum Shape { Circle(i64), Rect(i64, i64), Named(String) }
+
+struct Item { name: String, count: i32 }
+
+fn describe(s: Shape) -> String uses [Alloc] {
+    match s {
+        Shape.Circle(r) => return String.concat(["circle ", r.to_string().as_str(), "!"]),
+        Shape.Rect(w, h) => return String.concat(["rect ", w.to_string().as_str(), "x", h.to_string().as_str()]),
+        Shape.Named(n) => return n,
+    }
+}
+
+fn line(n: i64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for i in 0..n {
+        if i > 0 { sb.push_str(", ") }
+        sb.push_str((i * i).to_string().as_str())
+    }
+    let copy = sb.finish()
+    return copy
+}
+
+fn half(n: i64) -> Result<i64, String> uses [Alloc] {
+    if n % 2 != 0 { return Err(String.concat(n.to_string().as_str(), " is odd")) }
+    return Ok(n / 2)
+}
+
+fn quarter(n: i64) -> Result<i64, String> uses [Alloc] {
+    let h = half(n)?
+    return half(h)
+}
+
+pub fn main() uses [Alloc, Io] {
+    println("héllo, wasi")
+    Io.print("no newline;")
+    Io.eprint("to stderr\n")
+    println(describe(Shape.Circle(7)).as_str())
+    println(describe(Shape.Rect(-3, 9223372036854775807)).as_str())
+    println(describe(Shape.Named("named".to_string())).as_str())
+    println(line(12).as_str())
+    let low: i64 = -9223372036854775807 - 1
+    println(low.to_string().as_str())
+    let big: u64 = 18446744073709551615
+    println(big.to_string().as_str())
+    let small: i8 = -128
+    println(small.to_string().as_str())
+    println(true.to_string().as_str())
+    println((1 > 2).to_string().as_str())
+    match quarter(12) { Ok(v) => println(v.to_string().as_str()), Err(e) => println(e.as_str()) }
+    match quarter(6) { Ok(v) => println(v.to_string().as_str()), Err(e) => println(e.as_str()) }
+    let it = Item(name: "pear".to_string(), count: 3)
+    println(String.concat([it.name.as_str(), "=", it.count.to_string().as_str()]).as_str())
+    if it.name == "pear" { println("same") }
+    let mut big_sb = StringBuilder.new()
+    for i in 0..200000 { big_sb.push_byte(u8.from_i64(97 + i % 26)) }
+    let long = big_sb.finish()
+    println(long.len().to_string().as_str())
+    println(long.as_str().slice(199990, 200000))
+    let c: char = 'é'
+    println(c.to_string().as_str())
+    let mut a = StringBuilder.new()
+    a.push_str("abc")
+    a.clear()
+    a.push_str("xy")
+    println(a.len().to_string().as_str())
+    println(a.finish().as_str())
+    if long.len() > 3 { Io.exit(7) }
+    println("not reached")
+}

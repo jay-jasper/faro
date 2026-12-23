@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Differential test: the C11, ARM64 and Wasm backends must agree on every result and every trap.
+"""Differential test: every backend must agree on every result and every trap.
 
-Generates Faro functions, compiles them with each backend and calls them with the same arguments.
-What crosses into C and JavaScript are numbers; structs, enums and text stay between Faro functions. ARM64 needs an arm64 Mac and Wasm needs node; a backend that cannot run is reported.
+Generates Faro functions, compiles them through C, to WebAssembly and to ARM64 and x86-64 objects,
+and calls them with the same arguments. What crosses into C and JavaScript are numbers; structs,
+enums and text stay between Faro functions. Wasm needs node, and x86-64 on an arm64 Mac needs
+Rosetta; the last line names what ran.
 """
 import argparse
 import json
@@ -299,6 +301,23 @@ pub fn t_shift(a: i64, n: u8) -> i64 { return (a << n) ^ (a >> n) }
 SMALL = ["t_area", "t_quarter", "t_sixth", "t_generic", "t_text", "t_cut", "t_inout", "t_order", "t_leave", "t_literals", "t_line", "t_tuple", "t_contract"]
 FIXED += "".join(f"pub fn to_{t}_{f}(a: {f}) -> {t} {{ return {t}.from_{f}(a) }}\npub fn as_{f}_{t}(a: {t}) -> {f} {{ return {f}.from_{t}(a) }}\n"
                  for t in INTS for f in FLOATS)
+
+# Texts of every length around the 16 bytes that are compared at once, with one odd byte.
+FIXED += f"""
+pub fn t_wide(at: u8) -> i64 {{
+    let same = "{'a' * 80}"
+    let odd = "{'a' * 40}b{'a' * 39}"
+    let from = usize.from_u8(at % 48)
+    let mut h: i64 = 0
+    let most: usize = 32
+    for n in 0..=most {{
+        if same.slice(0, n) == odd.slice(from, from + n) {{ h = h + 1 }}
+        if odd.slice(from, 80).starts_with(same.slice(0, n)) {{ h = h + 100 }}
+        if odd.ends_with(same.slice(0, n + from)) {{ h = h + 10000 }}
+    }}
+    return h
+}}
+"""
 
 # Every checked and wrapping operation on every type, with known answers.
 ARITH = {"add": ("+", int.__add__), "sub": ("-", int.__sub__), "mul": ("*", int.__mul__)}
@@ -619,8 +638,10 @@ static inline double from_bits(uint64_t b) { double d; memcpy(&d, &b, sizeof(d))
 static inline int64_t bits_of(double d) { int64_t b = 0; if (d == d) { memcpy(&b, &d, sizeof(b)); } else { b = 1; } return b; }
 /* Exit instead of crashing: a crash report per trap would take most of the run time. */
 static void on_trap(int sig) { _exit(100 + sig); }
+%(loader)s
 int main(void) {
     enum { N = %(n)d };
+    %(load)s
     Res *res = mmap(NULL, sizeof(Res) * N, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     volatile int *pos = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     while (*pos < N) {
@@ -630,6 +651,7 @@ int main(void) {
             alarm(20);
             signal(SIGTRAP, on_trap);
             signal(SIGILL, on_trap);
+            signal(SIGFPE, on_trap); /* x86-64 divides trap by themselves */
             while (*pos < N) {
                 int i = *pos;
                 switch (i) {
@@ -650,6 +672,49 @@ int main(void) {
     }
     return 0;
 }
+"""
+
+# Stands in for the linker where ELF is foreign: the objects hold no relocations, so .text only has to be put into memory.
+LOADER = """#include <elf_mini.h>
+static char *text;
+static const char *file;
+static void load(const char *path) {
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) { exit(3); }
+    file = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    const Shdr *sh = (const Shdr *)(file + ((const Ehdr *)file)->shoff);
+    if (memcmp(file, "\\177ELF", 4) != 0 || ((const Ehdr *)file)->shnum != 6 || sh[1].type != 1) { exit(4); }
+#ifdef __aarch64__
+    text = mmap(NULL, sh[1].size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    pthread_jit_write_protect_np(0);
+    memcpy(text, file + sh[1].offset, sh[1].size);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(text, sh[1].size);
+#else
+    text = mmap(NULL, sh[1].size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    memcpy(text, file + sh[1].offset, sh[1].size);
+    mprotect(text, sh[1].size, PROT_READ | PROT_EXEC);
+#endif
+}
+static void *find(const char *name) {
+    const Shdr *sh = (const Shdr *)(file + ((const Ehdr *)file)->shoff);
+    const Sym *sym = (const Sym *)(file + sh[2].offset);
+    for (size_t i = sh[2].info; i < sh[2].size / sizeof(Sym); i++) {
+        if (strcmp(file + sh[3].offset + sym[i].name, name) == 0) { return text + sym[i].value; }
+    }
+    fprintf(stderr, "no global symbol %s\\n", name);
+    exit(5);
+}
+"""
+ELF_MINI = """#include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+typedef struct { unsigned char ident[16]; uint16_t type, machine; uint32_t version; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; } Ehdr;
+typedef struct { uint32_t name, type; uint64_t flags, addr, offset, size; uint32_t link, info; uint64_t addralign, entsize; } Shdr;
+typedef struct { uint32_t name; unsigned char info, other; uint16_t shndx; uint64_t value, size; } Sym;
 """
 
 WASM = """const fs = require("fs");
@@ -684,17 +749,23 @@ def run(cmd):
     return p
 
 
-def host(cc, work, tag, prefix, sigs, cases, link):
-    decls = "\n".join(f"extern {CTYPE[r]} {prefix}{n}({', '.join(CTYPE[t] for t in ps)});" for n, ps, r in sigs)
+def host(cc, work, tag, prefix, sigs, cases, link, flags=(), elf=None):
+    """`elf` is loaded by hand instead of linked."""
+    if elf:
+        decls = "\n".join(f"static {CTYPE[r]} (*{n})({', '.join(CTYPE[t] for t in ps)});" for n, ps, r in sigs)
+    else:
+        decls = "\n".join(f"extern {CTYPE[r]} {prefix}{n}({', '.join(CTYPE[t] for t in ps)});" for n, ps, r in sigs)
+    load = f'load("{elf}"); ' + " ".join(f'{n} = ({CTYPE[r]} (*)({", ".join(CTYPE[t] for t in ps)}))find("{n}");' for n, ps, r in sigs) if elf else ""
     body = "\n".join(
         f"                case {i}: res[i].v = {'bits_of' if r in FLOATS else '(int64_t)'}({prefix}{n}({', '.join(c_lit(t, a) for t, a in zip(ps, args))})); break;"
         for i, (n, args, ps, r) in enumerate(cases)
     )
     src = work / f"host_{tag}.c"
-    src.write_text(HOST % {"decls": decls, "n": len(cases), "cases": body})
+    (work / "elf_mini.h").write_text(ELF_MINI)
+    src.write_text(HOST % {"decls": decls, "n": len(cases), "cases": body, "loader": LOADER if elf else "", "load": load})
     exe = work / f"host_{tag}"
     # -O0 for this harness only: one huge switch takes the optimizer most of a minute.
-    run([cc, "-std=gnu11", "-O0", src, *link, "-pthread", "-o", exe])
+    run([cc, "-std=gnu11", "-O0", *flags, "-I", work, src, *link, "-pthread", "-o", exe])
     return run([exe]).stdout.split()
 
 
@@ -722,7 +793,7 @@ def main():
     sigs += [(n, [i64], i64) for n in ("t_quarter", "t_generic", "t_inout", "t_order", "t_leave", "t_tuple", "t_contract")]
     sigs += [("t_area", [i64], "f64"), ("t_literals", [i64], "f64"), ("t_line", [i64], "f64"), ("t_sixth", [i64], "bool"), ("t_text", ["usize"], i64), ("t_cut", ["usize", "usize"], "usize"),
              ("t_float", ["f64", "f32"], "f64"), ("t_fused", ["f64", "f64"], "f64"), ("t_color", ["bool"], "i32"),
-             ("t_many", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8", "i8", "u16", "bool", i64, "f32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f32", "f64", "i16"], "f64"), ("t_shift", [i64, "u8"], i64)]
+             ("t_many", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8", "i8", "u16", "bool", i64, "f32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f32", "f64", "i16"], "f64"), ("t_shift", [i64, "u8"], i64), ("t_wide", ["u8"], i64)]
     sigs += [s for t in INTS for f in FLOATS for s in ((f"to_{t}_{f}", [f], t), (f"as_{f}_{t}", [t], f))]
     sigs += [(f"{kind}_{op}_{t}", [t, t], t) for kind in ("chk", "wrap") for op in ARITH for t in INTS]
     cases = [(n, [small(t, rng) if n in SMALL else edge(t, rng) for t in ps], ps, r) for n, ps, r in sigs for _ in range(a.calls)]
@@ -730,13 +801,29 @@ def main():
     results = {}
     run([a.faroc, "build", "--emit=lib", "--prefix", "c", "-o", work / "libc11.a", src])
     results["c11"] = host(a.cc, work, "c11", "c_", sigs, cases, [work / "libc11.a"])
-    if platform.system() == "Darwin" and platform.machine() == "arm64":
-        p = run([a.faroc, "build", "--emit=arm64-obj", "-o", work / "gen.o", src])
+    def native(kind, *flags, elf=False):
+        obj = work / f"gen.{kind}"
+        p = run([a.faroc, "build", f"--emit={kind}", "-o", obj, src])
         if p.stderr:
-            sys.exit(f"arm64 left functions out:\n{p.stderr}")
-        results["arm64"] = host(a.cc, work, "arm64", "", sigs, cases, [work / "gen.o"])
+            sys.exit(f"{kind} left functions out:\n{p.stderr}")
+        # Apple's own convention for arguments on the stack differs from the one ELF objects follow.
+        mine = [i for i, c in enumerate(cases) if not (elf and kind.startswith("arm64") and c[0] == "t_many")]
+        used = {cases[i][0] for i in mine}
+        out = host("cc" if flags else a.cc, work, kind, "", [s for s in sigs if s[0] in used], [cases[i] for i in mine], [] if elf else [obj], flags, obj if elf else None)
+        got = dict(zip(mine, out))
+        results[kind] = [got.get(i) for i in range(len(cases))]
+
+    machine = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "AMD64": "x64"}.get(platform.machine())
+    if platform.system() == "Darwin":
+        native(f"{machine}-obj")
+        native(f"{machine}-elf", elf=True)
+        if machine == "arm64" and subprocess.run(["arch", "-x86_64", "/usr/bin/true"], capture_output=True).returncode == 0:
+            native("x64-obj", "-arch", "x86_64")
+            native("x64-elf", "-arch", "x86_64", elf=True)
+    elif machine:
+        native(f"{machine}-elf")
     else:
-        print("skipping arm64 (requires an arm64 Mac)")
+        print("skipping native objects (requires arm64 or x86-64)")
     if shutil.which("node"):
         p = run([a.faroc, "build", "--emit=wasm", "-o", work / "gen.wasm", src])
         if p.stderr:

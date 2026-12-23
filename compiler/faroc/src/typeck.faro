@@ -1557,13 +1557,27 @@ fn tc_builtin_call(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str,
     }
     let params = tc_split(sig.slice(0, bar))
     let open = sig.slice(0, bar).ends_with("..")
-    if !open && !tc_check_count(prog, inout cx, expr_id, name, i64.from_usize(params.len()), e.arg_len) {
+    if open && e.arg_len != 2 {
+        // `concat` takes a list of texts, or two texts.
+        if !tc_check_count(prog, inout cx, expr_id, name, 1, e.arg_len) {
+            tc_visit_args(inout prog, inout cx, e)
+        } else {
+            let list = prog.expr_ids[usize.from_i64(e.arg_start)]
+            let have = tc_expr(inout prog, inout cx, list, "Vec<str>")
+            let head = tc_head(have.as_str())
+            let elem = tc_arg0(have.as_str())
+            let is_list = ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[")
+            if !ast_str_eq(have.as_str(), "?") && !(is_list && tc_fits("str", elem.as_str())) {
+                tc_err(prog, inout cx, list, tc_cat("E_ARG_MISMATCH: '", name, "' takes a list of texts or two texts, found ", tc_show(have.as_str()), ""))
+            }
+        }
+    } else if !open && !tc_check_count(prog, inout cx, expr_id, name, i64.from_usize(params.len()), e.arg_len) {
         tc_visit_args(inout prog, inout cx, e)
     } else {
         let what = tc_cat("the argument of '", name, "'", "", "")
         let mut i: i64 = 0
         while i < e.arg_len {
-            let want = if open { "?".to_string() } else { tc_subst(params[usize.from_i64(i)].as_str(), names, tys) }
+            let want = if open { "str".to_string() } else { tc_subst(params[usize.from_i64(i)].as_str(), names, tys) }
             tc_want(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], want.as_str(), "E_ARG_MISMATCH", what.as_str())
             i = i + 1
         }

@@ -26,7 +26,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/lower.faro \
 	compiler/faroc/src/wasm.faro \
-	compiler/faroc/src/arm64.faro \
+	compiler/faroc/src/native.faro \
 	compiler/faroc/src/main.faro
 
 COMPILER_TEST_SRCS := \
@@ -46,12 +46,12 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/lower.faro \
 	compiler/faroc/src/wasm.faro \
-	compiler/faroc/src/arm64.faro \
+	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
 	@mkdir -p build
@@ -263,6 +263,17 @@ test-wasm: build/faroc
 		'}' > build/wasm_smoke.faro
 	./build/faroc build --emit=wasm -o build/smoke.wasm build/wasm_smoke.faro
 	node -e 'const fs=require("fs"), assert=require("assert"); WebAssembly.instantiate(fs.readFileSync("build/smoke.wasm")).then(({instance})=>{const e=instance.exports; assert.strictEqual(e.add(19n,23n),42n); assert.strictEqual(e.fib(10n),55n); assert.strictEqual(e.gcd(48n,18n),6n); assert.strictEqual(e.sum_to(10n),55n); console.log("wasm smoke ok:", e.add(19n,23n), e.fib(10n), e.gcd(48n,18n), e.sum_to(10n));}).catch(err=>{console.error(err); process.exit(1);});'
+
+# The same program through C and through WASI: same output, same exit code.
+test-wasi: build/faroc
+	@mkdir -p build
+	./build/faroc build --check-leaks -o build/wasi_text examples/wasi_text/main.faro
+	./build/faroc build --emit=wasi -o build/wasi_text.wasm examples/wasi_text/main.faro
+	@set -e; c=0; w=0; ./build/wasi_text > build/wasi_text.c.out 2> build/wasi_text.c.err || c=$$?; \
+		node --no-warnings examples/wasi_text/run.mjs build/wasi_text.wasm > build/wasi_text.w.out 2> build/wasi_text.w.err || w=$$?; \
+		test "$$c" = 7; test "$$w" = 7; \
+		cmp build/wasi_text.c.out build/wasi_text.w.out; cmp build/wasi_text.c.err build/wasi_text.w.err; \
+		echo "wasi ok: same output as the C build"
 
 test-arm64: build/faroc
 	@mkdir -p build

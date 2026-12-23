@@ -55,7 +55,7 @@ make clean              # removes build/
 ./build/faroc verify <file_or_dir ...>
 ./build/faroc doc [-o <out.md>] [--title <T>] <file_or_dir ...>
 ./build/faroc emit-c [--check-leaks | --freestanding | --debug | --verify-elide] -o <out.c> <files...>
-./build/faroc build [--emit=bin|lib|wasm] [--check-leaks] [--debug] [--verify-elide] [--rt runtime] [--header <out.h>] [--prefix <name>] -o <out> <files...>
+./build/faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--check-leaks] [--debug] [--verify-elide] [--rt runtime] [--header <out.h>] [--prefix <name>] -o <out> <files...>
 ./build/faroc test [--rt runtime] [--filter <substr>] [--json] [-o <out_bin>] <files_or_dirs...>
 ./build/faroc bench [--rt runtime] [-o <out_bin>] <files_or_dirs...>
 ./build/faroc lsp

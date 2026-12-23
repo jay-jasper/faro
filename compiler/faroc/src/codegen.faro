@@ -4097,6 +4097,8 @@ fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeR
         out.push_str(r0.c_expr.as_str())
         out.push_str(");\n")
         cg_push_indent(inout out, indent)
+        out.push_str("faro_io_eprint(faro_str_static(\"\\n\", 1));\n")
+        cg_push_indent(inout out, indent)
         out.push_str("faro_trap(\"panic\", \"explicit panic\", \"\", 0u);\n")
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
     }
@@ -6496,7 +6498,13 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
         cg_push_indent(inout out, indent)
         out.push_str("faro_vec_clear(")
-        out.push_str(ptr_res.c_expr.as_str())
+        if ptr_res.ty.kind == TypeKind.TyStringBuilder {
+            out.push_str("&(")
+            out.push_str(ptr_res.c_expr.as_str())
+            out.push_str(")->bytes")
+        } else {
+            out.push_str(ptr_res.c_expr.as_str())
+        }
         out.push_str(");\n")
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
     }

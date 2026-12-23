@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Checker errors for aliased `inout` arguments, escaping views, use after move, unconsumed `unique` values and missing returns.
 - Dependencies can be limited with `allow_caps` in `faro.toml`. `faro.lock` records a SHA-256 per package, and `--frozen` refuses to build when it does not match.
 - `faroc verify --bitvec` also proves that arithmetic does not overflow.
-- `make test-sanitizers`, `make test-fuzz` and `make test-diff` (the C11, ARM64 and Wasm backends must agree on random programs).
+- `make test-sanitizers`, `make test-fuzz` and `make test-diff` (the C11, ARM64, x86-64 and Wasm backends must agree on random programs).
 - `T.wrapping_add(a, b)`, `T.wrapping_sub(a, b)` and `T.wrapping_mul(a, b)` for every integer type, on all three backends and in `faroc verify`.
 - The checker reports undefined names and functions (`E_UNDEFINED_IDENT`) wherever they are read, and `unique` values still unconsumed at a `?` (`E_UNIQUE_NOT_CONSUMED`). The C compiler used to find the first; nothing found the second.
 - A type checker. It reports wrong argument, return, field and element types (`E_TYPE_MISMATCH`, `E_ARG_MISMATCH`, `E_RET_MISMATCH`), missing or unknown fields, methods and enum variants, mixed integer widths, numbers that do not fit their type, conditions that are not `bool`, a missing `inout`, and contracts that are not pure (`E_CONTRACT_IMPURE`). 1.0.0 announced part of this, but the self-hosted compiler never had it: most of these reached the C compiler, and some compiled silently.
@@ -47,6 +47,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc build`, `run`, `test` and `bench` reuse C objects from `.faro-cache/obj`, keyed by the SHA-256 of the C source, runtime header, flags and C compiler version. With `--debug` on macOS the debug info stays in those objects; run `dsymutil` on the binary to keep a copy.
 - `std/testing` has property tests: `prop_check_i64`, `prop_check_i64_pair`, `prop_check_vec_i64` and `prop_check_str` try boundary values and random ones, and report a shrunk input on failure. `make test-properties` applies them to std packages.
 - The WebAssembly and ARM64 backends compile floats, `str`, structs, enums, tuples, `Option`, `Result`, `match`, `?`, `inout`, generics, methods and every integer type. They used to handle only functions on numbers up to 64 bits. A note names each public function that they leave out, and why.
+- `faroc build --emit=x64-obj`, `--emit=x64-elf` and `--emit=arm64-elf` write objects for Intel Macs and for Linux. All native objects come from one code generator, which gives registers to the locals that are used most.
+- `faroc build --emit=wasi` compiles a program with text and console output into a module that a WASI host runs.
 - `faroc audit --sbom <pkg_dir>` prints a reproducible CycloneDX 1.5 SBOM with the source hash, capabilities and unsafe blocks of every package.
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
 
@@ -67,6 +69,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A float that does not fit the integer type it is converted to traps. The result used to be undefined.
 - `?` checks the `ensure` clauses of the function that it leaves.
 - `let x: f64 = 1 / 2` is `0.5`; it was `0`. An integer-only operation where a float belongs is an error.
+- `StringBuilder.clear()` and `String.concat` with anything but a list of texts or two texts did not compile as C. The first works, the second is an error of the checker.
+- A `panic` message ends its line.
 - Integer literals over 64 bits are an error and long float literals work; both crashed the compiler.
 - `else { if match x { ... } { a } else { b } }` was taken for a statement without a value.
 - Float results no longer depend on whether the C compiler merges a multiplication and an addition.

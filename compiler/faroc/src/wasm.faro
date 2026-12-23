@@ -15,11 +15,15 @@ struct WasmCtx {
     ens_len: i64,
     // The bytes of the string literals, which start at address WASM_DATA_AT.
     data: BackendData,
+    // The bodies are for native.faro, which has instructions of its own.
+    native: bool,
+    // Imported functions come before those of the program.
+    n_imports: i64,
     unsupported: String,
 }
 
-// Address 0 stays free, so that no text lies there.
-const WASM_DATA_AT: i64 = 16
+// No text lies at address 0, and a WASI program has words of its own below 32.
+const WASM_DATA_AT: i64 = 32
 
 // The bytes of all string literals, each kept once.
 struct BackendData {
@@ -479,6 +483,70 @@ fn wasm_pop_locals_to(inout ctx: WasmCtx, saved_len: usize) uses [Alloc] {
     }
 }
 
+// What the helpers in lower.faro do to memory: the arguments, the instructions in hexadecimal and
+// the result. `a` is an address, `v` the 16 bytes at one, `w` a u64, `b` a byte, `i` an i32, `t` a bool and `-` nothing.
+fn wasm_raw_op(name: str) -> static str {
+    if !name.starts_with("__") {
+        return ""
+    }
+    match name {
+        "__load8" => return "a:2D0000:b",
+        "__diff16" => return "vv:FD51FD53:t",
+        "__load64" => return "a:290300:w",
+        "__store8" => return "ab:3A0000:-",
+        "__store64" => return "aw:370300:-",
+        "__copy" => return "aaa:FC0A0000:-",
+        "__heap_base" => return ":2300AD:w",
+        "__pages" => return ":3F00AD:w",
+        "__grow" => return "a:4000417F47:t",
+        "__fd_write" => return "iaia:1000:i",
+        "__proc_exit" => return "i:1001:-",
+        _ => return "",
+    }
+}
+
+fn wasm_raw_kind(c: u8) -> TypeKind {
+    match c {
+        0x61 => return TypeKind.TyU64,
+        0x76 => return TypeKind.TyU64,
+        0x77 => return TypeKind.TyU64,
+        0x62 => return TypeKind.TyU8,
+        0x69 => return TypeKind.TyI32,
+        0x74 => return TypeKind.TyBool,
+        _ => return TypeKind.TyUnit,
+    }
+}
+
+fn wasm_emit_raw(prog: Program, inout ctx: WasmCtx, e: ExprNode, raw: str, inout out: StringBuilder) -> TypeKind uses [Alloc] {
+    let mut i: usize = 0
+    while raw.byte_at(i) != 0x3A {
+        let id = prog.expr_ids[usize.from_i64(e.arg_start) + i]
+        let _ = wasm_emit_expr(prog, inout ctx, id, wasm_raw_kind(raw.byte_at(i)), inout out)
+        if (raw.byte_at(i) == 0x61 || raw.byte_at(i) == 0x76) && !ctx.native {
+            out.push_byte(0xA7) // i32.wrap_i64
+        }
+        if raw.byte_at(i) == 0x76 && !ctx.native {
+            out.push_byte(0xFD) // v128.load align=1 offset=0
+            out.push_byte(0x00)
+            out.push_byte(0x00)
+            out.push_byte(0x00)
+        }
+        i = i + 1
+    }
+    i = i + 1
+    if ctx.native {
+        // Only these two are used outside of WASI programs.
+        let is_diff = raw.byte_at(0) == 0x76
+        out.push_byte(if is_diff { NATIVE_DIFF16 } else { NATIVE_LOAD8 })
+        return if is_diff { TypeKind.TyBool } else { TypeKind.TyU8 }
+    }
+    while raw.byte_at(i) != 0x3A {
+        out.push_byte(u8.from_i64(nat_digit(raw, i64.from_usize(i)) * 16 + nat_digit(raw, i64.from_usize(i) + 1)))
+        i = i + 2
+    }
+    return wasm_raw_kind(raw.byte_at(i + 1))
+}
+
 fn wasm_infer_expr_kind(prog: Program, ctx: WasmCtx, expr_id: i64, expected_kind: TypeKind) -> TypeKind {
     if expr_id < 0 {
         return TypeKind.TyUnit
@@ -537,7 +605,8 @@ fn wasm_infer_expr_kind(prog: Program, ctx: WasmCtx, expr_id: i64, expected_kind
         if wi >= 0 {
             return prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]].ret_ty.kind
         }
-        return if ast_str_eq(e.name.as_str(), "__load8") { TypeKind.TyU8 } else { expected_kind }
+        let raw = wasm_raw_op(e.name.as_str())
+        return if raw.len() > 0 { wasm_raw_kind(raw.byte_at(raw.len() - 1)) } else { expected_kind }
     }
     if e.kind == ExprKind.ExprIf {
         return wasm_infer_expr_kind(prog, ctx, e.right, expected_kind)
@@ -715,6 +784,12 @@ fn wasm_emit_int_arith(prog: Program, inout ctx: WasmCtx, op: str, k: TypeKind, 
     }
     let checked = off < 3 && !ast_op_wraps(op)
     let uns = wasm_is_unsigned(k)
+    if ctx.native && (checked || (off > 2 && off < 7)) {
+        out.push_byte(NATIVE_ARITH)
+        out.push_byte(u8.from_i64(off))
+        out.push_byte(u8.from_i64(cg_int_bits(k) + if uns { 0 } else { 128 }))
+        return
+    }
     let rc = cg_const_int_as(prog, rhs_id, k)
     let saved = ctx.local_names.len()
 
@@ -928,6 +1003,12 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
         return TypeKind.TyF64
     }
 
+    if e.kind == ExprKind.ExprStr && ctx.native {
+        out.push_byte(NATIVE_TEXT)
+        wasm_push_u32(inout out, u32.from_i64(backend_add_text(inout ctx.data, e.str_val.as_str())))
+        return TypeKind.TyU64
+    }
+
     if e.kind == ExprKind.ExprStr {
         out.push_byte(0x42)
         wasm_push_i64(inout out, WASM_DATA_AT + backend_add_text(inout ctx.data, e.str_val.as_str()))
@@ -1117,13 +1198,9 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
             wasm_trap_if(inout out)
             return TypeKind.TyUnit
         }
-        if ast_str_eq(e.name.as_str(), "__load8") {
-            let _ = wasm_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start)], TypeKind.TyU64, inout out)
-            out.push_byte(0xA7)
-            out.push_byte(0x2D) // i32.load8_u align=0 offset=0
-            out.push_byte(0x00)
-            out.push_byte(0x00)
-            return TypeKind.TyU8
+        let raw = wasm_raw_op(e.name.as_str())
+        if raw.len() > 0 {
+            return wasm_emit_raw(prog, inout ctx, e, raw, inout out)
         }
         let wi = wasm_find_fn_idx(prog, ctx, e.name.as_str())
         if wi >= 0 {
@@ -1139,7 +1216,7 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
                 ai = ai + 1
             }
             out.push_byte(0x10)
-            wasm_push_u32(inout out, u32.from_i64(wi))
+            wasm_push_u32(inout out, u32.from_i64(ctx.n_imports + wi))
             return fdef.ret_ty.kind
         }
         let mut sb = StringBuilder.new()
@@ -1603,14 +1680,17 @@ fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [
         wasm_emit_ensures(prog, inout ctx, inout body_sb)
     }
     body_sb.push_byte(0x0B)
-    let body_bytes = body_sb.finish()
+    return body_sb.finish()
+}
 
+// The body as the code section holds it: its size, its locals and its instructions.
+fn wasm_push_body(inout sb: StringBuilder, body: str, locals: Vec<u8>) uses [Alloc] {
     // Run-length encode declared locals
     let mut run_counts: Vec<u32> = Vec.new()
     let mut run_types: Vec<u8> = Vec.new()
     let mut di: usize = 0
-    while di < ctx.decl_locals.len() {
-        let vt = ctx.decl_locals[di]
+    while di < locals.len() {
+        let vt = locals[di]
         let nruns = run_types.len()
         if nruns > 0 && run_types[nruns - 1] == vt {
             run_counts[nruns - 1] = run_counts[nruns - 1] + 1
@@ -1629,15 +1709,28 @@ fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [
         fn_sb.push_byte(run_types[rki])
         rki = rki + 1
     }
-    fn_sb.push_str(body_bytes.as_str())
-    return fn_sb.finish()
+    fn_sb.push_str(body)
+    wasm_push_u32(inout sb, u32.from_usize(fn_sb.len()))
+    sb.push_str(fn_sb.finish().as_str())
 }
 
-pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String uses [Alloc] {
-    let prog = low_program(checked, inout skipped)
+// The functions of a lowered program that can be compiled, by their place in it, and their bodies.
+struct WasmBodies {
+    fns: Vec<usize>,
+    bodies: Vec<String>,
+    // The types of the locals behind the parameters.
+    locals: Vec<Vec<u8>>,
+    data: BackendData,
+}
+
+fn wasm_compile(prog: Program, native: bool, n_imports: i64, banned: Vec<String>, inout skipped: Vec<String>) -> WasmBodies uses [Alloc] {
     let mut fn_prog_idxs: Vec<usize> = Vec.new()
     let mut fi: usize = 0
     while fi < prog.fns.len() {
+        if ast_index_of(banned, prog.fns[fi].name.as_str()) >= 0 {
+            fi = fi + 1
+            continue
+        }
         if wasm_fn_compatible(prog, prog.fns[fi]) {
             fn_prog_idxs.push(fi)
         } else {
@@ -1662,14 +1755,18 @@ pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String 
         ens_start: 0,
         ens_len: 0,
         data: backend_no_data(),
+        native: native,
+        n_imports: n_imports,
         unsupported: "".to_string(),
     )
 
     // Dropping a function can break its callers, so emit again until every function compiles.
     let mut bodies: Vec<String> = Vec.new()
+    let mut locals: Vec<Vec<u8>> = Vec.new()
     let mut settled = false
     while !settled {
         bodies = Vec.new()
+        locals = Vec.new()
         let mut kept: Vec<usize> = Vec.new()
         let mut ki: usize = 0
         while ki < ctx.fn_prog_idxs.len() {
@@ -1678,6 +1775,7 @@ pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String 
             if ctx.unsupported.len() == 0 {
                 kept.push(idx)
                 bodies.push(body)
+                locals.push(ctx.decl_locals)
             } else {
                 backend_note_skipped(prog.fns[idx], ctx.unsupported.as_str(), inout skipped)
             }
@@ -1686,14 +1784,56 @@ pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String 
         settled = kept.len() == ctx.fn_prog_idxs.len()
         ctx.fn_prog_idxs = kept
     }
+    return WasmBodies(fns: ctx.fn_prog_idxs, bodies: bodies, locals: locals, data: ctx.data)
+}
+
+pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String uses [Alloc] {
+    return wasm_module(checked, false, inout skipped)
+}
+
+// A program that a WASI host runs from `main`. Empty, with the reasons, when `main` needs
+// something that cannot be compiled.
+pub fn emit_wasi_binary(checked: Program, inout skipped: Vec<String>) -> String uses [Alloc] {
+    return wasm_module(checked, true, inout skipped)
+}
+
+fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> String uses [Alloc] {
+    let prog = low_program(checked, wasi, inout skipped)
+    let n_imports: usize = if wasi { 2 } else { 0 }
+    let ctx = wasm_compile(prog, false, i64.from_usize(n_imports), Vec.new(), inout skipped)
+    let mut import_sb = StringBuilder.new()
+    if wasi {
+        let mut entry: i64 = -1
+        for at in ctx.fns {
+            if ast_str_eq(prog.fns[at].name.as_str(), "main") {
+                entry = i64.from_usize(at)
+            }
+        }
+        if entry < 0 || prog.fns[usize.from_i64(entry)].param_len > 0 || prog.fns[usize.from_i64(entry)].ret_ty.kind != TypeKind.TyUnit {
+            skipped.push(if entry < 0 { "`main` is needed".to_string() } else { "`main` takes or returns a value".to_string() })
+            backend_settle_notes(inout skipped)
+            return "".to_string()
+        }
+        // Everything that `main` reaches is there, so nothing else matters.
+        skipped = Vec.new()
+        import_sb.push_byte(0x02)
+        let mut i: usize = 0
+        while i < 2 {
+            wasm_push_name(inout import_sb, "wasi_snapshot_preview1")
+            wasm_push_name(inout import_sb, if i == 0 { "fd_write" } else { "proc_exit" })
+            import_sb.push_byte(0x00)
+            wasm_push_u32(inout import_sb, u32.from_usize(ctx.fns.len() + i))
+            i = i + 1
+        }
+    }
 
     // Section 1: Type section
     let mut type_sb = StringBuilder.new()
-    if ctx.fn_prog_idxs.len() > 0 {
-        wasm_push_u32(inout type_sb, u32.from_usize(ctx.fn_prog_idxs.len()))
+    if ctx.fns.len() > 0 {
+        wasm_push_u32(inout type_sb, u32.from_usize(ctx.fns.len() + n_imports))
         let mut wi: usize = 0
-        while wi < ctx.fn_prog_idxs.len() {
-            let fdef = prog.fns[ctx.fn_prog_idxs[wi]]
+        while wi < ctx.fns.len() {
+            let fdef = prog.fns[ctx.fns[wi]]
             type_sb.push_byte(0x60)
             wasm_push_u32(inout type_sb, u32.from_i64(fdef.param_len))
             let mut pi: i64 = 0
@@ -1711,12 +1851,19 @@ pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String 
         }
     }
 
+    if wasi {
+        // fd_write(fd, texts, how many, where to say how much) -> error, and proc_exit(code)
+        for b in [0x60, 0x04, 0x7F, 0x7F, 0x7F, 0x7F, 0x01, 0x7F, 0x60, 0x01, 0x7F, 0x00] {
+            type_sb.push_byte(u8.from_i64(b))
+        }
+    }
+
     // Section 3: Function section
     let mut func_sb = StringBuilder.new()
-    if ctx.fn_prog_idxs.len() > 0 {
-        wasm_push_u32(inout func_sb, u32.from_usize(ctx.fn_prog_idxs.len()))
+    if ctx.fns.len() > 0 {
+        wasm_push_u32(inout func_sb, u32.from_usize(ctx.fns.len()))
         let mut wi: usize = 0
-        while wi < ctx.fn_prog_idxs.len() {
+        while wi < ctx.fns.len() {
             wasm_push_u32(inout func_sb, u32.from_usize(wi))
             wi = wi + 1
         }
@@ -1748,12 +1895,12 @@ pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String 
     names_sb.push_byte(0x03)
     names_sb.push_byte(0x00)
     let mut xi: usize = 0
-    while xi < ctx.fn_prog_idxs.len() {
-        let fdef = prog.fns[ctx.fn_prog_idxs[xi]]
-        if backend_is_public(fdef) {
-            wasm_push_name(inout names_sb, if fdef.export_name.len() > 0 { fdef.export_name.as_str() } else { fdef.name.as_str() })
+    while xi < ctx.fns.len() {
+        let fdef = prog.fns[ctx.fns[xi]]
+        if if wasi { ast_str_eq(fdef.name.as_str(), "main") } else { backend_is_public(fdef) } {
+            wasm_push_name(inout names_sb, if wasi { "_start" } else if fdef.export_name.len() > 0 { fdef.export_name.as_str() } else { fdef.name.as_str() })
             names_sb.push_byte(0x00)
-            wasm_push_u32(inout names_sb, u32.from_usize(xi))
+            wasm_push_u32(inout names_sb, u32.from_usize(n_imports + xi))
             n_exports = n_exports + 1
         }
         xi = xi + 1
@@ -1776,14 +1923,11 @@ pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String 
 
     // Section 10: Code section
     let mut code_sb = StringBuilder.new()
-    if ctx.fn_prog_idxs.len() > 0 {
-        wasm_push_u32(inout code_sb, u32.from_usize(ctx.fn_prog_idxs.len()))
+    if ctx.fns.len() > 0 {
+        wasm_push_u32(inout code_sb, u32.from_usize(ctx.fns.len()))
         let mut wi: usize = 0
-        while wi < ctx.fn_prog_idxs.len() {
-            let fn_bytes = bodies[wi]
-
-            wasm_push_u32(inout code_sb, u32.from_usize(fn_bytes.len()))
-            code_sb.push_str(fn_bytes.as_str())
+        while wi < ctx.fns.len() {
+            wasm_push_body(inout code_sb, ctx.bodies[wi].as_str(), ctx.locals[wi])
             wi = wi + 1
         }
     }
@@ -1805,6 +1949,9 @@ pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String 
     mod_sb.push_byte(0x00)
 
     wasm_push_section(inout mod_sb, 1, type_sec.as_str())
+    if wasi {
+        wasm_push_section(inout mod_sb, 2, import_sb.finish().as_str())
+    }
     wasm_push_section(inout mod_sb, 3, func_sec.as_str())
     wasm_push_section(inout mod_sb, 5, memory_sb.finish().as_str())
     wasm_push_section(inout mod_sb, 6, global_sb.finish().as_str())

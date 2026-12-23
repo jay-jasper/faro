@@ -851,7 +851,8 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
     let mut frozen_mode = false
     let mut emit_lib = false
     let mut emit_wasm = false
-    let mut emit_arm64_obj = false
+    let mut emit_wasi = false
+    let mut native = "".to_string()
     let mut out_bin = "".to_string()
     let mut has_out = false
     let mut header_path = "".to_string()
@@ -878,19 +879,20 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
         } else if ast_str_eq(a.as_str(), "--emit=lib") {
             emit_lib = true
             emit_wasm = false
-            emit_arm64_obj = false
-        } else if ast_str_eq(a.as_str(), "--emit=wasm") {
+            native = "".to_string()
+        } else if ast_str_eq(a.as_str(), "--emit=wasm") || ast_str_eq(a.as_str(), "--emit=wasi") {
+            emit_wasi = ast_str_eq(a.as_str(), "--emit=wasi")
             emit_wasm = true
             emit_lib = false
-            emit_arm64_obj = false
-        } else if ast_str_eq(a.as_str(), "--emit=arm64-obj") {
-            emit_arm64_obj = true
+            native = "".to_string()
+        } else if ast_str_eq(a.as_str(), "--emit=arm64-obj") || ast_str_eq(a.as_str(), "--emit=arm64-elf") || ast_str_eq(a.as_str(), "--emit=x64-obj") || ast_str_eq(a.as_str(), "--emit=x64-elf") {
+            native = a.as_str().slice("--emit=".len(), a.len()).to_string()
             emit_lib = false
             emit_wasm = false
         } else if ast_str_eq(a.as_str(), "--emit=bin") {
             emit_lib = false
             emit_wasm = false
-            emit_arm64_obj = false
+            native = "".to_string()
         } else if a.as_str().starts_with("--emit=") {
             let mut sb = StringBuilder.new()
             sb.push_str("unknown emit mode for build: ")
@@ -942,7 +944,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
     }
 
     if !has_out || raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm|arm64-obj] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
+        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
@@ -966,14 +968,18 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
 
     if emit_wasm {
         let mut skipped: Vec<String> = Vec.new()
-        let wasm_bytes = emit_wasm_binary(prog, inout skipped)
+        let wasm_bytes = if emit_wasi { emit_wasi_binary(prog, inout skipped) } else { emit_wasm_binary(prog, inout skipped) }
         cli_note_skipped(skipped)
+        if wasm_bytes.len() == 0 {
+            cli_eprint_err("this program cannot be compiled for WASI")
+            Io.exit(1)
+        }
         cli_write_file(out_bin.as_str(), wasm_bytes.as_str())
         return
     }
-    if emit_arm64_obj {
+    if native.len() > 0 {
         let mut skipped: Vec<String> = Vec.new()
-        let obj_bytes = emit_arm64_macho_obj(prog, inout skipped)
+        let obj_bytes = emit_native_obj(prog, native.as_str(), inout skipped)
         cli_note_skipped(skipped)
         cli_write_file(out_bin.as_str(), obj_bytes.as_str())
         return
