@@ -462,6 +462,7 @@ FaroSlice faro_slice_part(FaroSlice s, size_t start, size_t end, size_t elem_siz
     FaroSlice out;
     out.len = end - start;
     out.ptr = (out.len == 0u) ? NULL : (const void *)((const char *)s.ptr + start * elem_size);
+    out.owner = s.owner;
     return out;
 }
 
@@ -469,6 +470,7 @@ FaroSlice faro_str_as_bytes(FaroStr s) {
     FaroSlice out;
     out.ptr = (s.len == 0u) ? NULL : (const void *)s.data;
     out.len = s.len;
+    out.owner = s.is_heap ? (void *)(uintptr_t)s.data : NULL;
     return out;
 }
 
@@ -1282,6 +1284,7 @@ void faro_vec_clear(FaroVec *v) {
 
 FaroSlice faro_vec_as_slice(FaroVec v) {
     FaroSlice s;
+    s.owner = NULL;
     if (v.inner == NULL || v.inner->len == 0u) {
         s.ptr = NULL;
         s.len = 0u;

@@ -2811,15 +2811,6 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         tc_visit_args(inout prog, inout cx, e)
         return promised
     }
-    if ast_str_eq(head, "[") && ast_str_eq(m, "slice") {
-        let mut root = e.left
-        while root >= 0 && (prog.exprs[usize.from_i64(root)].kind == ExprKind.ExprField || prog.exprs[usize.from_i64(root)].kind == ExprKind.ExprIndex) {
-            root = prog.exprs[usize.from_i64(root)].left
-        }
-        if root >= 0 && prog.exprs[usize.from_i64(root)].kind != ExprKind.ExprIdent {
-            tc_err(prog, inout cx, expr_id, "E_VIEW_TEMP: a slice points into its array, and this array is gone after the expression; give it a name with 'let' first".to_string())
-        }
-    }
     let builtin = if ast_str_eq(head, "String") { "str" } else if ast_str_eq(head, "[") { "Slice" } else { head }
     if ast_str_eq(head, "Vec") && ast_str_eq(m, "slice") {
         // `xs[a..b]` of a Vec is that part of the whole of it.

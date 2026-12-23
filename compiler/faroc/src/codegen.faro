@@ -450,7 +450,7 @@ fn cg_is_copy_type(prog: Program, ty: TypeRef) -> bool {
         TypeKind.TyF64 => return true,
         TypeKind.TyF32 => return true,
         TypeKind.TyBool => return true,
-        TypeKind.TySlice => return true,
+        TypeKind.TySlice => return ast_is_static_slice(ty),
         TypeKind.TyFn => return false,
         TypeKind.TyTaskScope => return true,
         TypeKind.TyArray => {
@@ -595,9 +595,14 @@ fn cg_dup_expr_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) -
     if freestanding && (ty.kind == TypeKind.TyStr || ty.kind == TypeKind.TyString) {
         return expr.to_string()
     }
+    if freestanding && ty.kind == TypeKind.TySlice {
+        return expr.to_string()
+    }
     let mut sb = StringBuilder.new()
     if ty.kind == TypeKind.TyStr || ty.kind == TypeKind.TyString {
         sb.push_str("faro_str_dup(")
+    } else if ty.kind == TypeKind.TySlice {
+        sb.push_str("faro_slice_dup(")
     } else if ty.kind == TypeKind.TyStringBuilder {
         sb.push_str("faro_sb_dup(")
     } else if ty.kind == TypeKind.TyVec {
@@ -666,9 +671,14 @@ fn cg_drop_stmt_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) 
     if freestanding && (ty.kind == TypeKind.TyStr || ty.kind == TypeKind.TyString) {
         return "".to_string()
     }
+    if freestanding && ty.kind == TypeKind.TySlice {
+        return "".to_string()
+    }
     let mut sb = StringBuilder.new()
     if ty.kind == TypeKind.TyStr || ty.kind == TypeKind.TyString {
         sb.push_str("faro_str_drop(")
+    } else if ty.kind == TypeKind.TySlice {
+        sb.push_str("faro_slice_drop(")
     } else if ty.kind == TypeKind.TyStringBuilder {
         sb.push_str("faro_sb_drop(")
     } else if ty.kind == TypeKind.TyVec {
@@ -3596,7 +3606,7 @@ fn cg_is_borrow_place(prog: Program, cg: Cg, expr_id: i64) -> bool {
             return false
         }
         let k = cg_infer_expr_ty(prog, cg, e.left).kind
-        return k == TypeKind.TyArray || (k == TypeKind.TyVec && !cg.freestanding)
+        return k == TypeKind.TyArray || k == TypeKind.TySlice || (k == TypeKind.TyVec && !cg.freestanding)
     }
     return false
 }
@@ -3620,6 +3630,9 @@ fn cg_borrow_place_expr(prog: Program, inout cg: Cg, expr_id: i64, inout out: St
     let elem_ty = cg_elem_ty_of(prog, base.ty)
     if base.ty.kind == TypeKind.TyArray {
         return ExprRes(c_expr: cg_gen_array_elem(prog, inout cg, e, base.c_expr.as_str(), base.ty, inout out, indent), ty: elem_ty)
+    }
+    if base.ty.kind == TypeKind.TySlice {
+        return ExprRes(c_expr: cg_gen_slice_elem(prog, inout cg, e, base.c_expr.as_str(), elem_ty, inout out, indent), ty: elem_ty)
     }
     let elem_c = cg_c_type(prog, elem_ty)
     let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
@@ -3728,6 +3741,26 @@ fn cg_gen_field_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ino
     return ExprRes(c_expr: field_tmp, ty: fty)
 }
 
+fn cg_drop_tmp(prog: Program, cg: Cg, ty: TypeRef, tmp: str, inout out: StringBuilder, indent: i64) {
+    let stmt = cg_drop_stmt_mode(prog, ty, tmp, cg.freestanding)
+    if stmt.len() > 0 {
+        cg_push_indent(inout out, indent)
+        out.push_str(stmt.as_str())
+        out.push_str("\n")
+    }
+}
+
+// The C place of element `e.right` of the slice at the C place `sl`, after its bounds check.
+fn cg_gen_slice_elem(prog: Program, inout cg: Cg, e: ExprNode, sl: str, elem_ty: TypeRef, inout out: StringBuilder, indent: i64) -> String {
+    let idx = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+    let idx_tmp = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent)
+    out.push_str(tc_cat("size_t ", idx_tmp.as_str(), " = (size_t)(", idx.c_expr.as_str(), ");\n").as_str())
+    cg_push_indent(inout out, indent)
+    out.push_str(tc_cat("faro_slice_bounds_check(", idx_tmp.as_str(), ", ", sl, ".len, \"\", 0u);\n").as_str())
+    return tc_cat("(((const ", cg_c_type(prog, elem_ty).as_str(), " *)", sl, tc_cat(".ptr)[", idx_tmp.as_str(), "])", "", "").as_str())
+}
+
 // The C place of element `e.right` of the array at the C place `arr`, after its bounds check.
 fn cg_gen_array_elem(prog: Program, inout cg: Cg, e: ExprNode, arr: str, arr_ty: TypeRef, inout out: StringBuilder, indent: i64) -> String {
     let idx = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
@@ -3780,30 +3813,8 @@ fn cg_gen_index_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ino
         out.push_str(" = ")
         out.push_str(left_res.c_expr.as_str())
         out.push_str(";\n")
-        let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
-        let idx_tmp = cg_next_tmp(inout cg)
-        cg_push_indent(inout out, indent)
-        out.push_str("size_t ")
-        out.push_str(idx_tmp.as_str())
-        out.push_str(" = (size_t)(")
-        out.push_str(idx_res.c_expr.as_str())
-        out.push_str(");\n")
-        cg_push_indent(inout out, indent)
-        out.push_str("faro_slice_bounds_check(")
-        out.push_str(idx_tmp.as_str())
-        out.push_str(", ")
-        out.push_str(sl_tmp.as_str())
-        out.push_str(".len, \"\", 0u);\n")
+        let get_s = cg_gen_slice_elem(prog, inout cg, e, sl_tmp.as_str(), elem_ty, inout out, indent)
         let elem_tmp = cg_next_tmp(inout cg)
-        let mut get_sb = StringBuilder.new()
-        get_sb.push_str("(((const ")
-        get_sb.push_str(elem_c.as_str())
-        get_sb.push_str(" *)")
-        get_sb.push_str(sl_tmp.as_str())
-        get_sb.push_str(".ptr)[")
-        get_sb.push_str(idx_tmp.as_str())
-        get_sb.push_str("])")
-        let get_s = get_sb.finish()
         let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
         cg_push_indent(inout out, indent)
         out.push_str(elem_c.as_str())
@@ -3812,6 +3823,7 @@ fn cg_gen_index_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ino
         out.push_str(" = ")
         out.push_str(dup_s.as_str())
         out.push_str(";\n")
+        cg_drop_tmp(prog, cg, left_res.ty, sl_tmp.as_str(), inout out, indent)
         return ExprRes(c_expr: elem_tmp, ty: elem_ty)
     }
     let vec_tmp = cg_next_tmp(inout cg)
@@ -4891,7 +4903,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str("FaroStr ")
                 out.push_str(tmp.as_str())
                 if r0.ty.kind == TypeKind.TySlice {
-                    out.push_str(" = faro_str_concat_slice(")
+                    out.push_str(" = faro_sh_str_concat_slice(")
                 } else {
                     out.push_str(" = faro_sh_str_concat_vec(")
                 }
@@ -6591,19 +6603,26 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
     }
 
     if recv_inferred_ty.kind == TypeKind.TyArray && ast_str_eq(mname, "slice") && e.arg_len == 2 {
-        // The slice points into the array; the type checker made sure that it is a place.
-        let arr = if cg_is_borrow_place(prog, cg, e.left) {
-            cg_borrow_place_expr(prog, inout cg, e.left, inout out, indent).c_expr
-        } else {
-            tc_cat("(*", cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent).c_expr.as_str(), ")", "", "")
-        }
+        // An array lives in a variable, which a slice may outlive: move a copy of it into a Vec.
+        let arr = cg_gen_expr(prog, inout cg, e.left, recv_inferred_ty, inout out, indent)
+        let arr_tmp = cg_next_tmp(inout cg)
+        let vec_tmp = cg_next_tmp(inout cg)
+        let n = recv_inferred_ty.array_len.to_string()
+        let elem_ty = cg_elem_ty_of(prog, recv_inferred_ty)
+        cg_push_indent(inout out, indent)
+        out.push_str(tc_cat(cg_c_type(prog, recv_inferred_ty).as_str(), " ", arr_tmp.as_str(), " = ", arr.c_expr.as_str()).as_str())
+        out.push_str(";\n")
+        cg_push_indent(inout out, indent)
+        out.push_str(tc_cat("FaroVec ", vec_tmp.as_str(), " = faro_vec_with_capacity(", cg_elem_ops_name_ty(prog, elem_ty).as_str(), ", (size_t)").as_str())
+        out.push_str(tc_cat(n.as_str(), "ULL);\n", "", "", "").as_str())
+        cg_push_indent(inout out, indent)
+        out.push_str(tc_cat("for (size_t _i = 0; _i < (size_t)", n.as_str(), "ULL; _i++) { faro_vec_push(&", vec_tmp.as_str(), ", &").as_str())
+        out.push_str(tc_cat(arr_tmp.as_str(), ".a[_i]); }\n", "", "", "").as_str())
         let from = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start)], type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
         let to = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + 1)], type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
-        let elem_c = cg_c_type(prog, cg_elem_ty_of(prog, recv_inferred_ty))
         let mut sb = StringBuilder.new()
-        sb.push_str(tc_cat("faro_slice_part((FaroSlice){ .ptr = ", arr.as_str(), ".a, .len = (size_t)", recv_inferred_ty.array_len.to_string().as_str(), "ULL }, ").as_str())
-        sb.push_str(tc_cat(from.c_expr.as_str(), ", ", to.c_expr.as_str(), ", sizeof(", elem_c.as_str()).as_str())
-        sb.push_str("))")
+        sb.push_str(tc_cat("faro_slice_part(faro_sh_vec_as_slice(", vec_tmp.as_str(), "), ", from.c_expr.as_str(), ", ").as_str())
+        sb.push_str(tc_cat(to.c_expr.as_str(), ", sizeof(", cg_c_type(prog, elem_ty).as_str(), "))", "").as_str())
         let mut part = recv_inferred_ty
         part.kind = TypeKind.TySlice
         part.name = "Slice".to_string()
@@ -6621,7 +6640,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         if cg_is_borrow_place(prog, cg, place_id) {
             let pk = cg_infer_expr_ty(prog, cg, place_id).kind
             let is_str = pk == TypeKind.TyStr || pk == TypeKind.TyString
-            if e.arg_len == 0 && (is_str || pk == TypeKind.TyVec) {
+            if e.arg_len == 0 && (is_str || pk == TypeKind.TyVec || pk == TypeKind.TySlice) {
                 let place = cg_borrow_place_expr(prog, inout cg, place_id, inout out, indent)
                 let tmp = cg_next_tmp(inout cg)
                 cg_push_indent(inout out, indent)
@@ -6629,11 +6648,13 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(tmp.as_str())
                 if is_str {
                     out.push_str(" = faro_str_len(")
+                } else if pk == TypeKind.TySlice {
+                    out.push_str(" = (size_t)(")
                 } else {
                     out.push_str(" = faro_vec_len(")
                 }
                 out.push_str(place.c_expr.as_str())
-                out.push_str(");\n")
+                out.push_str(if pk == TypeKind.TySlice { ".len);\n" } else { ");\n" })
                 if ast_str_eq(mname, "len") {
                     return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyUsize, "usize"))
                 }
@@ -6909,19 +6930,18 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             sb.push_str("))")
             return ExprRes(c_expr: sb.finish(), ty: recv.ty)
         }
-        if ast_str_eq(mname, "len") {
-            let mut sb = StringBuilder.new()
-            sb.push_str("((")
-            sb.push_str(recv.c_expr.as_str())
-            sb.push_str(").len)")
-            return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyUsize, "usize"))
-        }
-        if ast_str_eq(mname, "is_empty") {
-            let mut sb = StringBuilder.new()
-            sb.push_str("((")
-            sb.push_str(recv.c_expr.as_str())
-            sb.push_str(").len == (size_t)0)")
-            return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyBool, "bool"))
+        if ast_str_eq(mname, "len") || ast_str_eq(mname, "is_empty") {
+            let sl = cg_next_tmp(inout cg)
+            let n = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(tc_cat("FaroSlice ", sl.as_str(), " = ", recv.c_expr.as_str(), ";\n").as_str())
+            cg_push_indent(inout out, indent)
+            out.push_str(tc_cat("size_t ", n.as_str(), " = ", sl.as_str(), ".len;\n").as_str())
+            cg_drop_tmp(prog, cg, recv.ty, sl.as_str(), inout out, indent)
+            if ast_str_eq(mname, "len") {
+                return ExprRes(c_expr: n, ty: type_ref_simple(TypeKind.TyUsize, "usize"))
+            }
+            return ExprRes(c_expr: tc_cat("(", n.as_str(), " == (size_t)0)", "", ""), ty: type_ref_simple(TypeKind.TyBool, "bool"))
         }
     }
 
@@ -7343,19 +7363,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyU8, "u8"))
         }
         if ast_str_eq(mname, "bytes") && e.arg_len == 0 {
-            // The text lives in a variable of its own for as long as the bytes can be used.
-            let cname = cg_alloc_var(inout cg, "", recv.ty, false)
-            cg_push_indent(inout out, indent)
-            out.push_str("FaroStr ")
-            out.push_str(cname.as_str())
-            out.push_str(" = ")
-            out.push_str(recv.c_expr.as_str())
-            out.push_str(";\n")
-            let mut sb = StringBuilder.new()
-            sb.push_str("faro_str_as_bytes(")
-            sb.push_str(cname.as_str())
-            sb.push_str(")")
-            return ExprRes(c_expr: sb.finish(), ty: cg_byte_slice_ty())
+            return ExprRes(c_expr: tc_cat("faro_str_as_bytes(", recv.c_expr.as_str(), ")", "", ""), ty: cg_byte_slice_ty())
         }
         if ast_str_eq(mname, "slice") && e.arg_len == 2 {
             let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
@@ -8416,7 +8424,9 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_f64 = { sizeof(double), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_f32 = { sizeof(float), NULL, NULL, NULL, NULL, NULL };\n")
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_bool = { sizeof(bool), NULL, NULL, NULL, NULL, NULL };\n")
-    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_Slice = { sizeof(FaroSlice), NULL, NULL, NULL, NULL, NULL };\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_elem_dup_Slice(void *dst, const void *src) { FaroSlice tmp; memcpy(&tmp, src, sizeof(tmp)); tmp = faro_slice_dup(tmp); memcpy(dst, &tmp, sizeof(tmp)); }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static void faro_elem_drop_Slice(void *elem) { FaroSlice tmp; memcpy(&tmp, elem, sizeof(tmp)); faro_slice_drop(tmp); }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_Slice = { sizeof(FaroSlice), faro_elem_dup_Slice, faro_elem_drop_Slice, NULL, NULL, NULL };\n")
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_str = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n")
     sb.push_str("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_String = { sizeof(FaroStr), faro_str_elem_dup, faro_str_elem_drop, faro_str_elem_eq, faro_str_elem_hash, faro_str_elem_mark_mt };\n")
     sb.push_str("FARO_MAYBE_UNUSED static void faro_vec_elem_dup(void *dst, const void *src) {\n    FaroVec tmp;\n    memcpy(&tmp, src, sizeof(FaroVec));\n    tmp = faro_vec_dup(tmp);\n    memcpy(dst, &tmp, sizeof(FaroVec));\n}\n")
@@ -8592,10 +8602,11 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_str_contains(FaroStr s, FaroStr p) { bool r = faro_str_contains(s, p); faro_str_drop(s); faro_str_drop(p); return r; }\n\n")
 
     sb.push_str("FARO_MAYBE_UNUSED static inline FaroStr faro_sh_str_concat(FaroStr a, FaroStr b) { FaroStr r = faro_str_concat(a, b); faro_str_drop(a); faro_str_drop(b); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline FaroStr faro_sh_str_concat_slice(FaroSlice s) { FaroStr r = faro_str_concat_slice(s); faro_slice_drop(s); return r; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline FaroStr faro_sh_str_concat_vec(FaroVec v) { FaroSlice sl = faro_vec_as_slice(v); FaroStr r = faro_str_concat_slice(sl); faro_vec_drop(v); return r; }\n\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline size_t faro_sh_vec_len(FaroVec v) { size_t n = faro_vec_len(v); faro_vec_drop(v); return n; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline size_t faro_sh_map_len(FaroMap m) { size_t n = faro_map_len(m); faro_map_drop(m); return n; }\n")
-    sb.push_str("FARO_MAYBE_UNUSED static inline FaroSlice faro_sh_vec_as_slice(FaroVec v) { FaroSlice s = faro_vec_as_slice(v); faro_vec_drop(v); return s; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline FaroSlice faro_sh_vec_as_slice(FaroVec v) { FaroSlice s = faro_vec_as_slice(v); s.owner = (void *)v.inner; return s; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline FaroVec faro_sh_vec_copy(FaroVec v) { FaroVec c = faro_vec_copy(v); faro_vec_drop(v); return c; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline size_t faro_sh_sb_len(FaroStringBuilder sb) { size_t n = faro_sb_len(sb); faro_sb_drop(sb); return n; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_sb_is_empty(FaroStringBuilder sb) { bool r = faro_sb_is_empty(sb); faro_sb_drop(sb); return r; }\n")

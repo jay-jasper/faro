@@ -157,14 +157,29 @@ FaroStr faro_str_from_f64(double val);
 bool faro_str_parse_u64(FaroStr s, uint64_t *out);
 bool faro_str_parse_i64(FaroStr s, int64_t *out);
 
-/* Slices */
+/* Slices. `owner` is the counted allocation that holds the elements, NULL when nothing needs to keep
+ * them alive. A Vec that is changed while a slice of it exists copies itself first. */
 typedef struct FaroSlice {
     const void *ptr;
     size_t len;
+    void *owner;
 } FaroSlice;
 
+static inline FaroSlice faro_slice_dup(FaroSlice s) {
+    if (s.owner != NULL) {
+        faro_rc_inc(s.owner);
+    }
+    return s;
+}
+static inline void faro_slice_drop(FaroSlice s) {
+    if (s.owner != NULL) {
+        faro_rc_dec(s.owner);
+    }
+}
+
+/* Takes over the reference that `s` holds. */
 FaroSlice faro_str_as_bytes(FaroStr s);
-/* Elements start to end, without the last. */
+/* Elements start to end, without the last. Takes over the reference that `s` holds. */
 FaroSlice faro_slice_part(FaroSlice s, size_t start, size_t end, size_t elem_size);
 FaroStr faro_str_concat_slice(FaroSlice parts);
 FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args);
@@ -231,6 +246,7 @@ void faro_vec_swap(FaroVec *v, size_t i, size_t j, const char *file, uint32_t of
 void faro_vec_set(FaroVec *v, size_t idx, const void *elem, const char *file, uint32_t offset);
 /* Drops all elements in v (mutates in-place if unique, detaches if shared). */
 void faro_vec_clear(FaroVec *v);
+/* Without an owner: valid only while `v` is. */
 FaroSlice faro_vec_as_slice(FaroVec v);
 FaroSlice faro_vec_as_mut_slice(FaroVec *v);
 
