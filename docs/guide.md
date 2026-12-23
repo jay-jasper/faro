@@ -108,6 +108,41 @@ fn read_port(path: str) -> Result<i64, IoErr> uses [Alloc, Fs] {
 }
 ```
 
+A function that can fail may also be written with `!`. `return v` gives the value, `fail e` the error,
+and `|` joins several error types. `?` passes on an error whose set is part of that of the caller.
+
+```faro
+enum DbErr { NotFound, Timeout }
+enum ApiErr { NoUser }
+
+fn find(id: i64) -> i64 ! DbErr {
+    if id == 0 { fail DbErr.NotFound }
+    return id * 2
+}
+
+fn order(id: i64) -> i64 ! ApiErr | DbErr {
+    let user = match find(id) {
+        Ok(u) => u,
+        Err(DbErr.NotFound) => fail ApiErr.NoUser,
+        Err(e) => fail e,
+    }
+    return user + find(id)?
+}
+```
+
+### Tuples, patterns and named arguments
+
+```faro
+fn min_max(a: i64, b: i64) -> (i64, i64) {
+    return if a < b { (a, b) } else { (b, a) }
+}
+
+fn main() {
+    let (low, high) = min_max(b: 3, a: 7)
+    assert((low, high) == (3, 7))
+}
+```
+
 ### Generics & Closures
 Generic structs and functions are monomorphized at compile time; closures support inline expressions or block bodies:
 

@@ -1,0 +1,54 @@
+// Errors with `fail`, error sets, tuples, nested patterns, named arguments and `==` on any value.
+enum DbErr { NotFound, Timeout, Bad(i64) }
+enum ApiErr { NoUser }
+struct P { x: i64, s: String }
+fn find(id: i64) -> i64 ! DbErr {
+    if id == 0 { fail DbErr.NotFound }
+    if id < 0 { fail DbErr.Bad(id) }
+    return id * 2
+}
+fn order(id: i64) -> i64 ! ApiErr | DbErr {
+    let v = match find(id) {
+        Ok(u) => u,
+        Err(DbErr.NotFound) => fail ApiErr.NoUser,
+        Err(e) => fail e,
+    }
+    let w = find(id)?
+    return v + w
+}
+fn check(id: i64) -> () ! DbErr { let _ = find(id)? }
+fn pair(a: i64, b: str) -> (i64, String) uses [Alloc] { return (a, b.to_string()) }
+fn sub(a: i64, b: i64) -> i64 { return a - b }
+fn apply(f: fn(i64) -> i64, v: i64) -> i64 { return f(v) }
+fn name_of(s: str) -> i64 { return match s { "one" => 1, "two" => 2, _ => 0 } }
+fn cls(t: (i64, Option<i64>)) -> i64 {
+    match t {
+        (0, Some(n)) => return n,
+        (k, None) => return k,
+        (_, Some(_)) => return -1,
+    }
+}
+@test
+fn spec_syntax() uses [Alloc] {
+    assert(order(3) == Ok(12))
+    assert(order(0) == Err(ApiErr.NoUser))
+    assert(order(-5) == Err(DbErr.Bad(-5)))
+    assert(order(-5) != Err(DbErr.Bad(-6)))
+    assert(check(1) == Ok(()))
+    assert(check(0) == Err(DbErr.NotFound))
+    let (n, s) = pair(4, "hi")
+    assert(n == 4 && s == "hi")
+    assert(pair(4, "hi") == (4, "hi".to_string()))
+    assert(sub(b: 1, a: 10) == 9)
+    assert(apply(|v| v + 1, 4) == 5)
+    assert(name_of("two") == 2 && name_of("x") == 0)
+    assert(cls((0, Some(7))) == 7 && cls((3, None)) == 3 && cls((3, Some(1))) == -1)
+    let mut xs: Vec<(i64, i64)> = Vec.new()
+    xs.push((1, 2))
+    xs.push((3, 4))
+    let mut t: i64 = 0
+    for (a, b) in xs { t = t + a * b }
+    assert(t == 14)
+    let a: Option<P> = Some(P(x: 1, s: "q".to_string()))
+    assert(a == Some(P(x: 1, s: "q".to_string())) && a != None)
+}

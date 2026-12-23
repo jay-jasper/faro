@@ -17,6 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The checker reports undefined names and functions (`E_UNDEFINED_IDENT`) wherever they are read, and `unique` values still unconsumed at a `?` (`E_UNIQUE_NOT_CONSUMED`). The C compiler used to find the first; nothing found the second.
 - A type checker. It reports wrong argument, return, field and element types (`E_TYPE_MISMATCH`, `E_ARG_MISMATCH`, `E_RET_MISMATCH`), missing or unknown fields, methods and enum variants, mixed integer widths, numbers that do not fit their type, conditions that are not `bool`, a missing `inout`, and contracts that are not pure (`E_CONTRACT_IMPURE`). 1.0.0 announced part of this, but the self-hosted compiler never had it: most of these reached the C compiler, and some compiled silently.
 - Type errors carry a line and column, and `faroc check`, the language server and `faro_check` list all of them (`errors` in the JSON output).
+- Errors as the specification writes them: `fail e`, error sets `T ! A | B`, `return v` for success, and `?` from a smaller error set into a larger one.
+- Tuples `(a, b)` as types, values and patterns, in `let` and `for` too. Patterns nest (`Err(DbErr.NotFound)`, `(0, Some(n))`) and match strings; a match arm can be `return`, `break`, `continue` or `fail`.
+- Named arguments (`resize(width: 3, height: 4)`), and closure parameters without a type where the place of the closure decides it.
+- `==` and `!=` on structs, enums with values, `Option`, `Result`, tuples and lists.
 - `while` loops accept `invariant` and `decreases` clauses, and `for i in a..b` accepts `invariant`. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_loops/verified_loops.faro)).
 - `faroc audit --baseline` and the MCP tool `faro_audit_diff` compare contracts by meaning with Z3 instead of counting clauses, and report changed functions that contracts call (`CONTRACT_HELPER_CHANGED`).
 - `faroc build`, `run`, `test` and `bench` reuse C objects from `.faro-cache/obj`, keyed by the SHA-256 of the C source, runtime header, flags and C compiler version. With `--debug` on macOS the debug info stays in those objects; run `dsymutil` on the binary to keep a copy.
@@ -35,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Two `faroc run` or `faroc bench` commands at the same time overwrote each other's files.
+- `faroc test` failed to compile when an old `faro_rt.h` lay in `/tmp`. Every run now has its own files, and removes them.
 - `faroc` started by path uses the runtime next to it. It used to prefer an older installed copy.
 - `faroc lsp` and the MCP tool `faro_check` marked the line below the error for several checker errors; `faroc check` did for `E_UNIQUE_NOT_CONSUMED` and `E_UNSAFE_REQUIRED`.
 - The bare-metal ARM64 example uses only features the compiler has, and `make test-examples` compiles it. It had stopped parsing.

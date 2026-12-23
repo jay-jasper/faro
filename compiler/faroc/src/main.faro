@@ -55,8 +55,8 @@ fn cli_print_error_at(msg: str, line: i64, col: i64) uses [Alloc, Io] {
 }
 
 // Stops unless the program is well formed. The JSON form keeps the first error at the top level.
-fn cli_require_ok(prog: Program, json_errors: bool) uses [Alloc, Io] {
-    let diags = check_program_all(prog)
+fn cli_require_ok(inout prog: Program, json_errors: bool) uses [Alloc, Io] {
+    let diags = check_program_all(inout prog)
     if diags.len() == 0 {
         return
     }
@@ -240,7 +240,7 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
     }
     let mut prog = cli_parse_files(files, true)
     prog.dep_policies = policies
-    cli_require_ok(prog, true)
+    cli_require_ok(inout prog, true)
     let s_count = i64.from_usize(prog.structs.len())
     let e_count = i64.from_usize(prog.enums.len())
     let f_count = i64.from_usize(prog.fns.len())
@@ -443,7 +443,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
         Io.exit(1)
     }
     let mut prog = cli_parse_files(files, false)
-    cli_require_ok(prog, false)
+    cli_require_ok(inout prog, false)
     let mut elide_fns: Vec<String> = Vec.new()
     if verify_elide {
         elide_fns = verify_mark_proved(inout prog)
@@ -932,7 +932,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
     }
     let mut prog = cli_parse_files(files, false)
     prog.dep_policies = policies
-    cli_require_ok(prog, false)
+    cli_require_ok(inout prog, false)
 
     if emit_wasm {
         let mut skipped: Vec<String> = Vec.new()
@@ -977,46 +977,11 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
     }
 }
 
-fn cli_test_temp_base(files: Vec<String>) -> String {
-    let mut h: u64 = 5381
-    let mut fi: usize = 0
-    while fi < files.len() {
-        let s = files[fi].as_str()
-        let mut bi: usize = 0
-        while bi < s.len() {
-            h = (h * 131 + u64.from_u8(s.byte_at(bi))) % 4294967291
-            bi = bi + 1
-        }
-        h = (h * 131 + 1) % 4294967291
-        fi = fi + 1
-    }
-    let last = files[files.len() - 1].as_str()
-    let mut slash: usize = 0
-    let mut idx: usize = 0
-    while idx < last.len() {
-        if last.byte_at(idx) == 0x2F {
-            slash = idx + 1
-        }
-        idx = idx + 1
-    }
-    let mut dot = last.len()
-    idx = slash
-    while idx < last.len() {
-        if last.byte_at(idx) == 0x2E {
-            dot = idx
-        }
-        idx = idx + 1
-    }
-    let mut sb = StringBuilder.new()
-    sb.push_str("/tmp/faroc_test_")
-    if dot > slash {
-        sb.push_str(last.slice(slash, dot))
-    } else {
-        sb.push_str("suite")
-    }
-    sb.push_str("_")
-    sb.push_str(h.to_string().as_str())
-    return sb.finish()
+// A new path for the files of one run. A shared place such as /tmp would let runs meet, and a header
+// left there would take the place of the runtime's own.
+fn cli_temp_base(what: str) -> String uses [Alloc, Env, Rand] {
+    let td = Env.temp_dir()
+    return cli_join_path(td.as_str(), tc_cat("faroc_", what, "_", Rand.u64().to_string().as_str(), "").as_str())
 }
 
 fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io] {
@@ -1097,12 +1062,12 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs
     }
     let mut prog = cli_parse_files(files, false)
     prog.dep_policies = policies
-    cli_require_ok(prog, false)
+    cli_require_ok(inout prog, false)
     let c_src = emit_c11_test_program_opts(prog, check_leaks, filter_pat.as_str(), json_out)
 
     let mut base = "".to_string()
     if !has_out {
-        base = cli_test_temp_base(files)
+        base = cli_temp_base("test")
     }
 
     if emit_c_only {
@@ -1143,6 +1108,16 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs
         Err(_) => {
             run_ok = false
         },
+    }
+    if !has_out {
+        match Fs.remove_file(out_c.as_str()) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        match Fs.remove_file(bin_path.as_str()) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
     }
     if !run_ok {
         cli_eprint_err("failed to execute compiled test binary")
@@ -1207,13 +1182,12 @@ fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
         Io.exit(1)
     }
     let prog = cli_parse_files(files, false)
-    cli_require_ok(prog, false)
+    cli_require_ok(inout prog, false)
     let c_src = emit_c11_bench_program(prog)
 
     let mut bin_path = out_path
     if !has_out {
-        let td = Env.temp_dir()
-        bin_path = cli_join_path(td.as_str(), tc_cat("faroc_bench_", Rand.u64().to_string().as_str(), "", "", "").as_str())
+        bin_path = cli_temp_base("bench")
     }
     let mut c_sb = StringBuilder.new()
     c_sb.push_str(bin_path.as_str())
@@ -1482,13 +1456,10 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs,
     }
     let mut prog = cli_parse_files(files, false)
     prog.dep_policies = policies
-    cli_require_ok(prog, false)
+    cli_require_ok(inout prog, false)
     let c_src = emit_c11_program_debug(prog, check_leaks, debug_lines)
 
-    // Two runs at the same time must not share these files.
-    let td = Env.temp_dir()
-    let tmp_name = tc_cat("faroc_run_", Rand.u64().to_string().as_str(), "", "", "")
-    let tmp_bin = cli_join_path(td.as_str(), tmp_name.as_str())
+    let tmp_bin = cli_temp_base("run")
     let tmp_c = tc_cat(tmp_bin.as_str(), ".c", "", "", "")
 
     cli_write_file(tmp_c.as_str(), c_src.as_str())
@@ -1648,7 +1619,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
         Io.exit(1)
     }
     let prog = cli_parse_files(files, false)
-    cli_require_ok(prog, false)
+    cli_require_ok(inout prog, false)
     let code = verify_program_z3_bitvec_opts(prog, use_cache, translation_check, bitvec_mode)
     if code != 0 {
         Io.exit(code)

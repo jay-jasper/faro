@@ -18,6 +18,8 @@ struct TcCx {
     ret_ty: String,
     ret_seen: String,
     in_contract: bool,
+    // Functions written for this program, by what they do.
+    made: Map<String, String>,
     file: String,
     line: i64,
     errs: Vec<CheckDiag>,
@@ -390,9 +392,708 @@ fn tc_fn_ty(prog: Program, start: i64, len: i64, ret: TypeRef) -> String uses [A
     return tc_build("fn", args)
 }
 
+// The checker also lowers the parts of the language that need types: it rewrites an expression in
+// place, and what does not fit in one expression becomes a function written in Faro.
+fn tc_copy(inout prog: Program, expr_id: i64) -> i64 uses [Alloc] {
+    let i = usize.from_i64(expr_id)
+    prog.cur_pos = prog.expr_pos[i]
+    let node = prog.exprs[i]
+    let id = ast_add_expr(inout prog, node)
+    prog.expr_pos[usize.from_i64(id)] = prog.cur_pos
+    return id
+}
+
+fn tc_replace(inout prog: Program, expr_id: i64, by: i64) uses [Alloc] {
+    prog.exprs[usize.from_i64(expr_id)] = prog.exprs[usize.from_i64(by)]
+}
+
+fn tc_ident_node(inout prog: Program, name: str) -> i64 uses [Alloc] {
+    return p_make_expr_ident(inout prog, name.to_string())
+}
+
+// Turns the expression into `name(expression)`.
+fn tc_wrap_call(inout prog: Program, expr_id: i64, name: str) uses [Alloc] {
+    let mut args: Vec<i64> = Vec.new()
+    args.push(tc_copy(inout prog, expr_id))
+    tc_replace_call(inout prog, expr_id, name, args)
+}
+
+fn tc_replace_call(inout prog: Program, expr_id: i64, name: str, args: Vec<i64>) uses [Alloc] {
+    let callee = tc_ident_node(inout prog, name)
+    let range = p_append_expr_ids(inout prog, args)
+    let call = p_make_expr_call(inout prog, ExprKind.ExprCall, callee, name.to_string(), range)
+    tc_replace(inout prog, expr_id, call)
+}
+
+// Adds the function `src`, in which `@` stands for its name, unless `key` names one already.
+fn tc_make_fn(inout prog: Program, inout cx: TcCx, key: str, src: str) -> String uses [Alloc] {
+    match cx.made.get(key) {
+        Some(name) => return name,
+        None => {},
+    }
+    let first = prog.fns.len()
+    let name = tc_cat("__made_", first.to_string().as_str(), "", "", "")
+    let _ = cx.made.insert(key, name.as_str())
+    let at = tc_find_byte(src, 0x40, 0)
+    let file = prog.cur_file
+    prog.cur_file = "".to_string()
+    parse_into_program(tc_cat(src.slice(0, at), name.as_str(), src.slice(at + 1, src.len()), "", "").as_str(), inout prog)
+    prog.cur_file = file
+    let mut i = first
+    while i < prog.fns.len() {
+        let _ = cx.fns.insert(prog.fns[i].name.as_str(), i64.from_usize(i))
+        i = i + 1
+    }
+    return name
+}
+
+// `<T, U>` when `ty` mentions the type parameters T and U of the function around it.
+fn tc_generics_of(cx: TcCx, ty: str) -> String uses [Alloc] {
+    let mut used: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < cx.tparams.len() {
+        let mut names: Vec<String> = Vec.new()
+        names.push(cx.tparams[i])
+        let mut to: Vec<String> = Vec.new()
+        to.push("$".to_string())
+        if !tc_eq(tc_subst(ty, names, to), ty) {
+            used.push(cx.tparams[i])
+        }
+        i = i + 1
+    }
+    return tc_build("", used)
+}
+
+fn tc_is_error_set(t: str) -> bool {
+    return t.starts_with("ErrSet_")
+}
+
+// The error set of `prog` that the names in `t` spell; an ordinary enum is a set of one.
+fn tc_members(prog: Program, cx: TcCx, t: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let eidx = if tc_is_error_set(t) { tc_lookup(cx.enums, t) } else { -1 }
+    if eidx < 0 {
+        out.push(t.to_string())
+        return out
+    }
+    let ed = prog.enums[usize.from_i64(eidx)]
+    let mut i: i64 = 0
+    while i < ed.var_len {
+        out.push(prog.enum_variants[usize.from_i64(ed.var_start + i)].name)
+        i = i + 1
+    }
+    return out
+}
+
+fn tc_is_subset(prog: Program, cx: TcCx, want: str, have: str) -> bool uses [Alloc] {
+    if !tc_is_error_set(want) || (tc_lookup(cx.enums, have) < 0 && !ast_str_eq(have, "IoErr")) {
+        return false
+    }
+    let all = tc_members(prog, cx, want)
+    let part = tc_members(prog, cx, have)
+    let mut i: usize = 0
+    while i < part.len() {
+        if !chk_has_str(all, part[i].as_str()) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Source of the value `name` of type `have` as a value of the larger error set `want`.
+fn tc_widen_src(prog: Program, cx: TcCx, want: str, have: str, name: str) -> String uses [Alloc] {
+    if ast_str_eq(want, have) {
+        return name.to_string()
+    }
+    if !tc_is_error_set(have) {
+        return tc_cat(want, ".", have, "(", tc_cat(name, ")", "", "", "").as_str())
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str(tc_cat("match ", name, " { ", "", "").as_str())
+    let part = tc_members(prog, cx, have)
+    let mut i: usize = 0
+    while i < part.len() {
+        let m = part[i].as_str()
+        sb.push_str(tc_cat(have, ".", m, "(x) => ", want).as_str())
+        sb.push_str(tc_cat(".", m, "(x), ", "", "").as_str())
+        i = i + 1
+    }
+    sb.push_str("}")
+    return sb.finish()
+}
+
+fn tc_coerce(inout prog: Program, inout cx: TcCx, expr_id: i64, want: str, have: str) -> bool uses [Alloc] {
+    if expr_id < 0 || !tc_is_subset(prog, cx, want, have) {
+        return false
+    }
+    let body = tc_widen_src(prog, cx, want, have, "e")
+    let src = tc_cat("fn @(e: ", have, ") -> ", want, tc_cat(" { return ", body.as_str(), " }", "", "").as_str())
+    let name = tc_make_fn(inout prog, inout cx, tc_cat("set:", have, ">", want, "").as_str(), src.as_str())
+    tc_wrap_call(inout prog, expr_id, name.as_str())
+    return true
+}
+
+// Turns `r?`, whose error is in a smaller set than that of this function, into `widened(r)?`.
+fn tc_widen_result(inout prog: Program, inout cx: TcCx, expr_id: i64, want: str, have: str) uses [Alloc] {
+    let body = tc_widen_src(prog, cx, want, have, "e")
+    let src = tc_cat("fn @<T>(r: Result<T, ", have, ">) -> Result<T, ", want, tc_cat("> { match r { Ok(v) => return Ok(v), Err(e) => return Err(", body.as_str(), ") } }", "", "").as_str())
+    let name = tc_make_fn(inout prog, inout cx, tc_cat("result:", have, ">", want, "").as_str(), src.as_str())
+    tc_wrap_call(inout prog, expr_id, name.as_str())
+}
+
+// Whether `==` works on every value of type `t`.
+fn tc_can_eq(prog: Program, cx: TcCx, t: str, depth: i64) -> bool uses [Alloc] {
+    if depth > 8 || ast_str_eq(t, "?") || tc_is_int(t) || tc_is_float(t) || tc_is_text(t) || ast_str_eq(t, "bool") || ast_str_eq(t, "()") || ast_str_eq(t, "IoErr") || chk_has_str(cx.tparams, t) {
+        return true
+    }
+    let head = tc_head(t)
+    let args = tc_args(t)
+    let mut i: usize = 0
+    if ast_str_eq(head, "Option") || ast_str_eq(head, "Result") || ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") {
+        while i < args.len() {
+            if !tc_can_eq(prog, cx, args[i].as_str(), depth + 1) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    let sidx = tc_lookup(cx.structs, head)
+    if sidx >= 0 {
+        let s = prog.structs[usize.from_i64(sidx)]
+        return !s.is_unique && tc_fields_can_eq(prog, cx, s.field_start, s.field_len, chk_collect_tparams(prog, s.tp_start, s.tp_len), args, depth)
+    }
+    let eidx = tc_lookup(cx.enums, t)
+    if eidx < 0 {
+        return false
+    }
+    let ed = prog.enums[usize.from_i64(eidx)]
+    let none: Vec<String> = Vec.new()
+    let mut vi: i64 = 0
+    while vi < ed.var_len {
+        let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)]
+        if !tc_fields_can_eq(prog, cx, v.field_start, v.field_len, none, none, depth) {
+            return false
+        }
+        vi = vi + 1
+    }
+    return true
+}
+
+fn tc_fields_can_eq(prog: Program, cx: TcCx, start: i64, len: i64, names: Vec<String>, tys: Vec<String>, depth: i64) -> bool uses [Alloc] {
+    let mut i: i64 = 0
+    while i < len {
+        let t = tc_subst(tc_ty(prog, prog.fields[usize.from_i64(start + i)].ty).as_str(), names, tys)
+        if !tc_can_eq(prog, cx, t.as_str(), depth + 1) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// `x0 == y0 && x1 == y1` over the fields; `a` and `b` go before the name or number of each.
+fn tc_eq_fields(prog: Program, start: i64, len: i64, a: str, b: str, numbered: bool) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: i64 = 0
+    while i < len {
+        let f = prog.fields[usize.from_i64(start + i)]
+        if f.ty.kind != TypeKind.TyUnit {
+            let name = if numbered { i.to_string() } else { f.name }
+            sb.push_str(if sb.len() == 0 { "" } else { " && " })
+            sb.push_str(tc_cat(a, name.as_str(), " == ", b, name.as_str()).as_str())
+        }
+        i = i + 1
+    }
+    return if sb.len() == 0 { "true".to_string() } else { sb.finish() }
+}
+
+fn tc_numbered_list(prefix: str, n: i64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: i64 = 0
+    while i < n {
+        sb.push_str(tc_cat(if i == 0 { "(" } else { ", " }, prefix, i.to_string().as_str(), "", "").as_str())
+        i = i + 1
+    }
+    if n > 0 {
+        sb.push_str(")")
+    }
+    return sb.finish()
+}
+
+// The name of the function that compares two values of the composite type `t`.
+fn tc_eq_fn(inout prog: Program, inout cx: TcCx, t: str) -> String uses [Alloc] {
+    let head = tc_head(t)
+    let args = tc_args(t)
+    let mut body = "".to_string()
+    let sidx = tc_lookup(cx.structs, head)
+    let eidx = tc_lookup(cx.enums, t)
+    if ast_str_eq(head, "Option") {
+        body = tc_cat("match a { Some(x) => { match b { Some(y) => return ", if tc_eq(args[0], "()") { "true" } else { "x == y" }, ", None => return false } }, None => { match b { Some(_) => return false, None => return true } } }", "", "")
+    } else if ast_str_eq(head, "Result") {
+        body = tc_cat("match a { Ok(x) => { match b { Ok(y) => return ", if tc_eq(args[0], "()") { "true" } else { "x == y" }, ", Err(_) => return false } }, Err(x) => { match b { Ok(_) => return false, Err(y) => return x == y } } }", "", "")
+    } else if sidx >= 0 {
+        let s = prog.structs[usize.from_i64(sidx)]
+        body = tc_cat("return ", tc_eq_fields(prog, s.field_start, s.field_len, "a.", "b.", false).as_str(), "", "", "")
+    } else if eidx >= 0 {
+        let ed = prog.enums[usize.from_i64(eidx)]
+        let mut sb = StringBuilder.new()
+        sb.push_str("match a { ")
+        let mut vi: i64 = 0
+        while vi < ed.var_len {
+            let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)]
+            let pat = tc_cat(t, ".", v.name.as_str(), "", "")
+            sb.push_str(tc_cat(pat.as_str(), tc_numbered_list("x", v.field_len).as_str(), " => { match b { ", pat.as_str(), tc_numbered_list("y", v.field_len).as_str()).as_str())
+            sb.push_str(tc_cat(" => return ", tc_eq_fields(prog, v.field_start, v.field_len, "x", "y", true).as_str(), if ed.var_len > 1 { ", _ => return false } }, " } else { " } }, " }, "", "").as_str())
+            vi = vi + 1
+        }
+        sb.push_str("}")
+        body = sb.finish()
+    } else {
+        body = "if a.len() != b.len() { return false }; let mut i: usize = 0; while i < a.len() { if a[i] != b[i] { return false }; i = i + 1 }; return true".to_string()
+    }
+    let src = tc_cat("fn @", tc_generics_of(cx, t).as_str(), "(a: ", t, tc_cat(", b: ", t, ") -> bool { ", body.as_str(), " }").as_str())
+    return tc_make_fn(inout prog, inout cx, tc_cat("eq:", t, "", "", "").as_str(), src.as_str())
+}
+
+// Puts named arguments in the order of the parameters and drops their names.
+fn tc_order_args(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, params: i64, param_len: i64, skip: i64) uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let mut named = false
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+        let label = if aid < 0 { "".to_string() } else { prog.exprs[usize.from_i64(aid)].name }
+        named = named || (aid >= 0 && prog.exprs[usize.from_i64(aid)].kind == ExprKind.ExprInoutArg && label.len() > 0)
+        i = i + 1
+    }
+    if !named {
+        return
+    }
+    let mut out: Vec<i64> = Vec.new()
+    while i64.from_usize(out.len()) < param_len - skip {
+        out.push(-1)
+    }
+    i = 0
+    while i < e.arg_len {
+        let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+        let a = prog.exprs[usize.from_i64(aid)]
+        let mut at = i
+        let mut value = aid
+        if a.kind == ExprKind.ExprInoutArg && a.name.len() > 0 {
+            value = a.left
+            at = 0
+            while at < param_len - skip && !ast_str_eq(prog.params[usize.from_i64(params + skip + at)].name.as_str(), a.name.as_str()) {
+                at = at + 1
+            }
+            if at == param_len - skip {
+                tc_err(prog, inout cx, aid, tc_cat("E_ARG_MISMATCH: '", name, "' has no parameter '", a.name.as_str(), "'"))
+                return
+            }
+        }
+        if at < i64.from_usize(out.len()) {
+            if out[usize.from_i64(at)] >= 0 {
+                tc_err(prog, inout cx, aid, tc_cat("E_ARG_MISMATCH: '", name, "' gets parameter '", prog.params[usize.from_i64(params + skip + at)].name.as_str(), "' twice"))
+                return
+            }
+            out[usize.from_i64(at)] = value
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < i64.from_usize(out.len()) {
+        if out[usize.from_i64(i)] < 0 {
+            tc_err(prog, inout cx, expr_id, tc_cat("E_ARG_MISMATCH: '", name, "' needs an argument for '", prog.params[usize.from_i64(params + skip + i)].name.as_str(), "'"))
+            return
+        }
+        i = i + 1
+    }
+    let range = p_append_expr_ids(inout prog, out)
+    prog.exprs[usize.from_i64(expr_id)].arg_start = range.start
+    prog.exprs[usize.from_i64(expr_id)].arg_len = range.len
+}
+
+// One row of a match being lowered: a pattern (or -1) for each value still to look at, the names
+// bound on the way, and the arm to run.
+struct TcRow {
+    pats: Vec<i64>,
+    lets: Vec<i64>,
+    arm: i64,
+}
+
+struct TcBody {
+    ids: Vec<i64>,
+    tail: i64,
+}
+
+fn tc_arm_pat(inout prog: Program, arm: MatchArm) -> i64 uses [Alloc] {
+    if arm.pat_id >= 0 {
+        return arm.pat_id
+    }
+    if arm.pat_kind == 0 {
+        return -1
+    }
+    let none: Vec<i64> = Vec.new()
+    let mut subs: Vec<i64> = Vec.new()
+    let k = arm.pat_kind
+    if k == 2 || k == 3 || k == 6 {
+        subs.push(p_add_pat(inout prog, if tc_eq(arm.pat_bind, "_") { 0 } else { 8 }, "", arm.pat_bind.as_str(), 0, none))
+    }
+    let mut i: i64 = 0
+    while i < arm.bind_len {
+        let name = prog.match_binds[usize.from_i64(arm.bind_start + i)]
+        subs.push(p_add_pat(inout prog, if tc_eq(name, "_") { 0 } else { 8 }, "", name.as_str(), 0, none))
+        i = i + 1
+    }
+    return p_add_pat(inout prog, k, arm.pat_enum.as_str(), arm.pat_variant.as_str(), arm.pat_int, subs)
+}
+
+// `DbErr.Timeout` against the error set `A | DbErr` means its member DbErr with that value.
+fn tc_set_pat(inout prog: Program, ty: str, pat_id: i64) -> i64 uses [Alloc] {
+    if pat_id < 0 || !tc_is_error_set(ty) {
+        return pat_id
+    }
+    let pat = prog.pats[usize.from_i64(pat_id)]
+    if pat.kind != 1 || tc_eq(pat.enum_name, ty) {
+        return pat_id
+    }
+    let mut subs: Vec<i64> = Vec.new()
+    subs.push(pat_id)
+    return p_add_pat(inout prog, 1, ty, pat.enum_name.as_str(), 0, subs)
+}
+
+fn tc_same_test(a: PatNode, b: PatNode) -> bool {
+    return a.kind == b.kind && a.int_val == b.int_val && ast_str_eq(a.name.as_str(), b.name.as_str())
+}
+
+// The types of the values that a pattern looks into.
+fn tc_sub_types(prog: Program, inout cx: TcCx, pat: PatNode, ty: str) -> Vec<String> uses [Alloc] {
+    let args = tc_args(ty)
+    let mut out: Vec<String> = Vec.new()
+    if pat.kind == 9 {
+        return args
+    }
+    if pat.kind == 2 || pat.kind == 6 {
+        out.push(if args.len() > 0 { args[0] } else { "?".to_string() })
+    } else if pat.kind == 3 {
+        out.push(if args.len() > 1 { args[1] } else { "?".to_string() })
+    } else if pat.kind == 1 {
+        let v = tc_variant(prog, inout cx, -1, pat.enum_name.as_str(), pat.name.as_str())
+        let mut i: i64 = 0
+        while v >= 0 && i < prog.enum_variants[usize.from_i64(v)].field_len {
+            out.push(tc_ty(prog, prog.fields[usize.from_i64(prog.enum_variants[usize.from_i64(v)].field_start + i)].ty))
+            i = i + 1
+        }
+    }
+    while i64.from_usize(out.len()) < pat.sub_len {
+        out.push("?".to_string())
+    }
+    return out
+}
+
+fn tc_is_whole(prog: Program, inout cx: TcCx, tests: Vec<PatNode>) -> bool uses [Alloc] {
+    let k = tests[0].kind
+    if k == 1 {
+        let eidx = tc_lookup(cx.enums, tests[0].enum_name.as_str())
+        return eidx >= 0 && prog.enums[usize.from_i64(eidx)].var_len == i64.from_usize(tests.len())
+    }
+    return k != 4 && k != 10 && tests.len() == 2
+}
+
+// `row` without column `col`; what the column splits into goes to the end.
+fn tc_split_row(prog: Program, row: TcRow, col: usize, n: usize, take_subs: bool) -> TcRow uses [Alloc] {
+    let mut pats: Vec<i64> = Vec.new()
+    let mut i: usize = 0
+    while i < row.pats.len() {
+        if i != col {
+            pats.push(row.pats[i])
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let mut sub: i64 = -1
+        if take_subs && row.pats[col] >= 0 {
+            let pat = prog.pats[usize.from_i64(row.pats[col])]
+            if i64.from_usize(i) < pat.sub_len {
+                sub = prog.pat_ids[usize.from_i64(pat.sub_start) + i]
+            }
+        }
+        pats.push(sub)
+        i = i + 1
+    }
+    return TcRow(pats: pats, lets: row.lets, arm: row.arm)
+}
+
+fn tc_without(xs: Vec<String>, col: usize, more: Vec<String>) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < xs.len() {
+        if i != col {
+            out.push(xs[i])
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < more.len() {
+        out.push(more[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn tc_body_block(inout prog: Program, b: TcBody) -> i64 uses [Alloc] {
+    if b.ids.len() == 0 && b.tail >= 0 {
+        return b.tail
+    }
+    let range = p_append_stmt_ids(inout prog, b.ids)
+    return p_make_expr_node(inout prog, ExprKind.ExprBlock, b.tail, -1, range.start, range.len)
+}
+
+// Lowers nested patterns to matches of one level, column by column. `vals` name the values to look
+// at; `root` is the expression to match on instead of the first of them, or -1.
+fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Vec<String>, given: Vec<TcRow>, is_expr: bool, line: i64, root: i64) -> TcBody uses [Alloc] {
+    let mut before: Vec<i64> = Vec.new()
+    if given.len() == 0 {
+        cx.line = line
+        tc_err(prog, inout cx, -1, "E_NON_EXHAUSTIVE_MATCH: this match does not cover every value; add a '_' arm".to_string())
+        return TcBody(ids: before, tail: -1)
+    }
+    let mut rows: Vec<TcRow> = Vec.new()
+    let mut ri: usize = 0
+    let mut tuple_col: i64 = -1
+    while ri < given.len() {
+        let mut row = given[ri]
+        let mut c: usize = 0
+        while c < row.pats.len() {
+            row.pats[c] = tc_set_pat(inout prog, tys[c].as_str(), row.pats[c])
+            if row.pats[c] >= 0 {
+                let pat = prog.pats[usize.from_i64(row.pats[c])]
+                if pat.kind == 8 {
+                    let val = tc_ident_node(inout prog, vals[c].as_str())
+                    row.lets.push(p_make_let(inout prog, pat.name, false, val, line))
+                }
+                if pat.kind == 9 && tuple_col < 0 {
+                    tuple_col = i64.from_usize(c)
+                }
+                if pat.kind == 8 || pat.kind == 0 {
+                    row.pats[c] = -1
+                }
+            }
+            c = c + 1
+        }
+        rows.push(row)
+        ri = ri + 1
+    }
+    let uid = i64.from_usize(prog.stmts.len())
+    if tuple_col >= 0 {
+        let c = usize.from_i64(tuple_col)
+        let parts = if tys[c].as_str().starts_with("Tuple") { tc_args(tys[c].as_str()) } else { tc_empty_strs(0) }
+        let mut names: Vec<String> = Vec.new()
+        let mut i: usize = 0
+        while i < parts.len() {
+            let whole = tc_ident_node(inout prog, vals[c].as_str())
+            let part = p_make_expr_field(inout prog, whole, p_numbered("f", i64.from_usize(i)))
+            let name = tc_cat("__part", uid.to_string().as_str(), "_", i.to_string().as_str(), "")
+            before.push(p_make_let(inout prog, name, false, part, line))
+            names.push(name)
+            i = i + 1
+        }
+        let mut split: Vec<TcRow> = Vec.new()
+        ri = 0
+        while ri < rows.len() {
+            let pid = rows[ri].pats[c]
+            if pid >= 0 && prog.pats[usize.from_i64(pid)].sub_len != i64.from_usize(parts.len()) {
+                cx.line = line
+                tc_err(prog, inout cx, -1, tc_cat("E_TYPE_MISMATCH: a tuple pattern does not fit ", tc_show(tys[c].as_str()), "", "", ""))
+                return TcBody(ids: before, tail: -1)
+            }
+            split.push(tc_split_row(prog, rows[ri], c, parts.len(), true))
+            ri = ri + 1
+        }
+        let rest = tc_lower_rows(inout prog, inout cx, tc_without(vals, c, names), tc_without(tys, c, parts), split, is_expr, line, -1)
+        i = 0
+        while i < rest.ids.len() {
+            before.push(rest.ids[i])
+            i = i + 1
+        }
+        return TcBody(ids: before, tail: rest.tail)
+    }
+    let mut col: usize = 0
+    while col < rows[0].pats.len() && rows[0].pats[col] < 0 {
+        col = col + 1
+    }
+    if col == rows[0].pats.len() {
+        let arm = prog.match_arms[usize.from_i64(rows[0].arm)]
+        let mut ids = rows[0].lets
+        let mut i: i64 = 0
+        while !is_expr && i < arm.body_len {
+            ids.push(prog.stmt_ids[usize.from_i64(arm.body_start + i)])
+            i = i + 1
+        }
+        return TcBody(ids: ids, tail: if is_expr { arm.tail_expr } else { -1 })
+    }
+    let mut tests: Vec<PatNode> = Vec.new()
+    let mut others: Vec<TcRow> = Vec.new()
+    let none: Vec<String> = Vec.new()
+    ri = 0
+    while ri < rows.len() {
+        if rows[ri].pats[col] < 0 {
+            others.push(tc_split_row(prog, rows[ri], col, 0, false))
+        } else {
+            let pat = prog.pats[usize.from_i64(rows[ri].pats[col])]
+            let mut ti: usize = 0
+            while ti < tests.len() && !tc_same_test(tests[ti], pat) {
+                ti = ti + 1
+            }
+            if ti == tests.len() {
+                tests.push(pat)
+            }
+        }
+        ri = ri + 1
+    }
+    let mut value = root
+    if value < 0 {
+        value = tc_ident_node(inout prog, vals[col].as_str())
+    }
+    if tests[0].kind == 10 {
+        // Strings have no match of their own: test the first one, then the rest.
+        let mut same: Vec<TcRow> = Vec.new()
+        let mut rest: Vec<TcRow> = Vec.new()
+        ri = 0
+        while ri < rows.len() {
+            let pid = rows[ri].pats[col]
+            let hit = pid >= 0 && tc_same_test(prog.pats[usize.from_i64(pid)], tests[0])
+            if hit || pid < 0 {
+                same.push(tc_split_row(prog, rows[ri], col, 0, false))
+            }
+            if !hit {
+                rest.push(rows[ri])
+            }
+            ri = ri + 1
+        }
+        let then_body = tc_lower_rows(inout prog, inout cx, tc_without(vals, col, none), tc_without(tys, col, none), same, is_expr, line, -1)
+        let else_body = tc_lower_rows(inout prog, inout cx, vals, tys, rest, is_expr, line, -1)
+        let text = p_make_expr_str(inout prog, tests[0].name)
+        let cond = p_make_expr_binary(inout prog, "==", value, text)
+        if is_expr {
+            let a = tc_body_block(inout prog, then_body)
+            let b = tc_body_block(inout prog, else_body)
+            return TcBody(ids: before, tail: p_make_expr_node(inout prog, ExprKind.ExprIf, cond, a, b, 0))
+        }
+        let sid = p_make_stmt_simple(inout prog, StmtKind.StmtIf, cond, line)
+        let a = p_append_stmt_ids(inout prog, then_body.ids)
+        let b = p_append_stmt_ids(inout prog, else_body.ids)
+        prog.stmts[usize.from_i64(sid)].then_start = a.start
+        prog.stmts[usize.from_i64(sid)].then_len = a.len
+        prog.stmts[usize.from_i64(sid)].else_start = b.start
+        prog.stmts[usize.from_i64(sid)].else_len = b.len
+        before.push(sid)
+        return TcBody(ids: before, tail: -1)
+    }
+    let mut arms: Vec<MatchArm> = Vec.new()
+    let mut ti: usize = 0
+    while ti < tests.len() {
+        let pat = tests[ti]
+        let sub_tys = tc_sub_types(prog, inout cx, pat, tys[col].as_str())
+        let mut names: Vec<String> = Vec.new()
+        let mut subs: Vec<i64> = Vec.new()
+        let no_subs: Vec<i64> = Vec.new()
+        while names.len() < sub_tys.len() {
+            let name = tc_cat("__val", uid.to_string().as_str(), "_", ti.to_string().as_str(), tc_cat("_", names.len().to_string().as_str(), "", "", "").as_str())
+            subs.push(p_add_pat(inout prog, 8, "", name.as_str(), 0, no_subs))
+            names.push(name)
+        }
+        let mut hits: Vec<TcRow> = Vec.new()
+        ri = 0
+        while ri < rows.len() {
+            let pid = rows[ri].pats[col]
+            if pid < 0 || tc_same_test(prog.pats[usize.from_i64(pid)], pat) {
+                hits.push(tc_split_row(prog, rows[ri], col, sub_tys.len(), true))
+            }
+            ri = ri + 1
+        }
+        let body = tc_lower_rows(inout prog, inout cx, tc_without(vals, col, names), tc_without(tys, col, sub_tys), hits, is_expr, line, -1)
+        let flat = p_add_pat(inout prog, pat.kind, pat.enum_name.as_str(), pat.name.as_str(), pat.int_val, subs)
+        arms.push(tc_arm_with(inout prog, ast_arm_of_pat(inout prog, flat), body, is_expr))
+        ti = ti + 1
+    }
+    if !tc_is_whole(prog, inout cx, tests) && (others.len() > 0 || tests[0].kind == 4) {
+        let body = tc_lower_rows(inout prog, inout cx, tc_without(vals, col, none), tc_without(tys, col, none), others, is_expr, line, -1)
+        let no_subs: Vec<i64> = Vec.new()
+        let any = p_add_pat(inout prog, 0, "", "", 0, no_subs)
+        arms.push(tc_arm_with(inout prog, ast_arm_of_pat(inout prog, any), body, is_expr))
+    }
+    let range = p_append_match_arms(inout prog, arms)
+    if is_expr {
+        return TcBody(ids: before, tail: p_make_expr_node(inout prog, ExprKind.ExprMatch, value, -1, range.start, range.len))
+    }
+    let sid = p_make_stmt_simple(inout prog, StmtKind.StmtMatch, value, line)
+    prog.stmts[usize.from_i64(sid)].arm_start = range.start
+    prog.stmts[usize.from_i64(sid)].arm_len = range.len
+    before.push(sid)
+    return TcBody(ids: before, tail: -1)
+}
+
+fn tc_arm_with(inout prog: Program, arm: MatchArm, body: TcBody, is_expr: bool) -> MatchArm uses [Alloc] {
+    if is_expr {
+        return p_finish_match_arm(arm, 0, 0, tc_body_block(inout prog, body))
+    }
+    let range = p_append_stmt_ids(inout prog, body.ids)
+    return p_finish_match_arm(arm, range.start, range.len, -1)
+}
+
+// The lowered form of a match on `scrut`, or nothing to do when `ids` and `tail` come back empty.
+fn tc_lower_match(inout prog: Program, inout cx: TcCx, scrut_id: i64, scrut: str, arm_start: i64, arm_len: i64, is_expr: bool) -> TcBody uses [Alloc] {
+    let mut deep = false
+    let mut names_whole = false
+    let mut i: i64 = 0
+    while i < arm_len {
+        let arm = prog.match_arms[usize.from_i64(arm_start + i)]
+        deep = deep || arm.pat_id >= 0 || (arm.pat_kind == 1 && tc_is_error_set(scrut) && !tc_eq(arm.pat_enum, scrut))
+        if arm.pat_id >= 0 {
+            let k = prog.pats[usize.from_i64(arm.pat_id)].kind
+            names_whole = names_whole || k == 8 || k == 9 || k == 10
+        }
+        i = i + 1
+    }
+    let mut before: Vec<i64> = Vec.new()
+    if !deep {
+        return TcBody(ids: before, tail: -1)
+    }
+    let line = cx.line
+    let mut vals: Vec<String> = Vec.new()
+    vals.push(tc_cat("__match", prog.stmts.len().to_string().as_str(), "", "", ""))
+    let mut tys: Vec<String> = Vec.new()
+    tys.push(scrut.to_string())
+    let mut rows: Vec<TcRow> = Vec.new()
+    i = 0
+    while i < arm_len {
+        let mut pats: Vec<i64> = Vec.new()
+        let arm = prog.match_arms[usize.from_i64(arm_start + i)]
+        pats.push(tc_arm_pat(inout prog, arm))
+        rows.push(TcRow(pats: pats, lets: Vec.new(), arm: arm_start + i))
+        i = i + 1
+    }
+    if names_whole {
+        before.push(p_make_let(inout prog, vals[0], false, scrut_id, line))
+    }
+    let rest = tc_lower_rows(inout prog, inout cx, vals, tys, rows, is_expr, line, if names_whole { -1 } else { scrut_id })
+    let mut ri: usize = 0
+    while ri < rest.ids.len() {
+        before.push(rest.ids[ri])
+        ri = ri + 1
+    }
+    return TcBody(ids: before, tail: rest.tail)
+}
+
 // Reports `have` where `want` belongs. `what` says which value it is.
-fn tc_need(prog: Program, inout cx: TcCx, expr_id: i64, want: str, have: str, code: str, what: str) uses [Alloc] {
+fn tc_need(inout prog: Program, inout cx: TcCx, expr_id: i64, want: str, have: str, code: str, what: str) uses [Alloc] {
     if !tc_fits(want, have) {
+        if tc_coerce(inout prog, inout cx, expr_id, want, have) {
+            return
+        }
         let mut sb = StringBuilder.new()
         sb.push_str(tc_cat(code, ": ", what, " expects ", tc_show(want)).as_str())
         sb.push_str(", found ")
@@ -439,12 +1140,12 @@ fn tc_literal_range(prog: Program, inout cx: TcCx, expr_id: i64, want: str) uses
     }
 }
 
-fn tc_want(prog: Program, inout cx: TcCx, expr_id: i64, want: str, code: str, what: str) uses [Alloc] {
+fn tc_want(inout prog: Program, inout cx: TcCx, expr_id: i64, want: str, code: str, what: str) uses [Alloc] {
     if expr_id < 0 {
         return
     }
-    let have = tc_expr(prog, inout cx, expr_id, want)
-    tc_need(prog, inout cx, expr_id, want, have.as_str(), code, what)
+    let have = tc_expr(inout prog, inout cx, expr_id, want)
+    tc_need(inout prog, inout cx, expr_id, want, have.as_str(), code, what)
 }
 
 fn tc_plural(n: i64, word: str) -> String uses [Alloc] {
@@ -461,7 +1162,8 @@ fn tc_check_count(prog: Program, inout cx: TcCx, expr_id: i64, name: str, want: 
 }
 
 // Arguments against declared parameters, after `skip` of them. Fills in the type parameters.
-fn tc_call_args(prog: Program, inout cx: TcCx, expr_id: i64, name: str, params: i64, param_len: i64, skip: i64, names: Vec<String>, inout tys: Vec<String>) uses [Alloc] {
+fn tc_call_args(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, params: i64, param_len: i64, skip: i64, names: Vec<String>, inout tys: Vec<String>) uses [Alloc] {
+    tc_order_args(inout prog, inout cx, expr_id, name, params, param_len, skip)
     let e = prog.exprs[usize.from_i64(expr_id)]
     if !tc_check_count(prog, inout cx, expr_id, name, param_len - skip, e.arg_len) {
         return
@@ -472,11 +1174,11 @@ fn tc_call_args(prog: Program, inout cx: TcCx, expr_id: i64, name: str, params: 
         let p = prog.params[usize.from_i64(params + skip + i)]
         let declared = tc_ty(prog, p.ty)
         let hint = tc_subst(declared.as_str(), names, tys)
-        let have = tc_expr(prog, inout cx, aid, hint.as_str())
+        let have = tc_expr(inout prog, inout cx, aid, hint.as_str())
         tc_unify(declared.as_str(), have.as_str(), names, inout tys)
         let want = tc_subst(declared.as_str(), names, tys)
         let what = tc_cat("argument '", p.name.as_str(), "' of '", name, "'")
-        tc_need(prog, inout cx, aid, want.as_str(), have.as_str(), "E_ARG_MISMATCH", what.as_str())
+        tc_need(inout prog, inout cx, aid, want.as_str(), have.as_str(), "E_ARG_MISMATCH", what.as_str())
         let marked = aid >= 0 && prog.exprs[usize.from_i64(aid)].kind == ExprKind.ExprInoutArg
         if marked && !p.is_inout {
             tc_err(prog, inout cx, aid, tc_cat("E_ARG_MISMATCH: ", what.as_str(), " is not 'inout'", "", ""))
@@ -487,10 +1189,10 @@ fn tc_call_args(prog: Program, inout cx: TcCx, expr_id: i64, name: str, params: 
     }
 }
 
-fn tc_visit_args(prog: Program, inout cx: TcCx, e: ExprNode) uses [Alloc] {
+fn tc_visit_args(inout prog: Program, inout cx: TcCx, e: ExprNode) uses [Alloc] {
     let mut i: i64 = 0
     while i < e.arg_len {
-        let _ = tc_expr(prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], "?")
+        let _ = tc_expr(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], "?")
         i = i + 1
     }
 }
@@ -520,7 +1222,7 @@ fn tc_check_pure(prog: Program, inout cx: TcCx, expr_id: i64, name: str, caps: s
 }
 
 // A call of function `fidx`. `recv` is the type of the receiver of a method, else empty.
-fn tc_call_fn(prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, shown: str, recv: str, expected: str) -> String uses [Alloc] {
+fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, shown: str, recv: str, expected: str) -> String uses [Alloc] {
     let f = prog.fns[usize.from_i64(fidx)]
     let e = prog.exprs[usize.from_i64(expr_id)]
     let names = chk_collect_tparams(prog, f.tp_start, f.tp_len)
@@ -544,7 +1246,7 @@ fn tc_call_fn(prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, shown: str
         }
     }
     tc_check_pure(prog, inout cx, expr_id, shown, f.uses_caps.as_str())
-    tc_call_args(prog, inout cx, expr_id, shown, f.param_start, f.param_len, skip, names, inout tys)
+    tc_call_args(inout prog, inout cx, expr_id, shown, f.param_start, f.param_len, skip, names, inout tys)
     // What the arguments leave open, the place of the call may decide.
     let mut from_place = tc_empty_strs(names.len())
     tc_unify(ret.as_str(), expected, names, inout from_place)
@@ -558,7 +1260,7 @@ fn tc_call_fn(prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, shown: str
     return tc_subst(ret.as_str(), names, tys)
 }
 
-fn tc_builtin_call(prog: Program, inout cx: TcCx, expr_id: i64, name: str, sig: str, recv_args: Vec<String>) -> String uses [Alloc] {
+fn tc_builtin_call(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, sig: str, recv_args: Vec<String>) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let bar = tc_find_byte(sig, 0x7C, 0)
     let mut names: Vec<String> = Vec.new()
@@ -571,13 +1273,13 @@ fn tc_builtin_call(prog: Program, inout cx: TcCx, expr_id: i64, name: str, sig: 
     let params = tc_split(sig.slice(0, bar))
     let open = sig.slice(0, bar).ends_with("..")
     if !open && !tc_check_count(prog, inout cx, expr_id, name, i64.from_usize(params.len()), e.arg_len) {
-        tc_visit_args(prog, inout cx, e)
+        tc_visit_args(inout prog, inout cx, e)
     } else {
         let what = tc_cat("the argument of '", name, "'", "", "")
         let mut i: i64 = 0
         while i < e.arg_len {
             let want = if open { "?".to_string() } else { tc_subst(params[usize.from_i64(i)].as_str(), names, tys) }
-            tc_want(prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], want.as_str(), "E_ARG_MISMATCH", what.as_str())
+            tc_want(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], want.as_str(), "E_ARG_MISMATCH", what.as_str())
             i = i + 1
         }
     }
@@ -632,9 +1334,23 @@ fn tc_unknown_variant(prog: Program, inout cx: TcCx, expr_id: i64, ename: str, v
     tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_VARIANT: enum ", ename, " has no variant '", vname, "'"))
 }
 
-fn tc_struct_lit(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
+fn tc_struct_lit(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let sidx = tc_lookup(cx.structs, e.name.as_str())
+    if sidx < 0 && tc_lookup(cx.fns, e.name.as_str()) >= 0 {
+        // `f(a: 1)` reads like a struct until names are known.
+        let mut args: Vec<i64> = Vec.new()
+        let mut ai: i64 = 0
+        while ai < e.field_init_len {
+            let init = prog.field_inits[usize.from_i64(e.field_init_start + ai)]
+            let arg = p_make_expr_inout(inout prog, init.expr)
+            prog.exprs[usize.from_i64(arg)].name = init.name
+            args.push(arg)
+            ai = ai + 1
+        }
+        tc_replace_call(inout prog, expr_id, e.name.as_str(), args)
+        return tc_expr(inout prog, inout cx, expr_id, expected)
+    }
     if sidx < 0 {
         tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_TYPE: '", e.name.as_str(), "' is not a struct", "", ""))
         return "?".to_string()
@@ -662,10 +1378,10 @@ fn tc_struct_lit(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
         } else {
             seen.push(init.name)
             let declared = tc_ty(prog, prog.fields[usize.from_i64(s.field_start + fi)].ty)
-            let have = tc_expr(prog, inout cx, init.expr, tc_subst(declared.as_str(), names, tys).as_str())
+            let have = tc_expr(inout prog, inout cx, init.expr, tc_subst(declared.as_str(), names, tys).as_str())
             tc_unify(declared.as_str(), have.as_str(), names, inout tys)
             let want = tc_subst(declared.as_str(), names, tys)
-            tc_need(prog, inout cx, init.expr, want.as_str(), have.as_str(), "E_TYPE_MISMATCH", tc_cat("field '", init.name.as_str(), "' of ", e.name.as_str(), "").as_str())
+            tc_need(inout prog, inout cx, init.expr, want.as_str(), have.as_str(), "E_TYPE_MISMATCH", tc_cat("field '", init.name.as_str(), "' of ", e.name.as_str(), "").as_str())
         }
         i = i + 1
     }
@@ -683,18 +1399,38 @@ fn tc_struct_lit(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
         args.push(if ti < tys.len() && tys[ti].len() > 0 { tys[ti] } else { "?".to_string() })
         ti = ti + 1
     }
-    return tc_build(e.name.as_str(), args)
+    let built = tc_build(e.name.as_str(), args)
+    if names.len() > 0 && e.cast_ty.sig_len == 0 && tc_is_known(built.as_str()) {
+        let known = parse_type_text(tc_default(built.as_str()).as_str(), inout prog)
+        prog.exprs[usize.from_i64(expr_id)].cast_ty = known
+    }
+    return built
 }
 
-fn tc_closure(prog: Program, inout cx: TcCx, fidx: i64, expected: str) -> String uses [Alloc] {
+fn tc_is_known(t: str) -> bool {
+    return t.len() > 0 && tc_find_byte(t, 0x3F, 0) == t.len() && tc_find_byte(t, 0x21, 0) == t.len()
+}
+
+fn tc_closure(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, expected: str) -> String uses [Alloc] {
     let f = prog.fns[usize.from_i64(fidx)]
     let saved_len = cx.vars.len()
     let saved_ret = cx.ret_ty
     let saved_seen = cx.ret_seen
+    let hints = if ast_str_eq(tc_head(expected), "fn") { tc_args(expected) } else { tc_empty_strs(0) }
     let mut i: i64 = 0
     while i < f.param_len {
-        let p = prog.params[usize.from_i64(f.param_start + i)]
-        tc_push(inout cx, p.name.as_str(), tc_ty(prog, p.ty).as_str())
+        let pi = usize.from_i64(f.param_start + i)
+        let p = prog.params[pi]
+        if tc_eq(tc_ty(prog, p.ty), "?") {
+            let hint = if i64.from_usize(hints.len()) == f.param_len + 1 { tc_default(hints[usize.from_i64(i)].as_str()) } else { "?".to_string() }
+            if tc_find_byte(hint.as_str(), 0x3F, 0) < hint.len() {
+                tc_err(prog, inout cx, expr_id, tc_cat("E_CANNOT_INFER: write the type of closure parameter '", p.name.as_str(), "'", "", ""))
+            } else {
+                let known = parse_type_text(hint.as_str(), inout prog)
+                prog.params[pi].ty = known
+            }
+        }
+        tc_push(inout cx, p.name.as_str(), tc_ty(prog, prog.params[pi].ty).as_str())
         i = i + 1
     }
     cx.ret_ty = tc_ty(prog, f.ret_ty)
@@ -703,7 +1439,7 @@ fn tc_closure(prog: Program, inout cx: TcCx, fidx: i64, expected: str) -> String
         cx.ret_ty = ea[ea.len() - 1]
     }
     cx.ret_seen = "".to_string()
-    tc_stmts(prog, inout cx, f.body_stmt_start, f.body_stmt_len)
+    tc_stmts(inout prog, inout cx, f.body_stmt_start, f.body_stmt_len)
     let mut ret = cx.ret_ty
     if tc_eq(ret, "?") {
         ret = if cx.ret_seen.len() > 0 { tc_default(cx.ret_seen.as_str()) } else { "()".to_string() }
@@ -717,7 +1453,7 @@ fn tc_closure(prog: Program, inout cx: TcCx, fidx: i64, expected: str) -> String
     return tc_build("fn", args)
 }
 
-fn tc_ident(prog: Program, inout cx: TcCx, expr_id: i64, name: str, expected: str) -> String uses [Alloc] {
+fn tc_ident(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, expected: str) -> String uses [Alloc] {
     let local = tc_var_ty(cx, name)
     if local.len() > 0 {
         return local
@@ -729,7 +1465,7 @@ fn tc_ident(prog: Program, inout cx: TcCx, expr_id: i64, name: str, expected: st
     if fidx >= 0 {
         let f = prog.fns[usize.from_i64(fidx)]
         if f.is_closure {
-            return tc_closure(prog, inout cx, fidx, expected)
+            return tc_closure(inout prog, inout cx, expr_id, fidx, expected)
         }
         return if f.tp_len > 0 { "?".to_string() } else { tc_fn_ty(prog, f.param_start, f.param_len, f.ret_ty) }
     }
@@ -737,13 +1473,13 @@ fn tc_ident(prog: Program, inout cx: TcCx, expr_id: i64, name: str, expected: st
     return if st >= 0 { tc_ty(prog, prog.statics[usize.from_i64(st)].ty) } else { "?".to_string() }
 }
 
-fn tc_binary(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
+fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let op = e.op.as_str()
     if ast_str_eq(op, "&&") || ast_str_eq(op, "||") {
         let what = tc_cat("each side of '", op, "'", "", "")
-        tc_want(prog, inout cx, e.left, "bool", "E_TYPE_MISMATCH", what.as_str())
-        tc_want(prog, inout cx, e.right, "bool", "E_TYPE_MISMATCH", what.as_str())
+        tc_want(inout prog, inout cx, e.left, "bool", "E_TYPE_MISMATCH", what.as_str())
+        tc_want(inout prog, inout cx, e.right, "bool", "E_TYPE_MISMATCH", what.as_str())
         return "bool".to_string()
     }
     let is_eq = ast_str_eq(op, "==") || ast_str_eq(op, "!=")
@@ -753,12 +1489,12 @@ fn tc_binary(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
         // The parser put both operands in casts to the type that names the operation.
         let ty = tc_ty(prog, prog.exprs[usize.from_i64(e.left)].cast_ty)
         let what = tc_cat("wrapping arithmetic on ", ty.as_str(), "", "", "")
-        tc_want(prog, inout cx, prog.exprs[usize.from_i64(e.left)].left, ty.as_str(), "E_ARG_MISMATCH", what.as_str())
-        tc_want(prog, inout cx, prog.exprs[usize.from_i64(e.right)].left, ty.as_str(), "E_ARG_MISMATCH", what.as_str())
+        tc_want(inout prog, inout cx, prog.exprs[usize.from_i64(e.left)].left, ty.as_str(), "E_ARG_MISMATCH", what.as_str())
+        tc_want(inout prog, inout cx, prog.exprs[usize.from_i64(e.right)].left, ty.as_str(), "E_ARG_MISMATCH", what.as_str())
         return ty
     }
-    let lt = tc_expr(prog, inout cx, e.left, hint)
-    let rt = tc_expr(prog, inout cx, e.right, if ast_str_eq(op, "<<") || ast_str_eq(op, ">>") { "?" } else if is_eq { lt.as_str() } else { hint })
+    let lt = tc_expr(inout prog, inout cx, e.left, hint)
+    let rt = tc_expr(inout prog, inout cx, e.right, if ast_str_eq(op, "<<") || ast_str_eq(op, ">>") { "?" } else if is_eq { lt.as_str() } else { hint })
     let l = lt.as_str()
     let r = rt.as_str()
     if ast_str_eq(op, "<<") || ast_str_eq(op, ">>") {
@@ -788,6 +1524,22 @@ fn tc_binary(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
         ok = ok || tc_is_text(t) || ast_str_eq(t, "bool") || ast_str_eq(t, "IoErr")
         let eidx = tc_lookup(cx.enums, t)
         ok = ok || (eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload)
+        if !ok && !ast_str_eq(t, "()") && tc_can_eq(prog, cx, t, 0) {
+            let known = tc_default(t)
+            let f = tc_eq_fn(inout prog, inout cx, known.as_str())
+            let mut args: Vec<i64> = Vec.new()
+            args.push(e.left)
+            args.push(e.right)
+            prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+            let mut target = expr_id
+            if ast_str_eq(op, "!=") {
+                target = tc_copy(inout prog, expr_id)
+                let not = p_make_expr_unary(inout prog, "!", target)
+                tc_replace(inout prog, expr_id, not)
+            }
+            tc_replace_call(inout prog, target, f.as_str(), args)
+            return "bool".to_string()
+        }
     } else if ast_str_eq(op, "%") || ast_str_eq(op, "&") || ast_str_eq(op, "|") || ast_str_eq(op, "^") {
         ok = opaque || tc_is_int(t)
     }
@@ -797,7 +1549,7 @@ fn tc_binary(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
     return if is_cmp { "bool".to_string() } else { both }
 }
 
-fn tc_call(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
+fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let name = e.name.as_str()
     let local = if name.len() > 0 { tc_var_ty(cx, name) } else { "".to_string() }
@@ -811,14 +1563,14 @@ fn tc_call(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
             }
             if ast_str_eq(name, "Some") {
                 let hint = if ast_str_eq(tc_head(expected), "Option") { ea[0] } else { "?".to_string() }
-                let inner = tc_expr(prog, inout cx, first, hint.as_str())
-                tc_need(prog, inout cx, first, hint.as_str(), inner.as_str(), "E_TYPE_MISMATCH", "'Some'")
+                let inner = tc_expr(inout prog, inout cx, first, hint.as_str())
+                tc_need(inout prog, inout cx, first, hint.as_str(), inner.as_str(), "E_TYPE_MISMATCH", "'Some'")
                 return tc_wrap("Option", tc_join(hint.as_str(), inner.as_str()).as_str())
             }
             let is_ok = ast_str_eq(name, "Ok")
             let hint = if is_result { ea[if is_ok { 0 } else { 1 }] } else { "?".to_string() }
-            let inner = tc_expr(prog, inout cx, first, hint.as_str())
-            tc_need(prog, inout cx, first, hint.as_str(), inner.as_str(), "E_TYPE_MISMATCH", if is_ok { "'Ok'" } else { "'Err'" })
+            let inner = tc_expr(inout prog, inout cx, first, hint.as_str())
+            tc_need(inout prog, inout cx, first, hint.as_str(), inner.as_str(), "E_TYPE_MISMATCH", if is_ok { "'Ok'" } else { "'Err'" })
             let settled = tc_join(hint.as_str(), inner.as_str())
             let mut args: Vec<String> = Vec.new()
             args.push(if is_ok { settled } else if is_result { ea[0] } else { "?".to_string() })
@@ -827,27 +1579,27 @@ fn tc_call(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
         }
         if ast_str_eq(name, "assert") {
             if tc_check_count(prog, inout cx, expr_id, name, 1, e.arg_len) {
-                tc_want(prog, inout cx, first, "bool", "E_ARG_MISMATCH", "'assert'")
+                tc_want(inout prog, inout cx, first, "bool", "E_ARG_MISMATCH", "'assert'")
             }
             return "()".to_string()
         }
         if ast_str_eq(name, "panic") || ast_str_eq(name, "println") {
             if tc_check_count(prog, inout cx, expr_id, name, 1, e.arg_len) {
-                tc_want(prog, inout cx, first, "str", "E_ARG_MISMATCH", tc_cat("'", name, "'", "", "").as_str())
+                tc_want(inout prog, inout cx, first, "str", "E_ARG_MISMATCH", tc_cat("'", name, "'", "", "").as_str())
             }
             return if ast_str_eq(name, "panic") { "!".to_string() } else { "()".to_string() }
         }
         if ast_str_eq(name, "assert_eq") {
             if tc_check_count(prog, inout cx, expr_id, name, 2, e.arg_len) {
-                let a = tc_expr(prog, inout cx, first, "?")
+                let a = tc_expr(inout prog, inout cx, first, "?")
                 let second = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
-                tc_want(prog, inout cx, second, a.as_str(), "E_ARG_MISMATCH", "the second argument of 'assert_eq'")
+                tc_want(inout prog, inout cx, second, a.as_str(), "E_ARG_MISMATCH", "the second argument of 'assert_eq'")
             }
             return "()".to_string()
         }
         let fidx = tc_lookup(cx.fns, name)
         if fidx >= 0 {
-            return tc_call_fn(prog, inout cx, expr_id, fidx, name, "", expected)
+            return tc_call_fn(inout prog, inout cx, expr_id, fidx, name, "", expected)
         }
         let xidx = tc_lookup(cx.externs, name)
         if xidx >= 0 {
@@ -855,7 +1607,7 @@ fn tc_call(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
             let names: Vec<String> = Vec.new()
             let mut tys: Vec<String> = Vec.new()
             tc_check_pure(prog, inout cx, expr_id, name, "Ffi")
-            tc_call_args(prog, inout cx, expr_id, name, x.param_start, x.param_len, 0, names, inout tys)
+            tc_call_args(inout prog, inout cx, expr_id, name, x.param_start, x.param_len, 0, names, inout tys)
             return tc_ty(prog, x.ret_ty)
         }
         let sidx = tc_lookup(cx.structs, name)
@@ -868,18 +1620,18 @@ fn tc_call(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
     }
     let mut callee = local
     if callee.len() == 0 {
-        callee = if e.left >= 0 { tc_expr(prog, inout cx, e.left, "?") } else { "?".to_string() }
+        callee = if e.left >= 0 { tc_expr(inout prog, inout cx, e.left, "?") } else { "?".to_string() }
     }
-    return tc_call_value(prog, inout cx, expr_id, callee.as_str(), if name.len() > 0 { name } else { "this function" })
+    return tc_call_value(inout prog, inout cx, expr_id, callee.as_str(), if name.len() > 0 { name } else { "this function" })
 }
 
-fn tc_call_value(prog: Program, inout cx: TcCx, expr_id: i64, callee: str, name: str) -> String uses [Alloc] {
+fn tc_call_value(inout prog: Program, inout cx: TcCx, expr_id: i64, callee: str, name: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     if !ast_str_eq(tc_head(callee), "fn") {
         if !ast_str_eq(callee, "?") {
             tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '", name, "' is ", callee, ", not a function"))
         }
-        tc_visit_args(prog, inout cx, e)
+        tc_visit_args(inout prog, inout cx, e)
         return "?".to_string()
     }
     let sig = tc_args(callee)
@@ -887,14 +1639,14 @@ fn tc_call_value(prog: Program, inout cx: TcCx, expr_id: i64, callee: str, name:
     if tc_check_count(prog, inout cx, expr_id, name, count, e.arg_len) {
         let mut i: i64 = 0
         while i < e.arg_len {
-            tc_want(prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], sig[usize.from_i64(i)].as_str(), "E_ARG_MISMATCH", tc_cat("the argument of '", name, "'", "", "").as_str())
+            tc_want(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], sig[usize.from_i64(i)].as_str(), "E_ARG_MISMATCH", tc_cat("the argument of '", name, "'", "", "").as_str())
             i = i + 1
         }
     }
     return sig[usize.from_i64(count)]
 }
 
-fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
+fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let m = e.name.as_str()
     let recv = prog.exprs[usize.from_i64(e.left)]
@@ -907,7 +1659,7 @@ fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
                 if chk_is_cap_namespace(rname) {
                     tc_check_pure(prog, inout cx, expr_id, shown.as_str(), rname)
                 }
-                return tc_builtin_call(prog, inout cx, expr_id, shown.as_str(), sig.as_str(), none)
+                return tc_builtin_call(inout prog, inout cx, expr_id, shown.as_str(), sig.as_str(), none)
             },
             None => {},
         }
@@ -915,12 +1667,12 @@ fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
             let from = if m.starts_with("from_") { m.slice(5, m.len()) } else { "" }
             if !(tc_is_int(from) || tc_is_float(from)) || ast_str_eq(from, "int") || ast_str_eq(from, "float") {
                 tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: there is no '", shown.as_str(), "'", "", ""))
-                tc_visit_args(prog, inout cx, e)
+                tc_visit_args(inout prog, inout cx, e)
                 return rname.to_string()
             }
             if tc_check_count(prog, inout cx, expr_id, shown.as_str(), 1, e.arg_len) {
                 let a = prog.expr_ids[usize.from_i64(e.arg_start)]
-                tc_want(prog, inout cx, a, from, "E_ARG_MISMATCH", tc_cat("'", shown.as_str(), "'", "", "").as_str())
+                tc_want(inout prog, inout cx, a, from, "E_ARG_MISMATCH", tc_cat("'", shown.as_str(), "'", "", "").as_str())
             }
             return rname.to_string()
         }
@@ -933,7 +1685,7 @@ fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
                     let mut i: i64 = 0
                     while i < e.arg_len {
                         let want = tc_ty(prog, prog.fields[usize.from_i64(vd.field_start + i)].ty)
-                        tc_want(prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], want.as_str(), "E_ARG_MISMATCH", tc_cat("'", shown.as_str(), "'", "", "").as_str())
+                        tc_want(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], want.as_str(), "E_ARG_MISMATCH", tc_cat("'", shown.as_str(), "'", "", "").as_str())
                         i = i + 1
                     }
                 }
@@ -942,21 +1694,21 @@ fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
         }
         let fidx = tc_lookup(cx.fns, tc_cat(rname, "__", m, "", "").as_str())
         if fidx >= 0 {
-            return tc_call_fn(prog, inout cx, expr_id, fidx, shown.as_str(), "", expected)
+            return tc_call_fn(inout prog, inout cx, expr_id, fidx, shown.as_str(), "", expected)
         }
         if eidx >= 0 {
             tc_unknown_variant(prog, inout cx, expr_id, rname, m)
         } else {
             tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", rname, " has no function '", m, "'"))
         }
-        tc_visit_args(prog, inout cx, e)
+        tc_visit_args(inout prog, inout cx, e)
         return "?".to_string()
     }
 
-    let rt = tc_expr(prog, inout cx, e.left, "?")
+    let rt = tc_expr(inout prog, inout cx, e.left, "?")
     let mut r = rt.as_str()
     if ast_str_eq(r, "?") || ast_str_eq(r, "!") {
-        tc_visit_args(prog, inout cx, e)
+        tc_visit_args(inout prog, inout cx, e)
         return "?".to_string()
     }
     if ast_str_eq(r, "int") {
@@ -967,7 +1719,7 @@ fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
     let head = tc_head(r)
     let fidx = tc_lookup(cx.fns, tc_cat(head, "__", m, "", "").as_str())
     if fidx >= 0 {
-        return tc_call_fn(prog, inout cx, expr_id, fidx, m, r, expected)
+        return tc_call_fn(inout prog, inout cx, expr_id, fidx, m, r, expected)
     }
     let builtin = if ast_str_eq(head, "String") { "str" } else if ast_str_eq(head, "[") { "Slice" } else { head }
     match cx.sigs.get(tc_cat(builtin, ".", m, "", "").as_str()) {
@@ -975,7 +1727,7 @@ fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
             if cx.in_contract && !cg_is_read_method(m) && sig.as_str().ends_with("|()") {
                 tc_err(prog, inout cx, expr_id, tc_cat("E_CONTRACT_IMPURE: a contract cannot call '", m, "', which changes its receiver", "", ""))
             }
-            return tc_builtin_call(prog, inout cx, expr_id, m, sig.as_str(), tc_args(r))
+            return tc_builtin_call(inout prog, inout cx, expr_id, m, sig.as_str(), tc_args(r))
         },
         None => {},
     }
@@ -990,7 +1742,7 @@ fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
         while i < s.field_len {
             if ast_str_eq(prog.fields[usize.from_i64(s.field_start + i)].name.as_str(), m) {
                 let fty = tc_field_ty(prog, inout cx, expr_id, r, m)
-                return tc_call_value(prog, inout cx, expr_id, fty.as_str(), m)
+                return tc_call_value(inout prog, inout cx, expr_id, fty.as_str(), m)
             }
             i = i + 1
         }
@@ -998,7 +1750,7 @@ fn tc_method(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> Stri
     if !chk_has_str(cx.tparams, r) {
         tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", r, " has no method '", m, "'"))
     }
-    tc_visit_args(prog, inout cx, e)
+    tc_visit_args(inout prog, inout cx, e)
     return "?".to_string()
 }
 
@@ -1047,7 +1799,7 @@ fn tc_pattern(prog: Program, inout cx: TcCx, scrut_id: i64, scrut: str, arm: Mat
     }
 }
 
-fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
+fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     if expr_id < 0 {
         return "()".to_string()
     }
@@ -1058,18 +1810,18 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
         ExprKind.ExprFloat => return "float".to_string(),
         ExprKind.ExprBool => return "bool".to_string(),
         ExprKind.ExprStr => return "str".to_string(),
-        ExprKind.ExprIdent => return tc_ident(prog, inout cx, expr_id, e.name.as_str(), expected),
-        ExprKind.ExprInoutArg => return tc_expr(prog, inout cx, e.left, expected),
-        ExprKind.ExprBinary => return tc_binary(prog, inout cx, expr_id, expected),
-        ExprKind.ExprCall => return tc_call(prog, inout cx, expr_id, expected),
-        ExprKind.ExprMethod => return tc_method(prog, inout cx, expr_id, expected),
-        ExprKind.ExprStructLit => return tc_struct_lit(prog, inout cx, expr_id, expected),
+        ExprKind.ExprIdent => return tc_ident(inout prog, inout cx, expr_id, e.name.as_str(), expected),
+        ExprKind.ExprInoutArg => return tc_expr(inout prog, inout cx, e.left, expected),
+        ExprKind.ExprBinary => return tc_binary(inout prog, inout cx, expr_id, expected),
+        ExprKind.ExprCall => return tc_call(inout prog, inout cx, expr_id, expected),
+        ExprKind.ExprMethod => return tc_method(inout prog, inout cx, expr_id, expected),
+        ExprKind.ExprStructLit => return tc_struct_lit(inout prog, inout cx, expr_id, expected),
         ExprKind.ExprUnary => {
             if ast_str_eq(e.op.as_str(), "!") {
-                tc_want(prog, inout cx, e.left, "bool", "E_TYPE_MISMATCH", "'!'")
+                tc_want(inout prog, inout cx, e.left, "bool", "E_TYPE_MISMATCH", "'!'")
                 return "bool".to_string()
             }
-            let t = tc_expr(prog, inout cx, e.left, expected)
+            let t = tc_expr(inout prog, inout cx, e.left, expected)
             let u = t.as_str()
             if !(tc_is_int(u) || tc_is_float(u) || ast_str_eq(u, "?") || chk_has_str(cx.tparams, u)) || u.starts_with("u") {
                 tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '-' does not work on ", tc_show(u), "", "", ""))
@@ -1078,7 +1830,7 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
         },
         ExprKind.ExprCast => {
             let to = tc_ty(prog, e.cast_ty)
-            let from = tc_expr(prog, inout cx, e.left, "?")
+            let from = tc_expr(inout prog, inout cx, e.left, "?")
             let f = from.as_str()
             let eidx = tc_lookup(cx.enums, f)
             let ok_from = ast_str_eq(f, "?") || tc_is_int(f) || tc_is_float(f) || ast_str_eq(f, "bool") || chk_has_str(cx.tparams, f) || (eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload)
@@ -1089,7 +1841,7 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
             return to
         },
         ExprKind.ExprTry => {
-            let t = tc_expr(prog, inout cx, e.left, "?")
+            let t = tc_expr(inout prog, inout cx, e.left, "?")
             if tc_eq(t, "?") {
                 return t
             }
@@ -1097,6 +1849,10 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
             let ret = cx.ret_ty
             if ast_str_eq(tc_head(t.as_str()), "Result") {
                 let ra = tc_args(ret.as_str())
+                if ast_str_eq(tc_head(ret.as_str()), "Result") && !tc_fits(ra[1].as_str(), args[1].as_str()) && tc_is_subset(prog, cx, ra[1].as_str(), args[1].as_str()) {
+                    tc_widen_result(inout prog, inout cx, e.left, ra[1].as_str(), args[1].as_str())
+                    return args[0]
+                }
                 if !tc_eq(ret, "?") && (!ast_str_eq(tc_head(ret.as_str()), "Result") || !tc_fits(ra[1].as_str(), args[1].as_str())) {
                     tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '?' passes on an error of type ", args[1].as_str(), ", but this function returns ", ret.as_str(), ""))
                 }
@@ -1106,13 +1862,13 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
             return "?".to_string()
         },
         ExprKind.ExprField => {
-            let base = tc_expr(prog, inout cx, e.left, "?")
+            let base = tc_expr(inout prog, inout cx, e.left, "?")
             return tc_field_ty(prog, inout cx, expr_id, base.as_str(), e.name.as_str())
         },
         ExprKind.ExprEnumLit => {
             let ename = e.op.as_str()
             if tc_var_ty(cx, ename).len() > 0 || tc_lookup(cx.statics, ename) >= 0 {
-                let base = tc_ident(prog, inout cx, expr_id, ename, "?")
+                let base = tc_ident(inout prog, inout cx, expr_id, ename, "?")
                 return tc_field_ty(prog, inout cx, expr_id, base.as_str(), e.name.as_str())
             }
             if tc_lookup(cx.enums, ename) < 0 {
@@ -1131,8 +1887,8 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
             return ename.to_string()
         },
         ExprKind.ExprIndex => {
-            let base = tc_expr(prog, inout cx, e.left, "?")
-            tc_want(prog, inout cx, e.right, "#", "E_TYPE_MISMATCH", "an index")
+            let base = tc_expr(inout prog, inout cx, e.left, "?")
+            tc_want(inout prog, inout cx, e.right, "#", "E_TYPE_MISMATCH", "an index")
             let head = tc_head(base.as_str())
             if ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[") {
                 return tc_arg0(base.as_str())
@@ -1149,8 +1905,8 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
             let mut i: i64 = 0
             while i < e.arg_len {
                 let aid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-                let t = tc_expr(prog, inout cx, aid, elem.as_str())
-                tc_need(prog, inout cx, aid, elem.as_str(), t.as_str(), "E_TYPE_MISMATCH", "an element of this list")
+                let t = tc_expr(inout prog, inout cx, aid, elem.as_str())
+                tc_need(inout prog, inout cx, aid, elem.as_str(), t.as_str(), "E_TYPE_MISMATCH", "an element of this list")
                 elem = tc_join(elem.as_str(), t.as_str())
                 i = i + 1
             }
@@ -1165,29 +1921,35 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
         },
         ExprKind.ExprBlock => {
             let saved = cx.vars.len()
-            tc_stmts(prog, inout cx, e.arg_start, e.arg_len)
-            let t = if e.left < 0 && chk_stmt_range_diverges(prog, e.arg_start, e.arg_len) { "!".to_string() } else { tc_expr(prog, inout cx, e.left, expected) }
+            tc_stmts(inout prog, inout cx, e.arg_start, e.arg_len)
+            let t = if e.left < 0 && chk_stmt_range_diverges(prog, e.arg_start, e.arg_len) { "!".to_string() } else { tc_expr(inout prog, inout cx, e.left, expected) }
             tc_pop_to(inout cx, saved)
             return t
         },
         ExprKind.ExprIf => {
-            tc_want(prog, inout cx, e.left, "bool", "E_TYPE_MISMATCH", "an 'if' condition")
-            let a = tc_expr(prog, inout cx, e.right, expected)
-            let b = tc_expr(prog, inout cx, e.arg_start, tc_join(expected, a.as_str()).as_str())
+            tc_want(inout prog, inout cx, e.left, "bool", "E_TYPE_MISMATCH", "an 'if' condition")
+            let a = tc_expr(inout prog, inout cx, e.right, expected)
+            let b = tc_expr(inout prog, inout cx, e.arg_start, tc_join(expected, a.as_str()).as_str())
             if !tc_fits(a.as_str(), b.as_str()) && !tc_fits(b.as_str(), a.as_str()) {
                 tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: the branches of this 'if' have types ", tc_show(a.as_str()), " and ", tc_show(b.as_str()), ""))
             }
             return tc_join(a.as_str(), b.as_str())
         },
         ExprKind.ExprMatch => {
-            let scrut = tc_expr(prog, inout cx, e.left, "?")
+            let scrut = tc_expr(inout prog, inout cx, e.left, "?")
+            let flat = tc_lower_match(inout prog, inout cx, e.left, scrut.as_str(), e.arg_start, e.arg_len, true)
+            if flat.tail >= 0 {
+                let block = tc_body_block(inout prog, flat)
+                tc_replace(inout prog, expr_id, block)
+                return tc_expr(inout prog, inout cx, expr_id, expected)
+            }
             let mut all = "?".to_string()
             let mut ai: i64 = 0
             while ai < e.arg_len {
                 let arm = prog.match_arms[usize.from_i64(e.arg_start + ai)]
                 let saved = cx.vars.len()
                 tc_pattern(prog, inout cx, e.left, scrut.as_str(), arm)
-                let t = tc_expr(prog, inout cx, arm.tail_expr, tc_join(expected, all.as_str()).as_str())
+                let t = tc_expr(inout prog, inout cx, arm.tail_expr, tc_join(expected, all.as_str()).as_str())
                 tc_pop_to(inout cx, saved)
                 if !tc_fits(all.as_str(), t.as_str()) && !tc_fits(t.as_str(), all.as_str()) {
                     tc_err(prog, inout cx, arm.tail_expr, tc_cat("E_TYPE_MISMATCH: the arms of this 'match' have types ", tc_show(all.as_str()), " and ", tc_show(t.as_str()), ""))
@@ -1200,11 +1962,11 @@ fn tc_expr(prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String
     }
 }
 
-fn tc_stmts(prog: Program, inout cx: TcCx, start: i64, len: i64) uses [Alloc] {
+fn tc_stmts(inout prog: Program, inout cx: TcCx, start: i64, len: i64) uses [Alloc] {
     let saved = cx.vars.len()
     let mut i: i64 = 0
     while i < len {
-        tc_stmt(prog, inout cx, prog.stmt_ids[usize.from_i64(start + i)])
+        tc_stmt(inout prog, inout cx, prog.stmt_ids[usize.from_i64(start + i)])
         i = i + 1
     }
     // The caller of a block expression still needs its locals for the last expression.
@@ -1213,31 +1975,31 @@ fn tc_stmts(prog: Program, inout cx: TcCx, start: i64, len: i64) uses [Alloc] {
     }
 }
 
-fn tc_block(prog: Program, inout cx: TcCx, start: i64, len: i64) uses [Alloc] {
+fn tc_block(inout prog: Program, inout cx: TcCx, start: i64, len: i64) uses [Alloc] {
     let saved = cx.vars.len()
-    tc_stmts(prog, inout cx, start, len)
+    tc_stmts(inout prog, inout cx, start, len)
     tc_pop_to(inout cx, saved)
 }
 
-fn tc_clauses(prog: Program, inout cx: TcCx, start: i64, len: i64, what: str) uses [Alloc] {
+fn tc_clauses(inout prog: Program, inout cx: TcCx, start: i64, len: i64, what: str) uses [Alloc] {
     let was = cx.in_contract
     cx.in_contract = true
     let mut i: i64 = 0
     while i < len {
-        tc_want(prog, inout cx, prog.expr_ids[usize.from_i64(start + i)], "bool", "E_TYPE_MISMATCH", what)
+        tc_want(inout prog, inout cx, prog.expr_ids[usize.from_i64(start + i)], "bool", "E_TYPE_MISMATCH", what)
         i = i + 1
     }
     cx.in_contract = was
 }
 
-fn tc_measure(prog: Program, inout cx: TcCx, expr_id: i64) uses [Alloc] {
+fn tc_measure(inout prog: Program, inout cx: TcCx, expr_id: i64) uses [Alloc] {
     let was = cx.in_contract
     cx.in_contract = true
-    tc_want(prog, inout cx, expr_id, "#", "E_TYPE_MISMATCH", "'decreases'")
+    tc_want(inout prog, inout cx, expr_id, "#", "E_TYPE_MISMATCH", "'decreases'")
     cx.in_contract = was
 }
 
-fn tc_stmt(prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
+fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
     if sid < 0 {
         return
     }
@@ -1247,12 +2009,19 @@ fn tc_stmt(prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
         StmtKind.StmtLet => {
             if s.has_ty {
                 let want = tc_ty(prog, s.ty)
-                tc_want(prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("'", s.name.as_str(), "'", "", "").as_str())
+                tc_want(inout prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("'", s.name.as_str(), "'", "", "").as_str())
                 tc_push(inout cx, s.name.as_str(), want.as_str())
             } else {
-                let t = tc_default(tc_expr(prog, inout cx, s.expr, "?").as_str())
+                let t = tc_default(tc_expr(inout prog, inout cx, s.expr, "?").as_str())
                 tc_literal_range(prog, inout cx, s.expr, t.as_str())
                 tc_push(inout cx, s.name.as_str(), t.as_str())
+                let k = if s.expr < 0 { ExprKind.ExprUnit } else { prog.exprs[usize.from_i64(s.expr)].kind }
+                if (k == ExprKind.ExprMatch || k == ExprKind.ExprIf || k == ExprKind.ExprBlock) && tc_is_known(t.as_str()) && !tc_eq(t, "()") {
+                    // The backends see less through branches, so tell them.
+                    let known = parse_type_text(t.as_str(), inout prog)
+                    prog.stmts[usize.from_i64(sid)].ty = known
+                    prog.stmts[usize.from_i64(sid)].has_ty = true
+                }
             }
         },
         StmtKind.StmtAssign => {
@@ -1261,16 +2030,16 @@ fn tc_stmt(prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 let st = tc_lookup(cx.statics, s.name.as_str())
                 want = if st >= 0 { tc_ty(prog, prog.statics[usize.from_i64(st)].ty) } else { "?".to_string() }
             }
-            tc_want(prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("'", s.name.as_str(), "'", "", "").as_str())
+            tc_want(inout prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("'", s.name.as_str(), "'", "", "").as_str())
         },
         StmtKind.StmtFieldAssign => {
-            let base = tc_expr(prog, inout cx, s.idx_expr, "?")
+            let base = tc_expr(inout prog, inout cx, s.idx_expr, "?")
             let want = tc_field_ty(prog, inout cx, s.idx_expr, base.as_str(), s.field_name.as_str())
-            tc_want(prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("field '", s.field_name.as_str(), "'", "", "").as_str())
+            tc_want(inout prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("field '", s.field_name.as_str(), "'", "", "").as_str())
         },
         StmtKind.StmtIndexAssign => {
-            let base = tc_expr(prog, inout cx, s.target_expr, "?")
-            tc_want(prog, inout cx, s.idx_expr, "#", "E_TYPE_MISMATCH", "an index")
+            let base = tc_expr(inout prog, inout cx, s.target_expr, "?")
+            tc_want(inout prog, inout cx, s.idx_expr, "#", "E_TYPE_MISMATCH", "an index")
             let head = tc_head(base.as_str())
             let mut want = "?".to_string()
             if ast_str_eq(head, "Vec") || ast_str_eq(head, "[") {
@@ -1278,22 +2047,22 @@ fn tc_stmt(prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             } else if !tc_eq(base, "?") {
                 tc_err(prog, inout cx, s.target_expr, tc_cat("E_TYPE_MISMATCH: cannot assign to an element of ", tc_show(base.as_str()), "", "", ""))
             }
-            tc_want(prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", "this element")
+            tc_want(inout prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", "this element")
         },
         StmtKind.StmtIf => {
-            tc_want(prog, inout cx, s.expr, "bool", "E_TYPE_MISMATCH", "an 'if' condition")
-            tc_block(prog, inout cx, s.then_start, s.then_len)
-            tc_block(prog, inout cx, s.else_start, s.else_len)
+            tc_want(inout prog, inout cx, s.expr, "bool", "E_TYPE_MISMATCH", "an 'if' condition")
+            tc_block(inout prog, inout cx, s.then_start, s.then_len)
+            tc_block(inout prog, inout cx, s.else_start, s.else_len)
         },
         StmtKind.StmtWhile => {
-            tc_want(prog, inout cx, s.expr, "bool", "E_TYPE_MISMATCH", "a 'while' condition")
-            tc_clauses(prog, inout cx, s.arm_start, s.arm_len, "'invariant'")
-            tc_measure(prog, inout cx, s.idx_expr)
-            tc_block(prog, inout cx, s.then_start, s.then_len)
+            tc_want(inout prog, inout cx, s.expr, "bool", "E_TYPE_MISMATCH", "a 'while' condition")
+            tc_clauses(inout prog, inout cx, s.arm_start, s.arm_len, "'invariant'")
+            tc_measure(inout prog, inout cx, s.idx_expr)
+            tc_block(inout prog, inout cx, s.then_start, s.then_len)
         },
         StmtKind.StmtForRange => {
-            let a = tc_expr(prog, inout cx, s.expr, "?")
-            let b = tc_expr(prog, inout cx, s.idx_expr, a.as_str())
+            let a = tc_expr(inout prog, inout cx, s.expr, "?")
+            let b = tc_expr(inout prog, inout cx, s.idx_expr, a.as_str())
             if !tc_fits("#", a.as_str()) || !tc_fits("#", b.as_str()) || (!tc_fits(a.as_str(), b.as_str()) && !tc_fits(b.as_str(), a.as_str())) {
                 tc_err(prog, inout cx, s.idx_expr, tc_cat("E_TYPE_MISMATCH: a range needs two integers of one type, found ", tc_show(a.as_str()), " and ", tc_show(b.as_str()), ""))
             }
@@ -1302,12 +2071,12 @@ fn tc_stmt(prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             tc_literal_range(prog, inout cx, s.idx_expr, t.as_str())
             let saved = cx.vars.len()
             tc_push(inout cx, s.name.as_str(), t.as_str())
-            tc_clauses(prog, inout cx, s.arm_start, s.arm_len, "'invariant'")
-            tc_block(prog, inout cx, s.then_start, s.then_len)
+            tc_clauses(inout prog, inout cx, s.arm_start, s.arm_len, "'invariant'")
+            tc_block(inout prog, inout cx, s.then_start, s.then_len)
             tc_pop_to(inout cx, saved)
         },
         StmtKind.StmtForEach => {
-            let base = tc_expr(prog, inout cx, s.expr, "?")
+            let base = tc_expr(inout prog, inout cx, s.expr, "?")
             let head = tc_head(base.as_str())
             let mut elem = "?".to_string()
             if ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[") {
@@ -1317,31 +2086,56 @@ fn tc_stmt(prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             }
             let saved = cx.vars.len()
             tc_push(inout cx, s.name.as_str(), tc_default(elem.as_str()).as_str())
-            tc_block(prog, inout cx, s.then_start, s.then_len)
+            tc_block(inout prog, inout cx, s.then_start, s.then_len)
             tc_pop_to(inout cx, saved)
         },
         StmtKind.StmtReturn => {
             let want = cx.ret_ty
-            let have = tc_expr(prog, inout cx, s.expr, want.as_str())
-            tc_need(prog, inout cx, s.expr, want.as_str(), have.as_str(), "E_RET_MISMATCH", "'return'")
+            let errs = cx.errs.len()
+            let mut have = tc_expr(inout prog, inout cx, s.expr, want.as_str())
+            if ast_str_eq(tc_head(want.as_str()), "Result") && !ast_str_eq(tc_head(have.as_str()), "Result") && !tc_eq(have, "?") && !tc_eq(have, "!") && cx.errs.len() == errs {
+                // In a function that can fail, `return v` means `return Ok(v)`.
+                let mut value = s.expr
+                if value < 0 {
+                    value = p_make_expr_unit(inout prog)
+                    prog.stmts[usize.from_i64(sid)].expr = value
+                }
+                tc_wrap_call(inout prog, value, "Ok")
+                let _ = tc_expr(inout prog, inout cx, value, want.as_str())
+                have = want
+            }
+            tc_need(inout prog, inout cx, s.expr, want.as_str(), have.as_str(), "E_RET_MISMATCH", "'return'")
             cx.ret_seen = if cx.ret_seen.len() == 0 { have } else { tc_join(cx.ret_seen.as_str(), have.as_str()) }
         },
         StmtKind.StmtMatch => {
-            let scrut = tc_expr(prog, inout cx, s.expr, "?")
+            let scrut = tc_expr(inout prog, inout cx, s.expr, "?")
+            let flat = tc_lower_match(inout prog, inout cx, s.expr, scrut.as_str(), s.arm_start, s.arm_len, false)
+            if flat.ids.len() == 1 {
+                prog.stmts[usize.from_i64(sid)] = prog.stmts[usize.from_i64(flat.ids[0])]
+                tc_stmt(inout prog, inout cx, sid)
+                return
+            }
+            if flat.ids.len() > 1 {
+                let block = tc_body_block(inout prog, flat)
+                let whole = p_make_stmt_simple(inout prog, StmtKind.StmtExpr, block, s.line)
+                prog.stmts[usize.from_i64(sid)] = prog.stmts[usize.from_i64(whole)]
+                tc_stmt(inout prog, inout cx, sid)
+                return
+            }
             let mut ai: i64 = 0
             while ai < s.arm_len {
                 let arm = prog.match_arms[usize.from_i64(s.arm_start + ai)]
                 let saved = cx.vars.len()
                 tc_pattern(prog, inout cx, s.expr, scrut.as_str(), arm)
-                tc_block(prog, inout cx, arm.body_start, arm.body_len)
+                tc_block(inout prog, inout cx, arm.body_start, arm.body_len)
                 tc_pop_to(inout cx, saved)
                 ai = ai + 1
             }
         },
-        StmtKind.StmtDefer => tc_block(prog, inout cx, s.then_start, s.then_len),
-        StmtKind.StmtUnsafe => tc_block(prog, inout cx, s.then_start, s.then_len),
+        StmtKind.StmtDefer => tc_block(inout prog, inout cx, s.then_start, s.then_len),
+        StmtKind.StmtUnsafe => tc_block(inout prog, inout cx, s.then_start, s.then_len),
         StmtKind.StmtExpr => {
-            let _ = tc_expr(prog, inout cx, s.expr, "?")
+            let _ = tc_expr(inout prog, inout cx, s.expr, "?")
         },
         StmtKind.StmtBreak => {},
         StmtKind.StmtContinue => {},
@@ -1361,6 +2155,7 @@ fn tc_new(prog: Program) -> TcCx uses [Alloc] {
         ret_ty: "()".to_string(),
         ret_seen: "".to_string(),
         in_contract: false,
+        made: Map.new(),
         file: "".to_string(),
         line: 1,
         errs: Vec.new(),
@@ -1402,13 +2197,13 @@ fn tc_new(prog: Program) -> TcCx uses [Alloc] {
 }
 
 // Every type error, in source order.
-pub fn check_types(prog: Program) -> Vec<CheckDiag> uses [Alloc] {
+pub fn check_types(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
     let mut cx = tc_new(prog)
     let mut i: usize = 0
     while i < prog.statics.len() {
         let st = prog.statics[i]
         cx.line = st.decl_line + 1
-        tc_want(prog, inout cx, st.init_expr, tc_ty(prog, st.ty).as_str(), "E_TYPE_MISMATCH", tc_cat("static '", st.name.as_str(), "'", "", "").as_str())
+        tc_want(inout prog, inout cx, st.init_expr, tc_ty(prog, st.ty).as_str(), "E_TYPE_MISMATCH", tc_cat("static '", st.name.as_str(), "'", "", "").as_str())
         i = i + 1
     }
     i = 0
@@ -1426,14 +2221,27 @@ pub fn check_types(prog: Program) -> Vec<CheckDiag> uses [Alloc] {
                 tc_push(inout cx, p.name.as_str(), tc_ty(prog, p.ty).as_str())
                 pi = pi + 1
             }
-            tc_clauses(prog, inout cx, f.req_start, f.req_len, "'require'")
-            tc_measure(prog, inout cx, f.dec_expr)
+            tc_clauses(inout prog, inout cx, f.req_start, f.req_len, "'require'")
+            tc_measure(inout prog, inout cx, f.dec_expr)
             let n_params = cx.vars.len()
             let ret = cx.ret_ty
             tc_push(inout cx, "result", ret.as_str())
-            tc_clauses(prog, inout cx, f.ens_start, f.ens_len, "'ensure'")
+            tc_clauses(inout prog, inout cx, f.ens_start, f.ens_len, "'ensure'")
             tc_pop_to(inout cx, n_params)
-            tc_stmts(prog, inout cx, f.body_stmt_start, f.body_stmt_len)
+            if cx.ret_ty.as_str().starts_with("Result<(),") && !chk_stmt_range_diverges(prog, f.body_stmt_start, f.body_stmt_len) {
+                // Reaching the end of a function that can fail and gives no value means success.
+                let mut ids: Vec<i64> = Vec.new()
+                let mut bi: i64 = 0
+                while bi < f.body_stmt_len {
+                    ids.push(prog.stmt_ids[usize.from_i64(f.body_stmt_start + bi)])
+                    bi = bi + 1
+                }
+                ids.push(p_make_stmt_simple(inout prog, StmtKind.StmtReturn, -1, f.decl_line + 1))
+                let body = p_append_stmt_ids(inout prog, ids)
+                prog.fns[i].body_stmt_start = body.start
+                prog.fns[i].body_stmt_len = body.len
+            }
+            tc_stmts(inout prog, inout cx, prog.fns[i].body_stmt_start, prog.fns[i].body_stmt_len)
         }
         i = i + 1
     }

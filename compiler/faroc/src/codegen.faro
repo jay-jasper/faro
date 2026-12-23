@@ -4079,6 +4079,17 @@ fn cg_gen_block_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
     return ExprRes(c_expr: res_tmp, ty: res_ty)
 }
 
+// A branch that leaves the function or the loop has no value to store.
+fn cg_emit_branch_value(res_ty: TypeRef, res_tmp: str, value: str, inout out: StringBuilder, indent: i64) {
+    if res_ty.kind != TypeKind.TyUnit && !ast_str_eq(value, "((FaroUnit){0})") {
+        cg_push_indent(inout out, indent)
+        out.push_str(res_tmp)
+        out.push_str(" = ")
+        out.push_str(value)
+        out.push_str(";\n")
+    }
+}
+
 fn cg_gen_if_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
     let mut res_ty = expected_ty
     if res_ty.kind == TypeKind.TyUnit {
@@ -4112,13 +4123,7 @@ fn cg_gen_if_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, expect
     let saved_then_defers = cg.defers.len()
     cg.scope_depth = cg.scope_depth + 1
     let then_r = cg_gen_expr(prog, inout cg, e.right, res_ty, inout out, indent + 4)
-    if res_ty.kind != TypeKind.TyUnit {
-        cg_push_indent(inout out, indent + 4)
-        out.push_str(res_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(then_r.c_expr.as_str())
-        out.push_str(";\n")
-    }
+    cg_emit_branch_value(res_ty, res_tmp.as_str(), then_r.c_expr.as_str(), inout out, indent + 4)
     cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
     cg.scope_depth = cg.scope_depth - 1
     cg_pop_vars_to(inout cg, saved_then)
@@ -4131,13 +4136,7 @@ fn cg_gen_if_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, expect
         let saved_else_defers = cg.defers.len()
         cg.scope_depth = cg.scope_depth + 1
         let else_r = cg_gen_expr(prog, inout cg, e.arg_start, res_ty, inout out, indent + 4)
-        if res_ty.kind != TypeKind.TyUnit {
-            cg_push_indent(inout out, indent + 4)
-            out.push_str(res_tmp.as_str())
-            out.push_str(" = ")
-            out.push_str(else_r.c_expr.as_str())
-            out.push_str(";\n")
-        }
+        cg_emit_branch_value(res_ty, res_tmp.as_str(), else_r.c_expr.as_str(), inout out, indent + 4)
         cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
         cg.scope_depth = cg.scope_depth - 1
         cg_pop_vars_to(inout cg, saved_else)
@@ -4192,13 +4191,7 @@ fn cg_gen_match_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, exp
         cg_emit_match_binds(prog, inout cg, arm, m_cname.as_str(), scrut.ty, inout out, indent)
         if arm.tail_expr >= 0 {
             let arm_r = cg_gen_expr(prog, inout cg, arm.tail_expr, res_ty, inout out, indent + 4)
-            if res_ty.kind != TypeKind.TyUnit {
-                cg_push_indent(inout out, indent + 4)
-                out.push_str(res_tmp.as_str())
-                out.push_str(" = ")
-                out.push_str(arm_r.c_expr.as_str())
-                out.push_str(";\n")
-            }
+            cg_emit_branch_value(res_ty, res_tmp.as_str(), arm_r.c_expr.as_str(), inout out, indent + 4)
         }
         cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent + 4)
         cg.scope_depth = cg.scope_depth - 1
@@ -11612,6 +11605,7 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
                 body_start: 0,
                 body_len: 0,
                 tail_expr: new_tail,
+                pat_id: -1,
             ))
             ai = ai + 1
         }
@@ -11958,6 +11952,7 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
                 body_start: b_start,
                 body_len: arm.body_len,
                 tail_expr: -1,
+                pat_id: -1,
             ))
             ai = ai + 1
         }

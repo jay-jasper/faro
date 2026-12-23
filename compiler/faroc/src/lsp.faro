@@ -929,7 +929,7 @@ fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Fs, Io] {
     if prog.error_msg.len() > 0 {
         diags.push(CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: prog.cur_file))
     } else {
-        diags = check_program_all(prog)
+        diags = check_program_all(inout prog)
     }
 
     let mut sb = StringBuilder.new()

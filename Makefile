@@ -41,9 +41,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
+.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
 	@mkdir -p build
@@ -88,6 +88,13 @@ test-std: build/faroc
 test-compiler: build/faroc
 	@mkdir -p build
 	./build/faroc test --rt runtime -o build/test_faroc $(COMPILER_TEST_SRCS)
+
+# The language the specification describes: programs that use it, and how many files of the
+# specification and its benchmarks the compiler accepts. Raise the number when more pass.
+SPEC_ACCEPTED := 9
+test-lang: build/faroc
+	@for f in compiler/faroc/tests/lang/*_test.faro; do ./build/faroc test --rt runtime $$f || exit 1; done
+	sh tools/spec_accept.sh ./build/faroc $(SPEC_ACCEPTED)
 
 test-c-abi: build/faroc
 	@mkdir -p build

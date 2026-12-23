@@ -212,6 +212,18 @@ pub struct MatchArm {
     pub body_start: i64,
     pub body_len: i64,
     pub tail_expr: i64,
+    // The whole pattern in `pats` when it is more than one level deep; the type checker lowers it.
+    pub pat_id: i64,
+}
+
+// Kinds 0 to 7 are those of MatchArm; 8 binds `name`, 9 is a tuple, 10 the string `name`.
+pub struct PatNode {
+    pub kind: i64,
+    pub enum_name: String,
+    pub name: String,
+    pub int_val: i64,
+    pub sub_start: i64,
+    pub sub_len: i64,
 }
 
 pub enum ExprKind {
@@ -285,6 +297,8 @@ pub struct Program {
     pub stmt_ids: Vec<i64>,
     pub match_arms: Vec<MatchArm>,
     pub match_binds: Vec<String>,
+    pub pats: Vec<PatNode>,
+    pub pat_ids: Vec<i64>,
     pub exprs: Vec<ExprNode>,
     // Where each expression starts: line * 4096 + column, from 0.
     pub expr_pos: Vec<i64>,
@@ -355,6 +369,8 @@ pub fn program_new() -> Program uses [Alloc] {
         stmt_ids: Vec.new(),
         match_arms: Vec.new(),
         match_binds: Vec.new(),
+        pats: Vec.new(),
+        pat_ids: Vec.new(),
         exprs: Vec.new(),
         expr_pos: Vec.new(),
         cur_pos: 0,

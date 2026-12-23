@@ -6,6 +6,8 @@ struct Parser {
     error_msg: String,
     error_line: i64,
     error_col: i64,
+    // Statements that belong before the one just parsed.
+    before: Vec<i64>,
 }
 
 struct IdRange {
@@ -345,8 +347,18 @@ fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
         )
     }
     if p_eat(inout p, TokKind.LParen) {
+        let mut parts: Vec<TypeRef> = Vec.new()
+        while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
+            parts.push(p_parse_type_ref(inout p, inout prog))
+            if !p_eat(inout p, TokKind.Comma) {
+                break
+            }
+        }
         let _ = p_expect(inout p, TokKind.RParen, "')'")
-        return type_ref_unit()
+        if parts.len() < 2 {
+            return if parts.len() == 0 { type_ref_unit() } else { parts[0] }
+        }
+        return p_generic_type(inout prog, p_tuple_name(inout prog, parts.len()).as_str(), parts)
     }
     if p_eat(inout p, TokKind.KwFn) {
         let _ = p_expect(inout p, TokKind.LParen, "'('")
@@ -461,13 +473,168 @@ fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
     return type_ref_simple(kind, name.as_str())
 }
 
+fn p_generic_type(inout prog: Program, name: str, args: Vec<TypeRef>) -> TypeRef {
+    let sig_start = i64.from_usize(prog.type_refs.len())
+    let mut i: usize = 0
+    while i < args.len() {
+        let _ = ast_push_type_ref(inout prog, args[i])
+        i = i + 1
+    }
+    return TypeRef(
+        kind: TypeKind.TyNamed,
+        name: name.to_string(),
+        elem_name: args[0].name,
+        elem_kind: args[0].kind,
+        sig_start: sig_start,
+        sig_len: i64.from_usize(args.len()),
+        array_len: 0,
+    )
+}
+
+fn p_has_struct(prog: Program, name: str) -> bool {
+    let mut i: usize = 0
+    while i < prog.structs.len() {
+        if ast_str_eq(prog.structs[i].name.as_str(), name) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn p_numbered(prefix: str, n: i64) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str(prefix)
+    sb.push_str(n.to_string().as_str())
+    return sb.finish()
+}
+
+// A tuple of n parts is the generic struct `Tuple<n>` with fields f0, f1 and so on.
+fn p_tuple_name(inout prog: Program, n: usize) -> String {
+    let name = p_numbered("Tuple", i64.from_usize(n))
+    if p_has_struct(prog, name.as_str()) {
+        return name
+    }
+    let fstart = i64.from_usize(prog.fields.len())
+    let tstart = i64.from_usize(prog.type_params.len())
+    let mut i: i64 = 0
+    while i < i64.from_usize(n) {
+        let tp = p_numbered("T", i)
+        ast_push_field(inout prog, FieldDef(name: p_numbered("f", i), ty: type_ref_simple(TypeKind.TyNamed, tp.as_str())))
+        ast_push_type_param(inout prog, tp)
+        i = i + 1
+    }
+    ast_push_struct(inout prog, StructDef(
+        name: name,
+        is_pub: true,
+        is_view: false,
+        is_unique: false,
+        is_repr_c: false,
+        is_packed: false,
+        align_bytes: 0,
+        tp_start: tstart,
+        tp_len: i64.from_usize(n),
+        field_start: fstart,
+        field_len: i64.from_usize(n),
+        decl_line: 0,
+        decl_col: 0,
+    ))
+    return name
+}
+
+pub fn ast_find_enum(prog: Program, name: str) -> i64 {
+    let mut i: usize = 0
+    while i < prog.enums.len() {
+        if ast_str_eq(prog.enums[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The error set `A | B` is an enum with one variant for each member, which holds that member.
+fn p_error_set(inout prog: Program, members: Vec<TypeRef>) -> TypeRef {
+    let mut sorted: Vec<TypeRef> = Vec.new()
+    let mut i: usize = 0
+    while i < members.len() {
+        let mut at = sorted.len()
+        let mut seen = false
+        let mut j: usize = 0
+        while j < sorted.len() {
+            let c = p_str_cmp(members[i].name.as_str(), sorted[j].name.as_str())
+            seen = seen || c == 0
+            if c < 0 && j < at {
+                at = j
+            }
+            j = j + 1
+        }
+        if !seen {
+            sorted.push(members[i])
+            j = sorted.len() - 1
+            while j > at {
+                sorted.swap(j, j - 1)
+                j = j - 1
+            }
+        }
+        i = i + 1
+    }
+    if sorted.len() == 1 {
+        return sorted[0]
+    }
+    let mut sb = StringBuilder.new()
+    i = 0
+    while i < sorted.len() {
+        sb.push_str(if i == 0 { "ErrSet_" } else { "_or_" })
+        sb.push_str(sorted[i].name.as_str())
+        i = i + 1
+    }
+    let name = sb.finish()
+    if ast_find_enum(prog, name.as_str()) < 0 {
+        let vstart = i64.from_usize(prog.enum_variants.len())
+        i = 0
+        while i < sorted.len() {
+            let fstart = i64.from_usize(prog.fields.len())
+            ast_push_field(inout prog, FieldDef(name: "f0".to_string(), ty: sorted[i]))
+            ast_push_enum_variant(inout prog, EnumVariantDef(name: sorted[i].name, field_start: fstart, field_len: 1))
+            i = i + 1
+        }
+        ast_push_enum(inout prog, EnumDef(
+            name: name.as_str().to_string(),
+            is_pub: true,
+            var_start: vstart,
+            var_len: i64.from_usize(sorted.len()),
+            has_payload: true,
+            decl_line: 0,
+            decl_col: 0,
+        ))
+    }
+    return type_ref_simple(TypeKind.TyNamed, name.as_str())
+}
+
+fn p_str_cmp(a: str, b: str) -> i64 {
+    let mut i: usize = 0
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            return if a.byte_at(i) < b.byte_at(i) { -1 } else { 1 }
+        }
+        i = i + 1
+    }
+    return if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
 fn p_parse_ret_type(inout p: Parser, inout prog: Program) -> TypeRef {
     if !p_eat(inout p, TokKind.Arrow) {
         return type_ref_unit()
     }
     let ret = p_parse_type_ref(inout p, inout prog)
     if p_eat(inout p, TokKind.Bang) {
-        let err_ty = p_parse_type_ref(inout p, inout prog)
+        let mut members: Vec<TypeRef> = Vec.new()
+        members.push(p_parse_type_ref(inout p, inout prog))
+        while !p.has_error && p_eat(inout p, TokKind.Pipe) {
+            members.push(p_parse_type_ref(inout p, inout prog))
+        }
+        let err_ty = p_error_set(inout prog, members)
         let sig_start = ast_push_type_ref(inout prog, ret)
         let _ = ast_push_type_ref(inout prog, err_ty)
         return TypeRef(
@@ -804,13 +971,22 @@ fn p_make_expr_inout(inout prog: Program, inner: i64) -> i64 {
 fn p_parse_call_args(inout p: Parser, inout prog: Program) -> IdRange {
     let mut arg_ids: Vec<i64> = Vec.new()
     while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
-        let is_inout = p_eat(inout p, TokKind.KwInout)
-        let inner = p_parse_expr(inout p, inout prog, true)
-        if is_inout {
-            arg_ids.push(p_make_expr_inout(inout prog, inner))
-        } else {
-            arg_ids.push(inner)
+        let mut label = "".to_string()
+        if p_at(p, TokKind.Ident) && p_peek(p, 1).kind == TokKind.Colon {
+            label = p_bump(inout p).text
+            let _ = p_bump(inout p)
         }
+        let is_inout = p_eat(inout p, TokKind.KwInout)
+        let mut arg = p_parse_expr(inout p, inout prog, true)
+        if is_inout {
+            arg = p_make_expr_inout(inout prog, arg)
+        }
+        if label.len() > 0 {
+            // The type checker puts named arguments in order and drops the names.
+            arg = p_make_expr_inout(inout prog, arg)
+            prog.exprs[usize.from_i64(arg)].name = label
+        }
+        arg_ids.push(arg)
         if !p_eat(inout p, TokKind.Comma) {
             break
         }
@@ -875,8 +1051,21 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
             return p_make_expr_unit(inout prog)
         }
         let inner = p_parse_expr(inout p, inout prog, true)
+        if !p_at(p, TokKind.Comma) {
+            let _ = p_expect(inout p, TokKind.RParen, "')'")
+            return inner
+        }
+        let mut inits: Vec<FieldInit> = Vec.new()
+        inits.push(FieldInit(name: "f0".to_string(), expr: inner))
+        while !p.has_error && p_eat(inout p, TokKind.Comma) && !p_at(p, TokKind.RParen) {
+            let part = p_parse_expr(inout p, inout prog, true)
+            inits.push(FieldInit(name: p_numbered("f", i64.from_usize(inits.len())), expr: part))
+        }
         let _ = p_expect(inout p, TokKind.RParen, "')'")
-        return inner
+        let n = inits.len()
+        let range = p_append_field_inits(inout prog, inits)
+        p_mark_pos(inout prog, tok)
+        return p_make_expr_struct_lit(inout prog, p_tuple_name(inout prog, n), range)
     }
     if k == TokKind.KwIf {
         return p_parse_if_expr(inout p, inout prog)
@@ -910,15 +1099,15 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
     }
     if k == TokKind.Pipe || k == TokKind.PipePipe {
         let _ = p_bump(inout p)
-        let pstart = i64.from_usize(prog.params.len())
-        let mut pcount: i64 = 0
+        let mut pdefs: Vec<ParamDef> = Vec.new()
         if k == TokKind.Pipe {
             while !p.has_error && !p_at(p, TokKind.Pipe) && !p_at(p, TokKind.Eof) {
                 let pname = p_expect_ident(inout p, "closure parameter name")
-                let _ = p_expect(inout p, TokKind.Colon, "':'")
-                let pty = p_parse_type_ref(inout p, inout prog)
-                ast_push_param(inout prog, ParamDef(name: pname, is_inout: false, is_take: false, ty: pty))
-                pcount = pcount + 1
+                let mut pty = type_ref_simple(TypeKind.TyNamed, "__infer__")
+                if p_eat(inout p, TokKind.Colon) {
+                    pty = p_parse_type_ref(inout p, inout prog)
+                }
+                pdefs.push(ParamDef(name: pname, is_inout: false, is_take: false, ty: pty))
                 if !p_eat(inout p, TokKind.Comma) {
                     break
                 }
@@ -938,6 +1127,13 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
             let mut single: Vec<i64> = Vec.new()
             single.push(ret_sid)
             body = p_append_stmt_ids(inout prog, single)
+        }
+        let pstart = i64.from_usize(prog.params.len())
+        let pcount = i64.from_usize(pdefs.len())
+        let mut pi: usize = 0
+        while pi < pdefs.len() {
+            ast_push_param(inout prog, pdefs[pi])
+            pi = pi + 1
         }
         let cid = ast_next_closure_id(inout prog)
         let mut cname_sb = StringBuilder.new()
@@ -1441,8 +1637,7 @@ fn p_parse_block(inout p: Parser, inout prog: Program) -> IdRange {
     p_skip_semis(inout p)
     let mut ids: Vec<i64> = Vec.new()
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
-        let sid = p_parse_stmt(inout p, inout prog)
-        ids.push(sid)
+        p_push_stmt(inout p, inout prog, inout ids)
         if p_at(p, TokKind.Semi) {
             p_skip_semis(inout p)
         } else if !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
@@ -1464,8 +1659,8 @@ fn p_parse_block_expr(inout p: Parser, inout prog: Program) -> i64 {
     let mut tail_expr: i64 = -1
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
         let k = p_kind(p)
-        if k == TokKind.KwLet || k == TokKind.KwWhile || k == TokKind.KwFor || k == TokKind.KwReturn || k == TokKind.KwBreak || k == TokKind.KwContinue || k == TokKind.KwDefer {
-            ids.push(p_parse_stmt(inout p, inout prog))
+        if k == TokKind.KwLet || k == TokKind.KwWhile || k == TokKind.KwFor || k == TokKind.KwReturn || k == TokKind.KwBreak || k == TokKind.KwContinue || k == TokKind.KwDefer || p_at_fail(p) {
+            p_push_stmt(inout p, inout prog, inout ids)
             if p_at(p, TokKind.Semi) {
                 p_skip_semis(inout p)
             } else if !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
@@ -1573,94 +1768,141 @@ fn p_parse_if_stmt(inout p: Parser, inout prog: Program) -> i64 {
     ))
 }
 
-fn p_parse_match_pattern(inout p: Parser, inout prog: Program) -> MatchArm {
-    let mut pat_kind: i64 = 0
-    let mut pat_enum = "".to_string()
-    let mut pat_variant = "".to_string()
-    let mut pat_bind = "".to_string()
-    let mut bind_start: i64 = 0
-    let mut bind_len: i64 = 0
-    let mut pat_int: i64 = 0
+fn p_add_pat(inout prog: Program, kind: i64, enum_name: str, name: str, int_val: i64, subs: Vec<i64>) -> i64 {
+    let start = i64.from_usize(prog.pat_ids.len())
+    let mut i: usize = 0
+    while i < subs.len() {
+        prog.pat_ids.push(subs[i])
+        i = i + 1
+    }
+    prog.pats.push(PatNode(kind: kind, enum_name: enum_name.to_string(), name: name.to_string(), int_val: int_val, sub_start: start, sub_len: i64.from_usize(subs.len())))
+    return i64.from_usize(prog.pats.len()) - 1
+}
 
-    let tok = p_cur(p)
+// The patterns up to the closing parenthesis; the opening one is already read.
+fn p_parse_sub_patterns(inout p: Parser, inout prog: Program) -> Vec<i64> {
+    let mut subs: Vec<i64> = Vec.new()
+    while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
+        subs.push(p_parse_pattern(inout p, inout prog))
+        if !p_eat(inout p, TokKind.Comma) {
+            break
+        }
+    }
+    let _ = p_expect(inout p, TokKind.RParen, "')'")
+    return subs
+}
+
+fn p_parse_pattern(inout p: Parser, inout prog: Program) -> i64 {
+    let none: Vec<i64> = Vec.new()
+    if !p_enter_depth(inout p) {
+        return p_add_pat(inout prog, 0, "", "", 0, none)
+    }
+    let tok = p_bump(inout p)
+    let text = tok.text.as_str()
+    let mut kind: i64 = 0
+    let mut enum_name = "".to_string()
+    let mut name = "".to_string()
+    let mut int_val: i64 = 0
+    let mut subs = none
     if tok.kind == TokKind.Ident {
-        if ast_str_eq(tok.text.as_str(), "_") {
+        let called = p_at(p, TokKind.LParen)
+        if ast_str_eq(text, "_") {
+            kind = 0
+        } else if called && (ast_str_eq(text, "Ok") || ast_str_eq(text, "Err") || ast_str_eq(text, "Some")) {
             let _ = p_bump(inout p)
-            pat_kind = 0
-        } else if (ast_str_eq(tok.text.as_str(), "Ok") || ast_str_eq(tok.text.as_str(), "Err")) && p_peek(p, 1).kind == TokKind.LParen {
-            let is_ok = ast_str_eq(tok.text.as_str(), "Ok")
-            let _ = p_bump(inout p)
-            let _ = p_bump(inout p)
-            pat_bind = p_expect_ident(inout p, "binding name")
-            let _ = p_expect(inout p, TokKind.RParen, "')'")
-            if is_ok {
-                pat_kind = 2
-            } else {
-                pat_kind = 3
+            subs = p_parse_sub_patterns(inout p, inout prog)
+            if subs.len() != 1 {
+                p_fail(inout p, tok, "'Ok', 'Err' and 'Some' hold one value")
             }
-        } else if ast_str_eq(tok.text.as_str(), "Some") && p_peek(p, 1).kind == TokKind.LParen {
+            kind = if ast_str_eq(text, "Ok") { 2 } else if ast_str_eq(text, "Err") { 3 } else { 6 }
+        } else if ast_str_eq(text, "None") && !called {
+            kind = 7
+        } else if p_at(p, TokKind.Dot) {
+            kind = 1
+            enum_name = tok.text
             let _ = p_bump(inout p)
-            let _ = p_bump(inout p)
-            pat_bind = p_expect_ident(inout p, "binding name")
-            let _ = p_expect(inout p, TokKind.RParen, "')'")
-            pat_kind = 6
-        } else if ast_str_eq(tok.text.as_str(), "None") && p_peek(p, 1).kind != TokKind.LParen {
-            let _ = p_bump(inout p)
-            pat_kind = 7
-        } else if p_peek(p, 1).kind == TokKind.Dot {
-            pat_enum = p_bump(inout p).text
-            let _ = p_bump(inout p)
-            pat_variant = p_expect_ident(inout p, "enum variant")
-            pat_kind = 1
+            name = p_expect_ident(inout p, "enum variant")
             if p_eat(inout p, TokKind.LParen) {
-                bind_start = i64.from_usize(prog.match_binds.len())
-                while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
-                    let bname = p_expect_ident(inout p, "pattern binding")
-                    ast_push_match_bind(inout prog, bname)
-                    bind_len = bind_len + 1
-                    if !p_eat(inout p, TokKind.Comma) {
-                        break
-                    }
-                }
-                let _ = p_expect(inout p, TokKind.RParen, "')'")
+                subs = p_parse_sub_patterns(inout p, inout prog)
             }
-        } else {
+        } else if called || p_is_upper_start(text) {
             p_fail(inout p, tok, "expected match pattern")
+        } else {
+            kind = 8
+            name = tok.text
         }
     } else if tok.kind == TokKind.IntLit {
-        let _ = p_bump(inout p)
-        pat_kind = 4
-        pat_int = tok.int_val
-    } else if tok.kind == TokKind.Minus && p_peek(p, 1).kind == TokKind.IntLit {
-        let _ = p_bump(inout p)
-        let num_tok = p_bump(inout p)
-        pat_kind = 4
-        pat_int = -num_tok.int_val
-    } else if tok.kind == TokKind.KwTrue {
-        let _ = p_bump(inout p)
-        pat_kind = 5
-        pat_int = 1
-    } else if tok.kind == TokKind.KwFalse {
-        let _ = p_bump(inout p)
-        pat_kind = 5
-        pat_int = 0
+        kind = 4
+        int_val = tok.int_val
+    } else if tok.kind == TokKind.Minus && p_at(p, TokKind.IntLit) {
+        kind = 4
+        int_val = -p_bump(inout p).int_val
+    } else if tok.kind == TokKind.KwTrue || tok.kind == TokKind.KwFalse {
+        kind = 5
+        int_val = if tok.kind == TokKind.KwTrue { 1 } else { 0 }
+    } else if tok.kind == TokKind.StrLit {
+        kind = 10
+        name = tok.text
+    } else if tok.kind == TokKind.LParen {
+        kind = 9
+        subs = p_parse_sub_patterns(inout p, inout prog)
+        if subs.len() == 1 {
+            p_leave_depth(inout p)
+            return subs[0]
+        }
     } else {
         p_fail(inout p, tok, "expected match pattern")
     }
+    p_leave_depth(inout p)
+    return p_add_pat(inout prog, kind, enum_name.as_str(), name.as_str(), int_val, subs)
+}
 
-    let _ = p_expect(inout p, TokKind.FatArrow, "'=>'")
+fn p_is_name_pat(prog: Program, pat_id: i64) -> bool {
+    let k = prog.pats[usize.from_i64(pat_id)].kind
+    return k == 0 || k == 8
+}
+
+// An arm holds a pattern of one level itself and refers to `pats` for a deeper one.
+pub fn ast_arm_of_pat(inout prog: Program, pat_id: i64) -> MatchArm uses [Alloc] {
+    let pat = prog.pats[usize.from_i64(pat_id)]
+    let mut flat = pat.kind < 8
+    let mut names: Vec<String> = Vec.new()
+    let mut i: i64 = 0
+    while i < pat.sub_len {
+        let sub_id = prog.pat_ids[usize.from_i64(pat.sub_start + i)]
+        flat = flat && p_is_name_pat(prog, sub_id)
+        let sub = prog.pats[usize.from_i64(sub_id)]
+        names.push(if sub.kind == 0 { "_".to_string() } else { sub.name })
+        i = i + 1
+    }
+    let bind_start = i64.from_usize(prog.match_binds.len())
+    let binds = flat && pat.kind == 1
+    if binds {
+        let mut ni: usize = 0
+        while ni < names.len() {
+            ast_push_match_bind(inout prog, names[ni])
+            ni = ni + 1
+        }
+    }
     return MatchArm(
-        pat_kind: pat_kind,
-        pat_enum: pat_enum,
-        pat_variant: pat_variant,
-        pat_bind: pat_bind,
+        pat_kind: if flat { pat.kind } else { 0 },
+        pat_enum: pat.enum_name,
+        pat_variant: if pat.kind == 1 { pat.name } else { "".to_string() },
+        pat_bind: if flat && !binds && names.len() > 0 { names[0] } else { "".to_string() },
         bind_start: bind_start,
-        bind_len: bind_len,
-        pat_int: pat_int,
+        bind_len: if binds { pat.sub_len } else { 0 },
+        pat_int: pat.int_val,
         body_start: 0,
         body_len: 0,
         tail_expr: -1,
+        pat_id: if flat { -1 } else { pat_id },
     )
+}
+
+fn p_parse_match_pattern(inout p: Parser, inout prog: Program) -> MatchArm {
+    let pat_id = p_parse_pattern(inout p, inout prog)
+    let _ = p_expect(inout p, TokKind.FatArrow, "'=>'")
+    return ast_arm_of_pat(inout prog, pat_id)
 }
 
 fn p_finish_match_arm(pat: MatchArm, body_start: i64, body_len: i64, tail_expr: i64) -> MatchArm {
@@ -1675,6 +1917,7 @@ fn p_finish_match_arm(pat: MatchArm, body_start: i64, body_len: i64, tail_expr: 
         body_start: body_start,
         body_len: body_len,
         tail_expr: tail_expr,
+        pat_id: pat.pat_id,
     )
 }
 
@@ -1684,9 +1927,8 @@ fn p_parse_match_arm(inout p: Parser, inout prog: Program) -> MatchArm {
         let br = p_parse_block(inout p, inout prog)
         return p_finish_match_arm(pat, br.start, br.len, -1)
     }
-    let sid = p_parse_stmt(inout p, inout prog)
     let mut single: Vec<i64> = Vec.new()
-    single.push(sid)
+    p_push_stmt(inout p, inout prog, inout single)
     let br = p_append_stmt_ids(inout prog, single)
     return p_finish_match_arm(pat, br.start, br.len, -1)
 }
@@ -1696,6 +1938,12 @@ fn p_parse_match_expr_arm(inout p: Parser, inout prog: Program) -> MatchArm {
     if p_at(p, TokKind.LBrace) {
         let blk = p_parse_block_expr(inout p, inout prog)
         return p_finish_match_arm(pat, 0, 0, blk)
+    }
+    if p_at_jump(p) {
+        let mut ids: Vec<i64> = Vec.new()
+        p_push_stmt(inout p, inout prog, inout ids)
+        let r = p_append_stmt_ids(inout prog, ids)
+        return p_finish_match_arm(pat, 0, 0, p_make_expr_node(inout prog, ExprKind.ExprBlock, -1, -1, r.start, r.len))
     }
     let expr = p_parse_expr(inout p, inout prog, true)
     return p_finish_match_arm(pat, 0, 0, expr)
@@ -1883,6 +2131,65 @@ fn p_parse_loop_clauses(inout p: Parser, inout prog: Program, for_kind: str, ino
     return p_append_expr_ids(inout prog, inv_ids)
 }
 
+// `fail`, `with` and the like are ordinary identifiers except where a statement can only start with them.
+fn p_at_word(p: Parser, word: str) -> bool {
+    let t = p_cur(p)
+    return t.kind == TokKind.Ident && ast_str_eq(t.text.as_str(), word)
+}
+
+fn p_at_fail(p: Parser) -> bool {
+    let next = p_peek(p, 1).kind
+    return p_at_word(p, "fail") && p_starts_expr(next) && next != TokKind.LParen && next != TokKind.LBracket && next != TokKind.Minus && next != TokKind.Pipe && next != TokKind.PipePipe
+}
+
+fn p_at_jump(p: Parser) -> bool {
+    let k = p_kind(p)
+    return k == TokKind.KwReturn || k == TokKind.KwBreak || k == TokKind.KwContinue || p_at_fail(p)
+}
+
+fn p_push_stmt(inout p: Parser, inout prog: Program, inout ids: Vec<i64>) {
+    let sid = p_parse_stmt(inout p, inout prog)
+    let before = p.before
+    let mut i: usize = 0
+    while i < before.len() {
+        ids.push(before[i])
+        i = i + 1
+    }
+    p.before = Vec.new()
+    ids.push(sid)
+}
+
+fn p_make_let(inout prog: Program, name: String, is_mut: bool, val: i64, line: i64) -> i64 {
+    let sid = p_make_stmt_simple(inout prog, StmtKind.StmtLet, val, line)
+    prog.stmts[usize.from_i64(sid)].name = name
+    prog.stmts[usize.from_i64(sid)].is_mut = is_mut
+    return sid
+}
+
+// `let (a, b) = value` names the value, then each part of it.
+fn p_bind_tuple(inout p: Parser, inout prog: Program, pat_id: i64, tmp: str, is_mut: bool, line: i64) {
+    let pat = prog.pats[usize.from_i64(pat_id)]
+    let mut i: i64 = 0
+    while i < pat.sub_len {
+        let sub_id = prog.pat_ids[usize.from_i64(pat.sub_start + i)]
+        let sub = prog.pats[usize.from_i64(sub_id)]
+        if sub.kind == 8 || sub.kind == 9 {
+            let whole = p_make_expr_ident(inout prog, tmp.to_string())
+            let part = p_make_expr_field(inout prog, whole, p_numbered("f", i))
+            if sub.kind == 8 {
+                p.before.push(p_make_let(inout prog, sub.name, is_mut, part, line))
+            } else {
+                let name = p_numbered("__part", i64.from_usize(prog.stmts.len()))
+                p.before.push(p_make_let(inout prog, name.as_str().to_string(), false, part, line))
+                p_bind_tuple(inout p, inout prog, sub_id, name.as_str(), is_mut, line)
+            }
+        } else if sub.kind != 0 {
+            p_fail(inout p, p_cur(p), "only names, '_' and tuples can stand in this pattern")
+        }
+        i = i + 1
+    }
+}
+
 fn p_parse_stmt(inout p: Parser, inout prog: Program) -> i64 {
     if !p_enter_depth(inout p) {
         return -1
@@ -1899,6 +2206,22 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.KwLet {
         let _ = p_bump(inout p)
         let is_mut = p_eat(inout p, TokKind.KwMut)
+        if p_at(p, TokKind.LParen) {
+            let pat = p_parse_pattern(inout p, inout prog)
+            let _ = p_expect(inout p, TokKind.Eq, "'='")
+            let val = p_parse_expr(inout p, inout prog, true)
+            if p.has_error {
+                return -1
+            }
+            let tmp = p_numbered("__tuple", i64.from_usize(prog.stmts.len()))
+            p.before.push(p_make_let(inout prog, tmp.as_str().to_string(), false, val, stmt_line))
+            p_bind_tuple(inout p, inout prog, pat, tmp.as_str(), is_mut, stmt_line)
+            // The last binding is the statement itself.
+            match p.before.pop() {
+                Some(last) => return last,
+                None => return -1,
+            }
+        }
         let name = p_expect_ident(inout p, "variable name")
         let mut has_ty = false
         let mut ty = type_ref_unit()
@@ -1957,7 +2280,14 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
     }
     if k == TokKind.KwFor {
         let _ = p_bump(inout p)
-        let var_name = p_expect_ident(inout p, "loop variable")
+        let mut var_name = "".to_string()
+        let mut var_pat: i64 = -1
+        if p_at(p, TokKind.LParen) {
+            var_pat = p_parse_pattern(inout p, inout prog)
+            var_name = p_numbered("__item", i64.from_usize(prog.stmts.len()))
+        } else {
+            var_name = p_expect_ident(inout p, "loop variable")
+        }
         let _ = p_expect(inout p, TokKind.KwIn, "'in'")
         let first_expr = p_parse_expr(inout p, inout prog, false)
         if p_at(p, TokKind.DotDotEq) || p_at(p, TokKind.DotDot) {
@@ -1992,7 +2322,18 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
         }
         let mut dec_expr: i64 = -1
         let _ = p_parse_loop_clauses(inout p, inout prog, "in", inout dec_expr)
-        let body = p_parse_block(inout p, inout prog)
+        let mut body = p_parse_block(inout p, inout prog)
+        if var_pat >= 0 && !p.has_error {
+            p_bind_tuple(inout p, inout prog, var_pat, var_name.as_str(), false, stmt_line)
+            let mut ids = p.before
+            p.before = Vec.new()
+            let mut bi: i64 = 0
+            while bi < body.len {
+                ids.push(prog.stmt_ids[usize.from_i64(body.start + bi)])
+                bi = bi + 1
+            }
+            body = p_append_stmt_ids(inout prog, ids)
+        }
         return ast_add_stmt(inout prog, StmtNode(
             kind: StmtKind.StmtForEach,
             name: var_name,
@@ -2019,6 +2360,16 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
             val = p_parse_expr(inout p, inout prog, true)
         }
         return p_make_stmt_simple(inout prog, StmtKind.StmtReturn, val, stmt_line)
+    }
+    if p_at_fail(p) {
+        let _ = p_bump(inout p)
+        let mut args: Vec<i64> = Vec.new()
+        args.push(p_parse_expr(inout p, inout prog, true))
+        p_mark_pos(inout prog, start_tok)
+        let callee = p_make_expr_ident(inout prog, "Err".to_string())
+        let range = p_append_expr_ids(inout prog, args)
+        let err = p_make_expr_call(inout prog, ExprKind.ExprCall, callee, "Err".to_string(), range)
+        return p_make_stmt_simple(inout prog, StmtKind.StmtReturn, err, stmt_line)
     }
     if k == TokKind.KwBreak {
         let _ = p_bump(inout p)
@@ -2748,6 +3099,7 @@ pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
         error_msg: "".to_string(),
         error_line: 0,
         error_col: 0,
+        before: Vec.new(),
     )
     p_skip_semis(inout p)
     while !p.has_error && !p_at(p, TokKind.Eof) {
@@ -2757,4 +3109,19 @@ pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
     if p.has_error {
         ast_set_error_at(inout prog, p.error_msg.as_str(), p.error_line, p.error_col)
     }
+}
+
+// Reads one type from its source spelling.
+pub fn parse_type_text(text: str, inout prog: Program) -> TypeRef uses [Alloc] {
+    let mut p = Parser(
+        tokens: lex_tokens(text),
+        pos: 0,
+        depth: 0,
+        has_error: false,
+        error_msg: "".to_string(),
+        error_line: 0,
+        error_col: 0,
+        before: Vec.new(),
+    )
+    return p_parse_type_ref(inout p, inout prog)
 }

@@ -2290,13 +2290,15 @@ pub fn check_diag_line0(diag: CheckDiag) -> i64 {
     return line
 }
 
-// Everything wrong with the program. Types are checked only once names and moves are sound.
-pub fn check_program_all(prog: Program) -> Vec<CheckDiag> uses [Alloc] {
+// Everything wrong with the program. Type errors count only once names and moves are sound, but
+// types come first: checking them lowers the program to the forms every later step knows.
+pub fn check_program_all(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
+    let type_errs = check_types(inout prog)
     let first = check_program_diag(prog)
     if first.msg.len() > 0 {
         let mut out: Vec<CheckDiag> = Vec.new()
         out.push(CheckDiag(msg: first.msg, line: check_diag_line0(first), col: first.col, file: first.file))
         return out
     }
-    return check_types(prog)
+    return type_errs
 }
