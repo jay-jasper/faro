@@ -17,7 +17,7 @@ pub fn conn_pool_new(host: str, port: i32, max: i64) -> ConnPool uses [Alloc] {
 
 // A connection, which `conn_pool_give` has to get back. Waits while all of them are in use. The server
 // may have closed one that was idle; with `is_fresh` it is a new one.
-pub fn conn_pool_take(p: ConnPool, is_fresh: bool) -> Result<i32, IoErr> uses [Net] {
+pub fn conn_pool_take(p: ConnPool, is_fresh: bool) -> Result<i32, IoErr> uses [Alloc, Net] {
     match p.slots.recv() {
         Some(_) => {},
         None => return Err(IoErr.Other),
@@ -41,7 +41,7 @@ pub fn conn_pool_take(p: ConnPool, is_fresh: bool) -> Result<i32, IoErr> uses [N
 }
 
 // Without `is_ok` the connection is closed, for example when an answer was read only in part.
-pub fn conn_pool_give(p: ConnPool, fd: i32, is_ok: bool) uses [Net] {
+pub fn conn_pool_give(p: ConnPool, fd: i32, is_ok: bool) uses [Alloc, Net] {
     if !is_ok || !p.idle.send(i64.from_i32(fd)) {
         tcp_close(fd)
     }

@@ -539,7 +539,7 @@ fn cli_cc() -> String uses [Alloc, Env] {
     return "cc".to_string()
 }
 
-fn cli_cc_version() -> String uses [Alloc, Process] {
+fn cli_cc_version() -> String uses [Alloc, Env, Process] {
     match Process.exec(cli_cc().as_str(), ["--version".to_string()]) {
         Ok(out) => { return out.stdout },
         Err(_) => {},
@@ -691,7 +691,7 @@ fn cli_trim_objs(limit: usize) uses [Alloc, Fs] {
     }
 }
 
-fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Fs, Process, Io] {
+fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
     out_err = "".to_string()
     let mut args = flags
     let mut cache_ok = false
@@ -739,7 +739,7 @@ fn cli_compile_c11_opts(
     debug_lines: bool,
     release_mode: bool,
     hardened_mode: bool,
-) uses [Alloc, Async, Clock, Fs, Process, Io] {
+) uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -769,11 +769,11 @@ fn cli_compile_c11_opts(
     }
 }
 
-fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) uses [Alloc, Async, Clock, Fs, Process, Io] {
+fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
     cli_compile_c11_opts(out_c, rt_dir, out_bin, debug_lines, false, false).await
 }
 
-fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Fs, Process, Io] {
+fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Env, Fs, Io, Process] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -1240,7 +1240,7 @@ fn cli_report_coverage(cov_path: str, roots: Vec<String>, lcov_path: str, to_std
     }
 }
 
-fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
     let mut emit_c_only = false
     let mut check_leaks = true
     let mut json_out = false
@@ -1890,7 +1890,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
     }
 }
 
-fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
+fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io, Process] {
     let mut check_only = false
     let mut raw_files: Vec<String> = Vec.new()
     let mut i = start_idx
@@ -2016,7 +2016,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
     }
 }
 
-fn cli_cmd_doc(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
+fn cli_cmd_doc(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io, Process] {
     let mut out_path = "".to_string()
     let mut has_out = false
     let mut title = "".to_string()
@@ -2073,7 +2073,7 @@ fn cli_cmd_doc(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
             title = "Faro API Documentation".to_string()
         }
     }
-    let md = generate_markdown_doc(prog, title)
+    let md = generate_markdown_doc(prog, title, raw_files, doc_texts(prog))
     if has_out {
         cli_write_file(out_path.as_str(), md.as_str())
     } else {
@@ -2090,7 +2090,7 @@ fn cli_expand(raw_paths: Vec<String>, include_tests: bool) -> Vec<String> uses [
     return files
 }
 
-fn cli_stop_on(err_msg: str) uses [Io] {
+fn cli_stop_on(err_msg: str) uses [Alloc, Io] {
     if err_msg.len() > 0 {
         cli_eprint_err(err_msg)
         Io.exit(1)

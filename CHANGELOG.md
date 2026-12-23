@@ -68,9 +68,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc audit --sbom <pkg_dir>` prints a reproducible CycloneDX 1.5 SBOM with the source hash, capabilities and unsafe blocks of every package.
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
 - `make test-fuzz-cover`: fuzzing that keeps the inputs which reach new code (17 targets for std, the HTTP server among them, and 3 for the compiler). `FUZZ_TIME=3600` runs it for hours, and `-m` makes a finding small. `make san-races` lets threads do random things to shared values under ThreadSanitizer and AddressSanitizer.
+- A [tutorial](docs/tutorial.md), and a site with it, the guide, the standard library and a playground (`make site`, `make site-serve`). The playground is the compiler itself as one WebAssembly module: programs compile and run in the page, and no server takes part. `make test-site` runs every program of the tutorial through it.
+- `--emit=wasi` compiles programs with `Vec`, `Map`, slices, arrays, `static str` and `to_string()` on `f64` and `f32`. `make test-wasi` compares random programs with what the C backend makes of them.
+- `faroc doc` shows the comment above a definition, one section for each package named, and neither private fields nor what a dependency defines.
+- `E_ENDLESS_TYPE` for a struct or enum that contains itself without a `Vec` between. The C compiler used to find these.
 
 ### Changed
 - **Breaking:** what is not `pub` stays inside its package: functions, methods and fields (`E_PRIVATE`). Other packages can read a `pub` field but not change it (`E_READONLY_FIELD`).
+- **Breaking:** `uses` counts through calls for built-in capabilities too, and `println`, lists, texts and other memory from the heap count as well (`E_MISSING_CAP`). Before, a `pub` function could print, or write files through another function, without saying so, and a limit on a dependency (`allow_caps`) did not see that in its private functions. A private function without `uses` now gets built-in capabilities from its body, and does not have to write them.
 - **Breaking:** a `static mut` needs `unsafe { ... }` and `uses [RawMem]`; a static with an `Atomic`, `SpinLock` or `Mutex` needs `uses [Global]`. A static whose type needs the heap is an error (`E_STATIC_TYPE`), and so is a variable or parameter that holds an `Atomic`.
 - **Breaking:** integer `+`, `-`, `*`, unary `-`, division by zero and out-of-range shifts trap on every backend, for signed and unsigned types. Overflow used to wrap or was undefined in the generated C. Code that relies on wrap-around, such as hashes, needs `T.wrapping_*`.
 - **Breaking:** `faroc build`, `run`, `test`, `bench`, `emit-c` and `verify` refuse programs that `faroc check` rejects. They used to run only the dependency firewall.
@@ -84,6 +89,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- Programs of more than about 600 KB of generated C could fail to build with `internal linkage but is not defined` when they use closures.
+- `Map.clear()` did not compile.
+- A type written without its type arguments (`static F: Atomic = Atomic.new(false)`) could stop the compiler with a trap instead of an error.
+- `faroc build --emit=wasi` says why `main` cannot be compiled. It used to say that `main` is needed.
+- The runtime compiles for `wasm32` again.
 - Found by fuzzing with coverage:
   - `faroc` crashed on a value whose type is not known (`let x = None`, then `x == None`), on a generic type with too few arguments, and on a chain of about 500 calls or operators. These are `E_CANNOT_INFER`, `E_TYPE_ARGS` and, above 256, `E_RECURSION_LIMIT` now.
   - Errors about types in definitions name their file.

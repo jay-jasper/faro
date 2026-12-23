@@ -326,6 +326,7 @@ bool faro_map_insert(FaroMap *m, const void *key, const void *val);
 bool faro_map_insert_old(FaroMap *m, const void *key, const void *val, void *out_old);
 /* Removes key (FBIP/CoW): drops stored key, moves value into *out_val (or drops if NULL). */
 bool faro_map_remove(FaroMap *m, const void *key, void *out_val);
+void faro_map_clear(FaroMap *m);
 
 /* Generational arena / Store with RC-managed handle */
 typedef struct FaroHandle {

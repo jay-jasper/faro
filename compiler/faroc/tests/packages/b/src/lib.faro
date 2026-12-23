@@ -2,7 +2,7 @@ const LIMIT: i64 = 100
 static STEPS: static Slice<i64> = [0, 2]
 pub struct Item { pub name: String }
 pub fn helper(n: i64) -> i64 { return n * LIMIT * STEPS[1] / 2 }
-pub fn parse(s: str) -> Item
+pub fn parse(s: str) -> Item uses [Alloc]
     contract { require s.len() > 0 }
 { return Item(name: s.to_string()) }
 pub fn each(parse: i64, f: fn(i64) -> i64) -> i64 { return f(parse) + parse }

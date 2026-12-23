@@ -46,7 +46,7 @@ pub fn chan_new() -> ChanI64 uses [Alloc] {
     return ChanI64.new()
 }
 
-pub fn chan_send(c: ChanI64, val: i64) -> bool {
+pub fn chan_send(c: ChanI64, val: i64) -> bool uses [Alloc] {
     return c.send(val)
 }
 
@@ -81,7 +81,7 @@ pub fn chan_str_new() -> ChanStr uses [Alloc] {
     return ChanStr.new()
 }
 
-pub fn chan_str_send(c: ChanStr, val: String) -> bool {
+pub fn chan_str_send(c: ChanStr, val: String) -> bool uses [Alloc] {
     return c.send(val)
 }
 

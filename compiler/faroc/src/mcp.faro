@@ -323,13 +323,13 @@ fn mcp_tool_verify(id_str: str, code: str) -> String uses [Alloc, Clock, Env, Fs
     return mcp_wrap_tool_text(id_str, report.as_str(), false)
 }
 
-fn mcp_tool_doc(id_str: str, code: str, path: str) -> String uses [Alloc, Fs] {
+fn mcp_tool_doc(id_str: str, code: str, path: str) -> String uses [Alloc, Fs, Process] {
     if code.len() > 0 {
         let prog = mcp_parse_code(code)
         if prog.error_msg.len() > 0 {
             return mcp_wrap_tool_text(id_str, prog.error_msg.as_str(), true)
         }
-        let md = generate_markdown_doc(prog, "Faro API Documentation".to_string())
+        let md = generate_markdown_doc(prog, "Faro API Documentation".to_string(), ["".to_string()], Map.new())
         return mcp_wrap_tool_text(id_str, md.as_str(), false)
     }
     if path.len() > 0 {
@@ -337,7 +337,7 @@ fn mcp_tool_doc(id_str: str, code: str, path: str) -> String uses [Alloc, Fs] {
         if prog.error_msg.len() > 0 {
             return mcp_wrap_tool_text(id_str, prog.error_msg.as_str(), true)
         }
-        let md = generate_markdown_doc(prog, path.to_string())
+        let md = generate_markdown_doc(prog, path.to_string(), [path.to_string()], doc_texts(prog))
         return mcp_wrap_tool_text(id_str, md.as_str(), false)
     }
     return mcp_wrap_tool_text(id_str, "missing 'code' or 'path' argument", true)

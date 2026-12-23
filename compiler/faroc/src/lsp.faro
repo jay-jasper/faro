@@ -386,7 +386,7 @@ fn lsp_contains_str(hay: str, needle: str) -> bool {
     return false
 }
 
-pub fn cli_format_faro_source(src: str) -> String {
+pub fn cli_format_faro_source(src: str) -> String uses [Alloc] {
     let n = src.len()
     let mut lines: Vec<String> = Vec.new()
     let mut indent_level: i64 = 0
@@ -917,7 +917,7 @@ pub fn lsp_find_def_in_text(text: str, word: str, inout out_line: i64, inout out
     return false
 }
 
-fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
+fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
     let prog = lsp_parse_package(uri, text, docs)
 
     let mut diags: Vec<CheckDiag> = Vec.new()
@@ -2450,7 +2450,7 @@ fn lsp_push_fix(inout sb: StringBuilder, uri: str, text: str, title: str, from: 
     sb.push_str("}]}}}")
 }
 
-pub fn lsp_code_actions_json(uri: str, text: str, docs: Map<String, String>) -> String uses [Alloc, Fs] {
+pub fn lsp_code_actions_json(uri: str, text: str, docs: Map<String, String>) -> String uses [Alloc, Fs, Process] {
     let mut prog = lsp_parse_package(uri, text, docs)
     if prog.error_msg.len() > 0 {
         return "[]".to_string()
@@ -2515,7 +2515,7 @@ pub fn lsp_code_actions_json(uri: str, text: str, docs: Map<String, String>) -> 
     return sb.finish()
 }
 
-fn lsp_handle_code_action(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
+fn lsp_handle_code_action(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
     let uri = lsp_extract_str(body, "uri")
     let mut result_json = "[]".to_string()
     if uri.len() > 0 {
@@ -2536,7 +2536,7 @@ fn lsp_handle_code_action(id_str: str, body: str, docs: Map<String, String>) use
     lsp_send(resp.as_str())
 }
 
-pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
+pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
     let mut docs: Map<String, String> = Map.new()
     let mut running = true
     while running {

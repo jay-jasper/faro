@@ -1,27 +1,1145 @@
-# Faro Standard Library API Reference (23 Packages)
+# Faro Standard Library API Reference
 
-## Structs
+## std/cli
 
-### `pub struct DequeI64`
+### Structs
+
+#### `pub struct CliOpt`
+
+- `key: String`
+- `val: String`
+
+#### `pub struct CliArgs`
+
+- `flags: Vec<String>`
+- `opts: Vec<CliOpt>`
+- `positionals: Vec<String>`
+
+### Functions
+
+#### `pub fn cli_parse(argv: Vec<String>, value_flags: Vec<String>) -> CliArgs`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn cli_has_flag(args: CliArgs, name: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn cli_get_opt(args: CliArgs, key: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn cli_positional_count(args: CliArgs) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn cli_positional_at(args: CliArgs, idx: i64) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+## std/collections
+
+### Structs
+
+#### `pub struct DequeI64`
 
 - `buf: Vec<i64>`
 - `head: usize`
 - `len: usize`
 
-### `pub struct OrderedEntry`
+#### `pub struct OrderedEntry`
 
 - `key: String`
 - `val: String`
 
-### `pub struct OrderedMap`
+#### `pub struct OrderedMap`
 
 - `entries: Vec<OrderedEntry>`
 
-### `pub struct StringSet`
+#### `pub struct StringSet`
 
 - `items: Vec<String>`
 
-### `pub struct JsonVal`
+### Functions
+
+#### `pub fn deque_new() -> DequeI64`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn deque_len(d: DequeI64) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn deque_is_empty(d: DequeI64) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn deque_push_back(inout d: DequeI64, val: i64)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn deque_push_front(inout d: DequeI64, val: i64)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn deque_pop_front(inout d: DequeI64) -> Option<i64>`
+
+- Effects: `pure`
+
+#### `pub fn deque_pop_back(inout d: DequeI64) -> Option<i64>`
+
+- Effects: `pure`
+
+#### `pub fn deque_peek_front(d: DequeI64) -> Option<i64>`
+
+- Effects: `pure`
+
+#### `pub fn deque_peek_back(d: DequeI64) -> Option<i64>`
+
+- Effects: `pure`
+
+#### `pub fn vec_map_i64(xs: Vec<i64>, f: fn(i64) -> i64) -> Vec<i64>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn vec_filter_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> Vec<i64>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn vec_fold_i64(xs: Vec<i64>, init: i64, f: fn(i64, i64) -> i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn vec_any_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn vec_all_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn ordered_map_new() -> OrderedMap`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn ordered_map_len(m: OrderedMap) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn ordered_map_is_empty(m: OrderedMap) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn ordered_map_set(inout m: OrderedMap, key: str, val: str)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn ordered_map_get(m: OrderedMap, key: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn ordered_map_contains(m: OrderedMap, key: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn ordered_map_remove(inout m: OrderedMap, key: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn ordered_map_keys(m: OrderedMap) -> Vec<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn string_set_new() -> StringSet`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn string_set_len(s: StringSet) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn string_set_insert(inout s: StringSet, item: str) -> bool`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn string_set_contains(s: StringSet, item: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn string_set_remove(inout s: StringSet, item: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn string_set_union(a: StringSet, b: StringSet) -> StringSet`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn string_set_intersection(a: StringSet, b: StringSet) -> StringSet`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn sort_i64(xs: Vec<i64>) -> Vec<i64>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn sort_strings(xs: Vec<String>) -> Vec<String>`
+
+- Effects: `uses [Alloc]`
+
+## std/compress
+
+### Functions
+
+#### `pub fn adler32(s: str) -> u32`
+
+- Effects: `pure`
+
+#### `pub fn compress_lz77(input: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn lz77_decompress_bounded(data: String, max_output_bytes: i64) -> Result<String, String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn decompress_lz77(compressed: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+## std/core
+
+### Functions
+
+#### `pub fn is_ascii_digit(b: u8) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn is_ascii_upper(b: u8) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn is_ascii_lower(b: u8) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn is_ascii_alpha(b: u8) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn is_ascii_alnum(b: u8) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn is_ascii_hex(b: u8) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn is_ascii_whitespace(b: u8) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn to_ascii_upper(b: u8) -> u8`
+
+- Effects: `pure`
+
+#### `pub fn to_ascii_lower(b: u8) -> u8`
+
+- Effects: `pure`
+
+#### `pub fn hex_digit_value(b: u8) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn min_i64(a: i64, b: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn max_i64(a: i64, b: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn clamp_i64(val: i64, lo: i64, hi: i64) -> i64`
+
+- Effects: `pure`
+- Contract: `contract` (1 require, 1 ensure)
+
+#### `pub fn abs_i64(x: i64) -> i64`
+
+- Effects: `pure`
+- Contract: `contract` (1 require, 1 ensure)
+
+#### `pub fn signum_i64(x: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn gcd_i64(a: i64, b: i64) -> i64`
+
+- Effects: `pure`
+- Contract: `contract` (1 require, 1 ensure)
+
+#### `pub fn lcm_i64(a: i64, b: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn pow_u64(base: u64, exp: u32) -> u64`
+
+- Effects: `pure`
+
+#### `pub fn is_power_of_two_u64(x: u64) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn is_sorted_i64(xs: Slice<i64>) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn binary_search_i64(xs: Slice<i64>, target: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn lower_bound_i64(xs: Slice<i64>, target: i64) -> i64`
+
+- Effects: `pure`
+
+## std/crypto
+
+### Functions
+
+#### `pub fn x25519(secret: str, public: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn x25519_public(secret: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn ed25519_public(seed: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn ed25519_sign(seed: str, msg: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn ed25519_verify(public: str, msg: str, signature: str) -> bool`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn crc32(s: str) -> u32`
+
+- Effects: `pure`
+
+#### `pub fn pbkdf2_hmac_sha256_hex(password: str, salt: str, iterations: i64, dk_len: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn chacha20_xor(key: Vec<u8>, counter: u32, nonce: Vec<u8>, input: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn chacha20_poly1305_seal(key: str, nonce: str, plain: str, aad: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn chacha20_poly1305_open(key: str, nonce: str, sealed: str, aad: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn sha256_bytes(msg: str) -> Vec<u8>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn sha256_hex(msg: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn hmac_sha256_hex(key: str, msg: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn hmac_sha256(key: str, msg: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn hkdf_sha256(secret: str, salt: str, info: str, len: usize) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn sha512(msg: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn sha512_hex(msg: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn ct_eq_str(a: str, b: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn random_bytes(n: usize) -> String`
+
+- Effects: `uses [Alloc, Rand]`
+
+#### `pub fn random_hex(byte_len: i64) -> String`
+
+- Effects: `uses [Alloc, Rand]`
+
+## std/csv
+
+### Structs
+
+#### `pub struct CsvRow`
+
+- `cols: Vec<String>`
+
+### Functions
+
+#### `pub fn csv_parse_line_bounded(line: str, max_fields: usize) -> Option<Vec<String>>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn csv_parse_line(line: str) -> Vec<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn csv_format_row(fields: Vec<String>) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn csv_parse_table_bounded(src: str, max_rows: usize, max_fields: usize) -> Option<Vec<CsvRow>>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn csv_parse_table(src: str) -> Vec<CsvRow>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn csv_format_table(rows: Vec<CsvRow>) -> String`
+
+- Effects: `uses [Alloc]`
+
+## std/db
+
+### Structs
+
+#### `pub struct Db`
+
+- `kv: KvStore`
+
+#### `pub struct DbRecord`
+
+- `collection: String`
+- `id: String`
+- `doc: String`
+
+### Functions
+
+#### `pub fn db_open(path: str) -> Db`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn db_put(inout db: Db, collection: str, id: str, doc: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn db_get(db: Db, collection: str, id: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn db_delete(inout db: Db, collection: str, id: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn db_list_collection(db: Db, collection: str) -> Vec<DbRecord>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn db_find_containing(db: Db, collection: str, needle: str) -> Vec<DbRecord>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn db_count(db: Db, collection: str) -> i64`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn db_compact(inout db: Db) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+## std/fs
+
+### Functions
+
+#### `pub fn fs_exists(path: str) -> bool`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_is_dir(path: str) -> bool`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_read_text(path: str) -> Result<String, IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn fs_write_text(path: str, content: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_ensure_dir(path: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_remove_file(path: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_remove_dir(path: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_list_dir(path: str) -> Result<Vec<String>, IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn fs_read_lines(path: str) -> Result<Vec<String>, IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn fs_write_lines(path: str, lines: Vec<String>) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn fs_copy_file(src: str, dst: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn fs_walk_files(dir: str) -> Vec<String>`
+
+- Effects: `uses [Alloc, Fs]`
+
+## std/http
+
+### Structs
+
+#### `pub struct HpackDecoder`
+
+#### `pub struct RouteMatch`
+
+- `matched: bool`
+- `params: Map<String, String>`
+
+#### `pub struct HttpLimits`
+
+A server for HTTP/1.1 and HTTP/2 (without TLS, "h2c with prior knowledge"). Each connection, and each
+request of HTTP/2, is a task of one thread. For more threads, give each a call of `http_serve` with
+the same server.
+
+- `head: usize`
+- `idle_ms: i64`
+- `connections: i64`
+- `streams: i64`
+
+#### `pub struct HttpServer`
+
+#### `pub struct HttpExchange`
+
+- `method: String`
+- `path: String`
+- `headers: Vec<HttpHeader>`
+
+#### `pub struct SplitUrl`
+
+- `path: String`
+- `query: String`
+
+### Functions
+
+#### `pub fn http_format_get_request(host: str, path: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_format_request(method: str, host: str, path: str, content_type: str, body: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_format_cors_response(status: i64, content_type: str, body: str, allow_origin: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_read_response(fd: i32) -> HttpResponse`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_get(host: str, port: i32, path: str) -> HttpResponse`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_post(host: str, port: i32, path: str, content_type: str, body: str) -> HttpResponse`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_pool_send(p: ConnPool, method: str, path: str, headers: Vec<HttpHeader>, body: str, max: usize) -> HttpResponse`
+
+Requests over connections that stay open. Tasks and threads can share a pool.
+An answer that is not complete has `ok: false`, as with `http_get`.
+
+- Effects: `uses [Alloc, Async, Net]`
+
+#### `pub fn http_pool_get(p: ConnPool, path: str) -> HttpResponse`
+
+- Effects: `uses [Alloc, Async, Net]`
+
+#### `pub fn route_match(pattern: str, path: str) -> RouteMatch`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_default_limits() -> HttpLimits`
+
+- Effects: `pure`
+
+#### `pub fn http_listen(host: str, port: i32, limits: HttpLimits) -> Result<HttpServer, IoErr>`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_port(server: HttpServer) -> i32`
+
+Ends every `http_serve` of this server within moments: requests that run come to their end, idle
+connections close.
+
+- Effects: `uses [Net]`
+
+#### `pub fn http_stop(server: HttpServer)`
+
+One cell for each connection: its descriptor while it is idle, else -1.
+
+- Effects: `pure`
+
+#### `pub fn http_serve(server: HttpServer, handler: fn(HttpExchange) -> HttpExchange)`
+
+- Effects: `uses [Alloc, Async, Clock, Net]`
+
+#### `pub fn http_close(server: HttpServer)`
+
+- Effects: `uses [Net]`
+
+#### `pub fn http_next(inout x: HttpExchange) -> Result<String, IoErr>`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_body(inout x: HttpExchange, max: usize) -> Result<String, IoErr>`
+
+Adds a header to the answer. Call it before `http_reply` or `http_start`. False if the name or the
+value cannot be in a header, or if the server sets this one itself.
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_put_header(inout x: HttpExchange, name: str, value: str) -> bool`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_reply(inout x: HttpExchange, status: i64, content_type: str, body: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_start(inout x: HttpExchange, status: i64, content_type: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_write(inout x: HttpExchange, part: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn url_encode(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn url_decode(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn split_path_and_query(target: str) -> SplitUrl`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn parse_query_string(qs: str) -> Map<String, String>`
+
+- Effects: `uses [Alloc]`
+
+## std/jwt
+
+### Structs
+
+#### `pub struct JwtVerifyResult`
+
+- `valid: bool`
+- `header_json: String`
+- `payload_json: String`
+- `error: String`
+
+### Functions
+
+#### `pub fn base64url_encode_bytes(bytes: Vec<u8>) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn base64url_encode_str(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn base64url_decode_str(s: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn jwt_sign_hs256(payload_json: str, secret: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn jwt_verify_hs256(token: str, secret: str) -> JwtVerifyResult`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn jwt_verify_hs256_strict(token: str, secret: str, now_unix: i64) -> JwtVerifyResult`
+
+- Effects: `uses [Alloc]`
+
+## std/kv
+
+### Structs
+
+#### `pub struct KvStore`
+
+- `path: String`
+- `data: Map<String, String>`
+- `keys: Vec<String>`
+- `recovered_corrupt: i64`
+
+### Functions
+
+#### `pub fn kv_open(path: str) -> KvStore`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn kv_put(inout db: KvStore, key: str, val: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn kv_get(db: KvStore, key: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn kv_delete(inout db: KvStore, key: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn kv_len(db: KvStore) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn kv_compact(inout db: KvStore) -> Result<(), IoErr>`
+
+- Effects: `uses [Alloc, Fs]`
+
+## std/log
+
+### Structs
+
+#### `pub struct LogField`
+
+- `key: String`
+- `val: String`
+
+### Enums
+
+#### `pub enum LogLevel`
+
+- `Debug`
+- `Info`
+- `Warn`
+- `Error`
+
+### Functions
+
+#### `pub fn log_level_rank(lvl: LogLevel) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn log_level_name(lvl: LogLevel) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn log_should_emit(lvl: LogLevel, min_lvl: LogLevel) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn log_format_text(lvl: LogLevel, target: str, msg: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn log_format_json(lvl: LogLevel, target: str, msg: str, fields: Vec<LogField>) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn log_emit(lvl: LogLevel, min_lvl: LogLevel, target: str, msg: str)`
+
+- Effects: `uses [Alloc, Io]`
+
+## std/net
+
+### Structs
+
+#### `pub struct HttpHeader`
+
+- `name: String`
+- `value: String`
+
+#### `pub struct HttpRequest`
+
+- `ok: bool`
+- `method: String`
+- `path: String`
+- `version: String`
+- `headers: Vec<HttpHeader>`
+- `body: String`
+
+#### `pub struct HttpResponse`
+
+- `ok: bool`
+- `status: i64`
+- `reason: String`
+- `headers: Vec<HttpHeader>`
+- `body: String`
+
+#### `pub struct ConnPool`
+
+Connections to one server that several tasks or threads share, for HTTP, databases and the like.
+
+### Functions
+
+#### `pub fn http_status_reason(status: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_parse_request(raw: str) -> HttpRequest`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_format_response(status: i64, content_type: str, body: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_parse_response(raw: str) -> HttpResponse`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_get_header(headers: Vec<HttpHeader>, name: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn conn_pool_new(host: str, port: i32, max: i64) -> ConnPool`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn conn_pool_take(p: ConnPool, is_fresh: bool) -> Result<i32, IoErr>`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn conn_pool_give(p: ConnPool, fd: i32, is_ok: bool)`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn conn_pool_close(p: ConnPool)`
+
+A closed channel still gives what is in it.
+
+- Effects: `uses [Net]`
+
+#### `pub fn conn_pool_host(p: ConnPool) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn tcp_listen_ephemeral(host: str) -> Result<i32, IoErr>`
+
+- Effects: `uses [Net]`
+
+#### `pub fn tcp_local_port(fd: i32) -> i32`
+
+- Effects: `uses [Net]`
+
+#### `pub fn tcp_connect(host: str, port: i32) -> Result<i32, IoErr>`
+
+- Effects: `uses [Net]`
+
+#### `pub fn tcp_accept(listener_fd: i32) -> Result<i32, IoErr>`
+
+- Effects: `uses [Net]`
+
+#### `pub fn tcp_write_all(fd: i32, data: str) -> Result<i64, IoErr>`
+
+- Effects: `uses [Net]`
+
+#### `pub fn tcp_read_chunk(fd: i32, max_bytes: i64) -> Result<String, IoErr>`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn tcp_shutdown(fd: i32, is_write: bool)`
+
+- Effects: `uses [Net]`
+
+#### `pub fn tcp_close(fd: i32)`
+
+- Effects: `uses [Net]`
+
+## std/path
+
+### Functions
+
+#### `pub fn path_is_abs(p: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn path_join(a: str, b: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn path_normalize(p: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn path_parent(p: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn path_file_name(p: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn path_extension(p: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn path_stem(p: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn path_with_extension(p: str, ext: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn path_safe_join(base_dir: str, user_rel: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+## std/regex
+
+### Structs
+
+#### `pub struct RegexMatch`
+
+- `matched: bool`
+- `start: i64`
+- `end: i64`
+- `text: String`
+
+### Functions
+
+#### `pub fn regex_is_match(pattern: str, text: str) -> bool`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn regex_find(pattern: str, text: str) -> RegexMatch`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn regex_find_all(pattern: str, text: str) -> Vec<String>`
+
+- Effects: `uses [Alloc]`
+
+## std/sync
+
+### Functions
+
+#### `pub fn atomic_counter_new(initial: i64) -> AtomicI64`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn atomic_load(a: AtomicI64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn atomic_store(a: AtomicI64, val: i64)`
+
+- Effects: `pure`
+
+#### `pub fn atomic_inc(a: AtomicI64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn atomic_dec(a: AtomicI64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn atomic_add(a: AtomicI64, delta: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn atomic_cas(a: AtomicI64, expected: i64, desired: i64) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn mutex_counter_new(initial: i64) -> MutexI64`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn mutex_get(m: MutexI64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn mutex_set(m: MutexI64, val: i64)`
+
+- Effects: `pure`
+
+#### `pub fn mutex_add(m: MutexI64, delta: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn chan_new() -> ChanI64`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn chan_send(c: ChanI64, val: i64) -> bool`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn chan_try_recv(c: ChanI64) -> Option<i64>`
+
+- Effects: `pure`
+
+#### `pub fn chan_recv(c: ChanI64) -> Option<i64>`
+
+- Effects: `pure`
+
+#### `pub fn chan_close(c: ChanI64)`
+
+- Effects: `pure`
+
+#### `pub fn chan_len(c: ChanI64) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn chan_drain_all(c: ChanI64) -> Vec<i64>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn chan_str_new() -> ChanStr`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn chan_str_send(c: ChanStr, val: String) -> bool`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn chan_str_try_recv(c: ChanStr) -> Option<String>`
+
+- Effects: `pure`
+
+#### `pub fn chan_str_recv(c: ChanStr) -> Option<String>`
+
+- Effects: `pure`
+
+#### `pub fn chan_str_close(c: ChanStr)`
+
+- Effects: `pure`
+
+#### `pub fn chan_str_len(c: ChanStr) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn chan_str_drain_all(c: ChanStr) -> Vec<String>`
+
+- Effects: `uses [Alloc]`
+
+## std/testing
+
+### Structs
+
+#### `pub struct I64Pair`
+
+- `a: i64`
+- `b: i64`
+
+### Functions
+
+#### `pub fn assert_true(cond: bool)`
+
+- Effects: `pure`
+
+#### `pub fn assert_false(cond: bool)`
+
+- Effects: `pure`
+
+#### `pub fn assert_eq_i64(actual: i64, expected: i64)`
+
+- Effects: `pure`
+
+#### `pub fn assert_ne_i64(actual: i64, unexpected: i64)`
+
+- Effects: `pure`
+
+#### `pub fn assert_eq_u64(actual: u64, expected: u64)`
+
+- Effects: `pure`
+
+#### `pub fn assert_eq_str(actual: str, expected: str)`
+
+- Effects: `pure`
+
+#### `pub fn assert_ne_str(actual: str, unexpected: str)`
+
+- Effects: `pure`
+
+#### `pub fn assert_str_contains(haystack: str, needle: str)`
+
+- Effects: `pure`
+
+#### `pub fn prop_find_i64(seed: u64, runs: usize, prop: fn(i64) -> bool) -> Option<i64>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn prop_find_i64_pair(seed: u64, runs: usize, prop: fn(i64, i64) -> bool) -> Option<I64Pair>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn prop_find_vec_i64(seed: u64, runs: usize, prop: fn(Vec<i64>) -> bool) -> Option<Vec<i64>>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn prop_find_str(seed: u64, runs: usize, prop: fn(str) -> bool) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn prop_check_i64(runs: usize, prop: fn(i64) -> bool)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn prop_check_i64_pair(runs: usize, prop: fn(i64, i64) -> bool)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn prop_check_vec_i64(runs: usize, prop: fn(Vec<i64>) -> bool)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn prop_check_str(runs: usize, prop: fn(str) -> bool)`
+
+- Effects: `uses [Alloc]`
+
+## std/text
+
+### Structs
+
+#### `pub struct JsonVal`
 
 - `kind: JsonKind`
 - `bool_val: bool`
@@ -30,7 +1148,7 @@
 - `child_start: i64`
 - `child_len: i64`
 
-### `pub struct JsonDoc`
+#### `pub struct JsonDoc`
 
 - `ok: bool`
 - `error: String`
@@ -39,23 +1157,96 @@
 - `child_ids: Vec<i64>`
 - `obj_keys: Vec<String>`
 
-### `pub struct CliOpt`
+### Enums
 
-- `key: String`
-- `val: String`
+#### `pub enum JsonKind`
 
-### `pub struct CliArgs`
+- `Null`
+- `Bool`
+- `Number`
+- `String`
+- `Array`
+- `Object`
 
-- `flags: Vec<String>`
-- `opts: Vec<CliOpt>`
-- `positionals: Vec<String>`
+### Functions
 
-### `pub struct I64Pair`
+#### `pub fn hex_encode(s: str) -> String`
 
-- `a: i64`
-- `b: i64`
+- Effects: `uses [Alloc]`
 
-### `pub struct UtcDateTime`
+#### `pub fn hex_decode(hex: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn base64_encode(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn base64_decode(b64: str) -> Option<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn json_escape(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn json_parse(src: str) -> JsonDoc`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn json_stringify(doc: JsonDoc, idx: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_starts_with(s: str, prefix: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn str_ends_with(s: str, suffix: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn str_index_of(hay: str, needle: str) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn str_contains(hay: str, needle: str) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn str_trim_ascii(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_split(s: str, sep: str) -> Vec<String>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_join(parts: Vec<String>, sep: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_replace(s: str, from: str, to: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_repeat(s: str, count: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_to_upper_ascii(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_to_lower_ascii(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+## std/time
+
+### Structs
+
+#### `pub struct UtcDateTime`
 
 - `year: i64`
 - `month: i64`
@@ -65,55 +1256,74 @@
 - `second: i64`
 - `millis: i64`
 
-### `pub struct LogField`
+### Functions
 
-- `key: String`
-- `val: String`
+#### `pub fn now_unix_ms() -> i64`
 
-### `pub struct HttpHeader`
+- Effects: `uses [Clock]`
 
-- `name: String`
-- `value: String`
+#### `pub fn monotonic_ns() -> i64`
 
-### `pub struct HttpRequest`
+- Effects: `uses [Clock]`
 
-- `ok: bool`
-- `method: String`
-- `path: String`
-- `version: String`
-- `headers: Vec<HttpHeader>`
-- `body: String`
+#### `pub fn sleep_ms(ms: i64)`
 
-### `pub struct HttpResponse`
+- Effects: `uses [Clock]`
+
+#### `pub fn elapsed_ms(start_ns: i64, end_ns: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn format_duration_ms(ms: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn unix_ms_to_utc(unix_ms: i64) -> UtcDateTime`
+
+- Effects: `pure`
+
+#### `pub fn format_unix_ms_iso8601(unix_ms: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+## std/tls
+
+### Structs
+
+#### `pub struct HttpsResponse`
 
 - `ok: bool`
 - `status: i64`
-- `reason: String`
-- `headers: Vec<HttpHeader>`
 - `body: String`
+- `error: String`
 
-### `pub struct RouteMatch`
+### Functions
 
-- `matched: bool`
-- `params: Map<String, String>`
+#### `pub fn tls_is_https_url(url: str) -> bool`
 
-### `pub struct SplitUrl`
+- Effects: `pure`
 
-- `path: String`
-- `query: String`
+#### `pub fn https_get(url: str) -> HttpsResponse`
 
-### `pub struct CsvRow`
+- Effects: `uses [Alloc, Process]`
 
-- `cols: Vec<String>`
+#### `pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse`
 
-### `pub struct RegexMatch`
+- Effects: `uses [Alloc, Process]`
 
-- `matched: bool`
-- `start: i64`
-- `end: i64`
-- `text: String`
+#### `pub fn tls_generate_self_signed_cert(cert_path: str, key_path: str, common_name: str) -> bool`
 
-### `pub struct TomlEntry`
+- Effects: `uses [Alloc, Process]`
+
+#### `pub fn tls_inspect_cert_subject(cert_path: str) -> String`
+
+- Effects: `uses [Alloc, Process]`
+
+## std/toml
+
+### Structs
+
+#### `pub struct TomlEntry`
 
 - `section: String`
 - `key: String`
@@ -122,89 +1332,70 @@
 - `int_val: i64`
 - `bool_val: bool`
 
-### `pub struct TomlDoc`
+#### `pub struct TomlDoc`
 
 - `ok: bool`
 - `error: String`
 - `entries: Vec<TomlEntry>`
 
-### `pub struct JwtVerifyResult`
+### Enums
 
-- `valid: bool`
-- `header_json: String`
-- `payload_json: String`
-- `error: String`
+#### `pub enum TomlKind`
 
-### `pub struct KvStore`
+- `TStr`
+- `TInt`
+- `TBool`
 
-- `path: String`
-- `data: Map<String, String>`
-- `keys: Vec<String>`
-- `recovered_corrupt: i64`
+### Functions
 
-### `pub struct Db`
+#### `pub fn toml_parse(src: str) -> TomlDoc`
 
-- `kv: KvStore`
+- Effects: `uses [Alloc]`
 
-### `pub struct DbRecord`
+#### `pub fn toml_get_str(doc: TomlDoc, section: str, key: str) -> Option<String>`
 
-- `collection: String`
-- `id: String`
-- `doc: String`
+- Effects: `uses [Alloc]`
 
-### `pub struct HttpsResponse`
+#### `pub fn toml_get_int(doc: TomlDoc, section: str, key: str) -> Option<i64>`
 
-- `ok: bool`
-- `status: i64`
-- `body: String`
-- `error: String`
+- Effects: `pure`
 
-### `pub struct SignalI64`
+#### `pub fn toml_get_bool(doc: TomlDoc, section: str, key: str) -> Option<bool>`
+
+- Effects: `pure`
+
+#### `pub fn toml_stringify(doc: TomlDoc) -> String`
+
+- Effects: `uses [Alloc]`
+
+## std/ui
+
+### Structs
+
+#### `pub struct SignalI64`
 
 - `value: i64`
 - `version: i64`
 
-### `pub struct SignalStr`
+#### `pub struct SignalStr`
 
 - `value: String`
 - `version: i64`
 
-### `pub struct UiNode`
+#### `pub struct UiNode`
 
 - `kind: UiNodeKind`
 - `text: String`
 - `action: String`
 - `children: Vec<i64>`
 
-### `pub struct UiTree`
+#### `pub struct UiTree`
 
 - `nodes: Vec<UiNode>`
 
-## Enums
+### Enums
 
-### `pub enum JsonKind`
-
-- `Null`
-- `Bool`
-- `Number`
-- `String`
-- `Array`
-- `Object`
-
-### `pub enum LogLevel`
-
-- `Debug`
-- `Info`
-- `Warn`
-- `Error`
-
-### `pub enum TomlKind`
-
-- `TStr`
-- `TInt`
-- `TBool`
-
-### `pub enum UiNodeKind`
+#### `pub enum UiNodeKind`
 
 - `VStack`
 - `HStack`
@@ -214,992 +1405,93 @@
 - `Badge`
 - `Card`
 
-## Functions
+### Functions
 
-### `pub fn is_ascii_digit(b: u8) -> bool`
-
-- Effects: `pure`
-
-### `pub fn is_ascii_upper(b: u8) -> bool`
+#### `pub fn signal_i64_new(v: i64) -> SignalI64`
 
 - Effects: `pure`
 
-### `pub fn is_ascii_lower(b: u8) -> bool`
+#### `pub fn signal_i64_get(s: SignalI64) -> i64`
 
 - Effects: `pure`
 
-### `pub fn is_ascii_alpha(b: u8) -> bool`
+#### `pub fn signal_i64_set(inout s: SignalI64, v: i64)`
 
 - Effects: `pure`
 
-### `pub fn is_ascii_alnum(b: u8) -> bool`
+#### `pub fn signal_i64_update(inout s: SignalI64, f: fn(i64) -> i64)`
 
 - Effects: `pure`
 
-### `pub fn is_ascii_hex(b: u8) -> bool`
-
-- Effects: `pure`
-
-### `pub fn is_ascii_whitespace(b: u8) -> bool`
-
-- Effects: `pure`
-
-### `pub fn to_ascii_upper(b: u8) -> u8`
-
-- Effects: `pure`
-
-### `pub fn to_ascii_lower(b: u8) -> u8`
-
-- Effects: `pure`
-
-### `pub fn hex_digit_value(b: u8) -> i64`
-
-- Effects: `pure`
-
-### `pub fn min_i64(a: i64, b: i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn max_i64(a: i64, b: i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn clamp_i64(val: i64, lo: i64, hi: i64) -> i64`
-
-- Effects: `pure`
-- Contract: `contract` (1 require, 1 ensure)
-
-### `pub fn abs_i64(x: i64) -> i64`
-
-- Effects: `pure`
-- Contract: `contract` (1 require, 1 ensure)
-
-### `pub fn signum_i64(x: i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn gcd_i64(a: i64, b: i64) -> i64`
-
-- Effects: `pure`
-- Contract: `contract` (1 require, 1 ensure)
-
-### `pub fn lcm_i64(a: i64, b: i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn pow_u64(base: u64, exp: u32) -> u64`
-
-- Effects: `pure`
-
-### `pub fn is_power_of_two_u64(x: u64) -> bool`
-
-- Effects: `pure`
-
-### `pub fn is_sorted_i64(xs: Slice<i64>) -> bool`
-
-- Effects: `pure`
-
-### `pub fn binary_search_i64(xs: Slice<i64>, target: i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn lower_bound_i64(xs: Slice<i64>, target: i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn deque_new() -> DequeI64`
+#### `pub fn signal_str_new(v: str) -> SignalStr`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn deque_len(d: DequeI64) -> usize`
-
-- Effects: `pure`
-
-### `pub fn deque_is_empty(d: DequeI64) -> bool`
-
-- Effects: `pure`
-
-### `pub fn deque_push_back(inout d: DequeI64, val: i64)`
+#### `pub fn signal_str_get(s: SignalStr) -> String`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn deque_push_front(inout d: DequeI64, val: i64)`
+#### `pub fn signal_str_set(inout s: SignalStr, v: str)`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn deque_pop_front(inout d: DequeI64) -> Option<i64>`
-
-- Effects: `pure`
-
-### `pub fn deque_pop_back(inout d: DequeI64) -> Option<i64>`
-
-- Effects: `pure`
-
-### `pub fn deque_peek_front(d: DequeI64) -> Option<i64>`
-
-- Effects: `pure`
-
-### `pub fn deque_peek_back(d: DequeI64) -> Option<i64>`
-
-- Effects: `pure`
-
-### `pub fn vec_map_i64(xs: Vec<i64>, f: fn(i64) -> i64) -> Vec<i64>`
+#### `pub fn ui_tree_new() -> UiTree`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn vec_filter_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> Vec<i64>`
+#### `pub fn ui_text(inout t: UiTree, text: str) -> i64`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn vec_fold_i64(xs: Vec<i64>, init: i64, f: fn(i64, i64) -> i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn vec_any_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool`
-
-- Effects: `pure`
-
-### `pub fn vec_all_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool`
-
-- Effects: `pure`
-
-### `pub fn ordered_map_new() -> OrderedMap`
+#### `pub fn ui_heading(inout t: UiTree, text: str) -> i64`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn ordered_map_len(m: OrderedMap) -> usize`
-
-- Effects: `pure`
-
-### `pub fn ordered_map_is_empty(m: OrderedMap) -> bool`
-
-- Effects: `pure`
-
-### `pub fn ordered_map_set(inout m: OrderedMap, key: str, val: str)`
+#### `pub fn ui_badge(inout t: UiTree, label: str) -> i64`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn ordered_map_get(m: OrderedMap, key: str) -> Option<String>`
+#### `pub fn ui_button(inout t: UiTree, label: str, action: str) -> i64`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn ordered_map_contains(m: OrderedMap, key: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn ordered_map_remove(inout m: OrderedMap, key: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn ordered_map_keys(m: OrderedMap) -> Vec<String>`
+#### `pub fn ui_vstack(inout t: UiTree, children: Vec<i64>) -> i64`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn string_set_new() -> StringSet`
+#### `pub fn ui_hstack(inout t: UiTree, children: Vec<i64>) -> i64`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn string_set_len(s: StringSet) -> usize`
-
-- Effects: `pure`
-
-### `pub fn string_set_insert(inout s: StringSet, item: str) -> bool`
+#### `pub fn ui_card(inout t: UiTree, title: str, children: Vec<i64>) -> i64`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn string_set_contains(s: StringSet, item: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn string_set_remove(inout s: StringSet, item: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn string_set_union(a: StringSet, b: StringSet) -> StringSet`
+#### `pub fn ui_render_html(t: UiTree, root: i64) -> String`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn string_set_intersection(a: StringSet, b: StringSet) -> StringSet`
+#### `pub fn ui_render_ansi(t: UiTree, root: i64) -> String`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn sort_i64(xs: Vec<i64>) -> Vec<i64>`
+## std/uuid
+
+### Functions
+
+#### `pub fn uuid_v4_from_bytes(raw: Vec<u8>) -> String`
 
 - Effects: `uses [Alloc]`
 
-### `pub fn sort_strings(xs: Vec<String>) -> Vec<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn hex_encode(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn hex_decode(hex: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn base64_encode(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn base64_decode(b64: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn json_escape(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn json_parse(src: str) -> JsonDoc`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn json_stringify(doc: JsonDoc, idx: i64) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn str_starts_with(s: str, prefix: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn str_ends_with(s: str, suffix: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn str_index_of(hay: str, needle: str) -> i64`
-
-- Effects: `pure`
-
-### `pub fn str_contains(hay: str, needle: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn str_trim_ascii(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn str_split(s: str, sep: str) -> Vec<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn str_join(parts: Vec<String>, sep: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn str_replace(s: str, from: str, to: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn str_repeat(s: str, count: i64) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn str_to_upper_ascii(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn str_to_lower_ascii(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn path_is_abs(p: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn path_join(a: str, b: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn path_normalize(p: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn path_parent(p: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn path_file_name(p: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn path_extension(p: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn path_stem(p: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn path_with_extension(p: str, ext: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn path_safe_join(base_dir: str, user_rel: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn cli_parse(argv: Vec<String>, value_flags: Vec<String>) -> CliArgs`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn cli_has_flag(args: CliArgs, name: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn cli_get_opt(args: CliArgs, key: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn cli_positional_count(args: CliArgs) -> i64`
-
-- Effects: `pure`
-
-### `pub fn cli_positional_at(args: CliArgs, idx: i64) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn assert_true(cond: bool)`
-
-- Effects: `pure`
-
-### `pub fn assert_false(cond: bool)`
-
-- Effects: `pure`
-
-### `pub fn assert_eq_i64(actual: i64, expected: i64)`
-
-- Effects: `pure`
-
-### `pub fn assert_ne_i64(actual: i64, unexpected: i64)`
-
-- Effects: `pure`
-
-### `pub fn assert_eq_u64(actual: u64, expected: u64)`
-
-- Effects: `pure`
-
-### `pub fn assert_eq_str(actual: str, expected: str)`
-
-- Effects: `pure`
-
-### `pub fn assert_ne_str(actual: str, unexpected: str)`
-
-- Effects: `pure`
-
-### `pub fn assert_str_contains(haystack: str, needle: str)`
-
-- Effects: `pure`
-
-### `pub fn prop_find_i64(seed: u64, runs: usize, prop: fn(i64) -> bool) -> Option<i64>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn prop_find_i64_pair(seed: u64, runs: usize, prop: fn(i64, i64) -> bool) -> Option<I64Pair>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn prop_find_vec_i64(seed: u64, runs: usize, prop: fn(Vec<i64>) -> bool) -> Option<Vec<i64>>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn prop_find_str(seed: u64, runs: usize, prop: fn(str) -> bool) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn prop_check_i64(runs: usize, prop: fn(i64) -> bool)`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn prop_check_i64_pair(runs: usize, prop: fn(i64, i64) -> bool)`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn prop_check_vec_i64(runs: usize, prop: fn(Vec<i64>) -> bool)`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn prop_check_str(runs: usize, prop: fn(str) -> bool)`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn crc32(s: str) -> u32`
-
-- Effects: `pure`
-
-### `pub fn pbkdf2_hmac_sha256_hex(password: str, salt: str, iterations: i64, dk_len: i64) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn chacha20_xor(key: Vec<u8>, counter: u32, nonce: Vec<u8>, input: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn sha256_bytes(msg: str) -> Vec<u8>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn sha256_hex(msg: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn hmac_sha256_hex(key: str, msg: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ct_eq_str(a: str, b: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn random_hex(byte_len: i64) -> String`
+#### `pub fn uuid_v4() -> String`
 
 - Effects: `uses [Alloc, Rand]`
 
-### `pub fn now_unix_ms() -> i64`
-
-- Effects: `uses [Clock]`
-
-### `pub fn monotonic_ns() -> i64`
-
-- Effects: `uses [Clock]`
-
-### `pub fn sleep_ms(ms: i64)`
-
-- Effects: `uses [Clock]`
-
-### `pub fn elapsed_ms(start_ns: i64, end_ns: i64) -> i64`
+#### `pub fn uuid_is_valid(s: str) -> bool`
 
 - Effects: `pure`
 
-### `pub fn format_duration_ms(ms: i64) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn unix_ms_to_utc(unix_ms: i64) -> UtcDateTime`
+#### `pub fn uuid_is_v4(s: str) -> bool`
 
 - Effects: `pure`
-
-### `pub fn format_unix_ms_iso8601(unix_ms: i64) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn log_level_rank(lvl: LogLevel) -> i64`
-
-- Effects: `pure`
-
-### `pub fn log_level_name(lvl: LogLevel) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn log_should_emit(lvl: LogLevel, min_lvl: LogLevel) -> bool`
-
-- Effects: `pure`
-
-### `pub fn log_format_text(lvl: LogLevel, target: str, msg: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn log_format_json(lvl: LogLevel, target: str, msg: str, fields: Vec<LogField>) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn log_emit(lvl: LogLevel, min_lvl: LogLevel, target: str, msg: str)`
-
-- Effects: `uses [Alloc, Io]`
-
-### `pub fn fs_exists(path: str) -> bool`
-
-- Effects: `uses [Fs]`
-
-### `pub fn fs_is_dir(path: str) -> bool`
-
-- Effects: `uses [Fs]`
-
-### `pub fn fs_read_text(path: str) -> Result<String, IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn fs_write_text(path: str, content: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Fs]`
-
-### `pub fn fs_ensure_dir(path: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Fs]`
-
-### `pub fn fs_remove_file(path: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Fs]`
-
-### `pub fn fs_remove_dir(path: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Fs]`
-
-### `pub fn fs_list_dir(path: str) -> Result<Vec<String>, IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn fs_read_lines(path: str) -> Result<Vec<String>, IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn fs_write_lines(path: str, lines: Vec<String>) -> Result<(), IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn fs_copy_file(src: str, dst: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn fs_walk_files(dir: str) -> Vec<String>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn http_status_reason(status: i64) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn http_parse_request(raw: str) -> HttpRequest`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn http_format_response(status: i64, content_type: str, body: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn http_parse_response(raw: str) -> HttpResponse`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn http_get_header(headers: Vec<HttpHeader>, name: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn tcp_listen_ephemeral(host: str) -> Result<i32, IoErr>`
-
-- Effects: `uses [Net]`
-
-### `pub fn tcp_local_port(fd: i32) -> i32`
-
-- Effects: `uses [Net]`
-
-### `pub fn tcp_connect(host: str, port: i32) -> Result<i32, IoErr>`
-
-- Effects: `uses [Net]`
-
-### `pub fn tcp_accept(listener_fd: i32) -> Result<i32, IoErr>`
-
-- Effects: `uses [Net]`
-
-### `pub fn tcp_write_all(fd: i32, data: str) -> Result<i64, IoErr>`
-
-- Effects: `uses [Net]`
-
-### `pub fn tcp_read_chunk(fd: i32, max_bytes: i64) -> Result<String, IoErr>`
-
-- Effects: `uses [Alloc, Net]`
-
-### `pub fn tcp_close(fd: i32)`
-
-- Effects: `uses [Net]`
-
-### `pub fn atomic_counter_new(initial: i64) -> AtomicI64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn atomic_load(a: AtomicI64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn atomic_store(a: AtomicI64, val: i64)`
-
-- Effects: `pure`
-
-### `pub fn atomic_inc(a: AtomicI64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn atomic_dec(a: AtomicI64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn atomic_add(a: AtomicI64, delta: i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn atomic_cas(a: AtomicI64, expected: i64, desired: i64) -> bool`
-
-- Effects: `pure`
-
-### `pub fn mutex_counter_new(initial: i64) -> MutexI64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn mutex_get(m: MutexI64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn mutex_set(m: MutexI64, val: i64)`
-
-- Effects: `pure`
-
-### `pub fn mutex_add(m: MutexI64, delta: i64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn chan_new() -> ChanI64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn chan_send(c: ChanI64, val: i64) -> bool`
-
-- Effects: `pure`
-
-### `pub fn chan_try_recv(c: ChanI64) -> Option<i64>`
-
-- Effects: `pure`
-
-### `pub fn chan_recv(c: ChanI64) -> Option<i64>`
-
-- Effects: `pure`
-
-### `pub fn chan_close(c: ChanI64)`
-
-- Effects: `pure`
-
-### `pub fn chan_len(c: ChanI64) -> usize`
-
-- Effects: `pure`
-
-### `pub fn chan_drain_all(c: ChanI64) -> Vec<i64>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn chan_str_new() -> ChanStr`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn chan_str_send(c: ChanStr, val: String) -> bool`
-
-- Effects: `pure`
-
-### `pub fn chan_str_try_recv(c: ChanStr) -> Option<String>`
-
-- Effects: `pure`
-
-### `pub fn chan_str_recv(c: ChanStr) -> Option<String>`
-
-- Effects: `pure`
-
-### `pub fn chan_str_close(c: ChanStr)`
-
-- Effects: `pure`
-
-### `pub fn chan_str_len(c: ChanStr) -> usize`
-
-- Effects: `pure`
-
-### `pub fn chan_str_drain_all(c: ChanStr) -> Vec<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn http_format_get_request(host: str, path: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn http_format_request(method: str, host: str, path: str, content_type: str, body: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn http_format_cors_response(status: i64, content_type: str, body: str, allow_origin: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn http_read_response(fd: i32) -> HttpResponse`
-
-- Effects: `uses [Alloc, Net]`
-
-### `pub fn http_get(host: str, port: i32, path: str) -> HttpResponse`
-
-- Effects: `uses [Alloc, Net]`
-
-### `pub fn http_post(host: str, port: i32, path: str, content_type: str, body: str) -> HttpResponse`
-
-- Effects: `uses [Alloc, Net]`
-
-### `pub fn route_match(pattern: str, path: str) -> RouteMatch`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn url_encode(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn url_decode(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn split_path_and_query(target: str) -> SplitUrl`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn parse_query_string(qs: str) -> Map<String, String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn csv_parse_line_bounded(line: str, max_fields: usize) -> Option<Vec<String>>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn csv_parse_line(line: str) -> Vec<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn csv_format_row(fields: Vec<String>) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn csv_parse_table_bounded(src: str, max_rows: usize, max_fields: usize) -> Option<Vec<CsvRow>>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn csv_parse_table(src: str) -> Vec<CsvRow>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn csv_format_table(rows: Vec<CsvRow>) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn regex_is_match(pattern: str, text: str) -> bool`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn regex_find(pattern: str, text: str) -> RegexMatch`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn regex_find_all(pattern: str, text: str) -> Vec<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn toml_parse(src: str) -> TomlDoc`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn toml_get_str(doc: TomlDoc, section: str, key: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn toml_get_int(doc: TomlDoc, section: str, key: str) -> Option<i64>`
-
-- Effects: `pure`
-
-### `pub fn toml_get_bool(doc: TomlDoc, section: str, key: str) -> Option<bool>`
-
-- Effects: `pure`
-
-### `pub fn toml_stringify(doc: TomlDoc) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn uuid_v4_from_bytes(raw: Vec<u8>) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn uuid_v4() -> String`
-
-- Effects: `uses [Alloc, Rand]`
-
-### `pub fn uuid_is_valid(s: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn uuid_is_v4(s: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn base64url_encode_bytes(bytes: Vec<u8>) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn base64url_encode_str(s: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn base64url_decode_str(s: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn jwt_sign_hs256(payload_json: str, secret: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn jwt_verify_hs256(token: str, secret: str) -> JwtVerifyResult`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn jwt_verify_hs256_strict(token: str, secret: str, now_unix: i64) -> JwtVerifyResult`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn kv_open(path: str) -> KvStore`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn kv_put(inout db: KvStore, key: str, val: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn kv_get(db: KvStore, key: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn kv_delete(inout db: KvStore, key: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn kv_len(db: KvStore) -> i64`
-
-- Effects: `pure`
-
-### `pub fn kv_compact(inout db: KvStore) -> Result<(), IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn adler32(s: str) -> u32`
-
-- Effects: `pure`
-
-### `pub fn compress_lz77(input: str) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn lz77_decompress_bounded(data: String, max_output_bytes: i64) -> Result<String, String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn decompress_lz77(compressed: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn db_open(path: str) -> Db`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn db_put(inout db: Db, collection: str, id: str, doc: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn db_get(db: Db, collection: str, id: str) -> Option<String>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn db_delete(inout db: Db, collection: str, id: str) -> Result<(), IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn db_list_collection(db: Db, collection: str) -> Vec<DbRecord>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn db_find_containing(db: Db, collection: str, needle: str) -> Vec<DbRecord>`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn db_count(db: Db, collection: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn db_compact(inout db: Db) -> Result<(), IoErr>`
-
-- Effects: `uses [Alloc, Fs]`
-
-### `pub fn tls_is_https_url(url: str) -> bool`
-
-- Effects: `pure`
-
-### `pub fn https_get(url: str) -> HttpsResponse`
-
-- Effects: `uses [Alloc, Process]`
-
-### `pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse`
-
-- Effects: `uses [Alloc, Process]`
-
-### `pub fn tls_generate_self_signed_cert(cert_path: str, key_path: str, common_name: str) -> bool`
-
-- Effects: `uses [Alloc, Process]`
-
-### `pub fn tls_inspect_cert_subject(cert_path: str) -> String`
-
-- Effects: `uses [Alloc, Process]`
-
-### `pub fn signal_i64_new(v: i64) -> SignalI64`
-
-- Effects: `pure`
-
-### `pub fn signal_i64_get(s: SignalI64) -> i64`
-
-- Effects: `pure`
-
-### `pub fn signal_i64_set(inout s: SignalI64, v: i64)`
-
-- Effects: `pure`
-
-### `pub fn signal_i64_update(inout s: SignalI64, f: fn(i64) -> i64)`
-
-- Effects: `pure`
-
-### `pub fn signal_str_new(v: str) -> SignalStr`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn signal_str_get(s: SignalStr) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn signal_str_set(inout s: SignalStr, v: str)`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_tree_new() -> UiTree`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_text(inout t: UiTree, text: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_heading(inout t: UiTree, text: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_badge(inout t: UiTree, label: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_button(inout t: UiTree, label: str, action: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_vstack(inout t: UiTree, children: Vec<i64>) -> i64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_hstack(inout t: UiTree, children: Vec<i64>) -> i64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_card(inout t: UiTree, title: str, children: Vec<i64>) -> i64`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_render_html(t: UiTree, root: i64) -> String`
-
-- Effects: `uses [Alloc]`
-
-### `pub fn ui_render_ansi(t: UiTree, root: i64) -> String`
-
-- Effects: `uses [Alloc]`
 

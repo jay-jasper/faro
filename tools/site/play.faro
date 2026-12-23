@@ -1,0 +1,55 @@
+// The compiler as the playground of the site calls it: text in, text out, no files.
+// `run` answers with a WASI module, or with why there is none; `c` and `format` with a text.
+pub fn play(what: str, src: str) -> String uses [Alloc] {
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    if prog.error_msg.len() > 0 {
+        return play_errors([CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: "".to_string())])
+    }
+    if what.eq("format") {
+        return String.concat(["text\n", cli_format_faro_source(src).as_str()])
+    }
+    let diags = check_program_all(inout prog)
+    if diags.len() > 0 {
+        return play_errors(diags)
+    }
+    if what.eq("c") {
+        return String.concat(["text\n", emit_c11_program_opts(prog, false, false, []).as_str()])
+    }
+    let mut skipped: Vec<String> = []
+    let mut has_main = false
+    for f in prog.fns {
+        has_main = has_main || f.name == "main"
+    }
+    if !has_main {
+        return "error\n1\t1\ta program starts in `fn main()`, and this one has none\n".to_string()
+    }
+    let bytes = emit_wasi_binary(prog, inout skipped)
+    if bytes.len() > 0 {
+        return bytes
+    }
+    let mut out = StringBuilder.new()
+    out.push_str("note\n")
+    for s in skipped {
+        out.push_str(s.as_str())
+        out.push_str("\n")
+    }
+    return out.finish()
+}
+
+// One line for each: line, column and message with a tab between them.
+fn play_errors(diags: Vec<CheckDiag>) -> String uses [Alloc] {
+    let mut out = StringBuilder.new()
+    out.push_str("error\n")
+    for d in diags {
+        let line = (d.line + 1).to_string()
+        let col = (d.col + 1).to_string()
+        out.push_str(String.concat([line.as_str(), "\t", col.as_str(), "\t", d.msg.as_str(), "\n"]).as_str())
+    }
+    return out.finish()
+}
+
+// Only there to keep `play` in the program.
+pub fn main() uses [Alloc, Io] {
+    Io.print(play("c", "fn main() { println(\"hello\") }").as_str())
+}

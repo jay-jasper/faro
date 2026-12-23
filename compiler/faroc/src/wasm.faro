@@ -53,7 +53,7 @@ fn backend_add_text(inout data: BackendData, text: str) -> i64 uses [Alloc] {
 // A note about a private function starts with a space until it turns out to matter.
 fn backend_note_skipped(fdef: FnDef, why: str, inout skipped: Vec<String>) uses [Alloc] {
     if !fdef.is_test && !fdef.is_bench {
-        skipped.push(tc_cat(if fdef.is_pub { "`" } else { " `" }, fdef.name.as_str(), "` ", why, ""))
+        skipped.push(tc_cat(if fdef.is_pub || ast_str_eq(fdef.name.as_str(), "main") { "`" } else { " `" }, fdef.name.as_str(), "` ", why, ""))
     }
 }
 
@@ -484,7 +484,8 @@ fn wasm_pop_locals_to(inout ctx: WasmCtx, saved_len: usize) uses [Alloc] {
 }
 
 // What the helpers in lower.faro do to memory: the arguments, the instructions in hexadecimal and
-// the result. `a` is an address, `v` the 16 bytes at one, `w` a u64, `b` a byte, `i` an i32, `t` a bool and `-` nothing.
+// the result. `a` is an address, `v` the 16 bytes at one, `w` a u64, `b` a byte, `i` an i32, `t` a bool,
+// `d` an f64, `s` an f32 and `-` nothing.
 fn wasm_raw_op(name: str) -> static str {
     if !name.starts_with("__") {
         return ""
@@ -496,6 +497,11 @@ fn wasm_raw_op(name: str) -> static str {
         "__store8" => return "ab:3A0000:-",
         "__store64" => return "aw:370300:-",
         "__copy" => return "aaa:FC0A0000:-",
+        "__fill" => return "aba:FC0B00:-",
+        "__f64_word" => return "d:BD:w",
+        "__word_f64" => return "w:BF:d",
+        "__f32_word" => return "s:BCAD:w",
+        "__word_f32" => return "w:A7BE:s",
         "__heap_base" => return ":2300AD:w",
         "__pages" => return ":3F00AD:w",
         "__grow" => return "a:4000417F47:t",
@@ -512,6 +518,8 @@ fn wasm_raw_kind(c: u8) -> TypeKind {
         0x77 => return TypeKind.TyU64,
         0x62 => return TypeKind.TyU8,
         0x69 => return TypeKind.TyI32,
+        0x64 => return TypeKind.TyF64,
+        0x73 => return TypeKind.TyF32,
         0x74 => return TypeKind.TyBool,
         _ => return TypeKind.TyUnit,
     }
@@ -1810,7 +1818,11 @@ fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Stri
             }
         }
         if entry < 0 || prog.fns[usize.from_i64(entry)].param_len > 0 || prog.fns[usize.from_i64(entry)].ret_ty.kind != TypeKind.TyUnit {
-            skipped.push(if entry < 0 { "`main` is needed".to_string() } else { "`main` takes or returns a value".to_string() })
+            if entry >= 0 {
+                skipped.push("`main` takes or returns a value".to_string())
+            } else if chk_find_fn_idx(checked, "main") < 0 {
+                skipped.push("`main` is needed".to_string())
+            }
             backend_settle_notes(inout skipped)
             return "".to_string()
         }

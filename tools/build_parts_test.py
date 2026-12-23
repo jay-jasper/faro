@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A program large enough to be compiled in parts: it runs, shares its statics between the parts,
+"""A program large enough to be compiled in parts: it runs, shares its statics and closures between the parts,
 compiles one part again after a change in one function, and names the source line of a failed check."""
 import subprocess
 import sys
@@ -17,7 +17,8 @@ def program(odd=1):
         f"""fn f{i}(n: i64) -> i64 uses [Alloc, Global] {{
     let _ = calls.fetch_add(1, Ordering.Relaxed)
     let mut v: Vec<i64> = [n, n + {odd if i == N // 2 else 1}]
-    v.push(v[0] + v[1])
+    let add = |a: i64, b: i64| a + b
+    v.push(add(v[0], v[1]))
     return v[2] % 1000
 }}
 """ for i in range(N))

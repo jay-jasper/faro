@@ -6562,7 +6562,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
     if ast_str_eq(mname, "clear") && e.arg_len == 0 {
         let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
         cg_push_indent(inout out, indent)
-        out.push_str("faro_vec_clear(")
+        out.push_str(if ptr_res.ty.kind == TypeKind.TyMap { "faro_map_clear(" } else { "faro_vec_clear(" })
         if ptr_res.ty.kind == TypeKind.TyStringBuilder {
             out.push_str("&(")
             out.push_str(ptr_res.c_expr.as_str())
@@ -10548,7 +10548,7 @@ fn cg_fn_is_tco_eligible(prog: Program, fdef: FnDef) -> bool {
 }
 
 fn cg_emit_fn_sig(prog: Program, fdef: FnDef, freestanding: bool, lib_mode: bool, inout sb: StringBuilder) {
-    if (freestanding && fdef.export_name.len() == 0 && !fdef.is_interrupt) || lib_mode || fdef.is_closure {
+    if (freestanding && fdef.export_name.len() == 0 && !fdef.is_interrupt) || lib_mode {
         sb.push_str("FARO_MAYBE_UNUSED static ")
     }
     if fdef.is_interrupt {

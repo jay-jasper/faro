@@ -459,6 +459,55 @@ fn chk_direct_ident_or_index_root(prog: Program, expr_id: i64) -> String uses [A
     return "".to_string()
 }
 
+fn chk_endless(name: str) -> String uses [Alloc] {
+    return String.concat(["E_ENDLESS_TYPE: a '", name, "' contains another '", name, "', and so on without end; keep the inner one in a Vec"])
+}
+
+// Whether a value of the type has another one of it in its own memory, not in that of a Vec or Map.
+fn chk_contains_itself(prog: Program, name: str) -> bool uses [Alloc] {
+    let mut seen: Vec<String> = [name.to_string()]
+    let mut at: usize = 0
+    // shortcut: a generic type that grows in every round ends the search here.
+    while at < seen.len() && seen.len() < 1000 {
+        let t = seen[at]
+        let head = tc_head(t.as_str())
+        let args = tc_args(t.as_str())
+        let mut inside: Vec<String> = Vec.new()
+        let sidx = cg_find_struct_idx(prog, head)
+        let eidx = cg_find_enum_idx(prog, head)
+        if ast_str_eq(head, "Option") || ast_str_eq(head, "Result") {
+            inside = args
+        } else if ast_str_eq(head, "[") {
+            inside.push(args[0])
+        } else if sidx >= 0 {
+            let s = prog.structs[usize.from_i64(sidx)]
+            let names = chk_collect_tparams(prog, s.tp_start, s.tp_len)
+            for i in 0..s.field_len {
+                inside.push(tc_subst(tc_ty(prog, prog.fields[usize.from_i64(s.field_start + i)].ty).as_str(), if at == 0 { Vec.new() } else { names }, args))
+            }
+        } else if eidx >= 0 {
+            let e = prog.enums[usize.from_i64(eidx)]
+            let names = chk_collect_tparams(prog, e.tp_start, e.tp_len)
+            for v in 0..e.var_len {
+                let vd = prog.enum_variants[usize.from_i64(e.var_start + v)]
+                for i in 0..vd.field_len {
+                    inside.push(tc_subst(tc_ty(prog, prog.fields[usize.from_i64(vd.field_start + i)].ty).as_str(), if at == 0 { Vec.new() } else { names }, args))
+                }
+            }
+        }
+        for t in inside {
+            if ast_str_eq(tc_head(t.as_str()), name) {
+                return true
+            }
+            if !chk_has_str(seen, t.as_str()) {
+                seen.push(t)
+            }
+        }
+        at = at + 1
+    }
+    return false
+}
+
 fn chk_alias_err(name: str) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
     sb.push_str("E_INOUT_ALIAS: exclusive inout borrow of '")
@@ -1600,20 +1649,6 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
                             return
                         }
                     }
-                    if !ctx.skip_cap_check && chk_is_cap_namespace(recv.name.as_str()) {
-                        if !chk_has_cap(ctx.uses_caps.as_str(), recv.name.as_str()) {
-                            let mut sb = StringBuilder.new()
-                            sb.push_str("E_MISSING_CAP: function '")
-                            sb.push_str(ctx.fn_name.as_str())
-                            sb.push_str("' calls '")
-                            sb.push_str(recv.name.as_str())
-                            sb.push_str(".*' without 'uses [")
-                            sb.push_str(recv.name.as_str())
-                            sb.push_str("]'")
-                            chk_set_err(inout ctx, sb.finish(), ctx.fn_decl_line, ctx.fn_decl_col)
-                            return
-                        }
-                    }
                 } else {
                     let rv = ctx.vars[usize.from_i64(rv_idx)]
                     if rv.is_unique {
@@ -2340,6 +2375,17 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
             }
         }
         fni = fni + 1
+    }
+
+    for s in prog.structs {
+        if chk_contains_itself(prog, s.name.as_str()) {
+            return CheckDiag(msg: chk_endless(s.name.as_str()), line: s.decl_line, col: s.decl_col, file: s.file_name)
+        }
+    }
+    for e in prog.enums {
+        if e.has_payload && chk_contains_itself(prog, e.name.as_str()) {
+            return CheckDiag(msg: chk_endless(e.name.as_str()), line: e.decl_line, col: e.decl_col, file: e.file_name)
+        }
     }
 
     let empty_tparams: Vec<String> = Vec.new()

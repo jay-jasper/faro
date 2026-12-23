@@ -76,6 +76,7 @@ struct TcCx {
     needs: Vec<TcCapNeed>,
     // What parallel tasks use, and how many of `bound` lie outside the one around this point, or -1.
     thread_needs: Vec<TcCapNeed>,
+    contract_calls: Vec<TcCapNeed>,
     thread_from: i64,
     // Traits that each of `tparams` implements.
     bounds: Vec<String>,
@@ -346,6 +347,10 @@ fn tc_unify(pat: str, have: str, names: Vec<String>, inout tys: Vec<String>) use
     let at = ast_index_of(names, pat)
     if at >= 0 {
         let i = usize.from_i64(at)
+        // The program can leave out type arguments, which the checker reports.
+        if i >= tys.len() {
+            return
+        }
         tys[i] = if tys[i].len() == 0 { have.to_string() } else { tc_join(tys[i].as_str(), have) }
         return
     }
@@ -1432,6 +1437,10 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
         }
     }
     tc_check_pure(prog, inout cx, expr_id, shown, f.uses_caps.as_str())
+    if cx.in_contract && !f.is_pub && f.uses_caps.len() == 0 {
+        let pos = prog.expr_pos[usize.from_i64(expr_id)]
+        cx.contract_calls.push(TcCapNeed(fn_idx: cx.fn_idx, cap: shown.to_string(), callee: fidx, bound: Vec.new(), err: CheckDiag(msg: "".to_string(), line: pos / 4096, col: pos % 4096, file: cx.file)))
+    }
     tc_add_need(prog, inout cx, expr_id, "", fidx, shown)
     let is_awaited = ast_str_eq(e.op.as_str(), "await")
     if is_awaited != chk_has_cap(f.uses_caps.as_str(), "Async") {
@@ -1591,7 +1600,7 @@ fn tc_library_fn(inout prog: Program, inout cx: TcCx, name: str) -> String uses 
     } else if ast_str_eq(name, "String:new") {
         src = "fn @() -> String { return \"\".to_string() }"
     } else if ast_str_eq(name, "String:fmt") {
-        src = "fn @(template: str, args: Vec<String>) -> String {\nlet mut out = StringBuilder.new()\nlet mut next: usize = 0\nlet mut i: usize = 0\nwhile i < template.len() {\nif template.byte_at(i) == 0x7B && i + 1 < template.len() && template.byte_at(i + 1) == 0x7D {\nif next >= args.len() { panic(\"String.fmt has fewer values than {}\") }\nout.push_str(args[next].as_str())\nnext = next + 1\ni = i + 2\n} else {\nout.push_byte(template.byte_at(i))\ni = i + 1\n}\n}\nif next < args.len() { panic(\"String.fmt has more values than {}\") }\nreturn out.finish()\n}"
+        src = "fn @(template: str, args: Vec<String>) -> String uses [Alloc] {\nlet mut out = StringBuilder.new()\nlet mut next: usize = 0\nlet mut i: usize = 0\nwhile i < template.len() {\nif template.byte_at(i) == 0x7B && i + 1 < template.len() && template.byte_at(i + 1) == 0x7D {\nif next >= args.len() { panic(\"String.fmt has fewer values than {}\") }\nout.push_str(args[next].as_str())\nnext = next + 1\ni = i + 2\n} else {\nout.push_byte(template.byte_at(i))\ni = i + 1\n}\n}\nif next < args.len() { panic(\"String.fmt has more values than {}\") }\nreturn out.finish()\n}"
     } else if ast_str_eq(name, "str.parse_u64") {
         src = "fn @(s: str) -> Option<u64> {\nlet mut v: u64 = 0\nlet mut i: usize = 0\nwhile i < s.len() {\nlet b = s.byte_at(i)\nif b < 0x30 || b > 0x39 { return None }\nlet d = u64.from_u8(b - 0x30)\nif v > (18446744073709551615 - d) / 10 { return None }\nv = v * 10 + d\ni = i + 1\n}\nif i == 0 { return None }\nreturn Some(v)\n}"
     } else if ast_str_eq(name, "str.parse_i64") {
@@ -1600,9 +1609,23 @@ fn tc_library_fn(inout prog: Program, inout cx: TcCx, name: str) -> String uses 
     return if src.len() == 0 { "".to_string() } else { tc_make_fn(inout prog, inout cx, name, src) }
 }
 
+// Whether a built-in operation can take memory from the heap: it makes a text or a collection, or
+// puts something into one. An empty Vec or Map has no memory yet.
+// shortcut: writing to an element of a list that has a second owner copies the list, and that does
+// not ask for `Alloc`, nor does a closure for what it takes along.
+fn tc_allocates(name: str, ret: str) -> bool {
+    if ast_str_eq(name, "Vec.new") || ast_str_eq(name, "Map.new") || name.ends_with("recv") {
+        return false
+    }
+    return ret.contains("String") || ret.contains("Vec") || ret.starts_with("AtomicI64") || ret.starts_with("MutexI64") || ret.starts_with("Chan") || ret.starts_with("TaskScope") || ast_str_eq(name, "push") || ast_str_eq(name, "insert") || ast_str_eq(name, "send") || name.starts_with("push_")
+}
+
 fn tc_builtin_call(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, sig: str, recv_args: Vec<String>) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let bar = tc_find_byte(sig, 0x7C, 0)
+    if tc_allocates(name, sig.slice(bar + 1, sig.len())) {
+        tc_need_cap(prog, inout cx, expr_id, "Alloc", if ast_str_eq(name, "Task.scope_begin") { "task.scope" } else { name })
+    }
     let mut names: Vec<String> = Vec.new()
     names.push("$0".to_string())
     names.push("$1".to_string())
@@ -2006,12 +2029,12 @@ fn tc_need_cap(prog: Program, inout cx: TcCx, expr_id: i64, cap: str, what: str)
     tc_add_need(prog, inout cx, expr_id, cap, -1, what)
 }
 
-// Whoever calls a function that needs a capability of this program needs it too, or binds it.
+// Whoever calls a function that needs a capability needs it too, or binds it.
 fn tc_add_need(prog: Program, inout cx: TcCx, expr_id: i64, cap: str, callee: i64, what: str) uses [Alloc] {
-    if callee >= 0 && !cx.has_caps {
+    if callee >= 0 && prog.fns[usize.from_i64(callee)].is_pub && prog.fns[usize.from_i64(callee)].uses_caps.len() == 0 {
         return
     }
-    if cx.thread_from >= 0 {
+    if cx.thread_from >= 0 && (callee < 0 || cx.has_caps) {
         let mut bound: Vec<String> = Vec.new()
         let mut i = usize.from_i64(cx.thread_from)
         while i < cx.bound.len() {
@@ -2020,7 +2043,8 @@ fn tc_add_need(prog: Program, inout cx: TcCx, expr_id: i64, cap: str, callee: i6
         }
         cx.thread_needs.push(TcCapNeed(fn_idx: cx.fn_idx, cap: cap.to_string(), callee: callee, bound: bound, err: CheckDiag(msg: "".to_string(), line: prog.expr_pos[usize.from_i64(expr_id)] / 4096, col: prog.expr_pos[usize.from_i64(expr_id)] % 4096, file: cx.file)))
     }
-    if cx.free_caps || chk_has_str(cx.bound, cap) || chk_has_cap(cx.caps.as_str(), cap) {
+    // What runs while compiling has its own rules.
+    if cx.fn_idx < 0 || cx.free_caps || chk_has_str(cx.bound, cap) || chk_has_cap(cx.caps.as_str(), cap) {
         return
     }
     let n = cx.errs.len()
@@ -2055,23 +2079,41 @@ fn tc_settle_caps(inout prog: Program, inout cx: TcCx) uses [Alloc] {
             let mut c: usize = 0
             while c < caps.len() {
                 let cap = caps[c].as_str()
-                // The built-in ones are always written out, and their callers need not repeat them.
-                let builtin = chk_is_cap_namespace(cap)
-                let skip = chk_has_str(need.bound, cap) || chk_has_cap(prog.fns[at].uses_caps.as_str(), cap) || (need.callee >= 0 && (builtin || el_cap_idx(prog, cap) < 0))
-                if !skip && infers[at] && !builtin {
+                // Whether to wait is up to each call.
+                let skip = chk_has_str(need.bound, cap) || chk_has_cap(prog.fns[at].uses_caps.as_str(), cap) || (need.callee >= 0 && ast_str_eq(cap, "Async"))
+                if !skip && (infers[at] || last) {
+                    if !infers[at] {
+                        let mut err = need.err
+                        err.msg = tc_cat(need.err.msg.as_str(), cap, "]'", "", "")
+                        err.line = prog.fns[at].decl_line
+                        err.col = prog.fns[at].decl_col
+                        cx.errs.push(err)
+                    }
                     let had = prog.fns[at].uses_caps
                     prog.fns[at].uses_caps = tc_cat(had.as_str(), if had.len() > 0 { ", " } else { "" }, cap, "", "")
                     changed = true
-                } else if !skip && last {
-                    let mut err = need.err
-                    err.msg = tc_cat(need.err.msg.as_str(), cap, "]'", "", "")
-                    cx.errs.push(err)
                 }
                 c = c + 1
             }
             i = i + 1
         }
     }
+}
+
+// A contract may call a private function only if it turned out to use nothing.
+fn tc_check_contract_calls(prog: Program, inout cx: TcCx) uses [Alloc] {
+    let calls = cx.contract_calls
+    for call in calls {
+        cx.file = call.err.file
+        cx.in_contract = true
+        let n = cx.errs.len()
+        tc_check_pure(prog, inout cx, -1, call.cap.as_str(), prog.fns[usize.from_i64(call.callee)].uses_caps.as_str())
+        if cx.errs.len() > n {
+            cx.errs[n].line = call.err.line
+            cx.errs[n].col = call.err.col
+        }
+    }
+    cx.in_contract = false
 }
 
 // A thread shares the value of a capability with those around it, so the value must be one that they
@@ -2459,7 +2501,7 @@ fn tc_thread(inout prog: Program, inout cx: TcCx, expr_id: i64, body: i64, is_re
     }
     let mut src = StringBuilder.new()
     src.push_str(tc_cat("fn ", name.as_str(), tc_generics_of(cx, all_tys.as_str()).as_str(), "(__all: ", all_tys.as_str()).as_str())
-    src.push_str(tc_cat(") uses [Alloc, Async, Global, Fs, Net, Clock, Rand, Process, Env, Io, Hardware, Ffi, RawMem] {\nlet ", tc_tuple_of(binds, "_").as_str(), " = __all\n", first.finish().as_str(), run.as_str()).as_str())
+    src.push_str(tc_cat(") uses [Async] {\nlet ", tc_tuple_of(binds, "_").as_str(), " = __all\n", first.finish().as_str(), run.as_str()).as_str())
     if has_cell {
         src.push_str(tc_cat("\n__cell_set(__cell, Some(", tc_tuple_of(out_names, "0").as_str(), "))", "", "").as_str())
     }
@@ -2631,6 +2673,7 @@ fn tc_ident(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, expect
         if f.is_closure {
             return tc_closure(inout prog, inout cx, expr_id, fidx, expected)
         }
+        tc_add_need(prog, inout cx, expr_id, "", fidx, name)
         return if f.tp_len > 0 { "?".to_string() } else { tc_fn_ty(prog, f.param_start, f.param_len, f.ret_ty) }
     }
     let st = tc_lookup(cx.statics, name)
@@ -2849,6 +2892,10 @@ fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
             return "()".to_string()
         }
         if ast_str_eq(name, "panic") || ast_str_eq(name, "println") {
+            if ast_str_eq(name, "println") {
+                tc_check_pure(prog, inout cx, expr_id, name, "Io")
+                tc_need_cap(prog, inout cx, expr_id, "Io", name)
+            }
             if tc_check_count(prog, inout cx, expr_id, name, 1, e.arg_len) {
                 tc_want(inout prog, inout cx, first, "str", "E_ARG_MISMATCH", tc_cat("'", name, "'", "", "").as_str())
             }
@@ -2983,6 +3030,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
             Some(sig) => {
                 if chk_is_cap_namespace(rname) {
                     tc_check_pure(prog, inout cx, expr_id, shown.as_str(), rname)
+                    tc_need_cap(prog, inout cx, expr_id, rname, tc_cat(rname, ".*", "", "", "").as_str())
                 }
                 if ast_str_eq(shown.as_str(), "Hardware.addr_of") && e.arg_len == 1 {
                     let of = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])]
@@ -3138,6 +3186,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     }
     if ast_str_eq(m, "to_string") && (tc_is_int(r) || tc_is_float(r) || ast_str_eq(r, "bool")) {
         let _ = tc_check_count(prog, inout cx, expr_id, m, 0, e.arg_len)
+        tc_need_cap(prog, inout cx, expr_id, "Alloc", m)
         return "String".to_string()
     }
     let sidx = tc_lookup(cx.structs, head)
@@ -3510,6 +3559,9 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
                 }
                 return tc_wrap("static Slice", elem.as_str())
             }
+            if !ast_str_eq(head, "Slice") && e.arg_len > 0 {
+                tc_need_cap(prog, inout cx, expr_id, "Alloc", "[...]")
+            }
             return tc_wrap(if ast_str_eq(head, "Slice") { "Slice" } else { "Vec" }, elem.as_str())
         },
         ExprKind.ExprBlock => {
@@ -3849,6 +3901,7 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
         fn_idx: -1,
         needs: Vec.new(),
         thread_needs: Vec.new(),
+        contract_calls: Vec.new(),
         thread_from: -1,
         bounds: Vec.new(),
         pending: Vec.new(),
@@ -4005,6 +4058,7 @@ fn tc_run(inout prog: Program, look: str, look_file: str, look_line: i64) -> TcC
     while i < prog.comptimes.len() {
         cx.file = prog.comptime_files[i]
         cx.fn_name = "comptime".to_string()
+        cx.fn_idx = -1
         let _ = tc_expr(inout prog, inout cx, prog.comptimes[i], "?")
         i = i + 1
     }
@@ -4013,6 +4067,7 @@ fn tc_run(inout prog: Program, look: str, look_file: str, look_line: i64) -> TcC
     }
     tc_settle_caps(inout prog, inout cx)
     tc_check_thread_caps(prog, inout cx)
+    tc_check_contract_calls(prog, inout cx)
     i = 0
     while i < prog.fns.len() {
         if tc_eq(tc_ty(prog, prog.fns[i].ret_ty), "!") {

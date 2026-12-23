@@ -1,0 +1,28 @@
+// All lengths are in centimetres.
+struct Ship {
+    name: String,
+    draught: i64,
+}
+
+pub fn clearance(depth: i64, draught: i64) -> i64
+contract {
+    require draught >= 0 && depth > draught
+    ensure result > 0
+} {
+    return depth - draught
+}
+
+pub fn report(ship: Ship, depths: Vec<i64>) uses [Alloc, Io] {
+    for depth in depths {
+        if depth > ship.draught {
+            let left = clearance(depth, ship.draught)
+            println(String.fmt("{} passes {} with {} to spare", [ship.name, depth.to_string(), left.to_string()]).as_str())
+        } else {
+            println(String.fmt("{} has to stay out of {}", [ship.name, depth.to_string()]).as_str())
+        }
+    }
+}
+
+fn main() {
+    report(Ship(name: "Pharos".to_string(), draught: 420), [980, 610, 415])
+}

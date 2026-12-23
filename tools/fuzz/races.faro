@@ -36,7 +36,7 @@ fn get(ch: ChanI64) -> i64 uses [Async] {
     }
 }
 
-fn give(ch: ChanI64, n: i64) -> i64 uses [Async, Clock] {
+fn give(ch: ChanI64, n: i64) -> i64 uses [Alloc, Async, Clock] {
     Clock.sleep_ms(0)
     let _ = ch.send(n)
     return n

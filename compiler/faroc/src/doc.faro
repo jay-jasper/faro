@@ -14,7 +14,58 @@ fn doc_push_type_params(prog: Program, tp_start: i64, tp_len: i64, inout sb: Str
     sb.push_str(">")
 }
 
-pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc] {
+// The comment that stands right above line `line` of a file, as text.
+fn doc_push_comment(texts: Map<String, Vec<String>>, file: str, line: i64, inout sb: StringBuilder) uses [Alloc] {
+    match texts.get(file) {
+        Some(lines) => {
+            let mut from = line
+            while from > 0 && usize.from_i64(from) <= lines.len() && lines[usize.from_i64(from - 1)].as_str().starts_with("//") {
+                from = from - 1
+            }
+            if from == line {
+                return
+            }
+            for i in from..line {
+                let t = lines[usize.from_i64(i)]
+                sb.push_str(t.as_str().slice(if t.as_str().starts_with("///") { 3 } else { 2 }, t.len()).trim())
+                sb.push_str("\n")
+            }
+            sb.push_str("\n")
+        },
+        None => {},
+    }
+}
+
+// The struct behind `(A, B)`, which nobody wrote.
+fn doc_is_made(s: StructDef) -> bool {
+    return s.name.len() == 6 && s.name.as_str().starts_with("Tuple") && s.name.as_str().byte_at(5) <= 0x39
+}
+
+// The lines of each file of a program.
+pub fn doc_texts(prog: Program) -> Map<String, Vec<String>> uses [Alloc, Fs] {
+    let mut texts: Map<String, Vec<String>> = Map.new()
+    let mut names: Vec<String> = Vec.new()
+    for s in prog.structs { names.push(s.file_name) }
+    for e in prog.enums { names.push(e.file_name) }
+    for f in prog.fns { names.push(f.file_name) }
+    for name in names {
+        if name.len() == 0 || texts.contains(name) { continue }
+        match Fs.read_to_string(name.as_str()) {
+            Ok(src) => { let _ = texts.insert(name, vfy_split_lines(src.as_str())) },
+            Err(_) => {},
+        }
+    }
+    return texts
+}
+
+// Whether a definition is written in one of the packages asked for, and not in one that they use.
+fn doc_is_in(file: str, root: str) -> bool {
+    let n = root.len()
+    return file.starts_with(root) && (n == 0 || file.len() == n || root.ends_with("/") || file.byte_at(n) == 0x2F)
+}
+
+// `roots` are the packages, or one empty text for everything; `texts` the lines of each file.
+pub fn generate_markdown_doc(prog: Program, title: String, roots: Vec<String>, texts: Map<String, Vec<String>>) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
     sb.push_str("# ")
     if title.len() > 0 {
@@ -23,11 +74,20 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
         sb.push_str("Faro API Documentation")
     }
     sb.push_str("\n\n")
+    for root in roots {
+        if roots.len() > 1 {
+            sb.push_str(String.concat(["## ", root.as_str().slice(0, root.len() - (if root.as_str().ends_with("/") { 1 } else { 0 })), "\n\n"]).as_str())
+        }
+        doc_push_package(prog, root.as_str(), if roots.len() > 1 { "#" } else { "" }, texts, inout sb)
+    }
+    return sb.finish()
+}
 
+fn doc_push_package(prog: Program, root: str, deeper: str, texts: Map<String, Vec<String>>, inout sb: StringBuilder) uses [Alloc] {
     let mut has_pub_structs = false
     let mut si: usize = 0
     while si < prog.structs.len() {
-        if prog.structs[si].is_pub {
+        if prog.structs[si].is_pub && !doc_is_made(prog.structs[si]) && doc_is_in(prog.structs[si].file_name.as_str(), root) {
             has_pub_structs = true
             break
         }
@@ -35,27 +95,29 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
     }
 
     if has_pub_structs {
+        sb.push_str(deeper)
         sb.push_str("## Structs\n\n")
         si = 0
         while si < prog.structs.len() {
             let sdef = prog.structs[si]
-            if sdef.is_pub {
+            if sdef.is_pub && !doc_is_made(sdef) && doc_is_in(sdef.file_name.as_str(), root) {
+                sb.push_str(deeper)
                 sb.push_str("### `pub struct ")
                 sb.push_str(sdef.name.as_str())
                 doc_push_type_params(prog, sdef.tp_start, sdef.tp_len, inout sb)
                 sb.push_str("`\n\n")
+                doc_push_comment(texts, sdef.file_name.as_str(), sdef.decl_line, inout sb)
                 let mut fi: i64 = 0
+                let mut shown = false
                 while fi < sdef.field_len {
                     let f = prog.fields[usize.from_i64(sdef.field_start + fi)]
-                    let fty = ast_type_human_name(prog, f.ty)
-                    sb.push_str("- `")
-                    sb.push_str(f.name.as_str())
-                    sb.push_str(": ")
-                    sb.push_str(fty.as_str())
-                    sb.push_str("`\n")
+                    if f.is_pub {
+                        shown = true
+                        sb.push_str(String.concat(["- `", f.name.as_str(), ": ", ast_type_human_name(prog, f.ty).as_str(), "`\n"]).as_str())
+                    }
                     fi = fi + 1
                 }
-                if sdef.field_len > 0 {
+                if shown {
                     sb.push_str("\n")
                 }
             }
@@ -66,7 +128,7 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
     let mut has_pub_enums = false
     let mut ei: usize = 0
     while ei < prog.enums.len() {
-        if prog.enums[ei].is_pub {
+        if prog.enums[ei].is_pub && doc_is_in(prog.enums[ei].file_name.as_str(), root) {
             has_pub_enums = true
             break
         }
@@ -74,14 +136,18 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
     }
 
     if has_pub_enums {
+        sb.push_str(deeper)
         sb.push_str("## Enums\n\n")
         ei = 0
         while ei < prog.enums.len() {
             let edef = prog.enums[ei]
-            if edef.is_pub {
+            if edef.is_pub && doc_is_in(edef.file_name.as_str(), root) {
+                sb.push_str(deeper)
                 sb.push_str("### `pub enum ")
                 sb.push_str(edef.name.as_str())
+                doc_push_type_params(prog, edef.tp_start, edef.tp_len, inout sb)
                 sb.push_str("`\n\n")
+                doc_push_comment(texts, edef.file_name.as_str(), edef.decl_line, inout sb)
                 let mut vi: i64 = 0
                 while vi < edef.var_len {
                     let vdef = prog.enum_variants[usize.from_i64(edef.var_start + vi)]
@@ -116,7 +182,7 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
     let mut fi: usize = 0
     while fi < prog.fns.len() {
         let fdef = prog.fns[fi]
-        if fdef.is_pub && !fdef.is_test && !fdef.is_bench {
+        if fdef.is_pub && !fdef.is_test && !fdef.is_bench && doc_is_in(fdef.file_name.as_str(), root) {
             has_pub_fns = true
             break
         }
@@ -124,11 +190,13 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
     }
 
     if has_pub_fns {
+        sb.push_str(deeper)
         sb.push_str("## Functions\n\n")
         fi = 0
         while fi < prog.fns.len() {
             let fdef = prog.fns[fi]
-            if fdef.is_pub && !fdef.is_test && !fdef.is_bench {
+            if fdef.is_pub && !fdef.is_test && !fdef.is_bench && doc_is_in(fdef.file_name.as_str(), root) {
+                sb.push_str(deeper)
                 sb.push_str("### `pub fn ")
                 sb.push_str(fdef.name.as_str())
                 doc_push_type_params(prog, fdef.tp_start, fdef.tp_len, inout sb)
@@ -155,7 +223,7 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
                     sb.push_str(rty.as_str())
                 }
                 sb.push_str("`\n\n")
-
+                doc_push_comment(texts, fdef.file_name.as_str(), fdef.decl_line, inout sb)
                 if fdef.uses_caps.len() > 0 {
                     sb.push_str("- Effects: `uses [")
                     sb.push_str(fdef.uses_caps.as_str())
@@ -175,6 +243,4 @@ pub fn generate_markdown_doc(prog: Program, title: String) -> String uses [Alloc
             fi = fi + 1
         }
     }
-
-    return sb.finish()
 }

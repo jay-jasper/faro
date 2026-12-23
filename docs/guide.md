@@ -16,13 +16,13 @@ make install PREFIX="$HOME/.local"
 This installs:
 - `~/.local/bin/faroc` — the self-hosted compiler, test runner, formatter, verifier, doc generator, and LSP server
 - `~/.local/share/faro/runtime/` — `faro_rt.{h,c}` and `faro_rt_freestanding.h`
-- `~/.local/share/faro/std/` — all 18 standard library packages
+- `~/.local/share/faro/std/` — the standard library
 
 Make sure `~/.local/bin` is on your `PATH`. `faroc run`, `faroc build`, and `faroc test` automatically locate `PREFIX/share/faro/runtime` (or `./runtime` when running inside the repository) without requiring `--rt`.
 
 `faroc` calls `cc`, or the compiler that the environment variable `CC` names (`CC=gcc-16 faroc build app.faro`).
 
-To verify the full toolchain locally (3-stage fixed point, all 18 `std/*` packages, compiler tests, C ABI, LSP, Z3 verification, and examples):
+To verify the full toolchain locally (3-stage fixed point, all `std/*` packages, compiler tests, C ABI, LSP, Z3 verification, and examples):
 
 ```bash
 make check-all
@@ -230,10 +230,10 @@ mod limits {
 `use std.text` refers to the package that calls itself `std_text`. Inside a package its own names come first.
 
 ### Explicit Capabilities (`uses [...]`)
-Functions without `uses [...]` are **pure**—they cannot allocate, touch the filesystem, network, clock, or I/O. Side effects must be declared explicitly:
+A `pub` function without `uses [...]` is **pure**: it cannot allocate, nor touch files, the network, the clock or the console, and neither can anything that it calls. What a `pub` function or its callees need, it has to declare (`E_MISSING_CAP`):
 
 - `Alloc` — heap allocations (`String`, `Vec`, `Map`, `Shared`)
-- `Io` — stdout/stderr/stdin/exit (`Io.print`, `Io.eprint`, `Io.exit`)
+- `Io` — stdout/stderr/stdin/exit (`println`, `Io.print`, `Io.eprint`, `Io.exit`)
 - `Fs` — filesystem (`Fs.read_to_string`, `Fs.write`, `Fs.exists`, ...)
 - `Net` — POSIX TCP networking (`Net.tcp_listen`, `Net.tcp_connect`, ...)
 - `Clock` — wall/monotonic clocks and sleep (`Clock.now_unix_ms`, `Clock.monotonic_ns`, `Clock.sleep_ms`)
@@ -274,8 +274,11 @@ fn main() {
 }
 ```
 
-A `pub` function, or one with `uses`, has to name each such capability that it or its callees need. A private
-function without `uses` gets them from its body. Built-in capabilities are always written out.
+A `pub` function, or one with `uses`, has to name every capability that it or its callees need, built in or
+your own. A private function without `uses` gets them from its body, `main` and tests may use all of them, and
+`faroc audit` and the limits of a package on its dependencies count what a function gets this way as well.
+Two things take memory without asking for `Alloc`: writing to an element of a list that has a second owner,
+which copies the list, and a closure that takes values along.
 
 ### Contracts (`contract { require / ensure }`)
 Attach preconditions and postconditions directly to function signatures (`result` refers to the return value):
@@ -658,7 +661,7 @@ faroc build --emit=arm64-obj -o app.o app.faro    # Mach-O for Apple silicon; `x
 faroc build --emit=x64-elf -o app.o app.faro      # ELF for Linux on x86-64; `arm64-elf` for ARM64
 ```
 
-They compile functions on numbers, `bool`, `char`, `str`, structs, enums, tuples, `Option` and `Result`, with generics, methods, `match`, `?`, `inout` and contracts. Checks trap as they do through C. What needs the heap (`String`, `Vec`, `Map`, closures) or `defer` is left out, and `faroc` says which public function was left out and why.
+They compile functions on numbers, `bool`, `char`, `str`, structs, enums, tuples, `Option` and `Result`, with generics, methods, `match`, `?`, `inout` and contracts. Checks trap as they do through C. In a library what needs the heap (`String`, `Vec`, `Map`, closures) or `defer` is left out, and `faroc` says which public function was left out and why.
 
 Only `pub` functions are exported. Each number is passed on its own: a struct is its fields in order, a `str` is an address and a length, an enum is the number of its variant followed by the values of all variants, and `Option` and `Result` begin with a `bool`. A function with several results returns them as WebAssembly's multiple values, and in `x0`, `x1`, … and `d0`, `d1`, … on ARM64, where the ninth and later ones go on the stack above the arguments. On x86-64 they are in `rax`, `rdx`, `rsi`, `rdi`, `r8`, `r9` and `xmm0` to `xmm7`. An `inout` parameter is passed in and returned after the result.
 
@@ -673,7 +676,7 @@ new Uint8Array(exports.memory.buffer).set(bytes, exports.__heap_base.value);
 exports.count(BigInt(exports.__heap_base.value), BigInt(bytes.length), 97);
 ```
 
-A WASI program also has `println`, `Io.print`, `Io.eprint`, `Io.exit`, `panic` with its message, and text of its own: `String`, `StringBuilder`, `String.concat([...])` and `to_string()` on integers and `bool`. `Vec` and `Map` are not there yet, and memory is not given back before the program ends. When `main` needs something that is missing, `faroc` says what and writes nothing. [examples/wasi_text/](../examples/wasi_text/) runs one with Node.js.
+A WASI program also has `println`, `Io.print`, `Io.eprint`, `Io.exit`, `panic` with its message, and values on the heap: `String`, `StringBuilder`, `Vec`, `Map` and slices, which behave as they do through C. Closures, `defer`, files and the network are missing, and memory is not given back before the program ends. When `main` needs something that is missing, `faroc` says what and writes nothing. [examples/wasi_text/](../examples/wasi_text/) runs one with Node.js.
 
 The modules use the bulk memory and SIMD instructions, which every current engine has.
 
@@ -706,7 +709,7 @@ See [examples/baremetal_qemu_arm64/](../examples/baremetal_qemu_arm64/) for an A
 
 ## 7. Standard Library & API Docs
 
-Faro ships **18 modular packages** under `std/` (see [std/README.md](../std/README.md) and the full auto-generated reference [docs/std-api.md](std-api.md)).
+Faro ships 23 packages under `std/` (see [std/README.md](../std/README.md) and the full auto-generated reference [docs/std-api.md](std-api.md)).
 
 Generate Markdown API docs for your own packages anytime with:
 

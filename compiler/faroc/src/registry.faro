@@ -273,7 +273,7 @@ fn reg_pick_of(st: RegState, name: str) -> i64 {
 }
 
 // The directory of the version that the program uses.
-pub fn reg_dir(st: RegState, name: str) -> String {
+pub fn reg_dir(st: RegState, name: str) -> String uses [Alloc] {
     let at = reg_pick_of(st, name)
     return if at < 0 { "".to_string() } else { st.picks[usize.from_i64(at)].dir }
 }

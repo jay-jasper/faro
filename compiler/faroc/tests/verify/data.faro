@@ -57,7 +57,7 @@ pub fn two_bad(a: i64, b: i64) -> i64 ! E contract { ensure result <= 199 } {
     let y = chk(b)?
     return x + y
 }
-pub fn put(inout xs: Vec<i64>, v: i64) contract { ensure xs.len() == old(xs.len()) + 1 && xs[xs.len() - 1] == v } { xs.push(v) }
+pub fn put(inout xs: Vec<i64>, v: i64) uses [Alloc] contract { ensure xs.len() == old(xs.len()) + 1 && xs[xs.len() - 1] == v } { xs.push(v) }
 pub fn first(xs: Vec<i64>) -> i64 contract { require xs.len() > 0
  ensure result == xs[0] } { return xs[0] }
 pub fn popped(inout xs: Vec<i64>) -> Option<i64> contract { ensure result.is_none() || xs.len() + 1 == old(xs.len()) } { return xs.pop() }
@@ -130,13 +130,13 @@ pub fn big_kept_bad(xs: Vec<i64>) -> i64 contract { ensure result >= 0 } {
     for x in xs invariant n >= 0 { n = x }
     return n
 }
-pub fn grow(k: usize) -> Vec<i64> contract { require k < 100
+pub fn grow(k: usize) -> Vec<i64> uses [Alloc] contract { require k < 100
  ensure result.len() == k } {
     let mut out: Vec<i64> = Vec.new()
     for i in 0..k invariant out.len() == i { out.push(1) }
     return out
 }
-pub fn grow_unknown(k: usize) -> Vec<i64> contract { require k < 100
+pub fn grow_unknown(k: usize) -> Vec<i64> uses [Alloc] contract { require k < 100
  ensure result.len() == 0 } {
     let mut out: Vec<i64> = Vec.new()
     for i in 0..k { out.push(1) }
@@ -185,7 +185,7 @@ pub fn largest(xs: Vec<i64>) -> i64 contract { ensure result >= 0 } {
     for x in xs { if x > n { n = x } }
     return n
 }
-pub fn zeros(k: usize) -> Vec<i64> contract { ensure result.len() == k } {
+pub fn zeros(k: usize) -> Vec<i64> uses [Alloc] contract { ensure result.len() == k } {
     let mut out: Vec<i64> = Vec.new()
     for i in 0..k { out.push(0) }
     return out
@@ -236,12 +236,12 @@ pub fn through_closure_unknown(n: i64) -> i64 contract { ensure result == 0 } {
 }
 
 // Statements about every element.
-pub fn zeros_all(k: usize) -> Vec<i64> contract { ensure result.len() == k && forall(0..k, |i| result[i] == 0) } {
+pub fn zeros_all(k: usize) -> Vec<i64> uses [Alloc] contract { ensure result.len() == k && forall(0..k, |i| result[i] == 0) } {
     let mut out: Vec<i64> = Vec.new()
     for i in 0..k invariant out.len() == i && forall(0..i, |j| out[j] == 0) { out.push(0) }
     return out
 }
-pub fn zeros_all_bad(k: usize) -> Vec<i64> contract { require k == 1
+pub fn zeros_all_bad(k: usize) -> Vec<i64> uses [Alloc] contract { require k == 1
  ensure forall(0..k, |i| result[i] == 1) } { return [0] }
 pub fn index_of(xs: Vec<i64>, v: i64) -> Option<usize> contract {
     ensure match result { Some(at) => at < xs.len() && xs[at] == v, None => forall(0..xs.len(), |k| xs[k] != v) }
@@ -263,14 +263,14 @@ pub fn swap_keeps(inout xs: Vec<i64>, i: usize, j: usize) contract { require i <
  xs[j] = t }
 // `onfail` speaks about the state after an error.
 enum Full { Full }
-pub fn add_to(inout xs: Vec<i64>, v: i64) -> () ! Full contract {
+pub fn add_to(inout xs: Vec<i64>, v: i64) -> () ! Full uses [Alloc] contract {
     ensure xs.len() == old(xs.len()) + 1
     onfail xs.len() == old(xs.len())
 } {
     if xs.len() >= 8 { fail Full.Full }
     xs.push(v)
 }
-pub fn add_to_bad(inout xs: Vec<i64>, v: i64) -> () ! Full contract {
+pub fn add_to_bad(inout xs: Vec<i64>, v: i64) -> () ! Full uses [Alloc] contract {
     onfail xs.len() == old(xs.len())
 } {
     xs.push(v)

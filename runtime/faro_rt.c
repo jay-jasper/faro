@@ -71,6 +71,7 @@
 #include <unistd.h>
 #else
 #define FARO_HOST_POSIX 0
+#include <time.h>
 #endif
 
 _Static_assert(sizeof(_Atomic int64_t) == sizeof(int64_t), "atomic int64_t size mismatch");
@@ -1800,6 +1801,16 @@ bool faro_map_remove(FaroMap *m, const void *key, void *out_val) {
     map->len -= 1u;
     map->tombstones += 1u;
     return true;
+}
+
+void faro_map_clear(FaroMap *m) {
+    if (m == NULL || m->inner == NULL) {
+        faro_trap("null", "null FaroMap", __FILE__, (uint32_t)__LINE__);
+    }
+    /* Copies keep what they have. */
+    FaroMap old = *m;
+    *m = faro_map_new(old.inner->key_ops, old.inner->val_ops);
+    faro_map_drop(old);
 }
 
 void faro_map_mark_mt(FaroMap m) {
@@ -3904,6 +3915,7 @@ static char **faro_g_argv = NULL;
 void faro_rt_set_args(int argc, char **argv) {
     faro_g_argc = (argc > 0 && argv != NULL) ? argc : 0;
     faro_g_argv = argv;
+#if FARO_HOST_POSIX
     /* Deep recursion needs more than the usual 8 MiB. Memory is only used as far as the stack goes. */
     struct rlimit lim;
     const rlim_t want = (rlim_t)64u * 1024u * 1024u;
@@ -3911,6 +3923,7 @@ void faro_rt_set_args(int argc, char **argv) {
         lim.rlim_cur = lim.rlim_max < want ? lim.rlim_max : want;
         (void)setrlimit(RLIMIT_STACK, &lim);
     }
+#endif
 }
 
 /* Converts FaroStr to a NUL-terminated C string (returns NULL on embedded NUL or NULL data). */
@@ -5126,10 +5139,12 @@ void faro_prof_start(const char *out, const char *const *names) {
 
 static volatile sig_atomic_t g_faro_should_exit = 0;
 
+#if FARO_HOST_POSIX
 static void faro_sig_handler(int sig) {
     (void)sig;
     g_faro_should_exit = 1;
 }
+#endif
 
 void faro_process_install_sigint_handler(void) {
 #if FARO_HOST_POSIX

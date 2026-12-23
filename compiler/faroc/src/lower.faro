@@ -5,12 +5,20 @@
 // variants. A function takes its parameters part by part and returns every part of its result,
 // followed by the final parts of its `inout` parameters. Nothing here needs a heap, so types that
 // do (String, Vec, Map, closures) make a function fall out with a reason. Only a WASI program has
-// one, for text: there `String` and `StringBuilder` are an address and a length as well.
+// one: there text, lists and arrays are an address and a length, and a map is an address.
+//
+// Copies of a list or a map share one block until one of them changes. Before its first item a
+// block says whether a second value may use it: `lw_keep` sets that when a value that is already
+// somewhere else gets a new place, and whoever changes a block that says so first makes its own.
 
 struct LwVar {
     name: String,
     ty: String,
     parts: Vec<String>,
+    // Another name for this element (`let x = xs.at_mut(i)`), or -1.
+    alias: i64,
+    // Whether a block in it is its own, so that `return` can hand it on.
+    owned: bool,
 }
 
 struct LwJob {
@@ -34,6 +42,8 @@ struct LwCx {
     jobs: Vec<LwJob>,
     // For a WASI program, which has a console and memory of its own.
     wasi: bool,
+    // For each of the kinds that `lw_kinds` gave last, whether it is the address of a block.
+    marks: Vec<bool>,
 }
 
 fn lw_fail(inout cx: LwCx, why: str) uses [Alloc] {
@@ -81,6 +91,23 @@ fn lw_add_kinds(prog: Program, inout cx: LwCx, t: str, depth: i64, inout out: Ve
     if ast_str_eq(t, "str") || ast_str_eq(t, "$str") || ast_str_eq(t, "static str") || (cx.wasi && (ast_str_eq(t, "String") || ast_str_eq(t, "StringBuilder"))) {
         out.push(TypeKind.TyU64)
         out.push(TypeKind.TyUsize)
+        return
+    }
+    if cx.wasi && lw_is_list(t) {
+        while cx.marks.len() < out.len() {
+            cx.marks.push(false)
+        }
+        cx.marks.push(!ast_str_eq(tc_head(t), "Slice"))
+        out.push(TypeKind.TyU64)
+        out.push(TypeKind.TyUsize)
+        return
+    }
+    if cx.wasi && ast_str_eq(tc_head(t), "Map") {
+        while cx.marks.len() < out.len() {
+            cx.marks.push(false)
+        }
+        cx.marks.push(true)
+        out.push(TypeKind.TyU64)
         return
     }
     if ast_str_eq(t, "int") || ast_str_eq(t, "float") {
@@ -137,8 +164,172 @@ fn lw_add_kinds(prog: Program, inout cx: LwCx, t: str, depth: i64, inout out: Ve
 
 fn lw_kinds(prog: Program, inout cx: LwCx, t: str) -> Vec<TypeKind> uses [Alloc] {
     let mut out: Vec<TypeKind> = Vec.new()
+    cx.marks = Vec.new()
     lw_add_kinds(prog, inout cx, t, 0, inout out)
     return out
+}
+
+fn lw_is_list(t: str) -> bool {
+    let head = tc_head(t)
+    return ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[")
+}
+
+// What a list keeps for one element: how many bytes, its kinds, and which of its words are the
+// address of a block, as bits.
+struct LwElem {
+    ty: String,
+    kinds: Vec<TypeKind>,
+    stride: i64,
+    inner: u64,
+}
+
+fn lw_elem(prog: Program, inout cx: LwCx, t: str) -> LwElem uses [Alloc] {
+    let kinds = lw_kinds(prog, inout cx, t)
+    let marks = cx.marks
+    let mut inner: u64 = 0
+    let mut i: usize = 0
+    while i < marks.len() && i < 64 {
+        if marks[i] {
+            inner = inner | (1 << u64.from_usize(i))
+        }
+        i = i + 1
+    }
+    if kinds.len() > 60 {
+        lw_fail(inout cx, tc_cat("keeps `", t, "` in a collection, which has too many parts for this backend", "", "").as_str())
+    }
+    let is_byte = kinds.len() == 1 && kinds[0] == TypeKind.TyU8
+    return LwElem(ty: t.to_string(), kinds: kinds, stride: if is_byte { 1 } else { i64.from_usize(kinds.len()) * 8 }, inner: inner)
+}
+
+fn lw_word(inout prog: Program, v: i64) -> i64 uses [Alloc] {
+    return lw_int(inout prog, v, TypeKind.TyU64)
+}
+
+// A call of a helper as a statement.
+fn lw_do(inout prog: Program, cx: LwCx, name: str, args: Vec<i64>, inout buf: Vec<i64>) uses [Alloc] {
+    let call = lw_call(inout prog, name, args)
+    buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, cx.line))
+}
+
+// The result of a helper under a name that nothing changes.
+fn lw_named(inout prog: Program, inout cx: LwCx, name: str, args: Vec<i64>, k: TypeKind, inout buf: Vec<i64>) -> i64 uses [Alloc] {
+    let call = lw_call(inout prog, name, args)
+    return lw_settle(inout prog, inout cx, lw_one(call), lw_one_kind(k), inout buf)[0]
+}
+
+fn lw_plus(inout prog: Program, at: i64, by: i64) -> i64 uses [Alloc] {
+    if by == 0 {
+        return at
+    }
+    let n = lw_word(inout prog, by)
+    return p_make_expr_binary(inout prog, "+", at, n)
+}
+
+fn lw_to_word(inout prog: Program, v: i64, k: TypeKind) -> i64 uses [Alloc] {
+    if k == TypeKind.TyF64 || k == TypeKind.TyF32 {
+        return lw_call(inout prog, if k == TypeKind.TyF64 { "__f64_word" } else { "__f32_word" }, lw_one(v))
+    }
+    return if k == TypeKind.TyU64 { v } else { p_make_expr_cast(inout prog, v, lw_kind_ty(TypeKind.TyU64)) }
+}
+
+fn lw_store(inout prog: Program, cx: LwCx, at: i64, el: LwElem, vals: Vec<i64>, inout buf: Vec<i64>) uses [Alloc] {
+    let mut i: usize = 0
+    while i < vals.len() && i < el.kinds.len() {
+        let to = lw_plus(inout prog, at, i64.from_usize(i) * 8)
+        let word = if el.stride == 1 { vals[i] } else { lw_to_word(inout prog, vals[i], el.kinds[i]) }
+        lw_do(inout prog, cx, if el.stride == 1 { "__store8" } else { "__store64" }, lw_two(lw_one(to), lw_one(word)), inout buf)
+        i = i + 1
+    }
+}
+
+fn lw_load(inout prog: Program, at: i64, el: LwElem) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    for k in el.kinds {
+        let from = lw_plus(inout prog, at, i64.from_usize(out.len()) * 8)
+        let word = lw_call(inout prog, if el.stride == 1 { "__load8" } else { "__load64" }, lw_one(from))
+        if k == TypeKind.TyF64 || k == TypeKind.TyF32 {
+            out.push(lw_call(inout prog, if k == TypeKind.TyF64 { "__word_f64" } else { "__word_f32" }, lw_one(word)))
+        } else {
+            out.push(if k == TypeKind.TyU64 || el.stride == 1 { word } else { p_make_expr_cast(inout prog, word, lw_kind_ty(k)) })
+        }
+    }
+    return out
+}
+
+fn lw_loaded(inout prog: Program, inout cx: LwCx, at: i64, el: LwElem, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let vals = lw_load(inout prog, at, el)
+    return lw_settle(inout prog, inout cx, vals, el.kinds, inout buf)
+}
+
+// Whether nothing else has the value of this expression.
+fn lw_is_fresh(prog: Program, cx: LwCx, expr_id: i64) -> bool uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprTry {
+        return lw_is_fresh(prog, cx, e.left)
+    }
+    if e.kind == ExprKind.ExprMethod {
+        let recv = prog.exprs[usize.from_i64(e.left)]
+        let is_type = recv.kind == ExprKind.ExprIdent && lw_find_var(cx, recv.name.as_str()) < 0
+        let head = if is_type { recv.name } else { tc_head(lw_ty(prog, cx, e.left).as_str()).to_string() }
+        let m = e.name.as_str()
+        return is_type || ast_str_eq(m, "pop") || ast_str_eq(m, "take_at") || cg_find_fn_idx(prog, tc_cat(head.as_str(), "__", m, "", "").as_str()) >= 0
+    }
+    return e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprArray || e.kind == ExprKind.ExprStructLit
+}
+
+// For a value that gets a place: its blocks may have two users from now on.
+fn lw_keep(inout prog: Program, inout cx: LwCx, expr_id: i64, t: str, vals: Vec<i64>, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    if !cx.wasi || expr_id < 0 || cx.why.len() > 0 {
+        return vals
+    }
+    let kinds = lw_kinds(prog, inout cx, t)
+    let marks = cx.marks
+    if !lw_any_mark(marks) || lw_is_fresh(prog, cx, expr_id) {
+        return vals
+    }
+    let out = lw_settle(inout prog, inout cx, vals, kinds, inout buf)
+    let mut i: usize = 0
+    while i < out.len() && i < marks.len() {
+        if marks[i] {
+            lw_do(inout prog, cx, "__share", lw_one(out[i]), inout buf)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn lw_any_mark(marks: Vec<bool>) -> bool {
+    for m in marks {
+        if m {
+            return true
+        }
+    }
+    return false
+}
+
+// A value of type `t` that stays where it is put.
+fn lw_kept(inout prog: Program, inout cx: LwCx, expr_id: i64, t: str, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let vals = lw_settled(inout prog, inout cx, expr_id, t, inout buf)
+    return lw_keep(inout prog, inout cx, expr_id, t, vals, inout buf)
+}
+
+// Whether working out an expression can change a variable.
+fn lw_writes(prog: Program, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return false
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInoutArg || e.kind == ExprKind.ExprBlock || e.kind == ExprKind.ExprMatch || e.kind == ExprKind.ExprIf || (e.kind == ExprKind.ExprMethod && !cg_is_read_method(e.name.as_str())) {
+        return true
+    }
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        if lw_writes(prog, prog.expr_ids[usize.from_i64(e.arg_start + i)]) {
+            return true
+        }
+        i = i + 1
+    }
+    return lw_writes(prog, e.left) || lw_writes(prog, e.right)
 }
 
 // The type of an expression, with the type parameters of the function filled in.
@@ -448,13 +639,116 @@ fn lw_place(prog: Program, inout cx: LwCx, expr_id: i64) -> LwPlace uses [Alloc]
 
 fn lw_is_place(prog: Program, cx: LwCx, expr_id: i64) -> bool {
     let e = prog.exprs[usize.from_i64(expr_id)]
-    if e.kind == ExprKind.ExprField {
+    if e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprInoutArg {
         return lw_is_place(prog, cx, e.left)
     }
-    if e.kind == ExprKind.ExprEnumLit {
-        return lw_find_var(cx, e.op.as_str()) >= 0
+    if e.kind != ExprKind.ExprEnumLit && e.kind != ExprKind.ExprIdent {
+        return false
     }
-    return e.kind == ExprKind.ExprIdent && lw_find_var(cx, e.name.as_str()) >= 0
+    let v = lw_find_var(cx, if e.kind == ExprKind.ExprEnumLit { e.op.as_str() } else { e.name.as_str() })
+    return v >= 0 && cx.vars[usize.from_i64(v)].alias < 0
+}
+
+fn lw_typed(inout prog: Program, id: i64, t: str) -> i64 uses [Alloc] {
+    while prog.expr_ty.len() <= usize.from_i64(id) {
+        prog.expr_ty.push("".to_string())
+    }
+    prog.expr_ty[usize.from_i64(id)] = t.to_string()
+    return id
+}
+
+// `x.f` or `x`, where x is another name for an element, on the element itself. -1 for anything else.
+fn lw_unalias(inout prog: Program, cx: LwCx, expr_id: i64) -> i64 uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let is_lit = e.kind == ExprKind.ExprEnumLit
+    let v = if is_lit || e.kind == ExprKind.ExprIdent { lw_find_var(cx, if is_lit { e.op.as_str() } else { e.name.as_str() }) } else { -1 }
+    if v < 0 || cx.vars[usize.from_i64(v)].alias < 0 {
+        return -1
+    }
+    let alias = cx.vars[usize.from_i64(v)].alias
+    if !is_lit {
+        return alias
+    }
+    let t = lw_ty(prog, cx, expr_id)
+    let id = p_make_expr_field(inout prog, alias, e.name)
+    return lw_typed(inout prog, id, t.as_str())
+}
+
+// A place to change. An element of a list gets variables of its own for that, and `after` takes the
+// statements that put them back.
+fn lw_open(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64>, inout after: Vec<i64>) -> LwPlace uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let real = lw_unalias(inout prog, cx, expr_id)
+    if real >= 0 {
+        return lw_open(inout prog, inout cx, real, inout buf, inout after)
+    }
+    if !cx.wasi || lw_is_place(prog, cx, expr_id) || (e.kind != ExprKind.ExprField && e.kind != ExprKind.ExprInoutArg && e.kind != ExprKind.ExprIndex) {
+        return lw_place(prog, inout cx, expr_id)
+    }
+    if e.kind == ExprKind.ExprInoutArg {
+        return lw_open(inout prog, inout cx, e.left, inout buf, inout after)
+    }
+    if e.kind == ExprKind.ExprField {
+        let base = lw_open(inout prog, inout cx, e.left, inout buf, inout after)
+        let span = lw_field(prog, inout cx, base.ty.as_str(), e.name.as_str())
+        let mut parts: Vec<String> = Vec.new()
+        let mut i = span.from
+        while i < span.from + span.len && i < base.parts.len() {
+            parts.push(base.parts[i])
+            i = i + 1
+        }
+        return LwPlace(ty: span.ty, parts: parts)
+    }
+    let i = lw_index(inout prog, inout cx, e.right, inout buf)
+    let list = lw_open(inout prog, inout cx, e.left, inout buf, inout after)
+    let el = lw_elem(prog, inout cx, tc_arg0(list.ty.as_str()).as_str())
+    let at = lw_own_at(inout prog, inout cx, list, el, i, inout buf)
+    let vals = lw_load(inout prog, at, el)
+    let mut parts: Vec<String> = Vec.new()
+    let mut now: Vec<i64> = Vec.new()
+    for v in vals {
+        let name = lw_name(inout cx, "e")
+        let k = el.kinds[parts.len()]
+        lw_let(inout prog, cx, name, k, v, inout buf)
+        now.push(lw_ident(inout prog, name, k))
+        parts.push(name)
+    }
+    let mut back: Vec<i64> = Vec.new()
+    lw_store(inout prog, cx, at, el, now, inout back)
+    after = lw_two(back, after)
+    return LwPlace(ty: el.ty, parts: parts)
+}
+
+// The address of an element that is about to change, in a block that nothing else uses.
+fn lw_own_at(inout prog: Program, inout cx: LwCx, list: LwPlace, el: LwElem, i: i64, inout buf: Vec<i64>) -> i64 uses [Alloc] {
+    if cx.why.len() > 0 || list.parts.len() != 2 {
+        lw_fail(inout cx, "changes an element of something that is no list")
+        return i
+    }
+    let own = lw_list_call(inout prog, inout cx, "__list_own", list, el)
+    lw_set(inout prog, cx, list.parts[0], own, inout buf)
+    let stride = lw_word(inout prog, el.stride)
+    let args = lw_two(lw_place_vals(inout prog, inout cx, list), lw_two(lw_one(i), lw_one(stride)))
+    return lw_named(inout prog, inout cx, "__list_at", args, TypeKind.TyU64, inout buf)
+}
+
+fn lw_index(inout prog: Program, inout cx: LwCx, index: i64, inout buf: Vec<i64>) -> i64 uses [Alloc] {
+    let raw = lw_scalar(inout prog, inout cx, index)
+    let i = p_make_expr_cast(inout prog, raw, lw_kind_ty(TypeKind.TyUsize))
+    let out = lw_settle(inout prog, inout cx, lw_one(i), lw_one_kind(TypeKind.TyUsize), inout buf)
+    return out[0]
+}
+
+// `name(address, length, bytes of an element, which of its words are blocks)`
+fn lw_list_call(inout prog: Program, inout cx: LwCx, name: str, list: LwPlace, el: LwElem) -> i64 uses [Alloc] {
+    let args = lw_two(lw_place_vals(inout prog, inout cx, list), lw_shape(inout prog, el))
+    return lw_call(inout prog, name, args)
+}
+
+fn lw_shape(inout prog: Program, el: LwElem) -> Vec<i64> uses [Alloc] {
+    let stride = lw_word(inout prog, el.stride)
+    let inner = lw_word(inout prog, i64.from_u64(el.inner))
+    return lw_two(lw_one(stride), lw_one(inner))
 }
 
 fn lw_place_vals(inout prog: Program, inout cx: LwCx, p: LwPlace) -> Vec<i64> uses [Alloc] {
@@ -588,7 +882,8 @@ fn lw_match(inout prog: Program, inout cx: LwCx, scrut: i64, arm_start: i64, arm
         while b < binds.len() {
             if binds[b].len() > 0 && !ast_str_eq(binds[b].as_str(), "_") {
                 let span = lw_payload(prog, inout cx, t.as_str(), vname, i64.from_usize(b))
-                lw_bind(inout prog, inout cx, binds[b].as_str(), span.ty.as_str(), lw_part(vals, span.from, span.len), inout body)
+                let part = lw_keep(inout prog, inout cx, scrut, span.ty.as_str(), lw_part(vals, span.from, span.len), inout body)
+                lw_bind(inout prog, inout cx, binds[b].as_str(), span.ty.as_str(), part, inout body)
             }
             b = b + 1
         }
@@ -636,7 +931,7 @@ fn lw_bind(inout prog: Program, inout cx: LwCx, name: str, t: str, vals: Vec<i64
         parts.push(part)
         i = i + 1
     }
-    cx.vars.push(LwVar(name: name.to_string(), ty: t.to_string(), parts: parts))
+    cx.vars.push(LwVar(name: name.to_string(), ty: t.to_string(), parts: parts, alias: -1, owned: true))
 }
 
 // The name of the copy of a generic function for these types; asks for the copy if it is new.
@@ -715,6 +1010,7 @@ fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, ar
         i = i + 1
     }
     let mut vals: Vec<i64> = Vec.new()
+    let mut after: Vec<i64> = Vec.new()
     let mut back: Vec<String> = Vec.new()
     let mut back_kinds: Vec<TypeKind> = Vec.new()
     i = 0
@@ -723,7 +1019,7 @@ fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, ar
         if plain {
             vals.push(lw_scalar(inout prog, inout cx, args[i]))
         } else if p.is_inout {
-            let place = lw_place(prog, inout cx, args[i])
+            let place = lw_open(inout prog, inout cx, args[i], inout buf, inout after)
             for k in lw_kinds(prog, inout cx, place.ty.as_str()) {
                 back_kinds.push(k)
             }
@@ -735,7 +1031,13 @@ fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, ar
             }
         } else {
             let pt = tc_subst(tc_ty(prog, p.ty).as_str(), names, tys)
-            for id in lw_settled(inout prog, inout cx, args[i], pt.as_str(), inout buf) {
+            let mut changes = false
+            let mut j = i + 1
+            while j < args.len() {
+                changes = changes || lw_writes(prog, args[j])
+                j = j + 1
+            }
+            for id in if changes { lw_kept(inout prog, inout cx, args[i], pt.as_str(), inout buf) } else { lw_settled(inout prog, inout cx, args[i], pt.as_str(), inout buf) } {
                 vals.push(id)
             }
         }
@@ -793,6 +1095,9 @@ fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, ar
         let val = lw_ident(inout prog, fresh[i], back_kinds[i])
         lw_set(inout prog, cx, back[i], val, inout buf)
         i = i + 1
+    }
+    for id in after {
+        buf.push(id)
     }
     return out
 }
@@ -904,6 +1209,11 @@ fn lw_exit(inout prog: Program, inout cx: LwCx, code: i64, inout buf: Vec<i64>) 
 // The text of a number, which the helpers put behind its length.
 fn lw_number_text(inout prog: Program, inout cx: LwCx, k: TypeKind, of: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
     let v = lw_scalar(inout prog, inout cx, of)
+    if k == TypeKind.TyF64 || k == TypeKind.TyF32 {
+        let digits = lw_word(inout prog, if k == TypeKind.TyF64 { 15 } else { 7 })
+        let wide = p_make_expr_cast(inout prog, v, lw_kind_ty(TypeKind.TyF64))
+        return lw_long_text(inout prog, inout cx, lw_call(inout prog, "__float_text", lw_two(lw_one(wide), lw_one(digits))), inout buf)
+    }
     if k == TypeKind.TyBool {
         let bare = lw_settle(inout prog, inout cx, lw_one(v), lw_one_kind(k), inout buf)
         let at = lw_call(inout prog, "__bool_text", bare)
@@ -916,6 +1226,11 @@ fn lw_number_text(inout prog: Program, inout cx: LwCx, k: TypeKind, of: i64, ino
         args.push(p_make_expr_bool(inout prog, false))
     }
     let call = lw_call(inout prog, if is_signed { "__i64_text" } else { "__u64_text" }, args)
+    return lw_long_text(inout prog, inout cx, call, inout buf)
+}
+
+// The text behind its length at the address that `call` gives.
+fn lw_long_text(inout prog: Program, inout cx: LwCx, call: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
     let at = lw_settle(inout prog, inout cx, lw_one(call), lw_one_kind(TypeKind.TyU64), inout buf)
     let len = lw_call(inout prog, "__load64", at)
     let eight = lw_int(inout prog, 8, TypeKind.TyU64)
@@ -935,9 +1250,10 @@ fn lw_builder_method(inout prog: Program, inout cx: LwCx, e: ExprNode, inout buf
     let mut more: Vec<i64> = Vec.new()
     if e.arg_len == 1 {
         let is_byte = ast_str_eq(m, "push_byte")
-        more = lw_settled(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start)], if is_byte { "u8" } else { "str" }, inout buf)
+        more = lw_settled(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start)], if is_byte { "u8" } else if ast_str_eq(m, "push_bytes") { "Slice<u8>" } else { "str" }, inout buf)
     }
-    let place = lw_place(prog, inout cx, e.left)
+    let mut after: Vec<i64> = Vec.new()
+    let place = lw_open(inout prog, inout cx, e.left, inout buf, inout after)
     if cx.why.len() > 0 {
         return Vec.new()
     }
@@ -949,14 +1265,11 @@ fn lw_builder_method(inout prog: Program, inout cx: LwCx, e: ExprNode, inout buf
     if ast_str_eq(m, "is_empty") {
         return lw_one(p_make_expr_binary(inout prog, "==", now[1], zero))
     }
-    if ast_str_eq(m, "clear") {
-        lw_set(inout prog, cx, place.parts[1], zero, inout buf)
-        return Vec.new()
-    }
-    if ast_str_eq(m, "finish") {
+    if ast_str_eq(m, "clear") || ast_str_eq(m, "finish") {
         let out = lw_settle(inout prog, inout cx, now, lw_kinds(prog, inout cx, "StringBuilder"), inout buf)
         lw_set(inout prog, cx, place.parts[1], zero, inout buf)
-        return out
+        buf = lw_two(buf, after)
+        return if ast_str_eq(m, "clear") { Vec.new() } else { out }
     }
     let is_byte = ast_str_eq(m, "push_byte")
     let call = lw_call(inout prog, if is_byte { "__text_byte" } else { "__text_add" }, lw_two(now, more))
@@ -964,7 +1277,300 @@ fn lw_builder_method(inout prog: Program, inout cx: LwCx, e: ExprNode, inout buf
     let by = if is_byte { lw_int(inout prog, 1, TypeKind.TyUsize) } else { more[1] }
     let longer = p_make_expr_binary(inout prog, "+", now[1], by)
     lw_set(inout prog, cx, place.parts[1], longer, inout buf)
+    buf = lw_two(buf, after)
     return Vec.new()
+}
+
+// Methods of `Vec`, `Slice` and arrays.
+fn lw_list_method(inout prog: Program, inout cx: LwCx, e: ExprNode, args: Vec<i64>, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let m = e.name.as_str()
+    let t = lw_ty(prog, cx, e.left)
+    let el = lw_elem(prog, inout cx, tc_arg0(t.as_str()).as_str())
+    let stride = lw_word(inout prog, el.stride)
+    let zero = lw_int(inout prog, 0, TypeKind.TyUsize)
+    let one = lw_int(inout prog, 1, TypeKind.TyUsize)
+    let is_read = ast_str_eq(m, "len") || ast_str_eq(m, "is_empty") || ast_str_eq(m, "as_slice") || ast_str_eq(m, "copy") || ast_str_eq(m, "at") || ast_str_eq(m, "slice")
+    if is_read {
+        let list = lw_settled(inout prog, inout cx, e.left, t.as_str(), inout buf)
+        if cx.why.len() > 0 {
+            return Vec.new()
+        }
+        if ast_str_eq(m, "len") {
+            return lw_one(list[1])
+        }
+        if ast_str_eq(m, "is_empty") {
+            return lw_one(p_make_expr_binary(inout prog, "==", list[1], zero))
+        }
+        if ast_str_eq(m, "at") {
+            return lw_item(inout prog, inout cx, list, el, args[1], inout buf)
+        }
+        if ast_str_eq(m, "copy") {
+            return list
+        }
+        // A slice does not know its block, so the block has to know now.
+        let _ = lw_keep(inout prog, inout cx, e.left, t.as_str(), list, inout buf)
+        if ast_str_eq(m, "as_slice") {
+            return list
+        }
+        let from = lw_index(inout prog, inout cx, args[1], inout buf)
+        let to = lw_index(inout prog, inout cx, args[2], inout buf)
+        lw_do(inout prog, cx, "__list_cut", lw_two(lw_one(list[1]), lw_two(lw_one(from), lw_one(to))), inout buf)
+        let skip = p_make_expr_cast(inout prog, from, lw_kind_ty(TypeKind.TyU64))
+        let bytes = p_make_expr_binary(inout prog, "*", skip, stride)
+        let start = p_make_expr_binary(inout prog, "+", list[0], bytes)
+        let len = p_make_expr_binary(inout prog, "-", to, from)
+        return lw_two(lw_one(start), lw_one(len))
+    }
+    // Arguments first, then the place.
+    let mut vals: Vec<i64> = Vec.new()
+    if ast_str_eq(m, "push") {
+        vals = lw_kept(inout prog, inout cx, args[1], el.ty.as_str(), inout buf)
+    } else if args.len() > 1 {
+        vals.push(lw_index(inout prog, inout cx, args[1], inout buf))
+        if args.len() > 2 {
+            vals.push(lw_index(inout prog, inout cx, args[2], inout buf))
+        }
+    }
+    let mut after: Vec<i64> = Vec.new()
+    let list = lw_open(inout prog, inout cx, e.left, inout buf, inout after)
+    if cx.why.len() > 0 || list.parts.len() != 2 {
+        lw_fail(inout cx, "changes a list that has no place")
+        return Vec.new()
+    }
+    let now = lw_place_vals(inout prog, inout cx, list)
+    let less = p_make_expr_binary(inout prog, "-", now[1], one)
+    let mut out: Vec<i64> = Vec.new()
+    if ast_str_eq(m, "push") {
+        let room = lw_list_call(inout prog, inout cx, "__list_room", list, el)
+        lw_set(inout prog, cx, list.parts[0], room, inout buf)
+        let longer = p_make_expr_binary(inout prog, "+", now[1], one)
+        lw_set(inout prog, cx, list.parts[1], longer, inout buf)
+        let at = lw_named(inout prog, inout cx, "__list_at", lw_two(now, lw_two(lw_one(less), lw_one(stride))), TypeKind.TyU64, inout buf)
+        lw_store(inout prog, cx, at, el, vals, inout buf)
+    } else if ast_str_eq(m, "take_at") {
+        let at = lw_own_at(inout prog, inout cx, list, el, vals[0], inout buf)
+        out = lw_loaded(inout prog, inout cx, at, el, inout buf)
+        lw_do(inout prog, cx, "__list_close", lw_two(lw_one(at), lw_two(now, lw_one(stride))), inout buf)
+        lw_set(inout prog, cx, list.parts[1], less, inout buf)
+    } else if ast_str_eq(m, "swap") {
+        let x = lw_own_at(inout prog, inout cx, list, el, vals[0], inout buf)
+        let y = lw_own_at(inout prog, inout cx, list, el, vals[1], inout buf)
+        lw_do(inout prog, cx, "__list_swap", lw_two(lw_one(x), lw_two(lw_one(y), lw_one(stride))), inout buf)
+    } else if ast_str_eq(m, "clear") {
+        lw_set(inout prog, cx, list.parts[1], zero, inout buf)
+    } else if ast_str_eq(m, "pop") {
+        let kinds = lw_two_kinds(lw_one_kind(TypeKind.TyBool), el.kinds)
+        let names = lw_result_vars(inout prog, inout cx, kinds, inout buf)
+        let mut yes: Vec<i64> = Vec.new()
+        let at = lw_named(inout prog, inout cx, "__list_last", lw_two(now, lw_shape(inout prog, el)), TypeKind.TyU64, inout yes)
+        lw_set_parts(inout prog, cx, names, lw_two(lw_one(p_make_expr_bool(inout prog, true)), lw_load(inout prog, at, el)), inout yes)
+        lw_set(inout prog, cx, list.parts[1], less, inout yes)
+        let any = p_make_expr_binary(inout prog, "!=", now[1], zero)
+        buf.push(lw_if_stmt(inout prog, cx, any, yes, Vec.new()))
+        out = lw_names_as_vals(inout prog, names, kinds)
+    } else {
+        lw_fail(inout cx, tc_cat("calls `Vec.", m, "`, which this backend cannot compile", "", "").as_str())
+    }
+    buf = lw_two(buf, after)
+    return out
+}
+
+fn lw_two_kinds(a: Vec<TypeKind>, b: Vec<TypeKind>) -> Vec<TypeKind> uses [Alloc] {
+    let mut out = a
+    for k in b {
+        out.push(k)
+    }
+    return out
+}
+
+fn lw_set_parts(inout prog: Program, cx: LwCx, names: Vec<String>, vals: Vec<i64>, inout buf: Vec<i64>) uses [Alloc] {
+    let mut i: usize = 0
+    while i < names.len() && i < vals.len() {
+        lw_set(inout prog, cx, names[i], vals[i], inout buf)
+        i = i + 1
+    }
+}
+
+// Element `index` of a list.
+fn lw_item(inout prog: Program, inout cx: LwCx, list: Vec<i64>, el: LwElem, index: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let i = lw_index(inout prog, inout cx, index, inout buf)
+    if cx.why.len() > 0 {
+        return Vec.new()
+    }
+    let stride = lw_word(inout prog, el.stride)
+    let at = lw_named(inout prog, inout cx, "__list_at", lw_two(list, lw_two(lw_one(i), lw_one(stride))), TypeKind.TyU64, inout buf)
+    return lw_loaded(inout prog, inout cx, at, el, inout buf)
+}
+
+fn lw_map_method(inout prog: Program, inout cx: LwCx, e: ExprNode, args: Vec<i64>, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let m = e.name.as_str()
+    let t = lw_ty(prog, cx, e.left)
+    let tys = tc_args(t.as_str())
+    let kk = lw_scalar_kind(tys[0].as_str())
+    let is_text = lw_is_text(tys[0].as_str())
+    if !is_text && kk == TypeKind.TyUnit {
+        lw_fail(inout cx, tc_cat("uses `", tys[0].as_str(), "` as the key of a `Map`", "", "").as_str())
+        return Vec.new()
+    }
+    // An entry is the key in two words and then the value.
+    let val = lw_elem(prog, inout cx, tys[1].as_str())
+    let el = LwElem(ty: val.ty, kinds: val.kinds, stride: 8, inner: val.inner << 2)
+    let entry = LwElem(ty: val.ty, kinds: val.kinds, stride: i64.from_usize(val.kinds.len()) * 8 + 16, inner: el.inner)
+    let stride = lw_word(inout prog, entry.stride)
+    let mut key: Vec<i64> = Vec.new()
+    if args.len() > 1 {
+        let k = lw_settled(inout prog, inout cx, args[1], tys[0].as_str(), inout buf)
+        if cx.why.len() > 0 {
+            return Vec.new()
+        }
+        let first = if is_text { k[0] } else { lw_to_word(inout prog, k[0], kk) }
+        let second = if is_text { p_make_expr_cast(inout prog, k[1], lw_kind_ty(TypeKind.TyU64)) } else { lw_word(inout prog, 0) }
+        key = lw_two(lw_one(p_make_expr_bool(inout prog, is_text)), lw_settle(inout prog, inout cx, lw_two(lw_one(first), lw_one(second)), lw_two_kinds(lw_one_kind(TypeKind.TyU64), lw_one_kind(TypeKind.TyU64)), inout buf))
+        key.push(stride)
+    }
+    let vals = if ast_str_eq(m, "insert") { lw_kept(inout prog, inout cx, args[2], tys[1].as_str(), inout buf) } else { Vec.new() }
+    let none = lw_word(inout prog, 0)
+    if ast_str_eq(m, "len") || ast_str_eq(m, "is_empty") || ast_str_eq(m, "contains") || ast_str_eq(m, "get") {
+        let map = lw_settled(inout prog, inout cx, e.left, t.as_str(), inout buf)
+        if cx.why.len() > 0 {
+            return Vec.new()
+        }
+        if args.len() < 2 {
+            let n = lw_named(inout prog, inout cx, "__map_len", map, TypeKind.TyUsize, inout buf)
+            let zero = lw_int(inout prog, 0, TypeKind.TyUsize)
+            return lw_one(if ast_str_eq(m, "len") { n } else { p_make_expr_binary(inout prog, "==", n, zero) })
+        }
+        let at = lw_named(inout prog, inout cx, "__map_find", lw_two(map, key), TypeKind.TyU64, inout buf)
+        let found = p_make_expr_binary(inout prog, "!=", at, none)
+        if ast_str_eq(m, "contains") {
+            return lw_one(found)
+        }
+        let kinds = lw_two_kinds(lw_one_kind(TypeKind.TyBool), el.kinds)
+        let names = lw_result_vars(inout prog, inout cx, kinds, inout buf)
+        let mut yes: Vec<i64> = Vec.new()
+        let from = lw_plus(inout prog, at, 16)
+        lw_set_parts(inout prog, cx, names, lw_two(lw_one(p_make_expr_bool(inout prog, true)), lw_load(inout prog, from, el)), inout yes)
+        buf.push(lw_if_stmt(inout prog, cx, found, yes, Vec.new()))
+        return lw_names_as_vals(inout prog, names, kinds)
+    }
+    let mut after: Vec<i64> = Vec.new()
+    let map = lw_open(inout prog, inout cx, e.left, inout buf, inout after)
+    if cx.why.len() > 0 || map.parts.len() != 1 {
+        lw_fail(inout cx, "changes a map that has no place")
+        return Vec.new()
+    }
+    let now = lw_place_vals(inout prog, inout cx, map)
+    let mut out: Vec<i64> = Vec.new()
+    if ast_str_eq(m, "clear") {
+        lw_set(inout prog, cx, map.parts[0], none, inout buf)
+    } else {
+        let own = lw_call(inout prog, "__map_own", lw_two(lw_two(now, lw_one(key[0])), lw_shape(inout prog, entry)))
+        lw_set(inout prog, cx, map.parts[0], own, inout buf)
+        let at = lw_named(inout prog, inout cx, "__map_find", lw_two(now, key), TypeKind.TyU64, inout buf)
+        if ast_str_eq(m, "remove") {
+            let found = p_make_expr_binary(inout prog, "!=", at, none)
+            let mut yes: Vec<i64> = Vec.new()
+            lw_do(inout prog, cx, "__map_remove", lw_two(now, key), inout yes)
+            buf.push(lw_if_stmt(inout prog, cx, found, yes, Vec.new()))
+            out.push(found)
+        } else {
+            let is_new = p_make_expr_binary(inout prog, "==", at, none)
+            let mut yes: Vec<i64> = Vec.new()
+            let put = lw_named(inout prog, inout cx, "__map_put", lw_two(now, key), TypeKind.TyU64, inout yes)
+            let to = lw_plus(inout prog, put, 16)
+            lw_store(inout prog, cx, to, el, vals, inout yes)
+            let mut no: Vec<i64> = Vec.new()
+            let old = lw_plus(inout prog, at, 16)
+            lw_store(inout prog, cx, old, el, vals, inout no)
+            buf.push(lw_if_stmt(inout prog, cx, is_new, yes, no))
+            out.push(is_new)
+        }
+    }
+    buf = lw_two(buf, after)
+    return out
+}
+
+// `[a, b]` and `[a; n]`.
+fn lw_array(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let el = lw_elem(prog, inout cx, tc_arg0(lw_ty(prog, cx, expr_id).as_str()).as_str())
+    let n = if e.int_val > 0 { e.int_val } else { e.arg_len }
+    let count = lw_int(inout prog, n, TypeKind.TyUsize)
+    if e.arg_len == 0 {
+        return lw_two(lw_one(lw_word(inout prog, 0)), lw_one(count))
+    }
+    let mut all: Vec<Vec<i64>> = Vec.new()
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        all.push(lw_kept(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + i)], el.ty.as_str(), inout buf))
+        i = i + 1
+    }
+    if cx.why.len() > 0 {
+        return Vec.new()
+    }
+    let stride = lw_word(inout prog, el.stride)
+    let at = lw_named(inout prog, inout cx, "__list_new", lw_two(lw_one(count), lw_one(stride)), TypeKind.TyU64, inout buf)
+    i = 0
+    for vals in all {
+        let to = lw_plus(inout prog, at, i * el.stride)
+        lw_store(inout prog, cx, to, el, vals, inout buf)
+        i = i + 1
+    }
+    if n > e.arg_len {
+        lw_do(inout prog, cx, "__list_fill", lw_two(lw_two(lw_one(at), lw_one(count)), lw_shape(inout prog, el)), inout buf)
+    }
+    return lw_two(lw_one(at), lw_one(count))
+}
+
+// The number that a literal stands for, with its sign.
+fn lw_const_int(prog: Program, expr_id: i64, inout ok: bool) -> u64 {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInt {
+        return e.u64_val
+    }
+    if e.kind == ExprKind.ExprBool {
+        return if e.bool_val { 1 } else { 0 }
+    }
+    if e.kind == ExprKind.ExprUnary && ast_str_eq(e.op.as_str(), "-") && prog.exprs[usize.from_i64(e.left)].kind == ExprKind.ExprInt {
+        return u64.wrapping_sub(0, prog.exprs[usize.from_i64(e.left)].u64_val)
+    }
+    ok = false
+    return 0
+}
+
+// A static list of numbers lies ready among the literals, as a block that is not to be changed.
+fn lw_static_list(inout prog: Program, inout cx: LwCx, init: i64, t: str) -> Vec<i64> uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(init)]
+    let el = lw_elem(prog, inout cx, tc_arg0(t).as_str())
+    let mut ok = e.kind == ExprKind.ExprArray && el.kinds.len() == 1 && (cg_is_int_kind(el.kinds[0]) || el.kinds[0] == TypeKind.TyBool)
+    if !ok || e.arg_len == 0 {
+        lw_fail(inout cx, "uses a static list of something other than integers")
+        return Vec.new()
+    }
+    let mut bytes = StringBuilder.new()
+    bytes.push_byte(1)
+    for i in 0..15 {
+        bytes.push_byte(0)
+    }
+    let n = if e.int_val > 0 { e.int_val } else { e.arg_len }
+    let mut i: i64 = 0
+    while i < n {
+        let mut v = lw_const_int(prog, prog.expr_ids[usize.from_i64(e.arg_start + if i < e.arg_len { i } else { 0 })], inout ok)
+        let mut b: i64 = 0
+        while b < el.stride {
+            bytes.push_byte(u8.from_u64(v & 0xFF))
+            v = v >> 8
+            b = b + 1
+        }
+        i = i + 1
+    }
+    if !ok {
+        lw_fail(inout cx, "uses a static list of something other than integers")
+    }
+    let text = bytes.finish()
+    let block = lw_text_const(inout prog, text.as_str())
+    let at = lw_plus(inout prog, block, 16)
+    return lw_two(lw_one(at), lw_one(lw_int(inout prog, n, TypeKind.TyUsize)))
 }
 
 // What only a WASI program can do. `done` tells whether this was such a call.
@@ -995,8 +1601,14 @@ fn lw_wasi_method(inout prog: Program, inout cx: LwCx, e: ExprNode, head: str, i
                 i = i + 1
             }
         } else if args.len() == 1 {
-            lw_fail(inout cx, "calls `String.concat` on a list that is not written there")
-            return Vec.new()
+            let t = lw_ty(prog, cx, args[0])
+            let of = lw_settled(inout prog, inout cx, args[0], t.as_str(), inout buf)
+            if cx.why.len() > 0 {
+                return Vec.new()
+            }
+            let at = lw_named(inout prog, inout cx, "__text_join", of, TypeKind.TyU64, inout buf)
+            let el = lw_elem(prog, inout cx, "str")
+            return lw_loaded(inout prog, inout cx, at, el, inout buf)
         }
         let mut sum: Vec<i64> = Vec.new()
         sum.push(lw_int(inout prog, 0, TypeKind.TyU64))
@@ -1013,11 +1625,31 @@ fn lw_wasi_method(inout prog: Program, inout cx: LwCx, e: ExprNode, head: str, i
         }
         return sum
     }
+    if is_type && (ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice")) && (ast_str_eq(m, "new") || ast_str_eq(m, "with_capacity") || ast_str_eq(m, "empty")) {
+        // The room asked for is only a hint.
+        for a in args {
+            let _ = lw_index(inout prog, inout cx, a, inout buf)
+        }
+        let at = lw_word(inout prog, 0)
+        return lw_two(lw_one(at), lw_one(lw_int(inout prog, 0, TypeKind.TyUsize)))
+    }
+    if is_type && ast_str_eq(head, "Map") && ast_str_eq(m, "new") {
+        return lw_one(lw_word(inout prog, 0))
+    }
+    if !is_type && (ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[")) {
+        return lw_list_method(inout prog, inout cx, e, args, inout buf)
+    }
+    if !is_type && ast_str_eq(head, "Map") {
+        return lw_map_method(inout prog, inout cx, e, args, inout buf)
+    }
+    if !is_type && ast_str_eq(m, "bytes") && lw_is_text(head) {
+        return lw_settled(inout prog, inout cx, e.left, "str", inout buf)
+    }
     if !is_type && ast_str_eq(head, "StringBuilder") {
         return lw_builder_method(inout prog, inout cx, e, inout buf)
     }
     let k = lw_scalar_kind(head)
-    if !is_type && ast_str_eq(m, "to_string") && (k == TypeKind.TyBool || cg_is_int_kind(k)) {
+    if !is_type && ast_str_eq(m, "to_string") && (k == TypeKind.TyBool || k == TypeKind.TyF64 || k == TypeKind.TyF32 || cg_is_int_kind(k)) {
         return lw_number_text(inout prog, inout cx, k, args[0], inout buf)
     }
     done = false
@@ -1056,7 +1688,7 @@ fn lw_method(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i
             let mut at: usize = 0
             while at < args.len() {
                 let span = lw_payload(prog, inout cx, t.as_str(), e.name.as_str(), i64.from_usize(at))
-                payloads.push(lw_settled(inout prog, inout cx, args[at], span.ty.as_str(), inout buf))
+                payloads.push(lw_kept(inout prog, inout cx, args[at], span.ty.as_str(), inout buf))
                 at = at + 1
             }
             let tag = lw_int(inout prog, num, TypeKind.TyI32)
@@ -1094,7 +1726,7 @@ fn lw_call_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Ve
     if (ast_str_eq(name, "Some") || ast_str_eq(name, "Ok") || ast_str_eq(name, "Err")) && args.len() == 1 {
         let span = lw_payload(prog, inout cx, t.as_str(), name, 0)
         let mut payloads: Vec<Vec<i64>> = Vec.new()
-        payloads.push(lw_settled(inout prog, inout cx, args[0], span.ty.as_str(), inout buf))
+        payloads.push(lw_kept(inout prog, inout cx, args[0], span.ty.as_str(), inout buf))
         let tag = p_make_expr_bool(inout prog, !ast_str_eq(name, "Err"))
         return lw_enum_value(inout prog, inout cx, t.as_str(), name, tag, payloads)
     }
@@ -1206,6 +1838,10 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             return lw_two(lw_one(at), lw_one(len))
         },
         ExprKind.ExprIdent => {
+            let real = lw_unalias(inout prog, cx, expr_id)
+            if real >= 0 {
+                return lw_expr(inout prog, inout cx, real, inout buf)
+            }
             if lw_find_var(cx, e.name.as_str()) >= 0 {
                 let place = lw_place(prog, inout cx, expr_id)
                 return lw_place_vals(inout prog, inout cx, place)
@@ -1217,6 +1853,16 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
                 return lw_enum_value(inout prog, inout cx, t.as_str(), "", tag, none)
             }
             let st = cg_find_static_idx(prog, e.name.as_str())
+            if cx.wasi && st >= 0 && !prog.statics[usize.from_i64(st)].is_mut {
+                let t = lw_ty(prog, cx, expr_id)
+                let init = prog.statics[usize.from_i64(st)].init_expr
+                if lw_is_list(t.as_str()) {
+                    return lw_static_list(inout prog, inout cx, init, t.as_str())
+                }
+                if lw_is_text(t.as_str()) && prog.exprs[usize.from_i64(init)].kind == ExprKind.ExprStr {
+                    return lw_expr(inout prog, inout cx, init, inout buf)
+                }
+            }
             if st >= 0 && !prog.statics[usize.from_i64(st)].is_mut && lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str()) != TypeKind.TyUnit {
                 let init = prog.statics[usize.from_i64(st)].init_expr
                 let id = tc_copy(inout prog, init)
@@ -1226,7 +1872,7 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
                     return lw_one(id)
                 }
             }
-            lw_fail(inout cx, tc_cat("uses `", e.name.as_str(), "`, which is not a local", "", "").as_str())
+            lw_fail(inout cx, if e.name.as_str().starts_with("__closure_") { "uses a closure".to_string() } else { tc_cat("uses `", e.name.as_str(), "`, which is not a local", "", "") }.as_str())
             return Vec.new()
         },
         ExprKind.ExprInoutArg => return lw_expr(inout prog, inout cx, e.left, inout buf),
@@ -1261,6 +1907,10 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             return lw_part(base, span.from, span.len)
         },
         ExprKind.ExprEnumLit => {
+            let real = lw_unalias(inout prog, cx, expr_id)
+            if real >= 0 {
+                return lw_expr(inout prog, inout cx, real, inout buf)
+            }
             if lw_is_place(prog, cx, expr_id) {
                 let place = lw_place(prog, inout cx, expr_id)
                 return lw_place_vals(inout prog, inout cx, place)
@@ -1286,7 +1936,7 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             while i < e.field_init_len && cx.why.len() == 0 {
                 let init = prog.field_inits[usize.from_i64(e.field_init_start + i)]
                 let span = lw_field(prog, inout cx, t.as_str(), init.name.as_str())
-                let vals = lw_settled(inout prog, inout cx, init.expr, span.ty.as_str(), inout buf)
+                let vals = lw_kept(inout prog, inout cx, init.expr, span.ty.as_str(), inout buf)
                 let mut j: usize = 0
                 while j < vals.len() && span.from + j < out.len() {
                     out[span.from + j] = vals[j]
@@ -1350,8 +2000,8 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             payloads.push(lw_part(r, err.from, err.len))
             let ret = cx.ret_ty
             let tag = p_make_expr_bool(inout prog, false)
-            let vals = lw_enum_value(inout prog, inout cx, ret.as_str(), "Err", tag, payloads)
             let mut leave: Vec<i64> = Vec.new()
+            let vals = lw_enum_value(inout prog, inout cx, ret.as_str(), "Err", tag, payloads)
             lw_return(inout prog, inout cx, vals, inout leave)
             let nothing: Vec<i64> = Vec.new()
             let failed = p_make_expr_unary(inout prog, "!", r[0])
@@ -1359,8 +2009,21 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             let ok = lw_payload(prog, inout cx, t.as_str(), "Ok", 0)
             return lw_part(r, ok.from, ok.len)
         },
-        ExprKind.ExprArray => lw_fail(inout cx, "uses a list"),
-        ExprKind.ExprIndex => lw_fail(inout cx, "indexes a list"),
+        ExprKind.ExprArray => {
+            if cx.wasi {
+                return lw_array(inout prog, inout cx, expr_id, inout buf)
+            }
+            lw_fail(inout cx, "uses a list")
+        },
+        ExprKind.ExprIndex => {
+            let t = lw_ty(prog, cx, e.left)
+            if cx.wasi && lw_is_list(t.as_str()) {
+                let el = lw_elem(prog, inout cx, tc_arg0(t.as_str()).as_str())
+                let list = lw_settled(inout prog, inout cx, e.left, t.as_str(), inout buf)
+                return lw_item(inout prog, inout cx, list, el, e.right, inout buf)
+            }
+            lw_fail(inout cx, "indexes a list")
+        },
     }
     return Vec.new()
 }
@@ -1420,17 +2083,18 @@ fn lw_clauses(inout prog: Program, inout cx: LwCx, start: i64, len: i64) -> IdRa
 }
 
 // Sets every part of a place. The new parts may read the old ones, so they get names first.
-fn lw_assign(inout prog: Program, inout cx: LwCx, place: LwPlace, expr_id: i64, inout buf: Vec<i64>) uses [Alloc] {
+fn lw_assign(inout prog: Program, inout cx: LwCx, target: i64, expr_id: i64, inout buf: Vec<i64>) uses [Alloc] {
     let mut vals = lw_expr(inout prog, inout cx, expr_id, inout buf)
-    if place.parts.len() > 1 {
-        let kinds = lw_kinds(prog, inout cx, place.ty.as_str())
+    let t = lw_ty(prog, cx, expr_id)
+    let kinds = lw_kinds(prog, inout cx, t.as_str())
+    if vals.len() > 1 || (cx.wasi && !lw_is_place(prog, cx, target)) {
         vals = lw_settle(inout prog, inout cx, vals, kinds, inout buf)
     }
-    let mut i: usize = 0
-    while i < place.parts.len() && i < vals.len() {
-        lw_set(inout prog, cx, place.parts[i], vals[i], inout buf)
-        i = i + 1
-    }
+    vals = lw_keep(inout prog, inout cx, expr_id, t.as_str(), vals, inout buf)
+    let mut after: Vec<i64> = Vec.new()
+    let place = lw_open(inout prog, inout cx, target, inout buf, inout after)
+    lw_set_parts(inout prog, cx, place.parts, vals, inout buf)
+    buf = lw_two(buf, after)
 }
 
 fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) uses [Alloc] {
@@ -1439,22 +2103,34 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
     match s.kind {
         StmtKind.StmtLet => {
             if ast_str_eq(s.field_name.as_str(), "inout") {
-                lw_fail(inout cx, "uses `at_mut`")
+                let of = prog.exprs[usize.from_i64(s.expr)]
+                if !cx.wasi || of.kind != ExprKind.ExprIndex {
+                    lw_fail(inout cx, "uses `at_mut`")
+                    return
+                }
+                // The index stays what it is now.
+                let at = lw_name(inout cx, "%i")
+                let i = lw_index(inout prog, inout cx, of.right, inout buf)
+                lw_bind(inout prog, inout cx, at.as_str(), "usize", lw_one(i), inout buf)
+                let ty = lw_ty(prog, cx, s.expr)
+                let index = p_make_expr_ident(inout prog, at)
+                let elem = p_make_expr_index(inout prog, of.left, lw_typed(inout prog, index, "usize"))
+                let alias = lw_typed(inout prog, elem, ty.as_str())
+                cx.vars.push(LwVar(name: s.name, ty: ty, parts: Vec.new(), alias: alias, owned: false))
                 return
             }
             let t = if s.has_ty { lw_decl_ty(prog, cx, s.ty) } else { lw_ty(prog, cx, s.expr) }
-            let vals = lw_expr(inout prog, inout cx, s.expr, inout buf)
+            let given = lw_expr(inout prog, inout cx, s.expr, inout buf)
+            let vals = lw_keep(inout prog, inout cx, s.expr, t.as_str(), given, inout buf)
             lw_bind(inout prog, inout cx, s.name.as_str(), t.as_str(), vals, inout buf)
         },
         StmtKind.StmtAssign => {
             let target = p_make_expr_ident(inout prog, s.name)
-            let place = lw_place(prog, inout cx, target)
-            lw_assign(inout prog, inout cx, place, s.expr, inout buf)
+            lw_assign(inout prog, inout cx, target, s.expr, inout buf)
         },
         StmtKind.StmtFieldAssign => {
             let target = p_make_expr_field(inout prog, s.idx_expr, s.field_name)
-            let place = lw_place(prog, inout cx, target)
-            lw_assign(inout prog, inout cx, place, s.expr, inout buf)
+            lw_assign(inout prog, inout cx, target, s.expr, inout buf)
         },
         StmtKind.StmtIf => {
             let cond = lw_scalar(inout prog, inout cx, s.expr)
@@ -1487,7 +2163,7 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
             let part = lw_name(inout cx, s.name.as_str())
             let mut parts: Vec<String> = Vec.new()
             parts.push(part)
-            cx.vars.push(LwVar(name: s.name, ty: t, parts: parts))
+            cx.vars.push(LwVar(name: s.name, ty: t, parts: parts, alias: -1, owned: false))
             let inv = lw_clauses(inout prog, inout cx, s.arm_start, s.arm_len)
             let body = lw_scope(inout prog, inout cx, s.then_start, s.then_len)
             lw_pop_to(inout cx, saved)
@@ -1504,7 +2180,12 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
             buf.push(id)
         },
         StmtKind.StmtReturn => {
-            let vals = lw_expr(inout prog, inout cx, s.expr, inout buf)
+            let mut vals = lw_expr(inout prog, inout cx, s.expr, inout buf)
+            let v = if s.expr >= 0 && prog.exprs[usize.from_i64(s.expr)].kind == ExprKind.ExprIdent { lw_find_var(cx, prog.exprs[usize.from_i64(s.expr)].name.as_str()) } else { -1 }
+            if v < 0 || !cx.vars[usize.from_i64(v)].owned {
+                let t = cx.ret_ty
+                vals = lw_keep(inout prog, inout cx, s.expr, t.as_str(), vals, inout buf)
+            }
             lw_return(inout prog, inout cx, vals, inout buf)
         },
         StmtKind.StmtMatch => {
@@ -1530,8 +2211,59 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
         StmtKind.StmtBreak => buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtBreak, -1, s.line)),
         StmtKind.StmtContinue => buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtContinue, -1, s.line)),
         StmtKind.StmtDefer => lw_fail(inout cx, "uses `defer`"),
-        StmtKind.StmtForEach => lw_fail(inout cx, "iterates over a collection"),
-        StmtKind.StmtIndexAssign => lw_fail(inout cx, "changes an element of a list"),
+        StmtKind.StmtForEach => {
+            let t = lw_ty(prog, cx, s.expr)
+            if !cx.wasi || !lw_is_list(t.as_str()) {
+                lw_fail(inout cx, "iterates over a collection")
+                return
+            }
+            // The loop goes over the list as it is now, whatever its body does.
+            let list = lw_kept(inout prog, inout cx, s.expr, t.as_str(), inout buf)
+            let el = lw_elem(prog, inout cx, tc_arg0(t.as_str()).as_str())
+            if cx.why.len() > 0 {
+                return
+            }
+            let saved = cx.vars.len()
+            let i = lw_name(inout cx, "%i")
+            let inv = lw_clauses(inout prog, inout cx, s.arm_start, s.arm_len)
+            let mut body: Vec<i64> = Vec.new()
+            let index = lw_ident(inout prog, i, TypeKind.TyUsize)
+            let stride = lw_word(inout prog, el.stride)
+            let at = lw_named(inout prog, inout cx, "__list_at", lw_two(list, lw_two(lw_one(index), lw_one(stride))), TypeKind.TyU64, inout body)
+            let raw = lw_loaded(inout prog, inout cx, at, el, inout body)
+            // The element is still in the list too.
+            let vals = lw_keep(inout prog, inout cx, p_make_expr_unit(inout prog), el.ty.as_str(), raw, inout body)
+            lw_bind(inout prog, inout cx, s.name.as_str(), el.ty.as_str(), vals, inout body)
+            body = lw_two(body, lw_stmts(inout prog, inout cx, s.then_start, s.then_len))
+            lw_pop_to(inout cx, saved)
+            let inner = p_append_stmt_ids(inout prog, body)
+            let zero = lw_int(inout prog, 0, TypeKind.TyUsize)
+            let id = p_make_stmt_simple(inout prog, StmtKind.StmtForRange, zero, s.line)
+            prog.stmts[usize.from_i64(id)].name = i
+            prog.stmts[usize.from_i64(id)].has_ty = true
+            prog.stmts[usize.from_i64(id)].ty = lw_kind_ty(TypeKind.TyUsize)
+            prog.stmts[usize.from_i64(id)].idx_expr = list[1]
+            prog.stmts[usize.from_i64(id)].then_start = inner.start
+            prog.stmts[usize.from_i64(id)].then_len = inner.len
+            prog.stmts[usize.from_i64(id)].arm_start = inv.start
+            prog.stmts[usize.from_i64(id)].arm_len = inv.len
+            buf.push(id)
+        },
+        StmtKind.StmtIndexAssign => {
+            let t = lw_ty(prog, cx, s.target_expr)
+            if !cx.wasi || !lw_is_list(t.as_str()) {
+                lw_fail(inout cx, "changes an element of a list")
+                return
+            }
+            let i = lw_index(inout prog, inout cx, s.idx_expr, inout buf)
+            let el = lw_elem(prog, inout cx, tc_arg0(t.as_str()).as_str())
+            let vals = lw_kept(inout prog, inout cx, s.expr, el.ty.as_str(), inout buf)
+            let mut after: Vec<i64> = Vec.new()
+            let list = lw_open(inout prog, inout cx, s.target_expr, inout buf, inout after)
+            let at = lw_own_at(inout prog, inout cx, list, el, i, inout buf)
+            lw_store(inout prog, cx, at, el, vals, inout buf)
+            buf = lw_two(buf, after)
+        },
     }
 }
 
@@ -1581,7 +2313,7 @@ fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] 
                 cx.ret_kinds.push(k)
             }
         }
-        cx.vars.push(LwVar(name: p.name, ty: t, parts: parts))
+        cx.vars.push(LwVar(name: p.name, ty: t, parts: parts, alias: -1, owned: false))
         i = i + 1
     }
 
@@ -1609,7 +2341,7 @@ fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] 
         }
         vi = vi + 1
     }
-    seen.push(LwVar(name: "result".to_string(), ty: cx.ret_ty, parts: result_parts))
+    seen.push(LwVar(name: "result".to_string(), ty: cx.ret_ty, parts: result_parts, alias: -1, owned: false))
     cx.vars = seen
     let ens = lw_clauses(inout prog, inout cx, f.ens_start, f.ens_len)
     if n_result == 0 {
@@ -1636,6 +2368,15 @@ fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] 
 // What `str` needs, on scalars already. `__load8` and `__diff16` are the backends' own.
 fn lw_helpers() -> str {
     return "fn __str_same(a: u64, b: u64, n: usize) -> bool {\nlet all: u64 = u64.from_usize(n)\nlet mut i: u64 = 0\nif all >= 16 {\nwhile i + 16 <= all {\nif __diff16(a + i, b + i) { return false }\ni = i + 16\n}\nreturn !__diff16(a + (all - 16), b + (all - 16))\n}\nwhile i < all {\nif __load8(a + i) != __load8(b + i) { return false }\ni = i + 1\n}\nreturn true\n}\nfn __str_eq(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an == bn && __str_same(a, b, an)\n}\nfn __str_at(a: u64, n: usize, i: usize) -> u8 {\nassert(i < n)\nreturn __load8(a + u64.from_usize(i))\n}\nfn __str_starts_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a, b, bn)\n}\nfn __str_ends_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a + u64.from_usize(an - bn), b, bn)\n}\nfn __str_contains(a: u64, an: usize, b: u64, bn: usize) -> bool {\nif an < bn { return false }\nfor i in 0..=an - bn {\nif __str_same(a + u64.from_usize(i), b, bn) { return true }\n}\nreturn false\n}\nfn __str_whole(a: u64, n: usize, i: usize) -> bool {\nreturn i >= n || (__load8(a + u64.from_usize(i)) & 192) != 128\n}\nfn __str_cut(a: u64, n: usize, from: usize, to: usize) {\nassert(from <= to && to <= n && __str_whole(a, n, from) && __str_whole(a, n, to))\n}\nfn __str_space(b: u8) -> bool {\nreturn b == 32 || (b >= 9 && b <= 13)\n}\nfn __str_trim_start(a: u64, n: usize) -> usize {\nlet mut i: usize = 0\nwhile i < n && __str_space(__load8(a + u64.from_usize(i))) { i = i + 1 }\nreturn i\n}\nfn __str_trim_end(a: u64, n: usize) -> usize {\nlet from = __str_trim_start(a, n)\nlet mut i: usize = n\nwhile i > from && __str_space(__load8(a + u64.from_usize(i - 1))) { i = i - 1 }\nreturn i\n}\n"
+}
+
+// Lists, maps and numbers with a fraction in a WASI program. Before the first item of a list are
+// two words: whether several values use it, and for how many items there is room. A map has the
+// same before its number of entries, the address of these and for how many there is room, and the
+// address and number of the cells that lead from a hash to an entry, counted from 1. An entry is a
+// key in two words (a number and nothing, or a text) and the value.
+fn lw_heap_helpers() -> str {
+    return "fn __share(a: u64) {\nif a != 0 { __store64(a - 16, 1) }\n}\nfn __list_new(cap: usize, stride: u64) -> u64 {\nlet a: u64 = __alloc(usize.from_u64(u64.from_usize(cap) * stride + 16)) + 16\n__store64(a - 16, 0)\n__store64(a - 8, u64.from_usize(cap))\nreturn a\n}\nfn __list_share(a: u64, n: usize, stride: u64, inner: u64) {\nif inner == 0 { return }\nlet end: u64 = a + u64.from_usize(n) * stride\nlet mut at: u64 = a\nwhile at < end {\nlet mut left: u64 = inner\nlet mut w: u64 = at\nwhile left != 0 {\nif (left & 1) == 1 { __share(__load64(w)) }\nleft = left >> 1\nw = w + 8\n}\nat = at + stride\n}\n}\nfn __list_copy(a: u64, n: usize, cap: usize, stride: u64, inner: u64) -> u64 {\nlet to: u64 = __list_new(cap, stride)\nif a == 0 { return to }\n__copy(to, a, u64.from_usize(n) * stride)\nif __load64(a - 16) != 0 { __list_share(to, n, stride, inner) }\nreturn to\n}\nfn __list_own(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nif a == 0 || __load64(a - 16) == 0 { return a }\nreturn __list_copy(a, n, n, stride, inner)\n}\nfn __list_room(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nif a != 0 && __load64(a - 16) == 0 && __load64(a - 8) > u64.from_usize(n) { return a }\nreturn __list_copy(a, n, n * 2 + 4, stride, inner)\n}\nfn __list_at(a: u64, n: usize, i: usize, stride: u64) -> u64 {\nif i >= n { __list_bad() }\nreturn a + u64.from_usize(i) * stride\n}\nfn __list_bad() {\n__wasi_line(2, \"faro trap [bounds]: slice index out of bounds\", 45)\n__proc_exit(101)\n}\nfn __list_last(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nlet at: u64 = a + u64.from_usize(n - 1) * stride\nif __load64(a - 16) != 0 { __list_share(at, 1, stride, inner) }\nreturn at\n}\nfn __list_close(at: u64, a: u64, n: usize, stride: u64) {\n__copy(at, at + stride, a + u64.from_usize(n) * stride - at - stride)\n}\nfn __list_fill(a: u64, n: usize, stride: u64, inner: u64) {\nif n > 1 { __list_share(a, 1, stride, inner) }\nlet all: u64 = u64.from_usize(n) * stride\nlet mut done: u64 = stride\nwhile done < all {\nlet more: u64 = if done < all - done { done } else { all - done }\n__copy(a + done, a, more)\ndone = done + more\n}\n}\nfn __list_swap(x: u64, y: u64, stride: u64) {\nlet mut i: u64 = 0\nif stride == 1 {\nlet b: u8 = __load8(x)\n__store8(x, __load8(y))\n__store8(y, b)\nreturn\n}\nwhile i < stride {\nlet w: u64 = __load64(x + i)\n__store64(x + i, __load64(y + i))\n__store64(y + i, w)\ni = i + 8\n}\n}\nfn __list_cut(n: usize, from: usize, to: usize) {\nif from > to || to > n { __list_bad() }\n}\nfn __text_join(a: u64, n: usize) -> u64 {\nlet mut out: u64 = 0\nlet mut all: usize = 0\nfor i in 0..n {\nlet at: u64 = a + u64.from_usize(i) * 16\nlet len: usize = usize.from_u64(__load64(at + 8))\nout = __text_add(out, all, __load64(at), len)\nall = all + len\n}\nlet end: u64 = __alloc(16)\n__store64(end, out)\n__store64(end + 8, u64.from_usize(all))\nreturn end\n}\nfn __map_hash(is_text: bool, a: u64, n: u64) -> u64 {\nlet mut h: u64 = 2166136261\nif is_text {\nlet mut i: u64 = 0\nwhile i < n {\nh = ((h ^ u64.from_u8(__load8(a + i))) * 16777619) & 4294967295\ni = i + 1\n}\n} else {\nlet mut v: u64 = a\nwhile v != 0 {\nh = ((h ^ (v & 65535)) * 16777619) & 4294967295\nv = v >> 16\n}\n}\nreturn h ^ (h >> 15)\n}\nfn __map_same(is_text: bool, a: u64, n: u64, at: u64) -> bool {\nif !is_text { return __load64(at) == a }\nreturn __str_eq(a, usize.from_u64(n), __load64(at), usize.from_u64(__load64(at + 8)))\n}\nfn __map_cell(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nlet cells: u64 = __load64(m + 24)\nlet last: u64 = __load64(m + 32) - 1\nlet mut i: u64 = __map_hash(is_text, a, n) & last\nwhile true {\nlet e: u64 = __load64(cells + i * 8)\nif e == 0 || __map_same(is_text, a, n, __load64(m + 8) + (e - 1) * stride) { return cells + i * 8 }\ni = (i + 1) & last\n}\nreturn 0\n}\nfn __map_find(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nif m == 0 { return 0 }\nlet e: u64 = __load64(__map_cell(m, is_text, a, n, stride))\nif e == 0 { return 0 }\nreturn __load64(m + 8) + (e - 1) * stride\n}\nfn __map_len(m: u64) -> usize {\nif m == 0 { return 0 }\nreturn usize.from_u64(__load64(m))\n}\nfn __map_cells(m: u64, is_text: bool, stride: u64, size: u64) {\nlet cells: u64 = __alloc(usize.from_u64(size * 8))\n__fill(cells, 0, size * 8)\n__store64(m + 24, cells)\n__store64(m + 32, size)\nlet n: u64 = __load64(m)\nfor i in 0..n {\nlet at: u64 = __load64(m + 8) + i * stride\nlet mut c: u64 = __map_hash(is_text, __load64(at), __load64(at + 8)) & (size - 1)\nwhile __load64(cells + c * 8) != 0 { c = (c + 1) & (size - 1) }\n__store64(cells + c * 8, i + 1)\n}\n}\nfn __map_own(m: u64, is_text: bool, stride: u64, inner: u64) -> u64 {\nif m != 0 && __load64(m - 16) == 0 { return m }\nlet to: u64 = __alloc(56) + 16\n__store64(to - 16, 0)\nlet n: u64 = if m == 0 { 0 } else { __load64(m) }\nlet cap: u64 = if n < 8 { 8 } else { n * 2 }\nlet list: u64 = __alloc(usize.from_u64(cap * stride))\n__store64(to, n)\n__store64(to + 8, list)\n__store64(to + 16, cap)\nif m == 0 {\n__map_cells(to, is_text, stride, 16)\nreturn to\n}\n__copy(list, __load64(m + 8), n * stride)\n__list_share(list, usize.from_u64(n), stride, inner)\nlet size: u64 = __load64(m + 32)\nlet cells: u64 = __alloc(usize.from_u64(size * 8))\n__copy(cells, __load64(m + 24), size * 8)\n__store64(to + 24, cells)\n__store64(to + 32, size)\nreturn to\n}\nfn __map_put(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nlet count: u64 = __load64(m)\nif count == __load64(m + 16) {\nlet list: u64 = __alloc(usize.from_u64(count * 2 * stride))\n__copy(list, __load64(m + 8), count * stride)\n__store64(m + 8, list)\n__store64(m + 16, count * 2)\n}\nif (count + 1) * 2 > __load64(m + 32) { __map_cells(m, is_text, stride, __load64(m + 32) * 2) }\n__store64(__map_cell(m, is_text, a, n, stride), count + 1)\nlet at: u64 = __load64(m + 8) + count * stride\n__store64(at, a)\n__store64(at + 8, n)\n__store64(m, count + 1)\nreturn at\n}\nfn __map_remove(m: u64, is_text: bool, a: u64, n: u64, stride: u64) {\nlet list: u64 = __load64(m + 8)\nlet cells: u64 = __load64(m + 24)\nlet size: u64 = __load64(m + 32)\nlet count: u64 = __load64(m)\nlet gone: u64 = __map_cell(m, is_text, a, n, stride)\nlet e: u64 = __load64(gone)\nlet tail: u64 = list + (count - 1) * stride\nif e != count {\n__store64(__map_cell(m, is_text, __load64(tail), __load64(tail + 8), stride), e)\n__copy(list + (e - 1) * stride, tail, stride)\n}\n__store64(m, count - 1)\nlet mut hole: u64 = (gone - cells) / 8\nlet mut i: u64 = (hole + 1) & (size - 1)\nwhile __load64(cells + i * 8) != 0 {\nlet c: u64 = __load64(cells + i * 8)\nlet at: u64 = list + (c - 1) * stride\nlet home: u64 = __map_hash(is_text, __load64(at), __load64(at + 8)) & (size - 1)\nif ((i + size - home) & (size - 1)) >= ((i + size - hole) & (size - 1)) {\n__store64(cells + hole * 8, c)\nhole = i\n}\ni = (i + 1) & (size - 1)\n}\n__store64(cells + hole * 8, 0)\n}\nfn __words_mul(at: u64, n: u64, by: u64, add: u64) -> u64 {\nlet mut carry: u64 = add\nlet mut i: u64 = 0\nwhile i < n || carry != 0 {\nlet old: u64 = if i < n { __load64(at + i * 8) } else { 0 }\nlet v: u64 = old * by + carry\n__store64(at + i * 8, v % 1000000000)\ncarry = v / 1000000000\ni = i + 1\n}\nreturn i\n}\nfn __float_text(v: f64, digits: u64) -> u64 {\nlet bits: u64 = __f64_word(v)\nlet minus: bool = (bits >> 63) == 1\nlet size: u64 = (bits >> 52) & 2047\nlet part: u64 = bits & 4503599627370495\nlet text: u64 = __alloc(48) + 8\nlet mut to: u64 = text\nif size == 2047 && part != 0 {\n__copy(text, \"NaN\", 3)\n__store64(text - 8, 3)\nreturn text - 8\n}\nif minus {\n__store8(to, 45)\nto = to + 1\n}\nif size == 2047 || (size == 0 && part == 0) {\nlet word: u64 = if size == 0 { \"0\" } else { \"inf\" }\nlet len: u64 = if size == 0 { 1 } else { 3 }\n__copy(to, word, len)\n__store64(text - 8, to + len - text)\nreturn text - 8\n}\nlet big: u64 = __alloc(1200)\nlet mut n: u64 = __words_mul(big, 0, 0, if size == 0 { part } else { part + 4503599627370496 })\nlet mut up: u64 = if size > 1075 { size - 1075 } else { 0 }\nlet mut down: u64 = if size > 1075 { 0 } else if size == 0 { 1074 } else { 1075 - size }\nlet scale: i64 = i64.from_u64(down)\nwhile up > 0 {\nlet k: u64 = if up > 29 { 29 } else { up }\nn = __words_mul(big, n, 1 << k, 0)\nup = up - k\n}\nwhile down > 0 {\nlet k: u64 = if down > 12 { 12 } else { down }\nlet mut five: u64 = 1\nfor i in 0..k { five = five * 5 }\nn = __words_mul(big, n, five, 0)\ndown = down - k\n}\nlet list: u64 = __alloc(1400)\nlet mut at: u64 = list + 1\nfor i in 0..n {\nlet mut w: u64 = __load64(big + (n - 1 - i) * 8)\nlet mut j: u64 = 9\nwhile j > 0 {\nj = j - 1\n__store8(at + j, u8.from_u64(w % 10))\nw = w / 10\n}\nat = at + 9\n}\nlet mut from: u64 = list + 1\nwhile __load8(from) == 0 { from = from + 1 }\nlet mut len: u64 = at - from\nlet mut e: i64 = i64.from_u64(len) - 1 - scale\nif len > digits {\nlet next: u8 = __load8(from + digits)\nlet mut rest: bool = false\nfor i in digits + 1..len { rest = rest || __load8(from + i) != 0 }\nlet odd: bool = (__load8(from + digits - 1) & 1) == 1\nlen = digits\nif next > 5 || (next == 5 && (rest || odd)) {\nlet mut i: u64 = from + digits - 1\n__store8(from - 1, 0)\nwhile __load8(i) == 9 {\n__store8(i, 0)\ni = i - 1\n}\n__store8(i, __load8(i) + 1)\nif i < from {\nfrom = i\ne = e + 1\n}\n}\n}\nwhile len > 1 && __load8(from + len - 1) == 0 { len = len - 1 }\nlet is_wide: bool = e < -4 || e >= i64.from_u64(digits)\nlet mut before: i64 = if is_wide { 1 } else { e + 1 }\nif before <= 0 {\n__store8(to, 48)\n__store8(to + 1, 46)\nto = to + 2\nwhile before < 0 {\n__store8(to, 48)\nto = to + 1\nbefore = before + 1\n}\nbefore = -1\n}\nlet mut i: u64 = 0\nwhile i < len || i64.from_u64(i) < before {\nif i64.from_u64(i) == before {\n__store8(to, 46)\nto = to + 1\n}\n__store8(to, if i < len { __load8(from + i) + 48 } else { 48 })\nto = to + 1\ni = i + 1\n}\nif is_wide {\n__store8(to, 101)\n__store8(to + 1, if e < 0 { 45 } else { 43 })\nto = to + 2\nlet mut x: u64 = u64.from_i64(if e < 0 { -e } else { e })\nif x >= 100 {\n__store8(to, u8.from_u64(48 + x / 100))\nto = to + 1\nx = x % 100\n}\n__store8(to, u8.from_u64(48 + x / 10))\n__store8(to + 1, u8.from_u64(48 + x % 10))\nto = to + 2\n}\n__store64(text - 8, to - text)\n__store64(8, big)\nreturn text - 8\n}\n"
 }
 
 // Text and the console of a WASI program. Address 8 holds where free memory starts, 16 to 27 are
@@ -1726,6 +2467,7 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
         inout_parts: none,
         jobs: Vec.new(),
         wasi: wasi,
+        marks: Vec.new(),
     )
     let mut fns: Vec<FnDef> = Vec.new()
     let mut fi: usize = 0
@@ -1753,6 +2495,7 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
     parse_into_program(lw_helpers(), inout prog)
     if wasi {
         parse_into_program(lw_wasi_helpers(), inout prog)
+        parse_into_program(lw_heap_helpers(), inout prog)
     }
     let mut hi = first
     while hi < prog.fns.len() {

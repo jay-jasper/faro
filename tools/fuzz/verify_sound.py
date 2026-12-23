@@ -182,7 +182,7 @@ class ContractGen(Gen):
         body.append(f"    return {r.choice(['acc', 'acc', self.expr(ret, env + [('acc', ret)], 2)])}")
         self.fns.append((name, params, ret))
         sig = ", ".join(f"p{i}: {t}" for i, t in enumerate(params))
-        return [f"pub fn {name}({sig}) -> {ret}", f"\tENSURE {name}", "{", *body, "}"]
+        return [f"pub fn {name}({sig}) -> {ret} uses [Alloc]", f"\tENSURE {name}", "{", *body, "}"]
 
 
 def main():

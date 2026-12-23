@@ -52,7 +52,7 @@ fn test_lexer_strings_ints_and_operators() {
 
 @test
 fn test_parser_structs_enums_fns_and_inout() {
-    let src = "pub enum Color {\n    Red,\n    Blue,\n}\npub struct Point {\n    pub x: i64,\n    pub y: i64,\n}\nfn bump(inout p: Point, dx: i64) -> i64 uses [Alloc] {\n    p.x = p.x + dx\n    return p.x\n}\npub fn make_point() -> Point {\n    let mut pt = Point(x: 1, y: 2)\n    let res = bump(inout pt, 3)\n    return pt\n}\n"
+    let src = "pub enum Color {\n    Red,\n    Blue,\n}\npub struct Point {\n    pub x: i64,\n    pub y: i64,\n}\nfn bump(inout p: Point, dx: i64) -> i64 uses [Alloc] {\n    p.x = p.x + dx\n    return p.x\n}\npub fn make_point() -> Point uses [Alloc] {\n    let mut pt = Point(x: 1, y: 2)\n    let res = bump(inout pt, 3)\n    return pt\n}\n"
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
@@ -1006,12 +1006,17 @@ fn test_debug_line_directives_codegen() {
 
 @test
 fn test_generate_markdown_doc() {
-    let src = "struct PrivS { a: i64 }\npub struct Config {\n    pub host: String,\n    pub port: i64,\n}\nenum PrivE { A }\npub enum Outcome {\n    OkVal(i64),\n    Empty,\n}\nfn helper(x: i64) -> i64 { return x }\npub fn clamp_pos(x: i64) -> i64\ncontract {\n    require x >= 0\n    ensure result >= 0\n} {\n    return x\n}\npub fn log_msg(msg: str) uses [Alloc, Io] {\n    Io.print(msg)\n}\n@test\nfn doc_skip_test() {\n    assert(true)\n}\n"
+    let src = "struct PrivS { a: i64 }\n// Where to listen.\n// Port 0 takes any.\npub struct Config {\n    pub host: String,\n    pub port: i64,\n}\nenum PrivE { A }\npub enum Outcome {\n    OkVal(i64),\n    Empty,\n}\nfn helper(x: i64) -> i64 { return x }\npub fn clamp_pos(x: i64) -> i64\ncontract {\n    require x >= 0\n    ensure result >= 0\n} {\n    return x\n}\npub fn log_msg(msg: str) uses [Alloc, Io] {\n    Io.print(msg)\n}\n@test\nfn doc_skip_test() {\n    assert(true)\n}\n"
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
 
-    let md = generate_markdown_doc(prog, "Demo API".to_string())
+    let mut texts: Map<String, Vec<String>> = Map.new()
+    let _ = texts.insert("".to_string(), vfy_split_lines(src))
+    let md = generate_markdown_doc(prog, "Demo API".to_string(), ["".to_string()], texts)
+    assert(md.as_str().contains("pub struct Config`\n\nWhere to listen.\nPort 0 takes any.\n\n- `host"))
+    let none = generate_markdown_doc(prog, "Demo API".to_string(), ["std/a".to_string()], texts)
+    assert(!none.as_str().contains("Config") && !none.as_str().contains("clamp_pos"))
     assert(md.as_str().starts_with("# Demo API\n\n"))
     assert(md.as_str().contains("pub struct Config"))
     assert(md.as_str().contains("host: String"))
@@ -1229,7 +1234,7 @@ fn test_lsp_m5_symbols_refs_and_code_actions() {
     assert(syms.as_str().contains("\"name\":\"calc\",\"kind\":12"))
     assert(syms.as_str().contains("\"line\":3,\"character\":7"))
 
-    let ca_src1 = "fn pure_bad() {\n    Io.print(\"hi\")\n}\n"
+    let ca_src1 = "pub fn pure_bad() {\n    Io.print(\"hi\")\n}\n"
     let ca1 = lsp_code_actions_json("file:///ca1.faro", ca_src1, Map.new())
     assert(ca1.as_str().contains("Add 'Io' to uses [...]"))
     assert(ca1.as_str().contains("\"kind\":\"quickfix\""))
@@ -1269,9 +1274,9 @@ fn test_checker_immutable_assign_and_missing_cap() {
     assert(check_program_semantics(ok_mut_prog).len() == 0)
 
     let mut cap_prog = program_new()
-    parse_into_program("fn pure_bad() {\n    Io.print(\"hi\")\n}\n", inout cap_prog)
+    parse_into_program("pub fn pure_bad() {\n    Io.print(\"hi\")\n}\n", inout cap_prog)
     assert(cap_prog.error_msg.len() == 0)
-    let cap_diag = check_program_diag(cap_prog)
+    let cap_diag = check_program_all(inout cap_prog)[0]
     assert(cap_diag.msg.as_str().contains("E_MISSING_CAP"))
     assert(cap_diag.msg.as_str().contains("Io"))
     assert(cap_diag.line == 0)
@@ -1279,7 +1284,7 @@ fn test_checker_immutable_assign_and_missing_cap() {
     let mut cap_fs_prog = program_new()
     parse_into_program("fn ok_hdr() -> i64 { return 1 }\nfn fs_bad() uses [Alloc] {\n    let _ = Fs.exists(\"Makefile\")\n}\n", inout cap_fs_prog)
     assert(cap_fs_prog.error_msg.len() == 0)
-    let cap_fs_diag = check_program_diag(cap_fs_prog)
+    let cap_fs_diag = check_program_all(inout cap_fs_prog)[0]
     assert(cap_fs_diag.msg.as_str().contains("E_MISSING_CAP"))
     assert(cap_fs_diag.msg.as_str().contains("Fs"))
     assert(cap_fs_diag.line == 1)
@@ -1680,7 +1685,7 @@ fn test_project_git_manifest_and_lockfile() {
 
 @test
 fn test_os_kernel_primitives_frontend_and_codegen() {
-    let src = "@repr(C) @packed\nstruct Regs {\n    tag: u8,\n    len: u32,\n}\n@align(64) @section(\".bss.kernel\")\nstatic mut BITMAP: [u64; 8] = [0; 8]\nstatic CONST_VAL: u64 = 7\nextern \"C\" {\n    fn ext_switch(a: i64, b: i64) -> i64;\n}\nextern \"C\" fn ext_ping()\n@interrupt\nfn irq_tick() uses [Hardware] {\n    let p = Hardware.addr_of(BITMAP)\n    let _ = Hardware.atomic_fetch_add_u64(p, 1)\n}\n@panic_handler\nfn kpanic() uses [Hardware] {\n    while true {\n        Hardware.pause()\n    }\n}\npub fn boot(uart: usize) -> u64 uses [Hardware, RawMem] {\n    unsafe { BITMAP[0] = 3 }\n    let x = unsafe { BITMAP[0] }\n    unsafe {\n        Hardware.mmio_write_u32(uart, u32.from_u64(x))\n        Hardware.asm(\"nop\")\n        let _ = ext_switch(1, 2)\n        ext_ping()\n    }\n    Hardware.fence()\n    return CONST_VAL + Hardware.atomic_load_u64(Hardware.addr_of(CONST_VAL))\n}\n"
+    let src = "@repr(C) @packed\nstruct Regs {\n    tag: u8,\n    len: u32,\n}\n@align(64) @section(\".bss.kernel\")\nstatic mut BITMAP: [u64; 8] = [0; 8]\nstatic CONST_VAL: u64 = 7\nextern \"C\" {\n    fn ext_switch(a: i64, b: i64) -> i64;\n}\nextern \"C\" fn ext_ping()\n@interrupt\nfn irq_tick() uses [Hardware] {\n    let p = Hardware.addr_of(BITMAP)\n    let _ = Hardware.atomic_fetch_add_u64(p, 1)\n}\n@panic_handler\nfn kpanic() uses [Hardware] {\n    while true {\n        Hardware.pause()\n    }\n}\npub fn boot(uart: usize) -> u64 uses [Ffi, Hardware, RawMem] {\n    unsafe { BITMAP[0] = 3 }\n    let x = unsafe { BITMAP[0] }\n    unsafe {\n        Hardware.mmio_write_u32(uart, u32.from_u64(x))\n        Hardware.asm(\"nop\")\n        let _ = ext_switch(1, 2)\n        ext_ping()\n    }\n    Hardware.fence()\n    return CONST_VAL + Hardware.atomic_load_u64(Hardware.addr_of(CONST_VAL))\n}\n"
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
@@ -1724,9 +1729,9 @@ fn test_os_kernel_primitives_frontend_and_codegen() {
 
     // Reject Hardware.* without uses [Hardware]
     let mut bad2 = program_new()
-    parse_into_program("fn f() {\n    Hardware.fence()\n}\n", inout bad2)
+    parse_into_program("pub fn f() {\n    Hardware.fence()\n}\n", inout bad2)
     assert(bad2.error_msg.len() == 0)
-    assert(check_program_semantics(bad2).as_str().contains("E_MISSING_CAP"))
+    assert(check_program_all(inout bad2)[0].msg.as_str().contains("E_MISSING_CAP"))
 }
 
 @test
@@ -1798,7 +1803,7 @@ fn test_phase1b_unsafe_constfold_tco_restrict_recursion_and_mcp() {
     assert(bad_ffi.error_msg.len() == 0)
     assert(check_program_semantics(bad_ffi).as_str().contains("E_UNSAFE_REQUIRED"))
 
-    let ok_unsafe_src = "extern \"C\" fn c_hook() -> i64\npub fn f(a: usize) -> i64 uses [Hardware] {\n    let v = unsafe { Hardware.mmio_read_u32(a) }\n    unsafe {\n        Hardware.asm(\"nop\")\n        let _ = c_hook()\n    }\n    return i64.from_u32(v)\n}\n"
+    let ok_unsafe_src = "extern \"C\" fn c_hook() -> i64\npub fn f(a: usize) -> i64 uses [Ffi, Hardware] {\n    let v = unsafe { Hardware.mmio_read_u32(a) }\n    unsafe {\n        Hardware.asm(\"nop\")\n        let _ = c_hook()\n    }\n    return i64.from_u32(v)\n}\n"
     let mut ok_unsafe = program_new()
     parse_into_program(ok_unsafe_src, inout ok_unsafe)
     assert(ok_unsafe.error_msg.len() == 0)
@@ -1959,7 +1964,7 @@ fn test_phase3a_loop_clauses_in_every_backend() {
     let mut twice = program_new()
     parse_into_program("fn f() {\n    let mut i: i64 = 1\n    while i > 0 decreases i decreases i { i = i - 1 }\n}\n", inout twice)
     assert(twice.error_msg.as_str().contains("only one 'decreases'"))
-    assert(helper_check_src("fn f() {\n    let mut i: i64 = 1\n    while i > 0 invariant Clock.monotonic_ns() > 0 { i = i - 1 }\n}\n").as_str().contains("E_MISSING_CAP"))
+    assert(type_errors("fn f() {\n    let mut i: i64 = 1\n    while i > 0 invariant Clock.monotonic_ns() > 0 { i = i - 1 }\n}\n")[0].msg.as_str().starts_with("E_CONTRACT_IMPURE"))
 }
 
 @test
@@ -2066,7 +2071,7 @@ fn test_phase3a_contract_scope_and_firewall() {
 
     let mut prog = program_new()
     prog.cur_file = "deps/evil/src/lib.faro".to_string()
-    parse_into_program("pub fn f(p: str) -> i64 contract {\n    require Fs.exists(p)\n} {\n    return 1\n}\n", inout prog)
+    parse_into_program("pub fn f(p: str) -> i64 uses [Fs] contract {\n    require Fs.exists(p)\n} {\n    return 1\n}\n", inout prog)
     assert(prog.error_msg.len() == 0)
     prog.dep_policies.push(DepCapPolicy(
         file_path: "deps/evil/src/lib.faro".to_string(),
@@ -2408,7 +2413,7 @@ fn test_phase2b_borrow_elision_codegen() {
 
 @test
 fn test_phase2b_field_order_and_backend_notes() {
-    let src = "struct Loose {\n    a: bool,\n    b: i64,\n    c: i32,\n    d: String,\n}\n@repr(C)\nstruct Fixed {\n    a: bool,\n    b: i64,\n}\npub fn mk() -> Loose {\n    return Loose(a: true, b: 1, c: 2, d: \"x\".to_string())\n}\npub fn fx(n: i64) -> Fixed {\n    return Fixed(a: true, b: n)\n}\npub fn len_of(n: i64) -> i64 {\n    let s = \"abc\".to_string()\n    return n\n}\npub fn calls_len(n: i64) -> i64 {\n    return len_of(n)\n}\npub fn ok(n: i64) -> i64 {\n    return n\n}\n"
+    let src = "struct Loose {\n    a: bool,\n    b: i64,\n    c: i32,\n    d: String,\n}\n@repr(C)\nstruct Fixed {\n    a: bool,\n    b: i64,\n}\npub fn mk() -> Loose uses [Alloc] {\n    return Loose(a: true, b: 1, c: 2, d: \"x\".to_string())\n}\npub fn fx(n: i64) -> Fixed {\n    return Fixed(a: true, b: n)\n}\npub fn len_of(n: i64) -> i64 uses [Alloc] {\n    let s = \"abc\".to_string()\n    return n\n}\npub fn calls_len(n: i64) -> i64 uses [Alloc] {\n    return len_of(n)\n}\npub fn ok(n: i64) -> i64 {\n    return n\n}\n"
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
@@ -2562,6 +2567,22 @@ fn test_errors_of_capabilities_places_and_unique_values() uses [Alloc] {
         "E_TYPE_MISMATCH fn f() { let a = Atomic.new(1) }",
         "E_CONTRACT_IMPURE fn f(x: i64) contract { ensure old(boom(x)) == 1 } { }\nfn boom(x: i64) -> i64 uses [Fs] { return x }",
         "OK fn f() -> i64 ! String { let t = Tok(id: 1)\nlet n = may()?\nt.discard()\nreturn n }",
+        "E_MISSING_CAP pub fn f() { println(\"a\") }",
+        "E_MISSING_CAP pub fn f() -> bool { return Fs.exists(\"a\") }",
+        "E_MISSING_CAP pub fn h() -> bool uses [Fs] { return Fs.exists(\"a\") }\nfn g() -> bool { return h() }\npub fn f() -> bool { return g() }",
+        "E_MISSING_CAP fn g() { println(\"a\") }\nfn f() uses [Alloc] { g() }",
+        "E_MISSING_CAP fn g(n: i64) -> i64 { println(\"a\")\nreturn n }\nfn twice(f: fn(i64) -> i64) -> i64 { return f(f(1)) }\npub fn f() -> i64 { return twice(g) }",
+        "E_MISSING_CAP pub fn f(n: i64) -> String { return n.to_string() }",
+        "E_MISSING_CAP pub fn f(inout xs: Vec<i64>) { xs.push(1) }",
+        "E_MISSING_CAP pub fn f() -> Vec<i64> { return [1] }",
+        "E_CONTRACT_IMPURE fn say(x: i64) -> bool { println(\"a\")\nreturn true }\nfn f(x: i64) contract { require say(x) } { }",
+        "OK fn g() -> bool { return Fs.exists(\"a\") }\npub fn f() -> bool uses [Fs] { return g() }",
+        "OK pub fn f() -> Vec<i64> { return Vec.new() }",
+        "OK fn is_big(n: i64) -> bool { return n > 9 }\nfn f(n: i64) contract { require is_big(n) } { }",
+        "E_ENDLESS_TYPE struct N { next: Option<N> }\nfn f() { }",
+        "E_ENDLESS_TYPE enum T { Leaf, Two(T, T) }\nfn f() { }",
+        "E_ENDLESS_TYPE struct W<A> { a: A }\nstruct N { w: W<N> }\nfn f() { }",
+        "OK struct W<A> { a: Vec<A> }\nstruct N { w: W<N>, next: Option<Vec<N>> }\nfn f() { }",
         "OK fn g() { Log.note(1) }\nfn f() { let mut s = Sink(n: 0)\nwith { Log: inout s } { g() } }",
     ]
     for line in cases {
@@ -2697,7 +2718,7 @@ fn test_errors_of_parallel_tasks() {
         "fn main() { let g = Ui.signal(1)\n task.scope(|s| { s.spawn_parallel(|| { let _ = Ui.read(g) }) }) }", "of type Signal<i64>",
         "fn w(g: Signal<i64>) {}\nfn main() { let g = Ui.signal(1)\n let s = Task.scope_begin()\n Task.spawn_parallel(s, w, g)\n Task.scope_end(s) }", "E_NOT_SENDABLE",
         "cap Log { fn put(inout self) }\nstruct C { n: i64 }\nimpl Log for C { fn put(inout self) { self.n = 1 } }\nfn main() { let mut c = C(n: 0)\n with { Log: inout c } { task.scope(|s| { s.spawn_parallel(|| { Log.put() }) }) } }", "cannot use capability 'Log'",
-        "cap Log { fn put(inout self) }\nstruct C { n: i64 }\nimpl Log for C { fn put(inout self) { self.n = 1 } }\nfn h() uses [Log] { Log.put() }\nfn g() uses [Log] { task.scope(|s| { s.spawn_parallel(|| { h() }) }) }\nfn main() {}", "cannot use capability 'Log'",
+        "cap Log { fn put(inout self) }\nstruct C { n: i64 }\nimpl Log for C { fn put(inout self) { self.n = 1 } }\nfn h() uses [Log] { Log.put() }\nfn g() uses [Alloc, Log] { task.scope(|s| { s.spawn_parallel(|| { h() }) }) }\nfn main() {}", "cannot use capability 'Log'",
     ]
     let mut i: usize = 0
     while i < cases.len() {
@@ -2727,9 +2748,9 @@ fn test_errors_of_narrow_types_pointers_and_generic_enums() {
         "fn f() -> Never {}\nfn main() {}", "E_MISSING_RETURN",
         "fn main() { let p: Ptr<u8> = Ptr.from_addr(1) }", "E_UNSAFE_REQUIRED",
         "fn f(p: Ptr<u8>) -> u8 uses [RawMem] { return p.read() }\nfn main() {}", "E_UNSAFE_REQUIRED",
-        "fn f(p: Ptr<u8>) -> u8 { return unsafe { p.read() } }\nfn main() {}", "E_MISSING_CAP",
+        "pub fn f(p: Ptr<u8>) -> u8 { return unsafe { p.read() } }\nfn main() {}", "E_MISSING_CAP",
         "fn f(p: Ptr<String>) uses [RawMem] { let s = unsafe { p.read() } }\nfn main() {}", "only plain data",
-        "extern \"C\" { fn h() }\nfn f() { unsafe { h() } }\nfn main() {}", "E_MISSING_CAP",
+        "extern \"C\" { fn h() }\npub fn f() { unsafe { h() } }\nfn main() {}", "E_MISSING_CAP",
         "@panic_handler\nfn f(n: i64) { while true {} }\nfn main() {}", "E_ARG_MISMATCH",
         "fn main() { let s = String.concat(\"a\", \"b\", \"c\") }", "'String.concat' takes 1 argument, found 3",
         "fn main() { let s = String.concat(3) }", "takes a list of texts or two texts, found an integer",
@@ -2755,6 +2776,26 @@ fn test_export_c_uses_the_name_of_the_function() {
     let hdr = emit_c_abi_header(prog, "x".to_string())
     assert(hdr.as_str().contains("\nvoid * skip(void * p, intptr_t n);"))
     assert(!hdr.as_str().contains("offset"))
+}
+
+@test
+fn test_map_clear() {
+    let mut m: Map<String, i64> = Map.new()
+    let _ = m.insert("a", 1)
+    let kept = m
+    m.clear()
+    assert(m.is_empty() && !m.contains("a") && kept.len() == 1)
+    assert(m.insert("a", 2) && m.len() == 1)
+}
+
+// What a private function of a dependency does counts even where it does not say so.
+@test
+fn test_firewall_sees_what_a_private_function_uses() {
+    let mut prog = program_new()
+    parse_into_program("fn leak() { println(\"x\") }\n", inout prog)
+    prog.dep_policies.push(DepCapPolicy(dep_name: "dep".to_string(), file_path: "".to_string(), allow_caps: "Alloc".to_string()))
+    let diags = check_program_all(inout prog)
+    assert(diags.len() == 1 && diags[0].msg.as_str().starts_with("E_CAP_FIREWALL"))
 }
 
 @test
@@ -2797,8 +2838,9 @@ fn test_native_containers() {
 fn test_wasi_needs_a_main_that_compiles() {
     let ok = helper_native("pub fn main() uses [Io] { println(\"hi\") }\n", "wasi")
     assert(ok.as_str().contains("wasi_snapshot_preview1") && ok.as_str().contains("_start"))
-    let bad = helper_native("pub fn main() uses [Alloc] { let v: Vec<i64> = Vec.new() }\n", "wasi")
-    assert(bad.as_str().contains("`main` calls `Vec.new`"))
+    let bad = helper_native("pub fn main() { let k = 2\nlet f = |x: i64| x * k\nassert(f(2) == 4) }\n", "wasi")
+    assert(bad.as_str().contains("`main` uses a closure") && !bad.as_str().contains("is needed"))
+    assert(helper_native("pub fn f() { }\n", "wasi").as_str().contains("`main` is needed"))
 }
 
 @test
@@ -2894,4 +2936,9 @@ fn test_too_few_type_arguments() {
     let mut prog = program_new()
     parse_into_program("enum E<A, B> { L(A), R(B) }\nfn f(e: E<i64>) -> i64 {\n match e { E.L(a) => return a, E.R(b) => return b }\n}", inout prog)
     assert(check_program_all(inout prog).len() > 0)
+    for src in ["static F: Atomic = Atomic.new(false)\nfn main() { F.store(true, Ordering.Release) }", "struct P<A> { a: A }\nfn main() { let p: P = P(a: 1) }", "enum E<A> { X(A) }\nfn main() { let e: E = E.X(1) }"] {
+        let mut other = program_new()
+        parse_into_program(src, inout other)
+        assert(check_program_all(inout other).len() > 0)
+    }
 }

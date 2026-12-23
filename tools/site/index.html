@@ -1,0 +1,34 @@
+<main id="content" class="home">
+<div class="opening">
+<h1>Every function says what it may do. The compiler holds it to that.</h1>
+<p class="lead">Faro is a small language with values instead of references, contracts that a solver can prove, and one line per function that names its access to files, network, clock and memory. Change the program and run it. The compiler works in this page, and nothing is sent anywhere.</p>
+</div>
+<section class="playground" aria-label="Playground">
+<div class="tools">
+<label for="example">Program</label>
+<select id="example" autocomplete="off">{{EXAMPLES}}</select>
+<button type="button" id="run" class="main" title="Ctrl or Cmd + Enter" aria-keyshortcuts="Control+Enter Meta+Enter">Run</button>
+<button type="button" id="stop" hidden>Stop</button>
+<button type="button" id="format">Format</button>
+<button type="button" id="emit">Show C</button>
+<button type="button" id="share">Copy link</button>
+</div>
+<div class="editor">
+<pre aria-hidden="true"><code id="shown"></code></pre>
+<textarea id="source" aria-label="Program text" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off">{{FIRST}}</textarea>
+</div>
+<div class="result">
+<p id="status" role="status"></p>
+<ul id="problems"></ul>
+<pre id="out" tabindex="0" role="region" aria-label="What the program printed"></pre>
+</div>
+</section>
+<section class="next">
+<h2>On your computer</h2>
+<p>The browser has no files, network or closures. The real compiler needs a C compiler and nothing else. It also proves contracts, runs tests and fuzzers, talks to your editor, and builds for ARM64, x86-64, WebAssembly and bare metal. In a copy of the repository:</p>
+<pre tabindex="0"><code>make install PREFIX="$HOME/.local"
+faroc init hello
+faroc run hello/src/main.faro</code></pre>
+<p>The <a href="tutorial.html">tutorial</a> takes half an hour, and all its programs run here too.</p>
+</section>
+</main>
