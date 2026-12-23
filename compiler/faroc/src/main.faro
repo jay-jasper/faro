@@ -540,8 +540,21 @@ fn cli_read_or_empty(path: str) -> String uses [Alloc, Fs] {
     return "".to_string()
 }
 
+// The C compiler: `CC` from the environment, or `cc`.
+fn cli_cc() -> String uses [Alloc, Env] {
+    match Env.var("CC") {
+        Some(cc) => {
+            if cc.len() > 0 {
+                return cc
+            }
+        },
+        None => {},
+    }
+    return "cc".to_string()
+}
+
 fn cli_cc_version() -> String uses [Alloc, Process] {
-    match Process.exec("cc", ["--version".to_string()]) {
+    match Process.exec(cli_cc().as_str(), ["--version".to_string()]) {
         Ok(out) => { return out.stdout },
         Err(_) => {},
     }
@@ -551,7 +564,6 @@ fn cli_cc_version() -> String uses [Alloc, Process] {
 // Compiles c_path unless .faro-cache/obj has the object for the same source, header, flags and
 // C compiler. Files are named by their content hash and moved into place whole, so parallel
 // builds cannot see each other's half-written objects. Returns the exit code of cc.
-// shortcut: nothing is evicted; add a size limit if the directory grows too large in practice.
 fn cli_cached_obj(c_path: str, header: str, cc_version: str, flags: Vec<String>, inout out_obj: String, inout out_err: String) -> i32 uses [Alloc, Clock, Fs, Process, Io] {
     let mut key_sb = StringBuilder.new()
     key_sb.push_str("faro-obj-cache-v1\n")
@@ -588,7 +600,7 @@ fn cli_cached_obj(c_path: str, header: str, cc_version: str, flags: Vec<String>,
     args.push(c_path.to_string())
     args.push("-o".to_string())
     args.push(tmp)
-    let code = cli_try_exec("cc", args, inout out_err)
+    let code = cli_try_exec(cli_cc().as_str(), args, inout out_err)
     if code != 0 {
         return code
     }
@@ -602,10 +614,27 @@ fn cli_cached_obj(c_path: str, header: str, cc_version: str, flags: Vec<String>,
     return 0
 }
 
+// Empties the object cache once it holds more than `limit` files.
+// shortcut: all go at once, since Fs has no file times; keep the newest ones when it does.
+fn cli_trim_objs(limit: usize) uses [Alloc, Fs] {
+    match Fs.read_dir(".faro-cache/obj") {
+        Ok(names) => {
+            if names.len() <= limit {
+                return
+            }
+            for name in names {
+                let _ = Fs.remove_file(cli_join_path(".faro-cache/obj", name.as_str()).as_str())
+            }
+        },
+        Err(_) => {},
+    }
+}
+
 fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Clock, Fs, Process, Io] {
     out_err = "".to_string()
     let mut args = flags
     let mut cache_ok = false
+    cli_trim_objs(400)
     match Fs.create_dir_all(".faro-cache/obj") {
         Ok(_) => { cache_ok = cc_version.len() > 0 && header.len() > 0 },
         Err(_) => {},
@@ -622,13 +651,21 @@ fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<
         }
         args.push(prog_o)
         args.push(rt_o)
-    } else {
-        args.push(out_c.to_string())
-        args.push(rt_c.to_string())
+        args.push("-o".to_string())
+        args.push(out_bin.to_string())
+        code = cli_try_exec(cli_cc().as_str(), args, inout out_err)
+        if code == 0 || (Fs.exists(prog_o.as_str()) && Fs.exists(rt_o.as_str())) {
+            return code
+        }
+        // Another faroc emptied the cache in between, so go without it.
+        out_err = "".to_string()
+        args = flags
     }
+    args.push(out_c.to_string())
+    args.push(rt_c.to_string())
     args.push("-o".to_string())
     args.push(out_bin.to_string())
-    return cli_try_exec("cc", args, inout out_err)
+    return cli_try_exec(cli_cc().as_str(), args, inout out_err)
 }
 
 fn cli_compile_c11_opts(
@@ -693,7 +730,7 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Fs, P
     rto_sb.push_str("_rt.o")
     let rt_obj = rto_sb.finish()
 
-    cli_exec_checked("cc", [
+    cli_exec_checked(cli_cc().as_str(), [
         "-std=c11".to_string(),
         "-Wall".to_string(),
         "-Wextra".to_string(),
@@ -706,7 +743,7 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Fs, P
         obj_path,
     ], "failed to execute cc")
 
-    cli_exec_checked("cc", [
+    cli_exec_checked(cli_cc().as_str(), [
         "-std=c11".to_string(),
         "-Wall".to_string(),
         "-Wextra".to_string(),

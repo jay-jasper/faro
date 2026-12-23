@@ -20,6 +20,8 @@ This installs:
 
 Make sure `~/.local/bin` is on your `PATH`. `faroc run`, `faroc build`, and `faroc test` automatically locate `PREFIX/share/faro/runtime` (or `./runtime` when running inside the repository) without requiring `--rt`.
 
+`faroc` calls `cc`, or the compiler that the environment variable `CC` names (`CC=gcc-16 faroc build app.faro`).
+
 To verify the full toolchain locally (3-stage fixed point, all 18 `std/*` packages, compiler tests, C ABI, LSP, Z3 verification, and examples):
 
 ```bash

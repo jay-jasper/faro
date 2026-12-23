@@ -344,6 +344,8 @@ test-obj-cache: build/faroc
 		../faroc build --release --rt ../../runtime -o m m.faro; test "$$(n)" = 4; \
 		sed -i.bak 's/sum_down(5)/sum_down(4)/' m.faro; \
 		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 5; test "$$(./m)" = "10 42 30"; \
+		for i in $$(seq 1 400); do touch .faro-cache/obj/old$$i.o; done; \
+		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 2; test "$$(./m)" = "10 42 30"; \
 		echo "obj cache: ok"
 
 test-diff: build/faroc

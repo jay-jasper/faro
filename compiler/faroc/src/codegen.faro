@@ -8377,9 +8377,10 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("#define FARO_MAYBE_UNUSED\n")
     sb.push_str("#endif\n")
     sb.push_str("#endif\n")
-    // Generated code may compare a value with itself; that is legal Faro.
+    // Generated code may compare a value with itself, or a u8 with 255; that is legal Faro.
     sb.push_str("#if defined(__GNUC__) || defined(__clang__)\n")
     sb.push_str("#pragma GCC diagnostic ignored \"-Wtautological-compare\"\n")
+    sb.push_str("#pragma GCC diagnostic ignored \"-Wtype-limits\"\n")
     sb.push_str("#endif\n")
     sb.push_str("\n")
     if freestanding {

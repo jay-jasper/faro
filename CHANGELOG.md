@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Ptr<T>` and `MutPtr<T>` for functions of C and raw memory, `PanicInfo` for `@panic_handler`, and 16-bit registers.
 - Functions that return `Never`; the checker makes sure that they cannot reach their end.
 - `static Slice<T>`, a table that the compiler puts into the program. `Atomic<bool>`, `compare_exchange`, and memory orders that reach the generated C code. `SpinLock<T>` and `Mutex<T>` for statics, used through `with`.
+- `faroc` uses the C compiler that `CC` names. The object cache empties itself when it holds more than 400 files.
 - `f(inout place)` on a closure of type `fn(inout T)`.
 - `task.scope(|s| { ... })` with `s.spawn(|| ...)` on the same thread and `s.spawn_parallel(|| ...)` on a thread of its own. Parallel tasks can change variables around them; the checker rejects two uses of such a variable (`E_INOUT_ALIAS`) and values that threads cannot share (`E_NOT_SENDABLE`). The first error ends the scope.
 - `String.fmt`, `parse_u64` and `parse_i64` on text, and methods on values of generic types.
@@ -55,6 +56,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- With GCC, a comparison that always has the same answer (`a_u8 <= 255`) did not compile.
 - Statics with a struct type compiled only as a whole; reading a field failed in the C compiler. A value that the compiler could not compute, such as `Some(1)`, silently became zero.
 - Threads raced on the reference counts of values inside a shared value, such as the vectors in a `Vec<Row>`, and could free one that was still in use. All counts are atomic from the moment a program starts its first thread.
 - `Vec<Vec<T>>` and `Vec<StringBuilder>` did not compile, a struct field or enum payload that was the first use of a tuple size got the wrong fields, and an `if` without `else` on one line was an error inside a block with a value.

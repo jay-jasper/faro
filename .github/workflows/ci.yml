@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+  # From the Actions page or `gh workflow run CI --ref <branch>`; pushes do not start it.
+  workflow_dispatch:
 
 jobs:
   bootstrap-and-test:

@@ -65,3 +65,8 @@ fn characters() uses [Alloc] {
     let _ = seen.insert('a', 1)
     assert(seen.get('a') == Some(1) && seen.get('b').is_none())
 }
+
+// Always true or always false, which GCC points out.
+fn always(a: u8, b: u32) -> bool { return a <= 255 && b >= 0 && !(b < 0) }
+@test
+fn comparisons_with_one_answer() { assert(always(255, 0)) }
