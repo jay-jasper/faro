@@ -10,43 +10,287 @@ struct WasmCtx {
     free_idxs: Vec<u32>,
     free_types: Vec<u8>,
     param_count: u32,
-    ret_kind: TypeKind,
+    ret_kinds: Vec<TypeKind>,
     ens_start: i64,
     ens_len: i64,
-    param_len: i64,
+    // The bytes of the string literals, which start at address WASM_DATA_AT.
+    data: BackendData,
     unsupported: String,
 }
 
-// Shared by the Wasm and ARM64 backends: both compile scalar functions only, and leave out
-// anything else with a reason instead of emitting wrong code.
-fn backend_note_skipped(fdef: FnDef, why: str, inout skipped: Vec<String>) uses [Alloc] {
-    if fdef.is_pub && !fdef.is_test && !fdef.is_bench {
-        let mut sb = StringBuilder.new()
-        sb.push_str("`")
-        sb.push_str(fdef.name.as_str())
-        sb.push_str("` ")
-        sb.push_str(why)
-        skipped.push(sb.finish())
+// Address 0 stays free, so that no text lies there.
+const WASM_DATA_AT: i64 = 16
+
+// The bytes of all string literals, each kept once.
+struct BackendData {
+    bytes: StringBuilder,
+    texts: Vec<String>,
+    offsets: Vec<i64>,
+}
+
+fn backend_no_data() -> BackendData uses [Alloc] {
+    return BackendData(bytes: StringBuilder.new(), texts: Vec.new(), offsets: Vec.new())
+}
+
+fn backend_add_text(inout data: BackendData, text: str) -> i64 uses [Alloc] {
+    let known = ast_index_of(data.texts, text)
+    if known >= 0 {
+        return data.offsets[usize.from_i64(known)]
     }
+    let at = i64.from_usize(data.bytes.len())
+    data.bytes.push_str(text)
+    data.texts.push(text.to_string())
+    data.offsets.push(at)
+    return at
+}
+
+// Shared by the Wasm and ARM64 backends: both compile functions on scalars, which lower.faro makes
+// of a program, and leave out anything else with a reason instead of emitting wrong code.
+// A note about a private function starts with a space until it turns out to matter.
+fn backend_note_skipped(fdef: FnDef, why: str, inout skipped: Vec<String>) uses [Alloc] {
+    if !fdef.is_test && !fdef.is_bench {
+        skipped.push(tc_cat(if fdef.is_pub { "`" } else { " `" }, fdef.name.as_str(), "` ", why, ""))
+    }
+}
+
+// Keeps the notes on public functions and on whatever private ones those name as the reason.
+fn backend_settle_notes(inout skipped: Vec<String>) uses [Alloc] {
+    let mut kept: Vec<String> = Vec.new()
+    let mut open: Vec<String> = Vec.new()
+    for note in skipped {
+        if note.as_str().starts_with(" ") {
+            open.push(note)
+        } else {
+            kept.push(note)
+        }
+    }
+    let mut at: usize = 0
+    while at < kept.len() {
+        for note in open {
+            let own = note.as_str().slice(1, note.len())
+            let call = tc_cat("calls ", own.slice(0, tc_find_byte(own, 0x60, 1) + 1), "", "", "")
+            if kept[at].as_str().contains(call.as_str()) && ast_index_of(kept, own) < 0 {
+                kept.push(own.to_string())
+            }
+        }
+        at = at + 1
+    }
+    skipped = kept
 }
 
 fn backend_unsupported_expr(k: ExprKind) -> str {
+    return if k == ExprKind.ExprMethod { "calls a method" } else { "uses an expression this backend cannot compile" }
+}
+
+// The kinds of a function's results: none, one, or as many as `lw_ret_ty` listed.
+fn backend_ret_kinds(prog: Program, ty: TypeRef) -> Vec<TypeKind> uses [Alloc] {
+    let mut out: Vec<TypeKind> = Vec.new()
+    if ty.sig_len > 0 {
+        let mut i: i64 = 0
+        while i < ty.sig_len {
+            out.push(prog.type_refs[usize.from_i64(ty.sig_start + i)].kind)
+            i = i + 1
+        }
+    } else if ty.kind != TypeKind.TyUnit {
+        out.push(ty.kind)
+    }
+    return out
+}
+
+fn backend_result_name(at: usize) -> String uses [Alloc] {
+    return tc_cat("result#", at.to_string().as_str(), "", "", "")
+}
+
+fn backend_is_public(f: FnDef) -> bool {
+    return f.is_pub || f.export_name.len() > 0 || ast_str_eq(f.name.as_str(), "main")
+}
+
+// Floats just outside the range of an integer type: a value converts when it lies between them.
+fn backend_int_below(k: TypeKind) -> f64 {
     match k {
-        ExprKind.ExprFloat => return "uses float literals",
-        ExprKind.ExprStr => return "uses strings",
-        ExprKind.ExprMatch => return "uses `match` as an expression",
-        ExprKind.ExprBlock => return "uses statements inside an expression block",
-        ExprKind.ExprMethod => return "calls a method",
-        _ => return "uses an expression this backend cannot compile",
+        TypeKind.TyI8 => return -129.0,
+        TypeKind.TyI16 => return -32769.0,
+        TypeKind.TyI32 => return -2147483649.0,
+        TypeKind.TyI64 => return -9223372036854777856.0,
+        TypeKind.TyIsize => return -9223372036854777856.0,
+        _ => return -1.0,
     }
 }
 
-fn backend_unsupported_stmt(k: StmtKind) -> str {
+fn backend_int_above(k: TypeKind) -> f64 {
     match k {
-        StmtKind.StmtForEach => return "iterates over a collection",
-        StmtKind.StmtDefer => return "uses `defer`",
-        _ => return "uses a statement this backend cannot compile",
+        TypeKind.TyI8 => return 128.0,
+        TypeKind.TyI16 => return 32768.0,
+        TypeKind.TyI32 => return 2147483648.0,
+        TypeKind.TyU8 => return 256.0,
+        TypeKind.TyU16 => return 65536.0,
+        TypeKind.TyU32 => return 4294967296.0,
+        TypeKind.TyU64 => return 4294967296.0 * 4294967296.0,
+        TypeKind.TyUsize => return 4294967296.0 * 4294967296.0,
+        _ => return 9223372036854775808.0,
     }
+}
+
+// The bits of a finite f64.
+fn backend_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        return if 1.0 / v < 0.0 { 0x8000000000000000 } else { 0 }
+    }
+    let mut x = v
+    let mut sign: u64 = 0
+    if v < 0.0 {
+        x = -v
+        sign = 0x8000000000000000
+    }
+    let mut e: i64 = 1075
+    while x >= 9007199254740992.0 {
+        x = x / 2.0
+        e = e + 1
+    }
+    while x < 4503599627370496.0 && e > 1 {
+        x = x * 2.0
+        e = e - 1
+    }
+    let m = u64.from_f64(x)
+    if m < 0x10000000000000 {
+        return sign | m
+    }
+    return sign | (u64.from_i64(e) << 52) | (m & 0xFFFFFFFFFFFFF)
+}
+
+fn big_scale(inout v: Vec<u64>, by: u64, add: u64) uses [Alloc] {
+    let mut carry = add
+    let mut i: usize = 0
+    while i < v.len() {
+        let t = v[i] * by + carry
+        v[i] = t & 0xFFFFFFFF
+        carry = t >> 32
+        i = i + 1
+    }
+    if carry != 0 {
+        v.push(carry)
+    }
+}
+
+fn big_at(v: Vec<u64>, i: usize) -> u64 {
+    return if i < v.len() { v[i] } else { 0 }
+}
+
+// Below 0, 0 or above 0 as `a` is less than, equal to or greater than `b`.
+fn big_cmp(a: Vec<u64>, b: Vec<u64>) -> i64 {
+    let mut i = if a.len() > b.len() { a.len() } else { b.len() }
+    while i > 0 {
+        i = i - 1
+        let x = big_at(a, i)
+        let y = big_at(b, i)
+        if x != y {
+            return if x < y { -1 } else { 1 }
+        }
+    }
+    return 0
+}
+
+fn big_sub(inout a: Vec<u64>, b: Vec<u64>) uses [Alloc] {
+    let mut borrow: u64 = 0
+    let mut i: usize = 0
+    while i < a.len() {
+        let t = a[i] + 0x100000000 - big_at(b, i) - borrow
+        a[i] = t & 0xFFFFFFFF
+        borrow = 1 - (t >> 32)
+        i = i + 1
+    }
+}
+
+// The bits of the f64 nearest to a decimal literal, ties to even. `num / den` is its exact value.
+fn backend_float_literal(text: str) -> u64 uses [Alloc] {
+    let mut num: Vec<u64> = [0]
+    let mut den: Vec<u64> = [1]
+    let mut ten: i64 = 0
+    let mut i: usize = 0
+    let mut after = false
+    while i < text.len() && text.byte_at(i) != 0x65 && text.byte_at(i) != 0x45 {
+        let c = text.byte_at(i)
+        if c == 0x2E {
+            after = true
+        } else if c >= 0x30 && c <= 0x39 {
+            big_scale(inout num, 10, u64.from_u8(c - 0x30))
+            if after {
+                ten = ten - 1
+            }
+        }
+        i = i + 1
+    }
+    if i < text.len() {
+        let mut e: i64 = 0
+        let mut down = false
+        i = i + 1
+        while i < text.len() {
+            let c = text.byte_at(i)
+            if c == 0x2D {
+                down = true
+            } else if c >= 0x30 && c <= 0x39 && e < 100000 {
+                e = e * 10 + i64.from_u8(c - 0x30)
+            }
+            i = i + 1
+        }
+        ten = if down { ten - e } else { ten + e }
+    }
+    let zero: Vec<u64> = [0]
+    if big_cmp(num, zero) == 0 || ten < -20000 {
+        return 0
+    }
+    if ten > 400 {
+        return 0x7FF0000000000000
+    }
+    while ten > 0 {
+        big_scale(inout num, 10, 0)
+        ten = ten - 1
+    }
+    while ten < 0 {
+        big_scale(inout den, 10, 0)
+        ten = ten + 1
+    }
+    // Scale by two until 1 <= num / den < 2; the value is that times 2^e.
+    let mut e: i64 = 0
+    while big_cmp(num, den) < 0 {
+        big_scale(inout num, 2, 0)
+        e = e - 1
+    }
+    let mut twice = den
+    big_scale(inout twice, 2, 0)
+    while big_cmp(num, twice) >= 0 {
+        den = twice
+        big_scale(inout twice, 2, 0)
+        e = e + 1
+    }
+    if e > 1023 {
+        return 0x7FF0000000000000
+    }
+    // Numbers under 2^-1022 have fewer bits.
+    let bits = if e < -1022 { 53 + e + 1022 } else { 53 }
+    if bits < 0 {
+        return 0
+    }
+    let mut m: u64 = 0
+    let mut n: i64 = 0
+    while n < bits {
+        m = m * 2
+        if big_cmp(num, den) >= 0 {
+            big_sub(inout num, den)
+            m = m + 1
+        }
+        big_scale(inout num, 2, 0)
+        n = n + 1
+    }
+    let rest = big_cmp(num, den)
+    if rest > 0 || (rest == 0 && (m & 1) == 1) {
+        m = m + 1
+    }
+    if e < -1022 {
+        return m
+    }
+    // Rounding up to 2^53 carries into the exponent by itself.
+    return (u64.from_i64(e + 1022) << 52) + m
 }
 
 // Target of `T.from_x(value)`, or TyUnit when the method is not a numeric conversion.
@@ -59,15 +303,7 @@ fn backend_conv_target(prog: Program, e: ExprNode) -> TypeKind {
         return TypeKind.TyUnit
     }
     let n = recv.name.as_str()
-    if ast_str_eq(n, "i64") { return TypeKind.TyI64 }
-    if ast_str_eq(n, "u64") { return TypeKind.TyU64 }
-    if ast_str_eq(n, "usize") { return TypeKind.TyUsize }
-    if ast_str_eq(n, "i32") { return TypeKind.TyI32 }
-    if ast_str_eq(n, "u32") { return TypeKind.TyU32 }
-    if ast_str_eq(n, "u8") { return TypeKind.TyU8 }
-    if ast_str_eq(n, "f64") { return TypeKind.TyF64 }
-    if ast_str_eq(n, "f32") { return TypeKind.TyF32 }
-    return TypeKind.TyUnit
+    return lw_scalar_kind(n)
 }
 
 fn wasm_fail(inout ctx: WasmCtx, why: str) uses [Alloc] {
@@ -132,55 +368,40 @@ fn wasm_push_section(inout mod_sb: StringBuilder, id: u8, body: str) {
 }
 
 fn wasm_is_val_type(k: TypeKind) -> bool {
-    match k {
-        TypeKind.TyI64 => return true,
-        TypeKind.TyI32 => return true,
-        TypeKind.TyU64 => return true,
-        TypeKind.TyU32 => return true,
-        TypeKind.TyU8 => return true,
-        TypeKind.TyF64 => return true,
-        TypeKind.TyF32 => return true,
-        TypeKind.TyBool => return true,
-        _ => return false,
-    }
-}
-
-fn wasm_is_ret_type(k: TypeKind) -> bool {
-    return k == TypeKind.TyUnit || wasm_is_val_type(k)
+    return cg_is_int_kind(k) || wasm_is_float(k) || k == TypeKind.TyBool || k == TypeKind.TyChar
 }
 
 fn wasm_valtype_byte(k: TypeKind) -> u8 {
-    match k {
-        TypeKind.TyI64 => return 0x7E,
-        TypeKind.TyU64 => return 0x7E,
-        TypeKind.TyI32 => return 0x7F,
-        TypeKind.TyU32 => return 0x7F,
-        TypeKind.TyU8 => return 0x7F,
-        TypeKind.TyBool => return 0x7F,
-        TypeKind.TyF64 => return 0x7C,
-        TypeKind.TyF32 => return 0x7D,
-        _ => return 0x7E,
+    if k == TypeKind.TyF64 {
+        return 0x7C
     }
+    if k == TypeKind.TyF32 {
+        return 0x7D
+    }
+    return if wasm_is_i32_family(k) { 0x7F } else { 0x7E }
 }
 
+// usize has 64 bits here as everywhere, although Wasm addresses have 32.
 fn wasm_is_i64_family(k: TypeKind) -> bool {
-    return k == TypeKind.TyI64 || k == TypeKind.TyU64
+    return cg_is_int_kind(k) && cg_int_bits(k) == 64
 }
 
 fn wasm_is_i32_family(k: TypeKind) -> bool {
-    return k == TypeKind.TyI32 || k == TypeKind.TyU32 || k == TypeKind.TyU8 || k == TypeKind.TyBool
+    return (cg_is_int_kind(k) && cg_int_bits(k) < 64) || k == TypeKind.TyBool || k == TypeKind.TyChar
 }
 
 fn wasm_is_unsigned(k: TypeKind) -> bool {
-    return k == TypeKind.TyU64 || k == TypeKind.TyU32 || k == TypeKind.TyU8
+    return (cg_is_int_kind(k) && !cg_is_signed_kind(k)) || k == TypeKind.TyChar
 }
 
 fn wasm_fn_compatible(prog: Program, fdef: FnDef) -> bool {
     if fdef.is_test || fdef.is_bench || fdef.is_closure || fdef.tp_len > 0 {
         return false
     }
-    if !wasm_is_ret_type(fdef.ret_ty.kind) {
-        return false
+    for k in backend_ret_kinds(prog, fdef.ret_ty) {
+        if !wasm_is_val_type(k) {
+            return false
+        }
     }
     let mut pi: i64 = 0
     while pi < fdef.param_len {
@@ -266,6 +487,9 @@ fn wasm_infer_expr_kind(prog: Program, ctx: WasmCtx, expr_id: i64, expected_kind
     if e.kind == ExprKind.ExprUnit {
         return TypeKind.TyUnit
     }
+    if e.cast_ty.kind != TypeKind.TyUnit {
+        return e.cast_ty.kind
+    }
     if e.kind == ExprKind.ExprInt {
         if wasm_is_i32_family(expected_kind) || wasm_is_i64_family(expected_kind) {
             return expected_kind
@@ -313,7 +537,7 @@ fn wasm_infer_expr_kind(prog: Program, ctx: WasmCtx, expr_id: i64, expected_kind
         if wi >= 0 {
             return prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]].ret_ty.kind
         }
-        return expected_kind
+        return if ast_str_eq(e.name.as_str(), "__load8") { TypeKind.TyU8 } else { expected_kind }
     }
     if e.kind == ExprKind.ExprIf {
         return wasm_infer_expr_kind(prog, ctx, e.right, expected_kind)
@@ -331,39 +555,72 @@ fn wasm_is_float(k: TypeKind) -> bool {
     return k == TypeKind.TyF64 || k == TypeKind.TyF32
 }
 
-// i32 stack slots hold u8 and bool zero-extended.
-fn wasm_mask_u8(inout out: StringBuilder) {
-    out.push_byte(0x41)
-    wasm_push_i32(inout out, 255)
-    out.push_byte(0x71)
+// i32 stack slots hold narrower values extended according to their type.
+fn wasm_norm(k: TypeKind, inout out: StringBuilder) {
+    if k == TypeKind.TyI8 {
+        out.push_byte(0xC0) // i32.extend8_s
+    } else if k == TypeKind.TyI16 {
+        out.push_byte(0xC1) // i32.extend16_s
+    } else if k == TypeKind.TyU8 || k == TypeKind.TyU16 {
+        out.push_byte(0x41)
+        wasm_push_i32(inout out, if k == TypeKind.TyU8 { 255 } else { 65535 })
+        out.push_byte(0x71)
+    }
 }
 
-fn wasm_emit_conv(from_k: TypeKind, to_k: TypeKind, inout out: StringBuilder) {
-    if from_k == to_k {
+fn wasm_f64_const(bits: u64, inout out: StringBuilder) {
+    out.push_byte(0x44)
+    let mut i: u64 = 0
+    while i < 64 {
+        out.push_byte(u8.from_u64((bits >> i) & 0xFF))
+        i = i + 8
+    }
+}
+
+// Traps unless the f64 on the stack fits `to_k`.
+fn wasm_float_to_int(inout ctx: WasmCtx, to_k: TypeKind, inout out: StringBuilder) uses [Alloc] {
+    let saved = ctx.local_names.len()
+    let v = wasm_alloc_local(inout ctx, "", TypeKind.TyF64)
+    wasm_set(v, inout out)
+    wasm_get(v, inout out)
+    wasm_f64_const(backend_f64_bits(backend_int_below(to_k)), inout out)
+    out.push_byte(0x64) // f64.gt
+    wasm_get(v, inout out)
+    wasm_f64_const(backend_f64_bits(backend_int_above(to_k)), inout out)
+    out.push_byte(0x63) // f64.lt
+    out.push_byte(0x71)
+    out.push_byte(0x45)
+    wasm_trap_if(inout out)
+    wasm_get(v, inout out)
+    // Wide enough for every narrower type too.
+    out.push_byte(if to_k == TypeKind.TyU64 || to_k == TypeKind.TyUsize { 0xB1 } else { 0xB0 })
+    if wasm_is_i32_family(to_k) {
+        out.push_byte(0xA7)
+    }
+    wasm_pop_locals_to(inout ctx, saved)
+}
+
+fn wasm_emit_conv(inout ctx: WasmCtx, from_k: TypeKind, to_k: TypeKind, inout out: StringBuilder) uses [Alloc] {
+    if from_k == to_k || from_k == TypeKind.TyUnit || to_k == TypeKind.TyUnit {
         return
     }
     let from_vt = wasm_valtype_byte(from_k)
     let to_vt = wasm_valtype_byte(to_k)
-    let from_uns = wasm_is_unsigned(from_k)
+    let from_uns = wasm_is_unsigned(from_k) || from_k == TypeKind.TyBool
     if wasm_is_float(from_k) {
-        if to_vt == 0x7C {
-            out.push_byte(0xBB) // f64.promote_f32
-        } else if to_vt == 0x7D {
+        if to_vt == 0x7D {
             out.push_byte(0xB6) // f32.demote_f64
-        } else {
-            let mut op: u8 = 0xA8 // i32.trunc_f32_s
-            if to_vt == 0x7E {
-                op = 0xAE // i64.trunc_f32_s
-            }
-            if from_vt == 0x7C {
-                op = op + 2
-            }
-            if wasm_is_unsigned(to_k) {
-                op = op + 1
-            }
-            out.push_byte(op)
+            return
         }
-    } else if wasm_is_float(to_k) {
+        if from_vt == 0x7D {
+            out.push_byte(0xBB) // f64.promote_f32
+        }
+        if to_vt != 0x7C {
+            wasm_float_to_int(inout ctx, to_k, inout out)
+        }
+        return
+    }
+    if wasm_is_float(to_k) {
         let mut op: u8 = 0xB2 // f32.convert_i32_s
         if to_vt == 0x7C {
             op = 0xB7 // f64.convert_i32_s
@@ -371,12 +628,13 @@ fn wasm_emit_conv(from_k: TypeKind, to_k: TypeKind, inout out: StringBuilder) {
         if from_vt == 0x7E {
             op = op + 2
         }
-        if from_uns || from_k == TypeKind.TyBool {
+        if from_uns {
             op = op + 1
         }
         out.push_byte(op)
         return
-    } else if to_k == TypeKind.TyBool {
+    }
+    if to_k == TypeKind.TyBool {
         if from_vt == 0x7E {
             out.push_byte(0x50) // i64.eqz
         } else {
@@ -384,17 +642,18 @@ fn wasm_emit_conv(from_k: TypeKind, to_k: TypeKind, inout out: StringBuilder) {
         }
         out.push_byte(0x45)
         return
-    } else if from_vt == 0x7E && to_vt == 0x7F {
+    }
+    if from_vt == 0x7E && to_vt == 0x7F {
         out.push_byte(0xA7) // i32.wrap_i64
     } else if from_vt == 0x7F && to_vt == 0x7E {
-        if from_uns || from_k == TypeKind.TyBool {
+        if from_uns {
             out.push_byte(0xAD) // i64.extend_i32_u
         } else {
             out.push_byte(0xAC) // i64.extend_i32_s
         }
     }
-    if to_k == TypeKind.TyU8 && from_k != TypeKind.TyBool {
-        wasm_mask_u8(inout out)
+    if from_k != TypeKind.TyBool {
+        wasm_norm(to_k, inout out)
     }
 }
 
@@ -428,10 +687,7 @@ fn wasm_cmp_offset(op: str) -> i64 {
 }
 
 fn wasm_arith_offset(op: str, uns: bool) -> i64 {
-    let mut u: i64 = 0
-    if uns {
-        u = 1
-    }
+    let u: i64 = if uns { 1 } else { 0 }
     if op.byte_at(0) == 0x2B { return 0 }
     if op.byte_at(0) == 0x2D { return 1 }
     if op.byte_at(0) == 0x2A { return 2 }
@@ -462,38 +718,26 @@ fn wasm_emit_int_arith(prog: Program, inout ctx: WasmCtx, op: str, k: TypeKind, 
     let rc = cg_const_int_as(prog, rhs_id, k)
     let saved = ctx.local_names.len()
 
-    if checked && !is_64 && uns {
-        // Compute in 64 bits; a borrow gives a huge unsigned value, so one comparison is enough.
+    if checked && !is_64 {
+        // Compute in 64 bits; the distance from the lowest value then tells whether the result fits.
+        let ext: u8 = if uns { 0xAD } else { 0xAC }
         let b = wasm_alloc_local(inout ctx, "", TypeKind.TyI32)
         let r = wasm_alloc_local(inout ctx, "", TypeKind.TyI64)
         wasm_set(b, inout out)
-        out.push_byte(0xAD)
+        out.push_byte(ext)
         wasm_get(b, inout out)
-        out.push_byte(0xAD)
+        out.push_byte(ext)
         out.push_byte(opcode + 0x12)
         wasm_set(r, inout out)
         wasm_get(r, inout out)
+        if !uns {
+            out.push_byte(0x42)
+            wasm_push_i64(inout out, 1 << (cg_int_bits(k) - 1))
+            out.push_byte(0x7C)
+        }
         out.push_byte(0x42)
-        wasm_push_i64(inout out, if k == TypeKind.TyU8 { 255 } else { 4294967295 })
+        wasm_push_i64(inout out, (1 << cg_int_bits(k)) - 1)
         out.push_byte(0x56)
-        wasm_trap_if(inout out)
-        wasm_get(r, inout out)
-        out.push_byte(0xA7)
-    } else if checked && !is_64 {
-        // Compute in 64 bits, then require the result to fit.
-        let b = wasm_alloc_local(inout ctx, "", TypeKind.TyI32)
-        let r = wasm_alloc_local(inout ctx, "", TypeKind.TyI64)
-        wasm_set(b, inout out)
-        out.push_byte(0xAC)
-        wasm_get(b, inout out)
-        out.push_byte(0xAC)
-        out.push_byte(opcode + 0x12)
-        wasm_set(r, inout out)
-        wasm_get(r, inout out)
-        out.push_byte(0xA7)
-        out.push_byte(0xAC)
-        wasm_get(r, inout out)
-        out.push_byte(0x52)
         wasm_trap_if(inout out)
         wasm_get(r, inout out)
         out.push_byte(0xA7)
@@ -585,25 +829,6 @@ fn wasm_emit_int_arith(prog: Program, inout ctx: WasmCtx, op: str, k: TypeKind, 
             wasm_trap_if(inout out)
         }
         wasm_get(r, inout out)
-    } else if (off == 10 || off == 11 || off == 12) && !(rc.ok && rc.val >= 0 && rc.val < cg_int_bits(k)) {
-        // Wasm masks the shift amount; Faro traps when it is out of range.
-        let b = wasm_alloc_local(inout ctx, "", k)
-        wasm_set(b, inout out)
-        wasm_get(b, inout out)
-        if is_64 {
-            out.push_byte(0x42)
-        } else {
-            out.push_byte(0x41)
-        }
-        wasm_push_i64(inout out, cg_int_bits(k))
-        if is_64 {
-            out.push_byte(0x5A)
-        } else {
-            out.push_byte(0x4F)
-        }
-        wasm_trap_if(inout out)
-        wasm_get(b, inout out)
-        out.push_byte(opcode)
     } else if off == 5 && !(rc.ok && rc.val != -1) {
         // rem_s returns 0 for MIN % -1; Faro traps, as MIN / -1 does.
         let a = wasm_alloc_local(inout ctx, "", k)
@@ -613,16 +838,74 @@ fn wasm_emit_int_arith(prog: Program, inout ctx: WasmCtx, op: str, k: TypeKind, 
         wasm_get(a, inout out)
         wasm_get(b, inout out)
         out.push_byte(opcode - 2)
-        out.push_byte(0x1A)
+        if k == TypeKind.TyI8 || k == TypeKind.TyI16 {
+            out.push_byte(0x41)
+            wasm_push_i32(inout out, if k == TypeKind.TyI8 { 128 } else { 32768 })
+            out.push_byte(0x46)
+            wasm_trap_if(inout out)
+        } else {
+            out.push_byte(0x1A)
+        }
         wasm_get(a, inout out)
         wasm_get(b, inout out)
         out.push_byte(opcode)
     } else {
         out.push_byte(opcode)
     }
-    if k == TypeKind.TyU8 {
-        wasm_mask_u8(inout out)
+    if off == 3 && (k == TypeKind.TyI8 || k == TypeKind.TyI16) {
+        // Only MIN / -1 leaves the type.
+        let r = wasm_alloc_local(inout ctx, "", k)
+        wasm_set(r, inout out)
+        wasm_get(r, inout out)
+        out.push_byte(0x41)
+        wasm_push_i32(inout out, if k == TypeKind.TyI8 { 128 } else { 32768 })
+        out.push_byte(0x46)
+        wasm_trap_if(inout out)
+        wasm_get(r, inout out)
     }
+    wasm_norm(k, inout out)
+    wasm_pop_locals_to(inout ctx, saved)
+}
+
+// A shift whose value is on the stack. Wasm masks the count; Faro traps when it is out of range.
+fn wasm_emit_shift(prog: Program, inout ctx: WasmCtx, op: str, k: TypeKind, rhs_id: i64, inout out: StringBuilder) uses [Alloc] {
+    let saved = ctx.local_names.len()
+    let rc = cg_const_int_as(prog, rhs_id, k)
+    let is_64 = wasm_is_i64_family(k)
+    if rc.ok && rc.val >= 0 && rc.val < cg_int_bits(k) {
+        out.push_byte(if is_64 { 0x42 } else { 0x41 })
+        wasm_push_i64(inout out, rc.val)
+    } else {
+        let n = wasm_alloc_local(inout ctx, "", TypeKind.TyI64)
+        let rk = wasm_emit_expr(prog, inout ctx, rhs_id, wasm_infer_expr_kind(prog, ctx, rhs_id, k), inout out)
+        wasm_emit_conv(inout ctx, rk, TypeKind.TyI64, inout out)
+        wasm_set(n, inout out)
+        wasm_get(n, inout out)
+        out.push_byte(0x42)
+        wasm_push_i64(inout out, cg_int_bits(k))
+        out.push_byte(0x5A)
+        wasm_trap_if(inout out)
+        wasm_get(n, inout out)
+        if !is_64 {
+            out.push_byte(0xA7)
+        }
+    }
+    let off = wasm_arith_offset(op, wasm_is_unsigned(k))
+    out.push_byte(u8.from_i64(0x6A + off + if is_64 { 0x12 } else { 0 }))
+    wasm_norm(k, inout out)
+    wasm_pop_locals_to(inout ctx, saved)
+}
+
+fn wasm_trap_if_negative(inout ctx: WasmCtx, inout out: StringBuilder) uses [Alloc] {
+    let saved = ctx.local_names.len()
+    let v = wasm_alloc_local(inout ctx, "", TypeKind.TyI64)
+    wasm_set(v, inout out)
+    wasm_get(v, inout out)
+    out.push_byte(0x42)
+    out.push_byte(0x00)
+    out.push_byte(0x53)
+    wasm_trap_if(inout out)
+    wasm_get(v, inout out)
     wasm_pop_locals_to(inout ctx, saved)
 }
 
@@ -636,11 +919,27 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
         return TypeKind.TyUnit
     }
 
+    if e.kind == ExprKind.ExprFloat {
+        wasm_f64_const(backend_float_literal(e.str_val.as_str()), inout out)
+        if wasm_infer_expr_kind(prog, ctx, expr_id, expected_kind) == TypeKind.TyF32 {
+            out.push_byte(0xB6)
+            return TypeKind.TyF32
+        }
+        return TypeKind.TyF64
+    }
+
+    if e.kind == ExprKind.ExprStr {
+        out.push_byte(0x42)
+        wasm_push_i64(inout out, WASM_DATA_AT + backend_add_text(inout ctx.data, e.str_val.as_str()))
+        return TypeKind.TyU64
+    }
+
     if e.kind == ExprKind.ExprInt {
-        if wasm_is_i32_family(expected_kind) {
+        let lit_k = wasm_infer_expr_kind(prog, ctx, expr_id, expected_kind)
+        if wasm_is_i32_family(lit_k) {
             out.push_byte(0x41)
             wasm_push_i32(inout out, i32.from_i64(e.int_val))
-            return expected_kind
+            return lit_k
         }
         out.push_byte(0x42)
         if e.u64_val > 9223372036854775807 {
@@ -648,10 +947,7 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
         } else {
             wasm_push_i64(inout out, e.int_val)
         }
-        if expected_kind == TypeKind.TyU64 {
-            return TypeKind.TyU64
-        }
-        return TypeKind.TyI64
+        return lit_k
     }
 
     if e.kind == ExprKind.ExprBool {
@@ -716,7 +1012,10 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
             wasm_fail(inout ctx, "casts to an unsupported type")
         }
         let lk = wasm_emit_expr(prog, inout ctx, e.left, e.cast_ty.kind, inout out)
-        wasm_emit_conv(lk, e.cast_ty.kind, inout out)
+        if e.bool_val && e.cast_ty.kind == TypeKind.TyUsize && lk == TypeKind.TyI64 {
+            wasm_trap_if_negative(inout ctx, inout out)
+        }
+        wasm_emit_conv(inout ctx, lk, e.cast_ty.kind, inout out)
         return e.cast_ty.kind
     }
 
@@ -757,6 +1056,11 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
 
         let left_node = prog.exprs[usize.from_i64(e.left)]
         let mut lhs_k = TypeKind.TyI64
+        if ast_str_eq(op, "<<") || ast_str_eq(op, ">>") {
+            lhs_k = wasm_emit_expr(prog, inout ctx, e.left, op_exp, inout out)
+            wasm_emit_shift(prog, inout ctx, op, lhs_k, e.right, inout out)
+            return lhs_k
+        }
         if left_node.kind == ExprKind.ExprInt && op_exp == TypeKind.TyUnit {
             let r_inferred = wasm_infer_expr_kind(prog, ctx, e.right, TypeKind.TyUnit)
             lhs_k = wasm_emit_expr(prog, inout ctx, e.left, r_inferred, inout out)
@@ -813,6 +1117,14 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
             wasm_trap_if(inout out)
             return TypeKind.TyUnit
         }
+        if ast_str_eq(e.name.as_str(), "__load8") {
+            let _ = wasm_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start)], TypeKind.TyU64, inout out)
+            out.push_byte(0xA7)
+            out.push_byte(0x2D) // i32.load8_u align=0 offset=0
+            out.push_byte(0x00)
+            out.push_byte(0x00)
+            return TypeKind.TyU8
+        }
         let wi = wasm_find_fn_idx(prog, ctx, e.name.as_str())
         if wi >= 0 {
             let fdef = prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]]
@@ -842,13 +1154,21 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
         let to_k = backend_conv_target(prog, e)
         if wasm_is_val_type(to_k) {
             let ak = wasm_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start)], TypeKind.TyUnit, inout out)
-            wasm_emit_conv(ak, to_k, inout out)
+            if to_k == TypeKind.TyUsize && ak == TypeKind.TyI64 {
+                wasm_trap_if_negative(inout ctx, inout out)
+            }
+            wasm_emit_conv(inout ctx, ak, to_k, inout out)
             return to_k
         }
     }
 
-    if e.kind == ExprKind.ExprBlock && e.arg_len == 0 {
-        return wasm_emit_expr(prog, inout ctx, e.left, expected_kind, inout out)
+    if e.kind == ExprKind.ExprBlock {
+        let saved = ctx.local_names.len()
+        wasm_emit_stmt_range(prog, inout ctx, e.arg_start, e.arg_len, inout out)
+        let want = if e.cast_ty.kind == TypeKind.TyUnit { expected_kind } else { e.cast_ty.kind }
+        let tk = wasm_emit_expr(prog, inout ctx, e.left, want, inout out)
+        wasm_pop_locals_to(inout ctx, saved)
+        return tk
     }
 
     if e.kind == ExprKind.ExprIf {
@@ -862,10 +1182,10 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
         }
         ctx.ctrl_depth = ctx.ctrl_depth + 1
         let tk = wasm_emit_expr(prog, inout ctx, e.right, res_k, inout out)
-        wasm_emit_conv(tk, res_k, inout out)
+        wasm_emit_conv(inout ctx, tk, res_k, inout out)
         out.push_byte(0x05)
         let ek = wasm_emit_expr(prog, inout ctx, e.arg_start, res_k, inout out)
-        wasm_emit_conv(ek, res_k, inout out)
+        wasm_emit_conv(inout ctx, ek, res_k, inout out)
         out.push_byte(0x0B)
         ctx.ctrl_depth = ctx.ctrl_depth - 1
         return res_k
@@ -899,36 +1219,34 @@ fn wasm_br(ctx: WasmCtx, op: u8, depth: i64, inout out: StringBuilder) {
     wasm_push_u32(inout out, u32.from_i64(ctx.ctrl_depth - depth))
 }
 
+// The results are on the stack, and stay there.
 fn wasm_emit_ensures(prog: Program, inout ctx: WasmCtx, inout out: StringBuilder) uses [Alloc] {
     if ctx.ens_len == 0 {
         return
     }
     let saved = ctx.local_names.len()
-    // A local that hides a parameter does not change what the contract means.
-    let saved_names = ctx.local_names
-    let mut hi = usize.from_i64(ctx.param_len)
-    while hi < saved {
-        ctx.local_names[hi] = "".to_string()
-        hi = hi + 1
-    }
-    let has_ret = ctx.ret_kind != TypeKind.TyUnit
-    let mut idx: u32 = 0
-    if has_ret {
-        idx = wasm_alloc_local(inout ctx, "result", ctx.ret_kind)
-        wasm_set(idx, inout out)
-    }
-    let mut i: i64 = 0
-    while i < ctx.ens_len {
-        let _ = wasm_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(ctx.ens_start + i)], TypeKind.TyBool, inout out)
-        out.push_byte(0x45)
-        wasm_trap_if(inout out)
+    let mut idxs: Vec<u32> = Vec.new()
+    let mut i: usize = 0
+    while i < ctx.ret_kinds.len() {
+        let k = ctx.ret_kinds[i]
+        idxs.push(wasm_alloc_local(inout ctx, backend_result_name(i).as_str(), k))
         i = i + 1
     }
-    if has_ret {
+    while i > 0 {
+        i = i - 1
+        wasm_set(idxs[i], inout out)
+    }
+    let mut ei: i64 = 0
+    while ei < ctx.ens_len {
+        let _ = wasm_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(ctx.ens_start + ei)], TypeKind.TyBool, inout out)
+        out.push_byte(0x45)
+        wasm_trap_if(inout out)
+        ei = ei + 1
+    }
+    for idx in idxs {
         wasm_get(idx, inout out)
     }
     wasm_pop_locals_to(inout ctx, saved)
-    ctx.local_names = saved_names
 }
 
 fn wasm_emit_invariants(prog: Program, inout ctx: WasmCtx, s: StmtNode, inout out: StringBuilder) uses [Alloc] {
@@ -946,6 +1264,9 @@ fn wasm_emit_for_range(prog: Program, inout ctx: WasmCtx, s: StmtNode, inout out
     let mut exp_k = TypeKind.TyUnit
     if prog.exprs[usize.from_i64(s.expr)].kind == ExprKind.ExprInt {
         exp_k = wasm_infer_expr_kind(prog, ctx, s.idx_expr, TypeKind.TyUnit)
+    }
+    if s.has_ty {
+        exp_k = s.ty.kind
     }
     let k = wasm_emit_expr(prog, inout ctx, s.expr, exp_k, inout out)
     let iv = wasm_alloc_local(inout ctx, "", k)
@@ -1048,6 +1369,23 @@ fn wasm_emit_match(prog: Program, inout ctx: WasmCtx, s: StmtNode, inout out: St
 fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: StringBuilder) uses [Alloc] {
     let s = prog.stmts[usize.from_i64(stmt_id)]
 
+    if s.kind == StmtKind.StmtLet && s.arm_len > 0 {
+        // Every result of a call at once; the last is on top.
+        let _ = wasm_emit_expr(prog, inout ctx, s.expr, TypeKind.TyUnit, inout out)
+        let mut idxs: Vec<u32> = Vec.new()
+        let mut i: i64 = 0
+        while i < s.arm_len {
+            let target = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(s.arm_start + i)])]
+            idxs.push(wasm_alloc_local(inout ctx, target.name.as_str(), target.cast_ty.kind))
+            i = i + 1
+        }
+        while i > 0 {
+            i = i - 1
+            wasm_set(idxs[usize.from_i64(i)], inout out)
+        }
+        return
+    }
+
     if s.kind == StmtKind.StmtLet {
         let mut exp_k = TypeKind.TyUnit
         if s.has_ty {
@@ -1063,7 +1401,7 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
             return
         }
         if var_k != TypeKind.TyUnit {
-            wasm_emit_conv(vk, var_k, inout out)
+            wasm_emit_conv(inout ctx, vk, var_k, inout out)
             let lidx = wasm_alloc_local(inout ctx, s.name.as_str(), var_k)
             out.push_byte(0x21)
             wasm_push_u32(inout out, lidx)
@@ -1080,18 +1418,30 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         let lty = ctx.local_tys[usize.from_i64(li)]
         let lidx = ctx.local_idxs[usize.from_i64(li)]
         let vk = wasm_emit_expr(prog, inout ctx, s.expr, lty, inout out)
-        wasm_emit_conv(vk, lty, inout out)
+        wasm_emit_conv(inout ctx, vk, lty, inout out)
         out.push_byte(0x21)
         wasm_push_u32(inout out, lidx)
         return
     }
 
     if s.kind == StmtKind.StmtReturn {
-        if s.expr >= 0 {
-            let vk = wasm_emit_expr(prog, inout ctx, s.expr, ctx.ret_kind, inout out)
-            if ctx.ret_kind != TypeKind.TyUnit {
-                wasm_emit_conv(vk, ctx.ret_kind, inout out)
+        let mut vals: Vec<i64> = Vec.new()
+        if s.expr >= 0 && prog.exprs[usize.from_i64(s.expr)].kind == ExprKind.ExprArray {
+            let all = prog.exprs[usize.from_i64(s.expr)]
+            let mut i: i64 = 0
+            while i < all.arg_len {
+                vals.push(prog.expr_ids[usize.from_i64(all.arg_start + i)])
+                i = i + 1
             }
+        } else if s.expr >= 0 {
+            vals.push(s.expr)
+        }
+        let mut vi: usize = 0
+        while vi < vals.len() {
+            let want = if vi < ctx.ret_kinds.len() { ctx.ret_kinds[vi] } else { TypeKind.TyUnit }
+            let vk = wasm_emit_expr(prog, inout ctx, vals[vi], want, inout out)
+            wasm_emit_conv(inout ctx, vk, want, inout out)
+            vi = vi + 1
         }
         wasm_emit_ensures(prog, inout ctx, inout out)
         out.push_byte(0x0F)
@@ -1200,7 +1550,7 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         return
     }
 
-    wasm_fail(inout ctx, backend_unsupported_stmt(s.kind))
+    wasm_fail(inout ctx, "uses a statement this backend cannot compile")
 }
 
 fn wasm_emit_stmt_range(prog: Program, inout ctx: WasmCtx, start: i64, len: i64, inout out: StringBuilder) uses [Alloc] {
@@ -1221,13 +1571,12 @@ fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [
     ctx.free_types = Vec.new()
     ctx.ens_start = fdef.ens_start
     ctx.ens_len = fdef.ens_len
-    ctx.param_len = fdef.param_len
     ctx.unsupported = "".to_string()
     ctx.ctrl_depth = 0
     ctx.loop_break_depths = Vec.new()
     ctx.loop_cont_depths = Vec.new()
     ctx.param_count = u32.from_i64(fdef.param_len)
-    ctx.ret_kind = fdef.ret_ty.kind
+    ctx.ret_kinds = backend_ret_kinds(prog, fdef.ret_ty)
 
     let mut pi: i64 = 0
     while pi < fdef.param_len {
@@ -1284,14 +1633,15 @@ fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [
     return fn_sb.finish()
 }
 
-pub fn emit_wasm_binary(prog: Program, inout skipped: Vec<String>) -> String uses [Alloc] {
+pub fn emit_wasm_binary(checked: Program, inout skipped: Vec<String>) -> String uses [Alloc] {
+    let prog = low_program(checked, inout skipped)
     let mut fn_prog_idxs: Vec<usize> = Vec.new()
     let mut fi: usize = 0
     while fi < prog.fns.len() {
         if wasm_fn_compatible(prog, prog.fns[fi]) {
             fn_prog_idxs.push(fi)
         } else {
-            backend_note_skipped(prog.fns[fi], "has a signature this backend cannot express", inout skipped)
+            backend_note_skipped(prog.fns[fi], "takes or returns a type this backend cannot represent", inout skipped)
         }
         fi = fi + 1
     }
@@ -1308,10 +1658,10 @@ pub fn emit_wasm_binary(prog: Program, inout skipped: Vec<String>) -> String use
         free_idxs: Vec.new(),
         free_types: Vec.new(),
         param_count: 0,
-        ret_kind: TypeKind.TyUnit,
+        ret_kinds: Vec.new(),
         ens_start: 0,
         ens_len: 0,
-        param_len: 0,
+        data: backend_no_data(),
         unsupported: "".to_string(),
     )
 
@@ -1352,11 +1702,10 @@ pub fn emit_wasm_binary(prog: Program, inout skipped: Vec<String>) -> String use
                 type_sb.push_byte(wasm_valtype_byte(p.ty.kind))
                 pi = pi + 1
             }
-            if fdef.ret_ty.kind == TypeKind.TyUnit {
-                wasm_push_u32(inout type_sb, 0)
-            } else {
-                wasm_push_u32(inout type_sb, 1)
-                type_sb.push_byte(wasm_valtype_byte(fdef.ret_ty.kind))
+            let rets = backend_ret_kinds(prog, fdef.ret_ty)
+            wasm_push_u32(inout type_sb, u32.from_usize(rets.len()))
+            for k in rets {
+                type_sb.push_byte(wasm_valtype_byte(k))
             }
             wi = wi + 1
         }
@@ -1373,22 +1722,56 @@ pub fn emit_wasm_binary(prog: Program, inout skipped: Vec<String>) -> String use
         }
     }
 
+    // Section 5: Memory section: the literals, and at least a page behind them for the host.
+    let mut memory_sb = StringBuilder.new()
+    let data_end = WASM_DATA_AT + i64.from_usize(ctx.data.bytes.len())
+    memory_sb.push_byte(0x01)
+    memory_sb.push_byte(0x00)
+    wasm_push_u32(inout memory_sb, u32.from_i64(data_end / 65536 + 2))
+
+    // Section 6: Global section: `__heap_base`, the first address that is free.
+    let mut global_sb = StringBuilder.new()
+    global_sb.push_byte(0x01)
+    global_sb.push_byte(0x7F)
+    global_sb.push_byte(0x00)
+    global_sb.push_byte(0x41)
+    wasm_push_i32(inout global_sb, i32.from_i64((data_end + 15) / 16 * 16))
+    global_sb.push_byte(0x0B)
+
     // Section 7: Export section
-    let mut exp_sb = StringBuilder.new()
-    if ctx.fn_prog_idxs.len() > 0 {
-        wasm_push_u32(inout exp_sb, u32.from_usize(ctx.fn_prog_idxs.len()))
-        let mut wi: usize = 0
-        while wi < ctx.fn_prog_idxs.len() {
-            let fdef = prog.fns[ctx.fn_prog_idxs[wi]]
-            if fdef.export_name.len() > 0 {
-                wasm_push_name(inout exp_sb, fdef.export_name.as_str())
-            } else {
-                wasm_push_name(inout exp_sb, fdef.name.as_str())
-            }
-            exp_sb.push_byte(0x00)
-            wasm_push_u32(inout exp_sb, u32.from_usize(wi))
-            wi = wi + 1
+    let mut names_sb = StringBuilder.new()
+    let mut n_exports: u32 = 2
+    wasm_push_name(inout names_sb, "memory")
+    names_sb.push_byte(0x02)
+    names_sb.push_byte(0x00)
+    wasm_push_name(inout names_sb, "__heap_base")
+    names_sb.push_byte(0x03)
+    names_sb.push_byte(0x00)
+    let mut xi: usize = 0
+    while xi < ctx.fn_prog_idxs.len() {
+        let fdef = prog.fns[ctx.fn_prog_idxs[xi]]
+        if backend_is_public(fdef) {
+            wasm_push_name(inout names_sb, if fdef.export_name.len() > 0 { fdef.export_name.as_str() } else { fdef.name.as_str() })
+            names_sb.push_byte(0x00)
+            wasm_push_u32(inout names_sb, u32.from_usize(xi))
+            n_exports = n_exports + 1
         }
+        xi = xi + 1
+    }
+    let mut exp_sb = StringBuilder.new()
+    wasm_push_u32(inout exp_sb, n_exports)
+    exp_sb.push_str(names_sb.finish().as_str())
+
+    // Section 11: Data section
+    let mut data_sb = StringBuilder.new()
+    if ctx.data.bytes.len() > 0 {
+        data_sb.push_byte(0x01)
+        data_sb.push_byte(0x00)
+        data_sb.push_byte(0x41)
+        wasm_push_i64(inout data_sb, WASM_DATA_AT)
+        data_sb.push_byte(0x0B)
+        wasm_push_u32(inout data_sb, u32.from_usize(ctx.data.bytes.len()))
+        data_sb.push_str(ctx.data.bytes.finish().as_str())
     }
 
     // Section 10: Code section
@@ -1423,8 +1806,12 @@ pub fn emit_wasm_binary(prog: Program, inout skipped: Vec<String>) -> String use
 
     wasm_push_section(inout mod_sb, 1, type_sec.as_str())
     wasm_push_section(inout mod_sb, 3, func_sec.as_str())
+    wasm_push_section(inout mod_sb, 5, memory_sb.finish().as_str())
+    wasm_push_section(inout mod_sb, 6, global_sb.finish().as_str())
     wasm_push_section(inout mod_sb, 7, exp_sec.as_str())
     wasm_push_section(inout mod_sb, 10, code_sec.as_str())
+    wasm_push_section(inout mod_sb, 11, data_sb.finish().as_str())
 
+    backend_settle_notes(inout skipped)
     return mod_sb.finish()
 }

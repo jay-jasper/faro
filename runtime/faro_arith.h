@@ -4,6 +4,12 @@
 /* Checked integer arithmetic, shared by the hosted and the freestanding runtime. The including
  * header declares faro_trap first. Needs the GCC/Clang overflow builtins. */
 
+/* Every backend rounds after each float operation, so C may not fuse two into one. GCC does not in
+ * ISO mode and does not know the pragma. */
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #define FARO_IMPL_CHECKED_OP(NAME, BUILTIN, SUFFIX, T, MSG)                                          \
     static inline T faro_##NAME##_##SUFFIX(T a, T b, const char *file, uint32_t offset) {            \
         T r;                                                                                         \
@@ -74,5 +80,26 @@ FARO_IMPL_UNSIGNED_ARITH(usize, size_t)
 #undef FARO_IMPL_CHECKED_OP
 #undef FARO_IMPL_SIGNED_ARITH
 #undef FARO_IMPL_UNSIGNED_ARITH
+
+/* Float to integer drops the fraction and traps when the result does not fit; NaN never fits. LO and
+ * HI are the nearest doubles that are already out of range. */
+#define FARO_IMPL_FROM_F64(SUFFIX, T, LO, HI)                                                        \
+    static inline T faro_##SUFFIX##_from_f64(double v, const char *file, uint32_t offset) {          \
+        if (!(v > (LO) && v < (HI))) {                                                               \
+            faro_trap("overflow", "float does not fit the integer type", file, offset);              \
+        }                                                                                            \
+        return (T)v;                                                                                 \
+    }
+
+FARO_IMPL_FROM_F64(i8, int8_t, -129.0, 128.0)
+FARO_IMPL_FROM_F64(i16, int16_t, -32769.0, 32768.0)
+FARO_IMPL_FROM_F64(i32, int32_t, -2147483649.0, 2147483648.0)
+FARO_IMPL_FROM_F64(i64, int64_t, -9223372036854777856.0, 9223372036854775808.0)
+FARO_IMPL_FROM_F64(isize, intptr_t, (double)INTPTR_MIN - 1025.0, (double)INTPTR_MAX + 1.0)
+FARO_IMPL_FROM_F64(u8, uint8_t, -1.0, 256.0)
+FARO_IMPL_FROM_F64(u16, uint16_t, -1.0, 65536.0)
+FARO_IMPL_FROM_F64(u32, uint32_t, -1.0, 4294967296.0)
+FARO_IMPL_FROM_F64(u64, uint64_t, -1.0, 18446744073709551616.0)
+FARO_IMPL_FROM_F64(usize, size_t, -1.0, (double)SIZE_MAX + 1.0)
 
 #endif

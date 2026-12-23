@@ -1563,6 +1563,7 @@ fn test_wasm_elide_bench_and_test_filter_codegen() {
     assert(prog.fns[2].is_bench)
 
     let mut skipped: Vec<String> = Vec.new()
+    assert(check_types(inout prog).len() == 0)
     let wasm = emit_wasm_binary(prog, inout skipped)
     assert(skipped.len() == 0)
     assert(wasm.len() > 8)
@@ -1597,6 +1598,7 @@ fn test_arm64_macho_obj_emit() {
     assert(prog.error_msg.len() == 0)
 
     let mut skipped: Vec<String> = Vec.new()
+    assert(check_types(inout prog).len() == 0)
     let obj = emit_arm64_macho_obj(prog, inout skipped)
     assert(skipped.len() == 0)
     assert(obj.len() > 208)
@@ -1919,6 +1921,7 @@ fn test_phase3a_loop_clauses_in_every_backend() {
     let mut b = program_new()
     parse_into_program(plain, inout b)
     let mut skipped: Vec<String> = Vec.new()
+    assert(check_types(inout a).len() == 0 && check_types(inout b).len() == 0)
     assert(emit_wasm_binary(a, inout skipped).len() > emit_wasm_binary(b, inout skipped).len())
     assert(emit_arm64_macho_obj(a, inout skipped).len() > emit_arm64_macho_obj(b, inout skipped).len())
     assert(skipped.len() == 0)
@@ -1933,6 +1936,7 @@ fn test_phase3a_loop_clauses_in_every_backend() {
     let mut incl = program_new()
     parse_into_program("pub fn f(n: u8) -> i64 {\n    let mut s: i64 = 0\n    for i in n..=255 invariant i > 0 && s < 9 { s = s + 1 }\n    return s\n}\n", inout incl)
     assert(incl.error_msg.len() == 0)
+    assert(check_types(inout incl).len() == 0)
     assert(emit_wasm_binary(incl, inout skipped).len() > 0 && emit_arm64_macho_obj(incl, inout skipped).len() > 0)
     assert(skipped.len() == 0)
     assert(emit_c11_program(incl, false).as_str().contains("loop invariant failed"))
@@ -2370,7 +2374,7 @@ fn test_phase2b_borrow_elision_codegen() {
 
 @test
 fn test_phase2b_field_order_and_backend_notes() {
-    let src = "struct Loose {\n    a: bool,\n    b: i64,\n    c: i32,\n    d: String,\n}\n@repr(C)\nstruct Fixed {\n    a: bool,\n    b: i64,\n}\npub fn mk() -> Loose {\n    return Loose(a: true, b: 1, c: 2, d: \"x\".to_string())\n}\npub fn fx(n: i64) -> Fixed {\n    return Fixed(a: true, b: n)\n}\npub fn len_of(n: i64) -> i64 {\n    let s = \"abc\"\n    return n\n}\npub fn calls_len(n: i64) -> i64 {\n    return len_of(n)\n}\npub fn ok(n: i64) -> i64 {\n    return n\n}\n"
+    let src = "struct Loose {\n    a: bool,\n    b: i64,\n    c: i32,\n    d: String,\n}\n@repr(C)\nstruct Fixed {\n    a: bool,\n    b: i64,\n}\npub fn mk() -> Loose {\n    return Loose(a: true, b: 1, c: 2, d: \"x\".to_string())\n}\npub fn fx(n: i64) -> Fixed {\n    return Fixed(a: true, b: n)\n}\npub fn len_of(n: i64) -> i64 {\n    let s = \"abc\".to_string()\n    return n\n}\npub fn calls_len(n: i64) -> i64 {\n    return len_of(n)\n}\npub fn ok(n: i64) -> i64 {\n    return n\n}\n"
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
@@ -2379,17 +2383,18 @@ fn test_phase2b_field_order_and_backend_notes() {
     assert(c.as_str().contains("struct Faro_Fixed {\n    bool f_a;\n    int64_t f_b;\n};"))
 
     // Unsupported bodies, and their callers, are left out and reported.
+    assert(check_types(inout prog).len() == 0)
     let mut notes: Vec<String> = Vec.new()
     let wasm = emit_wasm_binary(prog, inout notes)
-    assert(wasm.as_str().contains("ok"))
+    assert(wasm.as_str().contains("ok") && wasm.as_str().contains("fx"))
     assert(!wasm.as_str().contains("len_of"))
     assert(!wasm.as_str().contains("calls_len"))
-    assert(notes.len() == 4)
+    assert(notes.len() == 3)
     let mut notes2: Vec<String> = Vec.new()
     let obj = emit_arm64_macho_obj(prog, inout notes2)
     assert(obj.as_str().contains("_ok"))
     assert(!obj.as_str().contains("len_of"))
-    assert(notes2.len() == 4)
+    assert(notes2.len() == 3)
 }
 
 fn type_errors(src: str) -> Vec<CheckDiag> uses [Alloc] {
@@ -2426,6 +2431,7 @@ fn test_type_errors_are_reported() {
         "E_TYPE_MISMATCH let x: u32 = -1",
         "E_TYPE_MISMATCH let x: i32 = 3000000000",
         "E_TYPE_MISMATCH let x: i64 = 1.5",
+        "E_TYPE_MISMATCH let x: f64 = 5 % 2",
         "E_TYPE_MISMATCH let x: str = id(3)",
         "E_TYPE_MISMATCH if i { }",
         "E_TYPE_MISMATCH while 1 { }",

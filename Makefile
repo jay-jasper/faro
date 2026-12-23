@@ -24,6 +24,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/mcp.faro \
+	compiler/faroc/src/lower.faro \
 	compiler/faroc/src/wasm.faro \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/src/main.faro
@@ -43,6 +44,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/mcp.faro \
+	compiler/faroc/src/lower.faro \
 	compiler/faroc/src/wasm.faro \
 	compiler/faroc/src/arm64.faro \
 	compiler/faroc/tests/frontend_test.faro

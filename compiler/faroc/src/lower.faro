@@ -1,0 +1,1618 @@
+// Rewrites a checked program into functions on scalars only, for the Wasm and ARM64 backends.
+//
+// A value of any other type becomes its parts, each a scalar of its own: a struct its fields in
+// order, `str` an address and a length, an enum its variant number and then the payloads of all
+// variants. A function takes its parameters part by part and returns every part of its result,
+// followed by the final parts of its `inout` parameters. Nothing here needs a heap, so types that
+// do (String, Vec, Map, closures) make a function fall out with a reason.
+
+struct LwVar {
+    name: String,
+    ty: String,
+    parts: Vec<String>,
+}
+
+struct LwJob {
+    fn_idx: usize,
+    names: Vec<String>,
+    tys: Vec<String>,
+    key: String,
+}
+
+struct LwCx {
+    vars: Vec<LwVar>,
+    next_id: i64,
+    why: String,
+    line: i64,
+    // Type parameters of the function at hand and what they stand for in this copy of it.
+    names: Vec<String>,
+    tys: Vec<String>,
+    ret_ty: String,
+    ret_kinds: Vec<TypeKind>,
+    inout_parts: Vec<String>,
+    jobs: Vec<LwJob>,
+}
+
+fn lw_fail(inout cx: LwCx, why: str) uses [Alloc] {
+    if cx.why.len() == 0 {
+        cx.why = why.to_string()
+    }
+}
+
+fn lw_scalar_kind(t: str) -> TypeKind {
+    let k = cg_type_kind_from_name(t)
+    if cg_is_int_kind(k) || k == TypeKind.TyBool || k == TypeKind.TyF64 || k == TypeKind.TyF32 || k == TypeKind.TyChar {
+        return k
+    }
+    return TypeKind.TyUnit
+}
+
+fn lw_kind_name(k: TypeKind) -> str {
+    match k {
+        TypeKind.TyBool => return "bool",
+        TypeKind.TyF64 => return "f64",
+        TypeKind.TyF32 => return "f32",
+        TypeKind.TyChar => return "char",
+        _ => return cg_int_suffix(k),
+    }
+}
+
+fn lw_kind_ty(k: TypeKind) -> TypeRef uses [Alloc] {
+    return type_ref_simple(k, lw_kind_name(k))
+}
+
+fn lw_find_struct(prog: Program, name: str) -> i64 {
+    return cg_find_struct_idx(prog, name)
+}
+
+// Appends the kind of each part of `t`. The types of recursive enums never end, hence `depth`.
+fn lw_add_kinds(prog: Program, inout cx: LwCx, t: str, depth: i64, inout out: Vec<TypeKind>) uses [Alloc] {
+    if cx.why.len() > 0 || ast_str_eq(t, "()") || ast_str_eq(t, "!") {
+        return
+    }
+    let k = lw_scalar_kind(t)
+    if k != TypeKind.TyUnit {
+        out.push(k)
+        return
+    }
+    if ast_str_eq(t, "str") || ast_str_eq(t, "$str") || ast_str_eq(t, "static str") {
+        out.push(TypeKind.TyU64)
+        out.push(TypeKind.TyUsize)
+        return
+    }
+    if ast_str_eq(t, "int") || ast_str_eq(t, "float") {
+        out.push(if ast_str_eq(t, "int") { TypeKind.TyI64 } else { TypeKind.TyF64 })
+        return
+    }
+    if depth > 8 || out.len() > 64 {
+        lw_fail(inout cx, tc_cat("uses `", t, "`, which has too many parts for this backend", "", "").as_str())
+        return
+    }
+    let head = tc_head(t)
+    let args = tc_args(t)
+    if ast_str_eq(head, "Option") || ast_str_eq(head, "Result") {
+        out.push(TypeKind.TyBool)
+        let mut i: usize = 0
+        while i < args.len() {
+            lw_add_kinds(prog, inout cx, args[i].as_str(), depth + 1, inout out)
+            i = i + 1
+        }
+        return
+    }
+    let sidx = lw_find_struct(prog, head)
+    if sidx >= 0 && !prog.structs[usize.from_i64(sidx)].is_unique {
+        let s = prog.structs[usize.from_i64(sidx)]
+        let names = chk_collect_tparams(prog, s.tp_start, s.tp_len)
+        let mut i: i64 = 0
+        while i < s.field_len {
+            let f = tc_ty(prog, prog.fields[usize.from_i64(s.field_start + i)].ty)
+            lw_add_kinds(prog, inout cx, tc_subst(f.as_str(), names, args).as_str(), depth + 1, inout out)
+            i = i + 1
+        }
+        return
+    }
+    let eidx = cg_find_enum_idx(prog, head)
+    if eidx >= 0 {
+        let en = prog.enums[usize.from_i64(eidx)]
+        let names = chk_collect_tparams(prog, en.tp_start, en.tp_len)
+        out.push(TypeKind.TyI32)
+        let mut v: i64 = 0
+        while v < en.var_len {
+            let vd = prog.enum_variants[usize.from_i64(en.var_start + v)]
+            let mut i: i64 = 0
+            while i < vd.field_len {
+                let f = tc_ty(prog, prog.fields[usize.from_i64(vd.field_start + i)].ty)
+                lw_add_kinds(prog, inout cx, tc_subst(f.as_str(), names, args).as_str(), depth + 1, inout out)
+                i = i + 1
+            }
+            v = v + 1
+        }
+        return
+    }
+    lw_fail(inout cx, tc_cat("uses `", t, "`, which this backend cannot represent", "", "").as_str())
+}
+
+fn lw_kinds(prog: Program, inout cx: LwCx, t: str) -> Vec<TypeKind> uses [Alloc] {
+    let mut out: Vec<TypeKind> = Vec.new()
+    lw_add_kinds(prog, inout cx, t, 0, inout out)
+    return out
+}
+
+// The type of an expression, with the type parameters of the function filled in.
+fn lw_raw_ty(prog: Program, cx: LwCx, expr_id: i64) -> String uses [Alloc] {
+    if expr_id < 0 {
+        return "()".to_string()
+    }
+    if usize.from_i64(expr_id) >= prog.expr_ty.len() {
+        return "".to_string()
+    }
+    return tc_subst(prog.expr_ty[usize.from_i64(expr_id)].as_str(), cx.names, cx.tys)
+}
+
+fn lw_ty(prog: Program, cx: LwCx, expr_id: i64) -> String uses [Alloc] {
+    return tc_default(lw_raw_ty(prog, cx, expr_id).as_str())
+}
+
+fn lw_decl_ty(prog: Program, cx: LwCx, ty: TypeRef) -> String uses [Alloc] {
+    return tc_subst(tc_ty(prog, ty).as_str(), cx.names, cx.tys)
+}
+
+// Names of stable temporaries start with `%`: nothing assigns them once an expression names them.
+fn lw_name(inout cx: LwCx, base: str) -> String uses [Alloc] {
+    cx.next_id = cx.next_id + 1
+    return tc_cat(base, "#", cx.next_id.to_string().as_str(), "", "")
+}
+
+fn lw_ident(inout prog: Program, name: String, k: TypeKind) -> i64 uses [Alloc] {
+    let id = p_make_expr_ident(inout prog, name)
+    prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(k)
+    return id
+}
+
+fn lw_int(inout prog: Program, v: i64, k: TypeKind) -> i64 uses [Alloc] {
+    let id = p_make_expr_int(inout prog, v, u64.from_i64(v), v.to_string())
+    prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(k)
+    return id
+}
+
+fn lw_zero(inout prog: Program, k: TypeKind) -> i64 uses [Alloc] {
+    if k == TypeKind.TyBool {
+        return p_make_expr_bool(inout prog, false)
+    }
+    if k == TypeKind.TyF64 || k == TypeKind.TyF32 {
+        let id = p_make_expr_float(inout prog, "0.0".to_string())
+        prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(k)
+        return id
+    }
+    return lw_int(inout prog, 0, k)
+}
+
+fn lw_let(inout prog: Program, cx: LwCx, name: String, k: TypeKind, val: i64, inout buf: Vec<i64>) uses [Alloc] {
+    let id = p_make_let(inout prog, name, true, val, cx.line)
+    prog.stmts[usize.from_i64(id)].has_ty = true
+    prog.stmts[usize.from_i64(id)].ty = lw_kind_ty(k)
+    buf.push(id)
+}
+
+fn lw_set(inout prog: Program, cx: LwCx, name: String, val: i64, inout buf: Vec<i64>) uses [Alloc] {
+    let id = p_make_stmt_simple(inout prog, StmtKind.StmtAssign, val, cx.line)
+    prog.stmts[usize.from_i64(id)].name = name
+    buf.push(id)
+}
+
+fn lw_is_stable(prog: Program, expr_id: i64) -> bool {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    return e.kind == ExprKind.ExprInt || e.kind == ExprKind.ExprBool || e.kind == ExprKind.ExprFloat || e.kind == ExprKind.ExprStr || (e.kind == ExprKind.ExprIdent && e.name.as_str().starts_with("%"))
+}
+
+// Gives every part that a later step could still change, or that still has work to do, a name.
+fn lw_settle(inout prog: Program, inout cx: LwCx, vals: Vec<i64>, kinds: Vec<TypeKind>, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    let mut i: usize = 0
+    while i < vals.len() && i < kinds.len() {
+        if lw_is_stable(prog, vals[i]) {
+            out.push(vals[i])
+        } else {
+            let name = lw_name(inout cx, "%t")
+            lw_let(inout prog, cx, name, kinds[i], vals[i], inout buf)
+            out.push(lw_ident(inout prog, name, kinds[i]))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn lw_settled(inout prog: Program, inout cx: LwCx, expr_id: i64, t: str, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let _ = tc_settle(inout prog, expr_id, t)
+    let vals = lw_expr(inout prog, inout cx, expr_id, inout buf)
+    let kinds = lw_kinds(prog, inout cx, t)
+    return lw_settle(inout prog, inout cx, vals, kinds, inout buf)
+}
+
+// `{ buf; tail }`, or only the tail when no statement is needed.
+fn lw_block(inout prog: Program, buf: Vec<i64>, tail: i64, k: TypeKind) -> i64 uses [Alloc] {
+    if buf.len() == 0 {
+        return tail
+    }
+    let r = p_append_stmt_ids(inout prog, buf)
+    let id = p_make_expr_node(inout prog, ExprKind.ExprBlock, tail, -1, r.start, r.len)
+    prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(k)
+    return id
+}
+
+fn lw_call(inout prog: Program, name: str, args: Vec<i64>) -> i64 uses [Alloc] {
+    let callee = p_make_expr_ident(inout prog, name.to_string())
+    let r = p_append_expr_ids(inout prog, args)
+    return p_make_expr_call(inout prog, ExprKind.ExprCall, callee, name.to_string(), r)
+}
+
+fn lw_trap(inout prog: Program, cx: LwCx, inout buf: Vec<i64>) uses [Alloc] {
+    let mut args: Vec<i64> = Vec.new()
+    args.push(p_make_expr_bool(inout prog, false))
+    let call = lw_call(inout prog, "assert", args)
+    buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, cx.line))
+}
+
+fn lw_find_var(cx: LwCx, name: str) -> i64 {
+    let mut i = i64.from_usize(cx.vars.len()) - 1
+    while i >= 0 {
+        if ast_str_eq(cx.vars[usize.from_i64(i)].name.as_str(), name) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn lw_pop_to(inout cx: LwCx, n: usize) {
+    while cx.vars.len() > n {
+        let _ = cx.vars.pop()
+    }
+}
+
+fn lw_part(vals: Vec<i64>, from: usize, n: usize) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    let mut i = from
+    while i < from + n && i < vals.len() {
+        out.push(vals[i])
+        i = i + 1
+    }
+    return out
+}
+
+struct LwSpan {
+    from: usize,
+    len: usize,
+    ty: String,
+}
+
+fn lw_no_span() -> LwSpan uses [Alloc] {
+    return LwSpan(from: 0, len: 0, ty: "()".to_string())
+}
+
+fn lw_field(prog: Program, inout cx: LwCx, base: str, field: str) -> LwSpan uses [Alloc] {
+    let sidx = lw_find_struct(prog, tc_head(base))
+    if sidx < 0 {
+        lw_fail(inout cx, tc_cat("reads a field of `", base, "`, which this backend cannot represent", "", "").as_str())
+        return lw_no_span()
+    }
+    let s = prog.structs[usize.from_i64(sidx)]
+    let names = chk_collect_tparams(prog, s.tp_start, s.tp_len)
+    let args = tc_args(base)
+    let mut from: usize = 0
+    let mut i: i64 = 0
+    while i < s.field_len {
+        let f = prog.fields[usize.from_i64(s.field_start + i)]
+        let t = tc_subst(tc_ty(prog, f.ty).as_str(), names, args)
+        let n = lw_kinds(prog, inout cx, t.as_str()).len()
+        if ast_str_eq(f.name.as_str(), field) {
+            return LwSpan(from: from, len: n, ty: t)
+        }
+        from = from + n
+        i = i + 1
+    }
+    lw_fail(inout cx, "reads a field this backend does not know")
+    return lw_no_span()
+}
+
+// Where payload `at` of variant `vname` lies among the parts of the enum type `t`.
+fn lw_payload(prog: Program, inout cx: LwCx, t: str, vname: str, at: i64) -> LwSpan uses [Alloc] {
+    let head = tc_head(t)
+    let args = tc_args(t)
+    if ast_str_eq(head, "Option") {
+        return LwSpan(from: 1, len: lw_kinds(prog, inout cx, args[0].as_str()).len(), ty: args[0])
+    }
+    if ast_str_eq(head, "Result") {
+        let n = lw_kinds(prog, inout cx, args[0].as_str()).len()
+        if ast_str_eq(vname, "Ok") {
+            return LwSpan(from: 1, len: n, ty: args[0])
+        }
+        return LwSpan(from: 1 + n, len: lw_kinds(prog, inout cx, args[1].as_str()).len(), ty: args[1])
+    }
+    let eidx = cg_find_enum_idx(prog, head)
+    if eidx < 0 {
+        lw_fail(inout cx, "matches on a type this backend cannot represent")
+        return lw_no_span()
+    }
+    let en = prog.enums[usize.from_i64(eidx)]
+    let names = chk_collect_tparams(prog, en.tp_start, en.tp_len)
+    let mut from: usize = 1
+    let mut v: i64 = 0
+    while v < en.var_len {
+        let vd = prog.enum_variants[usize.from_i64(en.var_start + v)]
+        let is_it = ast_str_eq(vd.name.as_str(), vname)
+        let mut i: i64 = 0
+        while i < vd.field_len {
+            let f = tc_subst(tc_ty(prog, prog.fields[usize.from_i64(vd.field_start + i)].ty).as_str(), names, args)
+            let n = lw_kinds(prog, inout cx, f.as_str()).len()
+            if is_it && i == at {
+                return LwSpan(from: from, len: n, ty: f)
+            }
+            from = from + n
+            i = i + 1
+        }
+        v = v + 1
+    }
+    return lw_no_span()
+}
+
+fn lw_variant_num(prog: Program, ename: str, vname: str) -> i64 {
+    let eidx = cg_find_enum_idx(prog, ename)
+    if eidx < 0 {
+        return -1
+    }
+    let en = prog.enums[usize.from_i64(eidx)]
+    let mut v: i64 = 0
+    while v < en.var_len {
+        if ast_str_eq(prog.enum_variants[usize.from_i64(en.var_start + v)].name.as_str(), vname) {
+            return v
+        }
+        v = v + 1
+    }
+    return -1
+}
+
+// All parts of an enum value: `tag`, the given payloads and zeros for the rest.
+fn lw_enum_value(inout prog: Program, inout cx: LwCx, t: str, vname: str, tag: i64, payloads: Vec<Vec<i64>>) -> Vec<i64> uses [Alloc] {
+    let kinds = lw_kinds(prog, inout cx, t)
+    let mut out: Vec<i64> = Vec.new()
+    out.push(tag)
+    while out.len() < kinds.len() {
+        let mut filled = false
+        let mut i: usize = 0
+        while i < payloads.len() {
+            let span = lw_payload(prog, inout cx, t, vname, i64.from_usize(i))
+            if span.from == out.len() && span.len > 0 && span.len == payloads[i].len() {
+                for id in payloads[i] {
+                    out.push(id)
+                }
+                filled = true
+                break
+            }
+            i = i + 1
+        }
+        if !filled {
+            out.push(lw_zero(inout prog, kinds[out.len()]))
+        }
+    }
+    return out
+}
+
+struct LwPlace {
+    ty: String,
+    parts: Vec<String>,
+}
+
+// The variables behind a place, or no parts and a reason.
+fn lw_place(prog: Program, inout cx: LwCx, expr_id: i64) -> LwPlace uses [Alloc] {
+    let nothing: Vec<String> = Vec.new()
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprInoutArg {
+        return lw_place(prog, inout cx, e.left)
+    }
+    if e.kind == ExprKind.ExprIdent {
+        let v = lw_find_var(cx, e.name.as_str())
+        if v >= 0 {
+            return LwPlace(ty: cx.vars[usize.from_i64(v)].ty, parts: cx.vars[usize.from_i64(v)].parts)
+        }
+        lw_fail(inout cx, tc_cat("uses the static `", e.name.as_str(), "`", "", "").as_str())
+        return LwPlace(ty: "()".to_string(), parts: nothing)
+    }
+    let is_enum_lit = e.kind == ExprKind.ExprEnumLit && lw_find_var(cx, e.op.as_str()) >= 0
+    if e.kind == ExprKind.ExprField || is_enum_lit {
+        let mut base = LwPlace(ty: "()".to_string(), parts: nothing)
+        if is_enum_lit {
+            let v = usize.from_i64(lw_find_var(cx, e.op.as_str()))
+            base = LwPlace(ty: cx.vars[v].ty, parts: cx.vars[v].parts)
+        } else {
+            base = lw_place(prog, inout cx, e.left)
+        }
+        if cx.why.len() > 0 {
+            return base
+        }
+        let span = lw_field(prog, inout cx, base.ty.as_str(), e.name.as_str())
+        let mut parts: Vec<String> = Vec.new()
+        let mut i = span.from
+        while i < span.from + span.len && i < base.parts.len() {
+            parts.push(base.parts[i])
+            i = i + 1
+        }
+        return LwPlace(ty: span.ty, parts: parts)
+    }
+    lw_fail(inout cx, "changes a place this backend cannot reach")
+    return LwPlace(ty: "()".to_string(), parts: nothing)
+}
+
+fn lw_is_place(prog: Program, cx: LwCx, expr_id: i64) -> bool {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprField {
+        return lw_is_place(prog, cx, e.left)
+    }
+    if e.kind == ExprKind.ExprEnumLit {
+        return lw_find_var(cx, e.op.as_str()) >= 0
+    }
+    return e.kind == ExprKind.ExprIdent && lw_find_var(cx, e.name.as_str()) >= 0
+}
+
+fn lw_place_vals(inout prog: Program, inout cx: LwCx, p: LwPlace) -> Vec<i64> uses [Alloc] {
+    let kinds = lw_kinds(prog, inout cx, p.ty.as_str())
+    let mut out: Vec<i64> = Vec.new()
+    let mut i: usize = 0
+    while i < p.parts.len() && i < kinds.len() {
+        out.push(lw_ident(inout prog, p.parts[i], kinds[i]))
+        i = i + 1
+    }
+    return out
+}
+
+// The single part of an expression whose type is a scalar, with the statements it needs inside.
+fn lw_scalar(inout prog: Program, inout cx: LwCx, expr_id: i64) -> i64 uses [Alloc] {
+    let mut buf: Vec<i64> = Vec.new()
+    let vals = lw_expr(inout prog, inout cx, expr_id, inout buf)
+    let kinds = lw_kinds(prog, inout cx, lw_ty(prog, cx, expr_id).as_str())
+    if vals.len() != 1 || kinds.len() != 1 {
+        lw_fail(inout cx, "uses an expression this backend cannot compile")
+        return p_make_expr_unit(inout prog)
+    }
+    return lw_block(inout prog, buf, vals[0], kinds[0])
+}
+
+fn lw_one(id: i64) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    out.push(id)
+    return out
+}
+
+fn lw_none() -> Vec<i64> uses [Alloc] {
+    return Vec.new()
+}
+
+// Variables for the parts of a value that several branches set.
+fn lw_result_vars(inout prog: Program, inout cx: LwCx, kinds: Vec<TypeKind>, inout buf: Vec<i64>) -> Vec<String> uses [Alloc] {
+    let mut names: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < kinds.len() {
+        let name = lw_name(inout cx, "%r")
+        let zero = lw_zero(inout prog, kinds[i])
+        lw_let(inout prog, cx, name, kinds[i], zero, inout buf)
+        names.push(name)
+        i = i + 1
+    }
+    return names
+}
+
+// The statements that work out `expr_id` and leave its parts in `names`.
+fn lw_branch(inout prog: Program, inout cx: LwCx, expr_id: i64, names: Vec<String>) -> Vec<i64> uses [Alloc] {
+    let mut buf: Vec<i64> = Vec.new()
+    let vals = lw_expr(inout prog, inout cx, expr_id, inout buf)
+    let mut i: usize = 0
+    while i < vals.len() && i < names.len() {
+        lw_set(inout prog, cx, names[i], vals[i], inout buf)
+        i = i + 1
+    }
+    return buf
+}
+
+fn lw_names_as_vals(inout prog: Program, names: Vec<String>, kinds: Vec<TypeKind>) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    let mut i: usize = 0
+    while i < names.len() {
+        out.push(lw_ident(inout prog, names[i], kinds[i]))
+        i = i + 1
+    }
+    return out
+}
+
+fn lw_if_stmt(inout prog: Program, cx: LwCx, cond: i64, yes: Vec<i64>, no: Vec<i64>) -> i64 uses [Alloc] {
+    let a = p_append_stmt_ids(inout prog, yes)
+    let b = p_append_stmt_ids(inout prog, no)
+    let id = p_make_stmt_simple(inout prog, StmtKind.StmtIf, cond, cx.line)
+    prog.stmts[usize.from_i64(id)].then_start = a.start
+    prog.stmts[usize.from_i64(id)].then_len = a.len
+    prog.stmts[usize.from_i64(id)].else_start = b.start
+    prog.stmts[usize.from_i64(id)].else_len = b.len
+    return id
+}
+
+// A match as a statement on the number of the variant, or on the value itself. `names` take the
+// value of a match expression; `is_expr` tells its arms from those of a statement.
+fn lw_match(inout prog: Program, inout cx: LwCx, scrut: i64, arm_start: i64, arm_len: i64, is_expr: bool, names: Vec<String>, inout buf: Vec<i64>) uses [Alloc] {
+    let t = lw_ty(prog, cx, scrut)
+    let vals = lw_settled(inout prog, inout cx, scrut, t.as_str(), inout buf)
+    let kinds = lw_kinds(prog, inout cx, t.as_str())
+    if cx.why.len() > 0 {
+        return
+    }
+    if vals.len() == 0 {
+        lw_fail(inout cx, "matches on a value without parts")
+        return
+    }
+    let mut arms: Vec<MatchArm> = Vec.new()
+    let mut i: i64 = 0
+    while i < arm_len {
+        let arm = prog.match_arms[usize.from_i64(arm_start + i)]
+        let saved = cx.vars.len()
+        let mut low = arm
+        low.bind_len = 0
+        low.pat_id = -1
+        low.tail_expr = -1
+        low.pat_kind = 4
+        let mut vname = ""
+        if arm.pat_kind == 1 {
+            low.pat_int = lw_variant_num(prog, tc_head(t.as_str()), arm.pat_variant.as_str())
+            vname = arm.pat_variant.as_str()
+        } else if arm.pat_kind == 2 || arm.pat_kind == 6 {
+            low.pat_int = 1
+            vname = if arm.pat_kind == 2 { "Ok" } else { "Some" }
+        } else if arm.pat_kind == 3 || arm.pat_kind == 7 {
+            low.pat_int = 0
+            vname = if arm.pat_kind == 3 { "Err" } else { "" }
+        } else {
+            low.pat_kind = arm.pat_kind
+        }
+        let mut binds: Vec<String> = Vec.new()
+        if arm.pat_kind == 1 {
+            let mut b: i64 = 0
+            while b < arm.bind_len {
+                binds.push(prog.match_binds[usize.from_i64(arm.bind_start + b)])
+                b = b + 1
+            }
+        } else if arm.pat_kind == 2 || arm.pat_kind == 3 || arm.pat_kind == 6 {
+            binds.push(arm.pat_bind)
+        }
+        let mut body: Vec<i64> = Vec.new()
+        let mut b: usize = 0
+        while b < binds.len() {
+            if binds[b].len() > 0 && !ast_str_eq(binds[b].as_str(), "_") {
+                let span = lw_payload(prog, inout cx, t.as_str(), vname, i64.from_usize(b))
+                lw_bind(inout prog, inout cx, binds[b].as_str(), span.ty.as_str(), lw_part(vals, span.from, span.len), inout body)
+            }
+            b = b + 1
+        }
+        if is_expr {
+            for id in lw_branch(inout prog, inout cx, arm.tail_expr, names) {
+                body.push(id)
+            }
+        } else {
+            // Statements bring types of their own.
+            for id in lw_stmts(inout prog, inout cx, arm.body_start, arm.body_len) {
+                body.push(id)
+            }
+        }
+        lw_pop_to(inout cx, saved)
+        i = i + 1
+        if i == arm_len {
+            // The checker made sure that the arms cover every value, so the last takes what is left.
+            low.pat_kind = 0
+        }
+        let r = p_append_stmt_ids(inout prog, body)
+        low.body_start = r.start
+        low.body_len = r.len
+        arms.push(low)
+        if low.pat_kind == 0 {
+            break
+        }
+    }
+    let range = p_append_match_arms(inout prog, arms)
+    let id = p_make_stmt_simple(inout prog, StmtKind.StmtMatch, vals[0], cx.line)
+    prog.stmts[usize.from_i64(id)].arm_start = range.start
+    prog.stmts[usize.from_i64(id)].arm_len = range.len
+    prog.stmts[usize.from_i64(id)].has_ty = true
+    prog.stmts[usize.from_i64(id)].ty = lw_kind_ty(kinds[0])
+    buf.push(id)
+}
+
+// Makes `name` a variable of type `t` that starts out as `vals`.
+fn lw_bind(inout prog: Program, inout cx: LwCx, name: str, t: str, vals: Vec<i64>, inout buf: Vec<i64>) uses [Alloc] {
+    let kinds = lw_kinds(prog, inout cx, t)
+    let mut parts: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < kinds.len() && i < vals.len() {
+        let part = lw_name(inout cx, name)
+        lw_let(inout prog, cx, part, kinds[i], vals[i], inout buf)
+        parts.push(part)
+        i = i + 1
+    }
+    cx.vars.push(LwVar(name: name.to_string(), ty: t.to_string(), parts: parts))
+}
+
+// The name of the copy of a generic function for these types; asks for the copy if it is new.
+fn lw_instance(inout cx: LwCx, fidx: usize, base: str, names: Vec<String>, tys: Vec<String>) -> String uses [Alloc] {
+    let key = tc_build(base, tys)
+    for job in cx.jobs {
+        if ast_str_eq(job.key.as_str(), key.as_str()) {
+            return key
+        }
+    }
+    cx.jobs.push(LwJob(fn_idx: fidx, names: names, tys: tys, key: key))
+    return key
+}
+
+fn lw_has_block(prog: Program, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return false
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprBlock {
+        return true
+    }
+    if e.kind == ExprKind.ExprCall {
+        let mut i: i64 = 0
+        while i < e.arg_len {
+            if lw_has_block(prog, prog.expr_ids[usize.from_i64(e.arg_start + i)]) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+    return lw_has_block(prog, e.left) || lw_has_block(prog, e.right) || (e.kind == ExprKind.ExprIf && lw_has_block(prog, e.arg_start))
+}
+
+// Calls a function of the program. `args` counts the receiver of a method as the first.
+fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, args: Vec<i64>, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let f = prog.fns[fidx]
+    let names = chk_collect_tparams(prog, f.tp_start, f.tp_len)
+    let mut tys = tc_empty_strs(names.len())
+    let mut i: usize = 0
+    let given = prog.exprs[usize.from_i64(expr_id)].cast_ty
+    while i < names.len() && i < usize.from_i64(given.sig_len) {
+        tys[i] = tc_default(lw_decl_ty(prog, cx, prog.type_refs[usize.from_i64(given.sig_start) + i]).as_str())
+        i = i + 1
+    }
+    let told = given.sig_len > 0
+    i = 0
+    while i < args.len() && names.len() > 0 && !told {
+        let want = tc_ty(prog, prog.params[usize.from_i64(f.param_start) + i].ty)
+        tc_unify(want.as_str(), lw_ty(prog, cx, args[i]).as_str(), names, inout tys)
+        i = i + 1
+    }
+    if names.len() > 0 && !told {
+        tc_unify(tc_ty(prog, f.ret_ty).as_str(), lw_ty(prog, cx, expr_id).as_str(), names, inout tys)
+    }
+    let mut callee = f.name
+    if names.len() > 0 {
+        for t in tys {
+            if t.len() == 0 || !tc_is_known(t.as_str()) {
+                lw_fail(inout cx, tc_cat("calls `", f.name.as_str(), "` with types this backend cannot tell", "", "").as_str())
+                return Vec.new()
+            }
+        }
+        callee = lw_instance(inout cx, fidx, f.name.as_str(), names, tys)
+    }
+    let ret = tc_subst(tc_ty(prog, f.ret_ty).as_str(), names, tys)
+    let ret_kinds = lw_kinds(prog, inout cx, ret.as_str())
+
+    let mut plain = ret_kinds.len() < 2
+    i = 0
+    while i < args.len() {
+        let p = prog.params[usize.from_i64(f.param_start) + i]
+        let pt = tc_subst(tc_ty(prog, p.ty).as_str(), names, tys)
+        plain = plain && !p.is_inout && lw_scalar_kind(pt.as_str()) != TypeKind.TyUnit
+        i = i + 1
+    }
+    let mut vals: Vec<i64> = Vec.new()
+    let mut back: Vec<String> = Vec.new()
+    let mut back_kinds: Vec<TypeKind> = Vec.new()
+    i = 0
+    while i < args.len() && cx.why.len() == 0 {
+        let p = prog.params[usize.from_i64(f.param_start) + i]
+        if plain {
+            vals.push(lw_scalar(inout prog, inout cx, args[i]))
+        } else if p.is_inout {
+            let place = lw_place(prog, inout cx, args[i])
+            for k in lw_kinds(prog, inout cx, place.ty.as_str()) {
+                back_kinds.push(k)
+            }
+            for part in place.parts {
+                back.push(part)
+            }
+            for id in lw_place_vals(inout prog, inout cx, place) {
+                vals.push(id)
+            }
+        } else {
+            let pt = tc_subst(tc_ty(prog, p.ty).as_str(), names, tys)
+            for id in lw_settled(inout prog, inout cx, args[i], pt.as_str(), inout buf) {
+                vals.push(id)
+            }
+        }
+        i = i + 1
+    }
+    let mut has_block = false
+    for id in vals {
+        has_block = has_block || lw_has_block(prog, id)
+    }
+    if plain && has_block {
+        // A block can change a variable that an earlier argument reads.
+        let mut arg_kinds: Vec<TypeKind> = Vec.new()
+        i = 0
+        while i < args.len() {
+            let pt = tc_subst(tc_ty(prog, prog.params[usize.from_i64(f.param_start) + i].ty).as_str(), names, tys)
+            arg_kinds.push(lw_scalar_kind(pt.as_str()))
+            i = i + 1
+        }
+        vals = lw_settle(inout prog, inout cx, vals, arg_kinds, inout buf)
+    }
+    let call = lw_call(inout prog, callee.as_str(), vals)
+    if plain {
+        if ret_kinds.len() == 0 {
+            buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, cx.line))
+            return Vec.new()
+        }
+        return lw_one(call)
+    }
+
+    // let (parts of the result, new values of the inout arguments) = f(...)
+    let mut targets: Vec<i64> = Vec.new()
+    let mut out: Vec<i64> = Vec.new()
+    for k in ret_kinds {
+        let name = lw_name(inout cx, "%c")
+        targets.push(lw_ident(inout prog, name, k))
+        out.push(lw_ident(inout prog, name, k))
+    }
+    let mut fresh: Vec<String> = Vec.new()
+    for k in back_kinds {
+        let name = lw_name(inout cx, "%c")
+        targets.push(lw_ident(inout prog, name, k))
+        fresh.push(name)
+    }
+    if targets.len() == 0 {
+        buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, cx.line))
+        return Vec.new()
+    }
+    let r = p_append_expr_ids(inout prog, targets)
+    let id = p_make_let(inout prog, "".to_string(), false, call, cx.line)
+    prog.stmts[usize.from_i64(id)].arm_start = r.start
+    prog.stmts[usize.from_i64(id)].arm_len = r.len
+    buf.push(id)
+    i = 0
+    while i < fresh.len() {
+        let val = lw_ident(inout prog, fresh[i], back_kinds[i])
+        lw_set(inout prog, cx, back[i], val, inout buf)
+        i = i + 1
+    }
+    return out
+}
+
+fn lw_helper(inout prog: Program, inout cx: LwCx, name: str, args: Vec<i64>) -> i64 uses [Alloc] {
+    return lw_call(inout prog, name, args)
+}
+
+fn lw_two(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let mut out = a
+    for id in b {
+        out.push(id)
+    }
+    return out
+}
+
+fn lw_is_text(t: str) -> bool {
+    return ast_str_eq(t, "str") || ast_str_eq(t, "$str") || ast_str_eq(t, "static str")
+}
+
+// The methods of `str` that need no memory.
+fn lw_str_method(inout prog: Program, inout cx: LwCx, e: ExprNode, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let m = e.name.as_str()
+    let s = lw_settled(inout prog, inout cx, e.left, "str", inout buf)
+    let mut args = s
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        let a = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+        let at = lw_ty(prog, cx, a)
+        for id in lw_settled(inout prog, inout cx, a, at.as_str(), inout buf) {
+            args.push(id)
+        }
+        i = i + 1
+    }
+    if cx.why.len() > 0 {
+        return Vec.new()
+    }
+    if ast_str_eq(m, "as_str") {
+        return s
+    }
+    if ast_str_eq(m, "len") {
+        return lw_one(s[1])
+    }
+    if ast_str_eq(m, "is_empty") {
+        let zero = lw_int(inout prog, 0, TypeKind.TyUsize)
+        return lw_one(p_make_expr_binary(inout prog, "==", s[1], zero))
+    }
+    if ast_str_eq(m, "byte_at") {
+        return lw_one(lw_helper(inout prog, inout cx, "__str_at", args))
+    }
+    if ast_str_eq(m, "eq") {
+        return lw_one(lw_helper(inout prog, inout cx, "__str_eq", args))
+    }
+    if ast_str_eq(m, "starts_with") || ast_str_eq(m, "ends_with") || ast_str_eq(m, "contains") {
+        return lw_one(lw_helper(inout prog, inout cx, tc_cat("__str_", m, "", "", "").as_str(), args))
+    }
+    if ast_str_eq(m, "slice") || ast_str_eq(m, "trim") {
+        // Both give a start and an end inside the text.
+        let mut from = s[0]
+        let mut to = s[1]
+        if ast_str_eq(m, "slice") {
+            let check = lw_helper(inout prog, inout cx, "__str_cut", args)
+            buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, check, cx.line))
+            from = args[2]
+            to = args[3]
+        } else {
+            let end = lw_helper(inout prog, inout cx, "__str_trim_end", args)
+            let start = lw_helper(inout prog, inout cx, "__str_trim_start", args)
+            let mut two: Vec<TypeKind> = Vec.new()
+            two.push(TypeKind.TyUsize)
+            let a = lw_settle(inout prog, inout cx, lw_one(start), two, inout buf)
+            let b = lw_settle(inout prog, inout cx, lw_one(end), two, inout buf)
+            from = a[0]
+            to = b[0]
+        }
+        let wide = p_make_expr_cast(inout prog, from, lw_kind_ty(TypeKind.TyU64))
+        let mut out: Vec<i64> = Vec.new()
+        out.push(p_make_expr_binary(inout prog, "+", s[0], wide))
+        out.push(p_make_expr_binary(inout prog, "-", to, from))
+        return out
+    }
+    lw_fail(inout cx, tc_cat("calls `str.", m, "`, which this backend cannot compile", "", "").as_str())
+    return Vec.new()
+}
+
+fn lw_method(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let mut args: Vec<i64> = Vec.new()
+    let recv = prog.exprs[usize.from_i64(e.left)]
+    let is_type = recv.kind == ExprKind.ExprIdent && lw_find_var(cx, recv.name.as_str()) < 0 && cg_find_static_idx(prog, recv.name.as_str()) < 0
+    let mut head = ""
+    if is_type {
+        head = recv.name.as_str()
+    } else {
+        args.push(e.left)
+        head = tc_head(lw_ty(prog, cx, e.left).as_str())
+    }
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        args.push(prog.expr_ids[usize.from_i64(e.arg_start + i)])
+        i = i + 1
+    }
+    if is_type && backend_conv_target(prog, e) != TypeKind.TyUnit {
+        let a = lw_scalar(inout prog, inout cx, args[0])
+        let id = p_make_expr_cast(inout prog, a, lw_kind_ty(backend_conv_target(prog, e)))
+        // Marks `T.from_x(v)`, which for `usize.from_i64` has a check that `v as T` has not.
+        prog.exprs[usize.from_i64(id)].bool_val = true
+        return lw_one(id)
+    }
+    if is_type && cg_find_enum_idx(prog, head) >= 0 {
+        let num = lw_variant_num(prog, head, e.name.as_str())
+        if num >= 0 {
+            let t = lw_ty(prog, cx, expr_id)
+            let mut payloads: Vec<Vec<i64>> = Vec.new()
+            let mut at: usize = 0
+            while at < args.len() {
+                let span = lw_payload(prog, inout cx, t.as_str(), e.name.as_str(), i64.from_usize(at))
+                payloads.push(lw_settled(inout prog, inout cx, args[at], span.ty.as_str(), inout buf))
+                at = at + 1
+            }
+            let tag = lw_int(inout prog, num, TypeKind.TyI32)
+            return lw_enum_value(inout prog, inout cx, t.as_str(), e.name.as_str(), tag, payloads)
+        }
+    }
+    let fidx = cg_find_fn_idx(prog, tc_cat(head, "__", e.name.as_str(), "", "").as_str())
+    if fidx >= 0 {
+        return lw_call_fn(inout prog, inout cx, expr_id, usize.from_i64(fidx), args, inout buf)
+    }
+    if !is_type && lw_is_text(head) {
+        return lw_str_method(inout prog, inout cx, e, inout buf)
+    }
+    lw_fail(inout cx, tc_cat("calls `", head, ".", e.name.as_str(), "`, which this backend cannot compile").as_str())
+    return Vec.new()
+}
+
+fn lw_call_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let name = e.name.as_str()
+    let mut args: Vec<i64> = Vec.new()
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        args.push(prog.expr_ids[usize.from_i64(e.arg_start + i)])
+        i = i + 1
+    }
+    let t = lw_ty(prog, cx, expr_id)
+    if (ast_str_eq(name, "Some") || ast_str_eq(name, "Ok") || ast_str_eq(name, "Err")) && args.len() == 1 {
+        let span = lw_payload(prog, inout cx, t.as_str(), name, 0)
+        let mut payloads: Vec<Vec<i64>> = Vec.new()
+        payloads.push(lw_settled(inout prog, inout cx, args[0], span.ty.as_str(), inout buf))
+        let tag = p_make_expr_bool(inout prog, !ast_str_eq(name, "Err"))
+        return lw_enum_value(inout prog, inout cx, t.as_str(), name, tag, payloads)
+    }
+    if ast_str_eq(name, "panic") {
+        // Only a backend with a console could show the message.
+        lw_trap(inout prog, cx, inout buf)
+        return Vec.new()
+    }
+    if ast_str_eq(name, "assert") && args.len() == 1 {
+        let cond = lw_scalar(inout prog, inout cx, args[0])
+        let call = lw_call(inout prog, "assert", lw_one(cond))
+        buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, cx.line))
+        return Vec.new()
+    }
+    if ast_str_eq(name, "assert_eq") && args.len() == 2 {
+        let at = lw_ty(prog, cx, args[0])
+        let a = lw_settled(inout prog, inout cx, args[0], at.as_str(), inout buf)
+        let b = lw_settled(inout prog, inout cx, args[1], at.as_str(), inout buf)
+        let same = lw_equal(inout prog, inout cx, at.as_str(), a, b)
+        let call = lw_call(inout prog, "assert", lw_one(same))
+        buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, cx.line))
+        return Vec.new()
+    }
+    let fidx = cg_find_fn_idx(prog, name)
+    if name.len() > 0 && lw_find_var(cx, name) < 0 && fidx >= 0 {
+        return lw_call_fn(inout prog, inout cx, expr_id, usize.from_i64(fidx), args, inout buf)
+    }
+    let sidx = lw_find_struct(prog, name)
+    if name.len() > 0 && sidx >= 0 && prog.structs[usize.from_i64(sidx)].field_len == 0 {
+        return Vec.new()
+    }
+    if name.len() > 0 && lw_find_var(cx, name) < 0 {
+        lw_fail(inout cx, tc_cat("calls `", name, "`, which this backend cannot compile", "", "").as_str())
+    } else {
+        lw_fail(inout cx, "calls a function value")
+    }
+    return Vec.new()
+}
+
+fn lw_equal(inout prog: Program, inout cx: LwCx, t: str, a: Vec<i64>, b: Vec<i64>) -> i64 uses [Alloc] {
+    if lw_is_text(t) {
+        return lw_helper(inout prog, inout cx, "__str_eq", lw_two(a, b))
+    }
+    if a.len() != 1 || b.len() != 1 {
+        lw_fail(inout cx, tc_cat("compares values of type `", t, "`", "", "").as_str())
+        return p_make_expr_bool(inout prog, false)
+    }
+    return p_make_expr_binary(inout prog, "==", a[0], b[0])
+}
+
+fn lw_binary(inout prog: Program, inout cx: LwCx, expr_id: i64, e: ExprNode, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let op = e.op.as_str()
+    if ast_op_wraps(op) {
+        let k = prog.exprs[usize.from_i64(e.left)].cast_ty
+        let ty = lw_kind_ty(lw_scalar_kind(lw_decl_ty(prog, cx, k).as_str()))
+        let x = lw_scalar(inout prog, inout cx, prog.exprs[usize.from_i64(e.left)].left)
+        let y = lw_scalar(inout prog, inout cx, prog.exprs[usize.from_i64(e.right)].left)
+        let a = p_make_expr_cast(inout prog, x, ty)
+        let b = p_make_expr_cast(inout prog, y, ty)
+        return lw_one(p_make_expr_binary(inout prog, op, a, b))
+    }
+    let mut lt = lw_raw_ty(prog, cx, e.left)
+    let rt = lw_raw_ty(prog, cx, e.right)
+    if (ast_str_eq(op, "==") || ast_str_eq(op, "!=")) && (lw_is_text(lt.as_str()) || lw_is_text(rt.as_str())) {
+        let a = lw_settled(inout prog, inout cx, e.left, "str", inout buf)
+        let b = lw_settled(inout prog, inout cx, e.right, "str", inout buf)
+        let same = lw_equal(inout prog, inout cx, "str", a, b)
+        return lw_one(if ast_str_eq(op, "!=") { p_make_expr_unary(inout prog, "!", same) } else { same })
+    }
+    let a = lw_scalar(inout prog, inout cx, e.left)
+    let b = lw_scalar(inout prog, inout cx, e.right)
+    return lw_one(p_make_expr_binary(inout prog, op, a, b))
+}
+
+fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    if expr_id < 0 || cx.why.len() > 0 {
+        return Vec.new()
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    match e.kind {
+        ExprKind.ExprUnit => return Vec.new(),
+        ExprKind.ExprInt => {
+            let id = tc_copy(inout prog, expr_id)
+            prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str()))
+            return lw_one(id)
+        },
+        ExprKind.ExprFloat => {
+            let id = tc_copy(inout prog, expr_id)
+            let k = lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str())
+            prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(if k == TypeKind.TyF32 { k } else { TypeKind.TyF64 })
+            return lw_one(id)
+        },
+        ExprKind.ExprBool => return lw_one(tc_copy(inout prog, expr_id)),
+        ExprKind.ExprStr => {
+            // On its own a literal is the address of its bytes.
+            let at = p_make_expr_str(inout prog, e.str_val)
+            prog.exprs[usize.from_i64(at)].cast_ty = lw_kind_ty(TypeKind.TyU64)
+            let len = lw_int(inout prog, i64.from_usize(e.str_val.len()), TypeKind.TyUsize)
+            return lw_two(lw_one(at), lw_one(len))
+        },
+        ExprKind.ExprIdent => {
+            if lw_find_var(cx, e.name.as_str()) >= 0 {
+                let place = lw_place(prog, inout cx, expr_id)
+                return lw_place_vals(inout prog, inout cx, place)
+            }
+            if ast_str_eq(e.name.as_str(), "None") {
+                let t = lw_ty(prog, cx, expr_id)
+                let none: Vec<Vec<i64>> = Vec.new()
+                let tag = p_make_expr_bool(inout prog, false)
+                return lw_enum_value(inout prog, inout cx, t.as_str(), "", tag, none)
+            }
+            let st = cg_find_static_idx(prog, e.name.as_str())
+            if st >= 0 && !prog.statics[usize.from_i64(st)].is_mut && lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str()) != TypeKind.TyUnit {
+                let init = prog.statics[usize.from_i64(st)].init_expr
+                let id = tc_copy(inout prog, init)
+                let k = prog.exprs[usize.from_i64(id)].kind
+                if k == ExprKind.ExprInt || k == ExprKind.ExprFloat || k == ExprKind.ExprBool {
+                    prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str()))
+                    return lw_one(id)
+                }
+            }
+            lw_fail(inout cx, tc_cat("uses `", e.name.as_str(), "`, which is not a local", "", "").as_str())
+            return Vec.new()
+        },
+        ExprKind.ExprInoutArg => return lw_expr(inout prog, inout cx, e.left, inout buf),
+        ExprKind.ExprUnary => {
+            let a = lw_scalar(inout prog, inout cx, e.left)
+            return lw_one(p_make_expr_unary(inout prog, e.op.as_str(), a))
+        },
+        ExprKind.ExprBinary => return lw_binary(inout prog, inout cx, expr_id, e, inout buf),
+        ExprKind.ExprCast => {
+            let to = lw_decl_ty(prog, cx, e.cast_ty)
+            if lw_scalar_kind(to.as_str()) == TypeKind.TyUnit {
+                lw_fail(inout cx, tc_cat("converts to `", to.as_str(), "`", "", "").as_str())
+                return Vec.new()
+            }
+            let from = if usize.from_i64(e.left) < prog.expr_ty.len() && prog.expr_ty[usize.from_i64(e.left)].len() > 0 { lw_scalar(inout prog, inout cx, e.left) } else { lw_one_of(lw_expr(inout prog, inout cx, e.left, inout buf)) }
+            if from < 0 {
+                lw_fail(inout cx, "uses a conversion this backend cannot compile")
+                return Vec.new()
+            }
+            return lw_one(p_make_expr_cast(inout prog, from, lw_kind_ty(lw_scalar_kind(to.as_str()))))
+        },
+        ExprKind.ExprCall => return lw_call_expr(inout prog, inout cx, expr_id, inout buf),
+        ExprKind.ExprMethod => return lw_method(inout prog, inout cx, expr_id, inout buf),
+        ExprKind.ExprField => {
+            if lw_is_place(prog, cx, expr_id) {
+                let place = lw_place(prog, inout cx, expr_id)
+                return lw_place_vals(inout prog, inout cx, place)
+            }
+            let bt = lw_ty(prog, cx, e.left)
+            let base = lw_settled(inout prog, inout cx, e.left, bt.as_str(), inout buf)
+            let span = lw_field(prog, inout cx, bt.as_str(), e.name.as_str())
+            return lw_part(base, span.from, span.len)
+        },
+        ExprKind.ExprEnumLit => {
+            if lw_is_place(prog, cx, expr_id) {
+                let place = lw_place(prog, inout cx, expr_id)
+                return lw_place_vals(inout prog, inout cx, place)
+            }
+            let t = lw_ty(prog, cx, expr_id)
+            let num = lw_variant_num(prog, e.op.as_str(), e.name.as_str())
+            if num < 0 {
+                lw_fail(inout cx, tc_cat("uses `", e.op.as_str(), ".", e.name.as_str(), "`").as_str())
+                return Vec.new()
+            }
+            let none: Vec<Vec<i64>> = Vec.new()
+            let tag = lw_int(inout prog, num, TypeKind.TyI32)
+            return lw_enum_value(inout prog, inout cx, t.as_str(), e.name.as_str(), tag, none)
+        },
+        ExprKind.ExprStructLit => {
+            // Fields work out in the order they are written and lie in the order they are declared.
+            let t = lw_ty(prog, cx, expr_id)
+            let mut out: Vec<i64> = Vec.new()
+            for k in lw_kinds(prog, inout cx, t.as_str()) {
+                out.push(lw_zero(inout prog, k))
+            }
+            let mut i: i64 = 0
+            while i < e.field_init_len && cx.why.len() == 0 {
+                let init = prog.field_inits[usize.from_i64(e.field_init_start + i)]
+                let span = lw_field(prog, inout cx, t.as_str(), init.name.as_str())
+                let vals = lw_settled(inout prog, inout cx, init.expr, span.ty.as_str(), inout buf)
+                let mut j: usize = 0
+                while j < vals.len() && span.from + j < out.len() {
+                    out[span.from + j] = vals[j]
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            return out
+        },
+        ExprKind.ExprIf => {
+            let t = lw_ty(prog, cx, expr_id)
+            let k = lw_scalar_kind(t.as_str())
+            let cond = lw_scalar(inout prog, inout cx, e.left)
+            let at = lw_ty(prog, cx, e.right)
+            let bt = lw_ty(prog, cx, e.arg_start)
+            if k != TypeKind.TyUnit && lw_scalar_kind(at.as_str()) == k && lw_scalar_kind(bt.as_str()) == k {
+                let a = lw_scalar(inout prog, inout cx, e.right)
+                let b = lw_scalar(inout prog, inout cx, e.arg_start)
+                let id = p_make_expr_node(inout prog, ExprKind.ExprIf, cond, a, b, 0)
+                prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(k)
+                return lw_one(id)
+            }
+            let kinds = lw_kinds(prog, inout cx, t.as_str())
+            let names = lw_result_vars(inout prog, inout cx, kinds, inout buf)
+            let yes = lw_branch(inout prog, inout cx, e.right, names)
+            let no = lw_branch(inout prog, inout cx, e.arg_start, names)
+            buf.push(lw_if_stmt(inout prog, cx, cond, yes, no))
+            return lw_names_as_vals(inout prog, names, kinds)
+        },
+        ExprKind.ExprMatch => {
+            let kinds = lw_kinds(prog, inout cx, lw_ty(prog, cx, expr_id).as_str())
+            let names = lw_result_vars(inout prog, inout cx, kinds, inout buf)
+            lw_match(inout prog, inout cx, e.left, e.arg_start, e.arg_len, true, names, inout buf)
+            return lw_names_as_vals(inout prog, names, kinds)
+        },
+        ExprKind.ExprBlock => {
+            if e.op.len() > 0 {
+                lw_fail(inout cx, tc_cat("uses `", e.op.as_str(), "`", "", "").as_str())
+                return Vec.new()
+            }
+            let saved = cx.vars.len()
+            for id in lw_stmts(inout prog, inout cx, e.arg_start, e.arg_len) {
+                buf.push(id)
+            }
+            let out = lw_expr(inout prog, inout cx, e.left, inout buf)
+            lw_pop_to(inout cx, saved)
+            return out
+        },
+        ExprKind.ExprTry => {
+            if e.arg_len > 0 {
+                lw_fail(inout cx, "uses `defer`")
+                return Vec.new()
+            }
+            let t = lw_ty(prog, cx, e.left)
+            let r = lw_settled(inout prog, inout cx, e.left, t.as_str(), inout buf)
+            if cx.why.len() > 0 || r.len() == 0 {
+                return Vec.new()
+            }
+            let err = lw_payload(prog, inout cx, t.as_str(), "Err", 0)
+            let mut payloads: Vec<Vec<i64>> = Vec.new()
+            payloads.push(lw_part(r, err.from, err.len))
+            let ret = cx.ret_ty
+            let tag = p_make_expr_bool(inout prog, false)
+            let vals = lw_enum_value(inout prog, inout cx, ret.as_str(), "Err", tag, payloads)
+            let mut leave: Vec<i64> = Vec.new()
+            lw_return(inout prog, inout cx, vals, inout leave)
+            let nothing: Vec<i64> = Vec.new()
+            let failed = p_make_expr_unary(inout prog, "!", r[0])
+            buf.push(lw_if_stmt(inout prog, cx, failed, leave, nothing))
+            let ok = lw_payload(prog, inout cx, t.as_str(), "Ok", 0)
+            return lw_part(r, ok.from, ok.len)
+        },
+        ExprKind.ExprArray => lw_fail(inout cx, "uses a list"),
+        ExprKind.ExprIndex => lw_fail(inout cx, "indexes a list"),
+    }
+    return Vec.new()
+}
+
+fn lw_one_of(vals: Vec<i64>) -> i64 {
+    return if vals.len() == 1 { vals[0] } else { -1 }
+}
+
+// `return` of the parts of the result and then those of the inout parameters.
+fn lw_return(inout prog: Program, inout cx: LwCx, vals: Vec<i64>, inout buf: Vec<i64>) uses [Alloc] {
+    let mut all = vals
+    let mut i: usize = 0
+    while i < cx.inout_parts.len() {
+        let k = cx.ret_kinds[cx.ret_kinds.len() - cx.inout_parts.len() + i]
+        all.push(lw_ident(inout prog, cx.inout_parts[i], k))
+        i = i + 1
+    }
+    if cx.why.len() == 0 && all.len() != cx.ret_kinds.len() {
+        lw_fail(inout cx, "returns a value this backend cannot represent")
+        return
+    }
+    let mut e: i64 = -1
+    if all.len() == 1 {
+        e = all[0]
+    } else if all.len() > 1 {
+        let r = p_append_expr_ids(inout prog, all)
+        e = p_make_expr_node(inout prog, ExprKind.ExprArray, -1, -1, r.start, r.len)
+    }
+    buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtReturn, e, cx.line))
+}
+
+fn lw_stmts(inout prog: Program, inout cx: LwCx, start: i64, len: i64) -> Vec<i64> uses [Alloc] {
+    let mut buf: Vec<i64> = Vec.new()
+    let mut i: i64 = 0
+    while i < len && cx.why.len() == 0 {
+        lw_stmt(inout prog, inout cx, prog.stmt_ids[usize.from_i64(start + i)], inout buf)
+        i = i + 1
+    }
+    return buf
+}
+
+fn lw_scope(inout prog: Program, inout cx: LwCx, start: i64, len: i64) -> IdRange uses [Alloc] {
+    let saved = cx.vars.len()
+    let ids = lw_stmts(inout prog, inout cx, start, len)
+    lw_pop_to(inout cx, saved)
+    return p_append_stmt_ids(inout prog, ids)
+}
+
+fn lw_clauses(inout prog: Program, inout cx: LwCx, start: i64, len: i64) -> IdRange uses [Alloc] {
+    let mut ids: Vec<i64> = Vec.new()
+    let mut i: i64 = 0
+    while i < len {
+        ids.push(lw_scalar(inout prog, inout cx, prog.expr_ids[usize.from_i64(start + i)]))
+        i = i + 1
+    }
+    return p_append_expr_ids(inout prog, ids)
+}
+
+// Sets every part of a place. The new parts may read the old ones, so they get names first.
+fn lw_assign(inout prog: Program, inout cx: LwCx, place: LwPlace, expr_id: i64, inout buf: Vec<i64>) uses [Alloc] {
+    let mut vals = lw_expr(inout prog, inout cx, expr_id, inout buf)
+    if place.parts.len() > 1 {
+        let kinds = lw_kinds(prog, inout cx, place.ty.as_str())
+        vals = lw_settle(inout prog, inout cx, vals, kinds, inout buf)
+    }
+    let mut i: usize = 0
+    while i < place.parts.len() && i < vals.len() {
+        lw_set(inout prog, cx, place.parts[i], vals[i], inout buf)
+        i = i + 1
+    }
+}
+
+fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) uses [Alloc] {
+    let s = prog.stmts[usize.from_i64(sid)]
+    cx.line = s.line
+    match s.kind {
+        StmtKind.StmtLet => {
+            if ast_str_eq(s.field_name.as_str(), "inout") {
+                lw_fail(inout cx, "uses `at_mut`")
+                return
+            }
+            let t = if s.has_ty { lw_decl_ty(prog, cx, s.ty) } else { lw_ty(prog, cx, s.expr) }
+            let vals = lw_expr(inout prog, inout cx, s.expr, inout buf)
+            lw_bind(inout prog, inout cx, s.name.as_str(), t.as_str(), vals, inout buf)
+        },
+        StmtKind.StmtAssign => {
+            let target = p_make_expr_ident(inout prog, s.name)
+            let place = lw_place(prog, inout cx, target)
+            lw_assign(inout prog, inout cx, place, s.expr, inout buf)
+        },
+        StmtKind.StmtFieldAssign => {
+            let target = p_make_expr_field(inout prog, s.idx_expr, s.field_name)
+            let place = lw_place(prog, inout cx, target)
+            lw_assign(inout prog, inout cx, place, s.expr, inout buf)
+        },
+        StmtKind.StmtIf => {
+            let cond = lw_scalar(inout prog, inout cx, s.expr)
+            let a = lw_scope(inout prog, inout cx, s.then_start, s.then_len)
+            let b = lw_scope(inout prog, inout cx, s.else_start, s.else_len)
+            let id = p_make_stmt_simple(inout prog, StmtKind.StmtIf, cond, s.line)
+            prog.stmts[usize.from_i64(id)].then_start = a.start
+            prog.stmts[usize.from_i64(id)].then_len = a.len
+            prog.stmts[usize.from_i64(id)].else_start = b.start
+            prog.stmts[usize.from_i64(id)].else_len = b.len
+            buf.push(id)
+        },
+        StmtKind.StmtWhile => {
+            let cond = lw_scalar(inout prog, inout cx, s.expr)
+            let inv = lw_clauses(inout prog, inout cx, s.arm_start, s.arm_len)
+            let body = lw_scope(inout prog, inout cx, s.then_start, s.then_len)
+            let id = p_make_stmt_simple(inout prog, StmtKind.StmtWhile, cond, s.line)
+            prog.stmts[usize.from_i64(id)].then_start = body.start
+            prog.stmts[usize.from_i64(id)].then_len = body.len
+            prog.stmts[usize.from_i64(id)].arm_start = inv.start
+            prog.stmts[usize.from_i64(id)].arm_len = inv.len
+            buf.push(id)
+        },
+        StmtKind.StmtForRange => {
+            let t = tc_default(tc_join(lw_raw_ty(prog, cx, s.expr).as_str(), lw_raw_ty(prog, cx, s.idx_expr).as_str()).as_str())
+            let k = lw_scalar_kind(t.as_str())
+            let from = lw_scalar(inout prog, inout cx, s.expr)
+            let to = lw_scalar(inout prog, inout cx, s.idx_expr)
+            let saved = cx.vars.len()
+            let part = lw_name(inout cx, s.name.as_str())
+            let mut parts: Vec<String> = Vec.new()
+            parts.push(part)
+            cx.vars.push(LwVar(name: s.name, ty: t, parts: parts))
+            let inv = lw_clauses(inout prog, inout cx, s.arm_start, s.arm_len)
+            let body = lw_scope(inout prog, inout cx, s.then_start, s.then_len)
+            lw_pop_to(inout cx, saved)
+            let id = p_make_stmt_simple(inout prog, StmtKind.StmtForRange, from, s.line)
+            prog.stmts[usize.from_i64(id)].name = part
+            prog.stmts[usize.from_i64(id)].is_mut = s.is_mut
+            prog.stmts[usize.from_i64(id)].has_ty = true
+            prog.stmts[usize.from_i64(id)].ty = lw_kind_ty(k)
+            prog.stmts[usize.from_i64(id)].idx_expr = to
+            prog.stmts[usize.from_i64(id)].then_start = body.start
+            prog.stmts[usize.from_i64(id)].then_len = body.len
+            prog.stmts[usize.from_i64(id)].arm_start = inv.start
+            prog.stmts[usize.from_i64(id)].arm_len = inv.len
+            buf.push(id)
+        },
+        StmtKind.StmtReturn => {
+            let vals = lw_expr(inout prog, inout cx, s.expr, inout buf)
+            lw_return(inout prog, inout cx, vals, inout buf)
+        },
+        StmtKind.StmtMatch => {
+            let names: Vec<String> = Vec.new()
+            lw_match(inout prog, inout cx, s.expr, s.arm_start, s.arm_len, false, names, inout buf)
+        },
+        StmtKind.StmtUnsafe => {
+            let saved = cx.vars.len()
+            for id in lw_stmts(inout prog, inout cx, s.then_start, s.then_len) {
+                buf.push(id)
+            }
+            lw_pop_to(inout cx, saved)
+        },
+        StmtKind.StmtExpr => {
+            let vals = lw_expr(inout prog, inout cx, s.expr, inout buf)
+            // Whatever a call computed is lost, but it still has to happen.
+            for id in vals {
+                if !lw_is_stable(prog, id) && prog.exprs[usize.from_i64(id)].kind != ExprKind.ExprIdent {
+                    buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, id, s.line))
+                }
+            }
+        },
+        StmtKind.StmtBreak => buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtBreak, -1, s.line)),
+        StmtKind.StmtContinue => buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtContinue, -1, s.line)),
+        StmtKind.StmtDefer => lw_fail(inout cx, "uses `defer`"),
+        StmtKind.StmtForEach => lw_fail(inout cx, "iterates over a collection"),
+        StmtKind.StmtIndexAssign => lw_fail(inout cx, "changes an element of a list"),
+    }
+}
+
+// The kinds of several results as a signature: `type_refs[sig_start ..]`, one for each.
+fn lw_ret_ty(inout prog: Program, kinds: Vec<TypeKind>) -> TypeRef uses [Alloc] {
+    if kinds.len() == 0 {
+        return type_ref_unit()
+    }
+    if kinds.len() == 1 {
+        return lw_kind_ty(kinds[0])
+    }
+    let start = prog.type_refs.len()
+    for k in kinds {
+        prog.type_refs.push(lw_kind_ty(k))
+    }
+    let mut ty = type_ref_simple(TypeKind.TyNamed, "#")
+    ty.sig_start = i64.from_usize(start)
+    ty.sig_len = i64.from_usize(kinds.len())
+    return ty
+}
+
+fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] {
+    let f = prog.fns[job.fn_idx]
+    cx.vars = Vec.new()
+    cx.why = "".to_string()
+    cx.next_id = 0
+    cx.line = f.decl_line
+    cx.names = job.names
+    cx.tys = job.tys
+    cx.ret_ty = tc_subst(tc_ty(prog, f.ret_ty).as_str(), job.names, job.tys)
+    cx.ret_kinds = lw_kinds(prog, inout cx, cx.ret_ty.as_str())
+    cx.inout_parts = Vec.new()
+    let n_result = cx.ret_kinds.len()
+
+    let mut params: Vec<ParamDef> = Vec.new()
+    let mut i: i64 = 0
+    while i < f.param_len {
+        let p = prog.params[usize.from_i64(f.param_start + i)]
+        let t = lw_decl_ty(prog, cx, p.ty)
+        let mut parts: Vec<String> = Vec.new()
+        for k in lw_kinds(prog, inout cx, t.as_str()) {
+            let part = lw_name(inout cx, p.name.as_str())
+            parts.push(part)
+            params.push(ParamDef(name: part, is_inout: false, is_take: false, ty: lw_kind_ty(k)))
+            if p.is_inout {
+                cx.inout_parts.push(part)
+                cx.ret_kinds.push(k)
+            }
+        }
+        cx.vars.push(LwVar(name: p.name, ty: t, parts: parts))
+        i = i + 1
+    }
+
+    let mut low = f
+    low.name = job.key
+    low.tp_len = 0
+    if cx.why.len() > 0 {
+        return low
+    }
+    let req = lw_clauses(inout prog, inout cx, f.req_start, f.req_len)
+    let mut result_parts: Vec<String> = Vec.new()
+    i = 0
+    while usize.from_i64(i) < n_result {
+        result_parts.push(tc_cat("result#", i.to_string().as_str(), "", "", ""))
+        i = i + 1
+    }
+    let params_end = cx.vars.len()
+    let mut body = lw_stmts(inout prog, inout cx, f.body_stmt_start, f.body_stmt_len)
+    // A contract sees the parameters, `result` and what `old` kept, but no other local.
+    let mut seen: Vec<LwVar> = Vec.new()
+    let mut vi: usize = 0
+    while vi < cx.vars.len() {
+        if vi < params_end || cx.vars[vi].name.as_str().starts_with("__old") {
+            seen.push(cx.vars[vi])
+        }
+        vi = vi + 1
+    }
+    seen.push(LwVar(name: "result".to_string(), ty: cx.ret_ty, parts: result_parts))
+    cx.vars = seen
+    let ens = lw_clauses(inout prog, inout cx, f.ens_start, f.ens_len)
+    if n_result == 0 {
+        let nothing: Vec<i64> = Vec.new()
+        lw_return(inout prog, inout cx, nothing, inout body)
+    }
+    let r = p_append_stmt_ids(inout prog, body)
+    let at = prog.params.len()
+    for p in params {
+        prog.params.push(p)
+    }
+    low.param_start = i64.from_usize(at)
+    low.param_len = i64.from_usize(params.len())
+    low.req_start = req.start
+    low.req_len = req.len
+    low.ens_start = ens.start
+    low.ens_len = ens.len
+    low.body_stmt_start = r.start
+    low.body_stmt_len = r.len
+    low.ret_ty = lw_ret_ty(inout prog, cx.ret_kinds)
+    return low
+}
+
+// What `str` needs, on scalars already. `__load8` is the backends' own.
+fn lw_helpers() -> str {
+    return "fn __str_same(a: u64, b: u64, n: usize) -> bool {\nlet mut i: u64 = 0\nwhile i < u64.from_usize(n) {\nif __load8(a + i) != __load8(b + i) { return false }\ni = i + 1\n}\nreturn true\n}\nfn __str_eq(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an == bn && __str_same(a, b, an)\n}\nfn __str_at(a: u64, n: usize, i: usize) -> u8 {\nassert(i < n)\nreturn __load8(a + u64.from_usize(i))\n}\nfn __str_starts_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a, b, bn)\n}\nfn __str_ends_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a + u64.from_usize(an - bn), b, bn)\n}\nfn __str_contains(a: u64, an: usize, b: u64, bn: usize) -> bool {\nif an < bn { return false }\nfor i in 0..=an - bn {\nif __str_same(a + u64.from_usize(i), b, bn) { return true }\n}\nreturn false\n}\nfn __str_whole(a: u64, n: usize, i: usize) -> bool {\nreturn i >= n || (__load8(a + u64.from_usize(i)) & 192) != 128\n}\nfn __str_cut(a: u64, n: usize, from: usize, to: usize) {\nassert(from <= to && to <= n && __str_whole(a, n, from) && __str_whole(a, n, to))\n}\nfn __str_space(b: u8) -> bool {\nreturn b == 32 || (b >= 9 && b <= 13)\n}\nfn __str_trim_start(a: u64, n: usize) -> usize {\nlet mut i: usize = 0\nwhile i < n && __str_space(__load8(a + u64.from_usize(i))) { i = i + 1 }\nreturn i\n}\nfn __str_trim_end(a: u64, n: usize) -> usize {\nlet from = __str_trim_start(a, n)\nlet mut i: usize = n\nwhile i > from && __str_space(__load8(a + u64.from_usize(i - 1))) { i = i - 1 }\nreturn i\n}\n"
+}
+
+fn lw_calls_in_expr(prog: Program, expr_id: i64, inout out: Vec<String>) uses [Alloc] {
+    if expr_id < 0 {
+        return
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprBlock {
+        lw_calls_in_stmts(prog, e.arg_start, e.arg_len, inout out)
+    } else if e.kind == ExprKind.ExprIf {
+        lw_calls_in_expr(prog, e.arg_start, inout out)
+    } else {
+        let mut i: i64 = 0
+        while i < e.arg_len {
+            lw_calls_in_expr(prog, prog.expr_ids[usize.from_i64(e.arg_start + i)], inout out)
+            i = i + 1
+        }
+    }
+    if e.kind == ExprKind.ExprCall {
+        out.push(e.name)
+        return
+    }
+    lw_calls_in_expr(prog, e.left, inout out)
+    lw_calls_in_expr(prog, e.right, inout out)
+}
+
+fn lw_calls_in_stmts(prog: Program, start: i64, len: i64, inout out: Vec<String>) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < len {
+        let s = prog.stmts[usize.from_i64(prog.stmt_ids[usize.from_i64(start + i)])]
+        i = i + 1
+        lw_calls_in_expr(prog, s.expr, inout out)
+        lw_calls_in_expr(prog, s.idx_expr, inout out)
+        lw_calls_in_stmts(prog, s.then_start, s.then_len, inout out)
+        lw_calls_in_stmts(prog, s.else_start, s.else_len, inout out)
+        let mut a: i64 = 0
+        while a < s.arm_len {
+            if s.kind == StmtKind.StmtMatch {
+                let arm = prog.match_arms[usize.from_i64(s.arm_start + a)]
+                lw_calls_in_stmts(prog, arm.body_start, arm.body_len, inout out)
+            } else {
+                lw_calls_in_expr(prog, prog.expr_ids[usize.from_i64(s.arm_start + a)], inout out)
+            }
+            a = a + 1
+        }
+    }
+}
+
+// The names of all functions that function `at` calls, contracts included.
+fn lw_callees(prog: Program, at: usize) -> Vec<String> uses [Alloc] {
+    let f = prog.fns[at]
+    let mut out: Vec<String> = Vec.new()
+    let mut i: i64 = 0
+    while i < f.req_len {
+        lw_calls_in_expr(prog, prog.expr_ids[usize.from_i64(f.req_start + i)], inout out)
+        i = i + 1
+    }
+    i = 0
+    while i < f.ens_len {
+        lw_calls_in_expr(prog, prog.expr_ids[usize.from_i64(f.ens_start + i)], inout out)
+        i = i + 1
+    }
+    lw_calls_in_stmts(prog, f.body_stmt_start, f.body_stmt_len, inout out)
+    return out
+}
+
+fn low_program(checked: Program, inout skipped: Vec<String>) -> Program uses [Alloc] {
+    let mut prog = checked
+    let none: Vec<String> = Vec.new()
+    let mut cx = LwCx(
+        vars: Vec.new(),
+        next_id: 0,
+        why: "".to_string(),
+        line: 0,
+        names: none,
+        tys: none,
+        ret_ty: "()".to_string(),
+        ret_kinds: Vec.new(),
+        inout_parts: none,
+        jobs: Vec.new(),
+    )
+    let mut fns: Vec<FnDef> = Vec.new()
+    let mut fi: usize = 0
+    while fi < prog.fns.len() {
+        let f = prog.fns[fi]
+        if !f.is_test && !f.is_bench && !f.is_closure && f.tp_len == 0 {
+            cx.jobs.push(LwJob(fn_idx: fi, names: none, tys: none, key: f.name))
+        } else if f.tp_len > 0 {
+            backend_note_skipped(f, "is generic; only its uses are compiled", inout skipped)
+        }
+        fi = fi + 1
+    }
+    let mut ji: usize = 0
+    while ji < cx.jobs.len() && ji < 4096 {
+        let job = cx.jobs[ji]
+        let low = lw_fn(inout prog, inout cx, job)
+        if cx.why.len() == 0 {
+            fns.push(low)
+        } else if job.tys.len() == 0 {
+            backend_note_skipped(prog.fns[job.fn_idx], cx.why.as_str(), inout skipped)
+        }
+        ji = ji + 1
+    }
+    let first = prog.fns.len()
+    parse_into_program(lw_helpers(), inout prog)
+    let mut hi = first
+    while hi < prog.fns.len() {
+        fns.push(prog.fns[hi])
+        hi = hi + 1
+    }
+    // Only what a public function reaches is worth compiling.
+    let mut by_name: Map<String, i64> = Map.new()
+    let mut wanted: Vec<bool> = Vec.new()
+    let mut work: Vec<usize> = Vec.new()
+    let mut i: usize = 0
+    while i < fns.len() {
+        let _ = by_name.insert(fns[i].name.as_str(), i64.from_usize(i))
+        wanted.push(backend_is_public(fns[i]))
+        if wanted[i] {
+            work.push(i)
+        }
+        i = i + 1
+    }
+    prog.fns = fns
+    while work.len() > 0 {
+        let at = work[work.len() - 1]
+        let _ = work.pop()
+        for name in lw_callees(prog, at) {
+            let to = tc_lookup(by_name, name.as_str())
+            if to >= 0 && !wanted[usize.from_i64(to)] {
+                wanted[usize.from_i64(to)] = true
+                work.push(usize.from_i64(to))
+            }
+        }
+    }
+    let mut kept: Vec<FnDef> = Vec.new()
+    i = 0
+    while i < fns.len() {
+        if wanted[i] {
+            kept.push(fns[i])
+        }
+        i = i + 1
+    }
+    prog.fns = kept
+    return prog
+}

@@ -18,10 +18,19 @@ struct Arm64Ctx {
     ret_patch_words: Vec<usize>,
     call_sites: Vec<usize>,
     call_targets: Vec<usize>,
-    ret_kind: TypeKind,
+    // Words that load the address of a literal, and where in `data` it lies.
+    text_sites: Vec<usize>,
+    text_offsets: Vec<i64>,
+    data: BackendData,
+    // Values pushed on the stack around the code at hand, and how many of them at each open loop.
+    pushed: i64,
+    loop_pushed: Vec<i64>,
+    ret_kinds: Vec<TypeKind>,
+    ret_seats: Arm64Seats,
+    // The local that keeps the stack pointer of the caller, or -1.
+    caller_slot: i64,
     ens_start: i64,
     ens_len: i64,
-    param_len: i64,
     unsupported: String,
 }
 
@@ -56,54 +65,110 @@ fn arm64_push_fixed_str(inout sb: StringBuilder, s: str, width: usize) {
     }
 }
 
-fn arm64_is_val_type(k: TypeKind) -> bool {
-    match k {
-        TypeKind.TyI64 => return true,
-        TypeKind.TyI32 => return true,
-        TypeKind.TyU64 => return true,
-        TypeKind.TyU32 => return true,
-        TypeKind.TyU8 => return true,
-        TypeKind.TyUsize => return true,
-        TypeKind.TyBool => return true,
-        _ => return false,
-    }
-}
-
-fn arm64_is_ret_type(k: TypeKind) -> bool {
-    return k == TypeKind.TyUnit || arm64_is_val_type(k)
-}
-
 fn arm64_is_i64_family(k: TypeKind) -> bool {
-    return k == TypeKind.TyI64 || k == TypeKind.TyU64 || k == TypeKind.TyUsize
+    return wasm_is_i64_family(k)
 }
 
 fn arm64_is_i32_family(k: TypeKind) -> bool {
-    return k == TypeKind.TyI32 || k == TypeKind.TyU32 || k == TypeKind.TyU8 || k == TypeKind.TyBool
+    return wasm_is_i32_family(k)
 }
 
 fn arm64_is_unsigned(k: TypeKind) -> bool {
-    return k == TypeKind.TyU64 || k == TypeKind.TyU32 || k == TypeKind.TyU8 || k == TypeKind.TyUsize || k == TypeKind.TyBool
+    return wasm_is_unsigned(k) || k == TypeKind.TyBool
+}
+
+fn arm64_all_scalars(kinds: Vec<TypeKind>) -> bool {
+    for k in kinds {
+        if !wasm_is_val_type(k) {
+            return false
+        }
+    }
+    return true
+}
+
+fn arm64_param_kinds(prog: Program, fdef: FnDef) -> Vec<TypeKind> uses [Alloc] {
+    let mut out: Vec<TypeKind> = Vec.new()
+    let mut pi: i64 = 0
+    while pi < fdef.param_len {
+        out.push(prog.params[usize.from_i64(fdef.param_start + pi)].ty.kind)
+        pi = pi + 1
+    }
+    return out
+}
+
+// Where values travel: eight integer and eight float registers, numbered per class, then the stack.
+struct Arm64Seats {
+    // The register, or 32 and up for a place on the stack.
+    regs: Vec<u32>,
+    // For those on the stack, the distance from the stack pointer at the call.
+    offsets: Vec<i64>,
+    size: i64,
+}
+
+// Arguments on the stack lie next to each other, each aligned to its own size, as Apple's ABI has
+// it. Results are ours alone and take 8 bytes each.
+fn arm64_seats(kinds: Vec<TypeKind>, from: i64, is_result: bool) -> Arm64Seats uses [Alloc] {
+    let mut out = Arm64Seats(regs: Vec.new(), offsets: Vec.new(), size: from)
+    let mut ints: u32 = 0
+    let mut floats: u32 = 0
+    for k in kinds {
+        let is_float = wasm_is_float(k)
+        let n = if is_float { floats } else { ints }
+        if n < 8 {
+            out.regs.push(n)
+            out.offsets.push(0)
+        } else {
+            let size = if is_result { 8 } else { arm64_size(k) }
+            out.size = (out.size + size - 1) / size * size
+            out.regs.push(32)
+            out.offsets.push(out.size)
+            out.size = out.size + size
+        }
+        if is_float {
+            floats = floats + 1
+        } else {
+            ints = ints + 1
+        }
+    }
+    return out
+}
+
+// The seats of the results of a function, behind those of its arguments.
+fn arm64_result_seats(params: Vec<TypeKind>, results: Vec<TypeKind>) -> Arm64Seats uses [Alloc] {
+    return arm64_seats(results, (arm64_seats(params, 0, false).size + 7) / 8 * 8, true)
+}
+
+fn arm64_size(k: TypeKind) -> i64 {
+    match k {
+        TypeKind.TyF64 => return 8,
+        TypeKind.TyF32 => return 4,
+        TypeKind.TyChar => return 4,
+        TypeKind.TyBool => return 1,
+        _ => return cg_int_bits(k) / 8,
+    }
+}
+
+// LDR or STR of `size` bytes at [xN + offset].
+fn arm64_mem(is_load: bool, size: i64, reg: u32, base: u32, offset: i64) -> u32 {
+    let mut w: u32 = 0x39000000
+    if size == 2 {
+        w = 0x79000000
+    } else if size == 4 {
+        w = 0xB9000000
+    } else if size == 8 {
+        w = 0xF9000000
+    }
+    if is_load {
+        w = w | 0x400000
+    }
+    return w | (u32.from_i64(offset / size) << 10) | (base << 5) | reg
 }
 
 fn arm64_fn_compatible(prog: Program, fdef: FnDef) -> bool {
     if fdef.is_test || fdef.is_bench || fdef.is_closure || fdef.tp_len > 0 {
         return false
     }
-    if fdef.param_len > 8 {
-        return false
-    }
-    if !arm64_is_ret_type(fdef.ret_ty.kind) {
-        return false
-    }
-    let mut pi: i64 = 0
-    while pi < fdef.param_len {
-        let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-        if p.is_inout || !arm64_is_val_type(p.ty.kind) {
-            return false
-        }
-        pi = pi + 1
-    }
-    return true
+    return arm64_all_scalars(arm64_param_kinds(prog, fdef)) && arm64_all_scalars(backend_ret_kinds(prog, fdef.ret_ty))
 }
 
 fn arm64_find_fn_idx(prog: Program, ctx: Arm64Ctx, name: str) -> i64 {
@@ -161,6 +226,9 @@ fn arm64_infer_expr_kind(prog: Program, ctx: Arm64Ctx, expr_id: i64, expected_ki
     if e.kind == ExprKind.ExprUnit {
         return TypeKind.TyUnit
     }
+    if e.cast_ty.kind != TypeKind.TyUnit {
+        return e.cast_ty.kind
+    }
     if e.kind == ExprKind.ExprInt {
         if arm64_is_i32_family(expected_kind) || arm64_is_i64_family(expected_kind) {
             return expected_kind
@@ -202,7 +270,7 @@ fn arm64_infer_expr_kind(prog: Program, ctx: Arm64Ctx, expr_id: i64, expected_ki
         if wi >= 0 {
             return prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]].ret_ty.kind
         }
-        return expected_kind
+        return if ast_str_eq(e.name.as_str(), "__load8") { TypeKind.TyU8 } else { expected_kind }
     }
     if e.kind == ExprKind.ExprIf {
         return arm64_infer_expr_kind(prog, ctx, e.right, expected_kind)
@@ -322,7 +390,13 @@ fn arm64_emit_mov_u64(inout code: Vec<u32>, reg: u32, val: u64) uses [Alloc] {
 fn arm64_emit_norm(k: TypeKind, rd: u32, rn: u32, inout code: Vec<u32>) uses [Alloc] {
     if k == TypeKind.TyI32 {
         code.push(0x93407C00 | (rn << 5) | rd) // SXTW
-    } else if k == TypeKind.TyU32 {
+    } else if k == TypeKind.TyI16 {
+        code.push(0x93403C00 | (rn << 5) | rd) // SXTH
+    } else if k == TypeKind.TyI8 {
+        code.push(0x93401C00 | (rn << 5) | rd) // SXTB
+    } else if k == TypeKind.TyU16 {
+        code.push(0x53003C00 | (rn << 5) | rd) // UXTH
+    } else if k == TypeKind.TyU32 || k == TypeKind.TyChar || k == TypeKind.TyF32 {
         code.push(0x2A0003E0 | (rn << 16) | rd) // MOV Wd, Wn
     } else if k == TypeKind.TyU8 || k == TypeKind.TyBool {
         code.push(0x53001C00 | (rn << 5) | rd) // UXTB
@@ -331,8 +405,70 @@ fn arm64_emit_norm(k: TypeKind, rd: u32, rn: u32, inout code: Vec<u32>) uses [Al
     }
 }
 
+// Traps unless xN holds a value of the narrower type `k`.
+fn arm64_check_fits(k: TypeKind, reg: u32, inout code: Vec<u32>) uses [Alloc] {
+    let mut option: u32 = 0
+    match k {
+        TypeKind.TyU8 => option = 0,
+        TypeKind.TyU16 => option = 1,
+        TypeKind.TyU32 => option = 2,
+        TypeKind.TyI8 => option = 4,
+        TypeKind.TyI16 => option = 5,
+        TypeKind.TyI32 => option = 6,
+        _ => return,
+    }
+    code.push(0xEB20001F | (reg << 16) | (option << 13) | (reg << 5)) // CMP xN, wN, extended
+    arm64_trap_unless(0, inout code)
+}
+
+// Values of any type wait in general registers; floats move to d0 and d1 only to be computed with.
+fn arm64_to_float(k: TypeKind, fd: u32, rn: u32, inout code: Vec<u32>) uses [Alloc] {
+    code.push((if k == TypeKind.TyF64 { 0x9E670000 } else { 0x1E270000 }) | (rn << 5) | fd) // FMOV
+}
+
+fn arm64_from_float(k: TypeKind, rd: u32, fnum: u32, inout code: Vec<u32>) uses [Alloc] {
+    code.push((if k == TypeKind.TyF64 { 0x9E660000 } else { 0x1E260000 }) | (fnum << 5) | rd) // FMOV
+}
+
 fn arm64_emit_conv(from_k: TypeKind, to_k: TypeKind, inout code: Vec<u32>) uses [Alloc] {
-    if from_k == to_k || arm64_is_i64_family(to_k) {
+    if from_k == to_k || from_k == TypeKind.TyUnit || to_k == TypeKind.TyUnit {
+        return
+    }
+    if wasm_is_float(from_k) {
+        arm64_to_float(from_k, 0, 0, inout code)
+        if to_k == TypeKind.TyF32 {
+            code.push(0x1E624000) // FCVT s0, d0
+            arm64_from_float(to_k, 0, 0, inout code)
+            return
+        }
+        if from_k == TypeKind.TyF32 {
+            code.push(0x1E22C000) // FCVT d0, s0
+        }
+        if to_k == TypeKind.TyF64 {
+            arm64_from_float(to_k, 0, 0, inout code)
+            return
+        }
+        arm64_emit_mov_u64(inout code, 16, backend_f64_bits(backend_int_below(to_k)))
+        arm64_to_float(TypeKind.TyF64, 1, 16, inout code)
+        code.push(0x1E612000) // FCMP d0, d1
+        arm64_trap_unless(12, inout code)
+        arm64_emit_mov_u64(inout code, 16, backend_f64_bits(backend_int_above(to_k)))
+        arm64_to_float(TypeKind.TyF64, 1, 16, inout code)
+        code.push(0x1E612000)
+        arm64_trap_unless(4, inout code)
+        code.push(if arm64_is_unsigned(to_k) { 0x9E790000 } else { 0x9E780000 }) // FCVTZU, FCVTZS x0, d0
+        return
+    }
+    if wasm_is_float(to_k) {
+        let mut w: u32 = if to_k == TypeKind.TyF64 { 0x9E620000 } else { 0x9E220000 } // SCVTF
+        if arm64_is_unsigned(from_k) {
+            w = w | 0x10000 // UCVTF
+        }
+        code.push(w)
+        arm64_from_float(to_k, 0, 0, inout code)
+        return
+    }
+    if arm64_is_i64_family(to_k) {
         return
     }
     if to_k == TypeKind.TyBool {
@@ -354,14 +490,14 @@ fn arm64_lit_value(e: ExprNode, k: TypeKind) -> u64 {
     if u <= 9223372036854775807 {
         u = u64.from_i64(e.int_val)
     }
-    if k == TypeKind.TyU8 {
-        return u & 0xFF
+    if !arm64_is_i32_family(k) {
+        return u
     }
-    if arm64_is_i32_family(k) {
-        u = u & 0xFFFFFFFF
-        if k == TypeKind.TyI32 && u >= 0x80000000 {
-            u = u | 0xFFFFFFFF00000000
-        }
+    let bits = arm64_size(k) * 8
+    let mask = (1 << u64.from_i64(bits)) - 1
+    u = u & mask
+    if cg_is_signed_kind(k) && (u >> u64.from_i64(bits - 1)) == 1 {
+        u = u | (mask ^ 0xFFFFFFFFFFFFFFFF)
     }
     return u
 }
@@ -395,6 +531,9 @@ fn arm64_has_call(prog: Program, expr_id: i64) -> bool {
     if e.kind == ExprKind.ExprBinary {
         return arm64_has_call(prog, e.left) || arm64_has_call(prog, e.right)
     }
+    if e.kind == ExprKind.ExprBlock && e.arg_len > 0 {
+        return true
+    }
     if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprCast || e.kind == ExprKind.ExprBlock {
         return arm64_has_call(prog, e.left)
     }
@@ -407,6 +546,16 @@ fn arm64_has_call(prog: Program, expr_id: i64) -> bool {
     return e.kind == ExprKind.ExprCall
 }
 
+fn arm64_push(inout ctx: Arm64Ctx, inout code: Vec<u32>) uses [Alloc] {
+    code.push(0xF81F0FE0) // STR x0, [sp, #-16]!
+    ctx.pushed = ctx.pushed + 1
+}
+
+fn arm64_pop(inout ctx: Arm64Ctx, reg: u32, inout code: Vec<u32>) uses [Alloc] {
+    code.push(0xF84107E0 | reg) // LDR xN, [sp], #16
+    ctx.pushed = ctx.pushed - 1
+}
+
 struct Arm64Operands {
     rn: u32,
     rm: u32,
@@ -416,8 +565,9 @@ struct Arm64Operands {
 
 // Evaluates both operands left to right. `imm` >= 0 replaces `rm` when the right side fits an immediate.
 fn arm64_emit_operands(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_kind: TypeKind, allow_imm: bool, inout code: Vec<u32>) -> Arm64Operands uses [Alloc] {
+    let is_shift = ast_str_eq(e.op.as_str(), "<<") || ast_str_eq(e.op.as_str(), ">>")
     let mut left_exp = expected_kind
-    if prog.exprs[usize.from_i64(e.left)].kind == ExprKind.ExprInt && expected_kind == TypeKind.TyUnit {
+    if !is_shift && prog.exprs[usize.from_i64(e.left)].kind == ExprKind.ExprInt && expected_kind == TypeKind.TyUnit {
         left_exp = arm64_infer_expr_kind(prog, ctx, e.right, TypeKind.TyUnit)
     }
     let mut kind = arm64_infer_expr_kind(prog, ctx, e.left, left_exp)
@@ -456,9 +606,9 @@ fn arm64_emit_operands(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected
         ctx.tmp_depth = ctx.tmp_depth - 1
     } else {
         rn = 1
-        code.push(0xF81F0FE0) // STR x0, [sp, #-16]!
+        arm64_push(inout ctx, inout code)
         let _ = arm64_emit_expr(prog, inout ctx, e.right, kind, inout code)
-        code.push(0xF84107E1) // LDR x1, [sp], #16
+        arm64_pop(inout ctx, 1, inout code)
     }
     return Arm64Operands(rn: rn, rm: 0, imm: -1, kind: kind)
 }
@@ -470,6 +620,20 @@ fn arm64_is_cmp_op(op: str) -> bool {
 // Emits the comparison and returns the condition code that means "true".
 fn arm64_emit_cmp(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, inout code: Vec<u32>) -> u32 uses [Alloc] {
     let ops = arm64_emit_operands(prog, inout ctx, e, TypeKind.TyUnit, true, inout code)
+    if wasm_is_float(ops.kind) {
+        arm64_to_float(ops.kind, 0, ops.rn, inout code)
+        arm64_to_float(ops.kind, 1, ops.rm, inout code)
+        code.push(if ops.kind == TypeKind.TyF64 { 0x1E612000 } else { 0x1E212000 }) // FCMP d0, d1
+        // MI, LS, GT and GE are false when either side is NaN, and their opposites are true.
+        match wasm_cmp_offset(e.op.as_str()) {
+            0 => return 0,
+            1 => return 1,
+            2 => return 4,
+            3 => return 12,
+            4 => return 9,
+            _ => return 10,
+        }
+    }
     if ops.imm >= 0 {
         code.push(0xF100001F | (u32.from_i64(ops.imm) << 10) | (ops.rn << 5))
     } else {
@@ -541,7 +705,23 @@ fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_ki
     let k = ops.kind
     let rn = ops.rn
     let rm = ops.rm
-    let u64_checked = checked && (k == TypeKind.TyU64 || k == TypeKind.TyUsize)
+    if wasm_is_float(k) {
+        let mut w: u32 = 0
+        match wasm_arith_offset(op, false) {
+            0 => w = 0x1E612800, // FADD d0, d0, d1
+            1 => w = 0x1E613800,
+            2 => w = 0x1E610800,
+            3 => w = 0x1E611800,
+            _ => arm64_fail(inout ctx, "uses an unsupported float operator"),
+        }
+        arm64_to_float(k, 0, rn, inout code)
+        arm64_to_float(k, 1, rm, inout code)
+        code.push(if k == TypeKind.TyF64 { w } else { w ^ 0x400000 })
+        arm64_from_float(k, 0, 0, inout code)
+        return k
+    }
+    let u64_checked = checked && arm64_is_i64_family(k) && arm64_is_unsigned(k)
+    let i64_checked = checked && arm64_is_i64_family(k) && !arm64_is_unsigned(k)
     let rc = cg_const_int_as(prog, e.right, k)
 
     if is_add || is_sub {
@@ -554,7 +734,7 @@ fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_ki
         } else {
             code.push(arm64_rrr(w, 0, rn, rm))
         }
-        if checked && k == TypeKind.TyI64 {
+        if i64_checked {
             arm64_trap_unless(7, inout code)
         } else if u64_checked && is_add {
             arm64_trap_unless(3, inout code)
@@ -562,13 +742,13 @@ fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_ki
             arm64_trap_unless(2, inout code)
         }
     } else if is_mul {
-        if checked && k == TypeKind.TyI64 {
+        if i64_checked {
             code.push(arm64_rrr(0x9B407C00, 2, rn, rm)) // SMULH x2
         } else if u64_checked {
             code.push(arm64_rrr(0x9BC07C00, 2, rn, rm)) // UMULH x2
         }
         code.push(arm64_rrr(0x9B007C00, 0, rn, rm)) // MUL
-        if checked && k == TypeKind.TyI64 {
+        if i64_checked {
             code.push(0xEB80FC5F) // CMP x2, x0, ASR #63
             arm64_trap_unless(0, inout code)
         } else if u64_checked {
@@ -580,7 +760,7 @@ fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_ki
             code.push(0xB5000040 | rm) // CBNZ rm, +2
             code.push(0xD4200020)
         }
-        if k == TypeKind.TyI64 && !(rc.ok && rc.val != -1) {
+        if arm64_is_i64_family(k) && !arm64_is_unsigned(k) && !(rc.ok && rc.val != -1) {
             code.push(0xB100041F | (rm << 5)) // CMN rm, #1
             code.push(0xFA410800 | (rn << 5)) // CCMP rn, #1, #0, EQ: V only for MIN / -1
             arm64_trap_unless(7, inout code)
@@ -590,9 +770,8 @@ fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_ki
             div_op = 0x9AC00800 // UDIV
         }
         code.push(arm64_rrr(div_op, 2, rn, rm))
-        if k == TypeKind.TyI32 {
-            code.push(0xEB22C05F) // CMP x2, w2, SXTW
-            arm64_trap_unless(0, inout code)
+        if arm64_is_i32_family(k) && !arm64_is_unsigned(k) {
+            arm64_check_fits(k, 2, inout code)
         }
         if ast_str_eq(op, "/") {
             code.push(0xAA0203E0) // MOV x0, x2
@@ -619,26 +798,51 @@ fn arm64_emit_arith(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, expected_ki
             }
         }
         code.push(arm64_rrr(sh, 0, rn, rm))
-        if ast_str_eq(op, "<<") && k == TypeKind.TyI32 {
-            arm64_emit_norm(k, 0, 0, inout code)
-        }
     } else {
         arm64_fail(inout ctx, "uses an unsupported operator")
     }
 
-    if checked && k == TypeKind.TyI32 {
-        code.push(0xEB20C01F) // CMP x0, w0, SXTW
-        arm64_trap_unless(0, inout code)
-    } else if checked && k == TypeKind.TyU32 {
-        code.push(0xEB20401F) // CMP x0, w0, UXTW
-        arm64_trap_unless(0, inout code)
-    } else if checked && k == TypeKind.TyU8 {
-        code.push(0xEB20001F) // CMP x0, w0, UXTB
-        arm64_trap_unless(0, inout code)
-    } else if k == TypeKind.TyU32 || k == TypeKind.TyU8 || (k == TypeKind.TyI32 && ast_op_wraps(op)) {
+    if checked {
+        arm64_check_fits(k, 0, inout code)
+    } else if arm64_is_i32_family(k) {
         arm64_emit_norm(k, 0, 0, inout code)
     }
     return k
+}
+
+// Puts the values of a `return` where the caller looks for them.
+fn arm64_load_results(ctx: Arm64Ctx, slots: Vec<i64>, inout code: Vec<u32>) uses [Alloc] {
+    let regs = ctx.ret_seats.regs
+    let mut i: usize = 0
+    while i < slots.len() {
+        if regs[i] == 32 {
+            let base = arm64_read_slot(ctx.caller_slot, 17, inout code)
+            let r = arm64_read_slot(slots[i], 16, inout code)
+            code.push(arm64_mem(false, 8, r, base, ctx.ret_seats.offsets[i]))
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < slots.len() {
+        if regs[i] == 32 {
+            i = i + 1
+            continue
+        }
+        if wasm_is_float(ctx.ret_kinds[i]) {
+            arm64_to_float(ctx.ret_kinds[i], regs[i], arm64_read_slot(slots[i], 16, inout code), inout code)
+        } else {
+            let r = arm64_read_slot(slots[i], regs[i], inout code)
+            if r != regs[i] {
+                code.push(arm64_rrr(0xAA0003E0, regs[i], 0, r))
+            }
+        }
+        i = i + 1
+    }
+}
+
+// The stack that a call needs for arguments and results without a register, in units of 16 bytes.
+fn arm64_call_units(prog: Program, fdef: FnDef) -> i64 uses [Alloc] {
+    return (arm64_result_seats(arm64_param_kinds(prog, fdef), backend_ret_kinds(prog, fdef.ret_ty)).size + 15) / 16
 }
 
 fn arm64_emit_call(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, inout code: Vec<u32>) -> TypeKind uses [Alloc] {
@@ -646,6 +850,11 @@ fn arm64_emit_call(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, inout code: 
     if ast_str_eq(name, "assert") && e.arg_len == 1 {
         arm64_emit_trap_if_false(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start)], inout code)
         return TypeKind.TyUnit
+    }
+    if ast_str_eq(name, "__load8") {
+        let _ = arm64_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start)], TypeKind.TyU64, inout code)
+        code.push(0x39400000) // LDRB w0, [x0]
+        return TypeKind.TyU8
     }
     let wi = arm64_find_fn_idx(prog, ctx, name)
     if wi < 0 {
@@ -658,39 +867,63 @@ fn arm64_emit_call(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, inout code: 
     }
     let fdef = prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]]
 
-    // Computed arguments first, in order; locals and constants load straight into place after.
-    let mut pending: Vec<i64> = Vec.new()
-    let mut ai: i64 = 0
-    while ai < e.arg_len {
-        let aid = prog.expr_ids[usize.from_i64(e.arg_start + ai)]
-        if !arm64_is_leaf(prog, aid) {
+    // Arguments for the stack go there first. Then come the computed ones, in order; locals and
+    // constants load straight into place after.
+    let kinds = arm64_param_kinds(prog, fdef)
+    let seats = arm64_seats(kinds, 0, false)
+    let regs = seats.regs
+    let units = arm64_call_units(prog, fdef)
+    if units > 0 {
+        arm64_emit_sp_adjust(false, units * 16, inout code)
+        ctx.pushed = ctx.pushed + units
+    }
+    let mut pending: Vec<usize> = Vec.new()
+    let mut ai: usize = 0
+    while ai < kinds.len() {
+        if regs[ai] == 32 {
+            let _ = arm64_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start) + ai], kinds[ai], inout code)
+            code.push(arm64_mem(false, arm64_size(kinds[ai]), 0, 31, seats.offsets[ai]))
+        }
+        ai = ai + 1
+    }
+    ai = 0
+    while ai < kinds.len() {
+        let aid = prog.expr_ids[usize.from_i64(e.arg_start) + ai]
+        if regs[ai] != 32 && !arm64_is_leaf(prog, aid) {
             if pending.len() > 0 {
-                code.push(0xF81F0FE0) // STR x0, [sp, #-16]!
+                arm64_push(inout ctx, inout code)
             }
-            let _ = arm64_emit_expr(prog, inout ctx, aid, prog.params[usize.from_i64(fdef.param_start + ai)].ty.kind, inout code)
+            let _ = arm64_emit_expr(prog, inout ctx, aid, kinds[ai], inout code)
             pending.push(ai)
         }
         ai = ai + 1
     }
-    let mut pi = i64.from_usize(pending.len()) - 1
-    if pi >= 0 {
-        let last = u32.from_i64(pending[usize.from_i64(pi)])
-        if last != 0 {
-            code.push(arm64_rrr(0xAA0003E0, last, 0, 0))
+    let mut left = pending.len()
+    while left > 0 {
+        left = left - 1
+        let at = pending[left]
+        let is_last = left + 1 == pending.len()
+        if wasm_is_float(kinds[at]) {
+            if !is_last {
+                arm64_pop(inout ctx, 16, inout code)
+            }
+            arm64_to_float(kinds[at], regs[at], if is_last { 0 } else { 16 }, inout code)
+        } else if !is_last {
+            arm64_pop(inout ctx, regs[at], inout code)
+        } else if regs[at] != 0 {
+            code.push(arm64_rrr(0xAA0003E0, regs[at], 0, 0))
         }
-        pi = pi - 1
-    }
-    while pi >= 0 {
-        code.push(0xF84107E0 | u32.from_i64(pending[usize.from_i64(pi)])) // LDR xN, [sp], #16
-        pi = pi - 1
     }
     ai = 0
-    while ai < e.arg_len {
-        let aid = prog.expr_ids[usize.from_i64(e.arg_start + ai)]
-        if arm64_is_leaf(prog, aid) {
-            let dst = u32.from_i64(ai)
-            let r = arm64_emit_leaf(prog, inout ctx, aid, prog.params[usize.from_i64(fdef.param_start + ai)].ty.kind, dst, inout code)
-            if r != dst {
+    while ai < kinds.len() {
+        let aid = prog.expr_ids[usize.from_i64(e.arg_start) + ai]
+        if regs[ai] != 32 && arm64_is_leaf(prog, aid) {
+            let is_float = wasm_is_float(kinds[ai])
+            let dst = if is_float { 16 } else { regs[ai] }
+            let r = arm64_emit_leaf(prog, inout ctx, aid, kinds[ai], dst, inout code)
+            if is_float {
+                arm64_to_float(kinds[ai], regs[ai], r, inout code)
+            } else if r != dst {
                 code.push(arm64_rrr(0xAA0003E0, dst, 0, r))
             }
         }
@@ -699,6 +932,17 @@ fn arm64_emit_call(prog: Program, inout ctx: Arm64Ctx, e: ExprNode, inout code: 
     ctx.call_sites.push(code.len())
     ctx.call_targets.push(usize.from_i64(wi))
     code.push(0x94000000) // BL
+    if fdef.ret_ty.sig_len > 0 {
+        // The `let` of the results reads them and then gives the stack back.
+        return TypeKind.TyUnit
+    }
+    if units > 0 {
+        arm64_emit_sp_adjust(true, units * 16, inout code)
+        ctx.pushed = ctx.pushed - units
+    }
+    if wasm_is_float(fdef.ret_ty.kind) {
+        arm64_from_float(fdef.ret_ty.kind, 0, 0, inout code)
+    }
     return fdef.ret_ty.kind
 }
 
@@ -720,6 +964,26 @@ fn arm64_emit_expr(prog: Program, inout ctx: Arm64Ctx, expr_id: i64, expected_ki
         return arm64_infer_expr_kind(prog, ctx, expr_id, expected_kind)
     }
 
+    if e.kind == ExprKind.ExprFloat {
+        arm64_emit_mov_u64(inout code, 0, backend_float_literal(e.str_val.as_str()))
+        if arm64_infer_expr_kind(prog, ctx, expr_id, expected_kind) == TypeKind.TyF32 {
+            arm64_emit_conv(TypeKind.TyF64, TypeKind.TyF32, inout code)
+            return TypeKind.TyF32
+        }
+        return TypeKind.TyF64
+    }
+
+    if e.kind == ExprKind.ExprStr {
+        // The literals lie behind the code: x0 = here + distance, which is known at the end.
+        ctx.text_sites.push(code.len())
+        ctx.text_offsets.push(backend_add_text(inout ctx.data, e.str_val.as_str()))
+        code.push(0x10000000) // ADR x0, .
+        code.push(0xD2800010) // MOVZ x16, #low
+        code.push(0xF2A00010) // MOVK x16, #high, LSL #16
+        code.push(0x8B100000) // ADD x0, x0, x16
+        return TypeKind.TyU64
+    }
+
     if (e.kind == ExprKind.ExprBinary || e.kind == ExprKind.ExprUnary) && arm64_infer_expr_kind(prog, ctx, expr_id, expected_kind) == TypeKind.TyI64 {
         let folded = cg_try_eval_const_int(prog, expr_id)
         if folded.ok {
@@ -735,12 +999,15 @@ fn arm64_emit_expr(prog: Program, inout ctx: Arm64Ctx, expr_id: i64, expected_ki
             return TypeKind.TyBool
         }
         let lk = arm64_emit_expr(prog, inout ctx, e.left, expected_kind, inout code)
+        if wasm_is_float(lk) {
+            code.push(if lk == TypeKind.TyF64 { 0xD2410000 } else { 0x52010000 }) // EOR x0, x0, #sign
+            return lk
+        }
         code.push(0xEB0003E0) // NEGS x0, x0
-        if lk == TypeKind.TyI64 {
+        if arm64_is_i64_family(lk) && !arm64_is_unsigned(lk) {
             arm64_trap_unless(7, inout code)
-        } else if lk == TypeKind.TyI32 {
-            code.push(0xEB20C01F) // CMP x0, w0, SXTW
-            arm64_trap_unless(0, inout code)
+        } else if !arm64_is_unsigned(lk) {
+            arm64_check_fits(lk, 0, inout code)
         } else {
             arm64_trap_unless(0, inout code) // Only 0 has an unsigned negation.
         }
@@ -748,10 +1015,14 @@ fn arm64_emit_expr(prog: Program, inout ctx: Arm64Ctx, expr_id: i64, expected_ki
     }
 
     if e.kind == ExprKind.ExprCast {
-        if !arm64_is_val_type(e.cast_ty.kind) {
+        if !wasm_is_val_type(e.cast_ty.kind) {
             arm64_fail(inout ctx, "casts to an unsupported type")
         }
         let lk = arm64_emit_expr(prog, inout ctx, e.left, e.cast_ty.kind, inout code)
+        if e.bool_val && e.cast_ty.kind == TypeKind.TyUsize && lk == TypeKind.TyI64 {
+            code.push(0xF100001F) // CMP x0, #0
+            arm64_trap_unless(10, inout code)
+        }
         arm64_emit_conv(lk, e.cast_ty.kind, inout code)
         return e.cast_ty.kind
     }
@@ -784,7 +1055,7 @@ fn arm64_emit_expr(prog: Program, inout ctx: Arm64Ctx, expr_id: i64, expected_ki
 
     if e.kind == ExprKind.ExprMethod {
         let to_k = backend_conv_target(prog, e)
-        if arm64_is_val_type(to_k) {
+        if wasm_is_val_type(to_k) {
             let ak = arm64_emit_expr(prog, inout ctx, prog.expr_ids[usize.from_i64(e.arg_start)], TypeKind.TyUnit, inout code)
             if to_k == TypeKind.TyUsize && ak == TypeKind.TyI64 {
                 code.push(0xF100001F) // CMP x0, #0
@@ -795,8 +1066,13 @@ fn arm64_emit_expr(prog: Program, inout ctx: Arm64Ctx, expr_id: i64, expected_ki
         }
     }
 
-    if e.kind == ExprKind.ExprBlock && e.arg_len == 0 {
-        return arm64_emit_expr(prog, inout ctx, e.left, expected_kind, inout code)
+    if e.kind == ExprKind.ExprBlock {
+        let saved = ctx.local_names.len()
+        arm64_emit_stmt_range(prog, inout ctx, e.arg_start, e.arg_len, inout code)
+        let want = if e.cast_ty.kind == TypeKind.TyUnit { expected_kind } else { e.cast_ty.kind }
+        let tk = arm64_emit_expr(prog, inout ctx, e.left, want, inout code)
+        arm64_pop_locals_to(inout ctx, saved)
+        return tk
     }
 
     if e.kind == ExprKind.ExprIf {
@@ -839,36 +1115,24 @@ fn arm64_patch_loop(inout ctx: Arm64Ctx, inout code: Vec<u32>, is_cont: bool, ta
     ctx.jumps = rest
 }
 
-fn arm64_emit_ensures(prog: Program, inout ctx: Arm64Ctx, inout code: Vec<u32>) uses [Alloc] {
-    if ctx.ens_len == 0 {
-        return
-    }
+// Checks what the function promises about the results in `slots`.
+fn arm64_emit_ensures(prog: Program, inout ctx: Arm64Ctx, slots: Vec<i64>, inout code: Vec<u32>) uses [Alloc] {
     let saved = ctx.local_names.len()
-    // A local that hides a parameter does not change what the contract means.
-    let saved_names = ctx.local_names
-    let mut hi = usize.from_i64(ctx.param_len)
-    while hi < saved {
-        ctx.local_names[hi] = "".to_string()
-        hi = hi + 1
-    }
-    let mut slot: i64 = -1
-    if ctx.ret_kind != TypeKind.TyUnit {
-        slot = arm64_alloc_local(inout ctx, "result", ctx.ret_kind)
-        arm64_store_slot(0, slot, inout code)
-    }
-    let mut i: i64 = 0
-    while i < ctx.ens_len {
-        arm64_emit_trap_if_false(prog, inout ctx, prog.expr_ids[usize.from_i64(ctx.ens_start + i)], inout code)
+    let next = ctx.next_slot
+    let mut i: usize = 0
+    while i < slots.len() {
+        ctx.local_names.push(backend_result_name(i))
+        ctx.local_slots.push(slots[i])
+        ctx.local_tys.push(ctx.ret_kinds[i])
         i = i + 1
     }
-    if slot >= 0 {
-        let r = arm64_read_slot(slot, 0, inout code)
-        if r != 0 {
-            code.push(arm64_rrr(0xAA0003E0, 0, 0, r))
-        }
+    let mut ei: i64 = 0
+    while ei < ctx.ens_len {
+        arm64_emit_trap_if_false(prog, inout ctx, prog.expr_ids[usize.from_i64(ctx.ens_start + ei)], inout code)
+        ei = ei + 1
     }
     arm64_pop_locals_to(inout ctx, saved)
-    ctx.local_names = saved_names
+    ctx.next_slot = next
 }
 
 fn arm64_emit_invariants(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout code: Vec<u32>) uses [Alloc] {
@@ -884,6 +1148,9 @@ fn arm64_emit_for_range(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout c
     let mut exp_k = TypeKind.TyUnit
     if prog.exprs[usize.from_i64(s.expr)].kind == ExprKind.ExprInt {
         exp_k = arm64_infer_expr_kind(prog, ctx, s.idx_expr, TypeKind.TyUnit)
+    }
+    if s.has_ty {
+        exp_k = s.ty.kind
     }
     let k = arm64_emit_expr(prog, inout ctx, s.expr, exp_k, inout code)
     let slot = arm64_alloc_local(inout ctx, "", k)
@@ -905,6 +1172,7 @@ fn arm64_emit_for_range(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout c
         }
     }
     ctx.loop_depth = ctx.loop_depth + 1
+    ctx.loop_pushed.push(ctx.pushed)
     let head = code.len()
     if !s.is_mut {
         arm64_emit_invariants(prog, inout ctx, s, inout code)
@@ -933,6 +1201,7 @@ fn arm64_emit_for_range(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout c
     arm64_patch_all(inout ctx, inout code, exits, code.len())
     arm64_patch_loop(inout ctx, inout code, false, code.len())
     ctx.loop_depth = ctx.loop_depth - 1
+    let _ = ctx.loop_pushed.pop()
     arm64_pop_locals_to(inout ctx, saved)
 }
 
@@ -971,6 +1240,51 @@ fn arm64_emit_match(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout code:
 fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code: Vec<u32>) uses [Alloc] {
     let s = prog.stmts[usize.from_i64(stmt_id)]
 
+    if s.kind == StmtKind.StmtLet && s.arm_len > 0 {
+        // Every result of a call at once.
+        let _ = arm64_emit_expr(prog, inout ctx, s.expr, TypeKind.TyUnit, inout code)
+        let mut kinds: Vec<TypeKind> = Vec.new()
+        let mut names: Vec<String> = Vec.new()
+        let mut i: i64 = 0
+        while i < s.arm_len {
+            let target = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(s.arm_start + i)])]
+            kinds.push(target.cast_ty.kind)
+            names.push(target.name)
+            i = i + 1
+        }
+        if kinds.len() == 1 {
+            let slot = arm64_alloc_local(inout ctx, names[0].as_str(), kinds[0])
+            arm64_store_slot(0, slot, inout code)
+            return
+        }
+        let wi = arm64_find_fn_idx(prog, ctx, prog.exprs[usize.from_i64(s.expr)].name.as_str())
+        if wi < 0 {
+            return
+        }
+        let callee = prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]]
+        let seats = arm64_result_seats(arm64_param_kinds(prog, callee), kinds)
+        let mut at: usize = 0
+        while at < kinds.len() {
+            let slot = arm64_alloc_local(inout ctx, names[at].as_str(), kinds[at])
+            let mut from = seats.regs[at]
+            if from == 32 {
+                from = 16
+                code.push(arm64_mem(true, 8, 16, 31, seats.offsets[at]))
+            } else if wasm_is_float(kinds[at]) {
+                from = 16
+                arm64_from_float(kinds[at], 16, seats.regs[at], inout code)
+            }
+            arm64_store_slot(from, slot, inout code)
+            at = at + 1
+        }
+        let units = arm64_call_units(prog, callee)
+        if units > 0 {
+            arm64_emit_sp_adjust(true, units * 16, inout code)
+            ctx.pushed = ctx.pushed - units
+        }
+        return
+    }
+
     if s.kind == StmtKind.StmtLet {
         let mut exp_k = TypeKind.TyUnit
         if s.has_ty {
@@ -982,7 +1296,7 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
             var_k = s.ty.kind
             arm64_emit_conv(vk, var_k, inout code)
         }
-        if arm64_is_val_type(var_k) {
+        if wasm_is_val_type(var_k) {
             let slot = arm64_alloc_local(inout ctx, s.name.as_str(), var_k)
             arm64_store_slot(0, slot, inout code)
         } else if var_k != TypeKind.TyUnit {
@@ -1005,13 +1319,31 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
     }
 
     if s.kind == StmtKind.StmtReturn {
-        if s.expr >= 0 {
-            let vk = arm64_emit_expr(prog, inout ctx, s.expr, ctx.ret_kind, inout code)
-            if ctx.ret_kind != TypeKind.TyUnit {
-                arm64_emit_conv(vk, ctx.ret_kind, inout code)
+        if ctx.ret_kinds.len() == 1 && ctx.ens_len == 0 {
+            let k = ctx.ret_kinds[0]
+            let vk = arm64_emit_expr(prog, inout ctx, s.expr, k, inout code)
+            arm64_emit_conv(vk, k, inout code)
+            if wasm_is_float(k) {
+                arm64_to_float(k, 0, 0, inout code)
             }
+        } else {
+            let saved = ctx.local_names.len()
+            let mut slots: Vec<i64> = Vec.new()
+            let mut i: usize = 0
+            while i < ctx.ret_kinds.len() {
+                let k = ctx.ret_kinds[i]
+                let id = if ctx.ret_kinds.len() == 1 { s.expr } else { prog.expr_ids[usize.from_i64(prog.exprs[usize.from_i64(s.expr)].arg_start) + i] }
+                let vk = arm64_emit_expr(prog, inout ctx, id, k, inout code)
+                arm64_emit_conv(vk, k, inout code)
+                let slot = arm64_alloc_local(inout ctx, "", k)
+                arm64_store_slot(0, slot, inout code)
+                slots.push(slot)
+                i = i + 1
+            }
+            arm64_emit_ensures(prog, inout ctx, slots, inout code)
+            arm64_load_results(ctx, slots, inout code)
+            arm64_pop_locals_to(inout ctx, saved)
         }
-        arm64_emit_ensures(prog, inout ctx, inout code)
         ctx.ret_patch_words.push(code.len())
         code.push(0x14000000)
         return
@@ -1035,6 +1367,7 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
     if s.kind == StmtKind.StmtWhile {
         let head = code.len()
         ctx.loop_depth = ctx.loop_depth + 1
+        ctx.loop_pushed.push(ctx.pushed)
         arm64_emit_invariants(prog, inout ctx, s, inout code)
         let exits = arm64_emit_branch_false(prog, inout ctx, s.expr, inout code)
         arm64_emit_scope(prog, inout ctx, s.then_start, s.then_len, inout code)
@@ -1043,6 +1376,7 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
         arm64_patch_loop(inout ctx, inout code, true, head)
         arm64_patch_loop(inout ctx, inout code, false, code.len())
         ctx.loop_depth = ctx.loop_depth - 1
+        let _ = ctx.loop_pushed.pop()
         return
     }
 
@@ -1057,6 +1391,10 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
     }
 
     if s.kind == StmtKind.StmtBreak || s.kind == StmtKind.StmtContinue {
+        let extra = if ctx.loop_pushed.len() > 0 { ctx.pushed - ctx.loop_pushed[ctx.loop_pushed.len() - 1] } else { 0 }
+        if extra > 0 {
+            arm64_emit_sp_adjust(true, extra * 16, inout code)
+        }
         ctx.jumps.push(Arm64Jump(at: code.len(), depth: ctx.loop_depth, is_cont: s.kind == StmtKind.StmtContinue))
         code.push(0x14000000)
         return
@@ -1072,7 +1410,7 @@ fn arm64_emit_stmt(prog: Program, inout ctx: Arm64Ctx, stmt_id: i64, inout code:
         return
     }
 
-    arm64_fail(inout ctx, backend_unsupported_stmt(s.kind))
+    arm64_fail(inout ctx, "uses a statement this backend cannot compile")
 }
 
 fn arm64_emit_stmt_range(prog: Program, inout ctx: Arm64Ctx, start: i64, len: i64, inout code: Vec<u32>) uses [Alloc] {
@@ -1080,21 +1418,6 @@ fn arm64_emit_stmt_range(prog: Program, inout ctx: Arm64Ctx, start: i64, len: i6
     while i < len {
         arm64_emit_stmt(prog, inout ctx, prog.stmt_ids[usize.from_i64(start + i)], inout code)
         i = i + 1
-    }
-}
-
-fn arm64_emit_sp_adjust(is_add: bool, bytes: i64, inout code: Vec<u32>) uses [Alloc] {
-    let mut w: u32 = 0xD10003FF // SUB sp, sp, #imm
-    if is_add {
-        w = 0x910003FF // ADD sp, sp, #imm
-    }
-    let hi = u32.from_i64(bytes / 4096)
-    let lo = u32.from_i64(bytes % 4096)
-    if hi != 0 {
-        code.push(w | 0x00400000 | (hi << 10))
-    }
-    if lo != 0 {
-        code.push(w | (lo << 10))
     }
 }
 
@@ -1109,21 +1432,44 @@ fn arm64_emit_fn(prog: Program, inout ctx: Arm64Ctx, fdef: FnDef, inout code: Ve
     ctx.loop_depth = 0
     ctx.jumps = Vec.new()
     ctx.ret_patch_words = Vec.new()
-    ctx.ret_kind = fdef.ret_ty.kind
+    ctx.ret_kinds = backend_ret_kinds(prog, fdef.ret_ty)
+    ctx.pushed = 0
+    ctx.loop_pushed = Vec.new()
     ctx.ens_start = fdef.ens_start
     ctx.ens_len = fdef.ens_len
-    ctx.param_len = fdef.param_len
     ctx.unsupported = "".to_string()
     let first_call = ctx.call_sites.len()
+    let first_text = ctx.text_sites.len()
 
     let mut body: Vec<u32> = Vec.new()
-    let mut pi: i64 = 0
-    while pi < fdef.param_len {
-        let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-        let slot = arm64_alloc_local(inout ctx, p.name.as_str(), p.ty.kind)
+    let kinds = arm64_param_kinds(prog, fdef)
+    let seats = arm64_seats(kinds, 0, false)
+    ctx.ret_seats = arm64_result_seats(kinds, ctx.ret_kinds)
+    let uses_stack = ctx.ret_seats.size > 0
+    ctx.caller_slot = -1
+    let mut pi: usize = 0
+    while pi < kinds.len() {
+        let p = prog.params[usize.from_i64(fdef.param_start) + pi]
+        let slot = arm64_alloc_local(inout ctx, p.name.as_str(), kinds[pi])
         // The ABI leaves the upper bits of narrow arguments undefined.
-        arm64_emit_norm(p.ty.kind, arm64_slot_reg(slot), u32.from_i64(pi), inout body)
+        let own = arm64_slot_reg(slot)
+        let dst = if own != 0 { own } else { 16 }
+        if seats.regs[pi] == 32 {
+            body.push(arm64_mem(true, arm64_size(kinds[pi]), 16, 17, seats.offsets[pi]))
+            arm64_emit_norm(kinds[pi], dst, 16, inout body)
+        } else if wasm_is_float(kinds[pi]) {
+            arm64_from_float(kinds[pi], dst, seats.regs[pi], inout body)
+        } else {
+            arm64_emit_norm(kinds[pi], dst, seats.regs[pi], inout body)
+        }
+        if own == 0 {
+            arm64_store_slot(16, slot, inout body)
+        }
         pi = pi + 1
+    }
+    if uses_stack {
+        ctx.caller_slot = arm64_alloc_local(inout ctx, "", TypeKind.TyU64)
+        arm64_store_slot(17, ctx.caller_slot, inout body)
     }
     let mut ri: i64 = 0
     while ri < fdef.req_len {
@@ -1131,9 +1477,6 @@ fn arm64_emit_fn(prog: Program, inout ctx: Arm64Ctx, fdef: FnDef, inout code: Ve
         ri = ri + 1
     }
     arm64_emit_stmt_range(prog, inout ctx, fdef.body_stmt_start, fdef.body_stmt_len, inout body)
-    if ctx.ret_kind == TypeKind.TyUnit {
-        arm64_emit_ensures(prog, inout ctx, inout body)
-    }
     arm64_patch_all(inout ctx, inout body, ctx.ret_patch_words, body.len())
 
     let mut saved_regs = ctx.max_slot
@@ -1146,6 +1489,9 @@ fn arm64_emit_fn(prog: Program, inout ctx: Arm64Ctx, fdef: FnDef, inout code: Ve
         return
     }
     ctx.fn_word_offsets.push(code.len())
+    if uses_stack {
+        code.push(0x910003F1) // MOV x17, sp
+    }
     arm64_emit_sp_adjust(false, frame_size, inout code)
     code.push(0xA9007BFD) // STP x29, x30, [sp]
     code.push(0x910003FD) // MOV x29, sp
@@ -1160,11 +1506,18 @@ fn arm64_emit_fn(prog: Program, inout ctx: Arm64Ctx, fdef: FnDef, inout code: Ve
         ctx.call_sites[ci] = ctx.call_sites[ci] + base
         ci = ci + 1
     }
+    ci = first_text
+    while ci < ctx.text_sites.len() {
+        ctx.text_sites[ci] = ctx.text_sites[ci] + base
+        ci = ci + 1
+    }
     let mut bi: usize = 0
     while bi < body.len() {
         code.push(body[bi])
         bi = bi + 1
     }
+    // A `return` can leave from inside an expression that has values on the stack.
+    code.push(0x910003BF) // MOV sp, x29
     i = 0
     while i < saved_regs {
         code.push(arm64_encode_ldr_fp(19 + u32.from_i64(i), i))
@@ -1175,14 +1528,15 @@ fn arm64_emit_fn(prog: Program, inout ctx: Arm64Ctx, fdef: FnDef, inout code: Ve
     code.push(0xD65F03C0) // RET
 }
 
-pub fn emit_arm64_macho_obj(prog: Program, inout skipped: Vec<String>) -> String uses [Alloc] {
+pub fn emit_arm64_macho_obj(checked: Program, inout skipped: Vec<String>) -> String uses [Alloc] {
+    let prog = low_program(checked, inout skipped)
     let mut fn_prog_idxs: Vec<usize> = Vec.new()
     let mut fi: usize = 0
     while fi < prog.fns.len() {
         if arm64_fn_compatible(prog, prog.fns[fi]) {
             fn_prog_idxs.push(fi)
         } else {
-            backend_note_skipped(prog.fns[fi], "has a signature this backend cannot express", inout skipped)
+            backend_note_skipped(prog.fns[fi], "takes or returns a type this backend cannot represent", inout skipped)
         }
         fi = fi + 1
     }
@@ -1201,10 +1555,16 @@ pub fn emit_arm64_macho_obj(prog: Program, inout skipped: Vec<String>) -> String
         ret_patch_words: Vec.new(),
         call_sites: Vec.new(),
         call_targets: Vec.new(),
-        ret_kind: TypeKind.TyUnit,
+        text_sites: Vec.new(),
+        text_offsets: Vec.new(),
+        data: backend_no_data(),
+        pushed: 0,
+        loop_pushed: Vec.new(),
+        ret_kinds: Vec.new(),
+        ret_seats: Arm64Seats(regs: Vec.new(), offsets: Vec.new(), size: 0),
+        caller_slot: -1,
         ens_start: 0,
         ens_len: 0,
-        param_len: 0,
         unsupported: "".to_string(),
     )
 
@@ -1216,6 +1576,9 @@ pub fn emit_arm64_macho_obj(prog: Program, inout skipped: Vec<String>) -> String
         ctx.fn_word_offsets = Vec.new()
         ctx.call_sites = Vec.new()
         ctx.call_targets = Vec.new()
+        ctx.text_sites = Vec.new()
+        ctx.text_offsets = Vec.new()
+        ctx.data = backend_no_data()
         let mut kept: Vec<usize> = Vec.new()
         let mut wi: usize = 0
         while wi < ctx.fn_prog_idxs.len() {
@@ -1239,6 +1602,26 @@ pub fn emit_arm64_macho_obj(prog: Program, inout skipped: Vec<String>) -> String
         let tword = ctx.fn_word_offsets[ctx.call_targets[ci]]
         arm64_patch(inout ctx, inout code, ctx.call_sites[ci], tword)
         ci = ci + 1
+    }
+
+    // Put the literals behind the code
+    let mut ti: usize = 0
+    while ti < ctx.text_sites.len() {
+        let at = ctx.text_sites[ti]
+        let dist = u32.from_i64(i64.from_usize((code.len() - at) * 4) + ctx.text_offsets[ti])
+        code[at + 1] = code[at + 1] | ((dist & 0xFFFF) << 5)
+        code[at + 2] = code[at + 2] | ((dist >> 16) << 5)
+        ti = ti + 1
+    }
+    while ctx.data.bytes.len() % 4 != 0 {
+        ctx.data.bytes.push_byte(0)
+    }
+    let literals = ctx.data.bytes.finish()
+    let mut li: usize = 0
+    while li < literals.len() {
+        let b = literals.as_str()
+        code.push(u32.from_u8(b.byte_at(li)) | (u32.from_u8(b.byte_at(li + 1)) << 8) | (u32.from_u8(b.byte_at(li + 2)) << 16) | (u32.from_u8(b.byte_at(li + 3)) << 24))
+        li = li + 4
     }
 
     // Build Mach-O string table and symbol offsets
@@ -1342,7 +1725,8 @@ pub fn emit_arm64_macho_obj(prog: Program, inout skipped: Vec<String>) -> String
     let mut ni: usize = 0
     while ni < ctx.fn_prog_idxs.len() {
         arm64_push_u32(inout out, str_offsets[ni]) // n_strx
-        out.push_byte(0x0F) // n_type: N_EXT (0x01) | N_SECT (0x0E)
+        // n_type: N_SECT (0x0E), and N_EXT (0x01) for what other objects may call
+        out.push_byte(if backend_is_public(prog.fns[ctx.fn_prog_idxs[ni]]) { 0x0F } else { 0x0E })
         out.push_byte(0x01) // n_sect: 1 (__text)
         arm64_push_u16(inout out, 0) // n_desc
         let fn_byte_off = u64.from_usize(ctx.fn_word_offsets[ni] * 4)
@@ -1353,5 +1737,21 @@ pub fn emit_arm64_macho_obj(prog: Program, inout skipped: Vec<String>) -> String
     // String table
     out.push_str(strtab.as_str())
 
+    backend_settle_notes(inout skipped)
     return out.finish()
+}
+
+fn arm64_emit_sp_adjust(is_add: bool, bytes: i64, inout code: Vec<u32>) uses [Alloc] {
+    let mut w: u32 = 0xD10003FF // SUB sp, sp, #imm
+    if is_add {
+        w = 0x910003FF // ADD sp, sp, #imm
+    }
+    let hi = u32.from_i64(bytes / 4096)
+    let lo = u32.from_i64(bytes % 4096)
+    if hi != 0 {
+        code.push(w | 0x00400000 | (hi << 10))
+    }
+    if lo != 0 {
+        code.push(w | (lo << 10))
+    }
 }

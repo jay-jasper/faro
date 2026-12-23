@@ -62,6 +62,8 @@ struct TcCx {
     bounds: Vec<String>,
     // `comptime` expressions that still wait for their value.
     pending: Vec<i64>,
+    // How many places the expressions so far change.
+    writes: i64,
     file: String,
     line: i64,
     errs: Vec<CheckDiag>,
@@ -1190,10 +1192,59 @@ fn tc_need(inout prog: Program, inout cx: TcCx, expr_id: i64, want: str, have: s
         tc_err(prog, inout cx, expr_id, sb.finish())
         return
     }
-    tc_literal_range(prog, inout cx, expr_id, want)
+    tc_literal(inout prog, inout cx, expr_id, want)
 }
 
-fn tc_literal_range(prog: Program, inout cx: TcCx, expr_id: i64, want: str) uses [Alloc] {
+// Gives the numbers in an expression that has no type of its own yet the type of their place, so
+// that `1 / 2` divides floats where a float belongs. Returns false for an operation that floats lack.
+fn tc_settle(inout prog: Program, expr_id: i64, want: str) -> bool uses [Alloc] {
+    if expr_id < 0 || usize.from_i64(expr_id) >= prog.expr_ty.len() || !(tc_is_int(want) || tc_is_float(want)) || ast_str_eq(want, "int") || ast_str_eq(want, "float") {
+        return true
+    }
+    let have = prog.expr_ty[usize.from_i64(expr_id)]
+    if !tc_eq(have, "int") && !tc_eq(have, "float") {
+        return true
+    }
+    prog.expr_ty[usize.from_i64(expr_id)] = want.to_string()
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    match e.kind {
+        ExprKind.ExprInt => {
+            if tc_is_float(want) {
+                prog.exprs[usize.from_i64(expr_id)].kind = ExprKind.ExprFloat
+                prog.exprs[usize.from_i64(expr_id)].str_val = tc_cat(e.u64_val.to_string().as_str(), ".0", "", "", "")
+            }
+            return true
+        },
+        ExprKind.ExprUnary => return tc_settle(inout prog, e.left, want),
+        ExprKind.ExprBinary => {
+            let op = e.op.as_str()
+            let is_shift = ast_str_eq(op, "<<") || ast_str_eq(op, ">>")
+            if tc_is_float(want) && (is_shift || ast_str_eq(op, "%") || ast_str_eq(op, "&") || ast_str_eq(op, "|") || ast_str_eq(op, "^")) {
+                return false
+            }
+            return tc_settle(inout prog, e.left, want) && (is_shift || tc_settle(inout prog, e.right, want))
+        },
+        ExprKind.ExprBlock => return tc_settle(inout prog, e.left, want),
+        ExprKind.ExprIf => return tc_settle(inout prog, e.right, want) && tc_settle(inout prog, e.arg_start, want),
+        ExprKind.ExprMatch => {
+            let mut ai: i64 = 0
+            while ai < e.arg_len {
+                if !tc_settle(inout prog, prog.match_arms[usize.from_i64(e.arg_start + ai)].tail_expr, want) {
+                    return false
+                }
+                ai = ai + 1
+            }
+            return true
+        },
+        _ => return true,
+    }
+}
+
+// Settles the literals of an expression that `want` holds, and checks that a number fits there.
+fn tc_literal(inout prog: Program, inout cx: TcCx, expr_id: i64, want: str) uses [Alloc] {
+    if !tc_settle(inout prog, expr_id, want) {
+        tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: this works on integers only, and ", want, " belongs here", "", ""))
+    }
     if expr_id < 0 || !tc_is_int(want) || ast_str_eq(want, "int") {
         return
     }
@@ -1365,6 +1416,16 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
             tys[k] = if tys[k].len() == 0 || bare { from_place[k] } else { tc_join(tys[k].as_str(), from_place[k].as_str()) }
         }
         k = k + 1
+    }
+    if names.len() > 0 {
+        // The later arguments may have said what the earlier numbers are.
+        let given = prog.exprs[usize.from_i64(expr_id)]
+        let mut gi: i64 = 0
+        while gi < given.arg_len && skip + gi < f.param_len {
+            let pt = tc_default(tc_subst(tc_ty(prog, prog.params[usize.from_i64(f.param_start + skip + gi)].ty).as_str(), names, tys).as_str())
+            tc_literal(inout prog, inout cx, prog.expr_ids[usize.from_i64(given.arg_start + gi)], pt.as_str())
+            gi = gi + 1
+        }
     }
     k = 0
     let mut known = names.len() > 0
@@ -1547,6 +1608,7 @@ fn tc_field_ty(prog: Program, inout cx: TcCx, expr_id: i64, base: str, field: st
 // Other packages read the `pub` fields of a struct; only its own changes them, so what its
 // methods keep true stays true.
 fn tc_write(inout prog: Program, inout cx: TcCx, place: i64) uses [Alloc] {
+    cx.writes = cx.writes + 1
     let mut at = place
     while at >= 0 {
         let e = prog.exprs[usize.from_i64(at)]
@@ -2428,6 +2490,29 @@ fn tc_check_static(prog: Program, inout cx: TcCx, st: StaticDef) uses [Alloc] {
     }
 }
 
+// `first op rest` where working out `rest` changes a place that `first` may read: gives `first` a
+// name, so that it is worked out before. True when the expression is now such a block.
+fn tc_name_first(inout prog: Program, cx: TcCx, expr_id: i64, ty: str, writes: i64) -> bool uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let first = prog.exprs[usize.from_i64(e.left)]
+    if cx.writes == writes || cx.errs.len() > 0 || !tc_is_known(ty) || ast_str_eq(ty, "int") || ast_str_eq(ty, "float") || ast_str_eq(ty, "$str") || (first.kind == ExprKind.ExprIdent && first.name.as_str().starts_with("__first")) {
+        return false
+    }
+    prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+    let name = tc_cat("__first", expr_id.to_string().as_str(), "", "", "")
+    let line = cx.line
+    let bind = p_make_let(inout prog, name, false, e.left, line)
+    let mut ids: Vec<i64> = Vec.new()
+    ids.push(bind)
+    let steps = p_append_stmt_ids(inout prog, ids)
+    let rest = tc_copy(inout prog, expr_id)
+    let named = tc_ident_node(inout prog, name.as_str())
+    prog.exprs[usize.from_i64(rest)].left = named
+    let block = p_make_expr_node(inout prog, ExprKind.ExprBlock, rest, -1, steps.start, steps.len)
+    tc_replace(inout prog, expr_id, block)
+    return true
+}
+
 fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let op = e.op.as_str()
@@ -2445,10 +2530,26 @@ fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         let ty = tc_ty(prog, prog.exprs[usize.from_i64(e.left)].cast_ty)
         let what = tc_cat("wrapping arithmetic on ", ty.as_str(), "", "", "")
         tc_want(inout prog, inout cx, prog.exprs[usize.from_i64(e.left)].left, ty.as_str(), "E_ARG_MISMATCH", what.as_str())
+        let writes = cx.writes
         tc_want(inout prog, inout cx, prog.exprs[usize.from_i64(e.right)].left, ty.as_str(), "E_ARG_MISMATCH", what.as_str())
+        let inner = prog.exprs[usize.from_i64(e.left)].left
+        if !prog.exprs[usize.from_i64(inner)].name.as_str().starts_with("__first") {
+            // `first` keeps its cast, since that names the type of the operation.
+            if tc_name_first(inout prog, cx, expr_id, ty.as_str(), writes) {
+                let rest = prog.exprs[usize.from_i64(prog.exprs[usize.from_i64(expr_id)].left)]
+                let cast = p_make_expr_cast(inout prog, rest.left, prog.exprs[usize.from_i64(e.left)].cast_ty)
+                prog.exprs[usize.from_i64(prog.exprs[usize.from_i64(expr_id)].left)].left = cast
+                let bind = prog.stmt_ids[usize.from_i64(prog.exprs[usize.from_i64(expr_id)].arg_start)]
+                prog.stmts[usize.from_i64(bind)].expr = inner
+                prog.stmts[usize.from_i64(bind)].has_ty = true
+                prog.stmts[usize.from_i64(bind)].ty = prog.exprs[usize.from_i64(e.left)].cast_ty
+                return tc_expr_ty(inout prog, inout cx, expr_id, expected)
+            }
+        }
         return ty
     }
     let lt = tc_expr(inout prog, inout cx, e.left, hint)
+    let writes = cx.writes
     let rt = tc_expr(inout prog, inout cx, e.right, if ast_str_eq(op, "<<") || ast_str_eq(op, ">>") { "?" } else if is_eq { lt.as_str() } else { hint })
     let l = lt.as_str()
     let r = rt.as_str()
@@ -2460,7 +2561,10 @@ fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
             // Nothing else says how wide the number is, so it is as wide as the count.
             let wide = p_make_expr_cast(inout prog, e.left, type_ref_simple(cg_type_kind_from_name(r), r))
             prog.exprs[usize.from_i64(expr_id)].left = wide
-            return rt
+            return tc_expr(inout prog, inout cx, wide, r)
+        }
+        if tc_name_first(inout prog, cx, expr_id, l, writes) {
+            return tc_expr_ty(inout prog, inout cx, expr_id, expected)
         }
         return lt
     }
@@ -2474,10 +2578,14 @@ fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         tc_err(prog, inout cx, expr_id, sb.finish())
         return if is_cmp { "bool".to_string() } else { lt }
     }
-    tc_literal_range(prog, inout cx, e.left, r)
-    tc_literal_range(prog, inout cx, e.right, l)
+    tc_literal(inout prog, inout cx, e.left, r)
+    tc_literal(inout prog, inout cx, e.right, l)
     let both = tc_join(l, r)
     let t = both.as_str()
+    if is_cmp && (ast_str_eq(t, "int") || ast_str_eq(t, "float")) {
+        tc_literal(inout prog, inout cx, e.left, tc_default(t).as_str())
+        tc_literal(inout prog, inout cx, e.right, tc_default(t).as_str())
+    }
     let opaque = ast_str_eq(t, "?") || ast_str_eq(t, "!") || chk_has_str(cx.tparams, t)
     let numeric = tc_is_int(t) || tc_is_float(t)
     let mut ok = opaque || numeric || (is_cmp && ast_str_eq(t, "char"))
@@ -2506,6 +2614,9 @@ fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     }
     if !ok {
         tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '", op, "' does not work on ", tc_show(t), ""))
+    }
+    if tc_name_first(inout prog, cx, expr_id, lt.as_str(), writes) {
+        return tc_expr_ty(inout prog, inout cx, expr_id, expected)
     }
     return if is_cmp { "bool".to_string() } else { both }
 }
@@ -2781,6 +2892,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     } else if ast_str_eq(r, "$str") || ast_str_eq(r, "static str") {
         r = "str"
     }
+    tc_literal(inout prog, inout cx, e.left, r)
     if (ast_str_eq(tc_head(r), "Ptr") || ast_str_eq(tc_head(r), "MutPtr")) && (ast_str_eq(m, "read") || ast_str_eq(m, "write")) && tc_lookup(cx.structs, tc_head(r)) >= 0 {
         tc_raw_mem(prog, inout cx, expr_id, tc_cat(tc_head(r), ".", m, "", "").as_str())
         if el_layout(prog, tc_arg0(r).as_str(), 0).size < 0 {
@@ -2846,7 +2958,12 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
             if cx.in_contract && !cg_is_read_method(m) && sig.as_str().ends_with("|()") {
                 tc_err(prog, inout cx, expr_id, tc_cat("E_CONTRACT_IMPURE: a contract cannot call '", m, "', which changes its receiver", "", ""))
             }
-            return tc_builtin_call(inout prog, inout cx, expr_id, m, sig.as_str(), tc_args(r))
+            let writes = cx.writes
+            let ret = tc_builtin_call(inout prog, inout cx, expr_id, m, sig.as_str(), tc_args(r))
+            if !cg_builtin_writes(m) && tc_name_first(inout prog, cx, expr_id, rt.as_str(), writes) {
+                return tc_expr_ty(inout prog, inout cx, expr_id, expected)
+            }
+            return ret
         },
         None => {},
     }
@@ -3258,7 +3375,10 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
             if !tc_fits(a.as_str(), b.as_str()) && !tc_fits(b.as_str(), a.as_str()) {
                 tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: the branches of this 'if' have types ", tc_show(a.as_str()), " and ", tc_show(b.as_str()), ""))
             }
-            return tc_join(a.as_str(), b.as_str())
+            let both = tc_join(a.as_str(), b.as_str())
+            tc_literal(inout prog, inout cx, e.right, both.as_str())
+            tc_literal(inout prog, inout cx, e.arg_start, both.as_str())
+            return both
         },
         ExprKind.ExprMatch => {
             let in_place = tc_match_in_place(inout prog, inout cx, e.left, e.arg_start, e.arg_len, true, cx.line)
@@ -3285,6 +3405,11 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
                     tc_err(prog, inout cx, arm.tail_expr, tc_cat("E_TYPE_MISMATCH: the arms of this 'match' have types ", tc_show(all.as_str()), " and ", tc_show(t.as_str()), ""))
                 }
                 all = tc_join(all.as_str(), t.as_str())
+                ai = ai + 1
+            }
+            ai = 0
+            while ai < e.arg_len {
+                tc_literal(inout prog, inout cx, prog.match_arms[usize.from_i64(e.arg_start + ai)].tail_expr, all.as_str())
                 ai = ai + 1
             }
             return all
@@ -3358,7 +3483,7 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 tc_push(inout cx, s.name.as_str(), want.as_str())
             } else {
                 let t = tc_default(tc_expr(inout prog, inout cx, s.expr, "?").as_str())
-                tc_literal_range(prog, inout cx, s.expr, t.as_str())
+                tc_literal(inout prog, inout cx, s.expr, t.as_str())
                 tc_no_cell(prog, inout cx, s.expr, t.as_str())
                 tc_push(inout cx, s.name.as_str(), t.as_str())
                 let k = if s.expr < 0 { ExprKind.ExprUnit } else { prog.exprs[usize.from_i64(s.expr)].kind }
@@ -3423,8 +3548,8 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 tc_err(prog, inout cx, s.idx_expr, tc_cat("E_TYPE_MISMATCH: a range needs two integers of one type, found ", tc_show(a.as_str()), " and ", tc_show(b.as_str()), ""))
             }
             let t = tc_default(tc_join(a.as_str(), b.as_str()).as_str())
-            tc_literal_range(prog, inout cx, s.expr, t.as_str())
-            tc_literal_range(prog, inout cx, s.idx_expr, t.as_str())
+            tc_literal(inout prog, inout cx, s.expr, t.as_str())
+            tc_literal(inout prog, inout cx, s.idx_expr, t.as_str())
             let saved = cx.vars.len()
             tc_push(inout cx, s.name.as_str(), t.as_str())
             tc_clauses(inout prog, inout cx, s.arm_start, s.arm_len, "'invariant'")
@@ -3551,6 +3676,7 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
         thread_from: -1,
         bounds: Vec.new(),
         pending: Vec.new(),
+        writes: 0,
         file: "".to_string(),
         line: 1,
         errs: Vec.new(),

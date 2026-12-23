@@ -531,6 +531,30 @@ cc -std=c11 -Wall -Wextra -Werror -Ibuild examples/c_abi_embed/host.c build/libf
 
 See [examples/c_abi_embed/](../examples/c_abi_embed/) for the complete host example.
 
+### WebAssembly and native objects (`--emit=wasm`, `--emit=arm64-obj`)
+
+These two write machine code themselves, without a C compiler:
+
+```bash
+faroc build --emit=wasm -o app.wasm app.faro
+faroc build --emit=arm64-obj -o app.o app.faro    # Mach-O, for Apple silicon
+```
+
+They compile functions on numbers, `bool`, `char`, `str`, structs, enums, tuples, `Option` and `Result`, with generics, methods, `match`, `?`, `inout` and contracts. Checks trap as they do through C. What needs the heap (`String`, `Vec`, `Map`, closures) or `defer` is left out, and `faroc` says which public function was left out and why.
+
+Only `pub` functions are exported. Each number is passed on its own: a struct is its fields in order, a `str` is an address and a length, an enum is the number of its variant followed by the values of all variants, and `Option` and `Result` begin with a `bool`. A function with several results returns them as WebAssembly's multiple values, and in `x0`, `x1`, … and `d0`, `d1`, … on ARM64, where the ninth and later ones go on the stack above the arguments. An `inout` parameter is passed in and returned after the result.
+
+Every module exports its `memory`. Addresses from the exported global `__heap_base` on are free for the host:
+
+```js
+const [at, length] = exports.greet(1);                 // pub fn greet(formal: bool) -> static str
+const text = new TextDecoder().decode(new Uint8Array(exports.memory.buffer, Number(at), Number(length)));
+
+const bytes = new TextEncoder().encode("banana");      // pub fn count(text: str, b: u8) -> i64
+new Uint8Array(exports.memory.buffer).set(bytes, exports.__heap_base.value);
+exports.count(BigInt(exports.__heap_base.value), BigInt(bytes.length), 97);
+```
+
 ### Calling C, and raw pointers
 
 `Ptr<T>` and `MutPtr<T>` are `const` and plain pointers on the C side. Calling an `extern` function needs `unsafe` and `uses [Ffi]`. Making a pointer from an address, `read()` and `write(v)` need `unsafe` and `uses [RawMem]`. `@export("C")` gives a function its own name as a C symbol.

@@ -3063,7 +3063,6 @@ fn cg_gen_try_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRe
     }
 
     let _ = cg_gen_stmt_range(prog, inout cg, e.arg_start, e.arg_len, inout out, indent + 4)
-    cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent + 4)
 
     let ret_c = cg_c_type(prog, cg.ret_ty)
     let ret_tmp = cg_next_tmp(inout cg)
@@ -3080,6 +3079,10 @@ fn cg_gen_try_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRe
     out.push_str(".err = _try_err_")
     out.push_str(err_id.to_string().as_str())
     out.push_str(";\n")
+    let fn_ret = cg.ret_ty
+    cg_emit_ensure_checks(prog, inout cg, true, ret_tmp.as_str(), fn_ret, inout out, indent + 4)
+    cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent + 4)
+
     cg_push_indent(inout out, indent + 4)
     out.push_str("return ")
     out.push_str(ret_tmp.as_str())
@@ -3288,6 +3291,17 @@ fn cg_int_suffix(k: TypeKind) -> str {
         TypeKind.TyU8 => return "u8",
         _ => return "i64",
     }
+}
+
+// C leaves a float that does not fit the integer type undefined; Faro traps.
+fn cg_float_to_int(k: TypeKind, c_expr: str) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str("faro_")
+    sb.push_str(cg_int_suffix(k))
+    sb.push_str("_from_f64((double)(")
+    sb.push_str(c_expr)
+    sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+    return sb.finish()
 }
 
 // + - * / % and negation trap on overflow; +% -% *% wrap. Division by zero and shifts by at
@@ -4806,6 +4820,9 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
 
     if e.kind == ExprKind.ExprCast {
         let sub = cg_gen_expr(prog, inout cg, e.left, e.cast_ty, inout out, indent)
+        if cg_is_int_kind(e.cast_ty.kind) && (sub.ty.kind == TypeKind.TyF64 || sub.ty.kind == TypeKind.TyF32) {
+            return ExprRes(c_expr: cg_float_to_int(e.cast_ty.kind, sub.c_expr.as_str()), ty: e.cast_ty)
+        }
         let c_ty = cg_c_type(prog, e.cast_ty)
         let mut sb = StringBuilder.new()
         sb.push_str("((")
@@ -6068,6 +6085,8 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 sb.push_str("faro_usize_from_i64((int64_t)(")
                 sb.push_str(r0.c_expr.as_str())
                 sb.push_str("))")
+            } else if cg_is_int_kind(to_kind) && (r0.ty.kind == TypeKind.TyF64 || r0.ty.kind == TypeKind.TyF32) {
+                sb.push_str(cg_float_to_int(to_kind, r0.c_expr.as_str()).as_str())
             } else {
                 let c_t = cg_c_type(prog, target_ty)
                 sb.push_str("((")

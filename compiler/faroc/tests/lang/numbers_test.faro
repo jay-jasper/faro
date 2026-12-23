@@ -1,0 +1,61 @@
+// The order of evaluation, literals in the type of their place, and conversions between numbers.
+fn bump(inout n: i64) -> i64 {
+    n = n + 10
+    return n
+}
+fn two(a: i64, b: i64) -> i64 { return a * 100 + b }
+fn first<T>(a: T, b: T) -> T { return a }
+fn renamed(inout log: String, s: str) -> String uses [Alloc] {
+    log = s.to_string()
+    return log
+}
+enum Level {
+    Low(i64),
+    High,
+}
+
+@test
+fn operands_run_from_left_to_right() uses [Alloc] {
+    let mut n: i64 = 1
+    assert(n + bump(inout n) == 12)
+    assert(n < bump(inout n))
+    assert(two(n, bump(inout n)) == 2131)
+    assert(i64.wrapping_sub(n, bump(inout n)) == -10)
+    assert((n << (bump(inout n) - 50)) == 82)
+    let mut s = "a"
+    let mut log = "".to_string()
+    assert(!(log == renamed(inout log, s)))
+    assert(log == "a")
+}
+
+@test
+fn literals_take_the_type_of_their_place() uses [Alloc] {
+    let half: f64 = 1 / 2
+    assert(half == 0.5)
+    assert(1.5 + 1 / 2 == 2.0)
+    let x: f32 = 0.5
+    assert(first(x, 1 / 4) == 0.5 && first(1 / 4, x) == 0.25)
+    let y: f64 = if half > 0.1 { 3 / 2 } else { 1 }
+    assert(y == 1.5)
+    let shift: u8 = 3
+    assert((1 << shift) == 8)
+    assert(123456789012345678901234567890.0 > 1.2e29)
+    assert(18446744073709551615 == u64.wrapping_sub(0, 1))
+}
+
+@test
+fn floats_become_integers_without_their_fraction() {
+    assert(i64.from_f64(-2.9) == -2 && u8.from_f64(255.9) == 255 && i8.from_f64(-128.9) == -128)
+    assert(u64.from_f64(18446744073709549568.0) == 18446744073709549568)
+    assert(i32.from_f32(16777216.0) == 16777216)
+    assert(3.99 as i64 == 3)
+}
+
+@test
+fn an_if_whose_condition_is_a_match_has_a_value() {
+    let l = Level.Low(4)
+    let a: i64 = if false { 1 } else { if match l { Level.Low(n) => n > 3, Level.High => false } { 2 } else { 3 } }
+    assert(a == 2)
+    let b: i64 = if true { if if a == 2 { true } else { false } { 5 } else { 6 } } else { 7 }
+    assert(b == 5)
+}

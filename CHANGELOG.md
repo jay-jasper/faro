@@ -46,6 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc audit --baseline` and the MCP tool `faro_audit_diff` compare contracts by meaning with Z3 instead of counting clauses, and report changed functions that contracts call (`CONTRACT_HELPER_CHANGED`).
 - `faroc build`, `run`, `test` and `bench` reuse C objects from `.faro-cache/obj`, keyed by the SHA-256 of the C source, runtime header, flags and C compiler version. With `--debug` on macOS the debug info stays in those objects; run `dsymutil` on the binary to keep a copy.
 - `std/testing` has property tests: `prop_check_i64`, `prop_check_i64_pair`, `prop_check_vec_i64` and `prop_check_str` try boundary values and random ones, and report a shrunk input on failure. `make test-properties` applies them to std packages.
+- The WebAssembly and ARM64 backends compile floats, `str`, structs, enums, tuples, `Option`, `Result`, `match`, `?`, `inout`, generics, methods and every integer type. They used to handle only functions on numbers up to 64 bits. A note names each public function that they leave out, and why.
 - `faroc audit --sbom <pkg_dir>` prints a reproducible CycloneDX 1.5 SBOM with the source hash, capabilities and unsafe blocks of every package.
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
 
@@ -62,6 +63,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- Operands and arguments run from left to right: `x + f(inout x)` read `x` after `f` had changed it.
+- A float that does not fit the integer type it is converted to traps. The result used to be undefined.
+- `?` checks the `ensure` clauses of the function that it leaves.
+- `let x: f64 = 1 / 2` is `0.5`; it was `0`. An integer-only operation where a float belongs is an error.
+- Integer literals over 64 bits are an error and long float literals work; both crashed the compiler.
+- `else { if match x { ... } { a } else { b } }` was taken for a statement without a value.
+- Float results no longer depend on whether the C compiler merges a multiplication and an addition.
 - A `Slice<T>` keeps the elements it shows alive. It was a bare pointer: returning `v.as_slice()` of a local list, or changing the list while a slice of it existed, read freed memory. A list that changes now copies itself first, and the slice keeps what it had. `FaroSlice` has a new field `owner`. `slice` and `is_empty` work on `[T; N]`.
 - `[T; N]` is a value everywhere: as an argument, result, `inout` parameter, element, field, closure capture, enum value and type argument, in `for`, and with `==`. `let b: [i64; 3] = a` used to give zeros without a word, and most other uses did not compile. Arrays of strings and structs are copied and dropped with their elements. A C function sees `const T *` (`T *` for `inout`).
 - `let x = Some(value)`, `Some(Some(v))` and lists of lists without a written type; the generated C lacked their types.

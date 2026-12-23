@@ -392,6 +392,15 @@ fn lex_tok(kind: TokKind, text: str, int_val: i64, line: i64, col: i64) -> Token
     )
 }
 
+// `val * base + digit`, or a note that no integer type is that wide.
+fn lex_add_digit(val: u64, base: u64, digit: u64, inout too_big: bool) -> u64 {
+    if too_big || val > (0xFFFFFFFFFFFFFFFF - digit) / base {
+        too_big = true
+        return 0
+    }
+    return val * base + digit
+}
+
 fn lex_tok_int(text: str, uval: u64, line: i64, col: i64) -> Token {
     let mut iv: i64 = 0
     if uval <= 9223372036854775807 {
@@ -589,6 +598,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
             let start_line = line
             let start_col = col
             let mut val: u64 = 0
+            let mut too_big = false
             let mut digits: i64 = 0
             if b == 0x30 && i + 1 < n && (src.byte_at(i + 1) == 0x78 || src.byte_at(i + 1) == 0x58) {
                 i = i + 2
@@ -597,7 +607,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     let c = src.byte_at(i)
                     let hv = lex_hex_val(c)
                     if hv >= 0 {
-                        val = val * 16 + u64.from_i64(hv)
+                        val = lex_add_digit(val, 16, u64.from_i64(hv), inout too_big)
                         digits = digits + 1
                         i = i + 1
                         col = col + 1
@@ -613,7 +623,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
                 } else {
                     let s = lex_byte_slice(src, start, i)
-                    let t = lex_tok_int(s.as_str(), val, start_line, start_col)
+                    let t = if too_big { lex_tok(TokKind.Error, "this integer needs more than 64 bits", 0, start_line, start_col) } else { lex_tok_int(s.as_str(), val, start_line, start_col) }
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             } else if b == 0x30 && i + 1 < n && (src.byte_at(i + 1) == 0x62 || src.byte_at(i + 1) == 0x42) {
@@ -622,7 +632,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                 while i < n {
                     let c = src.byte_at(i)
                     if c == 0x30 || c == 0x31 {
-                        val = val * 2 + u64.from_u8(c - 0x30)
+                        val = lex_add_digit(val, 2, u64.from_u8(c - 0x30), inout too_big)
                         digits = digits + 1
                         i = i + 1
                         col = col + 1
@@ -638,7 +648,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
                 } else {
                     let s = lex_byte_slice(src, start, i)
-                    let t = lex_tok_int(s.as_str(), val, start_line, start_col)
+                    let t = if too_big { lex_tok(TokKind.Error, "this integer needs more than 64 bits", 0, start_line, start_col) } else { lex_tok_int(s.as_str(), val, start_line, start_col) }
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             } else if b == 0x30 && i + 1 < n && (src.byte_at(i + 1) == 0x6F || src.byte_at(i + 1) == 0x4F) {
@@ -647,7 +657,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                 while i < n {
                     let c = src.byte_at(i)
                     if c >= 0x30 && c <= 0x37 {
-                        val = val * 8 + u64.from_u8(c - 0x30)
+                        val = lex_add_digit(val, 8, u64.from_u8(c - 0x30), inout too_big)
                         digits = digits + 1
                         i = i + 1
                         col = col + 1
@@ -663,7 +673,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
                 } else {
                     let s = lex_byte_slice(src, start, i)
-                    let t = lex_tok_int(s.as_str(), val, start_line, start_col)
+                    let t = if too_big { lex_tok(TokKind.Error, "this integer needs more than 64 bits", 0, start_line, start_col) } else { lex_tok_int(s.as_str(), val, start_line, start_col) }
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             } else {
@@ -672,7 +682,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                 while i < n {
                     let c = src.byte_at(i)
                     if lex_is_digit(c) {
-                        val = val * 10 + u64.from_u8(c - 0x30)
+                        val = lex_add_digit(val, 10, u64.from_u8(c - 0x30), inout too_big)
                         sb.push_byte(c)
                         i = i + 1
                         col = col + 1
@@ -738,7 +748,7 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 } else {
                     let s = lex_byte_slice(src, start, i)
-                    let t = lex_tok_int(s.as_str(), val, start_line, start_col)
+                    let t = if too_big { lex_tok(TokKind.Error, "this integer needs more than 64 bits", 0, start_line, start_col) } else { lex_tok_int(s.as_str(), val, start_line, start_col) }
                     raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
                 }
             }

@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
 """Differential test: the C11, ARM64 and Wasm backends must agree on every result and every trap.
 
-Generates scalar Faro functions, compiles them with each backend and calls them with the same
-arguments. ARM64 needs an arm64 Mac and Wasm needs node; a backend that cannot run is reported.
+Generates Faro functions, compiles them with each backend and calls them with the same arguments.
+What crosses into C and JavaScript are numbers; structs, enums and text stay between Faro functions. ARM64 needs an arm64 Mac and Wasm needs node; a backend that cannot run is reported.
 """
 import argparse
 import json
+import math
 import platform
 import random
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TYPES = {"i64": (64, True), "u64": (64, False), "i32": (32, True), "u32": (32, False), "u8": (8, False), "bool": (1, False)}
-CTYPE = {"i64": "int64_t", "u64": "uint64_t", "i32": "int32_t", "u32": "uint32_t", "u8": "uint8_t", "bool": "bool"}
-INTS = ["i64", "u64", "i32", "u32", "u8"]
+TYPES = {"i64": (64, True), "u64": (64, False), "i32": (32, True), "u32": (32, False), "u8": (8, False), "bool": (1, False),
+         "i8": (8, True), "i16": (16, True), "u16": (16, False), "usize": (64, False), "isize": (64, True)}
+CTYPE = {"i64": "int64_t", "u64": "uint64_t", "i32": "int32_t", "u32": "uint32_t", "u8": "uint8_t", "bool": "bool",
+         "i8": "int8_t", "i16": "int16_t", "u16": "uint16_t", "usize": "size_t", "isize": "ptrdiff_t", "f64": "double", "f32": "float"}
+INTS = [t for t in TYPES if t != "bool"]
+FLOATS = ["f64", "f32"]
+WIDE = ["i64", "u64", "usize", "isize"]
 
 # Shapes that were miscompiled before, plus the edges random programs rarely reach.
 FIXED = """
@@ -110,6 +116,190 @@ pub fn eight(a: i64, b: u8, c: i32, d: u32, e: u64, f: bool, g: i64, h: u8) -> i
 }
 """
 
+FIXED += """
+struct P {
+    x: i64,
+    y: f64,
+}
+struct Line {
+    from: P,
+    name: static str,
+    to: P,
+}
+enum Shape {
+    Dot,
+    Circle(f64),
+    Rect(f64, f64),
+    Named(str, P),
+}
+enum Color {
+    Red,
+    Green,
+}
+impl P {
+    fn len2(self) -> f64 { return f64.from_i64(self.x) * f64.from_i64(self.x) + self.y * self.y }
+    fn shift(inout self, by: i64) { self.x = self.x + by }
+}
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape.Dot => { return 0.0 },
+        Shape.Circle(r) => { return 3.14159 * r * r },
+        Shape.Rect(w, h) => { return w * h },
+        Shape.Named(n, p) => { return p.len2() + f64.from_usize(n.len()) },
+    }
+}
+fn make_shape(n: i64) -> Shape {
+    if n == 0 { return Shape.Dot }
+    if n == 1 { return Shape.Circle(2.0) }
+    if n == 2 { return Shape.Rect(1.5, 1e-3) }
+    return Shape.Named("héllo", P(x: n, y: 0.1))
+}
+pub fn t_area(n: i64) -> f64 { return area(make_shape(n)) }
+fn half(x: i64) -> Result<i64, str> {
+    if x % 2 != 0 { return Err("odd") }
+    return Ok(x / 2)
+}
+fn quarter(x: i64) -> Result<i64, str> contract {
+    ensure x != 6 || is_fine(result)
+} {
+    let h = half(x)?
+    return half(h)
+}
+fn is_fine(r: Result<i64, str>) -> bool {
+    return match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+fn sixth(x: i64) -> Result<i64, str> contract {
+    ensure x != 7 || is_fine(result)
+} {
+    return Ok(half(x)? / 3)
+}
+pub fn t_quarter(x: i64) -> i64 {
+    return match quarter(x) {
+        Ok(v) => v,
+        Err(e) => if e == "odd" { -1 } else { -2 },
+    }
+}
+pub fn t_sixth(x: i64) -> bool { return is_fine(sixth(x)) }
+fn choose<T>(c: bool, a: T, b: T) -> T {
+    if c { return a }
+    return b
+}
+pub fn t_generic(n: i64) -> i64 {
+    let p = choose(n > 3, P(x: n, y: 1.0), P(x: 7, y: 2.0))
+    let s = choose(n > 4, "long", "s")
+    return p.x + choose(n > 5, 100, 200) + i64.from_usize(s.len())
+}
+pub fn t_text(n: usize) -> i64 {
+    let s = "  the quick brown fox "
+    let t = s.trim().slice(4, 9)
+    let mut r: i64 = 0
+    if t == "quick" { r = r + 1 }
+    if s.contains("fox") { r = r + 2 }
+    if s.starts_with("  t") && s.ends_with("x ") && !s.contains("foxy") { r = r + 4 }
+    return r * 1000 + i64.from_u8(t.byte_at(n))
+}
+pub fn t_cut(a: usize, b: usize) -> usize { return "añb€c".slice(a, b).len() }
+pub fn t_inout(n: i64) -> i64 {
+    let mut p = P(x: n, y: 0.5)
+    p.shift(3)
+    p.shift(p.x)
+    let q = p
+    p.x = 0
+    return q.x * 10 + p.x
+}
+fn bump(inout x: i64) -> i64 {
+    x = x + 10
+    return x
+}
+fn two(a: i64, b: i64) -> i64 { return a * 1000 + b }
+pub fn t_order(n: i64) -> i64 {
+    let mut x = n
+    let a = x + bump(inout x)
+    let b = two(x, bump(inout x))
+    let c = if x < bump(inout x) { 1 } else { 0 }
+    return a ^ (b * 7) ^ (c + i64.wrapping_mul(x, bump(inout x)))
+}
+fn root(n: i64) -> Option<i64> {
+    for i in 0..10 {
+        if i * i == n { return Some(i) }
+    }
+    return None
+}
+pub fn t_leave(n: i64) -> i64 {
+    let mut total: i64 = 0
+    for i in 0..n {
+        total = total + two(total % 3, i + match root(i) {
+            Some(v) => {
+                if v == 5 { break }
+                if v == 4 && n == 99 { return total * 2 }
+                v
+            },
+            None => { continue },
+        })
+    }
+    return total
+}
+pub fn t_float(a: f64, b: f32) -> f64 {
+    let c: f32 = 1.1
+    return if a < 1.5 { a / 3.0 - f64.from_f32(b * c) } else { -a }
+}
+pub fn t_fused(a: f64, b: f64) -> f64 { return a * b + b * 0.1 - a }
+pub fn t_literals(n: i64) -> f64 {
+    if n == 0 { return 5e-324 }
+    if n == 1 { return 1.7976931348623157e308 }
+    if n == 2 { return 2.2250738585072011e-308 }
+    if n == 3 { return 9007199254740993.0 }
+    if n == 5 { return 123456789012345678901234567890.0 }
+    if n == 7 { return 0.1 }
+    if n == 8 { return 2.2250738585072014e-308 }
+    if n == 31 { return 7.2057594037927945e16 }
+    return -1.0
+}
+pub fn t_color(b: bool) -> i32 {
+    let c = if b { Color.Red } else { Color.Green }
+    if c == Color.Green { return 5 }
+    return c as i32
+}
+fn turn(l: Line) -> Line { return Line(from: l.to, name: l.name, to: l.from) }
+pub fn t_line(n: i64) -> f64 {
+    let mut l = Line(to: P(x: n, y: 0.25), name: "ab", from: P(x: 1, y: 2.0))
+    l = turn(l)
+    l.from = l.to
+    l.to.y = 3.0
+    l = Line(from: l.to, name: l.name, to: l.from)
+    return l.from.y * 100.0 + l.to.y + f64.from_i64(l.from.x) + f64.from_usize(l.name.len())
+}
+fn swapped(a: (i64, str)) -> (str, i64) {
+    let (x, y) = a
+    return (y, x)
+}
+pub fn t_tuple(n: i64) -> i64 {
+    let (s, k) = swapped((n, "abc"))
+    return k ^ i64.from_usize(s.len())
+}
+fn next(p: P) -> P contract {
+    require p.x > 0
+    ensure result.x == p.x + 1
+} {
+    if p.x == 7 { return p }
+    return P(x: p.x + 1, y: p.y)
+}
+pub fn t_contract(n: i64) -> i64 { return next(P(x: n, y: 0.0)).x }
+pub fn t_many(a: i64, b: u8, c: i32, d: u32, e: u64, f: bool, g: i64, h: u8, i: i8, j: u16, k: bool, l: i64, m: f32, n: f64, o: f64, p: f64, q: f64, r: f64, s: f64, t: f64, u: f32, v: f64, w: i16) -> f64 {
+    let x = i64.wrapping_add(a ^ l, i64.from_i8(i) * 3 - i64.from_u16(j) * 5 + i64.from_i16(w) * 7)
+    let y = if k { m + u * 2.0 } else { u - m }
+    if f { return t_many(l, h, c, d, e, false, g, b, i, j, !k, a, u, v, o, p, q, r, s, t, m, n, w) / 2.0 }
+    return f64.from_i64(x) + f64.from_f32(y) + v * 4.0 + n
+}
+pub fn t_shift(a: i64, n: u8) -> i64 { return (a << n) ^ (a >> n) }
+"""
+SMALL = ["t_area", "t_quarter", "t_sixth", "t_generic", "t_text", "t_cut", "t_inout", "t_order", "t_leave", "t_literals", "t_line", "t_tuple", "t_contract"]
+FIXED += "".join(f"pub fn to_{t}_{f}(a: {f}) -> {t} {{ return {t}.from_{f}(a) }}\npub fn as_{f}_{t}(a: {t}) -> {f} {{ return {f}.from_{t}(a) }}\n"
+                 for t in INTS for f in FLOATS)
+
 # Every checked and wrapping operation on every type, with known answers.
 ARITH = {"add": ("+", int.__add__), "sub": ("-", int.__sub__), "mul": ("*", int.__mul__)}
 FIXED += "".join(
@@ -129,16 +319,45 @@ def arith_answer(name, args):
     return str(v - 2**64 if v >= 2**63 else v)
 
 
+def conv_answer(name, v):
+    how, a, b = name.split("_")
+    if how == "as":
+        # Python rounds to f64 once; f32 needs the one step from the integer, so only small ones are certain.
+        return str(f_bits(float(v) if a == "f64" else as_f32(float(v)))) if a == "f64" or abs(v) < 2**53 else None
+    bits, signed = TYPES[a]
+    lo = -(2 ** (bits - 1)) if signed else 0
+    if math.isnan(v) or math.isinf(v) or not lo <= math.trunc(v) < lo + 2**bits:
+        return "trap"
+    v = math.trunc(v)
+    return str(v - 2**64 if v >= 2**63 else v)
+
+
+LITERALS = {0: 5e-324, 1: 1.7976931348623157e308, 2: 2.2250738585072011e-308, 3: 9007199254740993.0, 5: 123456789012345678901234567890.0,
+            7: 0.1, 8: 2.2250738585072014e-308, 31: 7.2057594037927945e16}
+
+
 class Gen:
     def __init__(self, rng):
         self.rng = rng
         self.fns = []
         self.n = 0
+        self.structs = {}
+        self.enums = {}
 
     def lit(self, ty):
         r = self.rng
         if ty == "bool":
             return r.choice(["true", "false"])
+        if ty in FLOATS:
+            return r.choice(["0.0", "1.0", "0.5", "2.0", "0.1", "3.75", "1e10", "1.5e-7", "255.9", f"{r.randint(0, 999)}.{r.randint(0, 999)}"])
+        if ty == "str":
+            return r.choice(['""', '"a"', '"ab"', '"abc"', '"b"', '" ab "', '"é€"'])
+        if ty == "Option<i64>":
+            return "None"
+        if ty in self.structs:
+            return self.build(ty, [], 0)
+        if ty in self.enums:
+            return self.build(ty, [], 0)
         bits, signed = TYPES[ty]
         top = 2 ** (bits - signed) - 1
         v = r.choice([0, 1, 2, 3, 7, bits - 1, 100, 4095, 4096, 65535])
@@ -146,47 +365,120 @@ class Gen:
             v = r.choice([top, top - 1, r.randint(0, top)])
         return str(min(v, top))
 
+    def declare(self):
+        """Structs and enums; later ones hold earlier ones."""
+        r = self.rng
+        out = []
+        for n in range(3):
+            pool = list(TYPES) + FLOATS + list(self.structs) + list(self.enums)
+            fields = [r.choice(pool) for _ in range(r.randint(1, 4))]
+            pool.append("str")  # Only a `view struct` may hold one.
+            self.structs[f"S{n}"] = fields
+            out.append(f"struct S{n} {{\n" + "".join(f"    a{i}: {t},\n" for i, t in enumerate(fields)) + "}\n")
+            variants = [[r.choice(pool) for _ in range(r.randint(0, 2))] for _ in range(r.randint(1, 3))] + [[r.choice(INTS)]]
+            self.enums[f"E{n}"] = variants
+            out.append(f"enum E{n} {{\n" + "".join(f"    V{i}{'(' + ', '.join(ts) + ')' if ts else ''},\n" for i, ts in enumerate(variants)) + "}\n")
+        return "".join(out)
+
+    def build(self, ty, env, d):
+        r = self.rng
+        if ty in self.structs:
+            order = list(enumerate(self.structs[ty]))
+            r.shuffle(order)
+            return f"{ty}({', '.join(f'a{i}: {self.expr(t, env, d)}' for i, t in order)})"
+        if ty in self.enums:
+            v = r.randrange(len(self.enums[ty]))
+            args = ", ".join(self.expr(t, env, d) for t in self.enums[ty][v])
+            return f"{ty}.V{v}" + (f"({args})" if args else "")
+        return f"Some({self.expr('i64', env, d)})"
+
+    def matched(self, ty, env, d):
+        """A `match` on an enum or an Option that gives a value of type `ty`."""
+        r = self.rng
+        on = r.choice(list(self.enums) + ["Option<i64>"])
+        scrut = self.expr(on, env, d, False)
+        if scrut.startswith(("None", "Some", "E")) or "(" in scrut:
+            self.n += 1
+            scrut = f"({scrut})"
+        arms = []
+        cases = [("None", []), ("Some", ["i64"])] if on == "Option<i64>" else [(f"{on}.V{i}", ts) for i, ts in enumerate(self.enums[on])]
+        for name, ts in cases:
+            binds = []
+            for t in ts:
+                self.n += 1
+                binds.append((f"b{self.n}", t))
+            arms.append(f"{name}{'(' + ', '.join(b for b, _ in binds) + ')' if binds else ''} => {self.expr(ty, env + binds, d)}")
+        return f"match {scrut} {{ {', '.join(arms)} }}"
+
     def expr(self, ty, env, depth, typed=True):
         """`typed` is false where the context gives a literal no type."""
         r = self.rng
         names = [n for n, t in env if t == ty]
+        # Fields of local structs count as names.
+        names += [f"{n}.a{i}" for n, t in env if t in self.structs for i, ft in enumerate(self.structs[t]) if ft == ty]
+        plain = ty in TYPES
         if depth <= 0 or r.random() < 0.15:
             if names and (not typed or r.random() < 0.7):
                 return r.choice(names)
-            if typed or ty == "i64":
-                return self.lit(ty)
-            return f"{ty}.from_i64({self.lit('u8')})" if ty != "bool" else "(1 == 1)"
+            if ty in ("Option<i64>",) and not typed:
+                return "root(4)"
+            if typed or not plain or ty == "i64":
+                return self.lit(ty) if typed or ty != "f32" else "f32.from_f64(0.5)"
+            return f"{ty}.from_i64({self.lit('u8') if ty != 'i8' else 7})" if ty != "bool" else "(1 == 1)"
         d = depth - 1
         k = r.random()
+        callees = [f for f in self.fns if f[2] == ty and not f[3]]
+        if callees and k > 0.94:
+            name, params, _, _ = r.choice(callees)
+            return f"{name}({', '.join(self.expr(t, env, min(d, 1)) for t in params)})"
+        if typed and k > 0.90:
+            return self.matched(ty, env, min(d, 1))
+        if typed and k > 0.84:
+            return f"if {self.expr('bool', env, d)} {{ {self.expr(ty, env, d)} }} else {{ {self.expr(ty, env, d)} }}"
+        if ty == "str":
+            if k < 0.3:
+                return f"{self.expr('str', env, d)}.trim()"
+            return r.choice(names) if names else self.lit(ty)
+        if ty in self.structs or ty in self.enums or ty == "Option<i64>":
+            return r.choice(names) if names and k < 0.3 else self.build(ty, env, d)
+        if ty in FLOATS:
+            if k < 0.55:
+                return f"({self.expr(ty, env, d, typed)} {r.choice('+-*/')} {self.expr(ty, env, d)})"
+            if k < 0.65:
+                return f"(-{self.expr(ty, env, d, typed)})"
+            src = r.choice([t for t in INTS + FLOATS if t != ty])
+            return f"{ty}.from_{src}({self.expr(src, env, d, False)})"
         if ty == "bool":
-            if k < 0.6:
-                t = r.choice(INTS)
+            if k < 0.45:
+                t = r.choice(INTS + FLOATS)
                 return f"({self.expr(t, env, d, False)} {r.choice(['==', '!=', '<', '<=', '>', '>='])} {self.expr(t, env, d)})"
-            if k < 0.9:
+            if k < 0.55:
+                return f"({self.expr('str', env, d)} {r.choice(['==', '!='])} {self.expr('str', env, d)})"
+            if k < 0.6:
+                return f"{self.expr('str', env, 0)}.{r.choice(['contains', 'starts_with', 'ends_with'])}({self.expr('str', env, d)})"
+            if k < 0.8:
                 return f"({self.expr('bool', env, d)} {r.choice(['&&', '||'])} {self.expr('bool', env, d)})"
             return f"!{self.expr('bool', env, d)}"
-        if k < 0.55:
+        if ty == "usize" and k < 0.1:
+            return f"{self.expr('str', env, 0)}.len()"
+        if k < 0.52:
             op = r.choice(["+", "-", "+", "-", "*", "/", "%", "&", "|", "^", "&", "^"])
-            if op in "+-*" and r.random() < (0.3 if TYPES[ty][1] else 0.8):
+            if op in "+-*" and r.random() < (0.3 if TYPES[ty] in ((64, True), (32, True)) else 0.8):
                 return f"{ty}.wrapping_{ {'+': 'add', '-': 'sub', '*': 'mul'}[op]}({self.expr(ty, env, d)}, {self.expr(ty, env, d)})"
             # Mostly small right-hand sides: a program that always traps compares nothing.
             if op in "*/%" and r.random() < 0.85:
                 return f"({self.expr(ty, env, d, typed)} {op} {r.choice([1, 2, 3, 7, 10, 64])})"
             return f"({self.expr(ty, env, d, typed)} {op} {self.expr(ty, env, d)})"
-        if k < 0.65:
+        if k < 0.62:
             amt = str(r.randrange(TYPES[ty][0])) if r.random() < 0.9 else self.expr(ty, env, 0)
             return f"({self.expr(ty, env, d, typed)} {r.choice(['<<', '>>'])} {amt})"
-        if k < 0.78:
+        if k < 0.76:
             src = r.choice([t for t in INTS if t != ty])
             return f"{ty}.from_{src}({self.expr(src, env, d, False)})"
-        if k < 0.84 and TYPES[ty][1]:
+        if k < 0.78:
+            return f"{ty}.from_f64({self.expr('f64', env, 0)})"
+        if TYPES[ty][1]:
             return f"(-{self.expr(ty, env, d, typed)})"
-        if k < 0.92 and typed:
-            return f"if {self.expr('bool', env, d)} {{ {self.expr(ty, env, d)} }} else {{ {self.expr(ty, env, d)} }}"
-        callees = [f for f in self.fns if f[2] == ty]
-        if callees:
-            name, params, _ = r.choice(callees)
-            return f"{name}({', '.join(self.expr(t, env, min(d, 1)) for t in params)})"
         return self.expr(ty, env, d, typed)
 
     def block(self, env, muts, depth, loop, ind):
@@ -198,7 +490,7 @@ class Gen:
         for _ in range(r.randint(1, 3)):
             k = r.random()
             if k < 0.35:
-                ty = r.choice(list(TYPES))
+                ty = r.choice(self.all_types())
                 self.n += 1
                 name = f"v{self.n}"
                 mut = r.random() < 0.6
@@ -208,7 +500,20 @@ class Gen:
                     muts.append((name, ty))
             elif k < 0.65 and muts:
                 name, ty = r.choice(muts)
-                out.append(f"{pad}{name} = {self.expr(ty, env, 3)}")
+                changers = [f for f in self.fns if f[3] == ty]
+                if ty in self.structs and r.random() < 0.4:
+                    i = r.randrange(len(self.structs[ty]))
+                    out.append(f"{pad}{name}.a{i} = {self.expr(self.structs[ty][i], env, 2)}")
+                elif changers and r.random() < 0.5:
+                    fname, params, ret, _ = r.choice(changers)
+                    self.n += 1
+                    # The first argument is the `inout` one, so the others must leave it alone.
+                    rest = [e for e in env if e[0] != name]
+                    args = "".join(", " + self.expr(t, rest, 1) for t in params[1:])
+                    out.append(f"{pad}let v{self.n}: {ret} = {fname}(inout {name}{args})")
+                    env.append((f"v{self.n}", ret))
+                else:
+                    out.append(f"{pad}{name} = {self.expr(ty, env, 3)}")
             elif k < 0.8 and depth > 0:
                 out.append(f"{pad}if {self.expr('bool', env, 2)} {{")
                 out += self.block(env, muts, depth - 1, loop, ind + 1)
@@ -218,7 +523,7 @@ class Gen:
                 out.append(f"{pad}}}")
             elif k < 0.88 and depth > 0:
                 self.n += 1
-                i = f"i{self.n}"
+                i = f"at{self.n}"
                 dots = r.choice(["..", "..="])
                 out.append(f"{pad}for {i} in {r.randint(0, 3)}{dots}{r.randint(0, 6)} {{")
                 out += self.block(env + [(i, "i64")], muts, depth - 1, True, ind + 1)
@@ -234,26 +539,53 @@ class Gen:
                 out.append(f"{pad}if {self.expr('bool', env, 1)} {{ {r.choice(['break', 'continue'])} }}")
         return out or [f"{pad}assert(true)"]
 
-    def function(self):
+    def all_types(self):
+        return list(TYPES) + FLOATS + ["str", "Option<i64>"] + list(self.structs) * 2 + list(self.enums) * 2
+
+    def function(self, inner):
+        """An inner function takes and returns anything; the others are what C and JavaScript call."""
         r = self.rng
-        params = [r.choice(list(TYPES)) for _ in range(r.randint(1, 4))]
-        ret = r.choice(list(TYPES))
+        pool = self.all_types() if inner else list(TYPES) + FLOATS
+        params = [r.choice(pool) for _ in range(r.randint(1, 3 if inner else 4))]
+        ret = r.choice(pool)
+        inout = params[0] if inner and r.random() < 0.4 else None
         name = f"f{len(self.fns)}"
         env = [(f"p{i}", t) for i, t in enumerate(params)]
         self.n += 1
         acc = f"r{self.n}"
         body = [f"    let mut {acc}: {ret} = {self.expr(ret, env, 2)}"]
         env.append((acc, ret))
-        body += self.block(env, [(acc, ret)], 2, False, 1)
+        body += self.block(env, [(acc, ret)] + ([("p0", inout)] if inout else []), 2, False, 1)
         body.append(f"    return {self.expr(ret, env, 3)}")
-        self.fns.append((name, params, ret))
-        sig = ", ".join(f"p{i}: {t}" for i, t in enumerate(params))
-        return f"pub fn {name}({sig}) -> {ret} {{\n" + "\n".join(body) + "\n}\n"
+        self.fns.append((name, params, ret, inout))
+        sig = ", ".join(f"{'inout ' if inout and i == 0 else ''}p{i}: {t}" for i, t in enumerate(params))
+        return f"{'' if inner else 'pub '}fn {name}({sig}) -> {ret} {{\n" + "\n".join(body) + "\n}\n"
+
+
+def small(ty, rng):
+    return rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 31, 40, 99])
+
+
+def as_f32(v):
+    try:
+        return struct.unpack("f", struct.pack("f", v))[0]
+    except OverflowError:
+        return math.copysign(math.inf, v)
+
+
+def f_bits(v):
+    return struct.unpack("<q", struct.pack("<d", v))[0]
 
 
 def edge(ty, rng):
     if ty == "bool":
         return rng.randint(0, 1)
+    if ty in FLOATS:
+        v = rng.choice([0.0, -0.0, 1.0, 0.5, -1.5, 2.0, 255.0, 256.0, -128.9, -129.0, 0.1, 1e10, 3e-9, rng.uniform(-1000, 1000), rng.uniform(-1e20, 1e20)])
+        if rng.random() < 0.25:
+            v = rng.choice([math.inf, -math.inf, math.nan, 5e-324, 1.7e308, 2147483647.0, 2147483648.0, -2147483649.0, 4294967295.5, 4294967296.0,
+                            9223372036854774784.0, 9223372036854775808.0, -9223372036854775808.0, -9223372036854777856.0, 18446744073709549568.0, 18446744073709551616.0, -0.99])
+        return v if ty == "f64" else as_f32(v)
     bits, signed = TYPES[ty]
     lo, hi = (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1) if signed else (0, 2**bits - 1)
     v = rng.choice([0, 1, 2, 3, 5, 7, 8, 31, 32, 63, 64, 100, 255, -1, -2, rng.randint(-1000, 1000), rng.randint(-1000, 1000)])
@@ -263,6 +595,8 @@ def edge(ty, rng):
 
 
 def c_lit(ty, v):
+    if ty in FLOATS:
+        return f"({CTYPE[ty]})from_bits({f_bits(v) % 2**64}ULL)"
     if ty == "i64":
         return f"(int64_t){v % 2**64}ULL"
     return f"({CTYPE[ty]}){v % 2**64}ULL"
@@ -271,13 +605,18 @@ def c_lit(ty, v):
 # A trap kills the child; the parent records it and carries on after that case.
 HOST = """#include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 %(decls)s
 typedef struct { int64_t v; int done; } Res;
+static inline double from_bits(uint64_t b) { double d; memcpy(&d, &b, sizeof(d)); return d; }
+/* Every NaN counts as the same. */
+static inline int64_t bits_of(double d) { int64_t b = 0; if (d == d) { memcpy(&b, &d, sizeof(b)); } else { b = 1; } return b; }
 /* Exit instead of crashing: a crash report per trap would take most of the run time. */
 static void on_trap(int sig) { _exit(100 + sig); }
 int main(void) {
@@ -314,14 +653,19 @@ int main(void) {
 """
 
 WASM = """const fs = require("fs");
+const view = new DataView(new ArrayBuffer(8));
+const fromBits = (b) => (view.setBigInt64(0, BigInt(b)), view.getFloat64(0));
+const bitsOf = (d) => (view.setFloat64(0, d), view.getBigInt64(0));
 const cases = JSON.parse(fs.readFileSync(process.argv[3]));
 WebAssembly.instantiate(fs.readFileSync(process.argv[2])).then(({ instance }) => {
   for (const [name, args, ptys, ret] of cases) {
     let out;
     try {
-      const wide = (t) => t === "i64" || t === "u64";
-      const r = instance.exports[name](...args.map((a, i) => (wide(ptys[i]) ? BigInt(a) : Number(a) | 0)));
-      if (wide(ret)) out = BigInt.asIntN(64, r).toString();
+      const wide = (t) => t === "i64" || t === "u64" || t === "usize" || t === "isize";
+      const float = (t) => t === "f64" || t === "f32";
+      const r = instance.exports[name](...args.map((a, i) => (float(ptys[i]) ? fromBits(a) : wide(ptys[i]) ? BigInt(a) : Number(a) | 0)));
+      if (float(ret)) out = (Number.isNaN(r) ? 1n : bitsOf(r)).toString();
+      else if (wide(ret)) out = BigInt.asIntN(64, r).toString();
       else out = (ret === "u32" ? r >>> 0 : r).toString();
     } catch (e) {
       if (!(e instanceof WebAssembly.RuntimeError)) throw e;
@@ -343,8 +687,8 @@ def run(cmd):
 def host(cc, work, tag, prefix, sigs, cases, link):
     decls = "\n".join(f"extern {CTYPE[r]} {prefix}{n}({', '.join(CTYPE[t] for t in ps)});" for n, ps, r in sigs)
     body = "\n".join(
-        f"                case {i}: res[i].v = (int64_t){prefix}{n}({', '.join(c_lit(t, a) for t, a in zip(ps, args))}); break;"
-        for i, (n, args, ps, _) in enumerate(cases)
+        f"                case {i}: res[i].v = {'bits_of' if r in FLOATS else '(int64_t)'}({prefix}{n}({', '.join(c_lit(t, a) for t, a in zip(ps, args))})); break;"
+        for i, (n, args, ps, r) in enumerate(cases)
     )
     src = work / f"host_{tag}.c"
     src.write_text(HOST % {"decls": decls, "n": len(cases), "cases": body})
@@ -369,13 +713,19 @@ def main():
     work = ROOT / a.work
     work.mkdir(parents=True, exist_ok=True)
     src = work / "gen.faro"
-    src.write_text(FIXED + "".join(gen.function() for _ in range(a.functions)))
+    # Two inner functions for each one that gets called.
+    src.write_text(FIXED + gen.declare() + "".join(gen.function(i % 3 != 2) for i in range(a.functions * 3)))
     i64 = "i64"
     sigs = [("for_sum", [i64], i64), ("for_incl_u8", ["u8"], i64), ("for_invariant", [i64, "u8"], i64), ("pick", [i64], i64), ("pick_bool", ["bool"], i64),
             ("guarded", [i64, i64], i64), ("trap_only", [i64, i64], i64), ("hidden_param", [i64], i64), ("fold_i32", ["i32"], "i32"), ("fold_u8", ["u8"], "u8"), ("fold_u32", ["u32"], "u32"), ("asserted", ["i32"], "i32"), ("fact", [i64], i64), ("many_locals", [i64, i64], i64),
-            ("eight", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8"], i64)] + gen.fns
+            ("eight", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8"], i64)] + [(n, ps, r) for i, (n, ps, r, _) in enumerate(gen.fns) if i % 3 == 2]
+    sigs += [(n, [i64], i64) for n in ("t_quarter", "t_generic", "t_inout", "t_order", "t_leave", "t_tuple", "t_contract")]
+    sigs += [("t_area", [i64], "f64"), ("t_literals", [i64], "f64"), ("t_line", [i64], "f64"), ("t_sixth", [i64], "bool"), ("t_text", ["usize"], i64), ("t_cut", ["usize", "usize"], "usize"),
+             ("t_float", ["f64", "f32"], "f64"), ("t_fused", ["f64", "f64"], "f64"), ("t_color", ["bool"], "i32"),
+             ("t_many", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8", "i8", "u16", "bool", i64, "f32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f32", "f64", "i16"], "f64"), ("t_shift", [i64, "u8"], i64)]
+    sigs += [s for t in INTS for f in FLOATS for s in ((f"to_{t}_{f}", [f], t), (f"as_{f}_{t}", [t], f))]
     sigs += [(f"{kind}_{op}_{t}", [t, t], t) for kind in ("chk", "wrap") for op in ARITH for t in INTS]
-    cases = [(n, [edge(t, rng) for t in ps], ps, r) for n, ps, r in sigs for _ in range(a.calls)]
+    cases = [(n, [small(t, rng) if n in SMALL else edge(t, rng) for t in ps], ps, r) for n, ps, r in sigs for _ in range(a.calls)]
 
     results = {}
     run([a.faroc, "build", "--emit=lib", "--prefix", "c", "-o", work / "libc11.a", src])
@@ -391,7 +741,7 @@ def main():
         p = run([a.faroc, "build", "--emit=wasm", "-o", work / "gen.wasm", src])
         if p.stderr:
             sys.exit(f"wasm left functions out:\n{p.stderr}")
-        (work / "cases.json").write_text(json.dumps([(n, [str(v) for v in args], ps, r) for n, args, ps, r in cases]))
+        (work / "cases.json").write_text(json.dumps([(n, [str(f_bits(v) if t in FLOATS else v) for t, v in zip(ps, args)], ps, r) for n, args, ps, r in cases]))
         (work / "run.js").write_text(WASM)
         results["wasm"] = run(["node", work / "run.js", work / "gen.wasm", work / "cases.json"]).stdout.split()
     else:
@@ -402,7 +752,11 @@ def main():
         got = {b: r[i] for b, r in results.items()}
         if n.startswith(("chk_", "wrap_")):
             got["expected"] = arith_answer(n, args)
-        if len(set(got.values())) != 1:
+        if n.startswith(("to_", "as_")):
+            got["expected"] = conv_answer(n, args[0])
+        if n == "t_literals":
+            got["expected"] = str(f_bits(LITERALS.get(args[0], -1.0)))
+        if len(set(v for v in got.values() if v is not None)) != 1:
             bad += 1
             if bad <= 10:
                 print(f"MISMATCH {n}({', '.join(map(str, args))}): {got}")

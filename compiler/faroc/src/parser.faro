@@ -1957,13 +1957,24 @@ fn p_at_if_stmt(p: Parser) -> bool {
     while at < p.tokens.len() && p.tokens[at].kind == TokKind.KwIf {
         let mut depth: i64 = 0
         let mut open = true
+        // The braces still to come that belong to a `match` or an `if` inside the condition.
+        let mut inner: i64 = 0
+        let first = at
         while open && at < p.tokens.len() {
             let k = p.tokens[at].kind
+            if depth == 0 && at > first && (k == TokKind.KwMatch || k == TokKind.KwUnsafe) {
+                inner = inner + 1
+            } else if depth == 0 && at > first && k == TokKind.KwIf {
+                inner = inner + if p.tokens[at - 1].kind == TokKind.KwElse { 1 } else { 2 }
+            }
             if k == TokKind.LBrace || k == TokKind.LParen || k == TokKind.LBracket {
                 depth = depth + 1
             } else if k == TokKind.RBrace || k == TokKind.RParen || k == TokKind.RBracket {
                 depth = depth - 1
-                open = depth > 0 || k != TokKind.RBrace
+                if depth == 0 && k == TokKind.RBrace {
+                    open = inner > 0
+                    inner = inner - 1
+                }
             }
             at = at + 1
         }
