@@ -30,6 +30,11 @@ struct Cg {
     used_tco: bool,
     mutated: Vec<String>,
     extra_decls: StringBuilder,
+    // `--coverage`: the counters written so far, as C initializers.
+    is_covered: bool,
+    cov_sites: StringBuilder,
+    // `--debug`: the variables of the function at hand.
+    dbg_vars: Vec<VarEntry>,
 }
 
 struct ExprRes {
@@ -81,14 +86,18 @@ fn cg_alloc_var(inout cg: Cg, name: str, ty: TypeRef, is_inout: bool) -> String 
     sb.push_str("_")
     sb.push_str(id.to_string().as_str())
     let cname = sb.finish()
-    cg.vars.push(VarEntry(
+    let entry = VarEntry(
         name: name.to_string(),
         c_name: cname.as_str().to_string(),
         ty: ty,
         is_inout: is_inout,
         is_borrowed: false,
         scope_depth: depth,
-    ))
+    )
+    cg.vars.push(entry)
+    if cg.debug_lines && name.len() > 0 && !name.starts_with("__") {
+        cg.dbg_vars.push(entry)
+    }
     return cname
 }
 
@@ -1982,6 +1991,9 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                             sig_len: 0,
                             array_len: 0,
                         )
+                    }
+                    if ast_str_eq(mname, "run") {
+                        return cg_i32_res_ty()
                     }
                     if ast_str_eq(mname, "install_sigint_handler") {
                         return type_ref_unit()
@@ -5757,6 +5769,14 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     ),
                 )
             }
+            if ast_str_eq(mname, "run") && e.arg_len == 2 {
+                let r0 = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start)], type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+                let r1 = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + 1)], type_ref_unit(), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str(String.concat(["FaroRes_I32 ", tmp.as_str(), " = faro_sh_process_run(", r0.c_expr.as_str(), ", ", r1.c_expr.as_str(), ");\n"]).as_str())
+                return ExprRes(c_expr: tmp, ty: cg_i32_res_ty())
+            }
             if ast_str_eq(mname, "install_sigint_handler") && e.arg_len == 0 {
                 cg_push_indent(inout out, indent)
                 out.push_str("faro_process_install_sigint_handler();\n")
@@ -7630,6 +7650,77 @@ fn cg_emit_line_directive(inout sb: StringBuilder, line: i64, file_name: str) {
     sb.push_str("\"\n")
 }
 
+// Each line of C after `#line n` counts as one more line of the source. Gives all of them the line
+// of their statement.
+fn cg_pin_lines(text: str) -> String {
+    let mut sb = StringBuilder.new()
+    let mut mark = ""
+    let mut from: usize = 0
+    while from < text.len() {
+        let to = tc_find_byte(text, 0x0A, from) + 1
+        let row = text.slice(from, if to > text.len() { text.len() } else { to })
+        from = to
+        if row.starts_with("#line ") {
+            // `#line 12` keeps the file name.
+            mark = row.slice(0, tc_find_byte(row, 0x20, 6))
+        } else if mark.len() > 0 {
+            sb.push_str(mark)
+            sb.push_str("\n")
+        }
+        sb.push_str(row)
+    }
+    return sb.finish()
+}
+
+// What the debugger must know about a type that holds values of other types: their names here and in C.
+fn cg_debug_type(prog: Program, ty: TypeRef, inout seen: Map<String, bool>, inout out: Vec<String>) {
+    let shown = tc_ty(prog, ty)
+    let k = ty.kind
+    let is_map = k == TypeKind.TyMap
+    if !(k == TypeKind.TyVec || k == TypeKind.TySlice || k == TypeKind.TyArray || k == TypeKind.TyOption || k == TypeKind.TyResult || is_map) || seen.contains(shown.as_str()) {
+        return
+    }
+    let _ = seen.insert(shown, true)
+    let a = if is_map { cg_map_key_ty(ty) } else if k == TypeKind.TyResult { cg_result_ok_ty(prog, ty) } else { cg_elem_ty_of(prog, ty) }
+    let b = if is_map { cg_val_ty_of_map(prog, ty) } else if k == TypeKind.TyResult { cg_result_err_ty(prog, ty) } else { type_ref_unit() }
+    out.push(String.concat(["E\t", shown.as_str(), "\t", tc_ty(prog, a).as_str(), "\t", cg_c_type(prog, a).as_str(), "\t", tc_ty(prog, b).as_str(), "\t", cg_c_type(prog, b).as_str()]))
+    cg_debug_type(prog, a, inout seen, inout out)
+    cg_debug_type(prog, b, inout seen, inout out)
+}
+
+// `faro_debug_info`: the names and types of the source, for `runtime/faro_lldb.py`.
+fn cg_emit_debug_info(prog: Program, vars: Vec<String>, inout seen: Map<String, bool>, inout sb: StringBuilder) {
+    let mut rows = vars
+    for s in prog.structs {
+        for i in 0..s.field_len {
+            let f = prog.fields[usize.from_i64(s.field_start + i)]
+            rows.push(String.concat(["F\t", s.name.as_str(), "\t", f.name.as_str(), "\t", tc_ty(prog, f.ty).as_str()]))
+            cg_debug_type(prog, f.ty, inout seen, inout rows)
+        }
+    }
+    for e in prog.enums {
+        for i in 0..e.var_len {
+            let v = prog.enum_variants[usize.from_i64(e.var_start + i)]
+            for j in 0..v.field_len {
+                let ty = prog.fields[usize.from_i64(v.field_start + j)].ty
+                rows.push(String.concat(["P\t", e.name.as_str(), "\t", v.name.as_str(), "\t", j.to_string().as_str(), "\t", tc_ty(prog, ty).as_str()]))
+                cg_debug_type(prog, ty, inout seen, inout rows)
+            }
+        }
+    }
+    sb.push_str("const char faro_debug_info[] =\n")
+    for row in rows {
+        sb.push_str("    ")
+        cg_emit_raw_c_str_lit(inout sb, String.concat(row.as_str(), "\n").as_str())
+        sb.push_str("\n")
+    }
+    sb.push_str("    \"\";\n")
+}
+
+fn cg_i32_res_ty() -> TypeRef {
+    return TypeRef(kind: TypeKind.TyResult, name: "IoErr".to_string(), elem_name: "i32".to_string(), elem_kind: TypeKind.TyI32, sig_start: 0, sig_len: 0, array_len: 0)
+}
+
 fn cg_no_place() -> String {
     return "\"\", 0u".to_string()
 }
@@ -7655,6 +7746,14 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
     cg_set_place(inout cg, s.line)
     if cg.debug_lines && s.line > 0 && cg.cur_file_name.len() > 0 {
         cg_emit_line_directive(inout out, s.line, cg.cur_file_name.as_str())
+    }
+    if cg.is_covered && s.line > 0 {
+        let id = stmt_id.to_string()
+        cg_push_indent(inout out, indent)
+        out.push_str(tc_cat("FARO_COV(", id.as_str(), ");\n", "", "").as_str())
+        cg.cov_sites.push_str(tc_cat("    { ", id.as_str(), "u, ", s.line.to_string().as_str(), "u, ").as_str())
+        cg_emit_raw_c_str_lit(inout cg.cov_sites, cg.cur_file_name.as_str())
+        cg.cov_sites.push_str(" },\n")
     }
 
     if s.kind == StmtKind.StmtLet && ast_str_eq(s.field_name.as_str(), "inout") {
@@ -8702,6 +8801,11 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("    FaroRes_Proc r;\n    r.is_ok = false;\n    r.ok.code = 0;\n    r.ok.stdout_str = faro_str_static(\"\", 0);\n    r.ok.stderr_str = faro_str_static(\"\", 0);\n    r.err = 0;\n")
     sb.push_str("    FaroSlice sl = faro_vec_as_slice(args);\n")
     sb.push_str("    if (faro_process_exec(prog, sl, &r.ok.code, &r.ok.stdout_str, &r.ok.stderr_str, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(prog);\n    faro_vec_drop(args);\n    return r;\n}\n\n")
+
+    sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_I32 faro_sh_process_run(FaroStr prog, FaroVec args) {\n")
+    sb.push_str("    FaroRes_I32 r;\n    r.is_ok = false;\n    r.ok = 0;\n    r.err = 0;\n")
+    sb.push_str("    r.is_ok = faro_process_run(prog, faro_vec_as_slice(args), &r.ok, &r.err);\n")
     sb.push_str("    faro_str_drop(prog);\n    faro_vec_drop(args);\n    return r;\n}\n\n")
 
     sb.push_str("FARO_MAYBE_UNUSED static inline void faro_sh_io_print(FaroStr s) { faro_io_print(s); faro_str_drop(s); }\n")
@@ -10525,6 +10629,7 @@ fn cg_emit_fn_body(prog: Program, inout cg: Cg, fdef: FnDef, inout sb: StringBui
             is_borrowed: false,
             scope_depth: 0,
         ))
+        cg.dbg_vars.push(cg.vars[cg.vars.len() - 1])
         i = i + 1
     }
 
@@ -10722,6 +10827,9 @@ fn cg_infer_closure_ret_types(inout prog: Program) {
                 used_tco: false,
         mutated: Vec.new(),
                 extra_decls: StringBuilder.new(),
+        is_covered: false,
+        cov_sites: StringBuilder.new(),
+        dbg_vars: Vec.new(),
             )
             let mut pi: i64 = 0
             while pi < fdef.param_len {
@@ -11116,6 +11224,9 @@ fn cg_resolve_closure_at(inout prog: Program, fidx: usize, outer_vars: Vec<VarEn
         used_tco: false,
         mutated: Vec.new(),
         extra_decls: StringBuilder.new(),
+        is_covered: false,
+        cov_sites: StringBuilder.new(),
+        dbg_vars: Vec.new(),
     )
     ci = 0
     while ci < cap_names.len() {
@@ -11464,6 +11575,9 @@ fn cg_resolve_closures(inout prog: Program) {
                 used_tco: false,
         mutated: Vec.new(),
                 extra_decls: StringBuilder.new(),
+        is_covered: false,
+        cov_sites: StringBuilder.new(),
+        dbg_vars: Vec.new(),
             )
             let mut pi: i64 = 0
             while pi < fdef.param_len {
@@ -12902,6 +13016,9 @@ fn mono_finish_fn_body(src: Program, inout ms: MonoState, orig_idx: usize, dst_i
         used_tco: false,
         mutated: Vec.new(),
         extra_decls: StringBuilder.new(),
+        is_covered: false,
+        cov_sites: StringBuilder.new(),
+        dbg_vars: Vec.new(),
     )
     let mut pi: i64 = 0
     while pi < dst_f.param_len {
@@ -13062,6 +13179,9 @@ fn cg_monomorphize_program(src: Program) -> Program {
         used_tco: false,
         mutated: Vec.new(),
         extra_decls: StringBuilder.new(),
+        is_covered: false,
+        cov_sites: StringBuilder.new(),
+        dbg_vars: Vec.new(),
     )
     ms.dst.traits = src.traits
     let mut sti: usize = 0
@@ -13334,6 +13454,32 @@ fn cg_ends_part(name: str) -> bool {
     return h % 4 == 0
 }
 
+// Files that the program writes when it ends: how often each statement ran, and where the time went.
+pub struct CgWatch {
+    pub coverage: String,
+    pub profile: String,
+}
+
+fn cg_no_watch() -> CgWatch {
+    return CgWatch(coverage: "".to_string(), profile: "".to_string())
+}
+
+// `Point.norm` for `Point__norm`, and where a closure stands.
+fn cg_shown_fn(f: FnDef) -> String uses [Alloc] {
+    if f.is_closure || f.name.as_str().starts_with("__") {
+        return String.concat(["closure@", f.file_name.as_str(), ":", (f.decl_line + 1).to_string().as_str()])
+    }
+    let name = f.name.as_str()
+    let mut i: usize = 1
+    while i + 2 < name.len() {
+        if name.byte_at(i) == 0x5F && name.byte_at(i + 1) == 0x5F {
+            return String.concat([name.slice(0, i), ".", name.slice(i + 2, name.len())])
+        }
+        i = i + 1
+    }
+    return f.name
+}
+
 fn cg_emit_c11_impl(
     raw_prog: Program,
     check_leaks: bool,
@@ -13345,6 +13491,7 @@ fn cg_emit_c11_impl(
     elide_fns: Vec<String>,
     filter_pat: str,
     json_out: bool,
+    watch: CgWatch,
 ) -> String {
     let prog = cg_prepare_program(raw_prog)
     let mut sb = StringBuilder.new()
@@ -13371,9 +13518,14 @@ fn cg_emit_c11_impl(
         used_tco: false,
         mutated: Vec.new(),
         extra_decls: StringBuilder.new(),
+        is_covered: false,
+        cov_sites: StringBuilder.new(),
+        dbg_vars: Vec.new(),
     )
 
     let mut bodies_sb = StringBuilder.new()
+    let mut dbg_rows: Vec<String> = Vec.new()
+    let mut dbg_seen: Map<String, bool> = Map.new()
     let mut parts: Vec<String> = Vec.new()
     let mut i: usize = 0
     let reads_pure = cg_read_methods_are_pure(prog)
@@ -13388,13 +13540,33 @@ fn cg_emit_c11_impl(
             cg.next_id = 0
             cg.at = cg_no_place()
             cg_set_place(inout cg, fdef.decl_line + 1)
-            if debug_lines && fdef.file_name.len() > 0 && !ast_str_eq(fdef.file_name.as_str(), ast_made_file()) {
-                cg_emit_line_directive(inout bodies_sb, fdef.decl_line + 1, fdef.file_name.as_str())
+            let mut fn_sb = StringBuilder.new()
+            let has_lines = debug_lines && fdef.file_name.len() > 0 && !ast_str_eq(fdef.file_name.as_str(), ast_made_file())
+            if has_lines {
+                cg_emit_line_directive(inout fn_sb, fdef.decl_line + 1, fdef.file_name.as_str())
             }
-            cg_emit_fn_sig(prog, fdef, freestanding, lib_mode, inout bodies_sb)
-            bodies_sb.push_str(" {\n")
-            cg_emit_fn_body(prog, inout cg, fdef, inout bodies_sb)
-            bodies_sb.push_str("}\n\n")
+            cg_emit_fn_sig(prog, fdef, freestanding, lib_mode, inout fn_sb)
+            fn_sb.push_str(" {\n")
+            cg.is_covered = watch.coverage.len() > 0 && !fdef.is_test && fdef.file_name.len() > 0 && !ast_str_eq(fdef.file_name.as_str(), ast_made_file())
+            if watch.profile.len() > 0 {
+                fn_sb.push_str(tc_cat("    FARO_PROF(", i.to_string().as_str(), "u);\n", "", "").as_str())
+            }
+            cg.dbg_vars = Vec.new()
+            cg_emit_fn_body(prog, inout cg, fdef, inout fn_sb)
+            fn_sb.push_str("}\n")
+            let fn_c = fn_sb.finish()
+            if has_lines {
+                bodies_sb.push_str(cg_pin_lines(fn_c.as_str()).as_str())
+                bodies_sb.push_str("#line 1 \"<generated>\"\n")
+                let c_fn = cg_fn_c_name(fdef, freestanding)
+                for v in cg.dbg_vars {
+                    dbg_rows.push(String.concat(["V\t", c_fn.as_str(), "\t", v.c_name.as_str(), "\t", v.name.as_str(), "\t", tc_ty(prog, v.ty).as_str()]))
+                    cg_debug_type(prog, v.ty, inout dbg_seen, inout dbg_rows)
+                }
+            } else {
+                bodies_sb.push_str(fn_c.as_str())
+            }
+            bodies_sb.push_str("\n")
             if !freestanding && !lib_mode && bodies_sb.len() > CG_PART_BYTES && cg_ends_part(fdef.name.as_str()) {
                 let mut part = StringBuilder.new()
                 part.push_str(cg.extra_decls.finish().as_str())
@@ -13412,6 +13584,9 @@ fn cg_emit_c11_impl(
     parts.push(last.finish())
 
     cg_emit_statics_and_externs(prog, parts.len() > 1, inout sb)
+    if watch.coverage.len() > 0 {
+        sb.push_str("extern _Atomic uint64_t faro_cov_n[];\n")
+    }
 
     i = 0
     while i < prog.fns.len() {
@@ -13465,8 +13640,36 @@ fn cg_emit_c11_impl(
         return sb.finish()
     }
 
+    if debug_lines {
+        cg_emit_debug_info(prog, dbg_rows, inout dbg_seen, inout sb)
+    }
+    if watch.coverage.len() > 0 {
+        sb.push_str(tc_cat("_Atomic uint64_t faro_cov_n[", (prog.stmts.len() + 1).to_string().as_str(), "];\n", "", "").as_str())
+        sb.push_str("static const FaroCovSite faro_cov_at[] = {\n")
+        sb.push_str(cg.cov_sites.finish().as_str())
+        sb.push_str("    { 0u, 0u, \"\" },\n};\n")
+    }
+    if watch.profile.len() > 0 {
+        sb.push_str("static const char *const faro_prof_fns[] = {\n")
+        for f in prog.fns {
+            sb.push_str("    ")
+            cg_emit_raw_c_str_lit(inout sb, cg_shown_fn(f).as_str())
+            sb.push_str(",\n")
+        }
+        sb.push_str("};\n")
+    }
     sb.push_str("int main(int argc, char **argv) {\n")
     sb.push_str("    faro_rt_set_args(argc, argv);\n")
+    if watch.coverage.len() > 0 {
+        sb.push_str("    faro_cov_start(")
+        cg_emit_raw_c_str_lit(inout sb, watch.coverage.as_str())
+        sb.push_str(", faro_cov_n, faro_cov_at, sizeof(faro_cov_at) / sizeof(faro_cov_at[0]) - 1u);\n")
+    }
+    if watch.profile.len() > 0 {
+        sb.push_str("    faro_prof_start(")
+        cg_emit_raw_c_str_lit(inout sb, watch.profile.as_str())
+        sb.push_str(", faro_prof_fns);\n")
+    }
     sb.push_str("    (void)faro_dup_ProcessOutput;\n")
     sb.push_str("    (void)faro_drop_ProcessOutput;\n")
     sb.push_str("    (void)faro_sh_res_str_dup;\n")
@@ -13738,12 +13941,16 @@ fn cg_emit_c11_impl(
 }
 
 pub fn emit_c11_program_opts(prog: Program, check_leaks: bool, debug_lines: bool, elide_fns: Vec<String>) -> String uses [Alloc] {
-    return cg_emit_c11_impl(prog, check_leaks, false, false, false, false, debug_lines, elide_fns, "", false)
+    return cg_emit_c11_impl(prog, check_leaks, false, false, false, false, debug_lines, elide_fns, "", false, cg_no_watch())
 }
 
 pub fn emit_c11_program_debug(prog: Program, check_leaks: bool, debug_lines: bool) -> String uses [Alloc] {
     let empty_elide: Vec<String> = Vec.new()
-    return cg_emit_c11_impl(prog, check_leaks, false, false, false, false, debug_lines, empty_elide, "", false)
+    return cg_emit_c11_impl(prog, check_leaks, false, false, false, false, debug_lines, empty_elide, "", false, cg_no_watch())
+}
+
+pub fn emit_c11_watched(prog: Program, check_leaks: bool, is_test: bool, debug_lines: bool, filter_pat: str, json_out: bool, watch: CgWatch) -> String uses [Alloc] {
+    return cg_emit_c11_impl(prog, check_leaks, is_test, false, false, false, debug_lines, Vec.new(), filter_pat, json_out, watch)
 }
 
 pub fn emit_c11_program(prog: Program, check_leaks: bool) -> String uses [Alloc] {
@@ -13752,7 +13959,7 @@ pub fn emit_c11_program(prog: Program, check_leaks: bool) -> String uses [Alloc]
 
 pub fn emit_c11_test_program_opts(prog: Program, check_leaks: bool, filter_pat: str, json_out: bool) -> String uses [Alloc] {
     let empty_elide: Vec<String> = Vec.new()
-    return cg_emit_c11_impl(prog, check_leaks, true, false, false, false, false, empty_elide, filter_pat, json_out)
+    return cg_emit_c11_impl(prog, check_leaks, true, false, false, false, false, empty_elide, filter_pat, json_out, cg_no_watch())
 }
 
 pub fn emit_c11_test_program(prog: Program, check_leaks: bool) -> String uses [Alloc] {
@@ -13761,11 +13968,11 @@ pub fn emit_c11_test_program(prog: Program, check_leaks: bool) -> String uses [A
 
 pub fn emit_c11_bench_program(prog: Program) -> String uses [Alloc] {
     let empty_elide: Vec<String> = Vec.new()
-    return cg_emit_c11_impl(prog, true, false, true, false, false, false, empty_elide, "", false)
+    return cg_emit_c11_impl(prog, true, false, true, false, false, false, empty_elide, "", false, cg_no_watch())
 }
 
 pub fn emit_c11_freestanding_opts(prog: Program, elide_fns: Vec<String>) -> String uses [Alloc] {
-    return cg_emit_c11_impl(prog, false, false, false, true, false, false, elide_fns, "", false)
+    return cg_emit_c11_impl(prog, false, false, false, true, false, false, elide_fns, "", false, cg_no_watch())
 }
 
 pub fn emit_c11_freestanding(prog: Program) -> String uses [Alloc] {
@@ -13979,7 +14186,7 @@ pub fn emit_c_abi_header(prog: Program, prefix: String) -> String uses [Alloc] {
 
 pub fn emit_c_abi_library_c(prog: Program, prefix: String) -> String uses [Alloc] {
     let empty_elide: Vec<String> = Vec.new()
-    let base_c = cg_emit_c11_impl(prog, false, false, false, false, true, false, empty_elide, "", false)
+    let base_c = cg_emit_c11_impl(prog, false, false, false, false, true, false, empty_elide, "", false, cg_no_watch())
     let mut sb = StringBuilder.new()
     sb.push_str(base_c.as_str())
     sb.push_str("/* Exported C11 ABI wrappers */\n")

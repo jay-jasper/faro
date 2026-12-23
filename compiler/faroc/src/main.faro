@@ -1099,10 +1099,161 @@ fn cli_temp_base(what: str) -> String uses [Alloc, Env, Rand] {
     return cli_join_path(td.as_str(), tc_cat("faroc_", what, "_", Rand.u64().to_string().as_str(), "").as_str())
 }
 
+// The path in `--option=path`, or empty.
+fn cli_opt_value(arg: str) -> String uses [Alloc] {
+    let at = tc_find_byte(arg, 0x3D, 0)
+    return if at < arg.len() { arg.slice(at + 1, arg.len()).to_string() } else { "".to_string() }
+}
+
+struct CovFile {
+    path: String,
+    // How often each line ran, by its number; -1 for a line without a statement.
+    hits: Vec<i64>,
+}
+
+// Coverage is about the files that were asked for, not about their dependencies and tests.
+fn cov_is_wanted(path: str, roots: Vec<String>) -> bool uses [Alloc] {
+    if path.contains("/tests/") || path.starts_with("tests/") {
+        return false
+    }
+    for root in roots {
+        let r = root.as_str()
+        if ast_str_eq(r, path) || path.starts_with(String.concat(r, if r.ends_with("/") { "" } else { "/" }).as_str()) {
+            return true
+        }
+        if ast_str_eq(r, ".") && !path.starts_with("/") && !path.starts_with("../") {
+            return true
+        }
+    }
+    return false
+}
+
+// Reads the `line, count, file` lines that the test program wrote.
+fn cov_read(raw: str, roots: Vec<String>) -> Vec<CovFile> uses [Alloc] {
+    let mut files: Vec<CovFile> = Vec.new()
+    let mut last: usize = 0
+    let mut from: usize = 0
+    while from < raw.len() {
+        let end = tc_find_byte(raw, 0x0A, from)
+        let a = tc_find_byte(raw, 0x09, from)
+        let b = tc_find_byte(raw, 0x09, a + 1)
+        let line = match raw.slice(from, a).parse_i64() { Some(n) => n, None => 0 }
+        // Only whether a line ran matters for a count that does not fit.
+        let count = match raw.slice(a + 1, b).parse_i64() { Some(n) => n, None => 1 }
+        let path = raw.slice(b + 1, end)
+        from = end + 1
+        if last >= files.len() || !ast_str_eq(files[last].path.as_str(), path) {
+            last = 0
+            while last < files.len() && !ast_str_eq(files[last].path.as_str(), path) {
+                last = last + 1
+            }
+            if last == files.len() {
+                if !cov_is_wanted(path, roots) {
+                    continue
+                }
+                files.push(CovFile(path: path.to_string(), hits: Vec.new()))
+            }
+        }
+        let at = usize.from_i64(line)
+        while files[last].hits.len() <= at {
+            files[last].hits.push(-1)
+        }
+        // A line can hold many statements, and a generic function is compiled for each of its types.
+        if count > files[last].hits[at] {
+            files[last].hits[at] = count
+        }
+    }
+    return files
+}
+
+// `12-14, 20`: the lines that did not run. Lines without a statement do not end a range.
+fn cov_missed(hits: Vec<i64>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < hits.len() {
+        if hits[i] != 0 {
+            i = i + 1
+            continue
+        }
+        let first = i
+        let mut last = i
+        while i < hits.len() && hits[i] <= 0 {
+            if hits[i] == 0 {
+                last = i
+            }
+            i = i + 1
+        }
+        sb.push_str(if sb.len() > 0 { ", " } else { "" })
+        sb.push_str(first.to_string().as_str())
+        if last > first {
+            sb.push_str("-")
+            sb.push_str(last.to_string().as_str())
+        }
+    }
+    return sb.finish()
+}
+
+// `87.5%`
+fn cli_percent(part: i64, all: i64) -> String uses [Alloc] {
+    let tenths = if all == 0 { 1000 } else { part * 1000 / all }
+    return String.concat([(tenths / 10).to_string().as_str(), ".", (tenths % 10).to_string().as_str(), "%"])
+}
+
+fn cli_pad(text: str, width: usize) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for _ in text.len()..width {
+        sb.push_str(" ")
+    }
+    sb.push_str(text)
+    return sb.finish()
+}
+
+fn cli_report_coverage(cov_path: str, roots: Vec<String>, lcov_path: str, to_stderr: bool) uses [Alloc, Fs, Io] {
+    let raw = cli_read_or_empty(cov_path)
+    let _ = Fs.remove_file(cov_path)
+    let files = cov_read(raw.as_str(), roots)
+    let mut lcov = StringBuilder.new()
+    let mut rows = StringBuilder.new()
+    let mut all: i64 = 0
+    let mut ran: i64 = 0
+    for f in files {
+        let mut f_all: i64 = 0
+        let mut f_ran: i64 = 0
+        lcov.push_str(String.concat(["SF:", f.path.as_str(), "\n"]).as_str())
+        for i in 0..f.hits.len() {
+            if f.hits[i] >= 0 {
+                f_all = f_all + 1
+                f_ran = f_ran + (if f.hits[i] > 0 { 1 } else { 0 })
+                lcov.push_str(String.concat(["DA:", i.to_string().as_str(), ",", f.hits[i].to_string().as_str(), "\n"]).as_str())
+            }
+        }
+        lcov.push_str(String.concat(["LF:", f_all.to_string().as_str(), "\nLH:", f_ran.to_string().as_str(), "\nend_of_record\n"]).as_str())
+        rows.push_str(String.concat([cli_pad(cli_percent(f_ran, f_all).as_str(), 8).as_str(), "  ", f.path.as_str()]).as_str())
+        if f_ran < f_all {
+            rows.push_str("  not run: ")
+            rows.push_str(cov_missed(f.hits).as_str())
+        }
+        rows.push_str("\n")
+        all = all + f_all
+        ran = ran + f_ran
+    }
+    let text = String.concat(["coverage: ", cli_percent(ran, all).as_str(), " of lines (", ran.to_string().as_str(), " of ", all.to_string().as_str(), ")\n", rows.finish().as_str()])
+    if to_stderr {
+        Io.eprint(text.as_str())
+    } else {
+        Io.print(text.as_str())
+    }
+    if lcov_path.len() > 0 {
+        cli_write_file(lcov_path, lcov.finish().as_str())
+    }
+}
+
 fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io] {
     let mut emit_c_only = false
     let mut check_leaks = true
     let mut json_out = false
+    let mut coverage = false
+    let mut lcov_path = "".to_string()
     let mut frozen_mode = false
     let mut filter_pat = "".to_string()
     let mut out_path = "".to_string()
@@ -1119,6 +1270,9 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs
             check_leaks = true
         } else if ast_str_eq(a.as_str(), "--json") {
             json_out = true
+        } else if ast_str_eq(a.as_str(), "--coverage") || a.as_str().starts_with("--coverage=") {
+            coverage = true
+            lcov_path = cli_opt_value(a.as_str())
         } else if ast_str_eq(a.as_str(), "--frozen") {
             frozen_mode = true
         } else if ast_str_eq(a.as_str(), "--filter") {
@@ -1157,7 +1311,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--frozen] <file1.faro|pkg_dir ...>")
+        cli_eprint_err("usage: faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>")
         Io.exit(1)
     }
 
@@ -1178,7 +1332,8 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs
     let mut prog = cli_parse_files(files, false)
     prog.dep_policies = policies
     cli_require_ok(inout prog, false)
-    let c_src = emit_c11_test_program_opts(prog, check_leaks, filter_pat.as_str(), json_out)
+    let cov_path = if coverage { cli_temp_base("coverage") } else { "".to_string() }
+    let c_src = emit_c11_watched(prog, check_leaks, true, false, filter_pat.as_str(), json_out, CgWatch(coverage: cov_path, profile: "".to_string()))
 
     let mut base = "".to_string()
     if !has_out {
@@ -1243,6 +1398,9 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs
     }
     if run_stderr.len() > 0 {
         Io.eprint(run_stderr.as_str())
+    }
+    if coverage {
+        cli_report_coverage(cov_path.as_str(), raw_files, lcov_path.as_str(), json_out)
     }
     if run_code != 0 {
         Io.exit(run_code)
@@ -1514,10 +1672,133 @@ fn cli_cmd_init(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     }
 }
 
+fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io] {
+    if start_idx >= args.len() || args[start_idx].as_str().starts_with("-") {
+        cli_eprint_err("usage: faroc debug <file_or_dir> [arguments of the program ...]")
+        Io.exit(1)
+    }
+    let rt_dir = cli_default_rt_dir()
+    let mut policies: Vec<DepCapPolicy> = Vec.new()
+    let mut exp_err = "".to_string()
+    let files = expand_input_paths_opts([args[start_idx]], false, false, inout policies, inout exp_err)
+    if exp_err.len() > 0 || files.len() == 0 {
+        cli_eprint_err(if exp_err.len() > 0 { exp_err.as_str() } else { "no .faro input files found" })
+        Io.exit(1)
+    }
+    let mut prog = cli_parse_files(files, false)
+    prog.dep_policies = policies
+    cli_require_ok(inout prog, false)
+    let _ = Fs.create_dir_all(".faro-cache/debug")
+    let bin = String.concat(".faro-cache/debug/", proj_sha256_hex(args[start_idx].as_str()).as_str().slice(0, 16))
+    let out_c = String.concat(bin.as_str(), ".c")
+    cli_write_file(out_c.as_str(), emit_c11_program_debug(prog, false, true).as_str())
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin.as_str(), true)
+
+    let mut lldb: Vec<String> = ["-o".to_string(), String.concat(["command script import \"", cli_join_path(rt_dir.as_str(), "faro_lldb.py").as_str(), "\""]), "--".to_string(), bin]
+    let mut gdb: Vec<String> = ["--args".to_string(), bin]
+    for i in start_idx + 1..args.len() {
+        lldb.push(args[i])
+        gdb.push(args[i])
+    }
+    match Process.run("lldb", lldb) {
+        Ok(code) => Io.exit(code),
+        Err(_) => {},
+    }
+    // shortcut: gdb shows the names and types of C; give it a script like the one for lldb when asked for.
+    match Process.run("gdb", gdb) {
+        Ok(code) => Io.exit(code),
+        Err(_) => {
+            cli_eprint_err("found neither lldb nor gdb")
+            Io.exit(1)
+        },
+    }
+}
+
+struct ProfFn {
+    name: String,
+    // Samples in the function itself, and those in it or in what it calls.
+    own: i64,
+    total: i64,
+    last_stack: i64,
+}
+
+// Reads `outer;inner count` lines, one for each stack.
+fn prof_read(raw: str) -> Vec<ProfFn> uses [Alloc] {
+    let mut fns: Vec<ProfFn> = Vec.new()
+    let mut index: Map<String, i64> = Map.new()
+    let mut from: usize = 0
+    let mut stack: i64 = 0
+    while from < raw.len() {
+        let end = tc_find_byte(raw, 0x0A, from)
+        // A file name can hold a space; the count is after the last one.
+        let mut gap = end
+        while gap > from && raw.byte_at(gap) != 0x20 {
+            gap = gap - 1
+        }
+        let count = match raw.slice(gap + 1, end).parse_i64() { Some(n) => n, None => 0 }
+        stack = stack + 1
+        while from < gap {
+            let semi = tc_find_byte(raw, 0x3B, from)
+            let to = if semi < gap { semi } else { gap }
+            let name = raw.slice(from, to)
+            let known = tc_lookup(index, name)
+            if known < 0 {
+                let _ = index.insert(name.to_string(), i64.from_usize(fns.len()))
+                fns.push(ProfFn(name: name.to_string(), own: 0, total: 0, last_stack: 0))
+            }
+            let at = if known < 0 { fns.len() - 1 } else { usize.from_i64(known) }
+            // A recursive function counts once.
+            if fns[at].last_stack != stack {
+                fns[at].last_stack = stack
+                fns[at].total = fns[at].total + count
+            }
+            if to == gap {
+                fns[at].own = fns[at].own + count
+            }
+            from = to + 1
+        }
+        from = end + 1
+    }
+    return fns
+}
+
+fn cli_report_profile(prof_path: str, folded_path: str) uses [Alloc, Fs, Io] {
+    let raw = cli_read_or_empty(prof_path)
+    let _ = Fs.remove_file(prof_path)
+    if folded_path.len() > 0 {
+        cli_write_file(folded_path, raw.as_str())
+    }
+    let mut fns = prof_read(raw.as_str())
+    let mut all: i64 = 0
+    for f in fns {
+        all = all + f.own
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str(String.concat(["\nprofile: ", all.to_string().as_str(), " samples\n    self    total  function\n"]).as_str())
+    for _ in 0..25 {
+        // The one with the most samples of its own is next.
+        let mut best: i64 = -1
+        for i in 0..fns.len() {
+            if fns[i].total > 0 && (best < 0 || fns[i].own > fns[usize.from_i64(best)].own || (fns[i].own == fns[usize.from_i64(best)].own && fns[i].total > fns[usize.from_i64(best)].total)) {
+                best = i64.from_usize(i)
+            }
+        }
+        if best < 0 {
+            break
+        }
+        let f = fns[usize.from_i64(best)]
+        sb.push_str(String.concat([cli_pad(cli_percent(f.own, all).as_str(), 8).as_str(), " ", cli_pad(cli_percent(f.total, all).as_str(), 8).as_str(), "  ", f.name.as_str(), "\n"]).as_str())
+        fns[usize.from_i64(best)].total = 0
+    }
+    Io.eprint(sb.finish().as_str())
+}
+
 fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io, Rand] {
     let mut check_leaks = false
     let mut debug_lines = false
     let mut frozen_mode = false
+    let mut profile = false
+    let mut folded_path = "".to_string()
     let mut rt_dir = cli_default_rt_dir()
     let mut raw_files: Vec<String> = Vec.new()
 
@@ -1528,6 +1809,9 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs,
             check_leaks = true
         } else if ast_str_eq(a.as_str(), "--debug") {
             debug_lines = true
+        } else if ast_str_eq(a.as_str(), "--profile") || a.as_str().starts_with("--profile=") {
+            profile = true
+            folded_path = cli_opt_value(a.as_str())
         } else if ast_str_eq(a.as_str(), "--frozen") {
             frozen_mode = true
         } else if ast_str_eq(a.as_str(), "--rt") {
@@ -1551,7 +1835,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs,
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--frozen] <file_or_dir>")
+        cli_eprint_err("usage: faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--profile[=<stacks_path>]] [--frozen] <file_or_dir>")
         Io.exit(1)
     }
 
@@ -1572,7 +1856,8 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs,
     let mut prog = cli_parse_files(files, false)
     prog.dep_policies = policies
     cli_require_ok(inout prog, false)
-    let c_src = emit_c11_program_debug(prog, check_leaks, debug_lines)
+    let prof_path = if profile { cli_temp_base("profile") } else { "".to_string() }
+    let c_src = emit_c11_watched(prog, check_leaks, false, debug_lines, "", false, CgWatch(coverage: "".to_string(), profile: prof_path))
 
     let tmp_bin = cli_temp_base("run")
     let tmp_c = tc_cat(tmp_bin.as_str(), ".c", "", "", "")
@@ -1582,14 +1867,10 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs,
 
     let mut run_ok = false
     let mut run_code: i32 = 1
-    let mut run_stdout = "".to_string()
-    let mut run_stderr = "".to_string()
-    match Process.exec(tmp_bin.as_str(), []) {
-        Ok(out) => {
+    match Process.run(tmp_bin.as_str(), []) {
+        Ok(code) => {
             run_ok = true
-            run_code = out.code
-            run_stdout = out.stdout
-            run_stderr = out.stderr
+            run_code = code
         },
         Err(_) => {
             run_ok = false
@@ -1609,11 +1890,8 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs,
         cli_eprint_err("failed to execute compiled binary")
         Io.exit(1)
     }
-    if run_stdout.len() > 0 {
-        Io.print(run_stdout.as_str())
-    }
-    if run_stderr.len() > 0 {
-        Io.eprint(run_stderr.as_str())
+    if profile {
+        cli_report_profile(prof_path.as_str(), folded_path.as_str())
     }
     if run_code != 0 {
         Io.exit(run_code)
@@ -1961,6 +2239,10 @@ pub fn main() uses [Alloc, Clock, Fs, Env, Process, Io] {
     }
     if ast_str_eq(sub.as_str(), "bench") {
         cli_cmd_bench(args, 2)
+        return
+    }
+    if ast_str_eq(sub.as_str(), "debug") {
+        cli_cmd_debug(args, 2)
         return
     }
     if ast_str_eq(sub.as_str(), "run") {

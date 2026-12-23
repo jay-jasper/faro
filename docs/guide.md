@@ -54,11 +54,19 @@ faroc check .                  # types, capabilities, moves (JSON output, every 
 faroc audit .                  # capability, contract, and safety audit summary
 ```
 
-For source-level debugging with `lldb` or `gdb`, pass `--debug` to emit `#line` directives into the generated C11:
+To see what a program does:
 
 ```bash
-faroc build --debug -o build/app .
+faroc debug src/main.faro               # lldb (or gdb) with breakpoints on Faro lines: b main.faro:12
+faroc test --coverage .                 # which lines the tests did not run
+faroc test --coverage=lcov.info .       # the same, as LCOV for editors and CI
+faroc run --profile src/main.faro       # which functions use the processor
+faroc run --profile=stacks.txt src/main.faro   # the stacks, for flamegraph.pl or speedscope
 ```
+
+In lldb, `locals` shows the variables of the function with their Faro names, types and values, and `locals name` shows one. For a program that you build yourself, use `faroc build --debug -o build/app .` and load the command with `command script import <runtime>/faro_lldb.py`; in VS Code the CodeLLDB extension takes that line in `initCommands`.
+
+The profile takes samples of CPU time, so waiting does not show, and very small functions look a little slower than they are. A program that a signal ends writes neither file.
 
 ---
 

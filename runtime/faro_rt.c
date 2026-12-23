@@ -29,6 +29,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <spawn.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -48,6 +49,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <spawn.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2273,9 +2275,20 @@ struct FaroTaskScope {
     _Atomic bool cancelled;
 };
 
+/* New threads take the signal mask of the thread that makes them. */
+static void faro_prof_allow(bool is_on) {
+    sigset_t set;
+    (void)sigemptyset(&set);
+    (void)sigaddset(&set, SIGPROF);
+    (void)pthread_sigmask(is_on ? SIG_UNBLOCK : SIG_BLOCK, &set, NULL);
+}
+
 static void *faro_parallel_worker(void *raw) {
     FaroParallelArg arg = *(FaroParallelArg *)raw;
     faro_rt_free(raw);
+    /* The first use of thread-local memory may allocate, and the profile timer must not do that. */
+    faro_prof_top = NULL;
+    faro_prof_allow(true);
     arg.fn(arg.env);
     if (arg.env != NULL) {
         faro_rc_dec(arg.env);
@@ -2350,7 +2363,10 @@ void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *e
     arg->env = env;
 
     pthread_t tid;
-    if (pthread_create(&tid, NULL, faro_parallel_worker, arg) != 0) {
+    faro_prof_allow(false);
+    int made = pthread_create(&tid, NULL, faro_parallel_worker, arg);
+    faro_prof_allow(true);
+    if (made != 0) {
         faro_rt_free(arg);
         if (env != NULL) {
             faro_rc_dec(env);
@@ -4212,6 +4228,88 @@ static void faro_append_pipe_bytes(int fd, char **buf, size_t *len, size_t *cap,
 }
 #endif
 
+#if FARO_HOST_POSIX
+extern char **environ;
+
+static void faro_argv_free(char **argv) {
+    for (size_t i = 0u; argv[i] != NULL; i += 1u) {
+        faro_rt_free(argv[i]);
+    }
+    faro_rt_free(argv);
+}
+
+/* A program and its arguments as C strings; NULL if one of them holds a zero byte. */
+static char **faro_argv_new(FaroStr prog, FaroSlice args) {
+    if (args.len > SIZE_MAX - 2u) {
+        faro_trap("overflow", "argv length overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    char **argv = (char **)faro_rt_calloc(args.len + 2u, sizeof(char *));
+    for (size_t i = 0u; i <= args.len; i += 1u) {
+        FaroStr a = i == 0u ? prog : ((const FaroStr *)args.ptr)[i - 1u];
+        if (a.len > 0u && (a.data == NULL || memchr(a.data, '\0', a.len) != NULL)) {
+            faro_argv_free(argv);
+            return NULL;
+        }
+        argv[i] = (char *)faro_rt_malloc(a.len + 1u);
+        if (a.len > 0u) {
+            memcpy(argv[i], a.data, a.len);
+        }
+        argv[i][a.len] = '\0';
+    }
+    return argv;
+}
+#endif
+
+/* Runs a program on the terminal of this one, and waits for it. */
+bool faro_process_run(FaroStr prog, FaroSlice args, int32_t *out_code, int32_t *err_code) {
+#if FARO_HOST_POSIX
+    char **argv = faro_argv_new(prog, args);
+    if (argv == NULL) {
+        *err_code = 3; /* InvalidInput */
+        return false;
+    }
+    fflush(stdout);
+    /* Ctrl-C is for the program that runs, as in a shell. */
+    void (*old_int)(int) = signal(SIGINT, SIG_IGN);
+    void (*old_quit)(int) = signal(SIGQUIT, SIG_IGN);
+    sigset_t defaults;
+    (void)sigemptyset(&defaults);
+    (void)sigaddset(&defaults, SIGINT);
+    (void)sigaddset(&defaults, SIGQUIT);
+    posix_spawnattr_t attr;
+    pid_t pid = -1;
+    int status = 0;
+    int err = posix_spawnattr_init(&attr);
+    if (err == 0) {
+        (void)posix_spawnattr_setsigdefault(&attr, &defaults);
+        (void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+        err = posix_spawnp(&pid, argv[0], NULL, &attr, argv, environ);
+        (void)posix_spawnattr_destroy(&attr);
+    }
+    if (err == 0) {
+        pid_t done = -1;
+        do {
+            done = waitpid(pid, &status, 0);
+        } while (done < 0 && errno == EINTR);
+    }
+    (void)signal(SIGINT, old_int);
+    (void)signal(SIGQUIT, old_quit);
+    faro_argv_free(argv);
+    if (err != 0) {
+        *err_code = faro_errno_to_io_err(err);
+        return false;
+    }
+    *out_code = WIFSIGNALED(status) ? 128 + (int32_t)WTERMSIG(status) : (int32_t)WEXITSTATUS(status);
+    return true;
+#else
+    (void)prog;
+    (void)args;
+    (void)out_code;
+    *err_code = 4; /* Other */
+    return false;
+#endif
+}
+
 bool faro_process_exec(
     FaroStr prog,
     FaroSlice args,
@@ -4220,49 +4318,13 @@ bool faro_process_exec(
     FaroStr *out_stderr,
     int32_t *err_code) {
 #if FARO_HOST_POSIX
-    char prog_stack[512];
-    bool prog_is_heap = false;
-    char *cprog = faro_str_to_cstr(prog, prog_stack, sizeof(prog_stack), &prog_is_heap);
-    if (cprog == NULL) {
+    char **argv = faro_argv_new(prog, args);
+    if (argv == NULL) {
         if (err_code != NULL) {
             *err_code = 3; /* InvalidInput */
         }
         return false;
     }
-
-    if (args.len > SIZE_MAX - 2u) {
-        if (prog_is_heap) {
-            faro_rt_free(cprog);
-        }
-        faro_trap("overflow", "argv length overflow", __FILE__, (uint32_t)__LINE__);
-    }
-    char **argv = (char **)faro_rt_calloc(args.len + 2u, sizeof(char *));
-    argv[0] = cprog;
-    const FaroStr *arg_strs = (const FaroStr *)args.ptr;
-    for (size_t i = 0u; i < args.len; i += 1u) {
-        /* Always allocate on heap so argv elements are independent and freed uniformly. */
-        FaroStr a = arg_strs[i];
-        if ((a.len > 0u && a.data == NULL) || (a.len > 0u && memchr(a.data, '\0', a.len) != NULL)) {
-            for (size_t j = 1u; j <= i; j += 1u) {
-                faro_rt_free(argv[j]);
-            }
-            faro_rt_free(argv);
-            if (prog_is_heap) {
-                faro_rt_free(cprog);
-            }
-            if (err_code != NULL) {
-                *err_code = 3; /* InvalidInput */
-            }
-            return false;
-        }
-        char *buf = (char *)faro_rt_malloc(a.len + 1u);
-        if (a.len > 0u) {
-            memcpy(buf, a.data, a.len);
-        }
-        buf[a.len] = '\0';
-        argv[i + 1u] = buf;
-    }
-    argv[args.len + 1u] = NULL;
 
     int out_pipe[2] = { -1, -1 };
     int err_pipe[2] = { -1, -1 };
@@ -4274,13 +4336,7 @@ bool faro_process_exec(
             if (err_pipe[j] >= 0) { close(err_pipe[j]); }
             if (exec_pipe[j] >= 0) { close(exec_pipe[j]); }
         }
-        for (size_t j = 1u; j <= args.len; j += 1u) {
-            faro_rt_free(argv[j]);
-        }
-        faro_rt_free(argv);
-        if (prog_is_heap) {
-            faro_rt_free(cprog);
-        }
+        faro_argv_free(argv);
         if (err_code != NULL) {
             *err_code = faro_errno_to_io_err(p_errno);
         }
@@ -4299,13 +4355,7 @@ bool faro_process_exec(
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
         close(exec_pipe[0]); close(exec_pipe[1]);
-        for (size_t j = 1u; j <= args.len; j += 1u) {
-            faro_rt_free(argv[j]);
-        }
-        faro_rt_free(argv);
-        if (prog_is_heap) {
-            faro_rt_free(cprog);
-        }
+        faro_argv_free(argv);
         if (err_code != NULL) {
             *err_code = faro_errno_to_io_err(f_errno);
         }
@@ -4320,7 +4370,7 @@ bool faro_process_exec(
         (void)dup2(err_pipe[1], STDERR_FILENO);
         close(out_pipe[1]);
         close(err_pipe[1]);
-        execvp(cprog, argv);
+        execvp(argv[0], argv);
         int e = errno;
         ssize_t ignored = write(exec_pipe[1], &e, sizeof(e));
         (void)ignored;
@@ -4404,13 +4454,7 @@ bool faro_process_exec(
         wp = waitpid(pid, &status, 0);
     } while (wp < 0 && errno == EINTR);
 
-    for (size_t j = 1u; j <= args.len; j += 1u) {
-        faro_rt_free(argv[j]);
-    }
-    faro_rt_free(argv);
-    if (prog_is_heap) {
-        faro_rt_free(cprog);
-    }
+    faro_argv_free(argv);
 
     if (exec_failed) {
         faro_rt_free(out_buf);
@@ -4445,6 +4489,155 @@ bool faro_process_exec(
     return false;
 #endif
 }
+
+/* Coverage: the program counts how often each statement runs, and writes `line, count, file`. */
+static const char *faro_cov_out;
+static const _Atomic uint64_t *faro_cov_hits;
+static const FaroCovSite *faro_cov_sites;
+static size_t faro_cov_len;
+
+static void faro_cov_write(void) {
+    FILE *f = fopen(faro_cov_out, "w");
+    if (f == NULL) {
+        fprintf(stderr, "faro: cannot write %s\n", faro_cov_out);
+        return;
+    }
+    for (size_t i = 0u; i < faro_cov_len; i += 1u) {
+        const FaroCovSite *s = &faro_cov_sites[i];
+        uint64_t n = atomic_load_explicit(&faro_cov_hits[s->id], memory_order_relaxed);
+        fprintf(f, "%" PRIu32 "\t%" PRIu64 "\t%s\n", s->line, n, s->file);
+    }
+    (void)fclose(f);
+}
+
+void faro_cov_start(const char *out, const _Atomic uint64_t *hits, const FaroCovSite *sites, size_t len) {
+    faro_cov_out = out;
+    faro_cov_hits = hits;
+    faro_cov_sites = sites;
+    faro_cov_len = len;
+    (void)atexit(faro_cov_write);
+}
+
+/* Profile: each function keeps a frame while it runs, and a timer looks at the frames of the thread
+ * that uses the processor, once in a millisecond. A sample is its length and the functions, the
+ * innermost first. */
+_Thread_local FaroProfFrame *volatile faro_prof_top = NULL;
+
+#if FARO_HOST_POSIX
+#define FARO_PROF_CAP ((size_t)1u << 24)
+#define FARO_PROF_DEPTH 256u
+static const char *faro_prof_out;
+static const char *const *faro_prof_names;
+static uint32_t *faro_prof_buf;
+static atomic_size_t faro_prof_used;
+static atomic_size_t faro_prof_lost;
+
+static void faro_prof_tick(int sig) {
+    (void)sig;
+    uint32_t n = 0u;
+    uint32_t ids[FARO_PROF_DEPTH];
+    for (const FaroProfFrame *f = faro_prof_top; f != NULL && n < FARO_PROF_DEPTH; f = f->prev) {
+        ids[n] = f->id;
+        n += 1u;
+    }
+    size_t at = atomic_fetch_add_explicit(&faro_prof_used, (size_t)n + 1u, memory_order_relaxed);
+    if (at >= FARO_PROF_CAP || FARO_PROF_CAP - at < (size_t)n + 1u) {
+        if (at < FARO_PROF_CAP) {
+            faro_prof_buf[at] = UINT32_MAX;
+        }
+        (void)atomic_fetch_add_explicit(&faro_prof_lost, 1u, memory_order_relaxed);
+        return;
+    }
+    faro_prof_buf[at] = n;
+    for (uint32_t i = 0u; i < n; i += 1u) {
+        faro_prof_buf[at + 1u + i] = ids[i];
+    }
+}
+
+static int faro_prof_cmp(const void *a, const void *b) {
+    const uint32_t *x = &faro_prof_buf[*(const size_t *)a];
+    const uint32_t *y = &faro_prof_buf[*(const size_t *)b];
+    if (x[0] != y[0]) {
+        return x[0] < y[0] ? -1 : 1;
+    }
+    return memcmp(x + 1, y + 1, x[0] * sizeof(uint32_t));
+}
+
+/* Writes `outer;inner count` lines, which flame graph tools read. */
+static void faro_prof_write(void) {
+    struct itimerval off;
+    memset(&off, 0, sizeof(off));
+    (void)setitimer(ITIMER_PROF, &off, NULL);
+    (void)signal(SIGPROF, SIG_IGN);
+    size_t used = atomic_load(&faro_prof_used);
+    size_t end = used < FARO_PROF_CAP ? used : FARO_PROF_CAP;
+    size_t count = 0u;
+    for (size_t at = 0u; at < end && faro_prof_buf[at] != UINT32_MAX; at += (size_t)faro_prof_buf[at] + 1u) {
+        count += 1u;
+    }
+    size_t *starts = (size_t *)calloc(count + 1u, sizeof(size_t));
+    FILE *f = fopen(faro_prof_out, "w");
+    if (f == NULL || starts == NULL) {
+        fprintf(stderr, "faro: cannot write %s\n", faro_prof_out);
+        if (f != NULL) {
+            (void)fclose(f);
+        }
+        free(starts);
+        return;
+    }
+    size_t next = 0u;
+    for (size_t i = 0u; i < count; i += 1u) {
+        starts[i] = next;
+        next += (size_t)faro_prof_buf[next] + 1u;
+    }
+    qsort(starts, count, sizeof(size_t), faro_prof_cmp);
+    for (size_t i = 0u; i < count;) {
+        size_t same = 1u;
+        while (i + same < count && faro_prof_cmp(&starts[i], &starts[i + same]) == 0) {
+            same += 1u;
+        }
+        const uint32_t *s = &faro_prof_buf[starts[i]];
+        for (uint32_t k = s[0]; k > 0u; k -= 1u) {
+            fprintf(f, "%s%s", faro_prof_names[s[k]], k > 1u ? ";" : "");
+        }
+        fprintf(f, "%s %zu\n", s[0] == 0u ? "(runtime)" : "", same);
+        i += same;
+    }
+    (void)fclose(f);
+    free(starts);
+    free(faro_prof_buf);
+    size_t lost = atomic_load(&faro_prof_lost);
+    if (lost > 0u) {
+        fprintf(stderr, "faro: the profile is full; the last %zu samples are missing\n", lost);
+    }
+}
+
+void faro_prof_start(const char *out, const char *const *names) {
+    faro_prof_out = out;
+    faro_prof_names = names;
+    faro_prof_buf = (uint32_t *)calloc(FARO_PROF_CAP, sizeof(uint32_t));
+    if (faro_prof_buf == NULL) {
+        faro_trap("oom", "no memory for the profile", __FILE__, (uint32_t)__LINE__);
+    }
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = faro_prof_tick;
+    act.sa_flags = SA_RESTART;
+    (void)sigemptyset(&act.sa_mask);
+    (void)sigaction(SIGPROF, &act, NULL);
+    (void)atexit(faro_prof_write);
+    struct itimerval every;
+    every.it_interval.tv_sec = 0;
+    every.it_interval.tv_usec = 1000;
+    every.it_value = every.it_interval;
+    (void)setitimer(ITIMER_PROF, &every, NULL);
+}
+#else
+void faro_prof_start(const char *out, const char *const *names) {
+    (void)out;
+    (void)names;
+}
+#endif
 
 static volatile sig_atomic_t g_faro_should_exit = 0;
 

@@ -541,8 +541,33 @@ bool faro_process_exec(
     FaroStr *out_stdout,
     FaroStr *out_stderr,
     int32_t *err_code);
+bool faro_process_run(FaroStr prog, FaroSlice args, int32_t *out_code, int32_t *err_code);
 void faro_process_install_sigint_handler(void);
 bool faro_process_should_exit(void);
+
+/* `faroc test --coverage`: where counter `id` stands in the source. */
+typedef struct {
+    uint32_t id;
+    uint32_t line;
+    const char *file;
+} FaroCovSite;
+#define FARO_COV(ID) ((void)atomic_fetch_add_explicit(&faro_cov_n[ID], 1u, memory_order_relaxed))
+void faro_cov_start(const char *out, const _Atomic uint64_t *hits, const FaroCovSite *sites, size_t len);
+
+/* `faroc run --profile`: a function that runs. */
+typedef struct FaroProfFrame {
+    struct FaroProfFrame *prev;
+    uint32_t id;
+} FaroProfFrame;
+extern _Thread_local FaroProfFrame *volatile faro_prof_top;
+static inline void faro_prof_pop(FaroProfFrame *f) {
+    faro_prof_top = f->prev;
+}
+#define FARO_PROF(ID)                                                                              \
+    __attribute__((cleanup(faro_prof_pop))) FaroProfFrame faro_prof_f = { faro_prof_top, (ID) };   \
+    atomic_signal_fence(memory_order_release);                                                     \
+    faro_prof_top = &faro_prof_f
+void faro_prof_start(const char *out, const char *const *names);
 
 /* Kernel / hardware MMIO, zero-heap raw atomics, barriers, and CPU pause */
 #if defined(FARO_SIM_MMIO)
