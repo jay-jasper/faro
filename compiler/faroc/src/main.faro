@@ -2271,7 +2271,7 @@ pub fn main() uses [Alloc, Clock, Fs, Env, Process, Io] {
 
     let sub = args[1]
     if ast_str_eq(sub.as_str(), "--version") || ast_str_eq(sub.as_str(), "-V") {
-        Io.print("faroc 1.0.0\n")
+        println(String.concat(["faroc ", FAROC_VERSION]).as_str())
         return
     }
     if ast_str_eq(sub.as_str(), "init") {

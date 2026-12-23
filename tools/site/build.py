@@ -69,7 +69,7 @@ class Page:
         page, _, part = to.partition("#")
         if to.startswith("https://") or not page:
             return f'<a href="{to}">{text}</a>'
-        known = {"guide.md": "guide.html", "tutorial.md": "tutorial.html", "std-api.md": "std.html", "../std/README.md": "std.html",
+        known = {"guide.md": "guide.html", "tutorial.md": "tutorial.html", "upgrade-2.0.md": "upgrade-2.0.html", "std-api.md": "std.html", "../std/README.md": "std.html",
                  "../tools/site/README.md": "index.html"}
         if page in known:
             return f'<a href="{known[page]}{"#" + part if part else ""}">{text}</a>'
@@ -220,6 +220,7 @@ def main():
     write(out, "index.html", "Faro, a language whose functions say what they do", home, "index.html", "play.js")
 
     document(out, "tutorial.html", Page(tutorial, can_play=True), "tutorial.html")
+    document(out, "upgrade-2.0.html", Page((ROOT / "docs" / "upgrade-2.0.md").read_text(), can_play=True), "guide.html")
     document(out, "guide.html", Page((ROOT / "docs" / "guide.md").read_text()), "guide.html")
 
     names = sorted(p.parent.name for p in (ROOT / "std").glob("*/faro.toml"))

@@ -273,7 +273,7 @@ fn main() uses [Alloc, Io] {
 2
 ```
 
-`insert` answers whether the key is new. Faro does not let you drop an answer by accident, so `let _ =` says that you do not need it.
+`insert` answers whether the key is new. `let _ =` says that you do not need an answer.
 
 ## When something can fail
 

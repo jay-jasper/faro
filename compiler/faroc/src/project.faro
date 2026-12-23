@@ -1336,7 +1336,9 @@ pub fn proj_generate_sbom(dir: str, inout err_msg: String) -> String uses [Alloc
     // Dependencies come before the packages that use them, so the root is last.
     let root = pkgs.len() - 1
     let mut sb = StringBuilder.new()
-    sb.push_str("{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{\"tools\":{\"components\":[{\"type\":\"application\",\"name\":\"faroc\",\"version\":\"1.0.0\"}]},\n\"component\":")
+    sb.push_str("{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{\"tools\":{\"components\":[{\"type\":\"application\",\"name\":\"faroc\",\"version\":\"")
+    sb.push_str(FAROC_VERSION)
+    sb.push_str("\"}]},\n\"component\":")
     sb.push_str(proj_sbom_component(pkgs[root], "application", inout err_msg).as_str())
     sb.push_str("},\n\"components\":[")
     let mut i: usize = 0

@@ -1,6 +1,6 @@
 # Faro
 
-**Faro (`v1.0.0 GA`)** is a self-hosted systems-to-application programming language designed around two core principles: **AI writes it reliably, humans audit it accurately**.
+**Faro (`2.0.0`)** is a self-hosted systems-to-application programming language designed around two core principles: **AI writes it reliably, humans audit it accurately**.
 
 - **100% Self-Hosted, Zero-Rust Build**: `faroc` is written in Faro (`compiler/faroc/`), compiles to deterministic ISO C11 linked against `runtime/faro_rt.{h,c}` (zero third-party dependencies), and bootstraps from the frozen C11 seed [`bootstrap/faroc.c`](bootstrap/faroc.c) using only a standard C11 compiler (`cc`).
   - *Historical note*: the original v1 Rust bootstrap compiler (`crates/`) is permanently preserved at git tag **`v1-rust-bootstrap`**.
@@ -11,7 +11,7 @@
 
 ---
 
-## Quick Start (`faroc 1.0.0`, Pure C11, Zero Rust Required)
+## Quick Start (`faroc 2.0.0`, Pure C11, Zero Rust Required)
 
 ### One-Step Zero-Rust Install
 
@@ -39,7 +39,7 @@ make test-verify-doc    # runs faroc verify (Z3), --verify-elide, faroc doc, --d
 make test-wasm          # compiles pure-Faro .wasm and runs Node.js WebAssembly.instantiate check
 make site               # documentation and an in-browser playground -> build/site/ (needs a clang with wasm32)
 make install            # installs faroc, runtime/, and std/ into $(PREFIX) (/usr/local)
-make dist               # creates build/faro-1.0.0-dist.tar.gz release bundle
+make dist               # creates build/faro-2.0.0-dist.tar.gz release bundle
 make clean              # removes build/
 ```
 
@@ -71,7 +71,7 @@ make clean              # removes build/
 - [Learn Faro](docs/tutorial.md) — a tour of half an hour; `make site-serve` shows it with a playground that compiles and runs programs in the browser
 - [Standard Library Overview](std/README.md) & [Generated Std API Reference](docs/std-api.md) — all `std/*` packages
 - [v1.0.0 Performance & Footprint Report](docs/benchmarks/v1_perf_report.md) — live `faroc bench`, bootstrap compile time, binary size, and package test metrics
-- [Changelog](CHANGELOG.md) — release history (`v0.1.0` through `v1.0.0`)
+- [Changelog](CHANGELOG.md) — release history since `v0.1.0`, and what to change for 2.0 in [docs/upgrade-2.0.md](docs/upgrade-2.0.md)
 
 ---
 

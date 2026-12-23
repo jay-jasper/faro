@@ -4,7 +4,9 @@ All notable changes to the Faro programming language and `faroc` toolchain are d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - not released yet
+
+[docs/upgrade-2.0.md](docs/upgrade-2.0.md) shows what to change in a program for 1.0.
 
 ### Added
 - `faroc verify` understands structs, enums, tuples, `Option`, `Result`, lists, text, integers of every width, `match`, `?`, `defer`, `old`, `forall`, `exists`, methods and `inout` parameters. It used to skip functions with any of them.

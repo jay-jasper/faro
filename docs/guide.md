@@ -28,6 +28,8 @@ To verify the full toolchain locally (3-stage fixed point, all `std/*` packages,
 make check-all
 ```
 
+Programs written for 1.0 need a few changes: see [From Faro 1.0 to 2.0](upgrade-2.0.md).
+
 ---
 
 ## 2. Quick Start

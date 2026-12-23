@@ -401,7 +401,7 @@ pub fn mcp_handle_message(body: str) -> String uses [Alloc, Clock, Env, Fs, Proc
     let id_str = lsp_extract_id(body)
 
     if ast_str_eq(method.as_str(), "initialize") {
-        return mcp_wrap_result(id_str.as_str(), "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"faroc-mcp\",\"version\":\"1.0.0\"}}")
+        return mcp_wrap_result(id_str.as_str(), String.concat(["{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"faroc-mcp\",\"version\":\"", FAROC_VERSION, "\"}}"]).as_str())
     }
     if ast_str_eq(method.as_str(), "notifications/initialized") || ast_str_eq(method.as_str(), "initialized") {
         return "".to_string()
