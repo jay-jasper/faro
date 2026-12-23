@@ -122,45 +122,38 @@ fn cli_eprint_err(msg: str) uses [Alloc, Io] {
 }
 
 fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc, Fs, Io] {
-    let mut prog = program_new()
-    let mut idx: usize = 0
-    while idx < files.len() {
-        let path = files[idx]
-        let mut src = "".to_string()
-        let mut read_ok = false
+    let mut sources: Vec<SourceFile> = Vec.new()
+    let mut dirs: Vec<String> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    for path in files {
         match Fs.read_to_string(path.as_str()) {
-            Ok(s) => {
-                src = s
-                read_ok = true
-            },
+            Ok(src) => { sources.push(proj_source(path.as_str(), src, inout dirs, inout names)) },
             Err(_) => {
-                read_ok = false
+                let err = tc_cat("failed to read file: ", path.as_str(), "", "", "")
+                if json_errors {
+                    cli_print_error(err.as_str())
+                } else {
+                    cli_eprint_err(err.as_str())
+                }
+                Io.exit(1)
             },
         }
-        if !read_ok {
+    }
+    let mut prog = program_new()
+    parse_sources(sources, inout prog)
+    if prog.error_msg.len() > 0 {
+        if json_errors {
             let mut sb = StringBuilder.new()
-            sb.push_str("failed to read file: ")
-            sb.push_str(path.as_str())
-            let err = sb.finish()
-            if json_errors {
-                cli_print_error(err.as_str())
-            } else {
-                cli_eprint_err(err.as_str())
-            }
-            Io.exit(1)
+            sb.push_str("{\"ok\":false,")
+            cli_push_diag_json(inout sb, CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: prog.cur_file))
+            sb.push_str("}\n")
+            Io.print(sb.finish().as_str())
+        } else {
+            let msg = prog.error_msg.as_str()
+            let place = if msg.starts_with("line ") { msg.slice(5, msg.len()) } else { msg }
+            cli_eprint_err(tc_cat(prog.cur_file.as_str(), ":", place, "", "").as_str())
         }
-
-        prog.cur_file = path.as_str().to_string()
-        parse_into_program(src.as_str(), inout prog)
-        if prog.error_msg.len() > 0 {
-            if json_errors {
-                cli_print_error_at(prog.error_msg.as_str(), prog.error_line, prog.error_col)
-            } else {
-                cli_eprint_err(prog.error_msg.as_str())
-            }
-            Io.exit(1)
-        }
-        idx = idx + 1
+        Io.exit(1)
     }
     return prog
 }

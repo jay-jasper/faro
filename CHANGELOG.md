@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Ptr<T>` and `MutPtr<T>` for functions of C and raw memory, `PanicInfo` for `@panic_handler`, and 16-bit registers.
 - Functions that return `Never`; the checker makes sure that they cannot reach their end.
 - `static Slice<T>`, a table that the compiler puts into the program. `Atomic<bool>`, `compare_exchange`, and memory orders that reach the generated C code. `SpinLock<T>` and `Mutex<T>` for statics, used through `with`.
+- Packages are name spaces: two packages can define the same name. `use std.text` allows `text.split(...)`, `use std.text.{split}` picks one name, and `mod m { ... }` allows `m.name`.
 - `faroc` uses the C compiler that `CC` names. The object cache empties itself when it holds more than 400 files.
 - `f(inout place)` on a closure of type `fn(inout T)`.
 - `task.scope(|s| { ... })` with `s.spawn(|| ...)` on the same thread and `s.spawn_parallel(|| ...)` on a thread of its own. Parallel tasks can change variables around them; the checker rejects two uses of such a variable (`E_INOUT_ALIAS`) and values that threads cannot share (`E_NOT_SENDABLE`). The first error ends the scope.
@@ -45,6 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
 
 ### Changed
+- **Breaking:** what is not `pub` stays inside its package: functions, methods and fields (`E_PRIVATE`). Other packages can read a `pub` field but not change it (`E_READONLY_FIELD`).
 - **Breaking:** a `static mut` needs `unsafe { ... }` and `uses [RawMem]`; a static with an `Atomic`, `SpinLock` or `Mutex` needs `uses [Global]`. A static whose type needs the heap is an error (`E_STATIC_TYPE`), and so is a variable or parameter that holds an `Atomic`.
 - **Breaking:** integer `+`, `-`, `*`, unary `-`, division by zero and out-of-range shifts trap on every backend, for signed and unsigned types. Overflow used to wrap or was undefined in the generated C. Code that relies on wrap-around, such as hashes, needs `T.wrapping_*`.
 - **Breaking:** `faroc build`, `run`, `test`, `bench`, `emit-c` and `verify` refuse programs that `faroc check` rejects. They used to run only the dependency firewall.
@@ -56,6 +58,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- Syntax errors name the file they are in.
 - With GCC, a comparison that always has the same answer (`a_u8 <= 255`) did not compile.
 - Statics with a struct type compiled only as a whole; reading a field failed in the C compiler. A value that the compiler could not compute, such as `Some(1)`, silently became zero.
 - Threads raced on the reference counts of values inside a shared value, such as the vectors in a `Vec<Row>`, and could free one that was still in use. All counts are atomic from the moment a program starts its first thread.

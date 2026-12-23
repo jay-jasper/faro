@@ -45,6 +45,7 @@ pub struct TypeRef {
 pub struct FieldDef {
     pub name: String,
     pub ty: TypeRef,
+    pub is_pub: bool,
 }
 
 pub struct StructDef {
@@ -59,6 +60,7 @@ pub struct StructDef {
     pub tp_len: i64,
     pub field_start: i64,
     pub field_len: i64,
+    pub file_name: String,
     pub decl_line: i64,
     pub decl_col: i64,
 }
@@ -338,6 +340,9 @@ pub struct Program {
     pub dep_policies: Vec<DepCapPolicy>,
     pub closure_count: i64,
     pub cur_file: String,
+    // The files of the program and the package of each.
+    pub src_files: Vec<String>,
+    pub src_pkgs: Vec<String>,
     pub error_msg: String,
     pub error_line: i64,
     pub error_col: i64,
@@ -430,6 +435,8 @@ pub fn program_new() -> Program uses [Alloc] {
         dep_policies: Vec.new(),
         closure_count: 0,
         cur_file: "".to_string(),
+        src_files: Vec.new(),
+        src_pkgs: Vec.new(),
         error_msg: "".to_string(),
         error_line: 0,
         error_col: 0,

@@ -608,7 +608,7 @@ fn p_tuple_name(inout prog: Program, n: usize) -> String {
     let mut i: i64 = 0
     while i < i64.from_usize(n) {
         let tp = p_numbered("T", i)
-        ast_push_field(inout prog, FieldDef(name: p_numbered("f", i), ty: type_ref_simple(TypeKind.TyNamed, tp.as_str())))
+        ast_push_field(inout prog, FieldDef(name: p_numbered("f", i), ty: type_ref_simple(TypeKind.TyNamed, tp.as_str()), is_pub: true))
         ast_push_type_param(inout prog, tp)
         i = i + 1
     }
@@ -624,6 +624,7 @@ fn p_tuple_name(inout prog: Program, n: usize) -> String {
         tp_len: i64.from_usize(n),
         field_start: fstart,
         field_len: i64.from_usize(n),
+        file_name: prog.cur_file.as_str().to_string(),
         decl_line: 0,
         decl_col: 0,
     ))
@@ -683,7 +684,7 @@ fn p_error_set(inout prog: Program, members: Vec<TypeRef>) -> TypeRef {
         i = 0
         while i < sorted.len() {
             let fstart = i64.from_usize(prog.fields.len())
-            ast_push_field(inout prog, FieldDef(name: "f0".to_string(), ty: sorted[i]))
+            ast_push_field(inout prog, FieldDef(name: "f0".to_string(), ty: sorted[i], is_pub: true))
             ast_push_enum_variant(inout prog, EnumVariantDef(name: sorted[i].name, field_start: fstart, field_len: 1))
             i = i + 1
         }
@@ -2922,11 +2923,11 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, is_vie
             p_skip_seps(inout p)
             continue
         }
-        let _ = p_eat(inout p, TokKind.KwPub)
+        let is_open = p_eat(inout p, TokKind.KwPub)
         let fname = p_expect_ident(inout p, "field name")
         let _ = p_expect(inout p, TokKind.Colon, "':'")
         let fty = p_parse_type_ref(inout p, inout prog)
-        fields.push(FieldDef(name: fname, ty: fty))
+        fields.push(FieldDef(name: fname, ty: fty, is_pub: is_open))
         p_skip_seps(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
@@ -2947,6 +2948,7 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, is_vie
         tp_len: tp_range.len,
         field_start: fstart,
         field_len: fcount,
+        file_name: prog.cur_file.as_str().to_string(),
         decl_line: name_tok.line,
         decl_col: name_tok.col,
     ))
@@ -3041,7 +3043,7 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program, is_pub: bool) {
         if p_eat(inout p, TokKind.LParen) {
             while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
                 let fty = p_parse_type_ref(inout p, inout prog)
-                fields.push(FieldDef(name: p_numbered("f", i64.from_usize(fields.len())), ty: fty))
+                fields.push(FieldDef(name: p_numbered("f", i64.from_usize(fields.len())), ty: fty, is_pub: true))
                 if !p_eat(inout p, TokKind.Comma) {
                     break
                 }
@@ -3702,7 +3704,8 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
     p_fail(inout p, p_cur(p), "expected top-level item (struct, enum, trait, impl, cap, type, const, static, extern, comptime, or fn)")
 }
 
-pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
+// The tokens of `src`, or an error in `prog`.
+pub fn parse_lex(src: str, inout prog: Program) -> Vec<Token> uses [Alloc] {
     let tokens = lex_tokens(src)
     let mut i: usize = 0
     while i < tokens.len() {
@@ -3717,14 +3720,24 @@ pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
             sb.push_str(tok.text.as_str())
             let err_str = sb.finish()
             ast_set_error_at(inout prog, err_str.as_str(), tok.line, tok.col)
-            return
+            return tokens
         }
         if tokens[i].kind == TokKind.Ident && prelude_has(tokens[i].text.as_str()) && ast_index_of(prog.mentions, tokens[i].text.as_str()) < 0 {
             prog.mentions.push(tokens[i].text)
         }
         i = i + 1
     }
+    return tokens
+}
 
+pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
+    let tokens = parse_lex(src, inout prog)
+    if prog.error_msg.len() == 0 {
+        parse_tokens(tokens, inout prog)
+    }
+}
+
+pub fn parse_tokens(tokens: Vec<Token>, inout prog: Program) uses [Alloc] {
     let mut p = p_new("")
     p.tokens = tokens
     p_skip_semis(inout p)

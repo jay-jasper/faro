@@ -3388,9 +3388,14 @@ fn cg_read_methods_are_pure(prog: Program) -> bool {
 }
 
 // Whether a method of this name changes its receiver on some type.
+// Methods of the built-in types that change the value they are called on.
+pub fn cg_builtin_writes(name: str) -> bool {
+    return ast_str_eq(name, "push") || ast_str_eq(name, "pop") || ast_str_eq(name, "clear") || ast_str_eq(name, "swap") || ast_str_eq(name, "take_at") ||
+        ast_str_eq(name, "insert") || ast_str_eq(name, "remove") || name.starts_with("push_")
+}
+
 fn cg_method_writes(prog: Program, name: str) -> bool {
-    if ast_str_eq(name, "push") || ast_str_eq(name, "pop") || ast_str_eq(name, "clear") || ast_str_eq(name, "swap") || ast_str_eq(name, "take_at") ||
-        ast_str_eq(name, "insert") || ast_str_eq(name, "remove") || name.starts_with("push_") {
+    if cg_builtin_writes(name) {
         return true
     }
     let ending = tc_cat("__", name, "", "", "")
@@ -11309,7 +11314,7 @@ fn mono_push_enum(src: Program, inout ms: MonoState, edef: EnumDef, name: str, t
         while fi < vdef.field_len {
             let pf = src.fields[usize.from_i64(vdef.field_start + fi)]
             let pty = mono_subst_type_ref(src, inout ms, pf.ty, tp_names, tp_args)
-            vfields.push(FieldDef(name: pf.name, ty: pty))
+            vfields.push(FieldDef(name: pf.name, ty: pty, is_pub: true))
             fi = fi + 1
         }
         let fstart = i64.from_usize(ms.dst.fields.len())
@@ -11400,7 +11405,7 @@ fn mono_ensure_struct(src: Program, inout ms: MonoState, base_name: str, sub_arg
     while fi < sdef.field_len {
         let f = src.fields[usize.from_i64(sdef.field_start + fi)]
         let fty = mono_subst_type_ref(src, inout ms, f.ty, tp_names, sub_args)
-        sub_fields.push(FieldDef(name: f.name, ty: fty))
+        sub_fields.push(FieldDef(name: f.name, ty: fty, is_pub: f.is_pub))
         fi = fi + 1
     }
     let fstart = i64.from_usize(ms.dst.fields.len())
@@ -11421,6 +11426,7 @@ fn mono_ensure_struct(src: Program, inout ms: MonoState, base_name: str, sub_arg
         tp_len: 0,
         field_start: fstart,
         field_len: i64.from_usize(sub_fields.len()),
+        file_name: sdef.file_name,
         decl_line: sdef.decl_line,
         decl_col: sdef.decl_col,
     ))
@@ -12710,7 +12716,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
             while fi < sdef.field_len {
                 let f = src.fields[usize.from_i64(sdef.field_start + fi)]
                 let fty = mono_subst_type_ref(src, inout ms, f.ty, empty_names, empty_args)
-                sub_fields.push(FieldDef(name: f.name, ty: fty))
+                sub_fields.push(FieldDef(name: f.name, ty: fty, is_pub: f.is_pub))
                 fi = fi + 1
             }
             let fstart = i64.from_usize(ms.dst.fields.len())
@@ -12731,6 +12737,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
                 tp_len: 0,
                 field_start: fstart,
                 field_len: sdef.field_len,
+                file_name: sdef.file_name,
                 decl_line: sdef.decl_line,
                 decl_col: sdef.decl_col,
             ))

@@ -1646,3 +1646,44 @@ pub fn proj_verify_lockfile(dir: str, frozen: bool, inout err_msg: String) -> bo
 
     return true
 }
+
+// The name of the package that `path` belongs to: that of the nearest faro.toml above it, or "".
+// `dirs` and `names` remember the answers.
+pub fn proj_package_of(path: str, inout dirs: Vec<String>, inout names: Vec<String>) -> String uses [Alloc, Fs] {
+    let dir = lsp_parent_dir(path)
+    let at = ast_index_of(dirs, dir.as_str())
+    if at >= 0 {
+        return names[usize.from_i64(at)]
+    }
+    let start = if dir.len() == 0 { "." } else { dir.as_str() }
+    let mut name = "".to_string()
+    let mut here = start.to_string()
+    // shortcut: a manifest more than six directories up is not found, as in the language server.
+    for _ in 0..6 {
+        let manifest = proj_join(here.as_str(), "faro.toml")
+        if Fs.exists(manifest.as_str()) {
+            let mut version = "".to_string()
+            match Fs.read_to_string(manifest.as_str()) {
+                Ok(src) => { let _ = proj_parse_manifest(src.as_str(), inout name, inout version) },
+                Err(_) => {},
+            }
+            if name.len() == 0 {
+                name = proj_dir_basename(here.as_str())
+            }
+            break
+        }
+        if ast_str_eq(here.as_str(), "/") {
+            break
+        }
+        here = proj_join(here.as_str(), "..")
+    }
+    dirs.push(dir)
+    names.push(name)
+    return name
+}
+
+// The files as input for `parse_sources`.
+pub fn proj_source(path: str, src: String, inout dirs: Vec<String>, inout names: Vec<String>) -> SourceFile uses [Alloc, Fs] {
+    let pkg = proj_package_of(path, inout dirs, inout names)
+    return SourceFile(path: path.to_string(), pkg: pkg, src: src)
+}

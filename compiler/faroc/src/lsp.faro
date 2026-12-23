@@ -626,42 +626,27 @@ fn lsp_collect_pkg_files(uri: str) -> Vec<String> uses [Alloc, Fs] {
 }
 
 fn lsp_parse_package(uri: str, text: str) -> Program uses [Alloc, Fs] {
-    let mut prog = program_new()
     let file_path = lsp_uri_to_path(uri)
-    let pkg_root = lsp_find_pkg_root(file_path.as_str())
-    let mut parsed_current = false
-
-    if pkg_root.len() > 0 {
-        let files = lsp_collect_pkg_files(uri)
-        let mut i: usize = 0
-        while i < files.len() {
-            let fp = files[i]
-            if ast_str_eq(fp.as_str(), file_path.as_str()) {
-                prog.cur_file = fp.as_str().to_string()
-                parse_into_program(text, inout prog)
-                parsed_current = true
-            } else {
-                match Fs.read_to_string(fp.as_str()) {
-                    Ok(src) => {
-                        prog.cur_file = fp.as_str().to_string()
-                        parse_into_program(src.as_str(), inout prog)
-                    },
-                    Err(_) => {
-                        let _ = 0
-                    },
-                }
+    let mut sources: Vec<SourceFile> = Vec.new()
+    let mut dirs: Vec<String> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    let mut has_current = false
+    for fp in lsp_collect_pkg_files(uri) {
+        if ast_str_eq(fp.as_str(), file_path.as_str()) {
+            sources.push(proj_source(fp.as_str(), text.to_string(), inout dirs, inout names))
+            has_current = true
+        } else {
+            match Fs.read_to_string(fp.as_str()) {
+                Ok(src) => { sources.push(proj_source(fp.as_str(), src, inout dirs, inout names)) },
+                Err(_) => {},
             }
-            if prog.error_msg.len() > 0 {
-                break
-            }
-            i = i + 1
         }
     }
-
-    if !parsed_current && prog.error_msg.len() == 0 {
-        prog.cur_file = file_path.as_str().to_string()
-        parse_into_program(text, inout prog)
+    if !has_current {
+        sources.push(proj_source(file_path.as_str(), text.to_string(), inout dirs, inout names))
     }
+    let mut prog = program_new()
+    parse_sources(sources, inout prog)
     return prog
 }
 

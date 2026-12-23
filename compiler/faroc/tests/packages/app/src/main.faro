@@ -1,0 +1,15 @@
+use std.a
+use b.{parse}
+mod inner {
+    pub fn deep() -> i64 { return 42 }
+}
+fn secret() -> i64 { return 7 }
+fn size(i: a.Item) -> i64 { return i.id }
+fn main() {
+    let x = a.parse("four")
+    let y = parse("bee")
+    println((size(x) + x.show()).to_string().as_str())
+    println(y.name.as_str())
+    println(helper(2).to_string().as_str())
+    println((use_each() + opt(Some(3)) + kinds() + inner.deep() + secret()).to_string().as_str())
+}

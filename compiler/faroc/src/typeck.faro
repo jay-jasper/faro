@@ -1306,6 +1306,9 @@ fn tc_check_pure(prog: Program, inout cx: TcCx, expr_id: i64, name: str, caps: s
 fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, shown: str, recv: str, expected: str) -> String uses [Alloc] {
     let f = prog.fns[usize.from_i64(fidx)]
     let e = prog.exprs[usize.from_i64(expr_id)]
+    if !f.is_pub && !same_package(prog, cx.file.as_str(), f.file_name.as_str()) {
+        tc_err(prog, inout cx, expr_id, tc_cat("E_PRIVATE: '", shown, "' is private to its package", "", ""))
+    }
     let names = chk_collect_tparams(prog, f.tp_start, f.tp_len)
     let mut tys = tc_empty_strs(names.len())
     let mut i: i64 = 0
@@ -1322,6 +1325,9 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
             return ret
         }
         tc_unify(tc_ty(prog, prog.params[usize.from_i64(f.param_start)].ty).as_str(), recv, names, inout tys)
+        if prog.params[usize.from_i64(f.param_start)].is_inout {
+            tc_write(inout prog, inout cx, e.left)
+        }
         if cx.in_contract && prog.params[usize.from_i64(f.param_start)].is_inout {
             tc_err(prog, inout cx, expr_id, tc_cat("E_CONTRACT_IMPURE: a contract cannot call '", shown, "', which changes its receiver", "", ""))
         }
@@ -1513,6 +1519,9 @@ fn tc_field_ty(prog: Program, inout cx: TcCx, expr_id: i64, base: str, field: st
         while i < s.field_len {
             let f = prog.fields[usize.from_i64(s.field_start + i)]
             if ast_str_eq(f.name.as_str(), field) {
+                if !f.is_pub && !same_package(prog, cx.file.as_str(), s.file_name.as_str()) {
+                    tc_err(prog, inout cx, expr_id, tc_cat("E_PRIVATE: field '", field, "' is private to the package of ", s.name.as_str(), ""))
+                }
                 return tc_subst(tc_ty(prog, f.ty).as_str(), chk_collect_tparams(prog, s.tp_start, s.tp_len), tc_args(base))
             }
             i = i + 1
@@ -1520,6 +1529,34 @@ fn tc_field_ty(prog: Program, inout cx: TcCx, expr_id: i64, base: str, field: st
     }
     tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_FIELD: ", tc_show(base), " has no field '", field, "'"))
     return "?".to_string()
+}
+
+// Other packages read the `pub` fields of a struct; only its own changes them, so what its
+// methods keep true stays true.
+fn tc_write(inout prog: Program, inout cx: TcCx, place: i64) uses [Alloc] {
+    let mut at = place
+    while at >= 0 {
+        let e = prog.exprs[usize.from_i64(at)]
+        let mut base = "".to_string()
+        if e.kind == ExprKind.ExprEnumLit {
+            base = tc_var_ty(cx, e.op.as_str())
+        } else if e.kind == ExprKind.ExprField {
+            base = tc_expr(inout prog, inout cx, e.left, "?")
+        } else if e.kind != ExprKind.ExprIndex && e.kind != ExprKind.ExprInoutArg {
+            return
+        }
+        if base.len() > 0 {
+            tc_write_field(prog, inout cx, at, base.as_str(), e.name.as_str())
+        }
+        at = if e.kind == ExprKind.ExprEnumLit { -1 } else { e.left }
+    }
+}
+
+fn tc_write_field(prog: Program, inout cx: TcCx, expr_id: i64, base: str, field: str) uses [Alloc] {
+    let sidx = tc_lookup(cx.structs, tc_head(base))
+    if sidx >= 0 && !same_package(prog, cx.file.as_str(), prog.structs[usize.from_i64(sidx)].file_name.as_str()) {
+        tc_err(prog, inout cx, expr_id, tc_cat("E_READONLY_FIELD: only the package of ", tc_head(base), " changes its field '", field, "'; call a method"))
+    }
 }
 
 fn tc_variant(prog: Program, inout cx: TcCx, expr_id: i64, ename: str, vname: str) -> i64 uses [Alloc] {
@@ -1585,6 +1622,9 @@ fn tc_struct_lit(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: st
             tc_err(prog, inout cx, init.expr, tc_cat("E_DUPLICATE_DEF: field '", init.name.as_str(), "' is set twice", "", ""))
         } else {
             seen.push(init.name)
+            if !prog.fields[usize.from_i64(s.field_start + fi)].is_pub && !same_package(prog, cx.file.as_str(), s.file_name.as_str()) {
+                tc_err(prog, inout cx, init.expr, tc_cat("E_PRIVATE: field '", init.name.as_str(), "' is private to the package of ", s.name.as_str(), ", so only that package builds one"))
+            }
             let declared = tc_ty(prog, prog.fields[usize.from_i64(s.field_start + fi)].ty)
             let have = tc_expr(inout prog, inout cx, init.expr, tc_subst(declared.as_str(), names, tys).as_str())
             tc_unify(declared.as_str(), have.as_str(), names, inout tys)
@@ -2605,6 +2645,9 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     let e = prog.exprs[usize.from_i64(expr_id)]
     let m = e.name.as_str()
     let recv = prog.exprs[usize.from_i64(e.left)]
+    if cg_builtin_writes(m) {
+        tc_write(inout prog, inout cx, e.left)
+    }
     if recv.kind == ExprKind.ExprIdent && tc_var_ty(cx, recv.name.as_str()).len() == 0 && tc_lookup(cx.statics, recv.name.as_str()) < 0 {
         let rname = recv.name.as_str()
         let shown = tc_cat(rname, ".", m, "", "")
@@ -2993,7 +3036,10 @@ fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
         ExprKind.ExprBool => return "bool".to_string(),
         ExprKind.ExprStr => return "$str".to_string(),
         ExprKind.ExprIdent => return tc_ident(inout prog, inout cx, expr_id, e.name.as_str(), expected),
-        ExprKind.ExprInoutArg => return tc_expr(inout prog, inout cx, e.left, expected),
+        ExprKind.ExprInoutArg => {
+            tc_write(inout prog, inout cx, e.left)
+            return tc_expr(inout prog, inout cx, e.left, expected)
+        },
         ExprKind.ExprBinary => return tc_binary(inout prog, inout cx, expr_id, expected),
         ExprKind.ExprCall => {
             let t = tc_call(inout prog, inout cx, expr_id, expected)
@@ -3313,10 +3359,13 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
         StmtKind.StmtFieldAssign => {
             let base = tc_expr(inout prog, inout cx, s.idx_expr, "?")
             let want = tc_field_ty(prog, inout cx, s.idx_expr, base.as_str(), s.field_name.as_str())
+            tc_write_field(prog, inout cx, s.idx_expr, base.as_str(), s.field_name.as_str())
+            tc_write(inout prog, inout cx, s.idx_expr)
             tc_want(inout prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("field '", s.field_name.as_str(), "'", "", "").as_str())
         },
         StmtKind.StmtIndexAssign => {
             let base = tc_expr(inout prog, inout cx, s.target_expr, "?")
+            tc_write(inout prog, inout cx, s.target_expr)
             tc_want(inout prog, inout cx, s.idx_expr, "#", "E_TYPE_MISMATCH", "an index")
             let head = tc_head(base.as_str())
             let mut want = "?".to_string()

@@ -1,0 +1,11 @@
+const LIMIT: i64 = 100
+pub struct Item { pub name: String }
+pub fn helper(n: i64) -> i64 { return n * LIMIT }
+pub fn parse(s: str) -> Item
+    contract { require s.len() > 0 }
+{ return Item(name: s.to_string()) }
+pub fn each(parse: i64, f: fn(i64) -> i64) -> i64 { return f(parse) + parse }
+pub fn use_each() -> i64 { return each(parse: 2, f: |helper| helper + 1) }
+pub fn opt(o: Option<i64>) -> i64 {
+    match o { Some(helper) => { return helper }, None => { return 0 } }
+}

@@ -15,6 +15,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/parser.faro \
 	compiler/faroc/src/codegen.faro \
 	compiler/faroc/src/checker.faro \
+	compiler/faroc/src/names.faro \
 	compiler/faroc/src/elab.faro \
 	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
@@ -32,6 +33,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/parser.faro \
 	compiler/faroc/src/codegen.faro \
 	compiler/faroc/src/checker.faro \
+	compiler/faroc/src/names.faro \
 	compiler/faroc/src/elab.faro \
 	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
@@ -362,6 +364,8 @@ test-pkg: build/faroc
 	@git -C build/pkg_test/dep_repo -c user.name=faro -c user.email=faro@local commit --quiet -m init
 	@printf '[package]\nname = "pkg_app"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\ndep_repo = { git = "../dep_repo" }\n' > build/pkg_test/app/faro.toml
 	@printf 'pub fn main() uses [Alloc, Io] {\n    Io.print(dep_magic().to_string().as_str())\n    Io.print("\\n")\n}\n' > build/pkg_test/app/src/main.faro
+	@out="$$(./build/faroc run --rt runtime compiler/faroc/tests/packages/app | tr '\n' ' ')"; \
+	echo "packages with clashing names: $$out"; test "$$out" = "18 bee 200 58 "
 	./build/faroc pkg lock build/pkg_test/app
 	test -f build/pkg_test/app/faro.lock
 	./build/faroc pkg verify build/pkg_test/app

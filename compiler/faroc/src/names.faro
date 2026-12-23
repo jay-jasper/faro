@@ -1,0 +1,514 @@
+// Packages as name spaces. Every file belongs to the package whose faro.toml is nearest above it.
+// Generated code has one flat space of names, so a name that two packages define becomes
+// `name_in_package` in both, before the parser sees it. Names that do not clash stay as they are.
+
+pub struct SourceFile {
+    pub path: String,
+    pub pkg: String,
+    pub src: String,
+}
+
+struct NmDef {
+    pkg: String,
+    // The `mod` around it, or "".
+    mod_name: String,
+    is_pub: bool,
+}
+
+struct NmTable {
+    // Name to its definitions.
+    defs: Map<String, Vec<NmDef>>,
+    pkgs: Vec<String>,
+    mods: Vec<String>,
+}
+
+struct NmFile {
+    pkg: String,
+    // `use std.text` makes `text` stand for the package `std_text`.
+    spaces: Map<String, String>,
+    // `use std.text.{split}` makes `split` that of the package.
+    picked: Map<String, String>,
+}
+
+fn nm_is(toks: Vec<Token>, i: usize, kind: TokKind) -> bool {
+    return i < toks.len() && toks[i].kind == kind
+}
+
+fn nm_opens(k: TokKind) -> bool {
+    return k == TokKind.LParen || k == TokKind.LBrace || k == TokKind.LBracket
+}
+
+fn nm_closes(k: TokKind) -> bool {
+    return k == TokKind.RParen || k == TokKind.RBrace || k == TokKind.RBracket
+}
+
+// Position after the bracket that closes the one at `at`.
+fn nm_skip(toks: Vec<Token>, at: usize) -> usize {
+    let mut depth: i64 = 0
+    let mut i = at
+    while i < toks.len() {
+        if nm_opens(toks[i].kind) {
+            depth = depth + 1
+        } else if nm_closes(toks[i].kind) {
+            depth = depth - 1
+            if depth <= 0 {
+                return i + 1
+            }
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn nm_starts_item(toks: Vec<Token>, i: usize) -> bool {
+    let t = toks[i]
+    let k = t.kind
+    if k == TokKind.KwFn || k == TokKind.KwStruct || k == TokKind.KwEnum || k == TokKind.KwTrait || k == TokKind.KwStatic {
+        return nm_is(toks, i + 1, TokKind.Ident) || nm_is(toks, i + 1, TokKind.KwMut)
+    }
+    let word = t.text.as_str()
+    return k == TokKind.Ident && nm_is(toks, i + 1, TokKind.Ident) && (ast_str_eq(word, "const") || ast_str_eq(word, "cap") || ast_str_eq(word, "type"))
+}
+
+// Records each definition at the top level or in a `mod`.
+fn nm_collect(toks: Vec<Token>, pkg: str, inout table: NmTable) uses [Alloc] {
+    let mut i: usize = 0
+    let mut mod_name = "".to_string()
+    let mut is_pub = false
+    while i < toks.len() {
+        let k = toks[i].kind
+        if k == TokKind.KwPub {
+            is_pub = true
+            i = i + 1
+            continue
+        }
+        if (k == TokKind.KwMod || k == TokKind.KwModule) && nm_is(toks, i + 1, TokKind.Ident) && nm_is(toks, i + 2, TokKind.LBrace) {
+            mod_name = toks[i + 1].text
+            table.mods.push(mod_name)
+            is_pub = false
+            i = i + 3
+            continue
+        }
+        if nm_opens(k) {
+            i = nm_skip(toks, i)
+            is_pub = false
+            continue
+        }
+        if k == TokKind.RBrace {
+            mod_name = "".to_string()
+        }
+        if nm_starts_item(toks, i) {
+            i = i + 1
+            if nm_is(toks, i, TokKind.KwMut) {
+                i = i + 1
+            }
+            let name = toks[i].text
+            if !ast_str_eq(name.as_str(), "main") {
+                let mut all: Vec<NmDef> = match table.defs.get(name.as_str()) {
+                    Some(had) => had,
+                    None => Vec.new(),
+                }
+                all.push(NmDef(pkg: pkg.to_string(), mod_name: mod_name, is_pub: is_pub))
+                let _ = table.defs.insert(name.as_str(), all)
+            }
+            is_pub = false
+        }
+        i = i + 1
+    }
+}
+
+fn nm_defs(table: NmTable, name: str) -> Vec<NmDef> uses [Alloc] {
+    match table.defs.get(name) {
+        Some(all) => { return all },
+        None => {},
+    }
+    return Vec.new()
+}
+
+fn nm_defines(all: Vec<NmDef>, pkg: str) -> bool {
+    for d in all {
+        if ast_str_eq(d.pkg.as_str(), pkg) {
+            return true
+        }
+    }
+    return false
+}
+
+fn nm_clashes(all: Vec<NmDef>) -> bool {
+    return all.len() > 1 && !nm_same_pkg(all)
+}
+
+fn nm_same_pkg(all: Vec<NmDef>) -> bool {
+    for d in all {
+        if !ast_str_eq(d.pkg.as_str(), all[0].pkg.as_str()) {
+            return false
+        }
+    }
+    return true
+}
+
+fn nm_full(all: Vec<NmDef>, name: str, pkg: str) -> String uses [Alloc] {
+    if !nm_clashes(all) || pkg.len() == 0 {
+        return name.to_string()
+    }
+    return tc_cat(name, "_in_", pkg, "", "")
+}
+
+fn nm_fail(inout prog: Program, tok: Token, msg: String) uses [Alloc] {
+    if prog.error_msg.len() == 0 {
+        let text = tc_cat("line ", (tok.line + 1).to_string().as_str(), ":", (tok.col + 1).to_string().as_str(), ": ")
+        ast_set_error_at(inout prog, tc_cat(text.as_str(), msg.as_str(), "", "", "").as_str(), tok.line, tok.col)
+    }
+}
+
+// Checks that `pkg` offers `name` to other packages.
+fn nm_check_pub(inout prog: Program, table: NmTable, tok: Token, pkg: str, from: str) -> bool uses [Alloc] {
+    let name = tok.text.as_str()
+    for d in nm_defs(table, name) {
+        if ast_str_eq(d.pkg.as_str(), pkg) {
+            if d.is_pub || ast_str_eq(pkg, from) {
+                return true
+            }
+            nm_fail(inout prog, tok, tc_cat("E_PRIVATE: '", name, "' is private to the package '", pkg, "'"))
+            return false
+        }
+    }
+    nm_fail(inout prog, tok, tc_cat("E_UNDEFINED_IDENT: the package '", pkg, "' has no '", name, "'"))
+    return false
+}
+
+fn nm_uses(toks: Vec<Token>, pkg: str, table: NmTable, inout prog: Program) -> NmFile uses [Alloc] {
+    let mut f = NmFile(pkg: pkg.to_string(), spaces: Map.new(), picked: Map.new())
+    let mut i: usize = 0
+    while i < toks.len() {
+        if nm_opens(toks[i].kind) {
+            i = nm_skip(toks, i)
+            continue
+        }
+        if toks[i].kind != TokKind.KwUse && toks[i].kind != TokKind.KwImport {
+            i = i + 1
+            continue
+        }
+        let mut full = StringBuilder.new()
+        let mut last = "".to_string()
+        i = i + 1
+        while nm_is(toks, i, TokKind.Ident) {
+            if last.len() > 0 {
+                full.push_str("_")
+            }
+            last = toks[i].text
+            full.push_str(last.as_str())
+            i = i + 1
+            if !nm_is(toks, i, TokKind.Dot) {
+                break
+            }
+            i = i + 1
+        }
+        let target = full.finish()
+        // The names of `use` that no package has stay without a meaning: `use std.io`.
+        if ast_index_of(table.pkgs, target.as_str()) < 0 {
+            continue
+        }
+        if !nm_is(toks, i, TokKind.LBrace) {
+            let _ = f.spaces.insert(last.as_str(), target)
+            continue
+        }
+        let end = nm_skip(toks, i)
+        while i < end {
+            let t = toks[i]
+            if t.kind == TokKind.Ident && cg_type_kind_from_name(t.text.as_str()) == TypeKind.TyNamed && !prelude_has(t.text.as_str()) {
+                if nm_check_pub(inout prog, table, t, target.as_str(), pkg) {
+                    let _ = f.picked.insert(t.text.as_str(), target)
+                }
+            }
+            i = i + 1
+        }
+    }
+    return f
+}
+
+// Adds the lower-case names of a pattern between `from` and `to`.
+fn nm_bind_pattern(toks: Vec<Token>, from: usize, to: usize, inout bound: Map<String, i64>) {
+    let mut i = from
+    while i < to {
+        if toks[i].kind == TokKind.Ident && !nm_is(toks, i + 1, TokKind.LParen) && !nm_is(toks, i + 1, TokKind.Dot) && !(i > 0 && toks[i - 1].kind == TokKind.Dot) {
+            let _ = bound.insert(toks[i].text.as_str(), 1)
+        }
+        i = i + 1
+    }
+}
+
+// The names that something inside the item from `from` to `to` binds: parameters, type
+// parameters, variables, and names in patterns.
+fn nm_bound(toks: Vec<Token>, from: usize, to: usize) -> Map<String, i64> uses [Alloc] {
+    let mut bound: Map<String, i64> = Map.new()
+    let mut i = from
+    while i < to {
+        let k = toks[i].kind
+        let prev = if i > from { toks[i - 1].kind } else { TokKind.Semi }
+        if k == TokKind.KwFn || k == TokKind.KwStruct || k == TokKind.KwEnum || k == TokKind.KwImpl || k == TokKind.KwTrait {
+            let mut j = i + 1
+            if k != TokKind.KwImpl {
+                j = j + 1
+            }
+            if nm_is(toks, j, TokKind.Lt) {
+                while j < to && toks[j].kind != TokKind.Gt {
+                    if toks[j].kind == TokKind.Ident && (toks[j - 1].kind == TokKind.Lt || toks[j - 1].kind == TokKind.Comma) {
+                        let _ = bound.insert(toks[j].text.as_str(), 1)
+                    }
+                    j = j + 1
+                }
+                j = j + 1
+            }
+            if k == TokKind.KwFn && nm_is(toks, j, TokKind.LParen) {
+                let end = nm_skip(toks, j)
+                while j < end {
+                    if toks[j].kind == TokKind.Ident && nm_is(toks, j + 1, TokKind.Colon) {
+                        let _ = bound.insert(toks[j].text.as_str(), 1)
+                    }
+                    j = j + 1
+                }
+            }
+        } else if k == TokKind.KwLet || k == TokKind.KwFor {
+            let mut j = i + 1
+            while j < to && toks[j].kind != TokKind.Eq && toks[j].kind != TokKind.Colon && toks[j].kind != TokKind.KwIn && toks[j].kind != TokKind.Semi {
+                j = j + 1
+            }
+            nm_bind_pattern(toks, i + 1, j, inout bound)
+        } else if k == TokKind.Pipe && (nm_opens(prev) || prev == TokKind.Comma || prev == TokKind.Colon || prev == TokKind.Eq || prev == TokKind.KwReturn || prev == TokKind.FatArrow || prev == TokKind.Semi) {
+            let mut j = i + 1
+            while j < to && toks[j].kind != TokKind.Pipe {
+                let before = toks[j - 1].kind
+                if toks[j].kind == TokKind.Ident && before != TokKind.Colon && before != TokKind.Lt && before != TokKind.Dot {
+                    let _ = bound.insert(toks[j].text.as_str(), 1)
+                }
+                j = j + 1
+            }
+            i = j
+        } else if k == TokKind.FatArrow {
+            // Back to the start of the arm; a guard after `if` binds nothing.
+            let mut depth: i64 = 0
+            let mut start = i
+            let mut end = i
+            while start > from {
+                let b = toks[start - 1].kind
+                if nm_closes(b) {
+                    if depth == 0 && b == TokKind.RBrace {
+                        break
+                    }
+                    depth = depth + 1
+                } else if nm_opens(b) {
+                    if depth == 0 {
+                        break
+                    }
+                    depth = depth - 1
+                } else if depth == 0 && (b == TokKind.Comma || b == TokKind.Semi) {
+                    break
+                } else if depth == 0 && b == TokKind.KwIf {
+                    end = start - 1
+                }
+                start = start - 1
+            }
+            nm_bind_pattern(toks, start, end, inout bound)
+        }
+        i = i + 1
+    }
+    return bound
+}
+
+fn nm_mod_has(table: NmTable, pkg: str, mod_name: str, name: str) -> bool uses [Alloc] {
+    for d in nm_defs(table, name) {
+        if ast_str_eq(d.pkg.as_str(), pkg) && ast_str_eq(d.mod_name.as_str(), mod_name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn nm_renamed(tok: Token, name: String) -> Token uses [Alloc] {
+    let mut t = tok
+    t.text = name
+    return t
+}
+
+// Copies the tokens of one top-level item to `out` with its names resolved.
+// shortcut: a name that is bound anywhere in the item is taken as local in all of it, so a clashing
+// function of the same name is reported as undefined there; track blocks when that gets in the way.
+fn nm_item(toks: Vec<Token>, from: usize, to: usize, f: NmFile, table: NmTable, inout prog: Program, inout out: Vec<Token>) uses [Alloc] {
+    let bound = nm_bound(toks, from, to)
+    let pkg = f.pkg.as_str()
+    let mut depth: i64 = 0
+    let mut is_enum = false
+    let mut has_methods = false
+    let mut i = from
+    while i < to {
+        let t = toks[i]
+        let k = t.kind
+        let prev = if i > from { toks[i - 1].kind } else { TokKind.Semi }
+        if nm_opens(k) {
+            depth = depth + 1
+        } else if nm_closes(k) {
+            depth = depth - 1
+        }
+        if depth == 0 && k == TokKind.KwEnum {
+            is_enum = true
+        }
+        if depth == 0 && (k == TokKind.KwImpl || k == TokKind.KwTrait || k == TokKind.KwExtern || (k == TokKind.Ident && ast_str_eq(t.text.as_str(), "cap"))) {
+            has_methods = true
+        }
+        let is_variant = is_enum && depth == 1 && (prev == TokKind.LBrace || prev == TokKind.Comma || prev == TokKind.Semi)
+        let is_method = has_methods && depth > 0 && prev == TokKind.KwFn
+        if k != TokKind.Ident || prev == TokKind.Dot || prev == TokKind.At || nm_is(toks, i + 1, TokKind.Colon) && !nm_is_static_name(toks, i, from) || is_variant || is_method || tc_lookup(bound, t.text.as_str()) >= 0 {
+            out.push(t)
+            i = i + 1
+            continue
+        }
+        let name = t.text.as_str()
+        if nm_is(toks, i + 1, TokKind.Dot) && nm_is(toks, i + 2, TokKind.Ident) {
+            let member = toks[i + 2]
+            match f.spaces.get(name) {
+                Some(target) => {
+                    let _ = nm_check_pub(inout prog, table, member, target.as_str(), pkg)
+                    out.push(nm_renamed(member, nm_full(nm_defs(table, member.text.as_str()), member.text.as_str(), target.as_str())))
+                    i = i + 3
+                    continue
+                },
+                None => {},
+            }
+            if ast_index_of(table.mods, name) >= 0 && nm_mod_has(table, pkg, name, member.text.as_str()) {
+                i = i + 2
+                continue
+            }
+        }
+        let all = nm_defs(table, name)
+        if !nm_clashes(all) {
+            out.push(t)
+            i = i + 1
+            continue
+        }
+        let mut owner = pkg.to_string()
+        let mut found = nm_defines(all, pkg)
+        if !found {
+            match f.picked.get(name) {
+                Some(target) => {
+                    owner = target
+                    found = true
+                },
+                None => {},
+            }
+        }
+        if !found {
+            for d in all {
+                if d.is_pub && !(found && ast_str_eq(d.pkg.as_str(), owner.as_str())) {
+                    if found {
+                        let both = tc_cat("'", owner.as_str(), "' and '", d.pkg.as_str(), "'")
+                        nm_fail(inout prog, t, tc_cat("E_AMBIGUOUS_NAME: '", name, "' is defined in ", both.as_str(), tc_cat("; pick one with `use ", d.pkg.as_str(), ".{", name, "}`").as_str()))
+                        break
+                    }
+                    owner = d.pkg
+                    found = true
+                }
+            }
+        }
+        out.push(if found { nm_renamed(t, nm_full(all, name, owner.as_str())) } else { t })
+        i = i + 1
+    }
+}
+
+// `static NAME: T` and `const NAME: T`, whose name a colon follows.
+fn nm_is_static_name(toks: Vec<Token>, i: usize, from: usize) -> bool {
+    if i == from {
+        return false
+    }
+    let mut at = i - 1
+    if toks[at].kind == TokKind.KwMut && at > from {
+        at = at - 1
+    }
+    return toks[at].kind == TokKind.KwStatic || (toks[at].kind == TokKind.Ident && ast_str_eq(toks[at].text.as_str(), "const"))
+}
+
+fn nm_resolve(toks: Vec<Token>, pkg: str, table: NmTable, inout prog: Program) -> Vec<Token> uses [Alloc] {
+    let f = nm_uses(toks, pkg, table, inout prog)
+    let mut out: Vec<Token> = Vec.new()
+    let mut i: usize = 0
+    let mut start: usize = 0
+    while i < toks.len() {
+        let k = toks[i].kind
+        if (k == TokKind.KwMod || k == TokKind.KwModule) && nm_is(toks, i + 2, TokKind.LBrace) {
+            // The items inside are items of their own.
+            while start < i + 3 {
+                out.push(toks[start])
+                start = start + 1
+            }
+            i = start
+            continue
+        }
+        if k == TokKind.KwUse || k == TokKind.KwImport {
+            while i < toks.len() && toks[i].kind != TokKind.Semi {
+                out.push(toks[i])
+                i = i + 1
+            }
+            start = i
+            continue
+        }
+        if nm_opens(k) {
+            i = nm_skip(toks, i)
+        } else {
+            i = i + 1
+        }
+        // A contract stands between the signature and the body.
+        let is_body_next = nm_is(toks, i, TokKind.LBrace)
+        if i >= toks.len() || toks[i].kind == TokKind.Semi || toks[i].kind == TokKind.RBrace || (toks[i - 1].kind == TokKind.RBrace && !is_body_next) {
+            let end = if i < toks.len() { i } else { toks.len() }
+            nm_item(toks, start, end, f, table, inout prog, inout out)
+            start = end
+        }
+    }
+    return out
+}
+
+// Parses the files as one program.
+pub fn parse_sources(files: Vec<SourceFile>, inout prog: Program) uses [Alloc] {
+    let mut table = NmTable(defs: Map.new(), pkgs: Vec.new(), mods: Vec.new())
+    let mut lexed: Vec<Vec<Token>> = Vec.new()
+    for file in files {
+        prog.cur_file = file.path
+        let toks = parse_lex(file.src.as_str(), inout prog)
+        if prog.error_msg.len() > 0 {
+            return
+        }
+        if ast_index_of(table.pkgs, file.pkg.as_str()) < 0 {
+            table.pkgs.push(file.pkg)
+        }
+        prog.src_files.push(file.path)
+        prog.src_pkgs.push(file.pkg)
+        nm_collect(toks, file.pkg.as_str(), inout table)
+        lexed.push(toks)
+    }
+    let flat = table.pkgs.len() < 2 && table.mods.len() == 0
+    let mut i: usize = 0
+    while i < files.len() {
+        prog.cur_file = files[i].path
+        let mut toks = lexed[i]
+        if !flat {
+            toks = nm_resolve(toks, files[i].pkg.as_str(), table, inout prog)
+        }
+        if prog.error_msg.len() == 0 {
+            parse_tokens(toks, inout prog)
+        }
+        if prog.error_msg.len() > 0 {
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Whether code in `file` may use what is private to `home`.
+pub fn same_package(prog: Program, file: str, home: str) -> bool {
+    if ast_str_eq(file, home) {
+        return true
+    }
+    let a = ast_index_of(prog.src_files, file)
+    let b = ast_index_of(prog.src_files, home)
+    return a < 0 || b < 0 || ast_str_eq(prog.src_pkgs[usize.from_i64(a)].as_str(), prog.src_pkgs[usize.from_i64(b)].as_str())
+}

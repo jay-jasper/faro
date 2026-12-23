@@ -68,28 +68,19 @@ fn mcp_parse_paths(raw_path: str) -> Program uses [Alloc, Fs] {
         ast_set_error_at(inout prog, "no .faro input files found", 0, 0)
         return prog
     }
-    let mut idx: usize = 0
-    while idx < files.len() {
-        let p = files[idx]
+    let mut sources: Vec<SourceFile> = Vec.new()
+    let mut dirs: Vec<String> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    for p in files {
         match Fs.read_to_string(p.as_str()) {
-            Ok(src) => {
-                prog.cur_file = p.as_str().to_string()
-                parse_into_program(src.as_str(), inout prog)
-                if prog.error_msg.len() > 0 {
-                    return prog
-                }
-            },
+            Ok(src) => { sources.push(proj_source(p.as_str(), src, inout dirs, inout names)) },
             Err(_) => {
-                let mut sb = StringBuilder.new()
-                sb.push_str("failed to read file: ")
-                sb.push_str(p.as_str())
-                let msg = sb.finish()
-                ast_set_error_at(inout prog, msg.as_str(), 0, 0)
+                ast_set_error_at(inout prog, tc_cat("failed to read file: ", p.as_str(), "", "", "").as_str(), 0, 0)
                 return prog
             },
         }
-        idx = idx + 1
     }
+    parse_sources(sources, inout prog)
     return prog
 }
 

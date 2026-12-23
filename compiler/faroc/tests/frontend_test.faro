@@ -2538,6 +2538,54 @@ fn helper_first_error(src: str) -> String {
     return if errs.len() == 0 { "".to_string() } else { errs[0].msg }
 }
 
+// The first error of a program of two packages, or "".
+fn helper_two_packages(lib: str, app: str) -> String {
+    let mut prog = program_new()
+    parse_sources([
+        SourceFile(path: "lib.faro".to_string(), pkg: "std_lib".to_string(), src: lib.to_string()),
+        SourceFile(path: "app.faro".to_string(), pkg: "app".to_string(), src: app.to_string()),
+    ], inout prog)
+    if prog.error_msg.len() == 0 {
+        let diags = check_program_all(inout prog)
+        if diags.len() > 0 {
+            return diags[0].msg
+        }
+    }
+    return prog.error_msg
+}
+
+@test
+fn test_errors_between_packages() {
+    let lib = "pub struct S { pub a: i64, pub xs: Vec<i64>, b: i64 }\npub struct Open { pub a: i64 }\npub fn make() -> S { return S(a: 1, xs: [], b: 2) }\nimpl S { pub fn bump(inout self) { self.a = self.a + self.step() }\nfn step(self) -> i64 { return 1 } }\npub fn twice(n: i64) -> i64 { return n * 2 }\nfn hidden() -> i64 { return 1 }\nfn both() -> i64 { return 1 }"
+    let cases = [
+        "fn both() -> i64 { return 2 }\nfn main() { let mut s = make()\ns.bump()\nassert(s.a == 2 && s.xs.len() == 0 && both() == 2 && Open(a: 1).a == 1) }", "",
+        "use std.lib\nfn twice(n: i64) -> i64 { return lib.twice(n) + 1 }\nfn main() { let _ = twice(1) }", "",
+        "use std.lib.{twice}\nfn main() { let _ = twice(1) }", "",
+        "use std.io\nfn main() {}", "",
+        "fn main() { let _ = hidden() }", "E_PRIVATE: 'hidden'",
+        "use std.lib.{hidden}\nfn main() {}", "'hidden' is private to the package 'std_lib'",
+        "use std.lib\nfn main() { let _ = lib.nope() }", "the package 'std_lib' has no 'nope'",
+        "fn main() { let _ = make().b }", "E_PRIVATE: field 'b'",
+        "fn main() { let _ = make().step() }", "E_PRIVATE: 'step'",
+        "fn main() { let _ = S(a: 1, xs: [], b: 2) }", "only that package builds one",
+        "fn main() { let mut s = make()\ns.a = 3 }", "E_READONLY_FIELD",
+        "fn main() { let mut s = make()\ns.xs.push(3) }", "E_READONLY_FIELD",
+        "fn f(inout n: i64) { n = 1 }\nfn main() { let mut s = make()\nf(inout s.a) }", "E_READONLY_FIELD",
+        "struct T { s: S }\nfn main() { let mut t = T(s: make())\nt.s.a = 3 }", "E_READONLY_FIELD",
+        "struct T { s: S }\nfn main() { let mut t = T(s: make())\nt.s = make() }", "",
+    ]
+    let mut i: usize = 0
+    while i < cases.len() {
+        let msg = helper_two_packages(lib, cases[i])
+        if !msg.as_str().contains(cases[i + 1]) || (cases[i + 1].len() == 0 && msg.len() > 0) {
+            println(cases[i])
+            println(msg.as_str())
+            assert(false)
+        }
+        i = i + 2
+    }
+}
+
 @test
 fn test_errors_of_statics() {
     let cases = [

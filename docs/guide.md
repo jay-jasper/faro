@@ -204,6 +204,23 @@ fn main() uses [Io] {
 }
 ```
 
+### Packages and names (`pub`, `use`, `mod`)
+
+A package is everything under one `faro.toml`. What is not `pub` stays inside its package. Another package can read a `pub` field of a struct but not change it, so it has to call a method; it can build the struct only when all fields are `pub`.
+
+The `pub` names of a dependency can be used directly. When two dependencies define the same name, say which one you mean:
+
+```faro
+use std.text             // text.split(...)
+use std.csv.{parse}      // parse(...) is the one of std_csv
+
+mod limits {
+    pub const MAX: i64 = 10      // limits.MAX
+}
+```
+
+`use std.text` refers to the package that calls itself `std_text`. Inside a package its own names come first.
+
 ### Explicit Capabilities (`uses [...]`)
 Functions without `uses [...]` are **pure**—they cannot allocate, touch the filesystem, network, clock, or I/O. Side effects must be declared explicitly:
 

@@ -1,0 +1,11 @@
+const LIMIT: i64 = 3
+pub struct Item { pub id: i64 }
+enum Kind { Item, Other }
+impl Item { pub fn show(self) -> i64 { return self.id + helper(1) } }
+fn helper(n: i64) -> i64 { return n + LIMIT }
+pub fn parse(s: str) -> Item { return Item(id: helper(i64.from_usize(s.len()))) }
+pub fn kinds() -> i64 {
+    let k = if LIMIT == 3 { Kind.Item } else { Kind.Other }
+    match k { Kind.Item => { return 1 }, Kind.Other => { return 2 } }
+}
+fn hidden() -> i64 { return 1 }
