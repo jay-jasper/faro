@@ -93,11 +93,11 @@ test-compiler: build/faroc
 
 # The language the specification describes: programs that use it, and how many files of the
 # specification and its benchmarks the compiler accepts. Raise the number when more pass.
-SPEC_ACCEPTED := 53
+SPEC_ACCEPTED := 55
 test-lang: build/faroc
 	@for f in compiler/faroc/tests/lang/*_test.faro; do ./build/faroc test --rt runtime $$f || exit 1; done
 	sh tools/spec_accept.sh ./build/faroc $(SPEC_ACCEPTED)
-	sh tools/spec_tests.sh ./build/faroc 29
+	sh tools/spec_tests.sh ./build/faroc 30
 
 test-c-abi: build/faroc
 	@mkdir -p build
@@ -392,7 +392,7 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/f
 
 # Independent parts, so `make -j` runs them side by side.
 SAN_STD := $(addprefix san-std-,core collections text http crypto kv compress sync)
-SAN_LANG := $(addprefix san-lang-,caps syntax)
+SAN_LANG := $(addprefix san-lang-,caps generic_enum ints pointers static_str syntax)
 .PHONY: $(SAN_STD) $(SAN_LANG) san-c-abi san-os-primitives san-compiler
 test-sanitizers: $(SAN_STD) $(SAN_LANG) san-c-abi san-os-primitives san-compiler
 

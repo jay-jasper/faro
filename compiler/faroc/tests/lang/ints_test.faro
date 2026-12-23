@@ -1,0 +1,67 @@
+// The narrow integers, isize and char.
+fn hash16(s: str) -> u16 {
+    let mut h: u16 = 40503
+    for b in s.bytes() { h = h.wrapping_mul(40503).wrapping_add(u16.from_u8(b)) }
+    return h
+}
+struct Mix { a: u8, b: i16, c: i8, d: u32, e: u16, f: char, g: isize }
+@repr(C)
+struct Packet { kind: u8, size: u16, tag: char }
+comptime { assert(size_of(Packet) == 8 && align_of(Packet) == 4) }
+comptime { assert(size_of(isize) == size_of(usize)) }
+@test
+fn narrow_integers() uses [Alloc] {
+    let a: i8 = -128
+    let b: i16 = -32768
+    let c: u16 = 65535
+    let d: isize = -5
+    assert(a + 127 == -1 && b / 2 == -16384 && c - 65534 == 1 && d * 3 == -15)
+    assert(i8.wrapping_add(127, 1) == a)
+    assert(i16.wrapping_mul(b, -1) == b)
+    assert(u16.wrapping_mul(c, c) == 1)
+    assert((c >> 15) == 1 && (a >> 7) == -1 && i16.from_i64(1) << 14 == 16384)
+    assert(u16.wrapping_add(c, 1) == 0)
+    assert(a.to_string() == "-128" && c.to_string() == "65535" && d.to_string() == "-5")
+    assert(i64.from_i8(a) + i64.from_u16(c) == 65407)
+    assert(u8.from_i8(a) == 128 && i8.from_u8(255) == -1)
+    assert(-(a + 1) == 127)
+    assert(hash16("faro") == hash16("faro") && hash16("a") != hash16("b"))
+    let mut xs: Vec<i16> = [3, -1]
+    xs.push(300)
+    let mut sum: i16 = 0
+    for x in xs { sum = sum + x }
+    assert(sum == 302)
+    let mut m: Map<u16, i8> = Map.new()
+    let _ = m.insert(65535, -3)
+    assert(m.get(c) == Some(-3) && m.get(1).is_none())
+    let x = Mix(a: 1, b: -2, c: -3, d: 4, e: 5, f: 'x', g: -7)
+    assert(i64.from_i16(x.b) + i64.from_i8(x.c) + i64.from_isize(x.g) == -12 && x.f == 'x')
+    let folded = comptime { 'a' }
+    assert(folded == 'a')
+}
+fn kind_of(c: char) -> i64 {
+    return match c {
+        ' ' => 0,
+        '\n' => 1,
+        '\'' => 2,
+        'é' => 3,
+        _ => if c >= '0' && c <= '9' { 4 } else { 5 },
+    }
+}
+@test
+fn characters() uses [Alloc] {
+    assert(kind_of(' ') == 0 && kind_of('\n') == 1 && kind_of('\'') == 2 && kind_of('é') == 3)
+    assert(kind_of('7') == 4 && kind_of('z') == 5)
+    assert(u32.from_char('\u{1F600}') == 0x1F600 && '\x41' == 'A' && '\\' != '"')
+    let all = "aé€😀".chars()
+    assert(all.len() == 4 && all[1] == 'é' && all[2] == '€' && all[3] == '\u{1F600}')
+    let mut sb = StringBuilder.new()
+    for c in all { sb.push_char(c) }
+    assert(sb.finish() == "aé€😀")
+    assert(char.from_u32(0x20AC).to_string() == "€" && char.from_u8(65) == 'A')
+    let bad = "\xC0\x80\xED\xA0\x80\xE2\x82".chars()
+    assert(bad.len() == 7 && bad[0] == '\u{FFFD}')
+    let mut seen: Map<char, i64> = Map.new()
+    let _ = seen.insert('a', 1)
+    assert(seen.get('a') == Some(1) && seen.get('b').is_none())
+}

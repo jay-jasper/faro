@@ -1,0 +1,20 @@
+// Functions that do not come back.
+fn die(m: str) -> Never { panic(m) }
+fn spin() -> Never { while true {} }
+fn chain(n: i64) -> Never {
+    if n > 0 { die("positive") }
+    spin()
+}
+fn pick(n: i64) -> i64 {
+    if n > 0 { return n }
+    die("not positive")
+}
+fn value(o: Option<i64>) -> i64 {
+    return match o { Some(v) => v, None => die("none") }
+}
+@test
+fn never_fits_everywhere() {
+    assert(pick(3) == 3 && value(Some(4)) == 4)
+    let n = if pick(1) == 1 { 5 } else { die("else") }
+    assert(n == 5)
+}

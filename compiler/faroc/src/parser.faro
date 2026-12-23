@@ -217,6 +217,7 @@ fn p_starts_expr(k: TokKind) -> bool {
         TokKind.IntLit => return true,
         TokKind.FloatLit => return true,
         TokKind.StrLit => return true,
+        TokKind.CharLit => return true,
         TokKind.KwTrue => return true,
         TokKind.KwFalse => return true,
         TokKind.Ident => return true,
@@ -251,6 +252,21 @@ fn p_type_kind_from_name(name: str) -> TypeKind {
     }
     if ast_str_eq(name, "usize") {
         return TypeKind.TyUsize
+    }
+    if ast_str_eq(name, "i8") {
+        return TypeKind.TyI8
+    }
+    if ast_str_eq(name, "i16") {
+        return TypeKind.TyI16
+    }
+    if ast_str_eq(name, "u16") {
+        return TypeKind.TyU16
+    }
+    if ast_str_eq(name, "isize") {
+        return TypeKind.TyIsize
+    }
+    if ast_str_eq(name, "char") {
+        return TypeKind.TyChar
     }
     if ast_str_eq(name, "f64") {
         return TypeKind.TyF64
@@ -369,8 +385,11 @@ fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
     let keep_uses = p.keep_uses
     p.keep_uses = false
     if p_eat(inout p, TokKind.KwStatic) {
-        // `static str` is a `str` that lives as long as the program, as every literal does.
-        return p_parse_type_ref(inout p, inout prog)
+        let mut ty = p_parse_type_ref(inout p, inout prog)
+        if ty.kind == TypeKind.TyStr {
+            ty.array_len = 1
+        }
+        return ty
     }
     if p_eat(inout p, TokKind.LBracket) {
         let elem = p_parse_type_ref(inout p, inout prog)
@@ -673,6 +692,8 @@ fn p_error_set(inout prog: Program, members: Vec<TypeRef>) -> TypeRef {
             var_start: vstart,
             var_len: i64.from_usize(sorted.len()),
             has_payload: true,
+            tp_start: 0,
+            tp_len: 0,
             decl_line: 0,
             decl_col: 0,
         ))
@@ -952,6 +973,14 @@ fn p_make_expr_binary(inout prog: Program, op: str, left: i64, right: i64) -> i6
     ))
 }
 
+// A character literal is its code point, cast; `op` tells it from a cast that a program writes.
+fn p_make_expr_char(inout prog: Program, code: i64) -> i64 {
+    let n = p_make_expr_int(inout prog, code, u64.from_i64(code), code.to_string())
+    let id = p_make_expr_cast(inout prog, n, type_ref_simple(TypeKind.TyChar, "char"))
+    prog.exprs[usize.from_i64(id)].op = "char".to_string()
+    return id
+}
+
 fn p_make_expr_cast(inout prog: Program, inner: i64, ty: TypeRef) -> i64 {
     return ast_add_expr(inout prog, ExprNode(
         kind: ExprKind.ExprCast,
@@ -1142,6 +1171,10 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.StrLit {
         let _ = p_bump(inout p)
         return p_make_expr_str(inout prog, tok.text)
+    }
+    if k == TokKind.CharLit {
+        let _ = p_bump(inout p)
+        return p_make_expr_char(inout prog, tok.int_val)
     }
     if k == TokKind.Ident && ast_str_eq(tok.text.as_str(), "comptime") && p_peek(p, 1).kind == TokKind.LBrace {
         let _ = p_bump(inout p)
@@ -2111,6 +2144,9 @@ fn p_parse_pattern(inout p: Parser, inout prog: Program) -> i64 {
     } else if tok.kind == TokKind.StrLit {
         kind = 10
         name = tok.text
+    } else if tok.kind == TokKind.CharLit {
+        kind = 11
+        int_val = tok.int_val
     } else if tok.kind == TokKind.LParen {
         kind = 9
         subs = p_parse_sub_patterns(inout p, inout prog)
@@ -2966,9 +3002,7 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program, is_pub: bool) {
     let _ = p_expect(inout p, TokKind.KwEnum, "'enum'")
     let name_tok = p_expect(inout p, TokKind.Ident, "enum name")
     let ename = name_tok.text
-    if p_at(p, TokKind.Lt) {
-        p_skip_balanced(inout p, TokKind.Lt, TokKind.Gt)
-    }
+    let tps = p_parse_type_params(inout p, inout prog)
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
     let vstart = i64.from_usize(prog.enum_variants.len())
     let mut vcount: i64 = 0
@@ -3010,6 +3044,8 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program, is_pub: bool) {
         var_start: vstart,
         var_len: vcount,
         has_payload: has_payload,
+        tp_start: tps.start,
+        tp_len: tps.len,
         decl_line: name_tok.line,
         decl_col: name_tok.col,
     ))
@@ -3152,7 +3188,8 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
         is_total: attrs.is_total,
         is_panic_handler: attrs.is_panic_handler,
         is_interrupt: attrs.is_interrupt,
-        export_name: attrs.export_name,
+        // "C" names the calling convention, anything else the symbol.
+        export_name: if ast_str_eq(attrs.export_name.as_str(), "C") { raw_fname_tok.text } else { attrs.export_name },
         section_name: attrs.section_name,
         file_name: prog.cur_file.as_str().to_string(),
         tp_start: tp_start,

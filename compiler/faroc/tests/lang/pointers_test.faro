@@ -1,0 +1,45 @@
+// Raw pointers and functions of C that take them.
+extern "C" {
+    fn memcmp(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i32
+    fn memset(p: MutPtr<u8>, value: i32, n: usize) -> MutPtr<u8>
+    fn strlen(s: Ptr<u8>) -> usize
+}
+static mut WORDS: [u32; 4] = [1, 2, 3, 4]
+static mut TEXT: [u8; 8] = [0; 8]
+@repr(C)
+struct Pair { a: u16, b: i16 }
+
+pub fn same(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> bool uses [Ffi] {
+    return unsafe { memcmp(a, b, n) } == 0
+}
+fn fill(n: usize) -> usize uses [Ffi, Hardware, RawMem] {
+    unsafe {
+        let p: MutPtr<u8> = MutPtr.from_addr(Hardware.addr_of(TEXT))
+        let back = memset(p, 65, n)
+        assert(back.addr() == p.addr())
+        p.offset(isize.from_usize(n)).write(0)
+        return strlen(p.as_ptr())
+    }
+}
+@test
+fn reads_and_writes() {
+    unsafe {
+        let p: MutPtr<u32> = MutPtr.from_addr(Hardware.addr_of(WORDS))
+        assert(p.read() == 1 && p.offset(2).read() == 3)
+        p.offset(3).write(0xFFFE0007)
+        assert(WORDS[3] == 0xFFFE0007 && p.offset(3).offset(-1).read() == 3)
+        let q: Ptr<Pair> = Ptr.from_addr(p.offset(3).addr())
+        let pair = q.read()
+        assert(pair.a == 7 && pair.b == -2)
+        let none: Ptr<i64> = Ptr.null()
+        assert(none.is_null() && !p.is_null())
+    }
+}
+@test
+fn calls_c() {
+    assert(fill(5) == 5 && TEXT[4] == 65)
+    unsafe {
+        let p: Ptr<u8> = Ptr.from_addr(Hardware.addr_of(TEXT))
+        assert(same(p, p, 8) && !same(p, p.offset(4), 4))
+    }
+}

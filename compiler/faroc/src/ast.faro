@@ -6,6 +6,11 @@ pub enum TypeKind {
     TyU32,
     TyU8,
     TyUsize,
+    TyI8,
+    TyI16,
+    TyU16,
+    TyIsize,
+    TyChar,
     TyF64,
     TyF32,
     TyBool,
@@ -70,6 +75,8 @@ pub struct EnumDef {
     pub var_start: i64,
     pub var_len: i64,
     pub has_payload: bool,
+    pub tp_start: i64,
+    pub tp_len: i64,
     pub decl_line: i64,
     pub decl_col: i64,
 }
@@ -590,6 +597,11 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
         TypeKind.TyU32 => return "u32".to_string(),
         TypeKind.TyU8 => return "u8".to_string(),
         TypeKind.TyUsize => return "usize".to_string(),
+        TypeKind.TyI8 => return "i8".to_string(),
+        TypeKind.TyI16 => return "i16".to_string(),
+        TypeKind.TyU16 => return "u16".to_string(),
+        TypeKind.TyIsize => return "isize".to_string(),
+        TypeKind.TyChar => return "char".to_string(),
         TypeKind.TyF64 => return "f64".to_string(),
         TypeKind.TyF32 => return "f32".to_string(),
         TypeKind.TyBool => return "bool".to_string(),
@@ -745,9 +757,17 @@ pub fn ast_fn_type_c_name(prog: Program, sig_start: i64, sig_len: i64) -> String
     return sb.finish()
 }
 
+// `static str` is a `str` that lives as long as the program; the parser marks it here.
+pub fn ast_is_static_str(ty: TypeRef) -> bool {
+    return ty.kind == TypeKind.TyStr && ty.array_len == 1
+}
+
 pub fn ast_type_human_name(prog: Program, ty: TypeRef) -> String uses [Alloc] {
     if ty.kind == TypeKind.TyFn {
         return ast_fn_type_human_name(prog, ty.sig_start, ty.sig_len)
+    }
+    if ast_is_static_str(ty) {
+        return "static str".to_string()
     }
     if ty.kind == TypeKind.TyArray {
         let mut sb = StringBuilder.new()

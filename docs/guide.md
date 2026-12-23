@@ -167,6 +167,41 @@ fn test_generics_and_closures() {
 }
 ```
 
+Enums take type parameters too:
+
+```faro
+enum Tree<T> {
+    Leaf(T),
+    Node(Vec<Tree<T>>),
+}
+
+fn count<T>(t: Tree<T>) -> i64 {
+    return match t {
+        Tree.Leaf(_) => 1,
+        Tree.Node(kids) => {
+            let mut n: i64 = 0
+            for k in kids { n = n + count(k) }
+            n
+        },
+    }
+}
+```
+
+### Characters and text that never goes away
+
+A `char` is one Unicode character: `'a'`, `'\n'`, `'é'`, `'\u{1F600}'`. `s.chars()` splits text into them, `sb.push_char(c)` and `c.to_string()` go back, `u32.from_char(c)` gives the number, and `char.from_u32(n)` traps when `n` is no character.
+
+A `str` is borrowed, so a struct cannot keep one. `static str` can go anywhere; only literals and other `static str` values fit it.
+
+```faro
+struct Command { name: static str, key: char }
+
+fn main() uses [Io] {
+    let quit = Command(name: "quit", key: 'q')
+    if quit.key == 'q' { println(quit.name) }
+}
+```
+
 ### Explicit Capabilities (`uses [...]`)
 Functions without `uses [...]` are **pure**—they cannot allocate, touch the filesystem, network, clock, or I/O. Side effects must be declared explicitly:
 
@@ -442,6 +477,21 @@ cc -std=c11 -Wall -Wextra -Werror -Ibuild examples/c_abi_embed/host.c build/libf
 ```
 
 See [examples/c_abi_embed/](../examples/c_abi_embed/) for the complete host example.
+
+### Calling C, and raw pointers
+
+`Ptr<T>` and `MutPtr<T>` are `const` and plain pointers on the C side. Calling an `extern` function needs `unsafe` and `uses [Ffi]`. Making a pointer from an address, `read()` and `write(v)` need `unsafe` and `uses [RawMem]`. `@export("C")` gives a function its own name as a C symbol.
+
+```faro
+extern "C" {
+    fn strlen(s: Ptr<u8>) -> usize
+}
+
+@export("C")
+pub fn is_blank(s: Ptr<u8>) -> bool uses [Ffi] {
+    return unsafe { strlen(s) } == 0
+}
+```
 
 ### Bare-Metal Freestanding (`--freestanding`)
 Pure (`uses []`) Faro code can be emitted with zero libc imports, zero heap allocation, and zero reference counting using `--freestanding`:

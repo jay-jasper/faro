@@ -268,7 +268,7 @@ fn vfy_scalar(smt: String, kind: TypeKind) -> VfyVal {
 }
 
 fn vfy_is_signed_kind(k: TypeKind) -> bool {
-    return k == TypeKind.TyI64 || k == TypeKind.TyI32 || k == TypeKind.TyUnit
+    return cg_is_signed_kind(k) || k == TypeKind.TyUnit
 }
 
 fn vfy_is_int_kind(k: TypeKind) -> bool {

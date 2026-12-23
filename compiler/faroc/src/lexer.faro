@@ -39,6 +39,7 @@ pub enum TokKind {
     IntLit,
     FloatLit,
     StrLit,
+    CharLit,
     LParen,
     RParen,
     LBrace,
@@ -255,12 +256,81 @@ fn lex_keyword_kind(s: str) -> TokKind {
     return TokKind.Ident
 }
 
+struct LexChar {
+    code: i64,
+    // Bytes up to and with the closing quote; 0 when this is no character literal.
+    len: usize,
+}
+
+fn lex_char(src: str, start: usize) -> LexChar {
+    let none = LexChar(code: 0, len: 0)
+    let n = src.len()
+    let mut i = start + 1
+    if i + 1 >= n {
+        return none
+    }
+    let b = src.byte_at(i)
+    let mut code = i64.from_u8(b)
+    if b == 0x5C {
+        let esc = src.byte_at(i + 1)
+        i = i + 2
+        if esc == 0x6E {
+            code = 10
+        } else if esc == 0x72 {
+            code = 13
+        } else if esc == 0x74 {
+            code = 9
+        } else if esc == 0x30 {
+            code = 0
+        } else if esc == 0x5C || esc == 0x27 || esc == 0x22 {
+            code = i64.from_u8(esc)
+        } else if esc == 0x78 || esc == 0x75 {
+            // \\x41 and \\u{1F600}
+            let braces = esc == 0x75
+            if braces && (i >= n || src.byte_at(i) != 0x7B) {
+                return none
+            }
+            i = if braces { i + 1 } else { i }
+            let first = i
+            code = 0
+            while i < n && i - first < (if braces { 6 } else { 2 }) && lex_hex_val(src.byte_at(i)) >= 0 {
+                code = code * 16 + lex_hex_val(src.byte_at(i))
+                i = i + 1
+            }
+            if i == first || (!braces && (i - first != 2 || code > 127)) || (braces && (i >= n || src.byte_at(i) != 0x7D)) {
+                return none
+            }
+            i = if braces { i + 1 } else { i }
+        } else {
+            return none
+        }
+    } else if b == 0x27 || b == 0x0A {
+        return none
+    } else {
+        let more: usize = if b < 0x80 { 0 } else if b >= 0xF0 { 3 } else if b >= 0xE0 { 2 } else { 1 }
+        if more > 0 {
+            code = code & (if more == 1 { 0x1F } else if more == 2 { 0x0F } else { 0x07 })
+        }
+        let mut k: usize = 1
+        while k <= more && i + k < n {
+            code = code * 64 + (i64.from_u8(src.byte_at(i + k)) & 0x3F)
+            k = k + 1
+        }
+        i = i + 1 + more
+    }
+    if i >= n || src.byte_at(i) != 0x27 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+        return none
+    }
+    return LexChar(code: code, len: i + 1 - start)
+}
+
 fn lex_can_end_stmt(kind: TokKind) -> bool {
     match kind {
         TokKind.Ident => return true,
         TokKind.IntLit => return true,
         TokKind.FloatLit => return true,
         TokKind.StrLit => return true,
+        TokKind.CharLit => return true,
         TokKind.KwTrue => return true,
         TokKind.KwFalse => return true,
         TokKind.RParen => return true,
@@ -499,6 +569,17 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                 let err = lex_tok(TokKind.Error, "unterminated string literal", 0, start_line, start_col)
                 raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
             }
+            continue
+        }
+
+        // Character literal
+        if b == 0x27 {
+            let ch = lex_char(src, i)
+            let t = if ch.len > 0 { lex_tok(TokKind.CharLit, "", ch.code, line, col) } else { lex_tok(TokKind.Error, "a character literal holds one character", 0, line, col) }
+            raw.push(RawLexItem(is_newline: false, line: line, col: col, tok: t))
+            let len = if ch.len > 0 { ch.len } else { 1 }
+            i = i + len
+            col = col + i64.from_usize(len)
             continue
         }
 

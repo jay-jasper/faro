@@ -2530,3 +2530,53 @@ fn test_contracts_must_be_pure_booleans() {
         assert(errs[0].line == 3)
     }
 }
+
+fn helper_first_error(src: str) -> String {
+    let mut prog = program_new()
+    parse_into_program(src, inout prog)
+    let errs = check_program_all(inout prog)
+    return if errs.len() == 0 { "".to_string() } else { errs[0].msg }
+}
+
+@test
+fn test_errors_of_narrow_types_pointers_and_generic_enums() {
+    let cases = [
+        "fn main() { let a: i8 = 128 }", "does not fit in i8",
+        "fn main() { let a: i16 = -32769 }", "does not fit in i16",
+        "fn main() { let a: u16 = 65536 }", "does not fit in u16",
+        "fn main() { let a: char = 65 }", "expects char, found an integer",
+        "fn main() { let a = 'a' + 'b' }", "'+' does not work on char",
+        "fn main() { let a = 65 as char }", "cannot convert",
+        "enum E<T> { A(T), B }\nfn main() { let a = E.B }", "E_CANNOT_INFER",
+        "enum E<T> { A(T), B }\nfn f(e: E<i64>) {}\nfn main() { f(E.A(true)) }", "expects i64, found bool",
+        "enum E<T> { A(T), B(U) }\nfn main() {}", "unknown type U",
+        "struct S { t: static str }\nfn f(s: str) -> S { return S(t: s) }\nfn main() {}", "expects static str, found str",
+        "fn f() -> Never {}\nfn main() {}", "E_MISSING_RETURN",
+        "fn main() { let p: Ptr<u8> = Ptr.from_addr(1) }", "E_UNSAFE_REQUIRED",
+        "fn f(p: Ptr<u8>) -> u8 uses [RawMem] { return p.read() }\nfn main() {}", "E_UNSAFE_REQUIRED",
+        "fn f(p: Ptr<u8>) -> u8 { return unsafe { p.read() } }\nfn main() {}", "E_MISSING_CAP",
+        "fn f(p: Ptr<String>) uses [RawMem] { let s = unsafe { p.read() } }\nfn main() {}", "only plain data",
+        "extern \"C\" { fn h() }\nfn f() { unsafe { h() } }\nfn main() {}", "E_MISSING_CAP",
+        "@panic_handler\nfn f(n: i64) { while true {} }\nfn main() {}", "E_ARG_MISMATCH",
+    ]
+    let mut i: usize = 0
+    while i < cases.len() {
+        let msg = helper_first_error(cases[i])
+        if !msg.as_str().contains(cases[i + 1]) {
+            println(cases[i])
+            println(msg.as_str())
+        }
+        assert(msg.as_str().contains(cases[i + 1]))
+        i = i + 2
+    }
+}
+
+@test
+fn test_export_c_uses_the_name_of_the_function() {
+    let mut prog = program_new()
+    parse_into_program("@export(\"C\")\npub fn skip(p: MutPtr<u8>, n: isize) -> MutPtr<u8> { return p.offset(n) }\n", inout prog)
+    assert(check_program_all(inout prog).len() == 0)
+    let hdr = emit_c_abi_header(prog, "x".to_string())
+    assert(hdr.as_str().contains("\nvoid * skip(void * p, intptr_t n);"))
+    assert(!hdr.as_str().contains("offset"))
+}

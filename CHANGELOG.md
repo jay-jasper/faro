@@ -27,6 +27,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `for inout x in xs`, slices `xs[a..b]`, `match` on `store.get_mut(h)`, `unique` parameters taken with `take self`, blocks as values, and closures with an `inout` parameter.
 - A `unique` value with a `discard(take self)` method is discarded when `fail` or `?` leaves the function, the last one first.
 - `Store<T>` with `Handle<T>`, `Shared<T>`, `Signal<T>` with `Ui` and `View`, `Atomic<T>` in statics, and `Mmio<T>` with `Volatile<T>` registers. Tests see registers as plain memory.
+- `i8`, `i16`, `u16` and `isize` as full integer types with checked arithmetic, and `char` with literals, patterns, `str.chars()`, `StringBuilder.push_char` and conversions. The names used to be accepted but did not compile.
+- Enums with type parameters (`enum Tree<T> { Leaf(T), Node(Vec<Tree<T>>) }`).
+- `static str` as a type of its own that structs, enums and statics can hold; only literals and other `static str` values fit it.
+- `Ptr<T>` and `MutPtr<T>` for functions of C and raw memory, `PanicInfo` for `@panic_handler`, and 16-bit registers.
+- Functions that return `Never`; the checker makes sure that they cannot reach their end.
 - `task.scope(|s| { s.spawn(...) })`. Its tasks run one after the other for now; the first error ends the scope.
 - `String.fmt`, `parse_u64` and `parse_i64` on text, and methods on values of generic types.
 - `while` loops accept `invariant` and `decreases` clauses, and `for i in a..b` accepts `invariant`. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_loops/verified_loops.faro)).
@@ -39,6 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **Breaking:** integer `+`, `-`, `*`, unary `-`, division by zero and out-of-range shifts trap on every backend, for signed and unsigned types. Overflow used to wrap or was undefined in the generated C. Code that relies on wrap-around, such as hashes, needs `T.wrapping_*`.
 - **Breaking:** `faroc build`, `run`, `test`, `bench`, `emit-c` and `verify` refuse programs that `faroc check` rejects. They used to run only the dependency firewall.
+- **Breaking:** calling an `extern` function needs `uses [Ffi]`, as the specification says, and `@export("C")` exports the function under its own name instead of `C`.
 - Checked arithmetic is inlined from the new header `runtime/faro_arith.h`. The generated C and the runtime need GCC or Clang for the overflow builtins.
 - Reads that only borrow no longer touch reference counts, struct fields are ordered by alignment, and the ARM64 backend keeps locals in registers. See the [measurements](docs/benchmarks/safety_perf_report.md).
 - The runtime and std packages limit input sizes, nesting and memory use, and resist hash flooding.
@@ -48,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - `unique` values from a call with `?` were not tracked, so nothing reported one that was never consumed. A plain `self` method no longer counts as consuming the value; `take self` does.
 - Struct literals with an array field, closures inside generic functions and `Option<Option<T>>` of a struct did not compile.
+- `--emit=lib` tried to export a public generic function when its parameters were plain numbers, and the library did not compile.
 - Two `faroc run` or `faroc bench` commands at the same time overwrote each other's files.
 - `faroc test` failed to compile when an old `faro_rt.h` lay in `/tmp`. Every run now has its own files, and removes them.
 - `faroc` started by path uses the runtime next to it. It used to prefer an older installed copy.

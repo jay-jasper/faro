@@ -1,0 +1,30 @@
+// Text that lives as long as the program may be stored anywhere.
+static BANNER: static str = "faro"
+static NAMES: [static str; 2] = ["one", "two"]
+struct Entry { name: static str, value: i64, tags: Vec<static str> }
+enum Msg { Fixed(static str), Owned(String) }
+
+fn name_of(n: i64) -> static str {
+    return if n == 1 { "one" } else if n == 2 { NAMES[1] } else { "many" }
+}
+fn text(m: Msg) -> String {
+    match m {
+        Msg.Fixed(s) => return s.to_string(),
+        Msg.Owned(s) => return s,
+    }
+}
+@test
+fn static_text() uses [Alloc] {
+    let e = Entry(name: name_of(2), value: 2, tags: ["a", BANNER])
+    assert(e.name == "two" && e.tags[1] == BANNER && e.name.len() == 3)
+    let kept: static str = e.name
+    let mut any: str = kept
+    let owned = "x y".to_string()
+    any = owned.as_str().slice(0, 1)
+    assert(any == "x" && text(Msg.Fixed(kept)) == "two" && text(Msg.Owned(owned)) == "x y")
+    let o: Option<static str> = Some("lit")
+    assert(o == Some("lit"))
+    let mut names = ["a", "b"]
+    names.push(any)
+    assert(names.len() == 3)
+}

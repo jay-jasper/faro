@@ -66,7 +66,7 @@ pub fn kernel_irq_ticks() -> u64 uses [Hardware] {
 }
 
 @export("kernel_boot")
-pub fn kernel_boot(uart_addr: usize) -> i64 uses [Hardware] {
+pub fn kernel_boot(uart_addr: usize) -> i64 uses [Hardware, Ffi] {
     let lock_addr = Hardware.addr_of(KERNEL_LOCK)
     while !Hardware.atomic_cas_u64(lock_addr, 0, 1) {
         Hardware.pause()

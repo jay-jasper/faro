@@ -17,6 +17,11 @@ fn chk_is_builtin_type_name(name: str) -> bool {
         ast_str_eq(name, "u32") ||
         ast_str_eq(name, "u8") ||
         ast_str_eq(name, "usize") ||
+        ast_str_eq(name, "i8") ||
+        ast_str_eq(name, "i16") ||
+        ast_str_eq(name, "u16") ||
+        ast_str_eq(name, "isize") ||
+        ast_str_eq(name, "char") ||
         ast_str_eq(name, "f64") ||
         ast_str_eq(name, "f32") ||
         ast_str_eq(name, "bool") ||
@@ -289,6 +294,8 @@ fn chk_is_cap_namespace(name: str) -> bool {
         ast_str_eq(name, "Process") ||
         ast_str_eq(name, "Env") ||
         ast_str_eq(name, "Io") ||
+        ast_str_eq(name, "Ffi") ||
+        ast_str_eq(name, "RawMem") ||
         ast_str_eq(name, "Hardware")
 }
 
@@ -337,7 +344,7 @@ fn chk_is_unique_struct_name(prog: Program, name: str) -> bool {
 }
 
 fn chk_is_view_type(prog: Program, ty: TypeRef) -> bool {
-    if ty.kind == TypeKind.TySlice || ty.kind == TypeKind.TyStr {
+    if ty.kind == TypeKind.TySlice || (ty.kind == TypeKind.TyStr && !ast_is_static_str(ty)) {
         return true
     }
     if ty.kind == TypeKind.TyNamed {
@@ -2151,7 +2158,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
         }
         seen_types.push(edef.name)
 
-        let empty_tparams: Vec<String> = Vec.new()
+        let e_tparams = chk_collect_tparams(prog, edef.tp_start, edef.tp_len)
         let mut seen_vars: Vec<String> = Vec.new()
         let mut vi: i64 = 0
         while vi < edef.var_len {
@@ -2174,7 +2181,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
             let mut pfi: i64 = 0
             while pfi < vdef.field_len {
                 let pf = prog.fields[usize.from_i64(vdef.field_start + pfi)]
-                let terr = chk_check_type_ref(prog, pf.ty, empty_tparams)
+                let terr = chk_check_type_ref(prog, pf.ty, e_tparams)
                 if terr.len() > 0 {
                     return CheckDiag(
                         msg: terr,

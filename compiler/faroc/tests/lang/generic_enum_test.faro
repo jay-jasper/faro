@@ -1,0 +1,78 @@
+// Enums with type parameters.
+enum Tree<T> {
+    Leaf(T),
+    Node(Vec<Tree<T>>),
+    Empty,
+}
+enum Either<A, B> { Left(A), Right(B), Both(A, B) }
+struct Holder<T> { inner: Either<T, String>, all: Vec<Tree<T>> }
+struct Point { x: i64, y: i64 }
+
+impl<T> Tree<T> {
+    fn count(self) -> i64 {
+        return match self {
+            Tree.Leaf(_) => 1,
+            Tree.Node(kids) => count_all(kids),
+            Tree.Empty => 0,
+        }
+    }
+}
+fn count_all<T>(kids: Vec<Tree<T>>) -> i64 {
+    let mut n: i64 = 0
+    for k in kids { n = n + k.count() }
+    return n
+}
+fn wrap<T>(v: T) -> Tree<T> uses [Alloc] {
+    return Tree.Node([Tree.Leaf(v), Tree.Empty])
+}
+fn swap<A, B>(e: Either<A, B>) -> Either<B, A> {
+    match e {
+        Either.Left(a) => return Either.Right(a),
+        Either.Right(b) => return Either.Left(b),
+        Either.Both(a, b) => return Either.Both(b, a),
+    }
+}
+fn sum(t: Tree<i64>) -> i64 {
+    match t {
+        Tree.Leaf(n) => return n,
+        Tree.Node(kids) => {
+            let mut s: i64 = 0
+            for k in kids { s = s + sum(k) }
+            return s
+        },
+        Tree.Empty => return 0,
+    }
+}
+@test
+fn trees() uses [Alloc] {
+    let t: Tree<i64> = Tree.Node([Tree.Leaf(3), Tree.Node([Tree.Leaf(4), Tree.Empty]), Tree.Empty])
+    assert(sum(t) == 7 && t.count() == 2)
+    let words = wrap("faro".to_string())
+    assert(words.count() == 1)
+    match words {
+        Tree.Node(kids) => assert(kids.len() == 2 && kids[0] == Tree.Leaf("faro".to_string())),
+        _ => panic("not a node"),
+    }
+    assert(t == t && t != Tree.Empty && t != Tree.Leaf(3))
+}
+@test
+fn two_parameters() uses [Alloc] {
+    let a: Either<i64, String> = Either.Both(1, "x".to_string())
+    match swap(a) {
+        Either.Both(s, n) => assert(n == 1 && s == "x"),
+        _ => panic("not both"),
+    }
+    let b: Either<Point, bool> = Either.Left(Point(x: 1, y: 2))
+    match b {
+        Either.Left(p) => assert(p.x + p.y == 3),
+        Either.Right(true) => panic("true"),
+        _ => panic("other"),
+    }
+    let h: Holder<f64> = Holder(inner: Either.Right("in".to_string()), all: [Tree.Leaf(2.5)])
+    assert(h.all.len() == 1 && h.inner == Either.Right("in".to_string()))
+    let o: Option<Either<u8, char>> = Some(Either.Right('q'))
+    match o {
+        Some(Either.Right(c)) => assert(c == 'q'),
+        _ => panic("no char"),
+    }
+}

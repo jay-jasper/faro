@@ -4,7 +4,8 @@
 fn prelude_has(name: str) -> bool {
     return ast_str_eq(name, "Handle") || ast_str_eq(name, "Store") || ast_str_eq(name, "Signal") || ast_str_eq(name, "View") ||
         ast_str_eq(name, "ui") || ast_str_eq(name, "Ui") || ast_str_eq(name, "Shared") || ast_str_eq(name, "Atomic") ||
-        ast_str_eq(name, "Ordering") || ast_str_eq(name, "Mmio") || ast_str_eq(name, "Volatile")
+        ast_str_eq(name, "Ordering") || ast_str_eq(name, "Mmio") || ast_str_eq(name, "Volatile") ||
+        ast_str_eq(name, "Ptr") || ast_str_eq(name, "MutPtr") || ast_str_eq(name, "PanicInfo")
 }
 
 fn el_defines(prog: Program, name: str) -> bool uses [Alloc] {
@@ -82,12 +83,14 @@ fn el_prelude(inout prog: Program) uses [Alloc] {
     el_add(inout prog, "Shared", "pub struct Shared<T> { cell: Vec<T> }\nimpl<T> Shared<T> {\npub fn new(value: T) -> Shared<T> uses [Alloc] {\nlet mut cell: Vec<T> = Vec.new()\ncell.push(value)\nreturn Shared(cell: cell)\n}\npub fn get(self) -> T { return self.cell[0] }\npub fn update(s: Shared<T>, f: fn(T) -> T) -> Shared<T> uses [Alloc] {\nlet next = f(s.cell[0])\nreturn Shared.new(next)\n}\n}\n")
     el_add(inout prog, "Ordering", "pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }\n")
     el_add(inout prog, "Atomic", "pub struct Atomic<T> { __value: T }\n")
+    el_add(inout prog, "Ptr,MutPtr", "pub struct Ptr<T> { __addr: usize }\nimpl<T> Ptr<T> {\npub fn from_addr(addr: usize) -> Ptr<T> { return Ptr(__addr: addr) }\npub fn null() -> Ptr<T> { return Ptr(__addr: 0) }\npub fn addr(self) -> usize { return self.__addr }\npub fn is_null(self) -> bool { return self.__addr == 0 }\npub fn offset(self, n: isize) -> Ptr<T> { return Ptr(__addr: usize.wrapping_add(self.__addr, usize.wrapping_mul(usize.from_isize(n), __ptr_size<T>(0)))) }\npub fn read(self) -> T { return __ptr_read<T>(self.__addr) }\n}\npub struct MutPtr<T> { __addr: usize }\nimpl<T> MutPtr<T> {\npub fn from_addr(addr: usize) -> MutPtr<T> { return MutPtr(__addr: addr) }\npub fn null() -> MutPtr<T> { return MutPtr(__addr: 0) }\npub fn addr(self) -> usize { return self.__addr }\npub fn is_null(self) -> bool { return self.__addr == 0 }\npub fn offset(self, n: isize) -> MutPtr<T> { return MutPtr(__addr: usize.wrapping_add(self.__addr, usize.wrapping_mul(usize.from_isize(n), __ptr_size<T>(0)))) }\npub fn read(self) -> T { return __ptr_read<T>(self.__addr) }\npub fn write(self, value: T) { __ptr_write<T>(self.__addr, value) }\npub fn as_ptr(self) -> Ptr<T> { return Ptr(__addr: self.__addr) }\n}\n")
+    el_add(inout prog, "PanicInfo", "pub struct PanicInfo { pub message: static str, pub file: static str, pub line: u32 }\n")
     el_add(inout prog, "Mmio,Volatile", "pub unique struct Mmio<T> { __addr: usize }\npub struct Volatile<T> { __addr: usize }\npub fn Hardware__map<T>(addr: usize) -> Mmio<T> { return Mmio(__addr: addr) }\npub fn Mmio__at(addr: usize, i: usize, n: usize, size: usize) -> usize {\nif i >= n { panic(\"register index out of bounds\") }\nreturn addr + i * size\n}\n")
 }
 
 // ---------------------------------------------------------------- code that runs while compiling
 
-// kind: 0 (), 1 integer, 2 bool, 3 text
+// kind: 0 (), 1 integer, 2 bool, 3 text, 4 character
 struct CtVal {
     kind: i64,
     int: i64,
@@ -225,7 +228,7 @@ fn ct_binary(prog: Program, inout env: CtEnv, e: ExprNode) -> CtVal uses [Alloc]
     if ast_str_eq(op, "!=") {
         return ct_bool(!same)
     }
-    if a.kind != 1 {
+    if a.kind != 1 && !(a.kind == 4 && (op.starts_with("<") || op.starts_with(">")) && op.len() < 3 && !ast_str_eq(op, "<<") && !ast_str_eq(op, ">>")) {
         return ct_fail(inout env, "this operator does not work while compiling")
     }
     if ast_str_eq(op, "<") {
@@ -248,7 +251,7 @@ fn ct_call(prog: Program, inout env: CtEnv, e: ExprNode) -> CtVal uses [Alloc] {
     if (ast_str_eq(name, "size_of") || ast_str_eq(name, "align_of")) && e.arg_len == 1 {
         let l = el_layout(prog, prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])].name.as_str(), 0)
         if l.size < 0 {
-            return ct_fail(inout env, "the layout of this type is not known")
+            return ct_fail(inout env, "the layout of this type is not fixed; a struct may need @repr(C)")
         }
         return ct_int(if ast_str_eq(name, "size_of") { l.size } else { l.align })
     }
@@ -338,7 +341,17 @@ fn ct_expr(prog: Program, inout env: CtEnv, expr_id: i64) -> CtVal uses [Alloc] 
             let a = ct_expr(prog, inout env, e.left)
             return if ast_str_eq(e.op.as_str(), "!") { ct_bool(a.int == 0) } else { ct_arith(inout env, "-", 0, a.int) }
         },
-        ExprKind.ExprCast => return ct_expr(prog, inout env, e.left),
+        ExprKind.ExprCast => {
+            let v = ct_expr(prog, inout env, e.left)
+            let to = e.cast_ty.name.as_str()
+            if v.kind == 1 && ast_str_eq(to, "char") {
+                return CtVal(kind: 4, int: v.int, text: "".to_string())
+            }
+            if (v.kind == 1 || v.kind == 4) && tc_is_int(to) {
+                return if el_int_fits(to, v.int) { ct_int(v.int) } else { ct_fail(inout env, "a conversion is out of range") }
+            }
+            return ct_fail(inout env, "this conversion does not work while compiling")
+        },
         ExprKind.ExprBinary => return ct_binary(prog, inout env, e),
         ExprKind.ExprCall => return ct_call(prog, inout env, e),
         ExprKind.ExprMethod => {
@@ -522,6 +535,8 @@ fn ct_fold(inout prog: Program, expr_id: i64) -> String uses [Alloc] {
         lit = p_make_expr_bool(inout prog, v.int == 1)
     } else if v.kind == 3 {
         lit = p_make_expr_str(inout prog, v.text)
+    } else if v.kind == 4 {
+        lit = p_make_expr_char(inout prog, v.int)
     } else {
         let size = if v.int < 0 { u64.from_i64(0 - (v.int + 1)) + 1 } else { u64.from_i64(v.int) }
         lit = p_make_expr_int(inout prog, if v.int < 0 { 0 - (v.int + 1) } else { v.int }, size, size.to_string())
@@ -547,7 +562,7 @@ fn el_layout(prog: Program, t: str, depth: i64) -> ElLayout uses [Alloc] {
         let bits = cg_int_bits(cg_type_kind_from_name(t))
         return ElLayout(size: bits / 8, align: bits / 8)
     }
-    if ast_str_eq(t, "f64") || ast_str_eq(t, "f32") {
+    if ast_str_eq(t, "f64") || ast_str_eq(t, "f32") || ast_str_eq(t, "char") {
         let n: i64 = if ast_str_eq(t, "f64") { 8 } else { 4 }
         return ElLayout(size: n, align: n)
     }
@@ -582,6 +597,7 @@ fn el_fields_layout(prog: Program, s: StructDef, t: str, stop: str, depth: i64) 
     let args = tc_args(t)
     let mut at: i64 = 0
     let mut align: i64 = 1
+    let mut sum: i64 = 0
     let mut i: i64 = 0
     while i < s.field_len {
         let f = prog.fields[usize.from_i64(s.field_start + i)]
@@ -589,7 +605,10 @@ fn el_fields_layout(prog: Program, s: StructDef, t: str, stop: str, depth: i64) 
         if one.size < 0 {
             return one
         }
-        at = (at + one.align - 1) / one.align * one.align
+        sum = sum + one.size
+        if !s.is_packed {
+            at = (at + one.align - 1) / one.align * one.align
+        }
         if ast_str_eq(f.name.as_str(), stop) {
             return ElLayout(size: at, align: one.align)
         }
@@ -597,7 +616,17 @@ fn el_fields_layout(prog: Program, s: StructDef, t: str, stop: str, depth: i64) 
         align = if one.align > align { one.align } else { align }
         i = i + 1
     }
-    return ElLayout(size: (at + align - 1) / align * align, align: align)
+    if s.is_packed || s.field_len == 0 {
+        align = 1
+        at = if s.field_len == 0 { 1 } else { at }
+    }
+    align = if s.align_bytes > align { s.align_bytes } else { align }
+    let size = (at + align - 1) / align * align
+    if stop.len() == 0 && !s.is_repr_c && !s.is_packed && s.align_bytes == 0 && size != (sum + align - 1) / align * align && s.field_len > 0 {
+        // The C backend may order the fields by size, which @repr(C) forbids.
+        return ElLayout(size: -1, align: 1)
+    }
+    return ElLayout(size: size, align: align)
 }
 
 fn el_parse_int(s: str) -> i64 {
