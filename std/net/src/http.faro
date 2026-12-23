@@ -120,11 +120,7 @@ fn http_find_byte(s: str, b: u8, start: usize, end: usize) -> i64 {
 
 fn http_byte_slice(s: str, start: usize, end: usize) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
-    let mut i = start
-    while i < end {
-        sb.push_byte(s.byte_at(i))
-        i = i + 1
-    }
+    sb.push_bytes(s.bytes()[start..end])
     return sb.finish()
 }
 
@@ -307,22 +303,40 @@ fn http_parse_headers_block(block: str, inout out: Vec<HttpHeader>) -> bool uses
 }
 
 pub fn http_status_reason(status: i64) -> String uses [Alloc] {
-    if status == 200 {
-        return "OK".to_string()
+    let text = match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "Unknown",
     }
-    if status == 201 {
-        return "Created".to_string()
-    }
-    if status == 400 {
-        return "Bad Request".to_string()
-    }
-    if status == 404 {
-        return "Not Found".to_string()
-    }
-    if status == 500 {
-        return "Internal Server Error".to_string()
-    }
-    return "Unknown".to_string()
+    return text.to_string()
 }
 
 pub fn http_parse_request(raw: str) -> HttpRequest uses [Alloc] {

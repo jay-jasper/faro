@@ -62,11 +62,11 @@ fn walk(j: Job) {
 
 @test
 fn values_and_errors_come_back() {
-    match fan(1) {
+    match fan(1).await {
         Ok(v) => assert(v == sum_to(1000) + 3),
         Err(_) => assert(false),
     }
-    match fan(9) {
+    match fan(9).await {
         Ok(_) => assert(false),
         Err(E.Bad(n)) => assert(n == 9),
     }
@@ -74,9 +74,9 @@ fn values_and_errors_come_back() {
 
 @test
 fn tasks_of_generic_functions_and_capabilities() {
-    let w = both("x", "y")
+    let w = both("x", "y").await
     assert(w[0] == "x" && w[1] == "y")
-    with { Rate: Twice(by: 2) } { assert(rates() == 42) }
+    with { Rate: Twice(by: 2) } { assert(rates().await == 42) }
 }
 
 @test

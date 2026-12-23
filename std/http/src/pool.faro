@@ -1,0 +1,86 @@
+// Requests over connections that stay open. Tasks and threads can share a pool.
+// An answer that is not complete has `ok: false`, as with `http_get`.
+pub fn http_pool_send(p: ConnPool, method: str, path: str, headers: Vec<HttpHeader>, body: str, max: usize) -> HttpResponse uses [Alloc, Async, Net] {
+    let mut sb = StringBuilder.new()
+    let host = conn_pool_host(p)
+    if method.len() == 0 || http_client_has_ctl_or_space(method) || path.len() == 0 || http_client_has_ctl_or_space(path) || http_client_has_bad_ctrl(host.as_str()) {
+        return http_client_err_response()
+    }
+    sb.push_str(String.concat([method, " ", path, " HTTP/1.1\r\nHost: ", host.as_str(), "\r\n"]).as_str())
+    for h in headers {
+        if h.name.len() == 0 || http_client_has_ctl_or_space(h.name.as_str()) || http_client_has_bad_ctrl(h.value.as_str()) {
+            return http_client_err_response()
+        }
+        sb.push_str(String.concat([h.name.as_str(), ": ", h.value.as_str(), "\r\n"]).as_str())
+    }
+    let is_plain = method.eq("GET") || method.eq("HEAD")
+    if body.len() > 0 || !is_plain {
+        sb.push_str(String.concat(["Content-Length: ", body.len().to_string().as_str(), "\r\n"]).as_str())
+    }
+    sb.push_str("\r\n")
+    sb.push_str(body)
+    let raw = sb.finish()
+    // The server may close an idle connection just now. Then the request goes out again on a new one, but
+    // only if it does no harm twice; the others start on a new one.
+    let is_safe = is_plain || method.eq("PUT") || method.eq("DELETE") || method.eq("OPTIONS")
+    let mut is_silent = false
+    if is_safe {
+        let first = http_pool_try(p, false, raw.as_str(), method, max, inout is_silent).await
+        if !is_silent {
+            return first
+        }
+    }
+    return http_pool_try(p, true, raw.as_str(), method, max, inout is_silent).await
+}
+
+pub fn http_pool_get(p: ConnPool, path: str) -> HttpResponse uses [Alloc, Async, Net] {
+    return http_pool_send(p, "GET", path, Vec.new(), "", 67108864).await
+}
+
+// `is_silent` tells that no byte of an answer came.
+fn http_pool_try(p: ConnPool, is_fresh: bool, raw: str, method: str, max: usize, inout is_silent: bool) -> HttpResponse uses [Alloc, Async, Net] {
+    is_silent = false
+    match conn_pool_take(p, is_fresh) {
+        Ok(fd) => {
+            let mut b = http_body_on(fd)
+            let mut keep = false
+            let res = http_pool_talk(inout b, raw, method, max, inout keep, inout is_silent).await
+            conn_pool_give(p, fd, keep)
+            match res {
+                Ok(r) => return r,
+                Err(_) => return http_client_err_response(),
+            }
+        },
+        Err(_) => return http_client_err_response(),
+    }
+}
+
+fn http_pool_talk(inout b: HttpBody, raw: str, method: str, max: usize, inout keep: bool, inout is_silent: bool) -> Result<HttpResponse, IoErr> uses [Alloc, Async, Net] {
+    is_silent = true
+    let _ = tcp_write_all(b.fd, raw)?
+    while true {
+        if http_body_has(b) == 0 && !http_body_fill(inout b)? {
+            return Err(IoErr.Other)
+        }
+        is_silent = false
+        let head = http_body_until(inout b, "\r\n\r\n", 8192)?
+        let r = http_parse_response(String.concat(head.as_str(), "\r\n\r\n").as_str())
+        if !r.ok {
+            return Err(IoErr.InvalidInput)
+        }
+        if r.status < 200 {
+            // For example 103, before the answer itself.
+            continue
+        }
+        let is_empty = method.eq("HEAD") || r.status == 204 || r.status == 304
+        if !is_empty && !http_body_start(inout b, r.headers, true) {
+            return Err(IoErr.InvalidInput)
+        }
+        let is_to_end = !is_empty && b.left < 0
+        let body = http_body_all(inout b, max)?
+        let connection = http_header_or(r.headers, "Connection", "")
+        keep = !is_to_end && http_body_has(b) == 0 && !http_list_has(connection.as_str(), "close") && head.as_str().starts_with("HTTP/1.1")
+        return Ok(HttpResponse(ok: true, status: r.status, reason: r.reason, headers: r.headers, body: body))
+    }
+    return Err(IoErr.Other)
+}

@@ -25,6 +25,12 @@ pub fn tcp_read_chunk(fd: i32, max_bytes: i64) -> Result<String, IoErr> uses [Al
     return Net.tcp_read(fd, usize.from_i64(max_bytes))
 }
 
+// Ends one direction of a connection. With `is_write` the other side sees the end of the data; otherwise
+// a read here that waits sees it.
+pub fn tcp_shutdown(fd: i32, is_write: bool) uses [Net] {
+    Net.tcp_shutdown(fd, is_write)
+}
+
 pub fn tcp_close(fd: i32) uses [Net] {
     Net.tcp_close(fd)
 }

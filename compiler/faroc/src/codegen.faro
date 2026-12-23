@@ -2074,7 +2074,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                             array_len: 0,
                         )
                     }
-                    if ast_str_eq(mname, "tcp_close") {
+                    if ast_str_eq(mname, "tcp_close") || ast_str_eq(mname, "tcp_shutdown") {
                         return type_ref_unit()
                     }
                 }
@@ -5124,7 +5124,8 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(");\n")
                 return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
             }
-            if ast_str_eq(mname, "spawn_parallel") && e.arg_len == 3 {
+            if (ast_str_eq(mname, "spawn_parallel") || ast_str_eq(mname, "spawn")) && e.arg_len == 3 {
+                let start_fn = if ast_str_eq(mname, "spawn") { "faro_task_scope_spawn(" } else { "faro_task_scope_spawn_parallel(" }
                 let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
                 let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
                 let a2 = prog.expr_ids[usize.from_i64(e.arg_start + 2)]
@@ -5280,7 +5281,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                         out.push_str(tc_cat("memcpy(", env_tmp.as_str(), " + 1, faro_caps, sizeof(faro_caps));\n", "", "").as_str())
                     }
                     cg_push_indent(inout out, indent)
-                    out.push_str("faro_task_scope_spawn_parallel(")
+                    out.push_str(start_fn)
                     out.push_str(sc_tmp.as_str())
                     out.push_str(", faro_task_tramp_")
                     out.push_str(tid_s.as_str())
@@ -5419,7 +5420,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(aval_tmp.as_str())
                 out.push_str(";\n")
                 cg_push_indent(inout out, indent)
-                out.push_str("faro_task_scope_spawn_parallel(")
+                out.push_str(start_fn)
                 out.push_str(sc_tmp.as_str())
                 out.push_str(", faro_task_tramp_")
                 out.push_str(tid_s.as_str())
@@ -5963,6 +5964,13 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                         array_len: 0,
                     ),
                 )
+            }
+            if ast_str_eq(mname, "tcp_shutdown") && e.arg_len == 2 {
+                let r0 = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start)], type_ref_simple(TypeKind.TyI32, "i32"), inout out, indent)
+                let r1 = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + 1)], type_ref_simple(TypeKind.TyBool, "bool"), inout out, indent)
+                cg_push_indent(inout out, indent)
+                out.push_str(tc_cat("faro_net_tcp_shutdown((int32_t)(", r0.c_expr.as_str(), "), ", r1.c_expr.as_str(), ");\n").as_str())
+                return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
             }
             if ast_str_eq(mname, "tcp_close") && e.arg_len == 1 {
                 let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
@@ -6663,6 +6671,19 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         out.push_str("faro_str_drop(")
         out.push_str(stmp.as_str())
         out.push_str(");\n")
+        return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+    }
+    if ast_str_eq(mname, "push_bytes") && e.arg_len == 1 {
+        let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
+        let r0 = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start)], type_ref_unit(), inout out, indent)
+        let stmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent)
+        out.push_str(tc_cat("FaroSlice ", stmp.as_str(), " = ", r0.c_expr.as_str(), ";\n").as_str())
+        cg_push_indent(inout out, indent)
+        out.push_str(tc_cat("faro_sb_push_bytes(", ptr_res.c_expr.as_str(), ", ", stmp.as_str(), ");\n").as_str())
+        cg_push_indent(inout out, indent)
+        out.push_str(cg_drop_stmt_mode(prog, r0.ty, stmp.as_str(), cg.freestanding).as_str())
+        out.push_str("\n")
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
     }
     if ast_str_eq(mname, "push_byte") && e.arg_len == 1 {

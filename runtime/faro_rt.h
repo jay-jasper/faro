@@ -377,29 +377,14 @@ void faro_vec_mark_mt(FaroVec v);
 void faro_map_mark_mt(FaroMap m);
 void faro_store_mark_mt(FaroStore s);
 
-/* Hosted structured concurrency: Reactor (kqueue/epoll), owned-buffer I/O, and TaskScope */
-typedef struct FaroReactor FaroReactor;
+/* Structured concurrency */
 typedef struct FaroTaskScope FaroTaskScope;
 typedef void (*FaroTaskFn)(void *env);
 
-FaroReactor *faro_reactor_new(void);
-void faro_reactor_drop(FaroReactor *r);
-/* Waits for `fd` to become readable within `timeout_ms` (< 0 waits indefinitely).
- * Returns 1 if readable, 0 on timeout, -1 on error.
- */
-int faro_reactor_wait_readable(FaroReactor *r, int fd, int timeout_ms);
-
-/* Completion-style owned-buffer I/O on `Vec<u8>`.
- * `faro_io_read_owned` reads up to `max_bytes` into `*buf`, returning bytes read.
- * `faro_io_write_owned` takes ownership of `buf`, writes its bytes to `fd`, drops `buf`,
- * and returns bytes written.
- */
-size_t faro_io_read_owned(int fd, FaroVec *buf, size_t max_bytes);
-size_t faro_io_write_owned(int fd, FaroVec buf);
-
 FaroTaskScope *faro_task_scope_begin(void);
-/* Queues a cooperative task on `scope`. Takes ownership of caller's `+1` `env` (if non-NULL);
- * `faro_task_scope_end` calls `faro_rc_dec(env)` after running `fn(env)` or if skipped on cancel.
+/* Runs `fn(env)` on this thread, on a stack of its own, until it waits for I/O, a time, a channel or a
+ * lock. Then the caller goes on, and the task continues while others wait. Takes `env` (+1).
+ * After `faro_task_scope_cancel` it only drops `env`.
  */
 void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env);
 /* Launches a parallel worker pthread on `scope`. Takes ownership of caller's `+1` `env` (if non-NULL),
@@ -409,9 +394,7 @@ void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env);
 void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *env);
 void faro_task_scope_cancel(FaroTaskScope *scope);
 bool faro_task_scope_is_cancelled(const FaroTaskScope *scope);
-/* Runs queued cooperative tasks while not cancelled, joins all parallel pthreads deterministically,
- * drops any unrun cooperative task environments, and frees `scope`.
- */
+/* Waits for the tasks and the threads of `scope`, and frees it. */
 void faro_task_scope_end(FaroTaskScope *scope);
 
 /* StringBuilder (wraps FaroVec of u8 with FBIP unique-in-place growth) */
@@ -425,6 +408,8 @@ void faro_sb_drop(FaroStringBuilder sb);
 void faro_sb_mark_mt(FaroStringBuilder sb);
 void faro_sb_push_str(FaroStringBuilder *sb, FaroStr s);
 void faro_sb_push_byte(FaroStringBuilder *sb, uint8_t b);
+/* Bytes as they are, also parts of characters. */
+void faro_sb_push_bytes(FaroStringBuilder *sb, FaroSlice b);
 size_t faro_sb_len(FaroStringBuilder sb);
 bool faro_sb_is_empty(FaroStringBuilder sb);
 FaroStr faro_sb_finish(FaroStringBuilder sb);
@@ -467,6 +452,8 @@ bool faro_net_tcp_set_timeout_ms(int32_t fd, int64_t timeout_ms, int32_t *err_co
 bool faro_net_tcp_read(int32_t fd, size_t max_bytes, FaroStr *out_data, int32_t *err_code);
 bool faro_net_tcp_write(int32_t fd, FaroStr data, int64_t *out_written, int32_t *err_code);
 void faro_net_tcp_close(int32_t fd);
+/* Ends one direction: the peer sees the end of the data, or a waiting read here does. */
+void faro_net_tcp_shutdown(int32_t fd, bool is_write);
 
 /* Io capability */
 void faro_io_print(FaroStr s);

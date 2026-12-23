@@ -1,0 +1,53 @@
+fn say(inout x: HttpExchange) uses [Alloc, Net] {
+    if x.path.as_str().eq("/twice") {
+        match http_body(inout x, 100000) {
+            Ok(body) => {
+                let _ = http_start(inout x, 200, "text/plain")
+                let _ = http_write(inout x, body.as_str())
+                let _ = http_write(inout x, body.as_str())
+            },
+            Err(_) => { let _ = http_reply(inout x, 413, "text/plain", "") },
+        }
+        return
+    }
+    assert(!http_put_header(inout x, "X-Bad", "a\r\nb: c") && !http_put_header(inout x, "content-length", "5"))
+    let _ = http_reply(inout x, 200, "text/plain", String.concat(x.method.as_str(), x.path.as_str()).as_str())
+}
+
+@test
+fn test_server_and_client_pool() uses [Alloc, Async, Clock, Net] {
+    match http_listen("127.0.0.1", 0, HttpLimits(head: 4096, idle_ms: 300, connections: 10, streams: 10)) {
+        Ok(server) => {
+            let pool = conn_pool_new("127.0.0.1", http_port(server), 2)
+            let good = AtomicI64.new(0)
+            task.scope(|s| {
+                s.spawn(|| http_serve(server, |inout x: HttpExchange| say(inout x)).await)
+                task.scope(|clients| {
+                    for i in 0..20 {
+                        clients.spawn(|| {
+                            let path = String.concat("/", i.to_string().as_str())
+                            let r = if i % 2 == 0 { http_pool_get(pool, path.as_str()).await } else { http_pool_send(pool, "POST", "/twice", Vec.new(), path.as_str(), 100).await }
+                            let want = if i % 2 == 0 { String.concat("GET", path.as_str()) } else { String.concat(path.as_str(), path.as_str()) }
+                            if r.ok && r.status == 200 && r.body.as_str().eq(want.as_str()) {
+                                let _ = good.fetch_add(1)
+                            }
+                        })
+                    }
+                })
+                // The server closes idle connections; the pool must not fail because of that.
+                Clock.sleep_ms(500)
+                assert(http_pool_get(pool, "/late").await.body.as_str().eq("GET/late"))
+                assert(http_pool_send(pool, "HEAD", "/late", Vec.new(), "", 100).await.body.len() == 0)
+                assert(!http_pool_send(pool, "GET", "/a b", Vec.new(), "", 100).await.ok)
+                assert(!http_pool_send(pool, "GET", "/longer", Vec.new(), "", 4).await.ok)
+                assert(http_pool_get(pool, "/after").await.ok)
+                conn_pool_close(pool)
+                assert(!http_pool_get(pool, "/closed").await.ok)
+                http_stop(server)
+            })
+            http_close(server)
+            assert(good.load() == 20)
+        },
+        Err(_) => assert(false),
+    }
+}

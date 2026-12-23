@@ -1,0 +1,272 @@
+// Tasks that wait beside each other on one thread. The sanitizer run also uses ThreadSanitizer.
+enum E { Bad(i64) }
+
+fn fd_of(r: Result<i32, IoErr>) -> i32 {
+    match r {
+        Ok(fd) => return fd,
+        Err(_) => { assert(false) },
+    }
+    return -1
+}
+
+fn failed(r: Result<String, IoErr>) -> bool {
+    match r {
+        Ok(_) => return false,
+        Err(_) => return true,
+    }
+}
+
+fn nap(ms: i64) uses [Async, Clock] {
+    Clock.sleep_ms(ms)
+}
+
+fn after(ms: i64, n: i64) -> Result<i64, E> uses [Async, Clock] {
+    nap(ms).await
+    if n < 0 { return Err(E.Bad(n)) }
+    return Ok(n)
+}
+
+@test
+fn waiting_tasks_overlap() {
+    let log = ChanI64.new()
+    let t0 = Clock.monotonic_ns()
+    task.scope(|s| {
+        for i in 0..100 {
+            s.spawn(|| {
+                nap(20 + (99 - i) / 10).await
+                let _ = log.send(i)
+            })
+        }
+        // The scope goes on as soon as the tasks wait.
+        assert(log.len() == 0)
+    })
+    let ms = (Clock.monotonic_ns() - t0) / 1000000
+    assert(log.len() == 100)
+    assert(ms >= 29 && ms < 1500)
+    // Those that sleep less come first.
+    match log.recv() {
+        Some(first) => assert(first >= 90),
+        None => assert(false),
+    }
+}
+
+@test
+fn values_and_errors_come_back() {
+    let mut a = 0
+    let mut names: Vec<String> = []
+    let r: Result<(), E> = task.scope(|s| {
+        s.spawn(|| {
+            match after(5, 7).await {
+                Ok(n) => { a = n },
+                Err(_) => {},
+            }
+        })
+        s.spawn(|| {
+            nap(1).await
+            names.push("x")
+        })
+        s.spawn(|| after(2, -3).await)
+        s.spawn(|| after(1, 1).await)
+    })
+    assert(a == 7 && names.len() == 1)
+    match r {
+        Ok(_) => assert(false),
+        Err(E.Bad(n)) => assert(n == -3),
+    }
+}
+
+fn count_down(n: i64, stack: Vec<i64>) -> i64 {
+    let mut mine = stack
+    mine.push(n)
+    return if n == 0 { mine[0] + mine[mine.len() - 1] } else { count_down(n - 1, mine) }
+}
+
+@test
+fn scopes_nest_and_stacks_are_deep() {
+    let sum = AtomicI64.new(0)
+    task.scope(|s| {
+        for i in 0..10 {
+            s.spawn(|| {
+                task.scope(|r| {
+                    for k in 0..10 {
+                        r.spawn(|| {
+                            nap(1).await
+                            let _ = sum.fetch_add(count_down(200, [k]))
+                        })
+                    }
+                })
+                let _ = sum.fetch_add(1000)
+            })
+        }
+    })
+    assert(sum.load() == 10 * 45 + 10 * 1000)
+}
+
+@test
+fn channels_and_locks_let_others_run() {
+    let ask = ChanI64.new()
+    let reply = ChanI64.new()
+    let mut got = 0
+    task.scope(|s| {
+        // The reader starts first and has to wait for the writer, on the same thread.
+        s.spawn(|| {
+            nap(0).await
+            while true {
+                match ask.recv() {
+                    Some(n) => { let _ = reply.send(n * 2) },
+                    None => break,
+                }
+            }
+        })
+        s.spawn(|| {
+            for i in 1..=50 {
+                let _ = ask.send(i)
+                nap(0).await
+                match reply.recv() {
+                    Some(n) => { got = got + n },
+                    None => {},
+                }
+            }
+            ask.close()
+        })
+    })
+    assert(got == 2550)
+}
+
+// Tasks of two threads answer each other, and nobody looks for messages in between.
+@test
+fn channels_wake_tasks_of_other_threads() {
+    let there = ChanI64.new()
+    let back = ChanI64.new()
+    let sum = AtomicI64.new(0)
+    let t0 = Clock.monotonic_ns()
+    task.scope(|s| {
+        s.spawn_parallel(|| {
+            task.scope(|r| {
+                for _ in 0..4 {
+                    r.spawn(|| {
+                        nap(0).await
+                        while true {
+                            match there.recv() {
+                                Some(n) => { let _ = back.send(n + 1) },
+                                None => break,
+                            }
+                        }
+                    })
+                }
+            })
+        })
+        s.spawn(|| {
+            nap(0).await
+            for i in 0..2000 {
+                let _ = there.send(i)
+                match back.recv() {
+                    Some(n) => { let _ = sum.fetch_add(n - i) },
+                    None => {},
+                }
+            }
+            there.close()
+        })
+    })
+    assert(sum.load() == 2000)
+    assert(Clock.monotonic_ns() - t0 < 1500000000)
+}
+
+static LOCKED: Mutex<i64> = Mutex.new(0)
+
+@test
+fn a_task_can_wait_with_a_lock() {
+    task.scope(|s| {
+        for _ in 0..20 {
+            s.spawn(|| {
+                nap(0).await
+                LOCKED.with(|inout n| {
+                    let old = n
+                    Clock.sleep_ms(1)
+                    n = old + 1
+                })
+            })
+        }
+        s.spawn_parallel(|| { LOCKED.with(|inout n| { n = n + 100 }) })
+    })
+    assert(LOCKED.with(|n| n) == 120)
+}
+
+fn echo(fd: i32) uses [Alloc, Async, Net] {
+    while true {
+        match Net.tcp_read(fd, 100) {
+            Ok(text) => {
+                if text.len() == 0 { break }
+                let _ = Net.tcp_write(fd, text.as_str())
+            },
+            Err(_) => break,
+        }
+    }
+    Net.tcp_close(fd)
+}
+
+fn talk(port: i32, n: i64) -> i64 uses [Alloc, Async, Net] {
+    let mut sum = 0
+    match Net.tcp_connect("127.0.0.1", port) {
+        Ok(fd) => {
+            for i in 0..5 {
+                let _ = Net.tcp_write(fd, (n * 10 + i).to_string().as_str())
+                match Net.tcp_read(fd, 100) {
+                    Ok(text) => { sum = sum + i64.from_usize(text.len()) },
+                    Err(_) => {},
+                }
+            }
+            Net.tcp_close(fd)
+        },
+        Err(_) => {},
+    }
+    return sum
+}
+
+// Server and clients on one thread, all of them connected at the same time.
+@test
+fn sockets_do_not_stop_other_tasks() {
+    let listener = fd_of(Net.tcp_listen("127.0.0.1", 0))
+    let port = Net.tcp_local_port(listener)
+    let sum = AtomicI64.new(0)
+    task.scope(|s| {
+        for i in 0..50 {
+            s.spawn(|| { let _ = sum.fetch_add(talk(port, 100 + i).await) })
+        }
+        for _ in 0..50 {
+            let fd = fd_of(Net.tcp_accept(listener))
+            s.spawn(|| echo(fd).await)
+        }
+    })
+    Net.tcp_close(listener)
+    assert(sum.load() == 50 * 5 * 4)
+}
+
+@test
+fn timeouts_and_closed_sockets_end_the_wait() {
+    let listener = fd_of(Net.tcp_listen("127.0.0.1", 0))
+    let port = Net.tcp_local_port(listener)
+    let mut late = false
+    let mut closed = false
+    let fd = fd_of(Net.tcp_connect("127.0.0.1", port))
+    let peer = fd_of(Net.tcp_accept(listener))
+    let _ = Net.tcp_set_timeout_ms(fd, 30)
+    let t0 = Clock.monotonic_ns()
+    task.scope(|s| {
+        s.spawn(|| {
+            nap(0).await
+            late = failed(Net.tcp_read(fd, 10))
+        })
+        s.spawn(|| {
+            nap(0).await
+            closed = failed(Net.tcp_read(peer, 10))
+        })
+        nap(10).await
+        Net.tcp_close(peer)
+    })
+    let ms = (Clock.monotonic_ns() - t0) / 1000000
+    assert(closed && ms < 1500)
+    assert(!late || ms >= 29)
+    Net.tcp_close(fd)
+    Net.tcp_close(listener)
+}

@@ -1,0 +1,84 @@
+fn unhex(text: str) -> String uses [Alloc] {
+    let mut out = StringBuilder.new()
+    for i in 0..text.len() / 2 {
+        out.push_byte(u8.from_i64(http_hex(text.slice(i * 2, i * 2 + 2))))
+    }
+    return out.finish()
+}
+
+// The fields as "name: value" lines, or "-" for a block that is refused.
+fn unpack(inout d: HpackDecoder, block: str) -> String uses [Alloc] {
+    let mut is_cut = false
+    match hpack_decode(inout d, unhex(block).as_str(), 10000, inout is_cut) {
+        Some(fields) => {
+            let mut out = StringBuilder.new()
+            for f in fields {
+                out.push_str(String.concat([f.name.as_str(), ": ", f.value.as_str(), "\n"]).as_str())
+            }
+            return if is_cut { "cut".to_string() } else { out.finish() }
+        },
+        None => return "-".to_string(),
+    }
+}
+
+// RFC 7541, appendix C: three messages each time, which share a table. The answers use one of 256 bytes.
+@test
+fn test_hpack_examples_of_the_rfc() {
+    let answers = [
+        ":method: GET\n:scheme: http\n:path: /\n:authority: www.example.com\n",
+        ":method: GET\n:scheme: http\n:path: /\n:authority: www.example.com\ncache-control: no-cache\n",
+        ":method: GET\n:scheme: https\n:path: /index.html\n:authority: www.example.com\ncustom-key: custom-value\n",
+        ":status: 302\ncache-control: private\ndate: Mon, 21 Oct 2013 20:13:21 GMT\nlocation: https://www.example.com\n",
+        ":status: 307\ncache-control: private\ndate: Mon, 21 Oct 2013 20:13:21 GMT\nlocation: https://www.example.com\n",
+        ":status: 200\ncache-control: private\ndate: Mon, 21 Oct 2013 20:13:22 GMT\nlocation: https://www.example.com\ncontent-encoding: gzip\nset-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1\n",
+    ]
+    let blocks = [
+        "828684410f7777772e6578616d706c652e636f6d",
+        "828684be58086e6f2d6361636865",
+        "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565",
+        "828684418cf1e3c2e5f23a6ba0ab90f4ff",
+        "828684be5886a8eb10649cbf",
+        "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf",
+        "3fe1014803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d",
+        "4803333037c1c0bf",
+        "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31",
+        "3fe101488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
+        "4883640effc1c0bf",
+        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007",
+    ]
+    for part in 0..4 {
+        let mut d = hpack_decoder_new()
+        for i in 0..3 {
+            assert(unpack(inout d, blocks[part * 3 + i]).as_str().eq(answers[part / 2 * 3 + i]))
+        }
+    }
+}
+
+@test
+fn test_hpack_refuses_broken_blocks() {
+    let mut d = hpack_decoder_new()
+    // Index 0, an index beyond the tables, a text and a number that do not end, a number that is too
+    // large, a Huffman code with 8 bits of padding, one with a padding of zeros, the end symbol, a table
+    // that is too large, and a new size after a field.
+    for block in ["80", "be", "000561", "ff", "ffffffffffffffffff7f", "000182ffff", "0001820000", "000184ffffffff", "3fe21f", "8220"] {
+        assert(unpack(inout d, block).as_str().eq("-"))
+    }
+    let mut long = StringBuilder.new()
+    for _ in 0..500 {
+        long.push_str("ab")
+    }
+    let fields = [
+        HttpHeader(name: ":status".to_string(), value: "200".to_string()),
+        HttpHeader(name: ":status".to_string(), value: "201".to_string()),
+        HttpHeader(name: "x-long".to_string(), value: long.finish()),
+    ]
+    let mut is_cut = false
+    match hpack_decode(inout d, hpack_encode(fields).as_str(), 10000, inout is_cut) {
+        Some(back) => {
+            assert(back.len() == 3 && back[0].value.as_str().eq("200") && back[1].value.as_str().eq("201"))
+            assert(back[2].name.as_str().eq("x-long") && back[2].value.len() == 1000)
+        },
+        None => assert(false),
+    }
+    assert(!is_cut)
+}

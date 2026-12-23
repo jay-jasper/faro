@@ -530,10 +530,66 @@ task.scope(|s| {
 })?
 ```
 
-- `s.spawn_parallel` runs the task on a thread of its own. `s.spawn` runs it in place, on the thread of the scope.
+- `s.spawn_parallel` runs the task on a thread of its own. `s.spawn` keeps it on the thread of the scope: with an `.await` inside it is a task that waits beside others, and without one it runs in place.
 - A task that gives an `Err` ends the scope with that error. Tasks after it that have not started do not start. Threads that run already are waited for; of their errors the first in the order of the code counts, unless an `s.spawn` failed.
 - What a parallel task changes belongs to it until the scope ends (`E_INOUT_ALIAS`), and the new value is there after the scope. Such a task starts directly in the scope, not in a loop. In a loop, collect through an `AtomicI64` or a channel.
 - A parallel task cannot use a `Signal`, a register, a `unique` value or a closure from outside, nor a capability whose value changes itself (`E_NOT_SENDABLE`).
+
+### Tasks that wait
+
+A function with `uses [Async]` may wait. Its caller writes `.await` and needs `Async` too (`E_AWAIT`, `E_MISSING_CAP`):
+
+```faro
+fn fetch(pool: ConnPool, path: str) -> i64 uses [Alloc, Async, Net] {
+    return http_pool_get(pool, path).await.status
+}
+
+fn main() uses [Alloc, Async, Io, Net] {
+    let pool = conn_pool_new("127.0.0.1", 8080, 10)
+    task.scope(|s| {
+        for path in ["/a", "/b", "/c"] {
+            s.spawn(|| {
+                let status = fetch(pool, path).await
+                println(String.concat([path, " ", status.to_string().as_str()]).as_str())
+            })
+        }
+    })
+}
+```
+
+- Tasks of one thread take turns. Another one runs only while a task waits: for the network, for a channel, or in `Clock.sleep_ms`. Between two waits nothing else changes your data, so these tasks may share values that threads may not.
+- Work that computes for long, or reads files, holds up the others on its thread. Give it to `s.spawn_parallel`.
+- A waiting task costs its stack: 1 MiB of addresses, of which only the pages it used take memory.
+- On processors other than ARM64 and x86-64, and in Wasm, a task runs to its end before the next one starts.
+
+### HTTP servers
+
+`std/http` has a server for HTTP/1.1 and HTTP/2:
+
+```faro
+fn answer(inout x: HttpExchange) uses [Alloc, Net] {
+    if x.path.as_str().eq("/hello") {
+        let _ = http_reply(inout x, 200, "text/plain", "hello\n")
+    } else {
+        let _ = http_reply(inout x, 404, "text/plain", "not found\n")
+    }
+}
+
+fn main() uses [Alloc, Async, Clock, Io, Net] {
+    match http_listen("127.0.0.1", 8080, http_default_limits()) {
+        Ok(server) => http_serve(server, |inout x: HttpExchange| answer(inout x)).await,
+        Err(_) => println("port 8080 is taken"),
+    }
+}
+```
+
+- `http_body(inout x, max)` reads the whole request body, and `http_next(inout x)` the next part of it. `http_start` and `http_write` send an answer in parts. Both wait when the other side does not keep up, so neither large uploads nor large downloads fill the memory.
+- `HttpLimits` bounds the size of the headers, the time a client may stay silent, and how many connections and requests run at one time. A client that breaks the protocol gets an error and is cut off.
+- For more processors, call `http_serve` with the same server in several `s.spawn_parallel` tasks. `http_stop(server)` ends them all once their requests are answered.
+- HTTP/2 works for clients that start with it (`curl --http2-prior-knowledge`, or a proxy in front). The server has no TLS: put a proxy before it on open networks.
+- `conn_pool_new(host, port, max)` in `std/net` shares connections between tasks and threads, for any protocol: `conn_pool_take`, then `conn_pool_give`. `http_pool_get` and `http_pool_send` use it to keep connections to a server open.
+
+### Statics
 
 A `static` holds plain data that the compiler can compute: numbers, structs, enums without values, arrays, `static str`, and tables of type `static Slice<T>`. For state that threads share there are three types. Using one needs `uses [Global]`:
 

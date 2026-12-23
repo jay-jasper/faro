@@ -51,9 +51,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
+.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
 	@mkdir -p build
@@ -383,6 +383,12 @@ test-diff: build/faroc
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 1
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 2
 
+# What clients send to the server of std/http when they are slow, broken or hostile.
+test-http: build/faroc
+	@mkdir -p build
+	./build/faroc build --rt runtime -o build/http_server tools/http_server
+	python3 tools/http_test.py ./build/http_server
+
 test-pkg: build/faroc
 	python3 tools/pkg_test.py ./build/faroc
 	@rm -rf build/pkg_test
@@ -428,9 +434,9 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/f
 
 # Independent parts, so `make -j` runs them side by side.
 SAN_STD := $(addprefix san-std-,core collections text http crypto kv compress sync)
-SAN_LANG := $(addprefix san-lang-,arrays caps generic_enum ints parallel pointers slices static_str statics syntax)
-.PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-c-abi san-os-primitives san-compiler
-test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-c-abi san-os-primitives san-compiler
+SAN_LANG := $(addprefix san-lang-,arrays await caps generic_enum ints parallel pointers slices static_str statics syntax)
+.PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-http-server san-c-abi san-os-primitives san-compiler
+test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-http-server san-c-abi san-os-primitives san-compiler
 
 $(SAN_STD): san-std-%: build/faroc_san
 	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_$*.c std/$*
@@ -443,11 +449,18 @@ $(SAN_LANG): san-lang-%: build/faroc_san
 	$(SAN_ENV) ./build/san_lang_$*
 
 # ThreadSanitizer cannot share a binary with AddressSanitizer.
-san-threads: san-threads-parallel san-threads-statics
+san-threads: san-threads-await san-threads-parallel san-threads-statics
 san-threads-%: build/faroc_san
 	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_threads_$*.c compiler/faroc/tests/lang/$*_test.faro
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Iruntime build/san_threads_$*.c runtime/faro_rt.c -pthread -o build/san_threads_$*
 	TSAN_OPTIONS=halt_on_error=1 ./build/san_threads_$*
+
+san-http-server: build/faroc_san
+	$(SAN_ENV) ./build/faroc_san emit-c -o build/san_http_server.c tools/http_server
+	$(CC) $(SAN_CFLAGS) -Iruntime build/san_http_server.c runtime/faro_rt.c -pthread -o build/san_http_server
+	$(SAN_ENV) python3 tools/http_test.py ./build/san_http_server
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Iruntime build/san_http_server.c runtime/faro_rt.c -pthread -o build/san_http_threads
+	TSAN_OPTIONS=halt_on_error=1:atexit_sleep_ms=0 python3 tools/http_test.py ./build/san_http_threads
 
 san-c-abi: build/faroc_san
 	@mkdir -p build/c_abi_san

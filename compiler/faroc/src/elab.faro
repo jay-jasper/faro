@@ -899,9 +899,16 @@ fn el_dispatcher(prog: Program, k: usize, name: str, params: i64, param_len: i64
         let rec = prog.impl_traits[ii]
         if ast_str_eq(rec.trait_name.as_str(), cap) {
             let tag = (ii + 1).to_string()
+            let mut waits = ""
+            for fi in rec.fn_start..rec.fn_start + rec.fn_len {
+                let f = prog.fns[usize.from_i64(fi)]
+                if ast_str_eq(f.name.as_str(), tc_cat(rec.type_name.as_str(), "__", name, "", "").as_str()) && chk_has_cap(f.uses_caps.as_str(), "Async") {
+                    waits = ".await"
+                }
+            }
             sb.push_str(tc_cat("    if __tag == ", tag.as_str(), " {\n        let inout __to: ", rec.type_name.as_str(), " = __cap_ptr(").as_str())
             sb.push_str(tc_cat(num.as_str(), ")\n        ", if is_unit { "" } else { "return " }, "__to.", name).as_str())
-            sb.push_str(tc_cat("(", given.as_str(), if is_unit { ")\n        return\n    }\n" } else { ")\n    }\n" }, "", "").as_str())
+            sb.push_str(tc_cat("(", given.as_str(), ")", waits, if is_unit { "\n        return\n    }\n" } else { "\n    }\n" }).as_str())
         }
         ii = ii + 1
     }

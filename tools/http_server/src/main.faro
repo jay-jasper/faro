@@ -1,0 +1,71 @@
+// The server that tools/http_test.py talks to, on two threads.
+fn answer(inout x: HttpExchange) uses [Alloc, Async, Clock, Net] {
+    let path = x.path
+    if path.as_str().eq("/hello") {
+        let _ = http_put_header(inout x, "X-Kind", "greeting")
+        let _ = http_reply(inout x, 200, "text/plain", "hello\n")
+    } else if path.as_str().eq("/echo") {
+        match http_body(inout x, 10000000) {
+            Ok(body) => { let _ = http_reply(inout x, 200, "application/octet-stream", body.as_str()) },
+            Err(_) => { let _ = http_reply(inout x, 413, "text/plain", "too long\n") },
+        }
+    } else if path.as_str().eq("/count") {
+        // Reads as it comes in, and keeps nothing.
+        let mut n: usize = 0
+        while true {
+            match http_next(inout x) {
+                Ok(part) => {
+                    if part.len() == 0 { break }
+                    n = n + part.len()
+                },
+                Err(_) => return,
+            }
+        }
+        let _ = http_reply(inout x, 200, "text/plain", n.to_string().as_str())
+    } else if path.as_str().eq("/slow") {
+        let _ = http_start(inout x, 200, "text/plain")
+        for i in 0..5 {
+            let _ = http_write(inout x, String.concat(["part ", i.to_string().as_str(), "\n"]).as_str())
+            Clock.sleep_ms(50)
+        }
+    } else if path.as_str().eq("/endless") {
+        let mut sb = StringBuilder.new()
+        for _ in 0..10000 { sb.push_str("0123456789") }
+        let part = sb.finish()
+        let _ = http_start(inout x, 200, "text/plain")
+        for _ in 0..1000 {
+            match http_write(inout x, part.as_str()) {
+                Ok(_) => {},
+                Err(_) => return,
+            }
+        }
+    } else if path.as_str().eq("/none") {
+        let _ = http_reply(inout x, 204, "", "")
+    } else if path.as_str().eq("/silent") {
+        return
+    } else {
+        let _ = http_reply(inout x, 404, "text/plain", "not found\n")
+    }
+}
+
+fn main() uses [Alloc, Async, Clock, Io, Net] {
+    let limits = HttpLimits(head: 8000, idle_ms: 1500, connections: 1000, streams: 100)
+    match http_listen("127.0.0.1", 0, limits) {
+        Ok(server) => {
+            println(http_port(server).to_string().as_str())
+            task.scope(|s| {
+                for _ in 0..2 {
+                    s.spawn_parallel(|| http_serve(server, |inout x: HttpExchange| answer(inout x).await).await)
+                }
+                // Until the test closes our input.
+                s.spawn_parallel(|| {
+                    let _ = Io.read_line()
+                    http_stop(server)
+                })
+            })
+            http_close(server)
+            println("stopped")
+        },
+        Err(_) => println("cannot listen"),
+    }
+}

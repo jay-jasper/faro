@@ -1,0 +1,68 @@
+// Connections to one server that several tasks or threads share, for HTTP, databases and the like.
+pub struct ConnPool {
+    host: String,
+    port: i32,
+    idle: ChanI64,
+    // One message for each connection that may still be opened.
+    slots: ChanI64,
+}
+
+pub fn conn_pool_new(host: str, port: i32, max: i64) -> ConnPool uses [Alloc] {
+    let slots = ChanI64.new()
+    for _ in 0..max {
+        let _ = slots.send(0)
+    }
+    return ConnPool(host: host.to_string(), port: port, idle: ChanI64.new(), slots: slots)
+}
+
+// A connection, which `conn_pool_give` has to get back. Waits while all of them are in use. The server
+// may have closed one that was idle; with `is_fresh` it is a new one.
+pub fn conn_pool_take(p: ConnPool, is_fresh: bool) -> Result<i32, IoErr> uses [Net] {
+    match p.slots.recv() {
+        Some(_) => {},
+        None => return Err(IoErr.Other),
+    }
+    match p.idle.try_recv() {
+        Some(fd) => {
+            if !is_fresh {
+                return Ok(i32.from_i64(fd))
+            }
+            tcp_close(i32.from_i64(fd))
+        },
+        None => {},
+    }
+    match tcp_connect(p.host.as_str(), p.port) {
+        Ok(fd) => return Ok(fd),
+        Err(e) => {
+            let _ = p.slots.send(0)
+            return Err(e)
+        },
+    }
+}
+
+// Without `is_ok` the connection is closed, for example when an answer was read only in part.
+pub fn conn_pool_give(p: ConnPool, fd: i32, is_ok: bool) uses [Net] {
+    if !is_ok || !p.idle.send(i64.from_i32(fd)) {
+        tcp_close(fd)
+    }
+    let _ = p.slots.send(0)
+}
+
+// Closes the idle connections, and the others when they come back.
+pub fn conn_pool_close(p: ConnPool) uses [Net] {
+    p.slots.close()
+    p.idle.close()
+    // A closed channel still gives what is in it.
+    while p.slots.try_recv().is_some() {
+    }
+    while true {
+        match p.idle.try_recv() {
+            Some(fd) => tcp_close(i32.from_i64(fd)),
+            None => return,
+        }
+    }
+}
+
+pub fn conn_pool_host(p: ConnPool) -> String uses [Alloc] {
+    return String.concat([p.host.as_str(), ":", p.port.to_string().as_str()])
+}

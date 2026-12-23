@@ -1,0 +1,768 @@
+// HTTP/2 (RFC 9113) on the side of the server.
+//
+// One task reads the frames, one writes them, and one runs the handler for each request. What they share
+// are counters and channels. All of them are on one thread, so a check and the change after it belong
+// together as long as nothing between them waits.
+struct H2Conn {
+    // Frames to send. Data takes a slot first, so that a slow client stops the handlers.
+    out: ChanStr,
+    slots: ChanI64,
+    // What the client lets us send, and how much each new stream may.
+    window: AtomicI64,
+    first_window: AtomicI64,
+    frame: AtomicI64,
+    // What we still let the client send.
+    room: AtomicI64,
+    // Handlers at work.
+    running: AtomicI64,
+}
+
+struct H2Stream {
+    conn: H2Conn,
+    id: i64,
+    window: AtomicI64,
+    room: AtomicI64,
+    // Gets a message when there may be more window.
+    wake: ChanI64,
+    body: ChanStr,
+    // 1: the client has given up or the connection is gone.
+    is_dead: AtomicI64,
+    is_ended: AtomicI64,
+    is_answered: AtomicI64,
+    // The handler waits for the client: for window, or for the body.
+    is_waiting: AtomicI64,
+}
+
+// What only the reader knows about a stream.
+struct H2Open {
+    s: H2Stream,
+    // The body by `Content-Length`, or -1, and what came of it.
+    want: i64,
+    got: i64,
+}
+
+struct H2Reader {
+    b: HttpBody,
+    conn: H2Conn,
+    open: Vec<H2Open>,
+    decoder: HpackDecoder,
+    last_id: i64,
+    limits: HttpLimits,
+    // Why the connection ends: a code of RFC 9113, 7, or -1 if the client left.
+    code: i64,
+    is_started: bool,
+}
+
+struct H2Frame {
+    kind: i64,
+    flags: i64,
+    id: i64,
+    data: String,
+}
+
+fn h2_put_u32(inout out: StringBuilder, n: i64) uses [Alloc] {
+    out.push_byte(u8.from_i64(n / 16777216 % 256))
+    out.push_byte(u8.from_i64(n / 65536 % 256))
+    out.push_byte(u8.from_i64(n / 256 % 256))
+    out.push_byte(u8.from_i64(n % 256))
+}
+
+fn h2_u32(s: str, at: usize) -> i64 {
+    let mut n: i64 = 0
+    for b in s.bytes()[at..at + 4] {
+        n = n * 256 + i64.from_u8(b)
+    }
+    return n
+}
+
+fn h2_frame(kind: i64, flags: i64, id: i64, data: str) -> String uses [Alloc] {
+    let mut out = StringBuilder.new()
+    let n = i64.from_usize(data.len())
+    out.push_byte(u8.from_i64(n / 65536))
+    out.push_byte(u8.from_i64(n / 256 % 256))
+    out.push_byte(u8.from_i64(n % 256))
+    out.push_byte(u8.from_i64(kind))
+    out.push_byte(u8.from_i64(flags))
+    h2_put_u32(inout out, id)
+    out.push_str(data)
+    return out.finish()
+}
+
+fn h2_number_frame(kind: i64, id: i64, n: i64) -> String uses [Alloc] {
+    let mut data = StringBuilder.new()
+    h2_put_u32(inout data, n)
+    return h2_frame(kind, 0, id, data.finish().as_str())
+}
+
+fn h2_connection(server: HttpServer, handler: fn(inout HttpExchange), inout b: HttpBody, cell: AtomicI64) uses [Alloc, Async, Clock, Net] {
+    let slots = ChanI64.new()
+    for _ in 0..4 {
+        let _ = slots.send(0)
+    }
+    let conn = H2Conn(out: ChanStr.new(), slots: slots, window: AtomicI64.new(65535), first_window: AtomicI64.new(65535), frame: AtomicI64.new(16384), room: AtomicI64.new(65535), running: AtomicI64.new(0))
+    let mut r = H2Reader(b: b, conn: conn, open: Vec.new(), decoder: hpack_decoder_new(), last_id: 0, limits: server.limits, code: 0, is_started: false)
+    let fd = b.fd
+    let mut settings = StringBuilder.new()
+    for pair in [(3, server.limits.streams), (6, i64.from_usize(server.limits.head))] {
+        let (key, value) = pair
+        settings.push_byte(0)
+        settings.push_byte(u8.from_i64(key))
+        h2_put_u32(inout settings, value)
+    }
+    let _ = conn.out.send(h2_frame(4, 0, 0, settings.finish().as_str()).as_str())
+    task.scope(|w| {
+        w.spawn(|| h2_write_all(conn, fd).await)
+        task.scope(|s| {
+            cell.store(i64.from_i32(fd))
+            while server.stopping.load() == 0 || conn.running.load() > 0 {
+                match h2_next_request(inout r) {
+                    Some(first) => {
+                        let _ = conn.running.fetch_add(1)
+                        cell.store(-1)
+                        s.spawn(|| {
+                            h2_answer(handler, first).await
+                            if conn.running.fetch_add(-1) == 1 {
+                                cell.store(i64.from_i32(fd))
+                                if server.stopping.load() != 0 {
+                                    http_wake_idle(cell)
+                                }
+                            }
+                        })
+                    },
+                    None => break,
+                }
+            }
+            for o in r.open {
+                h2_give_up(o.s)
+            }
+        })
+        if r.code >= 0 || server.stopping.load() != 0 {
+            let mut data = StringBuilder.new()
+            h2_put_u32(inout data, r.last_id)
+            h2_put_u32(inout data, if r.code < 0 { 0 } else { r.code })
+            let _ = conn.out.send(h2_frame(7, 0, 0, data.finish().as_str()).as_str())
+        }
+        conn.out.close()
+    })
+}
+
+fn h2_give_up(s: H2Stream) {
+    s.is_dead.store(1)
+    s.wake.close()
+    s.body.close()
+}
+
+// Sends what is in the queue until it is closed; several frames at once if there are more. After an
+// error the reader ends too.
+fn h2_write_all(conn: H2Conn, fd: i32) uses [Alloc, Async, Net] {
+    let mut is_ok = true
+    while true {
+        let mut batch = StringBuilder.new()
+        let mut taken: i64 = 0
+        let mut next = conn.out.recv()
+        if next.is_none() {
+            return
+        }
+        while true {
+            match next {
+                Some(f) => {
+                    if f.as_str().byte_at(3) == 0 {
+                        taken = taken + 1
+                    }
+                    batch.push_str(f.as_str())
+                },
+                None => break,
+            }
+            if batch.len() > 65536 {
+                break
+            }
+            next = conn.out.try_recv()
+        }
+        if is_ok {
+            match tcp_write_all(fd, batch.finish().as_str()) {
+                Ok(_) => {},
+                Err(_) => {
+                    is_ok = false
+                    tcp_shutdown(fd, false)
+                },
+            }
+        }
+        for _ in 0..taken {
+            let _ = conn.slots.send(0)
+        }
+    }
+}
+
+fn h2_answer(handler: fn(inout HttpExchange), first: HttpExchange) uses [Alloc, Async, Net] {
+    let mut x = first
+    handler(inout x)
+    match x.stream {
+        Some(s) => {
+            if x.sent == 0 {
+                let _ = http_reply(inout x, 500, "text/plain", "The server gave no answer.\n")
+            } else if x.sent == 1 {
+                let _ = h2_send_data(s, "", true)
+            }
+            s.is_answered.store(1)
+            if s.is_dead.load() == 0 && s.is_ended.load() == 0 {
+                // The answer is complete, and nobody wants the rest of the request.
+                let _ = s.conn.out.send(h2_number_frame(3, s.id, 0).as_str())
+            }
+            // What nobody read counts as read for the connection.
+            let mut unread: i64 = 0
+            while true {
+                match s.body.try_recv() {
+                    Some(part) => { unread = unread + i64.from_usize(part.len()) },
+                    None => break,
+                }
+            }
+            s.body.close()
+            h2_give_room(s.conn, unread)
+        },
+        None => {},
+    }
+}
+
+fn h2_give_room(conn: H2Conn, n: i64) uses [Alloc] {
+    if n > 0 {
+        let _ = conn.room.fetch_add(n)
+        let _ = conn.out.send(h2_number_frame(8, 0, n).as_str())
+    }
+}
+
+fn h2_next_data(s: H2Stream) -> Result<String, IoErr> uses [Alloc] {
+    s.is_waiting.store(1)
+    let next = s.body.recv()
+    s.is_waiting.store(0)
+    match next {
+        Some(part) => {
+            let n = i64.from_usize(part.len())
+            h2_give_room(s.conn, n)
+            if s.is_ended.load() == 0 {
+                let _ = s.room.fetch_add(n)
+                let _ = s.conn.out.send(h2_number_frame(8, s.id, n).as_str())
+            }
+            return Ok(part)
+        },
+        None => return if s.is_dead.load() != 0 { Err(IoErr.Other) } else { Ok("".to_string()) },
+    }
+}
+
+fn h2_send_head(s: H2Stream, status: i64, content_type: str, length: i64, extra: Vec<HttpHeader>, is_last: bool) uses [Alloc] {
+    let mut fields = [HttpHeader(name: ":status".to_string(), value: status.to_string())]
+    if content_type.len() > 0 && !http_client_has_bad_ctrl(content_type) {
+        fields.push(HttpHeader(name: "content-type".to_string(), value: content_type.to_string()))
+    }
+    if length >= 0 && status != 204 && status != 304 {
+        fields.push(HttpHeader(name: "content-length".to_string(), value: length.to_string()))
+    }
+    for h in extra {
+        fields.push(HttpHeader(name: h2_lower(h.name.as_str()), value: h.value))
+    }
+    let block = hpack_encode(fields)
+    let max = usize.from_i64(s.conn.frame.load())
+    let mut from: usize = 0
+    while from == 0 || from < block.len() {
+        let to = if block.len() - from > max { from + max } else { block.len() }
+        let flags = (if to == block.len() { 4 } else { 0 }) + (if from == 0 && is_last { 1 } else { 0 })
+        // The writer sends them in this order, with nothing in between: nothing here waits.
+        let _ = s.conn.out.send(h2_frame(if from == 0 { 1 } else { 9 }, flags, s.id, http_bytes(block.as_str(), from, to).as_str()).as_str())
+        from = to
+    }
+}
+
+fn h2_send_data(s: H2Stream, data: str, is_last: bool) -> Result<(), IoErr> uses [Alloc] {
+    let len = i64.from_usize(data.len())
+    let mut from: i64 = 0
+    while from < len || (len == 0 && is_last) {
+        let mut n: i64 = 0
+        while true {
+            if s.is_dead.load() != 0 {
+                return Err(IoErr.Other)
+            }
+            n = len - from
+            for most in [s.window.load(), s.conn.window.load(), s.conn.frame.load(), 16384] {
+                n = if most < n { most } else { n }
+            }
+            if n > 0 || len == 0 {
+                break
+            }
+            s.is_waiting.store(1)
+            let _ = s.wake.recv()
+            s.is_waiting.store(0)
+        }
+        n = if n < 0 { 0 } else { n }
+        let _ = s.window.fetch_add(-n)
+        let _ = s.conn.window.fetch_add(-n)
+        let _ = s.conn.slots.recv()
+        let part = http_bytes(data, usize.from_i64(from), usize.from_i64(from + n))
+        from = from + n
+        let _ = s.conn.out.send(h2_frame(0, if is_last && from == len { 1 } else { 0 }, s.id, part.as_str()).as_str())
+        if len == 0 {
+            break
+        }
+    }
+    return Ok(())
+}
+
+fn h2_lower(s: str) -> String uses [Alloc] {
+    let mut out = StringBuilder.new()
+    for b in s.bytes() {
+        out.push_byte(if b >= 0x41 && b <= 0x5A { b + 0x20 } else { b })
+    }
+    return out.finish()
+}
+
+// Exactly `n` bytes, or none if the connection ends first.
+fn h2_take(inout r: H2Reader, n: usize) -> Option<String> uses [Alloc, Clock, Net] {
+    while http_body_has(r.b) < n {
+        let begin = Clock.monotonic_ns()
+        match http_body_fill(inout r.b) {
+            Ok(more) => {
+                if !more {
+                    return None
+                }
+            },
+            Err(_) => {
+                // Silence is fine as long as handlers have something to do.
+                if Clock.monotonic_ns() - begin < r.limits.idle_ms * 1000000 || !h2_is_busy(r) {
+                    return None
+                }
+            },
+        }
+    }
+    return Some(http_body_cut(inout r.b, n))
+}
+
+// After a silence: gives up the requests that wait for the client. True if others go on.
+fn h2_is_busy(r: H2Reader) -> bool {
+    let mut n = r.conn.running.load()
+    for o in r.open {
+        if o.s.is_waiting.load() != 0 {
+            h2_give_up(o.s)
+            n = n - 1
+        }
+    }
+    return n > 0
+}
+
+fn h2_fail(inout r: H2Reader, code: i64) {
+    if r.code == 0 {
+        r.code = code
+    }
+}
+
+fn h2_read_frame(inout r: H2Reader) -> Option<H2Frame> uses [Alloc, Clock, Net] {
+    match h2_take(inout r, 9) {
+        Some(head) => {
+            let h = head.as_str()
+            let len = h2_u32(h, 0) / 256
+            if len > 16384 {
+                h2_fail(inout r, 6)
+                return None
+            }
+            match h2_take(inout r, usize.from_i64(len)) {
+                Some(data) => return Some(H2Frame(kind: i64.from_u8(h.byte_at(3)), flags: i64.from_u8(h.byte_at(4)), id: h2_u32(h, 5) % 2147483648, data: data)),
+                None => {},
+            }
+        },
+        None => {},
+    }
+    h2_fail(inout r, -1)
+    return None
+}
+
+fn h2_find(r: H2Reader, id: i64) -> i64 {
+    for i in 0..r.open.len() {
+        if r.open[i].s.id == id {
+            return i64.from_usize(i)
+        }
+    }
+    return -1
+}
+
+fn h2_reset(inout r: H2Reader, id: i64, code: i64) uses [Alloc] {
+    let at = h2_find(r, id)
+    if at >= 0 {
+        h2_give_up(r.open[usize.from_i64(at)].s)
+    }
+    let _ = r.conn.out.send(h2_number_frame(3, id, code).as_str())
+}
+
+fn h2_has(flags: i64, bit: i64) -> bool {
+    return flags / bit % 2 == 1
+}
+
+// Reads frames until a request can start. None when the connection is over; `r.code` tells why.
+fn h2_next_request(inout r: H2Reader) -> Option<HttpExchange> uses [Alloc, Clock, Net] {
+    if !r.is_started {
+        match h2_take(inout r, 6) {
+            Some(rest) => {
+                if !rest.as_str().eq("SM\r\n\r\n") {
+                    h2_fail(inout r, 1)
+                    return None
+                }
+            },
+            None => {
+                h2_fail(inout r, -1)
+                return None
+            },
+        }
+    }
+    while r.code == 0 {
+        match h2_read_frame(inout r) {
+            Some(f) => {
+                if !r.is_started && f.kind != 4 {
+                    h2_fail(inout r, 1)
+                    return None
+                }
+                r.is_started = true
+                // A client that asks for more answers than it reads.
+                if r.conn.out.len() > 10000 {
+                    h2_fail(inout r, 11)
+                    return None
+                }
+                if f.kind == 1 {
+                    match h2_on_headers(inout r, f) {
+                        Some(x) => return Some(x),
+                        None => {},
+                    }
+                } else {
+                    h2_on_other(inout r, f)
+                }
+            },
+            None => return None,
+        }
+    }
+    return None
+}
+
+// Without the padding, and for headers without the priority. None if they do not fit in.
+fn h2_unpad(f: H2Frame) -> Option<String> uses [Alloc] {
+    let mut from: usize = 0
+    let mut pad: usize = 0
+    if h2_has(f.flags, 8) {
+        if f.data.len() == 0 {
+            return None
+        }
+        pad = usize.from_u8(f.data.as_str().byte_at(0))
+        from = 1
+    }
+    if f.kind == 1 && h2_has(f.flags, 32) {
+        from = from + 5
+    }
+    if from + pad > f.data.len() {
+        return None
+    }
+    return Some(http_bytes(f.data.as_str(), from, f.data.len() - pad))
+}
+
+fn h2_on_headers(inout r: H2Reader, f: H2Frame) -> Option<HttpExchange> uses [Alloc, Clock, Net] {
+    let mut block = StringBuilder.new()
+    match h2_unpad(f) {
+        Some(part) => block.push_str(part.as_str()),
+        None => {
+            h2_fail(inout r, 1)
+            return None
+        },
+    }
+    if f.id % 2 == 0 {
+        h2_fail(inout r, 1)
+        return None
+    }
+    let mut is_whole = h2_has(f.flags, 4)
+    let mut parts: i64 = 0
+    while !is_whole {
+        match h2_read_frame(inout r) {
+            Some(more) => {
+                if more.kind != 9 || more.id != f.id {
+                    h2_fail(inout r, 1)
+                    return None
+                }
+                block.push_str(more.data.as_str())
+                is_whole = h2_has(more.flags, 4)
+                parts = parts + 1
+                if block.len() > 4 * r.limits.head || parts > 64 {
+                    h2_fail(inout r, 11)
+                    return None
+                }
+            },
+            None => return None,
+        }
+    }
+    let mut is_cut = false
+    let mut fields: Vec<HttpHeader> = []
+    match hpack_decode(inout r.decoder, block.finish().as_str(), r.limits.head, inout is_cut) {
+        Some(all) => { fields = all },
+        None => {
+            h2_fail(inout r, 9)
+            return None
+        },
+    }
+    let is_last = h2_has(f.flags, 1)
+    let known = h2_find(r, f.id)
+    if known >= 0 || f.id <= r.last_id {
+        // Fields after the body. Nobody asks for them; they only end it.
+        if known < 0 || r.open[usize.from_i64(known)].s.is_ended.load() != 0 {
+            h2_fail(inout r, 5)
+        } else if !is_last {
+            h2_reset(inout r, f.id, 1)
+        } else {
+            h2_end_body(inout r, usize.from_i64(known))
+        }
+        return None
+    }
+    r.last_id = f.id
+    let mut open: Vec<H2Open> = []
+    for o in r.open {
+        if o.s.is_answered.load() == 0 || (o.s.is_ended.load() == 0 && o.s.is_dead.load() == 0) {
+            open.push(o)
+        }
+    }
+    r.open = open
+    if r.conn.running.load() >= r.limits.streams {
+        h2_reset(inout r, f.id, 7)
+        return None
+    }
+    let s = H2Stream(conn: r.conn, id: f.id, window: AtomicI64.new(r.conn.first_window.load()), room: AtomicI64.new(65535), wake: ChanI64.new(), body: ChanStr.new(), is_dead: AtomicI64.new(0), is_ended: AtomicI64.new(0), is_answered: AtomicI64.new(0), is_waiting: AtomicI64.new(0))
+    if is_cut {
+        h2_send_head(s, 431, "", 0, Vec.new(), true)
+        if !is_last {
+            h2_reset(inout r, f.id, 0)
+        }
+        return None
+    }
+    let x = h2_exchange(fields, s)
+    let length = http_header_or(x.headers, "content-length", "")
+    let want = if length.len() == 0 { -1 } else { http_number(length.as_str()) }
+    if x.method.len() == 0 || (length.len() > 0 && want < 0) || (is_last && want > 0) {
+        h2_reset(inout r, f.id, 1)
+        return None
+    }
+    r.open.push(H2Open(s: s, want: want, got: 0))
+    if is_last {
+        h2_end_body(inout r, r.open.len() - 1)
+    }
+    return Some(x)
+}
+
+fn h2_end_body(inout r: H2Reader, at: usize) uses [Alloc] {
+    let o = r.open[at]
+    if o.want >= 0 && o.got != o.want {
+        h2_reset(inout r, o.s.id, 1)
+        return
+    }
+    o.s.is_ended.store(1)
+    o.s.body.close()
+}
+
+// An exchange without a method if the fields are not a valid request (RFC 9113, 8.2 and 8.3).
+fn h2_exchange(fields: Vec<HttpHeader>, s: H2Stream) -> HttpExchange uses [Alloc] {
+    let mut method = "".to_string()
+    let mut path = "".to_string()
+    let mut scheme = "".to_string()
+    let mut host = "".to_string()
+    let mut headers: Vec<HttpHeader> = []
+    let mut is_ok = true
+    for f in fields {
+        let name = f.name.as_str()
+        let value = f.value.as_str()
+        is_ok = is_ok && name.len() > 0 && !http_client_has_ctl_or_space(name) && !http_client_has_bad_ctrl(value) && h2_lower(name).as_str().eq(name) && value.trim().len() == value.len()
+        if !name.starts_with(":") {
+            for bad in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"] {
+                is_ok = is_ok && !name.eq(bad)
+            }
+            is_ok = is_ok && (!name.eq("te") || value.eq("trailers")) && http_find(name, ":", 0) < 0
+            headers.push(f)
+            continue
+        }
+        // They come first, each once, and never empty.
+        is_ok = is_ok && headers.len() == 0 && value.len() > 0
+        if name.eq(":method") {
+            is_ok = is_ok && method.len() == 0
+            method = f.value
+        } else if name.eq(":path") {
+            is_ok = is_ok && path.len() == 0
+            path = f.value
+        } else if name.eq(":scheme") {
+            is_ok = is_ok && scheme.len() == 0
+            scheme = f.value
+        } else if name.eq(":authority") {
+            is_ok = is_ok && host.len() == 0
+            host = f.value
+        } else {
+            is_ok = false
+        }
+    }
+    // shortcut: CONNECT is refused; a proxy needs it.
+    is_ok = is_ok && method.len() > 0 && path.len() > 0 && scheme.len() > 0 && !http_client_has_ctl_or_space(method.as_str()) && !http_client_has_ctl_or_space(path.as_str())
+    if host.len() > 0 && http_header_or(headers, "host", "").len() == 0 {
+        headers.push(HttpHeader(name: "host".to_string(), value: host))
+    }
+    let req = HttpRequest(ok: is_ok, method: if is_ok { method } else { "".to_string() }, path: path, version: "HTTP/2".to_string(), headers: headers, body: "".to_string())
+    let mut x = http_exchange(req, http_body_on(-1))
+    x.stream = Some(s)
+    return x
+}
+
+fn h2_on_other(inout r: H2Reader, f: H2Frame) uses [Alloc, Clock, Net] {
+    let len = i64.from_usize(f.data.len())
+    let known = h2_find(r, f.id)
+    if f.kind == 0 {
+        h2_on_data(inout r, f, known)
+    } else if f.kind == 2 {
+        // Priorities have no effect here.
+        if f.id == 0 {
+            h2_fail(inout r, 1)
+        } else if len != 5 {
+            h2_reset(inout r, f.id, 6)
+        }
+    } else if f.kind == 3 {
+        if f.id == 0 || f.id > r.last_id {
+            h2_fail(inout r, 1)
+        } else if len != 4 {
+            h2_fail(inout r, 6)
+        } else if known >= 0 {
+            h2_give_up(r.open[usize.from_i64(known)].s)
+        }
+    } else if f.kind == 4 {
+        if f.id != 0 {
+            h2_fail(inout r, 1)
+        } else if h2_has(f.flags, 1) {
+            if len != 0 {
+                h2_fail(inout r, 6)
+            }
+        } else if len % 6 != 0 {
+            h2_fail(inout r, 6)
+        } else {
+            h2_on_settings(inout r, f.data.as_str())
+        }
+    } else if f.kind == 5 || f.kind == 9 {
+        h2_fail(inout r, 1)
+    } else if f.kind == 6 {
+        if f.id != 0 {
+            h2_fail(inout r, 1)
+        } else if len != 8 {
+            h2_fail(inout r, 6)
+        } else if !h2_has(f.flags, 1) {
+            let _ = r.conn.out.send(h2_frame(6, 1, 0, f.data.as_str()).as_str())
+        }
+    } else if f.kind == 7 {
+        if f.id != 0 {
+            h2_fail(inout r, 1)
+        }
+    } else if f.kind == 8 {
+        if len != 4 {
+            h2_fail(inout r, 6)
+            return
+        }
+        let more = h2_u32(f.data.as_str(), 0) % 2147483648
+        if f.id > r.last_id || (f.id == 0 && more == 0) {
+            h2_fail(inout r, 1)
+        } else if f.id == 0 {
+            if r.conn.window.fetch_add(more) + more > 2147483647 {
+                h2_fail(inout r, 3)
+            }
+            for o in r.open {
+                h2_wake(o.s)
+            }
+        } else if known >= 0 {
+            let s = r.open[usize.from_i64(known)].s
+            if more == 0 || s.window.fetch_add(more) + more > 2147483647 {
+                h2_reset(inout r, f.id, if more == 0 { 1 } else { 3 })
+            }
+            h2_wake(s)
+        }
+    }
+}
+
+fn h2_wake(s: H2Stream) {
+    if s.wake.len() == 0 {
+        let _ = s.wake.send(0)
+    }
+}
+
+fn h2_on_data(inout r: H2Reader, f: H2Frame, known: i64) uses [Alloc] {
+    let len = i64.from_usize(f.data.len())
+    if f.id == 0 || f.id > r.last_id {
+        h2_fail(inout r, 1)
+        return
+    }
+    if r.conn.room.fetch_add(-len) < len {
+        h2_fail(inout r, 3)
+        return
+    }
+    let mut part = "".to_string()
+    match h2_unpad(f) {
+        Some(text) => { part = text },
+        None => {
+            h2_fail(inout r, 1)
+            return
+        },
+    }
+    let used = i64.from_usize(part.len())
+    if known < 0 || r.open[usize.from_i64(known)].s.is_dead.load() != 0 || r.open[usize.from_i64(known)].s.is_answered.load() != 0 {
+        h2_give_room(r.conn, len)
+        if known >= 0 && h2_has(f.flags, 1) {
+            r.open[usize.from_i64(known)].s.is_ended.store(1)
+        }
+        return
+    }
+    let at = usize.from_i64(known)
+    let s = r.open[at].s
+    if s.is_ended.load() != 0 {
+        h2_give_room(r.conn, len)
+        h2_reset(inout r, f.id, 5)
+        return
+    }
+    if s.room.fetch_add(-len) < len {
+        h2_give_room(r.conn, len)
+        h2_reset(inout r, f.id, 3)
+        return
+    }
+    // The padding is used up here, the rest when the handler reads it.
+    if len > used {
+        h2_give_room(r.conn, len - used)
+        let _ = s.room.fetch_add(len - used)
+        let _ = r.conn.out.send(h2_number_frame(8, f.id, len - used).as_str())
+    }
+    r.open[at].got = r.open[at].got + used
+    if used > 0 {
+        let _ = s.body.send(part.as_str())
+    }
+    if h2_has(f.flags, 1) {
+        h2_end_body(inout r, at)
+    }
+}
+
+fn h2_on_settings(inout r: H2Reader, data: str) uses [Alloc] {
+    let mut at: usize = 0
+    while at < data.len() {
+        let key = i64.from_u8(data.byte_at(at)) * 256 + i64.from_u8(data.byte_at(at + 1))
+        let value = h2_u32(data, at + 2)
+        at = at + 6
+        if key == 2 && value > 1 {
+            h2_fail(inout r, 1)
+        } else if key == 4 {
+            if value > 2147483647 {
+                h2_fail(inout r, 3)
+                return
+            }
+            let change = value - r.conn.first_window.load()
+            r.conn.first_window.store(value)
+            for o in r.open {
+                if o.s.window.fetch_add(change) + change > 2147483647 {
+                    h2_fail(inout r, 3)
+                }
+                h2_wake(o.s)
+            }
+        } else if key == 5 {
+            if value < 16384 || value > 16777215 {
+                h2_fail(inout r, 1)
+                return
+            }
+            r.conn.frame.store(value)
+        }
+    }
+    let _ = r.conn.out.send(h2_frame(4, 1, 0, "").as_str())
+}

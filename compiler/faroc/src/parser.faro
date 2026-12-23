@@ -17,6 +17,8 @@ struct Parser {
     keep_uses: bool,
     // Names of the task scopes around this point.
     scopes: Vec<String>,
+    // How many `.await` there were so far.
+    awaits: i64,
 }
 
 fn p_new(text: str) -> Parser uses [Alloc] {
@@ -34,6 +36,7 @@ fn p_new(text: str) -> Parser uses [Alloc] {
         can_fail: false,
         keep_uses: false,
         scopes: Vec.new(),
+        awaits: 0,
     )
 }
 
@@ -1540,7 +1543,8 @@ fn p_parse_quantifier(inout p: Parser, inout prog: Program, what: str, at: Token
 }
 
 // `task.scope(|s| ...)`, and `s.spawn(|| ...)` inside it, as blocks marked with what they are.
-// The type checker gives the parallel ones threads; those of `spawn` run in order, on this thread.
+// The type checker gives the parallel ones threads. Those of `spawn` stay on this thread: with an
+// `.await` inside as a task that waits beside the others, and without one in place.
 fn p_parse_scope(inout p: Parser, inout prog: Program, recv: i64, member: str) -> i64 {
     if recv < 0 || !p_at(p, TokKind.LParen) || prog.exprs[usize.from_i64(recv)].kind != ExprKind.ExprIdent {
         return -1
@@ -1558,6 +1562,7 @@ fn p_parse_scope(inout p: Parser, inout prog: Program, recv: i64, member: str) -
         p.scopes.push(p_expect_ident(inout p, "scope name"))
         let _ = p_expect(inout p, TokKind.Pipe, "'|'")
     }
+    let awaits = p.awaits
     let none: Vec<i64> = Vec.new()
     let mut body = if p_at(p, TokKind.LBrace) { p_parse_block_expr(inout p, inout prog) } else { p_parse_expr(inout p, inout prog, true) }
     if is_scope {
@@ -1571,7 +1576,7 @@ fn p_parse_scope(inout p: Parser, inout prog: Program, recv: i64, member: str) -
     p_mark_pos(inout prog, at)
     let range = p_append_stmt_ids(inout prog, none)
     let id = p_make_expr_node(inout prog, ExprKind.ExprBlock, body, -1, range.start, range.len)
-    prog.exprs[usize.from_i64(id)].op = if is_scope { "scope".to_string() } else if ast_str_eq(member, "spawn") { "task".to_string() } else { "thread".to_string() }
+    prog.exprs[usize.from_i64(id)].op = if is_scope { "scope".to_string() } else if ast_str_eq(member, "spawn_parallel") { "thread".to_string() } else if p.awaits > awaits { "fiber".to_string() } else { "task".to_string() }
     return id
 }
 
@@ -1591,7 +1596,15 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
             let member_tok = p_cur(p)
             let member = p_expect_ident(inout p, "field or method name")
             if ast_str_eq(member.as_str(), "await") && !p_at(p, TokKind.LParen) {
-                // shortcut: a call with `uses [Async]` runs to its end at once, until there is an event loop.
+                // The type checker looks at the mark; the waiting itself is in the functions of the runtime.
+                p.awaits = p.awaits + 1
+                let at = usize.from_i64(expr_id)
+                let kind = if expr_id >= 0 { prog.exprs[at].kind } else { ExprKind.ExprBlock }
+                if kind == ExprKind.ExprCall || kind == ExprKind.ExprMethod {
+                    prog.exprs[at].op = "await".to_string()
+                } else if kind != ExprKind.ExprBlock {
+                    p_fail(inout p, member_tok, "'.await' goes directly after a call")
+                }
                 continue
             }
             p_mark_pos(inout prog, member_tok)

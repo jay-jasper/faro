@@ -1,0 +1,431 @@
+// A server for HTTP/1.1 and HTTP/2 (without TLS, "h2c with prior knowledge"). Each connection, and each
+// request of HTTP/2, is a task of one thread. For more threads, give each a call of `http_serve` with
+// the same server.
+pub struct HttpLimits {
+    // Bytes of the request line and the headers.
+    pub head: usize,
+    // How long the server waits for a request, for the next part of one, and for a peer that does not read.
+    pub idle_ms: i64,
+    // Connections at one time for each `http_serve`; others wait to be accepted.
+    pub connections: i64,
+    // Requests at one time on a connection of HTTP/2.
+    pub streams: i64,
+}
+
+pub struct HttpServer {
+    fd: i32,
+    limits: HttpLimits,
+    stopping: AtomicI64,
+}
+
+// One request and its answer. The handler reads the body with `http_next` or `http_body`, and answers
+// with `http_reply`, or with `http_start` and `http_write` piece by piece.
+pub struct HttpExchange {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<HttpHeader>,
+    body: HttpBody,
+    stream: Option<H2Stream>,
+    extra: Vec<HttpHeader>,
+    // 0: nothing sent, 1: the headers, 2: everything.
+    sent: i64,
+    is_chunked: bool,
+    is_1_0: bool,
+    keep: bool,
+    // The client waits for `100 Continue` before it sends the body.
+    is_asking: bool,
+}
+
+pub fn http_default_limits() -> HttpLimits {
+    return HttpLimits(head: 16384, idle_ms: 30000, connections: 1000, streams: 100)
+}
+
+// Listens on an address such as "127.0.0.1" or "0.0.0.0". Port 0 takes a free one.
+pub fn http_listen(host: str, port: i32, limits: HttpLimits) -> Result<HttpServer, IoErr> uses [Alloc, Net] {
+    let fd = Net.tcp_listen(host, port)?
+    // So that `accept` comes back to look at `stopping`.
+    let _ = Net.tcp_set_timeout_ms(fd, 200)
+    return Ok(HttpServer(fd: fd, limits: limits, stopping: AtomicI64.new(0)))
+}
+
+pub fn http_port(server: HttpServer) -> i32 uses [Net] {
+    return tcp_local_port(server.fd)
+}
+
+// Ends every `http_serve` of this server within moments: requests that run come to their end, idle
+// connections close.
+pub fn http_stop(server: HttpServer) {
+    server.stopping.store(1)
+}
+
+// Answers requests until `http_stop`. The last call to return is the time for `http_close`.
+pub fn http_serve(server: HttpServer, handler: fn(inout HttpExchange)) uses [Alloc, Async, Clock, Net] {
+    // One cell for each connection: its descriptor while it is idle, else -1.
+    let mut cells: Vec<AtomicI64> = Vec.new()
+    let free = ChanI64.new()
+    for i in 0..server.limits.connections {
+        cells.push(AtomicI64.new(-1))
+        let _ = free.send(i)
+    }
+    task.scope(|s| {
+        while server.stopping.load() == 0 {
+            let at = match free.recv() {
+                Some(i) => i,
+                None => 0,
+            }
+            let begin = Clock.monotonic_ns()
+            match tcp_accept(server.fd) {
+                Ok(fd) => {
+                    let cell = cells[usize.from_i64(at)]
+                    cell.store(-1)
+                    s.spawn(|| {
+                        http_connection(server, handler, fd, cell).await
+                        let _ = free.send(at)
+                    })
+                },
+                Err(_) => {
+                    let _ = free.send(at)
+                    if Clock.monotonic_ns() - begin < 100000000 {
+                        // Often there is no descriptor left; one comes back when a connection ends.
+                        Clock.sleep_ms(10)
+                    }
+                },
+            }
+        }
+        for cell in cells {
+            http_wake_idle(cell)
+        }
+    })
+}
+
+pub fn http_close(server: HttpServer) uses [Net] {
+    tcp_close(server.fd)
+}
+
+// Lets the task of an idle connection see its end.
+fn http_wake_idle(cell: AtomicI64) uses [Net] {
+    if cell.load() >= 0 {
+        tcp_shutdown(i32.from_i64(cell.load()), false)
+    }
+}
+
+fn http_connection(server: HttpServer, handler: fn(inout HttpExchange), fd: i32, cell: AtomicI64) uses [Alloc, Async, Clock, Net] {
+    let mut b = http_body_on(fd)
+    let _ = Net.tcp_set_timeout_ms(fd, server.limits.idle_ms)
+    let mut keep = true
+    while keep && server.stopping.load() == 0 {
+        if http_body_has(b) == 0 {
+            cell.store(i64.from_i32(fd))
+            let is_open = match http_body_fill(inout b) {
+                Ok(more) => more,
+                Err(_) => false,
+            }
+            cell.store(-1)
+            if !is_open {
+                break
+            }
+        }
+        let mut status: i64 = 0
+        let head = http_read_head(inout b, server.limits, inout status)
+        if head.len() == 0 {
+            if status > 0 {
+                http_refuse(fd, status)
+            }
+            break
+        }
+        if head.as_str().starts_with("PRI * HTTP/2.0\r\n") {
+            h2_connection(server, handler, inout b, cell).await
+            break
+        }
+        let req = http_parse_request(head.as_str())
+        let mut x = http_exchange(req, b)
+        status = http_check(req, inout x)
+        if status > 0 {
+            http_refuse(fd, status)
+            break
+        }
+        handler(inout x)
+        let is_ok = http_finish(inout x)
+        keep = is_ok && x.keep
+        b = x.body
+    }
+    cell.store(-1)
+    // Closing with data that nobody read would take the answer back.
+    tcp_shutdown(fd, true)
+    let _ = Net.tcp_set_timeout_ms(fd, 200)
+    for _ in 0..16 {
+        match tcp_read_chunk(fd, 65536) {
+            Ok(rest) => {
+                if rest.len() == 0 {
+                    break
+                }
+            },
+            Err(_) => break,
+        }
+    }
+    tcp_close(fd)
+}
+
+fn http_refuse(fd: i32, status: i64) uses [Alloc, Net] {
+    let _ = tcp_write_all(fd, http_format_response(status, "text/plain", http_status_reason(status).as_str()).as_str())
+}
+
+// The request line and the headers with the empty line, or "" and the status to answer with, 0 for none.
+fn http_read_head(inout b: HttpBody, limits: HttpLimits, inout status: i64) -> String uses [Alloc, Clock, Net] {
+    let until = Clock.monotonic_ns() + limits.idle_ms * 1000000
+    // Empty lines before a request are allowed.
+    while http_find(b.rest.as_str(), "\r\n", b.at) == i64.from_usize(b.at) {
+        let _ = http_body_cut(inout b, 2)
+    }
+    let mut from: usize = 0
+    while true {
+        let at = http_find(b.rest.as_str(), "\r\n\r\n", b.at + from) - i64.from_usize(b.at)
+        if at >= 0 && usize.from_i64(at) + 4 <= limits.head {
+            return http_body_cut(inout b, usize.from_i64(at) + 4)
+        }
+        let has = http_body_has(b)
+        if at >= 0 || has >= limits.head {
+            status = 431
+            return "".to_string()
+        }
+        from = if has > 3 { has - 3 } else { 0 }
+        // Also when it comes byte by byte.
+        if Clock.monotonic_ns() > until {
+            status = 408
+            return "".to_string()
+        }
+        match http_body_fill(inout b) {
+            Ok(more) => {
+                if !more {
+                    return "".to_string()
+                }
+            },
+            Err(_) => {
+                status = if has > 0 { 408 } else { 0 }
+                return "".to_string()
+            },
+        }
+    }
+    return "".to_string()
+}
+
+fn http_exchange(req: HttpRequest, b: HttpBody) -> HttpExchange uses [Alloc] {
+    return HttpExchange(
+        method: req.method,
+        path: req.path,
+        headers: req.headers,
+        body: b,
+        stream: None,
+        extra: Vec.new(),
+        sent: 0,
+        is_chunked: false,
+        is_1_0: false,
+        keep: true,
+        is_asking: false,
+    )
+}
+
+// What HTTP/1 says about the request as a whole. Gives the status to refuse it with, or 0.
+fn http_check(req: HttpRequest, inout x: HttpExchange) -> i64 uses [Alloc] {
+    if !req.ok {
+        return 400
+    }
+    let connection = http_header_or(req.headers, "Connection", "")
+    x.is_1_0 = req.version.as_str().eq("HTTP/1.0")
+    if !x.is_1_0 && !req.version.as_str().eq("HTTP/1.1") {
+        return 505
+    }
+    let coding = http_header_or(req.headers, "Transfer-Encoding", "")
+    let mut hosts: i64 = 0
+    for h in req.headers {
+        if http_same_text(h.name.as_str(), "Host") {
+            hosts = hosts + 1
+        }
+    }
+    if hosts > 1 || (hosts == 0 && !x.is_1_0) || (x.is_1_0 && coding.len() > 0) {
+        return 400
+    }
+    if coding.len() > 0 && !http_same_text(coding.as_str(), "chunked") {
+        return 501
+    }
+    if !http_body_start(inout x.body, req.headers, false) {
+        return 400
+    }
+    x.keep = if x.is_1_0 { http_list_has(connection.as_str(), "keep-alive") } else { !http_list_has(connection.as_str(), "close") }
+    x.is_asking = !x.is_1_0 && http_same_text(http_header_or(req.headers, "Expect", "").as_str(), "100-continue")
+    return 0
+}
+
+// The next part of the request body, as it comes in; empty at its end.
+pub fn http_next(inout x: HttpExchange) -> Result<String, IoErr> uses [Alloc, Net] {
+    match x.stream {
+        Some(s) => return h2_next_data(s),
+        None => {},
+    }
+    if x.is_asking && !x.body.is_done && http_body_has(x.body) == 0 && x.sent == 0 {
+        let _ = tcp_write_all(x.body.fd, "HTTP/1.1 100 Continue\r\n\r\n")?
+    }
+    x.is_asking = false
+    return http_body_next(inout x.body)
+}
+
+// The whole request body, or an error if it is longer than `max` bytes.
+pub fn http_body(inout x: HttpExchange, max: usize) -> Result<String, IoErr> uses [Alloc, Net] {
+    let mut out = StringBuilder.new()
+    while true {
+        let part = http_next(inout x)?
+        if part.len() == 0 {
+            return Ok(out.finish())
+        }
+        if out.len() + part.len() > max {
+            return Err(IoErr.InvalidInput)
+        }
+        out.push_str(part.as_str())
+    }
+    return Ok("".to_string())
+}
+
+// Adds a header to the answer. Call it before `http_reply` or `http_start`. False if the name or the
+// value cannot be in a header, or if the server sets this one itself.
+pub fn http_put_header(inout x: HttpExchange, name: str, value: str) -> bool uses [Alloc] {
+    if name.len() == 0 || http_client_has_bad_ctrl(value) || http_find(name, ":", 0) >= 0 || http_client_has_ctl_or_space(name) {
+        return false
+    }
+    for own in ["Content-Length", "Transfer-Encoding", "Connection", "Content-Type"] {
+        if http_same_text(own, name) {
+            return false
+        }
+    }
+    x.extra.push(HttpHeader(name: name.to_string(), value: value.to_string()))
+    return true
+}
+
+fn http_has_no_body(x: HttpExchange, status: i64) -> bool {
+    return x.method.as_str().eq("HEAD") || status == 204 || status == 304
+}
+
+// `length` is -1 if it is not known.
+fn http_head(inout x: HttpExchange, status: i64, content_type: str, length: i64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(String.concat(["HTTP/1.1 ", status.to_string().as_str(), " ", http_status_reason(status).as_str(), "\r\n"]).as_str())
+    if content_type.len() > 0 && !http_client_has_bad_ctrl(content_type) {
+        sb.push_str(String.concat(["Content-Type: ", content_type, "\r\n"]).as_str())
+    }
+    for h in x.extra {
+        sb.push_str(String.concat([h.name.as_str(), ": ", h.value.as_str(), "\r\n"]).as_str())
+    }
+    if status != 204 && status != 304 {
+        if length >= 0 {
+            sb.push_str(String.concat(["Content-Length: ", length.to_string().as_str(), "\r\n"]).as_str())
+        } else if x.is_1_0 {
+            // Only the end of the connection can end the body.
+            x.keep = false
+        } else {
+            x.is_chunked = true
+            sb.push_str("Transfer-Encoding: chunked\r\n")
+        }
+    }
+    if !x.keep {
+        sb.push_str("Connection: close\r\n")
+    } else if x.is_1_0 {
+        sb.push_str("Connection: keep-alive\r\n")
+    }
+    sb.push_str("\r\n")
+    return sb.finish()
+}
+
+// Answers with a whole body.
+pub fn http_reply(inout x: HttpExchange, status: i64, content_type: str, body: str) -> Result<(), IoErr> uses [Alloc, Net] {
+    if x.sent != 0 || status < 200 || status > 599 {
+        return Err(IoErr.InvalidInput)
+    }
+    x.sent = 2
+    let has_body = !http_has_no_body(x, status) && body.len() > 0
+    match x.stream {
+        Some(s) => {
+            h2_send_head(s, status, content_type, i64.from_usize(body.len()), x.extra, !has_body)
+            return if has_body { h2_send_data(s, body, true) } else { Ok(()) }
+        },
+        None => {},
+    }
+    let head = http_head(inout x, status, content_type, i64.from_usize(body.len()))
+    let _ = tcp_write_all(x.body.fd, if has_body { String.concat(head.as_str(), body) } else { head }.as_str())?
+    return Ok(())
+}
+
+// Starts an answer that goes on with `http_write`. It ends when the handler returns.
+pub fn http_start(inout x: HttpExchange, status: i64, content_type: str) -> Result<(), IoErr> uses [Alloc, Net] {
+    if x.sent != 0 || status < 200 || status > 599 {
+        return Err(IoErr.InvalidInput)
+    }
+    let is_empty = http_has_no_body(x, status)
+    x.sent = if is_empty { 2 } else { 1 }
+    match x.stream {
+        Some(s) => {
+            h2_send_head(s, status, content_type, -1, x.extra, is_empty)
+            return Ok(())
+        },
+        None => {},
+    }
+    let head = http_head(inout x, status, content_type, -1)
+    let _ = tcp_write_all(x.body.fd, head.as_str())?
+    return Ok(())
+}
+
+// Sends a part of the answer now. Waits if the client does not keep up. After an error the client has
+// gone, and the handler can stop.
+pub fn http_write(inout x: HttpExchange, part: str) -> Result<(), IoErr> uses [Alloc, Net] {
+    if x.sent == 2 && http_has_no_body(x, 200) {
+        return Ok(())
+    }
+    if x.sent != 1 {
+        return Err(IoErr.InvalidInput)
+    }
+    if part.len() == 0 {
+        return Ok(())
+    }
+    match x.stream {
+        Some(s) => return h2_send_data(s, part, false),
+        None => {},
+    }
+    let _ = tcp_write_all(x.body.fd, if x.is_chunked { String.concat([http_to_hex(part.len()).as_str(), "\r\n", part, "\r\n"]) } else { part.to_string() }.as_str())?
+    return Ok(())
+}
+
+fn http_to_hex(n: usize) -> String uses [Alloc] {
+    let digits = "0123456789abcdef"
+    let mut out = "".to_string()
+    let mut rest = n
+    while rest > 0 {
+        out = String.concat(digits.slice(rest % 16, rest % 16 + 1), out.as_str())
+        rest = rest / 16
+    }
+    return out
+}
+
+// After the handler. False if the connection cannot serve another request.
+fn http_finish(inout x: HttpExchange) -> bool uses [Alloc, Net] {
+    let result = if x.sent == 0 { http_reply(inout x, 500, "text/plain", "The server gave no answer.\n") } else { Ok(()) }
+    match result {
+        Ok(_) => {},
+        Err(_) => return false,
+    }
+    if x.sent == 1 && x.is_chunked {
+        match tcp_write_all(x.body.fd, "0\r\n\r\n") {
+            Ok(_) => {},
+            Err(_) => return false,
+        }
+    }
+    // What the handler did not read is in the way of the next request. A little of it is read here.
+    let mut skipped: usize = 0
+    while x.keep && !x.body.is_done {
+        if x.is_asking || skipped > 262144 {
+            return false
+        }
+        match http_body_next(inout x.body) {
+            Ok(part) => { skipped = skipped + part.len() },
+            Err(_) => return false,
+        }
+    }
+    return true
+}

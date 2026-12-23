@@ -6,12 +6,17 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+/* For MAP_ANON. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #endif
 
 #include "faro_rt.h"
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
@@ -26,10 +31,12 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -46,10 +53,12 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2071,209 +2080,670 @@ bool faro_shared_is_unique(const void *ptr) {
     return faro_rc_is_unique(ptr);
 }
 
-/* Hosted structured concurrency: FaroReactor (kqueue/epoll), owned-buffer I/O, and FaroTaskScope */
+/* Structured concurrency */
 #if FARO_HOST_POSIX
 
-#if defined(FARO_REACTOR_KQUEUE)
-struct FaroReactor {
-    int kq;
-};
-
-FaroReactor *faro_reactor_new(void) {
-    int kq = kqueue();
-    if (kq < 0) {
-        faro_trap("io", "kqueue creation failed", __FILE__, (uint32_t)__LINE__);
-    }
-    FaroReactor *r = (FaroReactor *)faro_rt_malloc(sizeof(FaroReactor));
-    r->kq = kq;
-    return r;
-}
-
-void faro_reactor_drop(FaroReactor *r) {
-    if (r == NULL) {
-        return;
-    }
-    if (r->kq >= 0) {
-        close(r->kq);
-        r->kq = -1;
-    }
-    faro_rt_free(r);
-}
-
-int faro_reactor_wait_readable(FaroReactor *r, int fd, int timeout_ms) {
-    if (r == NULL || r->kq < 0 || fd < 0) {
-        return -1;
-    }
-    struct kevent ev;
-    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
-    struct kevent out_ev;
-    struct timespec ts;
-    struct timespec *ts_ptr = NULL;
-    if (timeout_ms >= 0) {
-        ts.tv_sec = (time_t)(timeout_ms / 1000);
-        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
-        ts_ptr = &ts;
-    }
-    int n = 0;
-    do {
-        n = kevent(r->kq, &ev, 1, &out_ev, 1, ts_ptr);
-    } while (n < 0 && errno == EINTR);
-
-    if (n <= 0) {
-        struct kevent del_ev;
-        EV_SET(&del_ev, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        (void)kevent(r->kq, &del_ev, 1, NULL, 0, NULL);
-        return (n == 0) ? 0 : -1;
-    }
-    if ((out_ev.flags & EV_ERROR) != 0u && out_ev.data != 0) {
-        return -1;
-    }
-    return 1;
-}
-#elif defined(FARO_REACTOR_EPOLL)
-struct FaroReactor {
-    int epfd;
-};
-
-FaroReactor *faro_reactor_new(void) {
-    int epfd = epoll_create1(EPOLL_CLOEXEC);
-    if (epfd < 0) {
-        faro_trap("io", "epoll_create1 failed", __FILE__, (uint32_t)__LINE__);
-    }
-    FaroReactor *r = (FaroReactor *)faro_rt_malloc(sizeof(FaroReactor));
-    r->epfd = epfd;
-    return r;
-}
-
-void faro_reactor_drop(FaroReactor *r) {
-    if (r == NULL) {
-        return;
-    }
-    if (r->epfd >= 0) {
-        close(r->epfd);
-        r->epfd = -1;
-    }
-    faro_rt_free(r);
-}
-
-int faro_reactor_wait_readable(FaroReactor *r, int fd, int timeout_ms) {
-    if (r == NULL || r->epfd < 0 || fd < 0) {
-        return -1;
-    }
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN | EPOLLONESHOT;
-    ev.data.fd = fd;
-    if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
-        if (errno != EEXIST || epoll_ctl(r->epfd, EPOLL_CTL_MOD, fd, &ev) < 0) {
-            return -1;
-        }
-    }
-    struct epoll_event out_ev;
-    int n = 0;
-    do {
-        n = epoll_wait(r->epfd, &out_ev, 1, timeout_ms);
-    } while (n < 0 && errno == EINTR);
-    (void)epoll_ctl(r->epfd, EPOLL_CTL_DEL, fd, NULL);
-    if (n < 0) {
-        return -1;
-    }
-    if (n == 0) {
-        return 0;
-    }
-    if ((out_ev.events & EPOLLERR) != 0u && (out_ev.events & (EPOLLIN | EPOLLHUP)) == 0u) {
-        return -1;
-    }
-    return 1;
-}
+/*
+ * Tasks that wait together on one thread. Each has a stack of its own. Where one has to wait for a
+ * socket, a time, a channel or a lock, the next one goes on; between such places nothing else runs on
+ * the thread. A thread has a loop from its first task to the end of the scope of its last one.
+ */
+#if defined(__aarch64__) || defined(__x86_64__)
+#define FARO_FIBERS 1
+#else
+#define FARO_FIBERS 0
 #endif
 
-size_t faro_io_read_owned(int fd, FaroVec *buf, size_t max_bytes) {
-    if (buf == NULL) {
-        faro_trap("null", "null FaroVec pointer in faro_io_read_owned", __FILE__, (uint32_t)__LINE__);
-    }
-    if (fd < 0 || max_bytes == 0u) {
-        return 0u;
-    }
-    if (buf->inner == NULL || buf->inner->ops.elem_size != sizeof(uint8_t)) {
-        faro_trap("type", "faro_io_read_owned expects Vec<u8>", __FILE__, (uint32_t)__LINE__);
-    }
-    uint8_t stack_buf[4096];
-    uint8_t *tmp = stack_buf;
-    bool heap_tmp = false;
-    if (max_bytes > sizeof(stack_buf)) {
-        tmp = (uint8_t *)faro_rt_malloc(max_bytes);
-        heap_tmp = true;
-    }
-    ssize_t n = 0;
-    do {
-        n = read(fd, tmp, max_bytes);
-    } while (n < 0 && errno == EINTR);
-    size_t read_len = 0u;
-    if (n > 0) {
-        read_len = (size_t)n;
-        for (size_t i = 0u; i < read_len; i += 1u) {
-            uint8_t b = tmp[i];
-            faro_vec_push(buf, &b);
-        }
-    }
-    if (heap_tmp) {
-        faro_rt_free(tmp);
-    }
-    return read_len;
-}
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define FARO_ASAN 1
+#endif
+#if __has_feature(thread_sanitizer)
+#define FARO_TSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define FARO_ASAN 1
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define FARO_TSAN 1
+#endif
+#if defined(FARO_ASAN)
+void __sanitizer_start_switch_fiber(void **save, const void *bottom, size_t size);
+void __sanitizer_finish_switch_fiber(void *save, const void **bottom_old, size_t *size_old);
+void __asan_unpoison_memory_region(const volatile void *addr, size_t size);
+#endif
+#if defined(FARO_TSAN)
+void *__tsan_get_current_fiber(void);
+void *__tsan_create_fiber(unsigned flags);
+void __tsan_destroy_fiber(void *fiber);
+void __tsan_switch_to_fiber(void *fiber, unsigned flags);
+#endif
 
-size_t faro_io_write_owned(int fd, FaroVec buf) {
-    if (buf.inner == NULL) {
-        return 0u;
-    }
-    if (buf.inner->ops.elem_size != sizeof(uint8_t)) {
-        faro_vec_drop(buf);
-        faro_trap("type", "faro_io_write_owned expects Vec<u8>", __FILE__, (uint32_t)__LINE__);
-    }
-    FaroSlice slice = faro_vec_as_slice(buf);
-    size_t written = 0u;
-    if (fd >= 0 && slice.ptr != NULL) {
-        while (written < slice.len) {
-            ssize_t n = write(fd, (const char *)slice.ptr + written, slice.len - written);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                break;
-            }
-            if (n == 0) {
-                break;
-            }
-            written += (size_t)n;
-        }
-    }
-    faro_vec_drop(buf);
-    return written;
-}
+/* Only the pages that a task touches use memory. */
+#define FARO_FIBER_STACK ((size_t)1024u * 1024u)
+#define FARO_FIBER_SPARE 64u
+#define FARO_NO_TIMER SIZE_MAX
 
-typedef struct FaroCoopTask {
+typedef enum FaroWake { FARO_WAKE_READY, FARO_WAKE_LATE, FARO_WAKE_CLOSED } FaroWake;
+
+typedef struct FaroFiber {
+    void *sp;
+    /* The mapping with the guard page at its start; NULL for the stack of the thread. */
+    char *map;
+    struct FaroFiber *next;
+    FaroTaskScope *scope;
     FaroTaskFn fn;
     void *env;
-} FaroCoopTask;
+    FaroProfFrame *prof;
+    int fd;
+    bool is_write;
+    FaroWake wake;
+    unsigned yields;
+    int64_t until;
+    size_t timer;
+#if defined(FARO_ASAN)
+    void *fake;
+    const void *bottom;
+    size_t size;
+#endif
+#if defined(FARO_TSAN)
+    void *tsan;
+#endif
+} FaroFiber;
 
-typedef struct FaroParallelArg {
-    FaroTaskFn fn;
-    void *env;
-} FaroParallelArg;
+typedef struct FaroLoop {
+    FaroFiber main;
+    FaroFiber *cur;
+    FaroFiber *ready;
+    FaroFiber *ready_last;
+    FaroFiber *dead;
+    FaroFiber *spare;
+    size_t spare_len;
+    size_t live;
+    /* A heap with the earliest first. */
+    FaroFiber **timers;
+    size_t timer_len;
+    size_t timer_cap;
+    /* For each descriptor, the tasks that wait for it. */
+    FaroFiber **waits;
+    size_t waits_len;
+    int poller;
+    unsigned turns;
+    /* Tasks that other threads made ready, and a pipe that ends the waiting then. */
+    pthread_mutex_t mu;
+    FaroFiber *inbox;
+    int wake_in;
+    int wake_out;
+} FaroLoop;
+
+/* A task in the queue of a channel. It is on the stack of the task. */
+typedef struct FaroWaiter {
+    FaroLoop *loop;
+    FaroFiber *fiber;
+    struct FaroWaiter *next;
+} FaroWaiter;
+
+static _Thread_local FaroLoop *faro_loop = NULL;
+
+/*
+ * Saves what a called function has to keep, and the stack, in *from; goes on with `to`.
+ * A new task starts with a stack that "returns" into faro_fiber_main.
+ */
+#if FARO_FIBERS
+void faro_ctx_swap(void **from, void *to);
+#if defined(__APPLE__)
+#define FARO_ASM_NAME "_faro_ctx_swap"
+#define FARO_ASM_END ""
+#else
+#define FARO_ASM_NAME "faro_ctx_swap"
+#define FARO_ASM_END ".type faro_ctx_swap, %function\n.size faro_ctx_swap, .-faro_ctx_swap\n"
+#endif
+#if defined(__aarch64__)
+#define FARO_CTX_WORDS 20u
+#define FARO_CTX_ENTRY 11u
+__asm__(
+    ".text\n.globl " FARO_ASM_NAME "\n.p2align 2\n" FARO_ASM_NAME ":\n"
+    "    sub sp, sp, #160\n"
+    "    stp x19, x20, [sp]\n    stp x21, x22, [sp, #16]\n    stp x23, x24, [sp, #32]\n"
+    "    stp x25, x26, [sp, #48]\n    stp x27, x28, [sp, #64]\n    stp x29, x30, [sp, #80]\n"
+    "    stp d8, d9, [sp, #96]\n    stp d10, d11, [sp, #112]\n    stp d12, d13, [sp, #128]\n"
+    "    stp d14, d15, [sp, #144]\n"
+    "    mov x9, sp\n    str x9, [x0]\n    mov sp, x1\n"
+    "    ldp x19, x20, [sp]\n    ldp x21, x22, [sp, #16]\n    ldp x23, x24, [sp, #32]\n"
+    "    ldp x25, x26, [sp, #48]\n    ldp x27, x28, [sp, #64]\n    ldp x29, x30, [sp, #80]\n"
+    "    ldp d8, d9, [sp, #96]\n    ldp d10, d11, [sp, #112]\n    ldp d12, d13, [sp, #128]\n"
+    "    ldp d14, d15, [sp, #144]\n"
+    "    add sp, sp, #160\n    ret\n" FARO_ASM_END);
+#else
+/* Six registers, the address to return to, and a word so that the stack is aligned as after a call. */
+#define FARO_CTX_WORDS 8u
+#define FARO_CTX_ENTRY 6u
+__asm__(
+    ".text\n.globl " FARO_ASM_NAME "\n.p2align 4\n" FARO_ASM_NAME ":\n"
+    "    pushq %rbp\n    pushq %rbx\n    pushq %r12\n    pushq %r13\n    pushq %r14\n    pushq %r15\n"
+    "    movq %rsp, (%rdi)\n    movq %rsi, %rsp\n"
+    "    popq %r15\n    popq %r14\n    popq %r13\n    popq %r12\n    popq %rbx\n    popq %rbp\n"
+    "    ret\n" FARO_ASM_END);
+#endif
+#endif
+
+static int64_t faro_now_ns(void) {
+    struct timespec ts;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static void faro_loop_ready(FaroLoop *l, FaroFiber *f) {
+    f->next = NULL;
+    if (l->ready == NULL) {
+        l->ready = f;
+    } else {
+        l->ready_last->next = f;
+    }
+    l->ready_last = f;
+}
+
+static void faro_timer_put(FaroLoop *l, size_t at, FaroFiber *f) {
+    l->timers[at] = f;
+    f->timer = at;
+}
+
+/* Moves `f` from the free place `at` to where it belongs. */
+static void faro_timer_fix(FaroLoop *l, size_t at, FaroFiber *f) {
+    while (at > 0u && l->timers[(at - 1u) / 2u]->until > f->until) {
+        faro_timer_put(l, at, l->timers[(at - 1u) / 2u]);
+        at = (at - 1u) / 2u;
+    }
+    for (;;) {
+        size_t kid = at * 2u + 1u;
+        if (kid + 1u < l->timer_len && l->timers[kid + 1u]->until < l->timers[kid]->until) {
+            kid += 1u;
+        }
+        if (kid >= l->timer_len || l->timers[kid]->until >= f->until) {
+            break;
+        }
+        faro_timer_put(l, at, l->timers[kid]);
+        at = kid;
+    }
+    faro_timer_put(l, at, f);
+}
+
+static void faro_timer_add(FaroLoop *l, FaroFiber *f, int64_t ns) {
+    if (l->timer_len == l->timer_cap) {
+        l->timer_cap = l->timer_cap == 0u ? 16u : l->timer_cap * 2u;
+        l->timers = (FaroFiber **)faro_rt_realloc(l->timers, faro_rt_mul_size(l->timer_cap, sizeof(FaroFiber *)));
+    }
+    int64_t now = faro_now_ns();
+    f->until = ns > INT64_MAX - now ? INT64_MAX : now + ns;
+    l->timer_len += 1u;
+    /* The free place must not be read before `f` is there. */
+    l->timers[l->timer_len - 1u] = f;
+    faro_timer_fix(l, l->timer_len - 1u, f);
+}
+
+static void faro_timer_drop(FaroLoop *l, FaroFiber *f) {
+    if (f->timer == FARO_NO_TIMER) {
+        return;
+    }
+    size_t at = f->timer;
+    f->timer = FARO_NO_TIMER;
+    l->timer_len -= 1u;
+    FaroFiber *last = l->timers[l->timer_len];
+    if (last != f) {
+        faro_timer_fix(l, at, last);
+    }
+}
+
+static void faro_loop_open_poller(FaroLoop *l) {
+    if (l->poller >= 0) {
+        return;
+    }
+#if defined(FARO_REACTOR_KQUEUE)
+    l->poller = kqueue();
+#else
+    l->poller = epoll_create1(EPOLL_CLOEXEC);
+#endif
+    if (l->poller < 0) {
+        faro_trap("io", "cannot wait for events", __FILE__, (uint32_t)__LINE__);
+    }
+#if defined(FARO_REACTOR_KQUEUE)
+    (void)fcntl(l->poller, F_SETFD, FD_CLOEXEC);
+#endif
+}
+
+/* From here on other threads can end the waiting of this one. */
+static void faro_loop_open_pipe(FaroLoop *l) {
+    if (l->wake_in >= 0) {
+        return;
+    }
+    faro_loop_open_poller(l);
+    int fds[2] = { -1, -1 };
+    bool is_ok = pipe(fds) == 0;
+    for (int i = 0; is_ok && i < 2; i += 1) {
+        is_ok = fcntl(fds[i], F_SETFD, FD_CLOEXEC) == 0 && fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0;
+    }
+#if defined(FARO_REACTOR_KQUEUE)
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fds[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+    is_ok = is_ok && kevent(l->poller, &ev, 1, NULL, 0, NULL) == 0;
+#else
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = fds[0];
+    is_ok = is_ok && epoll_ctl(l->poller, EPOLL_CTL_ADD, fds[0], &ev) == 0;
+#endif
+    if (!is_ok) {
+        faro_trap("io", "cannot wait for other threads", __FILE__, (uint32_t)__LINE__);
+    }
+    l->wake_in = fds[0];
+    l->wake_out = fds[1];
+}
+
+static void faro_loop_take_inbox(FaroLoop *l) {
+    if (l->wake_in < 0) {
+        return;
+    }
+    pthread_mutex_lock(&l->mu);
+    FaroFiber *f = l->inbox;
+    l->inbox = NULL;
+    pthread_mutex_unlock(&l->mu);
+    FaroFiber *in_order = NULL;
+    while (f != NULL) {
+        FaroFiber *next = f->next;
+        f->next = in_order;
+        in_order = f;
+        f = next;
+    }
+    while (in_order != NULL) {
+        f = in_order;
+        in_order = f->next;
+        faro_loop_ready(l, f);
+    }
+}
+
+static void faro_loop_empty_pipe(FaroLoop *l) {
+    char buf[64];
+    while (read(l->wake_in, buf, sizeof(buf)) > 0) {
+    }
+}
+
+/* Lets the kernel tell once when a task can go on. False if it cannot watch this descriptor. */
+static bool faro_loop_arm(FaroLoop *l, int fd) {
+    faro_loop_open_poller(l);
+    bool is_read = false;
+    bool is_write = false;
+    for (const FaroFiber *f = l->waits[fd]; f != NULL; f = f->next) {
+        is_read = is_read || !f->is_write;
+        is_write = is_write || f->is_write;
+    }
+#if defined(FARO_REACTOR_KQUEUE)
+    struct kevent evs[2];
+    int n = 0;
+    if (is_read) {
+        EV_SET(&evs[n], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+        n += 1;
+    }
+    if (is_write) {
+        EV_SET(&evs[n], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+        n += 1;
+    }
+    return kevent(l->poller, evs, n, NULL, 0, NULL) == 0;
+#else
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLONESHOT | (is_read ? (uint32_t)EPOLLIN : 0u) | (is_write ? (uint32_t)EPOLLOUT : 0u);
+    ev.data.fd = fd;
+    return epoll_ctl(l->poller, EPOLL_CTL_MOD, fd, &ev) == 0 ||
+        (errno == ENOENT && epoll_ctl(l->poller, EPOLL_CTL_ADD, fd, &ev) == 0);
+#endif
+}
+
+/* Takes the tasks that wait for `fd` to read, to write or both, and makes them ready. */
+static void faro_loop_wake(FaroLoop *l, int fd, bool is_read, bool is_write, FaroWake why) {
+    if (fd < 0 || (size_t)fd >= l->waits_len) {
+        return;
+    }
+    FaroFiber **at = &l->waits[fd];
+    while (*at != NULL) {
+        FaroFiber *f = *at;
+        if (f->is_write ? is_write : is_read) {
+            *at = f->next;
+            f->wake = why;
+            faro_timer_drop(l, f);
+            faro_loop_ready(l, f);
+        } else {
+            at = &f->next;
+        }
+    }
+}
+
+static void faro_loop_poll(FaroLoop *l) {
+    int64_t wait = -1;
+    faro_loop_take_inbox(l);
+    if (l->ready != NULL) {
+        wait = 0;
+    } else if (l->timer_len > 0u) {
+        wait = l->timers[0]->until - faro_now_ns();
+        wait = wait < 0 ? 0 : wait;
+    }
+#if defined(FARO_REACTOR_KQUEUE)
+    struct kevent evs[64];
+    struct timespec ts;
+    ts.tv_sec = (time_t)(wait / 1000000000LL);
+    ts.tv_nsec = (long)(wait % 1000000000LL);
+    if (l->poller < 0) {
+        if (wait > 0) {
+            (void)nanosleep(&ts, NULL);
+        }
+    } else {
+        int n = kevent(l->poller, NULL, 0, evs, 64, wait < 0 ? NULL : &ts);
+        for (int i = 0; i < n; i += 1) {
+            if ((int)evs[i].ident == l->wake_in) {
+                faro_loop_empty_pipe(l);
+                continue;
+            }
+            faro_loop_wake(l, (int)evs[i].ident, evs[i].filter == EVFILT_READ, evs[i].filter == EVFILT_WRITE, FARO_WAKE_READY);
+        }
+    }
+#else
+    if (l->poller < 0) {
+        if (wait > 0) {
+            struct timespec ts;
+            ts.tv_sec = (time_t)(wait / 1000000000LL);
+            ts.tv_nsec = (long)(wait % 1000000000LL);
+            (void)nanosleep(&ts, NULL);
+        }
+    } else {
+        struct epoll_event evs[64];
+        int64_t ms = wait <= 0 ? wait : (wait + 999999) / 1000000;
+        int n = epoll_wait(l->poller, evs, 64, ms > INT_MAX ? INT_MAX : (int)ms);
+        for (int i = 0; i < n; i += 1) {
+            int fd = evs[i].data.fd;
+            if (fd == l->wake_in) {
+                faro_loop_empty_pipe(l);
+                continue;
+            }
+            bool is_bad = (evs[i].events & (uint32_t)(EPOLLERR | EPOLLHUP)) != 0u;
+            faro_loop_wake(l, fd, is_bad || (evs[i].events & (uint32_t)EPOLLIN) != 0u, is_bad || (evs[i].events & (uint32_t)EPOLLOUT) != 0u, FARO_WAKE_READY);
+            /* One registration serves readers and writers, and it is used up now. */
+            if (l->waits[fd] != NULL && !faro_loop_arm(l, fd)) {
+                faro_loop_wake(l, fd, true, true, FARO_WAKE_READY);
+            }
+        }
+    }
+#endif
+    faro_loop_take_inbox(l);
+    while (l->timer_len > 0u && l->timers[0]->until <= faro_now_ns()) {
+        FaroFiber *f = l->timers[0];
+        faro_timer_drop(l, f);
+        if (f->fd >= 0) {
+            FaroFiber **at = &l->waits[f->fd];
+            while (*at != f) {
+                at = &(*at)->next;
+            }
+            *at = f->next;
+        }
+        f->wake = FARO_WAKE_LATE;
+        faro_loop_ready(l, f);
+    }
+}
+
+/* Runs on the stack that goes on after a switch. */
+static void faro_loop_arrive(FaroLoop *l, FaroFiber *self) {
+#if defined(FARO_ASAN)
+    __sanitizer_finish_switch_fiber(self->fake, NULL, NULL);
+#endif
+    faro_prof_top = self->prof;
+    FaroFiber *f = l->dead;
+    if (f == NULL) {
+        return;
+    }
+    l->dead = NULL;
+#if defined(FARO_TSAN)
+    __tsan_destroy_fiber(f->tsan);
+#endif
+    if (l->spare_len < FARO_FIBER_SPARE) {
+        f->next = l->spare;
+        l->spare = f;
+        l->spare_len += 1u;
+    } else {
+        (void)munmap(f->map, FARO_FIBER_STACK);
+        faro_rt_free(f);
+    }
+}
+
+static void faro_loop_go(FaroLoop *l, FaroFiber *to) {
+    FaroFiber *from = l->cur;
+    if (to == from) {
+        return;
+    }
+    from->prof = faro_prof_top;
+    l->cur = to;
+#if FARO_FIBERS
+#if defined(FARO_ASAN)
+    __sanitizer_start_switch_fiber(l->dead == from ? NULL : &from->fake, to->bottom, to->size);
+#endif
+#if defined(FARO_TSAN)
+    __tsan_switch_to_fiber(to->tsan, 0u);
+#endif
+    faro_ctx_swap(&from->sp, to->sp);
+#endif
+    faro_loop_arrive(l, from);
+}
+
+/* Something else runs until somebody makes this task ready. */
+static void faro_loop_park(FaroLoop *l) {
+    for (;;) {
+        l->turns += 1u;
+        /* Tasks that are always ready must not keep the others from their events. */
+        if (l->ready == NULL || l->turns % 64u == 0u) {
+            faro_loop_poll(l);
+        }
+        if (l->ready != NULL) {
+            FaroFiber *to = l->ready;
+            l->ready = to->next;
+            faro_loop_go(l, to);
+            return;
+        }
+    }
+}
+
+/* Waits until `fd` can be used, at most `ms` milliseconds if that is not negative. */
+static FaroWake faro_loop_wait(FaroLoop *l, int fd, bool is_write, int64_t ms) {
+    FaroFiber *f = l->cur;
+    if ((size_t)fd >= l->waits_len) {
+        size_t len = l->waits_len == 0u ? 64u : l->waits_len;
+        while (len <= (size_t)fd) {
+            len *= 2u;
+        }
+        l->waits = (FaroFiber **)faro_rt_realloc(l->waits, faro_rt_mul_size(len, sizeof(FaroFiber *)));
+        memset(l->waits + l->waits_len, 0, (len - l->waits_len) * sizeof(FaroFiber *));
+        l->waits_len = len;
+    }
+    f->fd = fd;
+    f->is_write = is_write;
+    f->wake = FARO_WAKE_READY;
+    f->next = l->waits[fd];
+    l->waits[fd] = f;
+    if (!faro_loop_arm(l, fd)) {
+        l->waits[fd] = f->next;
+        return FARO_WAKE_READY;
+    }
+    if (ms >= 0) {
+        faro_timer_add(l, f, ms > INT64_MAX / 1000000 ? INT64_MAX : ms * 1000000);
+    }
+    faro_loop_park(l);
+    return f->wake;
+}
+
+static void faro_loop_sleep(FaroLoop *l, int64_t ns) {
+    l->cur->fd = -1;
+    faro_timer_add(l, l->cur, ns);
+    faro_loop_park(l);
+}
+
+/* For waiting on what another thread or task does, such as leaving a lock. */
+void faro_rt_yield(void) {
+    FaroLoop *l = faro_loop;
+    if (l == NULL) {
+        (void)sched_yield();
+        return;
+    }
+    l->cur->yields += 1u;
+    /* shortcut: looks again every millisecond; a wake-up from the other side when that is too slow. */
+    if (l->cur->yields % 8u == 0u) {
+        faro_loop_sleep(l, 1000000);
+    } else if (l->ready != NULL) {
+        faro_loop_ready(l, l->cur);
+        faro_loop_park(l);
+    } else {
+        (void)sched_yield();
+    }
+}
 
 struct FaroTaskScope {
     pthread_mutex_t mu;
-    FaroCoopTask *coop_tasks;
-    size_t coop_head;
-    size_t coop_len;
-    size_t coop_cap;
-    pthread_t *threads;
+    pthread_t owner;
+    /* Tasks on the thread that made the scope, and who waits for them. */
+    size_t live;
+    FaroFiber *waiter;
+    struct FaroParallelArg **threads;
     size_t thread_head;
     size_t thread_len;
     size_t thread_cap;
     _Atomic bool cancelled;
 };
+
+#if FARO_FIBERS
+static void faro_fiber_main(void) {
+    FaroLoop *l = faro_loop;
+    FaroFiber *f = l->cur;
+#if defined(FARO_ASAN)
+    {
+        const void *bottom = NULL;
+        size_t size = 0u;
+        __sanitizer_finish_switch_fiber(NULL, &bottom, &size);
+        if (l->main.bottom == NULL) {
+            l->main.bottom = bottom;
+            l->main.size = size;
+        }
+    }
+#endif
+    faro_prof_top = NULL;
+    f->fn(f->env);
+    if (f->env != NULL) {
+        faro_rc_dec(f->env);
+    }
+    l->live -= 1u;
+    if (f->scope != NULL) {
+        f->scope->live -= 1u;
+        if (f->scope->live == 0u && f->scope->waiter != NULL) {
+            faro_loop_ready(l, f->scope->waiter);
+            f->scope->waiter = NULL;
+        }
+    }
+    l->dead = f;
+    faro_loop_park(l);
+    abort();
+}
+
+static FaroFiber *faro_fiber_new(FaroLoop *l) {
+    FaroFiber *f = l->spare;
+    char *map = NULL;
+    if (f != NULL) {
+        l->spare = f->next;
+        l->spare_len -= 1u;
+        map = f->map;
+    } else {
+        f = (FaroFiber *)faro_rt_malloc(sizeof(FaroFiber));
+        void *got = mmap(NULL, FARO_FIBER_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (got == MAP_FAILED || mprotect(got, (size_t)sysconf(_SC_PAGESIZE), PROT_NONE) != 0) {
+            faro_trap("oom", "no memory for the stack of a task", __FILE__, (uint32_t)__LINE__);
+        }
+        map = (char *)got;
+    }
+    memset(f, 0, sizeof(*f));
+    f->map = map;
+    f->timer = FARO_NO_TIMER;
+    f->fd = -1;
+#if defined(FARO_ASAN)
+    /* The last task on this stack never returned from its first function. */
+    __asan_unpoison_memory_region(map, FARO_FIBER_STACK);
+#endif
+    void **sp = (void **)(void *)(map + FARO_FIBER_STACK) - FARO_CTX_WORDS;
+    memset(sp, 0, FARO_CTX_WORDS * sizeof(void *));
+    void (*entry)(void) = faro_fiber_main;
+    memcpy(&sp[FARO_CTX_ENTRY], &entry, sizeof(entry));
+    f->sp = sp;
+#if defined(FARO_ASAN)
+    f->bottom = map;
+    f->size = FARO_FIBER_STACK;
+#endif
+#if defined(FARO_TSAN)
+    f->tsan = __tsan_create_fiber(0u);
+#endif
+    return f;
+}
+
+static FaroLoop *faro_loop_open(void) {
+    if (faro_loop == NULL) {
+        FaroLoop *l = (FaroLoop *)faro_rt_malloc(sizeof(FaroLoop));
+        memset(l, 0, sizeof(*l));
+        l->main.timer = FARO_NO_TIMER;
+        l->main.fd = -1;
+#if defined(FARO_TSAN)
+        l->main.tsan = __tsan_get_current_fiber();
+#endif
+        l->cur = &l->main;
+        l->poller = -1;
+        l->wake_in = -1;
+        l->wake_out = -1;
+        if (pthread_mutex_init(&l->mu, NULL) != 0) {
+            faro_trap("thread", "pthread_mutex_init failed", __FILE__, (uint32_t)__LINE__);
+        }
+        faro_loop = l;
+    }
+    return faro_loop;
+}
+#endif
+
+/* At the end of a scope or a thread: without tasks the thread needs no loop. */
+static void faro_loop_close(void) {
+    FaroLoop *l = faro_loop;
+    if (l == NULL || l->live > 0u || l->cur != &l->main) {
+        return;
+    }
+    faro_loop = NULL;
+    while (l->spare != NULL) {
+        FaroFiber *f = l->spare;
+        l->spare = f->next;
+        (void)munmap(f->map, FARO_FIBER_STACK);
+        faro_rt_free(f);
+    }
+    if (l->poller >= 0) {
+        (void)close(l->poller);
+    }
+    /* Whoever put the last task into the inbox has left the pipe when the lock is free. */
+    pthread_mutex_lock(&l->mu);
+    pthread_mutex_unlock(&l->mu);
+    pthread_mutex_destroy(&l->mu);
+    if (l->wake_in >= 0) {
+        (void)close(l->wake_in);
+        (void)close(l->wake_out);
+    }
+    faro_rt_free(l->timers);
+    faro_rt_free(l->waits);
+    faro_rt_free(l);
+}
+
+typedef struct FaroParallelArg {
+    pthread_t tid;
+    FaroTaskFn fn;
+    void *env;
+    _Atomic bool is_done;
+} FaroParallelArg;
 
 /* New threads take the signal mask of the thread that makes them. */
 static void faro_prof_allow(bool is_on) {
@@ -2284,15 +2754,20 @@ static void faro_prof_allow(bool is_on) {
 }
 
 static void *faro_parallel_worker(void *raw) {
-    FaroParallelArg arg = *(FaroParallelArg *)raw;
-    faro_rt_free(raw);
+    FaroParallelArg *arg = (FaroParallelArg *)raw;
     /* The first use of thread-local memory may allocate, and the profile timer must not do that. */
     faro_prof_top = NULL;
     faro_prof_allow(true);
-    arg.fn(arg.env);
-    if (arg.env != NULL) {
-        faro_rc_dec(arg.env);
+    arg->fn(arg->env);
+    if (arg->env != NULL) {
+        faro_rc_dec(arg->env);
     }
+    /* Tasks that it started in the scope of another thread. */
+    while (faro_loop != NULL && faro_loop->live > 0u) {
+        faro_rt_yield();
+    }
+    faro_loop_close();
+    atomic_store_explicit(&arg->is_done, true, memory_order_release);
     return NULL;
 }
 
@@ -2302,10 +2777,9 @@ FaroTaskScope *faro_task_scope_begin(void) {
         faro_rt_free(scope);
         faro_trap("thread", "pthread_mutex_init failed", __FILE__, (uint32_t)__LINE__);
     }
-    scope->coop_tasks = NULL;
-    scope->coop_head = 0u;
-    scope->coop_len = 0u;
-    scope->coop_cap = 0u;
+    scope->owner = pthread_self();
+    scope->live = 0u;
+    scope->waiter = NULL;
     scope->threads = NULL;
     scope->thread_head = 0u;
     scope->thread_len = 0u;
@@ -2321,32 +2795,36 @@ void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
         }
         faro_trap("null", "null scope or task fn in faro_task_scope_spawn", __FILE__, (uint32_t)__LINE__);
     }
-    pthread_mutex_lock(&scope->mu);
-    if (scope->coop_len == scope->coop_cap) {
-        size_t new_cap = 0u;
-        if (scope->coop_cap == 0u) {
-            new_cap = 8u;
-        } else if (scope->coop_cap > SIZE_MAX / 2u) {
-            pthread_mutex_unlock(&scope->mu);
-            if (env != NULL) {
-                faro_rc_dec(env);
-            }
-            faro_trap("overflow", "cooperative task queue capacity overflow", __FILE__, (uint32_t)__LINE__);
-        } else {
-            new_cap = scope->coop_cap * 2u;
+    if (faro_task_scope_is_cancelled(scope)) {
+        if (env != NULL) {
+            faro_rc_dec(env);
         }
-        scope->coop_tasks = (FaroCoopTask *)faro_rt_realloc(
-            scope->coop_tasks, faro_rt_mul_size(new_cap, sizeof(FaroCoopTask)));
-        scope->coop_cap = new_cap;
+        return;
     }
-    scope->coop_tasks[scope->coop_len].fn = fn;
-    scope->coop_tasks[scope->coop_len].env = env;
-    scope->coop_len += 1u;
-    pthread_mutex_unlock(&scope->mu);
-}
-
-void faro_rt_yield(void) {
-    (void)sched_yield();
+#if FARO_FIBERS
+    FaroLoop *l = faro_loop_open();
+    FaroFiber *f = faro_fiber_new(l);
+    f->fn = fn;
+    f->env = env;
+    if (pthread_equal(scope->owner, pthread_self())) {
+        f->scope = scope;
+        scope->live += 1u;
+    }
+    l->live += 1u;
+    /* The task runs until it waits, and then this one goes on. */
+    l->cur->next = l->ready;
+    if (l->ready == NULL) {
+        l->ready_last = l->cur;
+    }
+    l->ready = l->cur;
+    faro_loop_go(l, f);
+#else
+    /* shortcut: on other processors a task runs to its end at once; faro_ctx_swap for them lifts that. */
+    fn(env);
+    if (env != NULL) {
+        faro_rc_dec(env);
+    }
+#endif
 }
 
 void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
@@ -2361,10 +2839,10 @@ void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *e
     FaroParallelArg *arg = (FaroParallelArg *)faro_rt_malloc(sizeof(FaroParallelArg));
     arg->fn = fn;
     arg->env = env;
+    atomic_init(&arg->is_done, false);
 
-    pthread_t tid;
     faro_prof_allow(false);
-    int made = pthread_create(&tid, NULL, faro_parallel_worker, arg);
+    int made = pthread_create(&arg->tid, NULL, faro_parallel_worker, arg);
     faro_prof_allow(true);
     if (made != 0) {
         faro_rt_free(arg);
@@ -2376,21 +2854,11 @@ void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *e
 
     pthread_mutex_lock(&scope->mu);
     if (scope->thread_len == scope->thread_cap) {
-        size_t new_cap = 0u;
-        if (scope->thread_cap == 0u) {
-            new_cap = 8u;
-        } else if (scope->thread_cap > SIZE_MAX / 2u) {
-            pthread_mutex_unlock(&scope->mu);
-            (void)pthread_join(tid, NULL);
-            faro_trap("overflow", "thread array capacity overflow", __FILE__, (uint32_t)__LINE__);
-        } else {
-            new_cap = scope->thread_cap * 2u;
-        }
-        scope->threads = (pthread_t *)faro_rt_realloc(
-            scope->threads, faro_rt_mul_size(new_cap, sizeof(pthread_t)));
-        scope->thread_cap = new_cap;
+        scope->thread_cap = scope->thread_cap == 0u ? 8u : faro_rt_mul_size(scope->thread_cap, 2u);
+        scope->threads = (FaroParallelArg **)faro_rt_realloc(
+            scope->threads, faro_rt_mul_size(scope->thread_cap, sizeof(FaroParallelArg *)));
     }
-    scope->threads[scope->thread_len] = tid;
+    scope->threads[scope->thread_len] = arg;
     scope->thread_len += 1u;
     pthread_mutex_unlock(&scope->mu);
 }
@@ -2414,72 +2882,35 @@ void faro_task_scope_end(FaroTaskScope *scope) {
     if (scope == NULL) {
         return;
     }
+    if (scope->live > 0u) {
+        scope->waiter = faro_loop->cur;
+        faro_loop_park(faro_loop);
+    }
     for (;;) {
-        for (;;) {
-            if (faro_task_scope_is_cancelled(scope)) {
-                break;
-            }
-            FaroCoopTask task = { NULL, NULL };
-            bool has_task = false;
-            pthread_mutex_lock(&scope->mu);
-            if (scope->coop_head < scope->coop_len) {
-                task = scope->coop_tasks[scope->coop_head];
-                scope->coop_head += 1u;
-                has_task = true;
-            }
-            pthread_mutex_unlock(&scope->mu);
-            if (!has_task) {
-                break;
-            }
-            task.fn(task.env);
-            if (task.env != NULL) {
-                faro_rc_dec(task.env);
-            }
-        }
-
-        pthread_t tid;
-        bool has_thread = false;
+        FaroParallelArg *arg = NULL;
         pthread_mutex_lock(&scope->mu);
         if (scope->thread_head < scope->thread_len) {
-            tid = scope->threads[scope->thread_head];
+            arg = scope->threads[scope->thread_head];
             scope->thread_head += 1u;
-            has_thread = true;
         }
         pthread_mutex_unlock(&scope->mu);
-        if (has_thread) {
-            (void)pthread_join(tid, NULL);
-            continue;
-        }
-
-        bool more_work = false;
-        if (!faro_task_scope_is_cancelled(scope)) {
-            pthread_mutex_lock(&scope->mu);
-            more_work = (scope->coop_head < scope->coop_len);
-            pthread_mutex_unlock(&scope->mu);
-        }
-        if (!more_work) {
+        if (arg == NULL) {
             break;
         }
-    }
-
-    for (size_t i = scope->coop_head; i < scope->coop_len; i += 1u) {
-        if (scope->coop_tasks[i].env != NULL) {
-            faro_rc_dec(scope->coop_tasks[i].env);
-            scope->coop_tasks[i].env = NULL;
+        /* Other tasks of this thread go on meanwhile. */
+        while (faro_loop != NULL && !atomic_load_explicit(&arg->is_done, memory_order_acquire)) {
+            faro_rt_yield();
         }
+        (void)pthread_join(arg->tid, NULL);
+        faro_rt_free(arg);
     }
-
     pthread_mutex_destroy(&scope->mu);
-    faro_rt_free(scope->coop_tasks);
     faro_rt_free(scope->threads);
     faro_rt_free(scope);
+    faro_loop_close();
 }
 
 #else /* !FARO_HOST_POSIX (e.g. wasm32 -nostdlib) */
-
-struct FaroReactor {
-    uint8_t _unused;
-};
 
 struct FaroTaskScope {
     _Atomic bool cancelled;
@@ -2493,34 +2924,6 @@ typedef struct FaroCoopTaskStub {
     FaroTaskFn fn;
     void *env;
 } FaroCoopTaskStub;
-
-FaroReactor *faro_reactor_new(void) {
-    faro_trap("unsupported", "FaroReactor requires a POSIX host", __FILE__, (uint32_t)__LINE__);
-}
-
-void faro_reactor_drop(FaroReactor *r) {
-    (void)r;
-}
-
-int faro_reactor_wait_readable(FaroReactor *r, int fd, int timeout_ms) {
-    (void)r;
-    (void)fd;
-    (void)timeout_ms;
-    return -1;
-}
-
-size_t faro_io_read_owned(int fd, FaroVec *buf, size_t max_bytes) {
-    (void)fd;
-    (void)buf;
-    (void)max_bytes;
-    return 0u;
-}
-
-size_t faro_io_write_owned(int fd, FaroVec buf) {
-    (void)fd;
-    faro_vec_drop(buf);
-    return 0u;
-}
 
 FaroTaskScope *faro_task_scope_begin(void) {
     FaroTaskScope *scope = (FaroTaskScope *)faro_rt_malloc(sizeof(FaroTaskScope));
@@ -2726,9 +3129,54 @@ int64_t faro_mutex_i64_add(FaroMutexI64 m, int64_t delta) {
     return next;
 }
 
+/* Waits for a message; other tasks of the thread go on meanwhile. The caller holds `mu`. */
+static void faro_chan_wait(pthread_cond_t *cond, pthread_mutex_t *mu, FaroWaiter **queue) {
+    FaroLoop *l = faro_loop;
+    if (l == NULL) {
+        pthread_cond_wait(cond, mu);
+        return;
+    }
+    faro_loop_open_pipe(l);
+    FaroWaiter self = { l, l->cur, NULL };
+    while (*queue != NULL) {
+        queue = &(*queue)->next;
+    }
+    *queue = &self;
+    l->cur->fd = -1;
+    pthread_mutex_unlock(mu);
+    faro_loop_park(l);
+    pthread_mutex_lock(mu);
+}
+
+/* Wakes the first waiting task, or all. The caller holds the lock of the channel. */
+static void faro_chan_wake(FaroWaiter **queue, bool is_all) {
+    while (*queue != NULL) {
+        FaroLoop *l = (*queue)->loop;
+        FaroFiber *f = (*queue)->fiber;
+        *queue = (*queue)->next;
+        if (l == faro_loop) {
+            faro_loop_ready(l, f);
+        } else {
+            pthread_mutex_lock(&l->mu);
+            bool is_first = l->inbox == NULL;
+            f->next = l->inbox;
+            l->inbox = f;
+            /* A full pipe wakes too. */
+            if (is_first && write(l->wake_out, "", 1u) < 0 && errno != EAGAIN) {
+                faro_trap("io", "cannot wake another thread", __FILE__, (uint32_t)__LINE__);
+            }
+            pthread_mutex_unlock(&l->mu);
+        }
+        if (!is_all) {
+            return;
+        }
+    }
+}
+
 struct FaroChanI64Inner {
     pthread_mutex_t mu;
     pthread_cond_t not_empty;
+    FaroWaiter *waiting;
     int64_t *buf;
     size_t head;
     size_t tail;
@@ -2768,6 +3216,7 @@ FaroChanI64 faro_chan_i64_new(void) {
     inner->tail = 0u;
     inner->len = 0u;
     inner->cap = 0u;
+    inner->waiting = NULL;
     inner->closed = false;
     faro_rc_mark_mt((void *)inner);
     FaroChanI64 c;
@@ -2818,6 +3267,7 @@ bool faro_chan_i64_send(FaroChanI64 c, int64_t val) {
     c.inner->tail = (c.inner->tail + 1u) % c.inner->cap;
     c.inner->len += 1u;
     pthread_cond_signal(&c.inner->not_empty);
+    faro_chan_wake(&c.inner->waiting, false);
     pthread_mutex_unlock(&c.inner->mu);
     return true;
 }
@@ -2847,7 +3297,7 @@ bool faro_chan_i64_recv(FaroChanI64 c, int64_t *out) {
     }
     pthread_mutex_lock(&c.inner->mu);
     while (c.inner->len == 0u && !c.inner->closed) {
-        pthread_cond_wait(&c.inner->not_empty, &c.inner->mu);
+        faro_chan_wait(&c.inner->not_empty, &c.inner->mu, &c.inner->waiting);
     }
     if (c.inner->len == 0u) {
         pthread_mutex_unlock(&c.inner->mu);
@@ -2870,6 +3320,7 @@ void faro_chan_i64_close(FaroChanI64 c) {
     pthread_mutex_lock(&c.inner->mu);
     c.inner->closed = true;
     pthread_cond_broadcast(&c.inner->not_empty);
+    faro_chan_wake(&c.inner->waiting, true);
     pthread_mutex_unlock(&c.inner->mu);
 }
 
@@ -2886,6 +3337,7 @@ size_t faro_chan_i64_len(FaroChanI64 c) {
 struct FaroChanStrInner {
     pthread_mutex_t mu;
     pthread_cond_t not_empty;
+    FaroWaiter *waiting;
     FaroStr *buf;
     size_t head;
     size_t tail;
@@ -2929,6 +3381,7 @@ FaroChanStr faro_chan_str_new(void) {
     inner->tail = 0u;
     inner->len = 0u;
     inner->cap = 0u;
+    inner->waiting = NULL;
     inner->closed = false;
     faro_rc_mark_mt((void *)inner);
     FaroChanStr c;
@@ -2982,6 +3435,7 @@ bool faro_chan_str_send(FaroChanStr c, FaroStr val) {
     c.inner->tail = (c.inner->tail + 1u) % c.inner->cap;
     c.inner->len += 1u;
     pthread_cond_signal(&c.inner->not_empty);
+    faro_chan_wake(&c.inner->waiting, false);
     pthread_mutex_unlock(&c.inner->mu);
     return true;
 }
@@ -3013,7 +3467,7 @@ bool faro_chan_str_recv(FaroChanStr c, FaroStr *out) {
     }
     pthread_mutex_lock(&c.inner->mu);
     while (c.inner->len == 0u && !c.inner->closed) {
-        pthread_cond_wait(&c.inner->not_empty, &c.inner->mu);
+        faro_chan_wait(&c.inner->not_empty, &c.inner->mu, &c.inner->waiting);
     }
     if (c.inner->len == 0u) {
         pthread_mutex_unlock(&c.inner->mu);
@@ -3038,6 +3492,7 @@ void faro_chan_str_close(FaroChanStr c) {
     pthread_mutex_lock(&c.inner->mu);
     c.inner->closed = true;
     pthread_cond_broadcast(&c.inner->not_empty);
+    faro_chan_wake(&c.inner->waiting, true);
     pthread_mutex_unlock(&c.inner->mu);
 }
 
@@ -3391,6 +3846,11 @@ void faro_sb_push_str(FaroStringBuilder *sb, FaroStr s) {
     }
     memcpy(vec->data + vec->len, s.data, s.len);
     vec->len = needed;
+}
+
+void faro_sb_push_bytes(FaroStringBuilder *sb, FaroSlice b) {
+    FaroStr s = { (const char *)b.ptr, b.len, false };
+    faro_sb_push_str(sb, s);
 }
 
 void faro_sb_push_byte(FaroStringBuilder *sb, uint8_t b) {
@@ -4690,6 +5150,10 @@ void faro_clock_sleep_ms(int64_t ms) {
     if (ms <= 0) {
         return;
     }
+    if (faro_loop != NULL) {
+        faro_loop_sleep(faro_loop, ms > INT64_MAX / 1000000 ? INT64_MAX : ms * 1000000);
+        return;
+    }
     struct timespec req;
     req.tv_sec = (time_t)(ms / 1000LL);
     req.tv_nsec = (long)((ms % 1000LL) * 1000000LL);
@@ -4762,6 +5226,66 @@ uint64_t faro_rand_u64(void) {
 #endif
 }
 
+#if FARO_HOST_POSIX
+static void faro_net_no_block(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+/* A peer that has gone away is an error of the call, not a signal that ends the program. */
+#if defined(MSG_NOSIGNAL)
+#define FARO_NO_SIGNAL MSG_NOSIGNAL
+#else
+#define FARO_NO_SIGNAL 0
+#endif
+
+static void faro_net_set_up(int fd) {
+    int yes = 1;
+#if defined(SO_NOSIGPIPE)
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
+#endif
+    /* Without this a second small write waits for the peer, often 40 ms. */
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
+}
+
+/* With tasks on this thread, a socket must not stop all of them. */
+static void faro_net_share(int fd) {
+    if (faro_loop != NULL) {
+        faro_net_no_block(fd);
+    }
+}
+
+/* After EAGAIN: waits as long as the timeout of the socket allows. True to try again; else errno says why. */
+static bool faro_net_wait(int fd, bool is_write) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_NONBLOCK) == 0) {
+        errno = flags < 0 ? errno : EAGAIN;
+        return false;
+    }
+    struct timeval tv;
+    memset(&tv, 0, sizeof(tv));
+    socklen_t len = (socklen_t)sizeof(tv);
+    int64_t ms = -1;
+    if (getsockopt(fd, SOL_SOCKET, is_write ? SO_SNDTIMEO : SO_RCVTIMEO, &tv, &len) == 0 && (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+        ms = (int64_t)tv.tv_sec * 1000 + ((int64_t)tv.tv_usec + 999) / 1000;
+    }
+    FaroWake wake = FARO_WAKE_READY;
+    if (faro_loop != NULL) {
+        wake = faro_loop_wait(faro_loop, fd, is_write, ms);
+    } else {
+        struct pollfd p = { fd, is_write ? POLLOUT : POLLIN, 0 };
+        int n = poll(&p, 1u, ms < 0 ? -1 : ms > INT_MAX ? INT_MAX : (int)ms);
+        wake = n == 0 ? FARO_WAKE_LATE : FARO_WAKE_READY;
+    }
+    if (wake != FARO_WAKE_READY) {
+        errno = wake == FARO_WAKE_LATE ? EAGAIN : EBADF;
+    }
+    return wake == FARO_WAKE_READY;
+}
+#endif
+
 bool faro_net_tcp_listen(FaroStr host, int32_t port, int32_t *out_fd, int32_t *err_code) {
 #if FARO_HOST_POSIX
     if (port < 0 || port > 65535) {
@@ -4812,7 +5336,7 @@ bool faro_net_tcp_listen(FaroStr host, int32_t port, int32_t *out_fd, int32_t *e
         }
         return false;
     }
-    if (listen(fd, 64) != 0) {
+    if (listen(fd, SOMAXCONN) != 0) {
         int saved_errno = errno;
         close(fd);
         if (err_code != NULL) {
@@ -4867,15 +5391,18 @@ bool faro_net_tcp_accept(int32_t listener_fd, int32_t *out_fd, int32_t *err_code
         return false;
     }
     int cfd = -1;
+    faro_net_share((int)listener_fd);
     do {
         cfd = accept((int)listener_fd, NULL, NULL);
-    } while (cfd < 0 && errno == EINTR);
+    } while (cfd < 0 && (errno == EINTR || errno == ECONNABORTED ||
+        ((errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait((int)listener_fd, false))));
     if (cfd < 0) {
         if (err_code != NULL) {
             *err_code = faro_errno_to_io_err(errno);
         }
         return false;
     }
+    faro_net_set_up(cfd);
     if (out_fd != NULL) {
         *out_fd = (int32_t)cfd;
     } else {
@@ -4942,9 +5469,20 @@ bool faro_net_tcp_connect(FaroStr host, int32_t port, int32_t *out_fd, int32_t *
             continue;
         }
         int rc = 0;
+        faro_net_set_up(cand);
+        faro_net_share(cand);
         do {
             rc = connect(cand, rp->ai_addr, rp->ai_addrlen);
         } while (rc < 0 && errno == EINTR);
+        if (rc < 0 && errno == EINPROGRESS && faro_net_wait(cand, true)) {
+            int failed = 0;
+            socklen_t len = (socklen_t)sizeof(failed);
+            rc = getsockopt(cand, SOL_SOCKET, SO_ERROR, &failed, &len);
+            if (rc == 0 && failed != 0) {
+                errno = failed;
+                rc = -1;
+            }
+        }
         if (rc == 0) {
             fd = cand;
             break;
@@ -5033,9 +5571,10 @@ bool faro_net_tcp_read(int32_t fd, size_t max_bytes, FaroStr *out_data, int32_t 
         heap_buf = true;
     }
     ssize_t n = 0;
+    faro_net_share((int)fd);
     do {
         n = read((int)fd, buf, max_bytes);
-    } while (n < 0 && errno == EINTR);
+    } while (n < 0 && (errno == EINTR || ((errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait((int)fd, false))));
     if (n < 0) {
         int saved_errno = errno;
         if (heap_buf) {
@@ -5082,11 +5621,12 @@ bool faro_net_tcp_write(int32_t fd, FaroStr data, int64_t *out_written, int32_t 
         return false;
     }
     size_t written = 0u;
+    faro_net_share((int)fd);
     while (written < data.len) {
-        ssize_t n = write((int)fd, data.data + written, data.len - written);
+        ssize_t n = send((int)fd, data.data + written, data.len - written, FARO_NO_SIGNAL);
         if (n > 0) {
             written += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n < 0 && (errno == EINTR || ((errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait((int)fd, true)))) {
             continue;
         } else {
             int saved_errno = (n < 0) ? errno : EPIPE;
@@ -5111,9 +5651,23 @@ bool faro_net_tcp_write(int32_t fd, FaroStr data, int64_t *out_written, int32_t 
 #endif
 }
 
+void faro_net_tcp_shutdown(int32_t fd, bool is_write) {
+#if FARO_HOST_POSIX
+    if (fd >= 0) {
+        (void)shutdown((int)fd, is_write ? SHUT_WR : SHUT_RD);
+    }
+#else
+    (void)fd;
+    (void)is_write;
+#endif
+}
+
 void faro_net_tcp_close(int32_t fd) {
 #if FARO_HOST_POSIX
     if (fd >= 0) {
+        if (faro_loop != NULL) {
+            faro_loop_wake(faro_loop, (int)fd, true, true, FARO_WAKE_CLOSED);
+        }
         (void)close((int)fd);
     }
 #else

@@ -384,7 +384,7 @@ fn cli_write_file(path: str, content: str) uses [Alloc, Fs, Io] {
     }
 }
 
-fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
     let mut check_leaks = false
     let mut freestanding = false
     let mut debug_lines = false
@@ -439,7 +439,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
     cli_require_ok(inout prog, false)
     let mut elide_fns: Vec<String> = Vec.new()
     if verify_elide {
-        elide_fns = verify_mark_proved(inout prog, verify_elide)
+        elide_fns = verify_mark_proved(inout prog, verify_elide).await
     }
     let mut c_src = "".to_string()
     if freestanding {
@@ -691,7 +691,7 @@ fn cli_trim_objs(limit: usize) uses [Alloc, Fs] {
     }
 }
 
-fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Clock, Fs, Process, Io] {
+fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Fs, Process, Io] {
     out_err = "".to_string()
     let mut args = flags
     let mut cache_ok = false
@@ -704,7 +704,7 @@ fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<
         let mut jobs: Vec<CcJob> = Vec.new()
         jobs.push(cli_cc_job(rt_c, -1, proj_read_or_empty(rt_c).as_str(), header, cc_version, flags))
         cli_part_jobs(out_c, header, cc_version, flags, inout jobs)
-        let mut code = cli_cc_run_all(jobs, flags, inout out_err)
+        let mut code = cli_cc_run_all(jobs, flags, inout out_err).await
         if code != 0 {
             return code
         }
@@ -739,7 +739,7 @@ fn cli_compile_c11_opts(
     debug_lines: bool,
     release_mode: bool,
     hardened_mode: bool,
-) uses [Alloc, Clock, Fs, Process, Io] {
+) uses [Alloc, Async, Clock, Fs, Process, Io] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -754,14 +754,14 @@ fn cli_compile_c11_opts(
     let mut use_lto = release_mode
     let mut use_pie = hardened_mode
     let mut err_out = "".to_string()
-    let mut code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out)
+    let mut code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
     if code != 0 && use_lto {
         use_lto = false
-        code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out)
+        code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
     }
     if code != 0 && use_pie {
         use_pie = false
-        code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out)
+        code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
     }
     if code != 0 {
         Io.eprint(err_out.as_str())
@@ -769,8 +769,8 @@ fn cli_compile_c11_opts(
     }
 }
 
-fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) uses [Alloc, Clock, Fs, Process, Io] {
-    cli_compile_c11_opts(out_c, rt_dir, out_bin, debug_lines, false, false)
+fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) uses [Alloc, Async, Clock, Fs, Process, Io] {
+    cli_compile_c11_opts(out_c, rt_dir, out_bin, debug_lines, false, false).await
 }
 
 fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Fs, Process, Io] {
@@ -913,7 +913,7 @@ fn cli_note_skipped(skipped: Vec<String>) uses [Alloc, Io] {
     }
 }
 
-fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
     let mut check_leaks = false
     let mut debug_lines = false
     let mut verify_elide = false
@@ -1072,7 +1072,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
     } else {
         let mut elide_fns: Vec<String> = Vec.new()
         if verify_elide || (release_mode && verify_z3_available()) {
-            elide_fns = verify_mark_proved(inout prog, verify_elide)
+            elide_fns = verify_mark_proved(inout prog, verify_elide).await
         }
         let c_src = emit_c11_program_opts(prog, check_leaks, debug_lines, elide_fns)
         cli_write_file(out_c.as_str(), c_src.as_str())
@@ -1080,7 +1080,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
             let hdr_src = emit_c_abi_header(prog, prefix)
             cli_write_file(header_path.as_str(), hdr_src.as_str())
         }
-        cli_compile_c11_opts(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), debug_lines, release_mode, hardened_mode)
+        cli_compile_c11_opts(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), debug_lines, release_mode, hardened_mode).await
     }
 }
 
@@ -1240,7 +1240,7 @@ fn cli_report_coverage(cov_path: str, roots: Vec<String>, lcov_path: str, to_std
     }
 }
 
-fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
     let mut emit_c_only = false
     let mut check_leaks = true
     let mut json_out = false
@@ -1354,7 +1354,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs
     let out_c = c_sb.finish()
 
     cli_write_file(out_c.as_str(), c_src.as_str())
-    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str(), false)
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str(), false).await
 
     let mut run_ok = false
     let mut run_code: i32 = 1
@@ -1399,7 +1399,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs
     }
 }
 
-fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io, Rand] {
+fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io, Rand] {
     let mut rt_dir = cli_default_rt_dir()
     let mut out_path = "".to_string()
     let mut has_out = false
@@ -1460,7 +1460,7 @@ fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
     let out_c = c_sb.finish()
 
     cli_write_file(out_c.as_str(), c_src.as_str())
-    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str(), false)
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str(), false).await
 
     let mut run_ok = false
     let mut run_code: i32 = 1
@@ -1664,7 +1664,7 @@ fn cli_cmd_init(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     }
 }
 
-fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
     if start_idx >= args.len() || args[start_idx].as_str().starts_with("-") {
         cli_eprint_err("usage: faroc debug <file_or_dir> [arguments of the program ...]")
         Io.exit(1)
@@ -1684,7 +1684,7 @@ fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
     let bin = String.concat(".faro-cache/debug/", proj_sha256_hex(args[start_idx].as_str()).as_str().slice(0, 16))
     let out_c = String.concat(bin.as_str(), ".c")
     cli_write_file(out_c.as_str(), emit_c11_program_debug(prog, false, true).as_str())
-    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin.as_str(), true)
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin.as_str(), true).await
 
     let mut lldb: Vec<String> = ["-o".to_string(), String.concat(["command script import \"", cli_join_path(rt_dir.as_str(), "faro_lldb.py").as_str(), "\""]), "--".to_string(), bin]
     let mut gdb: Vec<String> = ["--args".to_string(), bin]
@@ -1785,7 +1785,7 @@ fn cli_report_profile(prof_path: str, folded_path: str) uses [Alloc, Fs, Io] {
     Io.eprint(sb.finish().as_str())
 }
 
-fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io, Rand] {
+fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io, Rand] {
     let mut check_leaks = false
     let mut debug_lines = false
     let mut frozen_mode = false
@@ -1855,7 +1855,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs,
     let tmp_c = tc_cat(tmp_bin.as_str(), ".c", "", "", "")
 
     cli_write_file(tmp_c.as_str(), c_src.as_str())
-    cli_compile_c11(tmp_c.as_str(), rt_dir.as_str(), tmp_bin.as_str(), debug_lines)
+    cli_compile_c11(tmp_c.as_str(), rt_dir.as_str(), tmp_bin.as_str(), debug_lines).await
 
     let mut run_ok = false
     let mut run_code: i32 = 1
@@ -2321,27 +2321,27 @@ pub fn main() uses [Alloc, Clock, Fs, Env, Process, Io] {
         return
     }
     if ast_str_eq(sub.as_str(), "emit-c") {
-        cli_cmd_emit_c(args, 2)
+        cli_cmd_emit_c(args, 2).await
         return
     }
     if ast_str_eq(sub.as_str(), "build") {
-        cli_cmd_build(args, 2)
+        cli_cmd_build(args, 2).await
         return
     }
     if ast_str_eq(sub.as_str(), "test") {
-        cli_cmd_test(args, 2)
+        cli_cmd_test(args, 2).await
         return
     }
     if ast_str_eq(sub.as_str(), "bench") {
-        cli_cmd_bench(args, 2)
+        cli_cmd_bench(args, 2).await
         return
     }
     if ast_str_eq(sub.as_str(), "debug") {
-        cli_cmd_debug(args, 2)
+        cli_cmd_debug(args, 2).await
         return
     }
     if ast_str_eq(sub.as_str(), "run") {
-        cli_cmd_run(args, 2)
+        cli_cmd_run(args, 2).await
         return
     }
     if ast_str_eq(sub.as_str(), "verify") {

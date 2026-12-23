@@ -180,3 +180,35 @@ fn test_tcp_http_loopback() {
     tcp_close(client_fd)
     tcp_close(listen_fd)
 }
+
+// The second write used to end the whole program with SIGPIPE.
+@test
+fn test_write_to_a_closed_connection_is_an_error() uses [Alloc, Net] {
+    match tcp_listen_ephemeral("127.0.0.1") {
+        Ok(listener) => {
+            match tcp_connect("127.0.0.1", tcp_local_port(listener)) {
+                Ok(client) => {
+                    match tcp_accept(listener) {
+                        Ok(peer) => tcp_close(peer),
+                        Err(_) => assert(false),
+                    }
+                    let mut failed = false
+                    for _ in 0..100000 {
+                        match tcp_write_all(client, "more") {
+                            Ok(_) => {},
+                            Err(_) => {
+                                failed = true
+                                break
+                            },
+                        }
+                    }
+                    assert(failed)
+                    tcp_close(client)
+                },
+                Err(_) => assert(false),
+            }
+            tcp_close(listener)
+        },
+        Err(_) => assert(false),
+    }
+}
