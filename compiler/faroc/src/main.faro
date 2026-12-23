@@ -516,6 +516,7 @@ fn cli_cc_flags(
     if hardened_mode {
         cc_args.push("-fstack-protector-strong".to_string())
         cc_args.push("-D_FORTIFY_SOURCE=2".to_string())
+        cc_args.push("-DFARO_NO_BLOCK_CACHE=1".to_string())
         if use_pie {
             cc_args.push("-fPIE".to_string())
         }
@@ -554,57 +555,125 @@ fn cli_cc_version() -> String uses [Alloc, Process] {
     return "".to_string()
 }
 
-// Compiles c_path unless .faro-cache/obj has the object for the same source, header, flags and
-// C compiler. Files are named by their content hash and moved into place whole, so parallel
-// builds cannot see each other's half-written objects. Returns the exit code of cc.
-fn cli_cached_obj(c_path: str, header: str, cc_version: str, flags: Vec<String>, inout out_obj: String, inout out_err: String) -> i32 uses [Alloc, Clock, Fs, Process, Io] {
+// One C compiler run: `c_path`, or one part of it, into `obj`. `key` is all that it depends on.
+struct CcJob {
+    c_path: String,
+    part: i64,
+    obj: String,
+}
+
+struct CcFail {
+    code: i32,
+    err: String,
+}
+
+// Files in .faro-cache/obj are named by the hash of the source, header, flags and C compiler.
+fn cli_cc_job(c_path: str, part: i64, text: str, header: str, cc_version: str, flags: Vec<String>) -> CcJob uses [Alloc] {
     let mut key_sb = StringBuilder.new()
-    key_sb.push_str("faro-obj-cache-v1\n")
+    key_sb.push_str("faro-obj-cache-v2\n")
     key_sb.push_str(cc_version)
-    let mut args: Vec<String> = Vec.new()
-    let mut i: usize = 0
-    while i < flags.len() {
-        key_sb.push_str(flags[i].as_str())
+    for flag in flags {
+        key_sb.push_str(flag.as_str())
         key_sb.push_str("\n")
-        args.push(flags[i])
-        i = i + 1
     }
     // The path ends up in trap messages and debug info.
     key_sb.push_str(c_path)
     key_sb.push_str("\n")
+    key_sb.push_str(part.to_string().as_str())
+    key_sb.push_str("\n")
     key_sb.push_str(header)
     key_sb.push_str("\n")
-    key_sb.push_str(cli_read_or_empty(c_path).as_str())
-    let mut obj_sb = StringBuilder.new()
-    obj_sb.push_str(".faro-cache/obj/")
-    obj_sb.push_str(proj_sha256_hex(key_sb.finish().as_str()).as_str())
-    obj_sb.push_str(".o")
-    out_obj = obj_sb.finish()
-    if Fs.exists(out_obj.as_str()) {
-        return 0
+    key_sb.push_str(text)
+    let hash = proj_sha256_hex(key_sb.finish().as_str())
+    return CcJob(c_path: c_path.to_string(), part: part, obj: String.concat([".faro-cache/obj/", hash.as_str(), ".o"]))
+}
+
+// Runs every fourth job, from `first` on, and stops at an error. Objects are moved into place
+// whole, so parallel builds cannot see each other's half-written ones.
+fn cli_cc_run(jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> CcFail uses [Alloc, Clock, Env, Fs, Process, Io] {
+    let mut fail = CcFail(code: 0, err: "".to_string())
+    let mut i = first
+    while i < jobs.len() && fail.code == 0 {
+        let job = jobs[i]
+        i = i + 4
+        if Fs.exists(job.obj.as_str()) {
+            continue
+        }
+        let tmp = String.concat([job.obj.as_str(), ".", Clock.monotonic_ns().to_string().as_str(), "-", first.to_string().as_str(), ".tmp"])
+        let mut args = flags
+        if job.part >= 0 {
+            args.push(String.concat("-DFARO_PART=", job.part.to_string().as_str()))
+        }
+        args.push("-c".to_string())
+        args.push(job.c_path)
+        args.push("-o".to_string())
+        args.push(tmp)
+        let mut err = "".to_string()
+        fail.code = cli_try_exec(cli_cc().as_str(), args, inout err)
+        fail.err = err
+        if fail.code != 0 {
+            continue
+        }
+        match Fs.rename(tmp.as_str(), job.obj.as_str()) {
+            Ok(_) => {},
+            Err(_) => { fail = CcFail(code: 1, err: "failed to write .faro-cache/obj\n".to_string()) },
+        }
     }
-    let mut tmp_sb = StringBuilder.new()
-    tmp_sb.push_str(out_obj.as_str())
-    tmp_sb.push_str(".")
-    tmp_sb.push_str(Clock.monotonic_ns().to_string().as_str())
-    tmp_sb.push_str(".tmp")
-    let tmp = tmp_sb.finish()
-    args.push("-c".to_string())
-    args.push(c_path.to_string())
-    args.push("-o".to_string())
-    args.push(tmp)
-    let code = cli_try_exec(cli_cc().as_str(), args, inout out_err)
-    if code != 0 {
-        return code
-    }
-    match Fs.rename(tmp.as_str(), out_obj.as_str()) {
-        Ok(_) => {},
-        Err(_) => {
-            out_err = "failed to write .faro-cache/obj\n".to_string()
-            return 1
-        },
+    return fail
+}
+
+// Runs up to four C compilers at the same time.
+fn cli_cc_run_all(jobs: Vec<CcJob>, flags: Vec<String>, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
+    let none = CcFail(code: 0, err: "".to_string())
+    let mut a = none
+    let mut b = none
+    let mut c = none
+    let mut d = none
+    task.scope(|s| {
+        s.spawn_parallel(|| { b = cli_cc_run(jobs, flags, 1) })
+        s.spawn_parallel(|| { c = cli_cc_run(jobs, flags, 2) })
+        s.spawn_parallel(|| { d = cli_cc_run(jobs, flags, 3) })
+        a = cli_cc_run(jobs, flags, 0)
+    })
+    for fail in [a, b, c, d] {
+        if fail.code != 0 {
+            out_err = fail.err
+            return fail.code
+        }
     }
     return 0
+}
+
+// The jobs for a generated C file: one for each part, or a single one for a small program.
+fn cli_part_jobs(c_path: str, header: str, cc_version: str, flags: Vec<String>, inout jobs: Vec<CcJob>) uses [Alloc, Fs] {
+    let whole = cli_read_or_empty(c_path)
+    let text = whole.as_str()
+    let mut starts: Vec<usize> = Vec.new()
+    let mut line: usize = 0
+    let mut i: usize = 0
+    while i < text.len() {
+        if text.byte_at(i) == 0x0A {
+            line = i + 1
+            // Only the lines of the generator itself start like this.
+            if line + CG_PART_START.len() < text.len() && text.byte_at(line) == 0x23 && text.byte_at(line + 4) == 0x21 && text.slice(line, line + CG_PART_START.len()) == CG_PART_START {
+                starts.push(line)
+            }
+        }
+        i = i + 1
+    }
+    if starts.len() == 0 {
+        jobs.push(cli_cc_job(c_path, -1, text, header, cc_version, flags))
+        return
+    }
+    let shared = proj_sha256_hex(text.slice(0, starts[0]))
+    starts.push(text.len())
+    let n = starts.len() - 1
+    i = 0
+    while i < n {
+        let body = String.concat(shared.as_str(), text.slice(starts[i], starts[i + 1]))
+        jobs.push(cli_cc_job(c_path, if i + 1 == n { 0 } else { i64.from_usize(i + 1) }, body.as_str(), header, cc_version, flags))
+        i = i + 1
+    }
 }
 
 // Empties the object cache once it holds more than `limit` files.
@@ -633,21 +702,24 @@ fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<
         Err(_) => {},
     }
     if cache_ok {
-        let mut prog_o = "".to_string()
-        let mut rt_o = "".to_string()
-        let mut code = cli_cached_obj(out_c, header, cc_version, flags, inout prog_o, inout out_err)
-        if code == 0 {
-            code = cli_cached_obj(rt_c, header, cc_version, flags, inout rt_o, inout out_err)
-        }
+        let mut jobs: Vec<CcJob> = Vec.new()
+        jobs.push(cli_cc_job(rt_c, -1, cli_read_or_empty(rt_c).as_str(), header, cc_version, flags))
+        cli_part_jobs(out_c, header, cc_version, flags, inout jobs)
+        let mut code = cli_cc_run_all(jobs, flags, inout out_err)
         if code != 0 {
             return code
         }
-        args.push(prog_o)
-        args.push(rt_o)
+        let mut all_there = true
+        for job in jobs {
+            args.push(job.obj)
+        }
         args.push("-o".to_string())
         args.push(out_bin.to_string())
         code = cli_try_exec(cli_cc().as_str(), args, inout out_err)
-        if code == 0 || (Fs.exists(prog_o.as_str()) && Fs.exists(rt_o.as_str())) {
+        for job in jobs {
+            all_there = all_there && Fs.exists(job.obj.as_str())
+        }
+        if code == 0 || all_there {
             return code
         }
         // Another faroc emptied the cache in between, so go without it.

@@ -19,6 +19,8 @@ struct Cg {
     loop_depths: Vec<i64>,
     scope_depth: i64,
     next_id: i64,
+    // The file and line of the statement at hand, as arguments for the checks in the runtime.
+    at: String,
     ret_ty: TypeRef,
     cur_fn_idx: i64,
     freestanding: bool,
@@ -47,6 +49,15 @@ fn cg_next_id(inout cg: Cg) -> i64 {
     let id = cg.next_id
     cg.next_id = cg.next_id + 1
     return id
+}
+
+// For names outside of the function at hand.
+fn cg_own_id(prog: Program, inout cg: Cg) -> String {
+    let id = cg_next_id(inout cg).to_string()
+    if cg.cur_fn_idx < 0 {
+        return id
+    }
+    return tc_cat(prog.fns[usize.from_i64(cg.cur_fn_idx)].name.as_str(), "_", id.as_str(), "", "")
 }
 
 fn cg_next_tmp(inout cg: Cg) -> String {
@@ -1293,7 +1304,7 @@ fn cg_gen_lvalue_ptr(prog: Program, inout cg: Cg, expr_id: i64, inout out: Strin
             out.push_str(" = (size_t)(")
             out.push_str(idx_res.c_expr.as_str())
             out.push_str(");\n")
-            cg_emit_array_bounds_check(e.bool_val, idx_tmp.as_str(), left_ty.array_len, inout out, indent)
+            cg_emit_array_bounds_check(cg, e.bool_val, idx_tmp.as_str(), left_ty.array_len, inout out, indent)
             let mut sb = StringBuilder.new()
             sb.push_str("(&(")
             sb.push_str(arr_expr.as_str())
@@ -1313,7 +1324,9 @@ fn cg_gen_lvalue_ptr(prog: Program, inout cg: Cg, expr_id: i64, inout out: Strin
         sb.push_str(vec_ptr.c_expr.as_str())
         sb.push_str(", (size_t)(")
         sb.push_str(idx_res.c_expr.as_str())
-        sb.push_str("), \"\", 0u))")
+        sb.push_str("), ")
+        sb.push_str(cg.at.as_str())
+        sb.push_str("))")
         return ExprRes(c_expr: sb.finish(), ty: elem_ty)
     }
     if e.kind == ExprKind.ExprCall && ast_str_eq(e.name.as_str(), "__cap_ptr") {
@@ -2944,7 +2957,7 @@ fn cg_gen_ident_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, exp
                 out.push_str(" };\n")
                 return ExprRes(c_expr: clos_tmp, ty: fty)
             }
-            let tramp_id = cg_next_id(inout cg)
+            let tramp_id = cg_own_id(prog, inout cg)
             let mut tramp_sb = StringBuilder.new()
             tramp_sb.push_str("faro_tramp_")
             tramp_sb.push_str(tramp_id.to_string().as_str())
@@ -3243,7 +3256,7 @@ fn cg_gen_binary_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ex
         // they can see, even in dead code.
         let is_div = ast_str_eq(op, "/") || ast_str_eq(op, "%")
         let proved = e.bool_val && !(cg_is_constant_tree(prog, e.right) && (is_div || cg_is_constant_tree(prog, e.left)))
-        return ExprRes(c_expr: cg_int_arith_expr(prog, op, e.right, proved, res_ty, lhs.c_expr.as_str(), rhs.c_expr.as_str()), ty: res_ty)
+        return ExprRes(c_expr: cg_int_arith_expr(prog, cg, op, e.right, proved, res_ty, lhs.c_expr.as_str(), rhs.c_expr.as_str()), ty: res_ty)
     }
     let mut sb = StringBuilder.new()
     sb.push_str("((")
@@ -3294,19 +3307,21 @@ fn cg_int_suffix(k: TypeKind) -> str {
 }
 
 // C leaves a float that does not fit the integer type undefined; Faro traps.
-fn cg_float_to_int(k: TypeKind, c_expr: str) -> String {
+fn cg_float_to_int(cg: Cg, k: TypeKind, c_expr: str) -> String {
     let mut sb = StringBuilder.new()
     sb.push_str("faro_")
     sb.push_str(cg_int_suffix(k))
     sb.push_str("_from_f64((double)(")
     sb.push_str(c_expr)
-    sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+    sb.push_str("), ")
+    sb.push_str(cg.at.as_str())
+    sb.push_str(")")
     return sb.finish()
 }
 
 // + - * / % and negation trap on overflow; +% -% *% wrap. Division by zero and shifts by at
 // least the bit width always trap. The ARM64 and Wasm backends follow this too.
-fn cg_int_arith_expr(prog: Program, op: str, rhs_id: i64, proved: bool, ty: TypeRef, l: str, r: str) -> String {
+fn cg_int_arith_expr(prog: Program, cg: Cg, op: str, rhs_id: i64, proved: bool, ty: TypeRef, l: str, r: str) -> String {
     let c_ty = cg_c_type(prog, ty)
     let is_signed = cg_is_signed_kind(ty.kind)
     // C computes anything narrower than int as a signed int, which 16-bit products overflow.
@@ -3349,7 +3364,9 @@ fn cg_int_arith_expr(prog: Program, op: str, rhs_id: i64, proved: bool, ty: Type
         sb.push_str(l)
         sb.push_str("), (")
         sb.push_str(r)
-        sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+        sb.push_str("), ")
+        sb.push_str(cg.at.as_str())
+        sb.push_str(")")
         return sb.finish()
     }
 
@@ -3373,7 +3390,9 @@ fn cg_int_arith_expr(prog: Program, op: str, rhs_id: i64, proved: bool, ty: Type
         sb.push_str(r)
         sb.push_str("), ")
         sb.push_str(cg_int_bits(ty.kind).to_string().as_str())
-        sb.push_str("u, __FILE__, (uint32_t)__LINE__)")
+        sb.push_str("u, ")
+        sb.push_str(cg.at.as_str())
+        sb.push_str(")")
     } else if (is_signed || is_narrow) && wraps {
         sb.push_str(unsigned)
         sb.push_str(r)
@@ -3662,7 +3681,9 @@ fn cg_borrow_place_expr(prog: Program, inout cg: Cg, expr_id: i64, inout out: St
     out.push_str(base.c_expr.as_str())
     out.push_str(", (size_t)(")
     out.push_str(idx_res.c_expr.as_str())
-    out.push_str("), \"\", 0u);\n")
+    out.push_str("), ")
+    out.push_str(cg.at.as_str())
+    out.push_str(");\n")
     sb.push_str("(*")
     sb.push_str(ptr_tmp.as_str())
     sb.push_str(")")
@@ -3771,7 +3792,10 @@ fn cg_gen_slice_elem(prog: Program, inout cg: Cg, e: ExprNode, sl: str, elem_ty:
     cg_push_indent(inout out, indent)
     out.push_str(tc_cat("size_t ", idx_tmp.as_str(), " = (size_t)(", idx.c_expr.as_str(), ");\n").as_str())
     cg_push_indent(inout out, indent)
-    out.push_str(tc_cat("faro_slice_bounds_check(", idx_tmp.as_str(), ", ", sl, ".len, \"\", 0u);\n").as_str())
+    out.push_str(tc_cat("faro_slice_bounds_check(", idx_tmp.as_str(), ", ", sl, ".len").as_str())
+    out.push_str(", ")
+    out.push_str(cg.at.as_str())
+    out.push_str(");\n")
     return tc_cat("(((const ", cg_c_type(prog, elem_ty).as_str(), " *)", sl, tc_cat(".ptr)[", idx_tmp.as_str(), "])", "", "").as_str())
 }
 
@@ -3781,7 +3805,7 @@ fn cg_gen_array_elem(prog: Program, inout cg: Cg, e: ExprNode, arr: str, arr_ty:
     let idx_tmp = cg_next_tmp(inout cg)
     cg_push_indent(inout out, indent)
     out.push_str(tc_cat("size_t ", idx_tmp.as_str(), " = (size_t)(", idx.c_expr.as_str(), ");\n").as_str())
-    cg_emit_array_bounds_check(e.bool_val, idx_tmp.as_str(), arr_ty.array_len, inout out, indent)
+    cg_emit_array_bounds_check(cg, e.bool_val, idx_tmp.as_str(), arr_ty.array_len, inout out, indent)
     return tc_cat("(", arr, ".a[", idx_tmp.as_str(), "])")
 }
 
@@ -3857,7 +3881,9 @@ fn cg_gen_index_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ino
     get_sb.push_str(vec_tmp.as_str())
     get_sb.push_str(", (size_t)(")
     get_sb.push_str(idx_res.c_expr.as_str())
-    get_sb.push_str("), \"\", 0u))")
+    get_sb.push_str("), ")
+    get_sb.push_str(cg.at.as_str())
+    get_sb.push_str("))")
     let get_s = get_sb.finish()
     let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
     cg_push_indent(inout out, indent)
@@ -4061,7 +4087,9 @@ fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeR
         cg_push_indent(inout out, indent)
         out.push_str("if (!(")
         out.push_str(r0.c_expr.as_str())
-        out.push_str(")) { faro_trap(\"assert\", \"assertion failed\", \"\", 0u); }\n")
+        out.push_str(")) { faro_trap(\"assert\", \"assertion failed\", ")
+        out.push_str(cg.at.as_str())
+        out.push_str("); }\n")
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
     }
     if ast_str_eq(e.name.as_str(), "assert_eq") && e.arg_len == 2 {
@@ -4079,13 +4107,17 @@ fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeR
             out.push_str(r0.c_expr.as_str())
             out.push_str(", ")
             out.push_str(r1.c_expr.as_str())
-            out.push_str(")) { faro_trap(\"assert\", \"assert_eq failed\", \"\", 0u); }\n")
+            out.push_str(")) { faro_trap(\"assert\", \"assert_eq failed\", ")
+            out.push_str(cg.at.as_str())
+            out.push_str("); }\n")
         } else {
             out.push_str("if (!((")
             out.push_str(r0.c_expr.as_str())
             out.push_str(") == (")
             out.push_str(r1.c_expr.as_str())
-            out.push_str("))) { faro_trap(\"assert\", \"assert_eq failed\", \"\", 0u); }\n")
+            out.push_str("))) { faro_trap(\"assert\", \"assert_eq failed\", ")
+            out.push_str(cg.at.as_str())
+            out.push_str("); }\n")
         }
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
     }
@@ -4099,7 +4131,9 @@ fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeR
         cg_push_indent(inout out, indent)
         out.push_str("faro_io_eprint(faro_str_static(\"\\n\", 1));\n")
         cg_push_indent(inout out, indent)
-        out.push_str("faro_trap(\"panic\", \"explicit panic\", \"\", 0u);\n")
+        out.push_str("faro_trap(\"panic\", \"explicit panic\", ")
+        out.push_str(cg.at.as_str())
+        out.push_str(");\n")
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
     }
 
@@ -4399,7 +4433,7 @@ fn cg_gen_array_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
         elem_ty = cg_elem_ty_of(prog, list_ty)
     }
     if ast_is_static_slice(expected_ty) {
-        let name = tc_cat("faro_table_", cg_next_id(inout cg).to_string().as_str(), "", "", "")
+        let name = tc_cat("faro_table_", cg_own_id(prog, inout cg).as_str(), "", "", "")
         let mut table = StringBuilder.new()
         cg_emit_static_init_node(prog, e, expected_ty, inout table)
         cg.extra_decls.push_str(tc_cat("static const FaroSlice ", name.as_str(), " = ", table.finish().as_str(), ";\n").as_str())
@@ -4799,16 +4833,20 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
             } else {
                 sb.push_str("faro_neg_i64((")
                 sb.push_str(sub.c_expr.as_str())
-                sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+                sb.push_str("), ")
+                sb.push_str(cg.at.as_str())
+                sb.push_str(")")
             }
         } else if cg_is_signed_kind(sub.ty.kind) {
             sb.push_str("faro_neg_")
             sb.push_str(cg_int_suffix(sub.ty.kind))
             sb.push_str("((")
             sb.push_str(sub.c_expr.as_str())
-            sb.push_str("), __FILE__, (uint32_t)__LINE__)")
+            sb.push_str("), ")
+            sb.push_str(cg.at.as_str())
+            sb.push_str(")")
         } else if cg_is_int_kind(sub.ty.kind) {
-            return ExprRes(c_expr: cg_int_arith_expr(prog, "-", e.left, e.bool_val, sub.ty, "0", sub.c_expr.as_str()), ty: sub.ty)
+            return ExprRes(c_expr: cg_int_arith_expr(prog, cg, "-", e.left, e.bool_val, sub.ty, "0", sub.c_expr.as_str()), ty: sub.ty)
         } else {
             let c_ty = cg_c_type(prog, sub.ty)
             sb.push_str("((")
@@ -4823,7 +4861,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
     if e.kind == ExprKind.ExprCast {
         let sub = cg_gen_expr(prog, inout cg, e.left, e.cast_ty, inout out, indent)
         if cg_is_int_kind(e.cast_ty.kind) && (sub.ty.kind == TypeKind.TyF64 || sub.ty.kind == TypeKind.TyF32) {
-            return ExprRes(c_expr: cg_float_to_int(e.cast_ty.kind, sub.c_expr.as_str()), ty: e.cast_ty)
+            return ExprRes(c_expr: cg_float_to_int(cg, e.cast_ty.kind, sub.c_expr.as_str()), ty: e.cast_ty)
         }
         let c_ty = cg_c_type(prog, e.cast_ty)
         let mut sb = StringBuilder.new()
@@ -5111,7 +5149,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     out.push_str(";\n")
                     cg_emit_mark_mt_stmt(prog, arg_ty, aval_tmp.as_str(), inout out, indent)
 
-                    let tid = cg_next_id(inout cg)
+                    let tid = cg_own_id(prog, inout cg)
                     let tid_s = tid.to_string()
                     let is_copy = cg_is_copy_type(prog, arg_ty)
                     // A task of the program's own code finds the capabilities that were bound where it started.
@@ -5268,7 +5306,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(";\n")
                 cg_emit_mark_mt_stmt(prog, arg_ty, aval_tmp.as_str(), inout out, indent)
 
-                let tid = cg_next_id(inout cg)
+                let tid = cg_own_id(prog, inout cg)
                 let tid_s = tid.to_string()
                 let is_copy = cg_is_copy_type(prog, arg_ty)
                 let fn_is_copy = cg_is_copy_type(prog, r1.ty)
@@ -6088,7 +6126,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 sb.push_str(r0.c_expr.as_str())
                 sb.push_str("))")
             } else if cg_is_int_kind(to_kind) && (r0.ty.kind == TypeKind.TyF64 || r0.ty.kind == TypeKind.TyF32) {
-                sb.push_str(cg_float_to_int(to_kind, r0.c_expr.as_str()).as_str())
+                sb.push_str(cg_float_to_int(cg, to_kind, r0.c_expr.as_str()).as_str())
             } else {
                 let c_t = cg_c_type(prog, target_ty)
                 sb.push_str("((")
@@ -6556,7 +6594,9 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         out.push_str(r0.c_expr.as_str())
         out.push_str("), (size_t)(")
         out.push_str(r1.c_expr.as_str())
-        out.push_str("), \"\", 0u);\n")
+        out.push_str("), ")
+        out.push_str(cg.at.as_str())
+        out.push_str(");\n")
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
     }
     if ast_str_eq(mname, "take_at") && e.arg_len == 1 {
@@ -6578,7 +6618,9 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         out.push_str(r0.c_expr.as_str())
         out.push_str("), &")
         out.push_str(tmp.as_str())
-        out.push_str(", \"\", 0u);\n")
+        out.push_str(", ")
+        out.push_str(cg.at.as_str())
+        out.push_str(");\n")
         return ExprRes(c_expr: tmp, ty: elem_ty)
     }
     if ast_str_eq(mname, "push_str") && e.arg_len == 1 {
@@ -6702,7 +6744,9 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(place.c_expr.as_str())
                 out.push_str(", (size_t)(")
                 out.push_str(r0.c_expr.as_str())
-                out.push_str("), \"\", 0u);\n")
+                out.push_str("), ")
+                out.push_str(cg.at.as_str())
+                out.push_str(");\n")
                 return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyU8, "u8"))
             }
         }
@@ -6778,7 +6822,9 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             get_sb.push_str(vec_tmp.as_str())
             get_sb.push_str(", (size_t)(")
             get_sb.push_str(idx_res.c_expr.as_str())
-            get_sb.push_str("), \"\", 0u))")
+            get_sb.push_str("), ")
+            get_sb.push_str(cg.at.as_str())
+            get_sb.push_str("))")
             let get_s = get_sb.finish()
             let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
             cg_push_indent(inout out, indent)
@@ -7379,13 +7425,17 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(recv.c_expr.as_str())
                 out.push_str(", (size_t)(")
                 out.push_str(r0.c_expr.as_str())
-                out.push_str("), \"\", 0u);\n")
+                out.push_str("), ")
+                out.push_str(cg.at.as_str())
+                out.push_str(");\n")
             } else {
                 out.push_str(" = faro_sh_str_byte_at(")
                 out.push_str(recv.c_expr.as_str())
                 out.push_str(", (size_t)(")
                 out.push_str(r0.c_expr.as_str())
-                out.push_str("));\n")
+                out.push_str("), ")
+                out.push_str(cg.at.as_str())
+                out.push_str(");\n")
             }
             return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyU8, "u8"))
         }
@@ -7408,7 +7458,9 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(r0.c_expr.as_str())
                 out.push_str("), (size_t)(")
                 out.push_str(r1.c_expr.as_str())
-                out.push_str("), \"\", 0u);\n")
+                out.push_str("), ")
+                out.push_str(cg.at.as_str())
+                out.push_str(");\n")
             } else {
                 out.push_str(" = faro_sh_str_slice(")
                 out.push_str(recv.c_expr.as_str())
@@ -7416,7 +7468,9 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(r0.c_expr.as_str())
                 out.push_str("), (size_t)(")
                 out.push_str(r1.c_expr.as_str())
-                out.push_str("));\n")
+                out.push_str("), ")
+                out.push_str(cg.at.as_str())
+                out.push_str(");\n")
             }
             return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyStr, "str"))
         }
@@ -7514,7 +7568,9 @@ fn cg_emit_ensure_checks(prog: Program, inout cg: Cg, has_ret: bool, ret_tmp: st
         cg_push_indent(inout out, indent)
         out.push_str("if (!(")
         out.push_str(cond.c_expr.as_str())
-        out.push_str(")) { faro_trap(\"contract\", \"ensure failed\", \"\", 0u); }\n")
+        out.push_str(")) { faro_trap(\"contract\", \"ensure failed\", ")
+        out.push_str(cg.at.as_str())
+        out.push_str("); }\n")
         ei = ei + 1
     }
     cg.vars = saved_vars
@@ -7536,7 +7592,9 @@ fn cg_emit_invariant_checks(prog: Program, inout cg: Cg, s: StmtNode, inout out:
         cg_push_indent(inout out, indent)
         out.push_str("if (!(")
         out.push_str(cond.c_expr.as_str())
-        out.push_str(")) { faro_trap(\"contract\", \"loop invariant failed\", \"\", 0u); }\n")
+        out.push_str(")) { faro_trap(\"contract\", \"loop invariant failed\", ")
+        out.push_str(cg.at.as_str())
+        out.push_str("); }\n")
         i = i + 1
     }
 }
@@ -7573,8 +7631,29 @@ fn cg_emit_line_directive(inout sb: StringBuilder, line: i64, file_name: str) {
     sb.push_str("\"\n")
 }
 
+fn cg_no_place() -> String {
+    return "\"\", 0u".to_string()
+}
+
+fn cg_set_place(inout cg: Cg, line: i64) {
+    if line <= 0 || cg.cur_file_name.len() == 0 {
+        return
+    }
+    if tc_eq(cg.cur_file_name, ast_made_file()) {
+        cg.at = cg_no_place()
+        return
+    }
+    let mut sb = StringBuilder.new()
+    cg_emit_raw_c_str_lit(inout sb, cg.cur_file_name.as_str())
+    sb.push_str(", ")
+    sb.push_str(line.to_string().as_str())
+    sb.push_str("u")
+    cg.at = sb.finish()
+}
+
 fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuilder, indent: i64) -> bool {
     let s = prog.stmts[usize.from_i64(stmt_id)]
+    cg_set_place(inout cg, s.line)
     if cg.debug_lines && s.line > 0 && cg.cur_file_name.len() > 0 {
         cg_emit_line_directive(inout out, s.line, cg.cur_file_name.as_str())
     }
@@ -7808,7 +7887,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str(" = (size_t)(")
             out.push_str(idx_res.c_expr.as_str())
             out.push_str(");\n")
-            cg_emit_array_bounds_check(s.is_mut, idx_tmp.as_str(), arr_ty.array_len, inout out, indent)
+            cg_emit_array_bounds_check(cg, s.is_mut, idx_tmp.as_str(), arr_ty.array_len, inout out, indent)
             let rhs = cg_gen_expr(prog, inout cg, s.expr, elem_ty, inout out, indent)
             let rhs_tmp = cg_next_tmp(inout cg)
             let ec = cg_c_type(prog, elem_ty)
@@ -7869,7 +7948,9 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         out.push_str(idx_res.c_expr.as_str())
         out.push_str("), &")
         out.push_str(rhs_tmp.as_str())
-        out.push_str(", \"\", 0u);\n")
+        out.push_str(", ")
+        out.push_str(cg.at.as_str())
+        out.push_str(");\n")
         return false
     }
 
@@ -8159,7 +8240,9 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             get_sb.push_str(coll_var.as_str())
             get_sb.push_str(", ")
             get_sb.push_str(idx_var.as_str())
-            get_sb.push_str(", \"\", 0u))")
+            get_sb.push_str(", ")
+            get_sb.push_str(cg.at.as_str())
+            get_sb.push_str("))")
         }
         let get_s = get_sb.finish()
         let dup_e = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
@@ -8621,8 +8704,8 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_str_eq(FaroStr a, FaroStr b) { bool r = faro_str_eq(a, b); faro_str_drop(a); faro_str_drop(b); return r; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_str_ne(FaroStr a, FaroStr b) { return !faro_sh_str_eq(a, b); }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline size_t faro_sh_str_len(FaroStr s) { size_t n = faro_str_len(s); faro_str_drop(s); return n; }\n")
-    sb.push_str("FARO_MAYBE_UNUSED static inline uint8_t faro_sh_str_byte_at(FaroStr s, size_t i) { uint8_t b = faro_str_byte_at(s, i, \"\", 0u); faro_str_drop(s); return b; }\n")
-    sb.push_str("FARO_MAYBE_UNUSED static inline FaroStr faro_sh_str_slice(FaroStr s, size_t a, size_t b) { FaroStr r = faro_str_slice(s, a, b, \"\", 0u); faro_str_drop(s); return r; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline uint8_t faro_sh_str_byte_at(FaroStr s, size_t i, const char *file, uint32_t line) { uint8_t b = faro_str_byte_at(s, i, file, line); faro_str_drop(s); return b; }\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline FaroStr faro_sh_str_slice(FaroStr s, size_t a, size_t b, const char *file, uint32_t line) { FaroStr r = faro_str_slice(s, a, b, file, line); faro_str_drop(s); return r; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline FaroStr faro_sh_str_trim(FaroStr s) { FaroStr r = faro_str_trim(s); faro_str_drop(s); return r; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_str_starts_with(FaroStr s, FaroStr p) { bool r = faro_str_starts_with(s, p); faro_str_drop(s); faro_str_drop(p); return r; }\n")
     sb.push_str("FARO_MAYBE_UNUSED static inline bool faro_sh_str_ends_with(FaroStr s, FaroStr p) { bool r = faro_str_ends_with(s, p); faro_str_drop(s); faro_str_drop(p); return r; }\n")
@@ -10185,7 +10268,7 @@ fn cg_emit_closure_envs(prog: Program, freestanding: bool, inout sb: StringBuild
             sb.push_str(fdef.name.as_str())
             sb.push_str(";\n")
             if !freestanding && has_rc_cap {
-                sb.push_str("static void faro_env_drop_")
+                sb.push_str("FARO_MAYBE_UNUSED static void faro_env_drop_")
                 sb.push_str(fdef.name.as_str())
                 sb.push_str("(void *raw) {\n    FaroEnv_")
                 sb.push_str(fdef.name.as_str())
@@ -10447,7 +10530,9 @@ fn cg_emit_fn_body(prog: Program, inout cg: Cg, fdef: FnDef, inout sb: StringBui
             let cond = cg_gen_expr(prog, inout cg, rid, type_ref_simple(TypeKind.TyBool, "bool"), inout body_sb, 4)
             body_sb.push_str("    if (!(")
             body_sb.push_str(cond.c_expr.as_str())
-            body_sb.push_str(")) { faro_trap(\"contract\", \"require failed\", \"\", 0u); }\n")
+            body_sb.push_str(")) { faro_trap(\"contract\", \"require failed\", ")
+            body_sb.push_str(cg.at.as_str())
+            body_sb.push_str("); }\n")
             ri = ri + 1
         }
     }
@@ -10469,7 +10554,9 @@ fn cg_emit_fn_body(prog: Program, inout cg: Cg, fdef: FnDef, inout sb: StringBui
             cg_emit_cleanup_to_depth(prog, inout cg, 0, inout body_sb, 4)
             body_sb.push_str("    return ((FaroUnit){0});\n")
         } else {
-            body_sb.push_str("    faro_trap(\"unreachable\", \"reached end of non-void function\", \"\", 0u);\n")
+            body_sb.push_str("    faro_trap(\"unreachable\", \"reached end of non-void function\", ")
+            body_sb.push_str(cg.at.as_str())
+            body_sb.push_str(");\n")
         }
     }
     if cg.used_tco {
@@ -10618,6 +10705,7 @@ fn cg_infer_closure_ret_types(inout prog: Program) {
                 loop_depths: Vec.new(),
                 scope_depth: 0,
                 next_id: 0,
+                at: cg_no_place(),
                 ret_ty: type_ref_unit(),
                 cur_fn_idx: i64.from_usize(fi),
                 freestanding: false,
@@ -10722,7 +10810,7 @@ fn cg_find_str_in(xs: Vec<String>, target: str) -> i64 {
     return -1
 }
 
-fn cg_emit_array_bounds_check(proved: bool, idx_tmp: str, arr_len: i64, inout out: StringBuilder, indent: i64) {
+fn cg_emit_array_bounds_check(cg: Cg, proved: bool, idx_tmp: str, arr_len: i64, inout out: StringBuilder, indent: i64) {
     if proved {
         cg_push_indent(inout out, indent)
         out.push_str("/* bounds elided: Z3 PROVED */\n")
@@ -10733,7 +10821,9 @@ fn cg_emit_array_bounds_check(proved: bool, idx_tmp: str, arr_len: i64, inout ou
     out.push_str(idx_tmp)
     out.push_str(", (size_t)")
     out.push_str(arr_len.to_string().as_str())
-    out.push_str("ULL, \"\", 0u);\n")
+    out.push_str("ULL, ")
+    out.push_str(cg.at.as_str())
+    out.push_str(");\n")
 }
 
 fn cg_pop_str_vec_to(inout xs: Vec<String>, target_len: usize) {
@@ -11009,6 +11099,7 @@ fn cg_resolve_closure_at(inout prog: Program, fidx: usize, outer_vars: Vec<VarEn
         loop_depths: Vec.new(),
         scope_depth: 0,
         next_id: 0,
+        at: cg_no_place(),
         ret_ty: fdef.ret_ty,
         cur_fn_idx: i64.from_usize(fidx),
         freestanding: false,
@@ -11356,6 +11447,7 @@ fn cg_resolve_closures(inout prog: Program) {
                 loop_depths: Vec.new(),
                 scope_depth: 0,
                 next_id: 0,
+                at: cg_no_place(),
                 ret_ty: fdef.ret_ty,
                 cur_fn_idx: i64.from_usize(fi),
                 freestanding: false,
@@ -12793,6 +12885,7 @@ fn mono_finish_fn_body(src: Program, inout ms: MonoState, orig_idx: usize, dst_i
         loop_depths: Vec.new(),
         scope_depth: 0,
         next_id: 0,
+        at: cg_no_place(),
         ret_ty: dst_f.ret_ty,
         cur_fn_idx: i64.from_usize(dst_idx),
         freestanding: false,
@@ -12952,6 +13045,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
         loop_depths: Vec.new(),
         scope_depth: 0,
         next_id: 0,
+        at: cg_no_place(),
         ret_ty: type_ref_unit(),
         cur_fn_idx: -1,
         freestanding: false,
@@ -13122,35 +13216,43 @@ fn cg_has_caps(prog: Program) -> bool {
     return false
 }
 
-fn cg_emit_statics_and_externs(prog: Program, inout sb: StringBuilder) {
+// A variable of the whole program. When its functions are compiled in parts, part 0 defines it.
+fn cg_emit_shared(is_split: bool, attrs: str, decl: str, init: str, inout sb: StringBuilder) {
+    if !is_split {
+        sb.push_str(tc_cat("FARO_MAYBE_UNUSED static ", attrs, decl, init, ";\n").as_str())
+        return
+    }
+    sb.push_str(tc_cat("#if FARO_PART + 0 == 0\n", attrs, decl, init, ";\n#else\nextern ").as_str())
+    sb.push_str(tc_cat(attrs, decl, ";\n#endif\n", "", "").as_str())
+}
+
+fn cg_emit_statics_and_externs(prog: Program, is_split: bool, inout sb: StringBuilder) {
     if cg_has_caps(prog) {
-        sb.push_str("typedef struct FaroCap { void *self; int64_t tag; } FaroCap;\nFARO_MAYBE_UNUSED static FARO_THREAD_LOCAL FaroCap faro_caps[")
-        sb.push_str(prog.traits.len().to_string().as_str())
-        sb.push_str("];\n\n")
+        sb.push_str("typedef struct FaroCap { void *self; int64_t tag; } FaroCap;\n")
+        let caps = tc_cat("FARO_THREAD_LOCAL FaroCap faro_caps[", prog.traits.len().to_string().as_str(), "]", "", "")
+        cg_emit_shared(is_split, "", caps.as_str(), "", inout sb)
+        sb.push_str("\n")
     }
     let mut i: usize = 0
     while i < prog.statics.len() {
         let st = prog.statics[i]
-        sb.push_str("FARO_MAYBE_UNUSED static ")
+        let mut attrs = StringBuilder.new()
         if st.align_bytes > 0 {
-            sb.push_str("_Alignas(")
-            sb.push_str(st.align_bytes.to_string().as_str())
-            sb.push_str(") ")
+            attrs.push_str(tc_cat("_Alignas(", st.align_bytes.to_string().as_str(), ") ", "", "").as_str())
         }
         if st.section_name.len() > 0 {
-            sb.push_str("__attribute__((section(")
-            cg_emit_raw_c_str_lit(inout sb, st.section_name.as_str())
-            sb.push_str("))) ")
+            attrs.push_str("__attribute__((section(")
+            cg_emit_raw_c_str_lit(inout attrs, st.section_name.as_str())
+            attrs.push_str("))) ")
         }
-        let mut sname_sb = StringBuilder.new()
-        sname_sb.push_str("faro_stat_")
-        sname_sb.push_str(st.name.as_str())
-        let sname_c = sname_sb.finish()
-        let decl = cg_c_var_decl(prog, st.ty, sname_c.as_str())
-        sb.push_str(decl.as_str())
-        sb.push_str(" = ")
-        cg_emit_static_init_expr(prog, st.init_expr, st.ty, inout sb)
-        sb.push_str(";\n")
+        let decl = cg_c_var_decl(prog, st.ty, tc_cat("faro_stat_", st.name.as_str(), "", "", "").as_str())
+        let mut init = StringBuilder.new()
+        init.push_str(" = ")
+        cg_emit_static_init_expr(prog, st.init_expr, st.ty, inout init)
+        // Each part can have its own copy of a constant, which the C compiler then sees through.
+        let k = st.ty.kind
+        let is_const = !st.is_mut && st.section_name.len() == 0 && (cg_is_int_kind(k) || k == TypeKind.TyBool || k == TypeKind.TyF64 || k == TypeKind.TyF32 || k == TypeKind.TyChar || k == TypeKind.TyStr)
+        cg_emit_shared(is_split && !is_const, attrs.finish().as_str(), decl.as_str(), init.finish().as_str(), inout sb)
         i = i + 1
     }
     if prog.statics.len() > 0 {
@@ -13212,6 +13314,19 @@ fn cg_emit_statics_and_externs(prog: Program, inout sb: StringBuilder) {
     }
 }
 
+// Large programs are compiled in parts of at least this much C, at the same time.
+const CG_PART_BYTES: usize = 600000
+const CG_PART_START: static str = "#if !defined(FARO_PART) || FARO_PART == "
+
+// The name decides, so that a change in one part leaves the borders of the others alone.
+fn cg_ends_part(name: str) -> bool {
+    let mut h: u32 = 7
+    for b in name.bytes() {
+        h = u32.wrapping_add(u32.wrapping_mul(h, 31), u32.from_u8(b))
+    }
+    return h % 4 == 0
+}
+
 fn cg_emit_c11_impl(
     raw_prog: Program,
     check_leaks: bool,
@@ -13233,27 +13348,13 @@ fn cg_emit_c11_impl(
     cg_emit_prelude(inout sb, freestanding, panic_idx >= 0, test_mode)
     cg_emit_types(prog, opt_inners, res_pairs, fn_tys, freestanding, inout sb)
     cg_emit_closure_envs(prog, freestanding, inout sb)
-    cg_emit_statics_and_externs(prog, inout sb)
-
-    let mut i: usize = 0
-    while i < prog.fns.len() {
-        let fdef = prog.fns[i]
-        if !((freestanding || lib_mode) && (fdef.is_test || fdef.is_bench)) {
-            cg_emit_fn_sig(prog, fdef, freestanding, lib_mode, inout sb)
-            sb.push_str(";\n")
-        }
-        i = i + 1
-    }
-    if prog.fns.len() > 0 {
-        sb.push_str("\n")
-    }
-
     let mut cg = Cg(
         vars: Vec.new(),
         defers: Vec.new(),
         loop_depths: Vec.new(),
         scope_depth: 0,
         next_id: 0,
+        at: cg_no_place(),
         ret_ty: type_ref_unit(),
         cur_fn_idx: -1,
         freestanding: freestanding,
@@ -13266,7 +13367,8 @@ fn cg_emit_c11_impl(
     )
 
     let mut bodies_sb = StringBuilder.new()
-    i = 0
+    let mut parts: Vec<String> = Vec.new()
+    let mut i: usize = 0
     let reads_pure = cg_read_methods_are_pure(prog)
     while i < prog.fns.len() {
         let fdef = prog.fns[i]
@@ -13276,6 +13378,9 @@ fn cg_emit_c11_impl(
             cg_scan_mutated_range(prog, if reads_pure { 1 } else { 0 }, fdef.body_stmt_start, fdef.body_stmt_len, inout mutated)
             cg.mutated = mutated
             cg.cur_file_name = fdef.file_name
+            cg.next_id = 0
+            cg.at = cg_no_place()
+            cg_set_place(inout cg, fdef.decl_line + 1)
             if debug_lines && fdef.file_name.len() > 0 && !ast_str_eq(fdef.file_name.as_str(), ast_made_file()) {
                 cg_emit_line_directive(inout bodies_sb, fdef.decl_line + 1, fdef.file_name.as_str())
             }
@@ -13283,13 +13388,53 @@ fn cg_emit_c11_impl(
             bodies_sb.push_str(" {\n")
             cg_emit_fn_body(prog, inout cg, fdef, inout bodies_sb)
             bodies_sb.push_str("}\n\n")
+            if !freestanding && !lib_mode && bodies_sb.len() > CG_PART_BYTES && cg_ends_part(fdef.name.as_str()) {
+                let mut part = StringBuilder.new()
+                part.push_str(cg.extra_decls.finish().as_str())
+                part.push_str(bodies_sb.finish().as_str())
+                parts.push(part.finish())
+                cg.extra_decls = StringBuilder.new()
+                bodies_sb = StringBuilder.new()
+            }
         }
         i = i + 1
     }
-    let extra_s = cg.extra_decls.finish()
-    sb.push_str(extra_s.as_str())
-    let bodies_s = bodies_sb.finish()
-    sb.push_str(bodies_s.as_str())
+    let mut last = StringBuilder.new()
+    last.push_str(cg.extra_decls.finish().as_str())
+    last.push_str(bodies_sb.finish().as_str())
+    parts.push(last.finish())
+
+    cg_emit_statics_and_externs(prog, parts.len() > 1, inout sb)
+
+    i = 0
+    while i < prog.fns.len() {
+        let fdef = prog.fns[i]
+        if !((freestanding || lib_mode) && (fdef.is_test || fdef.is_bench)) {
+            cg_emit_fn_sig(prog, fdef, freestanding, lib_mode, inout sb)
+            sb.push_str(";\n")
+        }
+        i = i + 1
+    }
+    if prog.fns.len() > 0 {
+        sb.push_str("\n")
+    }
+
+    if parts.len() == 1 {
+        sb.push_str(parts[0].as_str())
+    } else {
+        // `-DFARO_PART=n` compiles one part, and nothing defined compiles all of them.
+        i = 0
+        while i < parts.len() {
+            sb.push_str(CG_PART_START)
+            sb.push_str((i + 1).to_string().as_str())
+            sb.push_str("\n")
+            sb.push_str(parts[i].as_str())
+            sb.push_str("#endif\n")
+            i = i + 1
+        }
+        sb.push_str(CG_PART_START)
+        sb.push_str("0\n")
+    }
 
     if freestanding && panic_idx >= 0 {
         let pfn = prog.fns[usize.from_i64(panic_idx)]
@@ -13578,6 +13723,9 @@ fn cg_emit_c11_impl(
         sb.push_str("    return 0;\n")
     }
     sb.push_str("}\n")
+    if parts.len() > 1 {
+        sb.push_str("#endif\n")
+    }
 
     return sb.finish()
 }

@@ -49,6 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The WebAssembly and ARM64 backends compile floats, `str`, structs, enums, tuples, `Option`, `Result`, `match`, `?`, `inout`, generics, methods and every integer type. They used to handle only functions on numbers up to 64 bits. A note names each public function that they leave out, and why.
 - `faroc build --emit=x64-obj`, `--emit=x64-elf` and `--emit=arm64-elf` write objects for Intel Macs and for Linux. All native objects come from one code generator, which gives registers to the locals that are used most.
 - `faroc build --emit=wasi` compiles a program with text and console output into a module that a WASI host runs.
+- Large programs are compiled in parts, up to four at a time, and `.faro-cache/obj` keeps each part. After a change inside one function only its part is compiled again: for `faroc` itself 3.5 s instead of 20.8 s, and 9.8 s from scratch.
 - `faroc audit --sbom <pkg_dir>` prints a reproducible CycloneDX 1.5 SBOM with the source hash, capabilities and unsafe blocks of every package.
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
 
@@ -60,6 +61,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** calling an `extern` function needs `uses [Ffi]`, as the specification says, and `@export("C")` exports the function under its own name instead of `C`.
 - Checked arithmetic is inlined from the new header `runtime/faro_arith.h`. The generated C and the runtime need GCC or Clang for the overflow builtins.
 - Reads that only borrow no longer touch reference counts, struct fields are ordered by alignment, and the ARM64 backend keeps locals in registers. See the [measurements](docs/benchmarks/safety_perf_report.md).
+- A failed check, `assert` or `panic` names the line of the Faro source: `faro trap [assert]: assertion failed at main.faro:12`. It used to name a line of the generated C file, or nothing.
+- Freed blocks up to 256 bytes are kept for the next object of the same thread, and texts of one byte need none. Programs that make many small objects take 20 to 60 % less time. `--hardened` turns this off.
 - The runtime and std packages limit input sizes, nesting and memory use, and resist hash flooding.
 - `--verify-elide` removes only the individual checks that were proved. It used to remove every check in a proved function, including `require`.
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.

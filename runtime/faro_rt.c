@@ -129,7 +129,13 @@ static uint64_t faro_init_hash_seed_value(void) {
     return seed;
 }
 
+/* Texts of one byte, which need no block of their own. */
+static char faro_g_byte_texts[256][2];
+
 static void faro_rt_init_once_impl(void) {
+    for (int b = 0; b < 256; b += 1) {
+        faro_g_byte_texts[b][0] = (char)(unsigned char)b;
+    }
     faro_g_max_heap_bytes = faro_parse_heap_limit_env();
     faro_g_hash_seed = faro_init_hash_seed_value();
 }
@@ -210,13 +216,123 @@ FARO_COLD_NORETURN void faro_trap(const char *kind, const char *msg, const char 
     exit(101);
 }
 
+/* Freed blocks of up to FARO_BLOCK_MAX bytes wait here, by size, for the next object of the same
+ * thread. The sanitizers and `--hardened` need every block to go through malloc and free. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define FARO_NO_BLOCK_CACHE 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || !FARO_HOST_POSIX
+#define FARO_NO_BLOCK_CACHE 1
+#endif
+
+#ifdef FARO_NO_BLOCK_CACHE
+static inline size_t faro_block_size(size_t total) {
+    return total;
+}
+
+static inline void *faro_block_get(size_t total) {
+    return malloc(total);
+}
+
+static inline void faro_block_put(void *block, size_t total) {
+    (void)total;
+    free(block);
+}
+#else
+#define FARO_BLOCK_MAX 256u
+#define FARO_BLOCK_KEEP 64u
+
+typedef struct FaroBlock {
+    struct FaroBlock *next;
+} FaroBlock;
+
+typedef struct FaroBlockCache {
+    FaroBlock *free[FARO_BLOCK_MAX / 16u + 1u];
+    uint32_t count[FARO_BLOCK_MAX / 16u + 1u];
+} FaroBlockCache;
+
+/* Only a pointer: thread-local memory can be gone before faro_blocks_drop runs. */
+static FARO_THREAD_LOCAL FaroBlockCache *faro_t_blocks;
+
+/* What to ask malloc for, so that the block fits every object of its size class later. */
+static inline size_t faro_block_size(size_t total) {
+    return total <= FARO_BLOCK_MAX ? (total + 15u) / 16u * 16u : total;
+}
+static pthread_key_t faro_g_blocks_key;
+static pthread_once_t faro_g_blocks_once = PTHREAD_ONCE_INIT;
+static bool faro_g_blocks_ok = false;
+
+static void faro_blocks_drop(void *arg) {
+    FaroBlockCache *c = (FaroBlockCache *)arg;
+    faro_t_blocks = NULL;
+    for (size_t i = 0u; i < sizeof(c->free) / sizeof(c->free[0]); i += 1u) {
+        FaroBlock *b = c->free[i];
+        while (b != NULL) {
+            FaroBlock *next = b->next;
+            free(b);
+            b = next;
+        }
+    }
+    free(c);
+}
+
+static void faro_blocks_make_key(void) {
+    faro_g_blocks_ok = pthread_key_create(&faro_g_blocks_key, faro_blocks_drop) == 0;
+}
+
+static FaroBlockCache *faro_blocks_new(void) {
+    pthread_once(&faro_g_blocks_once, faro_blocks_make_key);
+    FaroBlockCache *c = faro_g_blocks_ok ? (FaroBlockCache *)calloc(1u, sizeof(FaroBlockCache)) : NULL;
+    if (c != NULL && pthread_setspecific(faro_g_blocks_key, c) != 0) {
+        free(c);
+        c = NULL;
+    }
+    faro_t_blocks = c;
+    return c;
+}
+
+static inline void *faro_block_get(size_t total) {
+    size_t size = faro_block_size(total);
+    if (size > FARO_BLOCK_MAX) {
+        return malloc(size);
+    }
+    size_t cls = size / 16u;
+    FaroBlockCache *c = faro_t_blocks;
+    FaroBlock *b = c != NULL ? c->free[cls] : NULL;
+    if (b == NULL) {
+        return malloc(size);
+    }
+    c->free[cls] = b->next;
+    c->count[cls] -= 1u;
+    return b;
+}
+
+static inline void faro_block_put(void *block, size_t total) {
+    size_t cls = (total + 15u) / 16u;
+    FaroBlockCache *c = faro_t_blocks;
+    if (c == NULL && total <= FARO_BLOCK_MAX) {
+        c = faro_blocks_new();
+    }
+    if (total > FARO_BLOCK_MAX || c == NULL || c->count[cls] >= FARO_BLOCK_KEEP) {
+        free(block);
+        return;
+    }
+    FaroBlock *b = (FaroBlock *)block;
+    b->next = c->free[cls];
+    c->free[cls] = b;
+    c->count[cls] += 1u;
+}
+#endif
+
 void *faro_rc_alloc(size_t payload_size, uint32_t tag, FaroDropFn drop_fn) {
     if (payload_size > SIZE_MAX - sizeof(FaroRcHeader)) {
         faro_trap("overflow", "allocation size overflow", __FILE__, (uint32_t)__LINE__);
     }
     size_t total = sizeof(FaroRcHeader) + payload_size;
     faro_heap_reserve(total);
-    FaroRcHeader *hdr = (FaroRcHeader *)malloc(total);
+    FaroRcHeader *hdr = (FaroRcHeader *)faro_block_get(total);
     if (hdr == NULL) {
         faro_heap_release(total);
         faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
@@ -238,7 +354,7 @@ static void faro_rc_free(void *payload) {
     }
     atomic_fetch_sub_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
     faro_heap_release(total);
-    free(hdr);
+    faro_block_put(hdr, total);
 }
 
 /* Set before the first thread starts and never cleared. From then on every count is atomic: marking
@@ -354,6 +470,10 @@ FaroStr faro_str_from_bytes(const char *bytes, size_t len) {
     }
     if (len == SIZE_MAX) {
         faro_trap("overflow", "string length overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    if (len < 2u) {
+        faro_rt_ensure_init();
+        return faro_str_static(len == 0u ? "" : faro_g_byte_texts[(unsigned char)bytes[0]], len);
     }
     char *buf = (char *)faro_rc_alloc(len + 1u, FARO_TAG_STR, NULL);
     if (len > 0u && bytes != NULL) {
@@ -759,7 +879,7 @@ static void *faro_rt_malloc(size_t size) {
     }
     size_t total = sizeof(FaroHeapHdr) + size;
     faro_heap_reserve(total);
-    FaroHeapHdr *hdr = (FaroHeapHdr *)malloc(total);
+    FaroHeapHdr *hdr = (FaroHeapHdr *)faro_block_get(total);
     if (hdr == NULL) {
         faro_heap_release(total);
         faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
@@ -779,7 +899,7 @@ static void *faro_rt_calloc(size_t count, size_t elem_size) {
     }
     size_t total = sizeof(FaroHeapHdr) + payload;
     faro_heap_reserve(total);
-    FaroHeapHdr *hdr = (FaroHeapHdr *)calloc(1u, total);
+    FaroHeapHdr *hdr = (FaroHeapHdr *)calloc(1u, faro_block_size(total));
     if (hdr == NULL) {
         faro_heap_release(total);
         faro_trap("oom", "out of memory", __FILE__, (uint32_t)__LINE__);
@@ -795,7 +915,7 @@ static void faro_rt_free(void *ptr) {
         size_t total = sizeof(FaroHeapHdr) + hdr->size;
         atomic_fetch_sub_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
         faro_heap_release(total);
-        free(hdr);
+        faro_block_put(hdr, total);
     }
 }
 
@@ -815,7 +935,7 @@ static void *faro_rt_realloc(void *ptr, size_t new_size) {
     if (new_size > old_size) {
         faro_heap_reserve(new_size - old_size);
     }
-    FaroHeapHdr *nhdr = (FaroHeapHdr *)realloc(hdr, sizeof(FaroHeapHdr) + new_size);
+    FaroHeapHdr *nhdr = (FaroHeapHdr *)realloc(hdr, faro_block_size(sizeof(FaroHeapHdr) + new_size));
     if (nhdr == NULL) {
         if (new_size > old_size) {
             faro_heap_release(new_size - old_size);
@@ -4186,7 +4306,12 @@ bool faro_process_exec(
         }
         return false;
     }
-    (void)fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
+    /* A process that another thread starts must not keep these open. */
+    for (size_t j = 0u; j < 2u; j += 1u) {
+        (void)fcntl(out_pipe[j], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(err_pipe[j], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(exec_pipe[j], F_SETFD, FD_CLOEXEC);
+    }
 
     pid_t pid = fork();
     if (pid < 0) {

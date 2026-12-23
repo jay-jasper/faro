@@ -84,6 +84,34 @@ fn run() -> i64 uses [Alloc] {
     return total
 }
 """,
+    "small lists (3M of 4 numbers)": """fn four(i: i64) -> Vec<i64> uses [Alloc] {
+    let mut v: Vec<i64> = Vec.new()
+    v.push(i)
+    v.push(i + 1)
+    v.push(i + 2)
+    v.push(i + 3)
+    return v
+}
+fn run() -> i64 uses [Alloc] {
+    let mut total: i64 = 0
+    for i in 0..3000000 {
+        let v = four(i)
+        total = total + v[3] - v[1]
+    }
+    return total
+}
+""",
+    "characters as texts (5M)": """fn run() -> i64 uses [Alloc] {
+    let s = "abcdefghij"
+    let mut total: i64 = 0
+    for i in 0..5000000 {
+        let at = usize.from_i64(i % 10)
+        let c = s.slice(at, at + 1).to_string()
+        if c.as_str() == "c" { total = total + 1 }
+    }
+    return total
+}
+""",
 }
 
 

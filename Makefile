@@ -365,6 +365,7 @@ test-obj-cache: build/faroc
 		for i in $$(seq 1 400); do touch .faro-cache/obj/old$$i.o; done; \
 		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 2; test "$$(./m)" = "10 42 30"; \
 		echo "obj cache: ok"
+	python3 tools/build_parts_test.py ./build/faroc
 
 test-diff: build/faroc
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 1

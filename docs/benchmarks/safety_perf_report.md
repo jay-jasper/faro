@@ -27,6 +27,18 @@
 - `+`, `-` and `*` now trap on overflow, signed and unsigned, which the old compiler left unchecked. The checks are inlined, so loops do not get slower. Recursion that does little but add pays about 20%.
 - Where `faroc verify` proves that a check cannot fail, `--verify-elide` removes it.
 
+## Small objects
+
+A later measurement (2026-12-23, least CPU time of 3 rounds) compares the runtime before and after it began to keep freed blocks of up to 256 bytes per thread:
+
+| Workload | before | after | after / before |
+| --- | ---: | ---: | ---: |
+| strings (3M short ones) | 0.451 s | 0.356 s | 0.79 |
+| small lists (3M of 4 numbers) | 0.187 s | 0.127 s | 0.68 |
+| characters as texts (5M) | 0.149 s | 0.061 s | 0.40 |
+
+Texts are not stored inside the `String` value itself: views (`str`) and C code hold the address of the bytes, which would change whenever the value moves.
+
 ## Run it again
 
 ```bash
