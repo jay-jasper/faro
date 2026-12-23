@@ -338,6 +338,17 @@ fn toml_add_entry(inout p: TomlParser, section: str, key: str, kind: TomlKind, s
         toml_fail(inout p, "too many entries")
         return
     }
+    // Tables in tables can add up to more than one header may hold.
+    let mut segments: i64 = 1
+    for i in 0..section.len() {
+        if section.byte_at(i) == 0x2E {
+            segments = segments + 1
+        }
+    }
+    if segments >= 32 {
+        toml_fail(inout p, "key path depth exceeded")
+        return
+    }
     if toml_has_entry(p.doc, section, key) {
         toml_fail(inout p, "duplicate key")
         return

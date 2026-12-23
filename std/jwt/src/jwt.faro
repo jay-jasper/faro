@@ -79,6 +79,8 @@ pub fn base64url_decode_str(s: str) -> Option<String> uses [Alloc] {
         }
         sb.push_byte(u8.from_i64(v0 * 4 + (v1 / 16)))
         if rem == 2 {
+            // There is one way to write each value, or a token could be changed and stay valid.
+            ok = v1 % 16 == 0
             break
         }
         let v2 = jwt_b64url_val(s.byte_at(i + 2))
@@ -88,6 +90,7 @@ pub fn base64url_decode_str(s: str) -> Option<String> uses [Alloc] {
         }
         sb.push_byte(u8.from_i64((v1 % 16) * 16 + (v2 / 4)))
         if rem == 3 {
+            ok = v2 % 4 == 0
             break
         }
         let v3 = jwt_b64url_val(s.byte_at(i + 3))

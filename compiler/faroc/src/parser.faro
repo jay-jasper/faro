@@ -2,6 +2,9 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: i64,
+    // How high the tree is that was parsed since the last `p_enter_depth`, and the same for those around it.
+    height: i64,
+    heights: Vec<i64>,
     has_error: bool,
     error_msg: String,
     error_line: i64,
@@ -26,6 +29,8 @@ fn p_new(text: str) -> Parser uses [Alloc] {
         tokens: lex_tokens(text),
         pos: 0,
         depth: 0,
+        height: 0,
+        heights: Vec.new(),
         has_error: false,
         error_msg: "".to_string(),
         error_line: 0,
@@ -139,12 +144,28 @@ fn p_enter_depth(inout p: Parser) -> bool {
         p_fail(inout p, p_cur(p), "E_RECURSION_LIMIT: maximum parser recursion depth (256) exceeded")
         return false
     }
+    p.heights.push(p.height)
+    p.height = 0
     return true
 }
 
 fn p_leave_depth(inout p: Parser) {
     if p.depth > 0 {
         p.depth = p.depth - 1
+    }
+    p_link(inout p)
+    match p.heights.pop() {
+        Some(outer) => p.height = if outer > p.height { outer } else { p.height },
+        None => {},
+    }
+}
+
+// One more node on top of what was parsed: `a + b + c` is a tree as high as it is long, and every later
+// pass goes down to its first leaf.
+fn p_link(inout p: Parser) {
+    p.height = p.height + 1
+    if p.height > 256 && !p.has_error {
+        p_fail(inout p, p_cur(p), "E_RECURSION_LIMIT: more than 256 operators, calls or 'else if' in one chain; split it up")
     }
 }
 
@@ -699,6 +720,7 @@ fn p_error_set(inout prog: Program, members: Vec<TypeRef>) -> TypeRef {
             has_payload: true,
             tp_start: 0,
             tp_len: 0,
+            file_name: prog.cur_file,
             decl_line: 0,
             decl_col: 0,
         ))
@@ -1611,6 +1633,7 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
             let scope = p_parse_scope(inout p, inout prog, expr_id, member.as_str())
             if scope >= 0 {
                 expr_id = scope
+                p_link(inout p)
                 continue
             }
             if p_eat(inout p, TokKind.LParen) {
@@ -1762,6 +1785,7 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
         } else {
             break
         }
+        p_link(inout p)
     }
     return expr_id
 }
@@ -1797,6 +1821,7 @@ fn p_parse_cast(inout p: Parser, inout prog: Program, allow_struct_lit: bool) ->
     while !p.has_error && p_eat(inout p, TokKind.KwAs) {
         let ty = p_parse_type_ref(inout p, inout prog)
         expr_id = p_make_expr_cast(inout prog, expr_id, ty)
+        p_link(inout p)
     }
     return expr_id
 }
@@ -1807,12 +1832,15 @@ fn p_parse_mul(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> 
         if p_eat(inout p, TokKind.Star) {
             let right = p_parse_cast(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "*", left, right)
+            p_link(inout p)
         } else if p_eat(inout p, TokKind.Slash) {
             let right = p_parse_cast(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "/", left, right)
+            p_link(inout p)
         } else if p_eat(inout p, TokKind.Percent) {
             let right = p_parse_cast(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "%", left, right)
+            p_link(inout p)
         } else {
             break
         }
@@ -1826,9 +1854,11 @@ fn p_parse_add(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> 
         if p_eat(inout p, TokKind.Plus) {
             let right = p_parse_mul(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "+", left, right)
+            p_link(inout p)
         } else if p_eat(inout p, TokKind.Minus) {
             let right = p_parse_mul(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "-", left, right)
+            p_link(inout p)
         } else {
             break
         }
@@ -1842,9 +1872,11 @@ fn p_parse_shift(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -
         if p_eat(inout p, TokKind.Shl) {
             let right = p_parse_add(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "<<", left, right)
+            p_link(inout p)
         } else if p_eat(inout p, TokKind.Shr) {
             let right = p_parse_add(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, ">>", left, right)
+            p_link(inout p)
         } else {
             break
         }
@@ -1857,6 +1889,7 @@ fn p_parse_bitand(inout p: Parser, inout prog: Program, allow_struct_lit: bool) 
     while !p.has_error && p_eat(inout p, TokKind.Amp) {
         let right = p_parse_shift(inout p, inout prog, allow_struct_lit)
         left = p_make_expr_binary(inout prog, "&", left, right)
+        p_link(inout p)
     }
     return left
 }
@@ -1866,6 +1899,7 @@ fn p_parse_bitxor(inout p: Parser, inout prog: Program, allow_struct_lit: bool) 
     while !p.has_error && p_eat(inout p, TokKind.Caret) {
         let right = p_parse_bitand(inout p, inout prog, allow_struct_lit)
         left = p_make_expr_binary(inout prog, "^", left, right)
+        p_link(inout p)
     }
     return left
 }
@@ -1875,6 +1909,7 @@ fn p_parse_bitor(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -
     while !p.has_error && p_eat(inout p, TokKind.Pipe) {
         let right = p_parse_bitxor(inout p, inout prog, allow_struct_lit)
         left = p_make_expr_binary(inout prog, "|", left, right)
+        p_link(inout p)
     }
     return left
 }
@@ -1885,15 +1920,19 @@ fn p_parse_cmp(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> 
         if p_eat(inout p, TokKind.Lt) {
             let right = p_parse_bitor(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "<", left, right)
+            p_link(inout p)
         } else if p_eat(inout p, TokKind.LtEq) {
             let right = p_parse_bitor(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "<=", left, right)
+            p_link(inout p)
         } else if p_eat(inout p, TokKind.Gt) {
             let right = p_parse_bitor(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, ">", left, right)
+            p_link(inout p)
         } else if p_eat(inout p, TokKind.GtEq) {
             let right = p_parse_bitor(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, ">=", left, right)
+            p_link(inout p)
         } else {
             break
         }
@@ -1907,9 +1946,11 @@ fn p_parse_eq(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> i
         if p_eat(inout p, TokKind.EqEq) {
             let right = p_parse_cmp(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "==", left, right)
+            p_link(inout p)
         } else if p_eat(inout p, TokKind.BangEq) {
             let right = p_parse_cmp(inout p, inout prog, allow_struct_lit)
             left = p_make_expr_binary(inout prog, "!=", left, right)
+            p_link(inout p)
         } else {
             break
         }
@@ -1922,6 +1963,7 @@ fn p_parse_and(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> 
     while !p.has_error && p_eat(inout p, TokKind.AmpAmp) {
         let right = p_parse_eq(inout p, inout prog, allow_struct_lit)
         left = p_make_expr_binary(inout prog, "&&", left, right)
+        p_link(inout p)
     }
     return left
 }
@@ -1931,6 +1973,7 @@ fn p_parse_or(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> i
     while !p.has_error && p_eat(inout p, TokKind.PipePipe) {
         let right = p_parse_and(inout p, inout prog, allow_struct_lit)
         left = p_make_expr_binary(inout prog, "||", left, right)
+        p_link(inout p)
     }
     return left
 }
@@ -2049,6 +2092,7 @@ fn p_parse_if_expr(inout p: Parser, inout prog: Program) -> i64 {
     let _ = p_expect(inout p, TokKind.KwElse, "'else'")
     let mut else_blk: i64 = -1
     if p_at(p, TokKind.KwIf) {
+        p_link(inout p)
         else_blk = p_parse_if_expr(inout p, inout prog)
     } else {
         else_blk = p_parse_block_expr(inout p, inout prog)
@@ -2086,6 +2130,7 @@ fn p_parse_if_stmt(inout p: Parser, inout prog: Program) -> i64 {
     let mut else_len: i64 = 0
     if p_eat(inout p, TokKind.KwElse) {
         if p_at(p, TokKind.KwIf) {
+            p_link(inout p)
             let elif_id = p_parse_if_stmt(inout p, inout prog)
             let mut single: Vec<i64> = Vec.new()
             single.push(elif_id)
@@ -3096,6 +3141,7 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program, is_pub: bool) {
         has_payload: has_payload,
         tp_start: tps.start,
         tp_len: tps.len,
+        file_name: prog.cur_file,
         decl_line: name_tok.line,
         decl_col: name_tok.col,
     ))
@@ -3497,6 +3543,7 @@ fn p_parse_trait_def(inout p: Parser, inout prog: Program, is_pub: bool) {
         is_cap: is_cap,
         method_start: mstart,
         method_len: mcount,
+        file_name: prog.cur_file,
         decl_line: name_tok.line,
         decl_col: name_tok.col,
     ))
@@ -3593,6 +3640,7 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
             type_name: type_name.as_str().to_string(),
             fn_start: i64.from_usize(prog.fns.len()),
             fn_len: 0,
+            file_name: prog.cur_file,
             decl_line: first_tok.line,
             decl_col: first_tok.col,
         ))

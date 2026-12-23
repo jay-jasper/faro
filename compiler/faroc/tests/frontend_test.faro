@@ -2831,3 +2831,67 @@ fn test_registry_set_dependency() {
     let first = reg_set_dependency("[package]\nname = \"version\"\n", "version", "3.0.0")
     assert(first.as_str().eq("[package]\nname = \"version\"\n\n[dependencies]\nversion = \"3.0.0\"\n"))
 }
+
+// Found by fuzzing: code made for a type that is not known did not parse, and what was made after it was missing.
+@test
+fn test_values_of_unknown_type() {
+    let srcs = [
+        "fn main() { assert(Ok(1) == Ok(2)) }",
+        "fn main() {\n let x = None\n assert(x == None)\n}",
+        "fn main() {\n let y = Ok(zz)\n assert(y == Ok(3))\n task.scope(|s| { s.spawn_parallel(|| { for i in y { } }) })\n}",
+    ]
+    for src in srcs {
+        let mut prog = program_new()
+        parse_into_program(src, inout prog)
+        let diags = check_program_all(inout prog)
+        assert(diags.len() > 0 && !diags[0].msg.contains("?"))
+    }
+}
+
+// Later passes go down a chain by recursion, so its length has a limit instead of a crash.
+@test
+fn test_long_chains() {
+    for n in [60, 250, 257, 20000] {
+        let mut sum = StringBuilder.new()
+        sum.push_str("fn main() {\n let a = 1\n let b = a")
+        let mut calls = StringBuilder.new()
+        calls.push_str("struct A { x: i64 }\nimpl A { fn f(self) -> A { return self } }\nfn main() {\n let a = A(x: 1)\n let b = a")
+        let mut ifs = StringBuilder.new()
+        ifs.push_str("fn main() {\n let a = 1\n ")
+        for _ in 0..n {
+            sum.push_str(" + a")
+            calls.push_str(".f()")
+            ifs.push_str("if a == 2 { } else ")
+        }
+        sum.push_str("\n}")
+        calls.push_str("\n}")
+        ifs.push_str("{ }\n}")
+        for src in [sum.finish(), calls.finish(), ifs.finish()] {
+            let mut prog = program_new()
+            parse_into_program(src.as_str(), inout prog)
+            if n > 256 {
+                assert(prog.error_msg.contains("E_RECURSION_LIMIT"))
+            } else {
+                assert(prog.error_msg.len() == 0 && check_program_all(inout prog).len() == 0)
+                // AddressSanitizer makes the stack frames many times larger; fuzz_compiler.py has the long one.
+                assert(n > 60 || emit_c11_program_opts(prog, false, false, []).len() > 0)
+            }
+        }
+    }
+}
+
+@test
+fn test_character_literals_are_utf8() {
+    for src in ["'\xC3\n'", "'\x80\x80'", "'\xC0\x80'", "'\xFD\x80\x80\x80'"] {
+        assert(lex_tokens(src)[0].kind == TokKind.Error)
+    }
+    assert(lex_tokens("'é'")[0].kind == TokKind.CharLit && lex_tokens("'😀'")[0].kind == TokKind.CharLit)
+}
+
+// Found by fuzzing: a generic type with too few arguments.
+@test
+fn test_too_few_type_arguments() {
+    let mut prog = program_new()
+    parse_into_program("enum E<A, B> { L(A), R(B) }\nfn f(e: E<i64>) -> i64 {\n match e { E.L(a) => return a, E.R(b) => return b }\n}", inout prog)
+    assert(check_program_all(inout prog).len() > 0)
+}

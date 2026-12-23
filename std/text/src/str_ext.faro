@@ -17,6 +17,24 @@ fn str_match_at(hay: str, offset: usize, needle: str) -> bool {
     return true
 }
 
+// Whether `at` is inside of a character, where `slice` refuses to cut. A needle that is no whole text,
+// such as one byte of a character, could be found there.
+fn str_cuts_char(s: str, at: usize) -> bool {
+    if at >= s.len() || s.byte_at(at) & 0xC0 != 0x80 {
+        return false
+    }
+    let mut k: usize = 1
+    while k <= 3 && k <= at {
+        let b = s.byte_at(at - k)
+        if b & 0xC0 != 0x80 {
+            let len: usize = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+            return len > k
+        }
+        k = k + 1
+    }
+    return false
+}
+
 fn str_index_of_from(hay: str, needle: str, start: usize) -> i64 {
     let hlen = hay.len()
     let nlen = needle.len()
@@ -32,7 +50,7 @@ fn str_index_of_from(hay: str, needle: str, start: usize) -> i64 {
     let limit = hlen - nlen
     let mut i = start
     while i <= limit {
-        if str_match_at(hay, i, needle) {
+        if str_match_at(hay, i, needle) && !str_cuts_char(hay, i) && !str_cuts_char(hay, i + nlen) {
             return i64.from_usize(i)
         }
         i = i + 1

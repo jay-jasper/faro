@@ -1,0 +1,70 @@
+// Put into a copy of std/http by `make test-fuzz-cover`, since it calls private functions.
+pub fn fuzz_hpack(data: str) uses [Alloc] {
+    let mut d = hpack_decoder_new()
+    let mut is_cut = false
+    match hpack_decode(inout d, data, 16384, inout is_cut) {
+        Some(fields) => {
+            if is_cut { return }
+            let mut again = hpack_decoder_new()
+            match hpack_decode(inout again, hpack_encode(fields).as_str(), 1000000, inout is_cut) {
+                Some(same) => {
+                    assert(same.len() == fields.len())
+                    for i in 0..same.len() {
+                        assert(same[i].name.eq(fields[i].name.as_str()) && same[i].value.eq(fields[i].value.as_str()))
+                    }
+                },
+                None => assert(false),
+            }
+        },
+        None => {},
+    }
+}
+
+fn fuzz_answer(inout x: HttpExchange) uses [Alloc, Async, Clock, Net] {
+    let path = x.path
+    if path.as_str().eq("/echo") {
+        match http_body(inout x, 3000) {
+            Ok(body) => { let _ = http_reply(inout x, 200, "text/plain", body.as_str()) },
+            Err(_) => { let _ = http_reply(inout x, 413, "text/plain", "too long") },
+        }
+    } else if path.as_str().eq("/parts") {
+        let _ = http_start(inout x, 200, "text/plain")
+        while true {
+            match http_next(inout x) {
+                Ok(part) => {
+                    if part.len() == 0 { break }
+                    let _ = http_write(inout x, part.as_str())
+                },
+                Err(_) => return,
+            }
+        }
+    } else if path.as_str().len() < 20 {
+        let _ = http_put_header(inout x, "X-Path", path.as_str())
+        let _ = http_reply(inout x, 200, "text/plain", "hello")
+    }
+}
+
+pub fn fuzz_connection(fd: i32) uses [Alloc, Async, Clock, Net] {
+    let limits = HttpLimits(head: 2000, idle_ms: 1000, connections: 1, streams: 8)
+    let server = HttpServer(fd: -1, limits: limits, stopping: AtomicI64.new(0))
+    task.scope(|s| {
+        s.spawn(|| http_connection(server, |inout x: HttpExchange| fuzz_answer(inout x).await, fd, AtomicI64.new(-1)).await)
+    })
+}
+
+pub fn fuzz_h2_seed(path: str, body: str) -> String uses [Alloc] {
+    let mut fields: Vec<HttpHeader> = []
+    fields.push(HttpHeader(name: ":method".to_string(), value: "POST".to_string()))
+    fields.push(HttpHeader(name: ":scheme".to_string(), value: "http".to_string()))
+    fields.push(HttpHeader(name: ":path".to_string(), value: path.to_string()))
+    fields.push(HttpHeader(name: "x-a".to_string(), value: "b".to_string()))
+    let mut out = StringBuilder.new()
+    out.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    out.push_str(h2_frame(4, 0, 0, "\0\x03\0\0\0\x05").as_str())
+    out.push_str(h2_frame(1, 4, 1, hpack_encode(fields).as_str()).as_str())
+    out.push_str(h2_frame(0, 1, 1, body).as_str())
+    out.push_str(h2_number_frame(8, 0, 1000).as_str())
+    out.push_str(h2_frame(1, 5, 3, hpack_encode(fields).as_str()).as_str())
+    out.push_str(h2_frame(6, 0, 0, "12345678").as_str())
+    return out.finish()
+}

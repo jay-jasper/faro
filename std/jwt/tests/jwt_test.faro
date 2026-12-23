@@ -266,3 +266,9 @@ fn test_jwt_claims() {
         assert(claims_error(bad).as_str().eq("invalid payload json"))
     }
 }
+
+@test
+fn test_base64url_has_one_form() {
+    assert(base64url_decode_str("aA").is_some() && base64url_decode_str("aB").is_none())
+    assert(base64url_decode_str("aGU").is_some() && base64url_decode_str("aGV").is_none())
+}

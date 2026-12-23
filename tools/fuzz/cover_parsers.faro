@@ -1,0 +1,273 @@
+// What tools/fuzz/cover.c calls, for the parsers of std. Beyond "it does not trap", most targets check
+// that writing a value and reading it again gives the same.
+const TARGETS: static Slice<static str> = ["http_request", "http_response", "url", "json", "toml", "csv", "regex", "lz77", "base", "jwt", "path", "text", "cli", "uuid", "kv", "hpack", "net_http"]
+
+static SEEDS: static Slice<(static str, static str)> = [
+    ("http_request", "POST /a?b=1 HTTP/1.1\r\nHost: a.b\r\nContent-Length: 5\r\n\r\nhello"),
+    ("http_response", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+    ("http_response", "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno"),
+    ("url", "/a%20b/%C3%A9?q=1&r=a+b&q=%zz#x"),
+    ("json", "{\"a\":[1,true,false,null,\"hi\\n\\u0041\\ud83d\\ude00\"],\"b\":{\"c\":-42.5e+2}}"),
+    ("toml", "[package]\nname = \"fa\\u00e9ro\"\nport = 8_080\non = true\nd = { path = '../x', n = -1 }\n[a.\"b c\"]\nx = 0x1F # no\n"),
+    ("csv", "name,note\r\n\"Doe, Jane\",\"uses \"\"Faro\"\"\"\r\n,\n"),
+    ("regex", "^(a|b[0-9_]+?)*\\d{2,3}[^x-z]$\nab12a34b567c"),
+    ("lz77", "hello hello hello hello"),
+    ("base", "aGVsbG8="), ("base", "68656c6c6f"), ("base", "aGVsbG8"),
+    ("jwt", "{\"alg\":\"HS256\",\"typ\":\"JWT\"}\n{\"exp\":123,\"nbf\":1,\"a\":[{\"b\":\"\\u0065xp\"}]}"),
+    ("path", "/a/./b/../c.txt\n../x"),
+    ("text", "a,b,,c\n,\nxy"),
+    ("cli", "--a=1\n-b\n--c\nd\n--\n-e"),
+    ("uuid", "f47ac10b-58cc-4372-a567-0e02b2c3d479"),
+    ("kv", "P 61 62\nP 63 64\nD 61\n"),
+    ("hpack", "\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"),
+    ("hpack", "\x40\x01a\x01b\xbe\x20\x3f\xe1\x1f\x00\x01c\x01d"),
+    ("net_http", "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloGET /x HTTP/1.0\r\n\r\n"),
+    ("net_http", "POST /parts HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n0\r\nT: 1\r\n\r\nGET / HTTP/1.1\r\nHost: b\r\n\r\n"),
+]
+
+pub fn fuzz_name(target: i64) -> String uses [Alloc] {
+    let i = usize.from_i64(target)
+    return if i < TARGETS.len() { TARGETS[i].to_string() } else { "".to_string() }
+}
+
+pub fn fuzz_seed(target: i64, k: i64) -> String uses [Alloc] {
+    let name = fuzz_name(target)
+    let mut left = k
+    for i in 0..SEEDS.len() {
+        let (owner, seed) = SEEDS[i]
+        if name.eq(owner) {
+            if left == 0 { return seed.to_string() }
+            left = left - 1
+        }
+    }
+    if name.eq("net_http") && left < 2 {
+        return fuzz_h2_seed(if left == 0 { "/echo" } else { "/parts" }, "some text")
+    }
+    return "".to_string()
+}
+
+// The text up to the first line feed, and the rest.
+fn cut(data: str) -> (String, String) uses [Alloc] {
+    let at = str_index_of(data, "\n")
+    if at < 0 { return (data.to_string(), "".to_string()) }
+    let i = usize.from_i64(at)
+    return (data.slice(0, i).to_string(), data.slice(i + 1, data.len()).to_string())
+}
+
+fn json_of(doc: JsonDoc) -> String uses [Alloc] {
+    return json_stringify(doc, doc.root)
+}
+
+fn fuzz_json(data: str) uses [Alloc] {
+    let doc = json_parse(data)
+    if doc.ok {
+        let text = json_of(doc)
+        let again = json_parse(text.as_str())
+        assert(again.ok)
+        assert(json_of(again).eq(text.as_str()))
+    }
+    let quoted = String.concat(["\"", json_escape(data).as_str(), "\""])
+    let one = json_parse(quoted.as_str())
+    // Bytes that are no UTF-8 cannot be written in JSON.
+    if one.ok { assert(one.vals[usize.from_i64(one.root)].str_val.eq(data)) }
+}
+
+fn fuzz_toml(data: str) uses [Alloc] {
+    let doc = toml_parse(data)
+    if !doc.ok { return }
+    let text = toml_stringify(doc)
+    let again = toml_parse(text.as_str())
+    assert(again.ok)
+    assert(again.entries.len() == doc.entries.len())
+    assert(toml_stringify(again).eq(text.as_str()))
+}
+
+fn fuzz_csv(data: str) uses [Alloc] {
+    match csv_parse_table_bounded(data, 100, 100) {
+        Some(rows) => {
+            let text = csv_format_table(rows)
+            match csv_parse_table_bounded(text.as_str(), 100, 100) {
+                Some(again) => {
+                    assert(again.len() == rows.len())
+                    for i in 0..rows.len() {
+                        assert(again[i].cols.len() == rows[i].cols.len())
+                        for k in 0..rows[i].cols.len() {
+                            assert(again[i].cols[k].eq(rows[i].cols[k].as_str()))
+                        }
+                    }
+                },
+                None => assert(false),
+            }
+        },
+        None => {},
+    }
+}
+
+fn fuzz_regex(data: str) uses [Alloc] {
+    let (pattern, text) = cut(data)
+    let hit = regex_find(pattern.as_str(), text.as_str())
+    let all = regex_find_all(pattern.as_str(), text.as_str())
+    assert(hit.matched == (all.len() > 0))
+    if hit.matched {
+        assert(0 <= hit.start && hit.start <= hit.end && hit.end <= i64.from_usize(text.len()))
+        assert(all[0].eq(hit.text.as_str()))
+    }
+    assert(regex_is_match(pattern.as_str(), text.as_str()) == hit.matched)
+}
+
+fn fuzz_lz77(data: str) uses [Alloc] {
+    match lz77_decompress_bounded(data.to_string(), 100000) {
+        Ok(out) => assert(out.len() <= 100000),
+        Err(_) => {},
+    }
+    match decompress_lz77(compress_lz77(data).as_str()) {
+        Some(same) => assert(same.eq(data)),
+        None => assert(false),
+    }
+}
+
+fn same(got: Option<String>, want: str) {
+    match got {
+        Some(s) => assert(s.eq(want)),
+        None => assert(false),
+    }
+}
+
+fn fuzz_base(data: str) uses [Alloc] {
+    same(hex_decode(hex_encode(data).as_str()), data)
+    same(base64_decode(base64_encode(data).as_str()), data)
+    same(base64url_decode_str(base64url_encode_str(data).as_str()), data)
+    // There is one way to write each value.
+    match base64_decode(data) {
+        Some(s) => assert(base64_encode(s.as_str()).eq(data)),
+        None => {},
+    }
+    match base64url_decode_str(data) {
+        Some(s) => assert(base64url_encode_str(s.as_str()).eq(data)),
+        None => {},
+    }
+    match hex_decode(data) {
+        Some(s) => assert(hex_encode(s.as_str()).eq(str_to_lower_ascii(data).as_str())),
+        None => {},
+    }
+}
+
+fn fuzz_jwt(data: str) uses [Alloc] {
+    let _ = jwt_verify_hs256(data, "key")
+    // With a right signature, so that the claims are read.
+    let (head, claims) = cut(data)
+    let body = String.concat([base64url_encode_str(head.as_str()).as_str(), ".", base64url_encode_str(claims.as_str()).as_str()])
+    let mac = base64url_encode_str(hmac_sha256("key", body.as_str()).as_str())
+    let token = String.concat([body.as_str(), ".", mac.as_str()])
+    let strict = jwt_verify_hs256_strict(token.as_str(), "key", 1000)
+    if strict.valid {
+        assert(jwt_verify_hs256(token.as_str(), "key").valid)
+        assert(json_parse(head.as_str()).ok && json_parse(claims.as_str()).ok)
+    }
+    assert(!jwt_verify_hs256(token.as_str(), "yek").valid)
+}
+
+fn fuzz_path(data: str) uses [Alloc] {
+    let (a, b) = cut(data)
+    let flat = path_normalize(a.as_str())
+    assert(path_normalize(flat.as_str()).eq(flat.as_str()))
+    assert(path_is_abs(flat.as_str()) == path_is_abs(a.as_str()))
+    let _ = path_join(a.as_str(), b.as_str())
+    let _ = path_parent(a.as_str())
+    let _ = path_file_name(a.as_str())
+    let _ = path_extension(a.as_str())
+    let _ = path_stem(a.as_str())
+    let _ = path_with_extension(a.as_str(), b.as_str())
+    match path_safe_join("/srv/www", data) {
+        Some(p) => {
+            assert(p.eq("/srv/www") || str_starts_with(p.as_str(), "/srv/www/"))
+            assert(!str_contains(String.concat([p.as_str(), "/"]).as_str(), "/../"))
+        },
+        None => {},
+    }
+}
+
+fn fuzz_text(data: str) uses [Alloc] {
+    let (sep, rest) = cut(data)
+    let (to, s) = cut(rest.as_str())
+    let parts = str_split(s.as_str(), sep.as_str())
+    assert(str_join(parts, sep.as_str()).eq(s.as_str()))
+    let changed = str_replace(s.as_str(), sep.as_str(), to.as_str())
+    if sep.len() > 0 { assert(str_join(parts, to.as_str()).eq(changed.as_str())) }
+    let trimmed = str_trim_ascii(s.as_str())
+    assert(str_contains(s.as_str(), trimmed.as_str()))
+    assert(str_to_lower_ascii(str_to_upper_ascii(s.as_str()).as_str()).eq(str_to_lower_ascii(s.as_str()).as_str()))
+}
+
+fn fuzz_cli(data: str) uses [Alloc] {
+    let mut takes: Vec<String> = []
+    takes.push("a".to_string())
+    takes.push("--c".to_string())
+    let args = cli_parse(str_split(data, "\n"), takes)
+    let _ = cli_get_opt(args, "a")
+    let _ = cli_has_flag(args, data)
+    assert(cli_positional_count(args) >= 0)
+}
+
+fn fuzz_uuid(data: str) uses [Alloc] {
+    if uuid_is_v4(data) { assert(uuid_is_valid(data)) }
+    let mut raw: Vec<u8> = []
+    for i in 0..data.len() { raw.push(data.byte_at(i)) }
+    if raw.len() == 16 { assert(uuid_is_v4(uuid_v4_from_bytes(raw).as_str())) }
+}
+
+// The input is what a crash or another program left in the file.
+fn fuzz_kv(data: str) uses [Alloc, Fs, Rand] {
+    let path = String.concat(["build/fuzz/kv.", uuid_v4().as_str()])
+    match Fs.write(path.as_str(), data) {
+        Ok(_) => {},
+        Err(_) => return,
+    }
+    let mut db = kv_open(path.as_str())
+    let _ = kv_put(inout db, "key", data)
+    let n = kv_len(db)
+    let again = kv_open(path.as_str())
+    assert(kv_len(again) == n)
+    same(kv_get(again, "key"), data)
+    let _ = kv_compact(inout db)
+    let last = kv_open(path.as_str())
+    assert(kv_len(last) == n)
+    same(kv_get(last, "key"), data)
+    let _ = Fs.remove_file(path.as_str())
+}
+
+pub fn fuzz_one(target: i64, data: str, fd: i32) uses [Alloc, Async, Clock, Fs, Net, Rand] {
+    match TARGETS[usize.from_i64(target)] {
+        "http_request" => { let _ = http_parse_request(data) },
+        "http_response" => { let _ = http_parse_response(data) },
+        "url" => {
+            assert(url_decode(url_encode(data).as_str()).eq(data))
+            let _ = url_decode(data)
+            let parts = split_path_and_query(data)
+            let _ = parse_query_string(parts.query.as_str())
+            let (pattern, path) = cut(data)
+            let _ = route_match(pattern.as_str(), path.as_str())
+        },
+        "json" => fuzz_json(data),
+        "toml" => fuzz_toml(data),
+        "csv" => fuzz_csv(data),
+        "regex" => fuzz_regex(data),
+        "lz77" => fuzz_lz77(data),
+        "base" => fuzz_base(data),
+        "jwt" => fuzz_jwt(data),
+        "path" => fuzz_path(data),
+        "text" => fuzz_text(data),
+        "cli" => fuzz_cli(data),
+        "uuid" => fuzz_uuid(data),
+        "kv" => fuzz_kv(data),
+        "hpack" => fuzz_hpack(data),
+        "net_http" => fuzz_connection(fd).await,
+        _ => assert(false),
+    }
+}
+
+pub fn main() uses [Alloc, Async, Clock, Fs, Io, Net, Rand] {
+    println(fuzz_name(0).as_str())
+    println(fuzz_seed(0, 0).as_str())
+    fuzz_one(0, "", -1).await
+}

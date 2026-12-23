@@ -1,0 +1,156 @@
+// Threads that do random things to the same values, for ThreadSanitizer and AddressSanitizer. What was
+// sent, added and shared is counted, so that a lost update shows without them too.
+// `build/races 5 200` runs 200 rounds from seed 5.
+struct Shared {
+    ops: AtomicI64,
+    added: MutexI64,
+    nums: ChanI64,
+    texts: ChanStr,
+    // What went into the channels, less what came out.
+    in_nums: AtomicI64,
+    in_texts: AtomicI64,
+    rows: Vec<Vec<String>>,
+    names: Map<String, String>,
+}
+
+static TOTAL: Mutex<i64> = Mutex.new(0)
+
+fn next(inout x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    return x
+}
+
+fn take_text(sh: Shared, got: Option<String>) {
+    match got {
+        Some(s) => { let _ = sh.in_texts.fetch_add(-i64.from_usize(s.len())) },
+        None => {},
+    }
+}
+
+fn get(ch: ChanI64) -> i64 uses [Async] {
+    match ch.recv() {
+        Some(v) => return v,
+        None => return -1,
+    }
+}
+
+fn give(ch: ChanI64, n: i64) -> i64 uses [Async, Clock] {
+    Clock.sleep_ms(0)
+    let _ = ch.send(n)
+    return n
+}
+
+fn act(sh: Shared, seed: u64, ops: i64) -> i64 uses [Alloc, Async, Clock, Global] {
+    let mut x = seed
+    let mut mine: Vec<Vec<String>> = []
+    let mut done: i64 = 0
+    for _ in 0..ops {
+        let n = i64.from_u64(next(inout x) % 1000)
+        let kind = next(inout x) % 12
+        if kind == 0 {
+            let _ = sh.nums.send(n)
+            let _ = sh.in_nums.fetch_add(n)
+        } else if kind == 1 {
+            match sh.nums.try_recv() {
+                Some(got) => { let _ = sh.in_nums.fetch_add(-got) },
+                None => {},
+            }
+        } else if kind == 2 {
+            let text = n.to_string()
+            let _ = sh.in_texts.fetch_add(i64.from_usize(text.len()))
+            let _ = sh.texts.send(text)
+        } else if kind == 3 {
+            take_text(sh, sh.texts.try_recv())
+        } else if kind == 4 {
+            // A copy that is changed while others read the original.
+            let mut rows = sh.rows
+            rows[0].push(n.to_string())
+            mine.push(rows[0])
+            assert(sh.rows[0].len() == 3)
+        } else if kind == 5 {
+            let mut names = sh.names
+            let _ = names.insert("k", n.to_string())
+            assert(names.len() == 2 && sh.names.len() == 2)
+        } else if kind == 6 {
+            let _ = mine.pop()
+        } else if kind == 7 {
+            TOTAL.with(|inout t| { t = t + 1 })
+            done = done + 1
+        } else if kind == 8 && n < 100 {
+            // Tasks on this thread that wait for each other.
+            let mut a: i64 = 0
+            let mut b: i64 = 0
+            let ch = ChanI64.new()
+            task.scope(|s| {
+                s.spawn(|| { a = get(ch).await })
+                s.spawn(|| { b = give(ch, n).await })
+            })
+            assert(a == b)
+        } else {
+            let _ = sh.added.add(1)
+            let _ = sh.ops.fetch_add(1)
+        }
+    }
+    return done
+}
+
+fn round(seed: u64) uses [Alloc, Async, Clock, Global] {
+    let mut names: Map<String, String> = Map.new()
+    let _ = names.insert("k", "v")
+    let _ = names.insert("l", "w")
+    let row = ["a".to_string(), "b".to_string(), "c".to_string()]
+    let sh = Shared(ops: AtomicI64.new(0), added: MutexI64.new(0), nums: ChanI64.new(), texts: ChanStr.new(), in_nums: AtomicI64.new(0), in_texts: AtomicI64.new(0), rows: [row, row], names: names)
+    let mut x = u64.wrapping_mul(seed, 0x9E3779B97F4A7C15) | 1
+    let threads = 2 + i64.from_u64(next(inout x) % 5)
+    let before = TOTAL.with(|t| t)
+    let totals = AtomicI64.new(0)
+    let to_close = AtomicI64.new(threads)
+    let texts_out = AtomicI64.new(0)
+    task.scope(|s| {
+        for _ in 0..threads {
+            let own = next(inout x) | 1
+            s.spawn_parallel(|| {
+                let _ = totals.fetch_add(act(sh, own, 400).await)
+                if to_close.fetch_add(-1) == 1 { sh.texts.close() }
+            })
+        }
+        // Waits for texts all the while, until the last of the others closes the channel.
+        s.spawn_parallel(|| {
+            while true {
+                match sh.texts.recv() {
+                    Some(t) => { let _ = texts_out.fetch_add(i64.from_usize(t.len())) },
+                    None => break,
+                }
+            }
+        })
+    })
+    while true {
+        match sh.nums.try_recv() {
+            Some(got) => { let _ = sh.in_nums.fetch_add(-got) },
+            None => break,
+        }
+    }
+    assert(sh.in_nums.load() == 0)
+    assert(sh.in_texts.load() == texts_out.load())
+    assert(sh.ops.load() == sh.added.get())
+    assert(TOTAL.with(|t| t) - before == totals.load())
+}
+
+fn number(args: Vec<String>, i: usize, other: i64) -> i64 {
+    if i >= args.len() { return other }
+    let mut n: i64 = 0
+    for k in 0..args[i].len() { n = n * 10 + i64.from_u8(args[i].byte_at(k) - 0x30) }
+    return n
+}
+
+fn main() uses [Alloc, Async, Clock, Env, Global, Io] {
+    let args = Env.args()
+    let seed = number(args, 1, 1)
+    let rounds = number(args, 2, 50)
+    for i in 0..rounds {
+        round(u64.from_i64(seed * 100000 + i)).await
+    }
+    println(String.concat(["races: ", rounds.to_string().as_str(), " rounds from seed ", seed.to_string().as_str(), " ok"]).as_str())
+}

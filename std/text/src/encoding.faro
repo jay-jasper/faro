@@ -168,6 +168,12 @@ pub fn base64_decode(b64: str) -> Option<String> uses [Alloc] {
             }
         }
 
+        // There is one way to write each value: the bits that are left over are 0.
+        if (pad2 && v1 % 16 != 0) || (pad3 && !pad2 && v2 % 4 != 0) {
+            ok = false
+            break
+        }
+
         sb.push_byte(u8.from_i64(v0 * 4 + (v1 / 16)))
         if !pad2 {
             sb.push_byte(u8.from_i64((v1 % 16) * 16 + (v2 / 4)))

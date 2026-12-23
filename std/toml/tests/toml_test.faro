@@ -187,3 +187,22 @@ fn test_toml_nesting_depth_guard() {
     let doc = toml_parse(deep.as_str())
     assert(!doc.ok)
 }
+
+// What is read can be written and read again, also when tables in tables make a long path.
+@test
+fn test_toml_long_paths() {
+    for n in 28..34 {
+        let mut sb = StringBuilder.new()
+        sb.push_str("[a")
+        for _ in 1..20 { sb.push_str(".a") }
+        sb.push_str("]\n")
+        for _ in 0..n - 20 { sb.push_str("b = { ") }
+        sb.push_str("c = 1")
+        for _ in 0..n - 20 { sb.push_str(" }") }
+        let doc = toml_parse(sb.finish().as_str())
+        assert(doc.ok == (n < 32))
+        if doc.ok {
+            assert(toml_parse(toml_stringify(doc).as_str()).ok)
+        }
+    }
+}

@@ -64,6 +64,21 @@ fn chk_is_known_named_type(prog: Program, name: str) -> bool {
     return false
 }
 
+// How many type arguments the struct or enum takes; -1 for other names.
+fn chk_type_arity(prog: Program, name: str) -> i64 {
+    for i in 0..prog.structs.len() {
+        if ast_str_eq(prog.structs[i].name.as_str(), name) {
+            return prog.structs[i].tp_len
+        }
+    }
+    for i in 0..prog.enums.len() {
+        if ast_str_eq(prog.enums[i].name.as_str(), name) {
+            return prog.enums[i].tp_len
+        }
+    }
+    return -1
+}
+
 fn chk_err_msg(code: str, detail: str, name: str) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
     sb.push_str(code)
@@ -93,6 +108,11 @@ fn chk_check_type_ref(prog: Program, ty: TypeRef, tparams: Vec<String>) -> Strin
     if ty.kind == TypeKind.TyNamed {
         if !chk_has_str(tparams, ty.name.as_str()) && !chk_is_known_named_type(prog, ty.name.as_str()) {
             return chk_err_msg("E_UNKNOWN_TYPE", "unknown type", ty.name.as_str())
+        }
+        let given = if ty.sig_len > 0 { ty.sig_len } else if ty.elem_name.len() > 0 { 1 } else { 0 }
+        let want = chk_type_arity(prog, ty.name.as_str())
+        if want >= 0 && want != given && !chk_has_str(tparams, ty.name.as_str()) {
+            return String.concat(["E_TYPE_ARGS: ", ty.name.as_str(), " takes ", want.to_string().as_str(), " type arguments, not ", given.to_string().as_str()])
         }
         if ty.sig_len > 0 {
             let mut i: i64 = 0
@@ -716,7 +736,7 @@ pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
                         msg: chk_firewall_err(pol.dep_name.as_str(), "Ffi", pol.allow_caps.as_str()),
                         line: ef.decl_line,
                         col: ef.decl_col,
-                        file: "".to_string(),
+                        file: ef.file_name,
                     )
                 }
             }
@@ -754,7 +774,7 @@ pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
                                 msg: chk_firewall_err(pol.dep_name.as_str(), cap, pol.allow_caps.as_str()),
                                 line: fdef.decl_line,
                                 col: fdef.decl_col,
-                                file: "".to_string(),
+                                file: fdef.file_name,
                             )
                         }
                     }
@@ -2040,7 +2060,7 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, inout releases: Vec<ChkRelease>
                     msg: sb.finish(),
                     line: fdef.decl_line,
                     col: fdef.decl_col,
-                    file: "".to_string(),
+                    file: fdef.file_name,
                 )
             }
         }
@@ -2118,7 +2138,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate struct", sdef.name.as_str()),
                 line: sdef.decl_line,
                 col: sdef.decl_col,
-                file: "".to_string(),
+                file: sdef.file_name,
             )
         }
         seen_types.push(sdef.name)
@@ -2138,7 +2158,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                     msg: sb.finish(),
                     line: sdef.decl_line,
                     col: sdef.decl_col,
-                    file: "".to_string(),
+                    file: sdef.file_name,
                 )
             }
             seen_fields.push(f.name)
@@ -2148,7 +2168,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                     msg: terr,
                     line: sdef.decl_line,
                     col: sdef.decl_col,
-                    file: "".to_string(),
+                    file: sdef.file_name,
                 )
             }
             fi = fi + 1
@@ -2168,7 +2188,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                         msg: "E_VIEW_ESCAPE: view type cannot be stored in non-view struct/static".to_string(),
                         line: sdef.decl_line,
                         col: sdef.decl_col,
-                        file: "".to_string(),
+                        file: sdef.file_name,
                     )
                 }
                 fi = fi + 1
@@ -2185,7 +2205,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate enum", edef.name.as_str()),
                 line: edef.decl_line,
                 col: edef.decl_col,
-                file: "".to_string(),
+                file: edef.file_name,
             )
         }
         seen_types.push(edef.name)
@@ -2205,7 +2225,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                     msg: sb.finish(),
                     line: edef.decl_line,
                     col: edef.decl_col,
-                    file: "".to_string(),
+                    file: edef.file_name,
                 )
             }
             seen_vars.push(vdef.name)
@@ -2219,7 +2239,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                         msg: terr,
                         line: edef.decl_line,
                         col: edef.decl_col,
-                        file: "".to_string(),
+                        file: edef.file_name,
                     )
                 }
                 pfi = pfi + 1
@@ -2238,7 +2258,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate trait", tdef.name.as_str()),
                 line: tdef.decl_line,
                 col: tdef.decl_col,
-                file: "".to_string(),
+                file: tdef.file_name,
             )
         }
         seen_traits.push(tdef.name)
@@ -2256,7 +2276,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                     msg: sb.finish(),
                     line: tdef.decl_line,
                     col: tdef.decl_col,
-                    file: "".to_string(),
+                    file: tdef.file_name,
                 )
             }
             seen_tmethods.push(tm.name)
@@ -2274,7 +2294,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate fn", fdef.name.as_str()),
                 line: fdef.decl_line,
                 col: fdef.decl_col,
-                file: "".to_string(),
+                file: fdef.file_name,
             )
         }
         seen_fns.push(fdef.name)
@@ -2288,7 +2308,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: sb.finish(),
                 line: fdef.decl_line,
                 col: fdef.decl_col,
-                file: "".to_string(),
+                file: fdef.file_name,
             )
         }
 
@@ -2302,7 +2322,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                     msg: perr,
                     line: fdef.decl_line,
                     col: fdef.decl_col,
-                    file: "".to_string(),
+                    file: fdef.file_name,
                 )
             }
             pi = pi + 1
@@ -2315,7 +2335,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                     msg: rerr,
                     line: fdef.decl_line,
                     col: fdef.decl_col,
-                    file: "".to_string(),
+                    file: fdef.file_name,
                 )
             }
         }
@@ -2332,7 +2352,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate static", sdef.name.as_str()),
                 line: sdef.decl_line,
                 col: sdef.decl_col,
-                file: "".to_string(),
+                file: sdef.file_name,
             )
         }
         seen_statics.push(sdef.name)
@@ -2342,7 +2362,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: st_err,
                 line: sdef.decl_line,
                 col: sdef.decl_col,
-                file: "".to_string(),
+                file: sdef.file_name,
             )
         }
         if chk_is_view_type(prog, sdef.ty) {
@@ -2350,7 +2370,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: "E_VIEW_ESCAPE: view type cannot be stored in non-view struct/static".to_string(),
                 line: sdef.decl_line,
                 col: sdef.decl_col,
-                file: "".to_string(),
+                file: sdef.file_name,
             )
         }
         sti = sti + 1
@@ -2365,7 +2385,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate extern fn", ef.name.as_str()),
                 line: ef.decl_line,
                 col: ef.decl_col,
-                file: "".to_string(),
+                file: ef.file_name,
             )
         }
         seen_externs.push(ef.name)
@@ -2378,7 +2398,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                     msg: perr,
                     line: ef.decl_line,
                     col: ef.decl_col,
-                    file: "".to_string(),
+                    file: ef.file_name,
                 )
             }
             pi = pi + 1
@@ -2389,7 +2409,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: rerr,
                 line: ef.decl_line,
                 col: ef.decl_col,
-                file: "".to_string(),
+                file: ef.file_name,
             )
         }
         exi = exi + 1
@@ -2412,7 +2432,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: chk_err_msg("E_UNKNOWN_TRAIT", "unknown trait", irec.trait_name.as_str()),
                 line: irec.decl_line,
                 col: irec.decl_col,
-                file: "".to_string(),
+                file: irec.file_name,
             )
         }
         if !chk_has_str(seen_types, irec.type_name.as_str()) {
@@ -2420,7 +2440,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                 msg: chk_err_msg("E_UNKNOWN_TYPE", "unknown type", irec.type_name.as_str()),
                 line: irec.decl_line,
                 col: irec.decl_col,
-                file: "".to_string(),
+                file: irec.file_name,
             )
         }
         let tdef = prog.traits[usize.from_i64(tidx)]
@@ -2444,7 +2464,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
                     msg: sb.finish(),
                     line: irec.decl_line,
                     col: irec.decl_col,
-                    file: "".to_string(),
+                    file: irec.file_name,
                 )
             }
             mi = mi + 1
@@ -2498,7 +2518,8 @@ pub fn check_program_all(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
     let type_errs = check_types(inout prog)
     let mut releases: Vec<ChkRelease> = Vec.new()
     let first = chk_check_program(prog, inout releases)
-    if first.msg.len() > 0 {
+    // An error in code that the compiler made follows from one in the program.
+    if first.msg.len() > 0 && (type_errs.is_empty() || !ast_str_eq(first.file.as_str(), ast_made_file())) {
         let mut out: Vec<CheckDiag> = Vec.new()
         out.push(CheckDiag(msg: first.msg, line: check_diag_line0(first), col: first.col, file: first.file))
         return out

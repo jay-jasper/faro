@@ -79,6 +79,7 @@ pub struct EnumDef {
     pub has_payload: bool,
     pub tp_start: i64,
     pub tp_len: i64,
+    pub file_name: String,
     pub decl_line: i64,
     pub decl_col: i64,
 }
@@ -161,6 +162,7 @@ pub struct TraitDef {
     pub is_cap: bool,
     pub method_start: i64,
     pub method_len: i64,
+    pub file_name: String,
     pub decl_line: i64,
     pub decl_col: i64,
 }
@@ -170,6 +172,7 @@ pub struct ImplTraitRecord {
     pub type_name: String,
     pub fn_start: i64,
     pub fn_len: i64,
+    pub file_name: String,
     pub decl_line: i64,
     pub decl_col: i64,
 }

@@ -927,7 +927,7 @@ fn el_caps(inout prog: Program, builtin: Map<String, String>, inout errs: Vec<Ch
     while i < prog.impl_traits.len() {
         let rec = prog.impl_traits[i]
         if chk_is_cap_namespace(rec.trait_name.as_str()) && el_cap_idx(prog, rec.trait_name.as_str()) < 0 {
-            ast_push_trait(inout prog, TraitDef(name: rec.trait_name, is_pub: false, is_cap: true, method_start: 0, method_len: 0, decl_line: rec.decl_line, decl_col: rec.decl_col))
+            ast_push_trait(inout prog, TraitDef(name: rec.trait_name, is_pub: false, is_cap: true, method_start: 0, method_len: 0, file_name: rec.file_name, decl_line: rec.decl_line, decl_col: rec.decl_col))
         }
         i = i + 1
     }

@@ -134,6 +134,16 @@ def main() -> int:
             else:
                 err_count += 1
 
+        # The longest chain that is allowed goes through every pass.
+        chain = "struct A { x: i64 }\nimpl A { fn f(self) -> A { return self } }\nfn main() {\n let a = A(x: 1)\n let b = a" + ".f()" * 250 + "\n assert(b.x == 1)\n}\n"
+        with open(fuzz_path, "w") as fh:
+            fh.write(chain)
+        for args_tail in (["emit-c", "-o", os.path.join(tmpdir, "c.c")], ["build", "--emit=x64-elf", "-o", os.path.join(tmpdir, "c.o")]):
+            rc = subprocess.run([args.faroc, *args_tail, fuzz_path], stdout=subprocess.DEVNULL, env=env, timeout=30, check=False).returncode
+            if rc != 0:
+                sys.stderr.write(f"FUZZ: {args_tail[0]} of a chain of 250 calls ended with {rc}\n")
+                return 1
+
     elapsed = time.monotonic() - t0
     print(f"fuzz_compiler ok: {len(cases)} cases (ok={ok_count}, rejected={err_count}) in {elapsed:.2f}s")
     return 0

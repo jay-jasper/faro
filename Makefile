@@ -441,8 +441,8 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/f
 # Independent parts, so `make -j` runs them side by side.
 SAN_STD := $(addprefix san-std-,core collections text http crypto jwt kv compress sync)
 SAN_LANG := $(addprefix san-lang-,arrays await caps generic_enum ints parallel pointers slices static_str statics syntax)
-.PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-http-server san-c-abi san-os-primitives san-compiler
-test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-http-server san-c-abi san-os-primitives san-compiler
+.PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-races san-http-server san-c-abi san-os-primitives san-compiler
+test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-races san-http-server san-c-abi san-os-primitives san-compiler
 
 $(SAN_STD): san-std-%: build/faroc_san
 	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_$*.c std/$*
@@ -468,6 +468,16 @@ san-http-server: build/faroc_san
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Iruntime build/san_http_server.c runtime/faro_rt.c -pthread -o build/san_http_threads
 	TSAN_OPTIONS=halt_on_error=1:atexit_sleep_ms=0 python3 tools/http_test.py ./build/san_http_threads
 
+# Threads that do random things to shared values; other seeds with RACE_SEED, longer with RACE_ROUNDS.
+RACE_SEED ?= 1
+RACE_ROUNDS ?= 100
+san-races: build/faroc_san
+	$(SAN_ENV) ./build/faroc_san emit-c --check-leaks -o build/races.c tools/fuzz/races.faro
+	$(CC) $(SAN_CFLAGS) -Iruntime build/races.c runtime/faro_rt.c -pthread -o build/races_asan
+	$(SAN_ENV) ./build/races_asan $(RACE_SEED) $(RACE_ROUNDS)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Iruntime build/races.c runtime/faro_rt.c -pthread -o build/races_tsan
+	TSAN_OPTIONS=halt_on_error=1:atexit_sleep_ms=0 ./build/races_tsan $(RACE_SEED) $(RACE_ROUNDS)
+
 san-c-abi: build/faroc_san
 	@mkdir -p build/c_abi_san
 	$(SAN_ENV) ./build/faroc_san build --emit=lib --rt runtime --prefix faro_core --header build/c_abi_san/faro_core_api.h -o build/c_abi_san/libfaro_core.a std/core
@@ -491,6 +501,38 @@ test-fuzz: build/faroc
 	$(CC) $(SAN_CFLAGS) -Iruntime build/fuzz_parsers.c runtime/faro_rt.c -pthread -o build/fuzz_parsers
 	$(SAN_ENV) ./build/fuzz_parsers
 	$(SAN_ENV) python3 tools/fuzz/fuzz_compiler.py --faroc ./build/faroc
+
+# Fuzzing led by coverage (tools/fuzz/cover.c); needs clang. FUZZ_TIME is in seconds for each target.
+# For hours: make test-fuzz-cover FUZZ_TIME=3600
+FUZZ_CC ?= clang
+FUZZ_TIME ?= 2
+FUZZ_COVER := $(addprefix fuzz-cover-,parsers compiler)
+.PHONY: test-fuzz-cover $(FUZZ_COVER)
+test-fuzz-cover:
+	$(MAKE) fuzz-cover-parsers
+	$(MAKE) fuzz-cover-compiler
+
+build/fuzz/parsers.c: build/faroc tools/fuzz/cover_parsers.faro tools/fuzz/cover_http.faro $(wildcard std/*/src/*.faro)
+	rm -rf build/fuzz/http
+	@mkdir -p build/fuzz
+	cp -R std/http build/fuzz/http
+	sed 's|"\.\./|"../../../std/|' std/http/faro.toml > build/fuzz/http/faro.toml
+	cp tools/fuzz/cover_http.faro build/fuzz/http/src/cover.faro
+	./build/faroc emit-c -o $@ build/fuzz/http $(addprefix std/,text toml csv regex compress jwt path cli uuid kv) tools/fuzz/cover_parsers.faro
+
+build/fuzz/compiler.c: build/faroc tools/fuzz/cover_compiler.faro $(COMPILER_TEST_SRCS)
+	@mkdir -p build/fuzz
+	./build/faroc emit-c -o $@ $(filter-out %_test.faro,$(COMPILER_TEST_SRCS)) tools/fuzz/cover_compiler.faro
+
+build/fuzz/%: build/fuzz/%.c tools/fuzz/cover.c runtime/faro_rt.c runtime/faro_rt.h
+	$(FUZZ_CC) $(SAN_CFLAGS) -fsanitize-coverage=inline-8bit-counters -DFUZZ_GEN='"$(CURDIR)/$<"' -Iruntime -c tools/fuzz/cover.c -o $@.o
+	$(FUZZ_CC) $(SAN_CFLAGS) tools/fuzz/cover.c $@.o -pthread -o $@
+
+fuzz-cover-parsers: build/fuzz/parsers
+	$(SAN_ENV) ./build/fuzz/parsers -t $(FUZZ_TIME)
+
+fuzz-cover-compiler: build/fuzz/compiler
+	$(SAN_ENV) ./build/fuzz/compiler -t $(FUZZ_TIME) $(wildcard compiler/faroc/tests/lang/*.faro std/*/src/*.faro)
 
 install: build/faroc
 	install -d $(PREFIX)/bin $(PREFIX)/share/faro

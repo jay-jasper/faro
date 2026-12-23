@@ -271,7 +271,7 @@ fn tc_subst(t: str, names: Vec<String>, tys: Vec<String>) -> String uses [Alloc]
             let at = ast_index_of(names, word)
             if at < 0 {
                 sb.push_str(word)
-            } else if tys[usize.from_i64(at)].len() == 0 {
+            } else if usize.from_i64(at) >= tys.len() || tys[usize.from_i64(at)].len() == 0 {
                 sb.push_str("?")
             } else {
                 sb.push_str(tys[usize.from_i64(at)].as_str())
@@ -523,6 +523,14 @@ fn tc_parse_items(inout prog: Program, inout cx: TcCx, src: str, file: str) uses
     let mut si = prog.structs.len()
     prog.cur_file = file.to_string()
     parse_into_program(src, inout prog)
+    if prog.error_msg.len() > 0 {
+        // Made code reads as a program unless a type in it is still `?`. The caller wants one function.
+        prog.error_msg = "".to_string()
+        if cx.errs.is_empty() {
+            tc_err(prog, inout cx, -1, "E_CANNOT_INFER: the type of a value here is not known; write it, as in 'let x: Option<i64> = None'".to_string())
+        }
+        parse_into_program("fn __unknown() {}", inout prog)
+    }
     prog.cur_file = had
     while fi < prog.fns.len() {
         let _ = cx.fns.insert(prog.fns[fi].name.as_str(), i64.from_usize(fi))

@@ -67,6 +67,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `make test-perf` fails if a program executes over 5 % more instructions than with the compiler of another git revision (`PERF_BASE`, by default `origin/main`).
 - `faroc audit --sbom <pkg_dir>` prints a reproducible CycloneDX 1.5 SBOM with the source hash, capabilities and unsafe blocks of every package.
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
+- `make test-fuzz-cover`: fuzzing that keeps the inputs which reach new code (17 targets for std, the HTTP server among them, and 3 for the compiler). `FUZZ_TIME=3600` runs it for hours, and `-m` makes a finding small. `make san-races` lets threads do random things to shared values under ThreadSanitizer and AddressSanitizer.
 
 ### Changed
 - **Breaking:** what is not `pub` stays inside its package: functions, methods and fields (`E_PRIVATE`). Other packages can read a `pub` field but not change it (`E_READONLY_FIELD`).
@@ -83,6 +84,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- Found by fuzzing with coverage:
+  - `faroc` crashed on a value whose type is not known (`let x = None`, then `x == None`), on a generic type with too few arguments, and on a chain of about 500 calls or operators. These are `E_CANNOT_INFER`, `E_TYPE_ARGS` and, above 256, `E_RECURSION_LIMIT` now.
+  - Errors about types in definitions name their file.
+  - `str_split` and `str_replace` trapped when the separator was a part of a character.
+  - `base64_decode` and `base64url_decode_str` took several texts for the same bytes, so a token could be changed at its end and stay valid. They refuse all but one.
+  - `toml_parse` read tables in tables that `toml_stringify` wrote in a form `toml_parse` refused.
+  - A character literal could hold broken UTF-8, or a line break after it.
 - `slice` ended the program on a byte that belongs to no character, for example a lone `0x80` after a `?`. Any client could stop a program that splits URLs, routes or tokens this way. It still refuses to cut a character.
 - `std/jwt` read a token header such as `{"a":n\u00e9}` beyond a character and ended the program. It now also reads `\u0065xp` as `exp`, as other readers do, and refuses tokens with a `crit` header, as RFC 7515 demands.
 - `std/tls` ignores `~/.curlrc`, which can turn off the check of certificates, reads no patterns in URLs, and refuses line ends in the content type.

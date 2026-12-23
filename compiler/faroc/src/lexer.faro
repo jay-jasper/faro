@@ -309,10 +309,16 @@ fn lex_char(src: str, start: usize) -> LexChar {
     } else {
         let more: usize = if b < 0x80 { 0 } else if b >= 0xF0 { 3 } else if b >= 0xE0 { 2 } else { 1 }
         if more > 0 {
+            if b < 0xC2 || b > 0xF4 {
+                return none
+            }
             code = code & (if more == 1 { 0x1F } else if more == 2 { 0x0F } else { 0x07 })
         }
         let mut k: usize = 1
         while k <= more && i + k < n {
+            if src.byte_at(i + k) & 0xC0 != 0x80 {
+                return none
+            }
             code = code * 64 + (i64.from_u8(src.byte_at(i + k)) & 0x3F)
             k = k + 1
         }

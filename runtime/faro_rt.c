@@ -37,6 +37,7 @@
 #include <sched.h>
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -59,6 +60,7 @@
 #include <sched.h>
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -3902,6 +3904,13 @@ static char **faro_g_argv = NULL;
 void faro_rt_set_args(int argc, char **argv) {
     faro_g_argc = (argc > 0 && argv != NULL) ? argc : 0;
     faro_g_argv = argv;
+    /* Deep recursion needs more than the usual 8 MiB. Memory is only used as far as the stack goes. */
+    struct rlimit lim;
+    const rlim_t want = (rlim_t)64u * 1024u * 1024u;
+    if (getrlimit(RLIMIT_STACK, &lim) == 0 && lim.rlim_cur < want) {
+        lim.rlim_cur = lim.rlim_max < want ? lim.rlim_max : want;
+        (void)setrlimit(RLIMIT_STACK, &lim);
+    }
 }
 
 /* Converts FaroStr to a NUL-terminated C string (returns NULL on embedded NUL or NULL data). */

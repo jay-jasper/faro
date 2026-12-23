@@ -11765,6 +11765,7 @@ fn mono_push_enum(src: Program, inout ms: MonoState, edef: EnumDef, name: str, t
         has_payload: edef.has_payload,
         tp_start: 0,
         tp_len: 0,
+        file_name: edef.file_name,
         decl_line: edef.decl_line,
         decl_col: edef.decl_col,
     ))

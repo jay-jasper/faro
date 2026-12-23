@@ -1,0 +1,53 @@
+// What tools/fuzz/cover.c calls, for the compiler: whatever the text is, each part answers.
+pub fn fuzz_name(target: i64) -> String uses [Alloc] {
+    return if target == 0 { "check".to_string() } else if target == 1 { "emit".to_string() } else if target == 2 { "format".to_string() } else { "".to_string() }
+}
+
+pub fn fuzz_seed(target: i64, k: i64) -> String uses [Alloc] {
+    return if k == 0 && target >= 0 { "pub fn add(a: i64, b: i64) -> i64 { return a + b }\n".to_string() } else { "".to_string() }
+}
+
+fn same_tokens(a: Vec<Token>, b: Vec<Token>) -> bool {
+    let mut i: usize = 0
+    let mut k: usize = 0
+    while true {
+        while i < a.len() && a[i].is_virtual_semi { i = i + 1 }
+        while k < b.len() && b[k].is_virtual_semi { k = k + 1 }
+        if i >= a.len() || k >= b.len() { return i >= a.len() && k >= b.len() }
+        if a[i].kind != b[k].kind || !a[i].text.eq(b[k].text.as_str()) { return false }
+        i = i + 1
+        k = k + 1
+    }
+    return true
+}
+
+pub fn fuzz_one(target: i64, data: str, fd: i32) uses [Alloc] {
+    assert(fd < 0)
+    if target == 2 {
+        let once = cli_format_faro_source(data)
+        assert(cli_format_faro_source(once.as_str()).eq(once.as_str()))
+        let toks = lex_tokens(data)
+        for t in toks {
+            if t.kind == TokKind.Error { return }
+        }
+        assert(same_tokens(toks, lex_tokens(once.as_str())))
+        return
+    }
+    let mut prog = program_new()
+    parse_into_program(data, inout prog)
+    if prog.error_msg.len() > 0 { return }
+    let diags = check_program_all(inout prog)
+    if target == 0 || diags.len() > 0 { return }
+    let c = emit_c11_program_opts(prog, false, false, [])
+    assert(c.len() > 0)
+    let mut skipped: Vec<String> = []
+    let _ = emit_wasm_binary(prog, inout skipped)
+    let _ = emit_native_obj(prog, "arm64-obj", inout skipped)
+    let _ = emit_native_obj(prog, "x64-elf", inout skipped)
+}
+
+pub fn main() uses [Alloc, Io] {
+    println(fuzz_name(0).as_str())
+    println(fuzz_seed(0, 0).as_str())
+    fuzz_one(0, "", -1)
+}
