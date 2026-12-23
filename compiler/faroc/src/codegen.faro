@@ -3510,7 +3510,7 @@ fn cg_scan_mutated_range(prog: Program, rule: i64, start: i64, len: i64, inout n
         cg_scan_mutated_range(prog, rule, s.else_start, s.else_len, inout names)
         if s.kind == StmtKind.StmtMatch {
             cg_scan_mutated_arms(prog, rule, s.arm_start, s.arm_len, inout names)
-        } else if s.kind == StmtKind.StmtWhile || s.kind == StmtKind.StmtForRange {
+        } else if s.kind == StmtKind.StmtWhile || s.kind == StmtKind.StmtForRange || s.kind == StmtKind.StmtForEach {
             let mut ii: i64 = 0
             while ii < s.arm_len {
                 cg_scan_mutated_expr(prog, rule, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout names)
@@ -8017,7 +8017,10 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         out.push_str(";\n")
         if s.arm_len > 0 {
             // As in `while`, invariants also hold when the loop ends, with the variable at `b`.
+            // After `a..=b` it would be at `b + 1`, which the type may not have, so nothing is checked there.
             cg_emit_invariant_checks(prog, inout cg, s, inout out, indent + 4)
+        }
+        if s.arm_len > 0 && !s.is_mut {
             cg_push_indent(inout out, indent + 4)
             out.push_str("if (")
             out.push_str(ivar.as_str())
@@ -8076,22 +8079,28 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         cg.loop_depths.push(loop_d)
 
         cg_push_indent(inout out, indent)
+        let mut more_sb = StringBuilder.new()
+        more_sb.push_str(idx_var.as_str())
+        more_sb.push_str(if coll.ty.kind == TypeKind.TySlice { " < " } else { " < faro_vec_len(" })
+        more_sb.push_str(coll_var.as_str())
+        more_sb.push_str(if coll.ty.kind == TypeKind.TySlice { ".len" } else { ")" })
+        let more = more_sb.finish()
         out.push_str("for (size_t ")
         out.push_str(idx_var.as_str())
         out.push_str(" = (size_t)0; ")
-        out.push_str(idx_var.as_str())
-        out.push_str(" < ")
-        if coll.ty.kind == TypeKind.TySlice {
-            out.push_str(coll_var.as_str())
-            out.push_str(".len")
-        } else {
-            out.push_str("faro_vec_len(")
-            out.push_str(coll_var.as_str())
-            out.push_str(")")
+        if s.arm_len == 0 {
+            out.push_str(more.as_str())
         }
         out.push_str("; ")
         out.push_str(idx_var.as_str())
         out.push_str("++) {\n")
+        if s.arm_len > 0 {
+            cg_emit_invariant_checks(prog, inout cg, s, inout out, indent + 4)
+            cg_push_indent(inout out, indent + 4)
+            out.push_str("if (!(")
+            out.push_str(more.as_str())
+            out.push_str(")) { break; }\n")
+        }
 
         let mut bind_name = s.name
         if ast_str_eq(bind_name.as_str(), "_") {
@@ -10748,15 +10757,14 @@ fn cg_collect_free_stmts(prog: Program, start: i64, len: i64, outer_vars: Vec<Va
                 cg_collect_free_expr(prog, s.idx_expr, outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
             }
             let saved = inner_vars.len()
-            if s.name.len() > 0 && !ast_str_eq(s.name.as_str(), "_") {
+            if s.kind == StmtKind.StmtForRange {
                 inner_vars.push(s.name)
             }
-            if s.kind == StmtKind.StmtForRange {
-                let mut ii: i64 = 0
-                while ii < s.arm_len {
-                    cg_collect_free_expr(prog, prog.expr_ids[usize.from_i64(s.arm_start + ii)], outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
-                    ii = ii + 1
-                }
+            for ii in 0..s.arm_len {
+                cg_collect_free_expr(prog, prog.expr_ids[usize.from_i64(s.arm_start + ii)], outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
+            }
+            if s.name.len() > 0 && !ast_str_eq(s.name.as_str(), "_") {
+                inner_vars.push(s.name)
             }
             cg_collect_free_stmts(prog, s.then_start, s.then_len, outer_vars, inout inner_vars, inout cap_names, inout cap_tys)
             cg_pop_str_vec_to(inout inner_vars, saved)
@@ -11098,6 +11106,9 @@ fn cg_resolve_stmts(inout prog: Program, inout cg: Cg, start: i64, len: i64, ino
             cg_resolve_expr(inout prog, inout cg, s.expr, inout resolved)
             let cty = cg_infer_expr_ty(prog, cg, s.expr)
             let ety = cg_elem_ty_of(prog, cty)
+            for ii in 0..s.arm_len {
+                cg_resolve_expr(inout prog, inout cg, prog.expr_ids[usize.from_i64(s.arm_start + ii)], inout resolved)
+            }
             let saved = cg.vars.len()
             if s.name.len() > 0 && !ast_str_eq(s.name.as_str(), "_") {
                 cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: ety, is_inout: false, is_borrowed: false, scope_depth: 0))
@@ -12454,6 +12465,11 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
         let new_coll = mono_clone_expr(src, inout ms, inout cg, s.expr, type_ref_unit(), tp_names, tp_args)
         let cty = cg_infer_expr_ty(ms.dst, cg, new_coll)
         let ety = cg_elem_ty_of(ms.dst, cty)
+        let mut inv_ids: Vec<i64> = Vec.new()
+        for ii in 0..s.arm_len {
+            inv_ids.push(mono_clone_expr(src, inout ms, inout cg, src.expr_ids[usize.from_i64(s.arm_start + ii)], type_ref_simple(TypeKind.TyBool, "bool"), tp_names, tp_args))
+        }
+        let inv_start = mono_append_expr_ids(inout ms.dst, inv_ids)
         let saved = cg.vars.len()
         if !ast_str_eq(s.name.as_str(), "_") {
             cg.vars.push(VarEntry(name: s.name, c_name: s.name, ty: ety, is_inout: false, is_borrowed: false, scope_depth: 0))
@@ -12474,8 +12490,8 @@ fn mono_clone_stmt(src: Program, inout ms: MonoState, inout cg: Cg, stmt_id: i64
             then_len: s.then_len,
             else_start: 0,
             else_len: 0,
-            arm_start: 0,
-            arm_len: 0,
+            arm_start: inv_start,
+            arm_len: s.arm_len,
             line: s.line,
         ))
     }

@@ -906,13 +906,18 @@ fn arm64_emit_for_range(prog: Program, inout ctx: Arm64Ctx, s: StmtNode, inout c
     }
     ctx.loop_depth = ctx.loop_depth + 1
     let head = code.len()
-    arm64_emit_invariants(prog, inout ctx, s, inout code)
+    if !s.is_mut {
+        arm64_emit_invariants(prog, inout ctx, s, inout code)
+    }
     let a = arm64_read_slot(slot, 0, inout code)
     let b = arm64_read_slot(end_slot, 1, inout code)
     code.push(arm64_rrr(0xEB000000, 31, a, b))
     let mut exits: Vec<usize> = Vec.new()
     exits.push(code.len())
     code.push(0x54000000 | leave)
+    if s.is_mut {
+        arm64_emit_invariants(prog, inout ctx, s, inout code)
+    }
     arm64_emit_scope(prog, inout ctx, s.then_start, s.then_len, inout code)
     arm64_patch_loop(inout ctx, inout code, true, code.len())
     let c = arm64_read_slot(slot, 0, inout code)

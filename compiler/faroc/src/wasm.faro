@@ -974,11 +974,16 @@ fn wasm_emit_for_range(prog: Program, inout ctx: WasmCtx, s: StmtNode, inout out
     }
     let brk = wasm_open(inout ctx, 0x02, inout out)
     let head = wasm_open(inout ctx, 0x03, inout out)
-    wasm_emit_invariants(prog, inout ctx, s, inout out)
+    if !s.is_mut {
+        wasm_emit_invariants(prog, inout ctx, s, inout out)
+    }
     wasm_get(iv, inout out)
     wasm_get(end, inout out)
     out.push_byte(leave)
     wasm_br(ctx, 0x0D, brk, inout out)
+    if s.is_mut {
+        wasm_emit_invariants(prog, inout ctx, s, inout out)
+    }
     let cont = wasm_open(inout ctx, 0x02, inout out)
     ctx.loop_break_depths.push(brk)
     ctx.loop_cont_depths.push(cont)

@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `faroc verify` understands structs, enums, tuples, `Option`, `Result`, lists, text, integers of every width, `match`, `?`, `defer`, `old`, `forall`, `exists`, methods and `inout` parameters. It used to skip functions with any of them.
+- `faroc verify` shows the inputs that break a contract, and finds simple loop invariants that nobody wrote down.
+- `invariant` on `for i in a..=b`, `for x in list` and `for inout x in list`.
+- `faroc audit --baseline` reports changed methods, constants and statics that a contract uses, and compares what `old(...)` stands for.
 - `faroc build --release` (`-O3`, link-time optimization) and `--hardened` (stack protector, fortified libc calls, PIE); tail calls to the same function become loops, and constants are folded.
 - `unsafe { ... }` blocks, required for raw hardware access. `faroc audit` counts them.
 - Checker errors for aliased `inout` arguments, escaping views, use after move, unconsumed `unique` values and missing returns.
@@ -22,7 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Named arguments (`resize(width: 3, height: 4)`), and closure parameters without a type where the place of the closure decides it.
 - `==` and `!=` on structs, enums with values, `Option`, `Result`, tuples and lists.
 - Capabilities that a program declares itself: `cap Name { ... }`, an `impl` for a type, and `with { Name: value } { ... }` to bind one for a block. `uses` reaches through calls; private functions without `uses` get theirs from their bodies.
-- `old(e)` in `ensure`, `onfail` for what holds after an error, `forall` and `exists` over ranges, and an `invariant` in a struct, checked whenever a literal builds it and after every function that changes it. These run as checks; `faroc verify` skips functions that need them.
+- `old(e)` in `ensure`, `onfail` for what holds after an error, `forall` and `exists` over ranges, and an `invariant` in a struct, checked whenever a literal builds it and after every function that changes it. They run as checks, and `faroc verify` uses them.
 - `const`, type aliases, `comptime { ... }`, `size_of` and `align_of`, computed by the compiler.
 - `for inout x in xs`, slices `xs[a..b]`, `match` on `store.get_mut(h)`, `unique` parameters taken with `take self`, blocks as values, and closures with an `inout` parameter.
 - A `unique` value with a `discard(take self)` method is discarded when `fail` or `?` leaves the function, the last one first.
@@ -58,6 +62,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `for i in a..=b` in code that runs while compiling left out the last pass.
 - Syntax errors name the file they are in.
 - With GCC, a comparison that always has the same answer (`a_u8 <= 255`) did not compile.
 - Statics with a struct type compiled only as a whole; reading a field failed in the C compiler. A value that the compiler could not compute, such as `Some(1)`, silently became zero.

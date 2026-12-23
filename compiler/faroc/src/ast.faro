@@ -334,6 +334,8 @@ pub struct Program {
     pub exprs: Vec<ExprNode>,
     // Where each expression starts: line * 4096 + column, from 0.
     pub expr_pos: Vec<i64>,
+    // What the type checker found for each expression; empty where it did not look.
+    pub expr_ty: Vec<String>,
     pub cur_pos: i64,
     pub expr_ids: Vec<i64>,
     pub field_inits: Vec<FieldInit>,
@@ -429,6 +431,7 @@ pub fn program_new() -> Program uses [Alloc] {
         pat_ids: Vec.new(),
         exprs: Vec.new(),
         expr_pos: Vec.new(),
+        expr_ty: Vec.new(),
         cur_pos: 0,
         expr_ids: Vec.new(),
         field_inits: Vec.new(),

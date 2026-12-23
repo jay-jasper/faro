@@ -2432,18 +2432,14 @@ fn p_at_loop_clause(p: Parser) -> bool {
     return t.kind == TokKind.Ident && (ast_str_eq(t.text.as_str(), "invariant") || ast_str_eq(t.text.as_str(), "decreases"))
 }
 
-// `for_kind` is empty for `while`, else the form of the `for` loop. An inclusive range has no value
-// for its variable after the last pass, so an invariant would have nothing to speak about there.
-fn p_parse_loop_clauses(inout p: Parser, inout prog: Program, for_kind: str, inout dec_expr: i64) -> IdRange {
+fn p_parse_loop_clauses(inout p: Parser, inout prog: Program, is_for: bool, inout dec_expr: i64) -> IdRange {
     let mut inv_ids: Vec<i64> = Vec.new()
     while !p.has_error && p_at_loop_clause(p) {
         p_skip_semis(inout p)
         let clause = p_bump(inout p)
         let is_invariant = ast_str_eq(clause.text.as_str(), "invariant")
-        if for_kind.len() > 0 && !is_invariant {
+        if is_for && !is_invariant {
             p_fail(inout p, clause, "a 'for' loop always ends; 'decreases' is only for 'while'")
-        } else if for_kind.len() > 0 && !ast_str_eq(for_kind, "a..b") {
-            p_fail(inout p, clause, "among 'for' loops only 'for i in a..b' can have an 'invariant'")
         }
         let clause_expr = p_parse_expr(inout p, inout prog, false)
         if is_invariant {
@@ -2552,6 +2548,8 @@ fn p_parse_for_inout(inout p: Parser, inout prog: Program, line: i64) -> i64 {
     let name = p_expect_ident(inout p, "loop variable")
     let _ = p_expect(inout p, TokKind.KwIn, "'in'")
     let list = p_parse_expr(inout p, inout prog, false)
+    let mut dec_expr: i64 = -1
+    let inv_range = p_parse_loop_clauses(inout p, inout prog, true, inout dec_expr)
     let body = p_parse_block(inout p, inout prog)
     if p.has_error {
         return -1
@@ -2584,6 +2582,8 @@ fn p_parse_for_inout(inout p: Parser, inout prog: Program, line: i64) -> i64 {
     let each = p_make_stmt_simple(inout prog, StmtKind.StmtWhile, cond, line)
     prog.stmts[usize.from_i64(each)].then_start = inner.start
     prog.stmts[usize.from_i64(each)].then_len = inner.len
+    prog.stmts[usize.from_i64(each)].arm_start = inv_range.start
+    prog.stmts[usize.from_i64(each)].arm_len = inv_range.len
     p.before.push(start)
     return each
 }
@@ -2705,7 +2705,7 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
         let _ = p_bump(inout p)
         let cond = p_parse_expr(inout p, inout prog, false)
         let mut dec_expr: i64 = -1
-        let inv_range = p_parse_loop_clauses(inout p, inout prog, "", inout dec_expr)
+        let inv_range = p_parse_loop_clauses(inout p, inout prog, false, inout dec_expr)
         let body = p_parse_block(inout p, inout prog)
         return ast_add_stmt(inout prog, StmtNode(
             kind: StmtKind.StmtWhile,
@@ -2753,7 +2753,7 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
             }
             let end_expr = p_parse_expr(inout p, inout prog, false)
             let mut dec_expr: i64 = -1
-            let inv_range = p_parse_loop_clauses(inout p, inout prog, if inclusive { "a..=b" } else { "a..b" }, inout dec_expr)
+            let inv_range = p_parse_loop_clauses(inout p, inout prog, true, inout dec_expr)
             let body = p_parse_block(inout p, inout prog)
             return ast_add_stmt(inout prog, StmtNode(
                 kind: StmtKind.StmtForRange,
@@ -2775,7 +2775,7 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
             ))
         }
         let mut dec_expr: i64 = -1
-        let _ = p_parse_loop_clauses(inout p, inout prog, "in", inout dec_expr)
+        let inv_range = p_parse_loop_clauses(inout p, inout prog, true, inout dec_expr)
         let mut body = p_parse_block(inout p, inout prog)
         if var_pat >= 0 && !p.has_error {
             p_bind_tuple(inout p, inout prog, var_pat, var_name.as_str(), false, stmt_line)
@@ -2802,8 +2802,8 @@ fn p_parse_stmt_inner(inout p: Parser, inout prog: Program) -> i64 {
             then_len: body.len,
             else_start: 0,
             else_len: 0,
-            arm_start: 0,
-            arm_len: 0,
+            arm_start: inv_range.start,
+            arm_len: inv_range.len,
             line: stmt_line,
         ))
     }

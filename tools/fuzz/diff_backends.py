@@ -46,6 +46,15 @@ pub fn for_invariant(a: i64, b: u8) -> i64 {
     for j in b..100 invariant j != 50 { s = s + 1 }
     return s
 }
+pub fn for_incl_invariant(a: u8, b: i64) -> i64 {
+    let mut s: i64 = 0
+    for i in a..=255 invariant i != 3 && s < 200 { s = s + 1 }
+    for j in 5..=b % 9 invariant j < 8 && s >= 0 {
+        if j == 6 { continue }
+        s = s + j
+    }
+    return s
+}
 pub fn pick(n: i64) -> i64 {
     match n {
         1 => { return 10 },

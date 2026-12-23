@@ -1,0 +1,279 @@
+// What `faroc verify` has to say about every function here: FAILED if its name ends in `_bad`,
+// SKIPPED if it ends in `_unknown`, and PROVED for all others. See `make test-verify-doc`.
+struct P { x: i64, y: i64 }
+enum Shape { Circle(i64), Box(i64, i64), Empty }
+struct Acc { p: P, name: String, n: u16 }
+const LIMIT: i64 = 10
+
+pub fn mk(a: i64) -> P contract { ensure result.x == a && result.y == 0 } { return P(x: a, y: 0) }
+pub fn setx(p: P, a: i64) -> P contract { ensure result.x == a && result.y == p.y } {
+    let mut q = p
+    q.x = a
+    return q
+}
+pub fn setx_bad(p: P, a: i64) -> P contract { ensure result.y == a } {
+    let mut q = p
+    q.x = a
+    return q
+}
+pub fn deep(inout a: Acc, v: i64) contract { ensure a.p.x == v && a.n == old(a.n) && a.p.y == old(a.p.y) } { a.p.x = v }
+pub fn area(s: Shape) -> i64 contract {
+    require match s { Shape.Circle(r) => r >= 0 && r < 1000, Shape.Box(w, h) => w >= 0 && h >= 0 && w < 1000 && h < 1000, Shape.Empty => true }
+    ensure result >= 0
+} {
+    match s {
+        Shape.Circle(r) => { return r * 3 },
+        Shape.Box(w, h) => { return w + h },
+        Shape.Empty => { return 0 },
+    }
+}
+pub fn area_bad(s: Shape) -> i64 contract { ensure result >= 0 } {
+    match s {
+        Shape.Circle(r) => { return r },
+        Shape.Box(w, h) => { return 1 },
+        Shape.Empty => { return 0 },
+    }
+}
+pub fn pos(n: i64) -> Option<i64> contract { ensure match result { Some(v) => v == n && v > 0, None => n <= 0 } } {
+    if n > 0 { return Some(n) }
+    return None
+}
+pub fn use_pos(n: i64) -> i64 contract { ensure result > 0 } {
+    match pos(n) { Some(v) => { return v }, None => { return LIMIT } }
+}
+enum E { Neg, Big }
+pub fn chk(n: i64) -> i64 ! E contract { ensure result >= 0 && result <= 100 } {
+    if n < 0 { fail E.Neg }
+    if n > 100 { fail E.Big }
+    return n
+}
+pub fn two(a: i64, b: i64) -> i64 ! E contract { ensure result <= 200 } {
+    let x = chk(a)?
+    let y = chk(b)?
+    return x + y
+}
+pub fn two_bad(a: i64, b: i64) -> i64 ! E contract { ensure result <= 199 } {
+    let x = chk(a)?
+    let y = chk(b)?
+    return x + y
+}
+pub fn put(inout xs: Vec<i64>, v: i64) contract { ensure xs.len() == old(xs.len()) + 1 && xs[xs.len() - 1] == v } { xs.push(v) }
+pub fn first(xs: Vec<i64>) -> i64 contract { require xs.len() > 0
+ ensure result == xs[0] } { return xs[0] }
+pub fn popped(inout xs: Vec<i64>) -> Option<i64> contract { ensure result.is_none() || xs.len() + 1 == old(xs.len()) } { return xs.pop() }
+pub fn swap2(inout xs: Vec<i64>, i: usize, j: usize) contract { require i < xs.len() && j < xs.len()
+ ensure xs[i] == old(xs[j]) && xs[j] == old(xs[i]) } { let t = xs[i]
+ xs[i] = xs[j]
+ xs[j] = t }
+pub fn d(n: i64) -> i64 contract { ensure result == n } {
+    let mut x = n
+    defer { x = 0 }
+    return x
+}
+pub fn dd(inout n: i64) contract { ensure n == 7 } {
+    defer { n = 7 }
+    n = 3
+}
+pub fn txt(s: str) -> bool contract { ensure result == (s.len() == 0) } { return s.is_empty() }
+pub fn lit() -> usize contract { ensure result == 3 } { return "abc".len() }
+pub fn narrow(a: i8, b: u16) -> i16 contract { require a > 0 && b < 100
+ ensure result > 0 } { return i16.from_i8(a) + i16.from_u16(b) }
+pub fn cast(a: i64) -> u8 contract { require a >= 0 && a < 256
+ ensure i64.from_u8(result) == a } { return a as u8 }
+fn helper(p: P) -> i64 { return p.x + 1 }
+pub fn viahelper(p: P) -> i64 contract { ensure result == p.x + 1 } { return helper(p) }
+struct R { lo: i64, hi: i64
+ invariant lo <= hi }
+pub fn widen_bad(inout r: R) contract { ensure r.hi >= r.lo } { r.hi = r.hi + 1 }
+pub fn eqp(a: P, b: P) -> bool contract { ensure !result || a.x == b.x } { return a == b }
+pub fn nested(o: Option<P>) -> i64 contract { ensure result == 0 || o.is_some() } {
+    match o { Some(p) => { return 1 }, None => { return 0 } }
+}
+pub fn id<T>(t: T) -> T contract { ensure true } { return t }
+pub fn sum(xs: Vec<i64>) -> i64 contract { ensure result >= 0 } {
+    let mut n = 0
+    for x in xs { if x > n { n = x } }
+    return n
+}
+
+// Loops whose invariants are written down.
+pub fn tri(n: i64) -> i64 contract { require n >= 0 && n < 1000
+ ensure result == n } {
+    let mut s = 0
+    for i in 1..=n invariant s == i - 1 { s = s + 1 }
+    return s
+}
+pub fn tri_bad(n: i64) -> i64 contract { require n >= 0
+ ensure result == n + 1 } {
+    let mut s = 0
+    for i in 1..=n invariant s == i - 1 { s = s + 1 }
+    return s
+}
+pub fn top() -> i64 contract { ensure result == 256 } {
+    let mut s = 0
+    let lo: u8 = 0
+    for i in lo..=255 invariant s == i64.from_u8(i) { s = s + 1 }
+    return s
+}
+pub fn big(xs: Vec<i64>) -> i64 contract { ensure result >= 0 } {
+    let mut n = 0
+    for x in xs invariant n >= 0 { if x > n { n = x } }
+    return n
+}
+pub fn big_bad(xs: Vec<i64>) -> i64 contract { ensure result > 0 } {
+    let mut n = 0
+    for x in xs invariant n >= 0 { if x > n { n = x } }
+    return n
+}
+pub fn big_kept_bad(xs: Vec<i64>) -> i64 contract { ensure result >= 0 } {
+    let mut n = 0
+    for x in xs invariant n >= 0 { n = x }
+    return n
+}
+pub fn grow(k: usize) -> Vec<i64> contract { require k < 100
+ ensure result.len() == k } {
+    let mut out: Vec<i64> = Vec.new()
+    for i in 0..k invariant out.len() == i { out.push(1) }
+    return out
+}
+pub fn grow_unknown(k: usize) -> Vec<i64> contract { require k < 100
+ ensure result.len() == 0 } {
+    let mut out: Vec<i64> = Vec.new()
+    for i in 0..k { out.push(1) }
+    return out
+}
+pub fn keep(xs: Vec<i64>) -> usize contract { ensure result == xs.len() } {
+    let mut ys = xs
+    for inout y in ys invariant ys.len() == xs.len() { y = 0 }
+    return ys.len()
+}
+@total
+pub fn tot(xs: [i64; 4]) -> i64 contract { ensure result == 0 } {
+    let mut n = 0
+    for x in xs invariant n == 0 { if x == 3 { continue } }
+    return n
+}
+
+// Loops whose invariants the verifier finds.
+pub fn count(n: i64) -> i64 contract { require n >= 0
+ ensure result == n } {
+    let mut i = 0
+    while i < n { i = i + 1 }
+    return i
+}
+@total
+pub fn count_t(n: i64) -> i64 contract { require n >= 0
+ ensure result == n } {
+    let mut i = 0
+    while i < n { i = i + 1 }
+    return i
+}
+pub fn tens(n: i64) -> i64 contract { require n >= 0
+ ensure result == n } {
+    let mut s = 0
+    for i in 0..n { s = s + 1 }
+    return s
+}
+pub fn tens1(n: i64) -> i64 contract { require n >= 0
+ ensure result == n } {
+    let mut s = 0
+    for i in 1..=n { s = s + 1 }
+    return s
+}
+pub fn largest(xs: Vec<i64>) -> i64 contract { ensure result >= 0 } {
+    let mut n = 0
+    for x in xs { if x > n { n = x } }
+    return n
+}
+pub fn zeros(k: usize) -> Vec<i64> contract { ensure result.len() == k } {
+    let mut out: Vec<i64> = Vec.new()
+    for i in 0..k { out.push(0) }
+    return out
+}
+pub fn find_at(xs: Vec<i64>, v: i64) -> usize contract { ensure result <= xs.len() } {
+    let mut i: usize = 0
+    while i < xs.len() && xs[i] != v { i = i + 1 }
+    return i
+}
+pub fn count_neg_unknown(n: i64) -> i64 contract { ensure result == n } {
+    let mut i = 0
+    while i < n { i = i + 1 }
+    return i
+}
+@total
+pub fn stuck_bad(n: i64) -> i64 contract { ensure true } {
+    let mut i = 0
+    while i < n { if i != 5 { i = i + 1 } }
+    return i
+}
+pub fn grid(a: i64, b: i64) -> i64 contract { require a >= 0 && b >= 0
+ ensure result >= 0 } {
+    let mut c = 0
+    for i in 0..a { for j in 0..b { c = c + 1 } }
+    return c
+}
+
+// Range facts belong to every value, also inside a contract.
+pub fn never_negative(xs: Vec<i64>) -> bool contract { ensure xs.len() >= 0 && result } { return true }
+// The call may change `n` in any way that its contract allows.
+fn any_up(inout n: i64) contract { ensure n >= old(n) } { if n < 5 { n = 5 } }
+pub fn after_call(n: i64) -> i64 contract { ensure result >= n } {
+    let mut m = n
+    any_up(inout m)
+    return m
+}
+pub fn after_call_bad(n: i64) -> i64 contract { ensure result == n } {
+    let mut m = n
+    any_up(inout m)
+    return m
+}
+// A closure can change what it captured.
+pub fn through_closure_unknown(n: i64) -> i64 contract { ensure result == 0 } {
+    let mut x = 0
+    let mut set = |v: i64| { x = v }
+    set(n)
+    return x
+}
+
+// Statements about every element.
+pub fn zeros_all(k: usize) -> Vec<i64> contract { ensure result.len() == k && forall(0..k, |i| result[i] == 0) } {
+    let mut out: Vec<i64> = Vec.new()
+    for i in 0..k invariant out.len() == i && forall(0..i, |j| out[j] == 0) { out.push(0) }
+    return out
+}
+pub fn zeros_all_bad(k: usize) -> Vec<i64> contract { require k == 1
+ ensure forall(0..k, |i| result[i] == 1) } { return [0] }
+pub fn index_of(xs: Vec<i64>, v: i64) -> Option<usize> contract {
+    ensure match result { Some(at) => at < xs.len() && xs[at] == v, None => forall(0..xs.len(), |k| xs[k] != v) }
+} {
+    let mut i: usize = 0
+    while i < xs.len() invariant i <= xs.len() && forall(0..i, |k| xs[k] != v) {
+        if xs[i] == v { return Some(i) }
+        i = i + 1
+    }
+    return None
+}
+pub fn has_it(xs: Vec<u8>) -> bool contract { require xs.len() > 3 && xs[2] == 9
+ ensure exists(0..xs.len(), |k| xs[k] > 8) } { return true }
+pub fn needs_sorted(xs: Vec<i64>) -> bool contract { require xs.len() > 5 && forall(1..xs.len(), |k| xs[k - 1] <= xs[k])
+ ensure xs[0] <= xs[2] } { return true }
+pub fn swap_keeps(inout xs: Vec<i64>, i: usize, j: usize) contract { require i < xs.len() && j < xs.len()
+ ensure forall(0..xs.len(), |k| k == i || k == j || xs[k] == old(xs)[k]) } { let t = xs[i]
+ xs[i] = xs[j]
+ xs[j] = t }
+// `onfail` speaks about the state after an error.
+enum Full { Full }
+pub fn add_to(inout xs: Vec<i64>, v: i64) -> () ! Full contract {
+    ensure xs.len() == old(xs.len()) + 1
+    onfail xs.len() == old(xs.len())
+} {
+    if xs.len() >= 8 { fail Full.Full }
+    xs.push(v)
+}
+pub fn add_to_bad(inout xs: Vec<i64>, v: i64) -> () ! Full contract {
+    onfail xs.len() == old(xs.len())
+} {
+    xs.push(v)
+    if xs.len() >= 8 { fail Full.Full }
+}
+fn main() {}

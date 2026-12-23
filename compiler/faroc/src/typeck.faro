@@ -3028,6 +3028,15 @@ fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
     if expr_id < 0 {
         return "()".to_string()
     }
+    let t = tc_expr_ty(inout prog, inout cx, expr_id, expected)
+    while prog.expr_ty.len() <= usize.from_i64(expr_id) {
+        prog.expr_ty.push("".to_string())
+    }
+    prog.expr_ty[usize.from_i64(expr_id)] = if tc_is_known(t.as_str()) || !tc_fits(expected, t.as_str()) { t } else { tc_join(expected, t.as_str()) }
+    return t
+}
+
+fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     match e.kind {
         ExprKind.ExprUnit => return "()".to_string(),
@@ -3411,6 +3420,7 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             } else if !tc_eq(base, "?") {
                 tc_err(prog, inout cx, s.expr, tc_cat("E_TYPE_MISMATCH: 'for' cannot go over ", tc_show(base.as_str()), "", "", ""))
             }
+            tc_clauses(inout prog, inout cx, s.arm_start, s.arm_len, "'invariant'")
             let saved = cx.vars.len()
             tc_push(inout cx, s.name.as_str(), tc_default(elem.as_str()).as_str())
             tc_block(inout prog, inout cx, s.then_start, s.then_len)

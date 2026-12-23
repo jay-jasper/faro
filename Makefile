@@ -20,6 +20,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/src/lsp.faro \
+	compiler/faroc/src/model.faro \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/mcp.faro \
@@ -38,6 +39,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/src/lsp.faro \
+	compiler/faroc/src/model.faro \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/mcp.faro \
@@ -182,6 +184,7 @@ test-rattle-verify: build/faroc
 		grep -q "translation-check sum_down ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check safe_div ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
 		grep -q "translation-check table_get ... EQUIVALENT (Z3: AST == C11)" build/verify_tcheck.out; \
+		sh tools/verify_expect.sh ./build/faroc compiler/faroc/tests/verify/data.faro; \
 		./build/faroc verify --no-cache examples/verified_loops/verified_loops.faro | tee build/verify_loops.out; \
 		grep -q "verify result: 5 proved; 0 failed; 0 skipped" build/verify_loops.out; \
 		./build/faroc build --verify-elide --check-leaks --rt runtime -o build/verified_loops_bin examples/verified_loops/verified_loops.faro; \

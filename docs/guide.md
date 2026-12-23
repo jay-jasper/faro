@@ -401,10 +401,12 @@ verify result: 3 proved; 0 failed; 0 skipped
 ```
 
 - `PROVED`: the contract holds for every input that satisfies `require`, on every path that does not trap.
-- `FAILED (counterexample)`: Z3 found values that break it. The command exits non-zero.
-- `SKIPPED`: the function uses something the verifier does not model (for example `match`, `defer` or strings), or Z3 gave no answer. Nothing is claimed about it.
+- `FAILED (counterexample)`: Z3 found values that break it, and the next line shows them: `with s = Shape.Box(5), xs = [7]`. The command exits non-zero.
+- `SKIPPED`: the function uses something the verifier does not model, or Z3 gave no answer. Nothing is claimed about it.
 - `--bitvec` models machine integers bit by bit and also requires that no arithmetic overflows.
 - **Requirements**: `z3` installed in `PATH` (or `/opt/homebrew/bin/z3` on macOS).
+
+The verifier knows integers of every width, `bool`, `char`, structs, enums, tuples, `Option`, `Result`, `Vec`, slices and fixed arrays, `match`, `?`, `defer`, `old`, methods, `inout` parameters, and `forall` and `exists` in contracts and invariants. Of a text it knows the length, the bytes and whether two are the same value. A call is replaced by the contract of the function, and by its body if it has none. Floats, `Map`, shared values, types that contain themselves and closures that change captured variables are not modelled.
 
 ### Loops
 
@@ -426,9 +428,9 @@ pub fn count_up(n: i64) -> i64 contract {
 }
 ```
 
-After a loop the verifier knows only the invariants and that the condition is false, so a proof about a loop needs invariants strong enough to imply the `ensure`. Invariants are also checked at run time and trap with `loop invariant failed`. `decreases` is used only by the verifier.
+After a loop the verifier knows only the invariants and that the condition is false, so a proof about a loop needs invariants strong enough to imply the `ensure`. If they are missing, `faroc verify` tries simple ones itself (signs, which of two variables is larger, lengths) and prints those it used: `found for the loop in line 7: invariant i <= n && i >= 0`. Invariants are also checked at run time and trap with `loop invariant failed`. `decreases` is used only by the verifier.
 
-`for i in a..b` takes `invariant` too. It holds before every pass and once more when the loop ends, with `i` equal to `b` (or to `a` if the range is empty). A `for` loop always ends, so it has no `decreases`. `a..=b` and `for x in list` cannot carry invariants.
+`for i in a..b` takes `invariant` too. It holds before every pass and once more when the loop ends, with `i` equal to `b` (or to `a` if the range is empty). A `for` loop always ends, so it has no `decreases`. In `a..=b` the invariant is checked before every pass, and the proof also has it afterwards for `i` equal to `b + 1`, a value that need not fit the type; `--bitvec` skips such loops. In `for x in list` it is checked before every pass and at the end, and cannot use `x`.
 
 More examples: [examples/verified_loops/verified_loops.faro](../examples/verified_loops/verified_loops.faro).
 
@@ -438,7 +440,7 @@ More examples: [examples/verified_loops/verified_loops.faro](../examples/verifie
 
 ### Comparing contracts (`faroc audit --baseline`)
 
-`faroc audit --baseline <old> <new>` exits non-zero if the new version promises less or demands more than the old one. Clauses are compared by meaning, so renaming a parameter or rewriting a condition is accepted, while replacing an `ensure` with `true` is reported as `ENSURE_WEAKENED`. A clause Z3 cannot compare must be unchanged. A changed function that a contract calls is reported as `CONTRACT_HELPER_CHANGED`.
+`faroc audit --baseline <old> <new>` exits non-zero if the new version promises less or demands more than the old one. Clauses are compared by meaning, so renaming a parameter or rewriting a condition is accepted, while replacing an `ensure` with `true` is reported as `ENSURE_WEAKENED`. A clause Z3 cannot compare must be unchanged. A changed function, method, constant or static that a contract uses is reported as `CONTRACT_HELPER_CHANGED`.
 
 ### Bill of materials (`faroc audit --sbom`)
 

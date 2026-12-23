@@ -635,7 +635,7 @@ fn chk_scan_stmt_range_firewall(
             if de.msg.len() > 0 {
                 return de
             }
-            if s.kind == StmtKind.StmtWhile || s.kind == StmtKind.StmtForRange {
+            if s.kind == StmtKind.StmtWhile || s.kind == StmtKind.StmtForRange || s.kind == StmtKind.StmtForEach {
                 let dv = chk_scan_expr_ids_firewall(prog, pol, local_vars, s.arm_start, s.arm_len, s.line)
                 if dv.msg.len() > 0 {
                     return dv
@@ -1890,6 +1890,9 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
     }
     if s.kind == StmtKind.StmtForEach {
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
+        for ii in 0..s.arm_len {
+            chk_check_expr_mode(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + ii)], s.line, false)
+        }
         chk_check_loop_body(prog, inout ctx, s, s.name.as_str(), false)
         return
     }

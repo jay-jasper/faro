@@ -1,0 +1,1309 @@
+// How the verifier sees values that are no plain numbers. A struct, an enum, Option, Result or a
+// tuple is an SMT datatype; Vec and Slice are a length and an array; text is a sort of its own
+// with a length and bytes. Any other type is a sort about which nothing is known.
+
+struct VfyCtor {
+    name: String,
+    fields: Vec<String>,
+    tys: Vec<String>,
+}
+
+// One spelling per type that the solver keeps apart.
+fn vfy_norm(t: str) -> String uses [Alloc] {
+    let known = tc_default(t)
+    let mut k = known.as_str()
+    if ast_str_eq(k, "String") || ast_str_eq(k, "static str") {
+        return "str".to_string()
+    }
+    if k.starts_with("static ") {
+        k = k.slice(7, k.len())
+    }
+    if ast_str_eq(tc_head(k), "Slice") {
+        return tc_wrap("Vec", tc_arg0(k).as_str())
+    }
+    return k.to_string()
+}
+
+// The kind of a scalar, TyUnit for `()`, and TyNamed for everything else.
+fn vfy_text_kind(t: str) -> TypeKind {
+    if ast_str_eq(t, "()") {
+        return TypeKind.TyUnit
+    }
+    if ast_str_eq(t, "int") {
+        return TypeKind.TyI64
+    }
+    let k = cg_type_kind_from_name(t)
+    return if vfy_is_int_kind(k) || k == TypeKind.TyBool { k } else { TypeKind.TyNamed }
+}
+
+fn vfy_ctors(prog: Program, t: str) -> Vec<VfyCtor> uses [Alloc] {
+    let mut out: Vec<VfyCtor> = Vec.new()
+    let head = tc_head(t)
+    let args = tc_args(t)
+    if ast_str_eq(head, "Option") && args.len() == 1 {
+        out.push(VfyCtor(name: "None".to_string(), fields: Vec.new(), tys: Vec.new()))
+        out.push(VfyCtor(name: "Some".to_string(), fields: ["0".to_string()], tys: args))
+        return out
+    }
+    if ast_str_eq(head, "Result") && args.len() == 2 {
+        out.push(VfyCtor(name: "Ok".to_string(), fields: ["0".to_string()], tys: [args[0]]))
+        out.push(VfyCtor(name: "Err".to_string(), fields: ["0".to_string()], tys: [args[1]]))
+        return out
+    }
+    for s in prog.structs {
+        if ast_str_eq(s.name.as_str(), head) {
+            let names = chk_collect_tparams(prog, s.tp_start, s.tp_len)
+            let mut c = VfyCtor(name: "mk".to_string(), fields: Vec.new(), tys: Vec.new())
+            for i in 0..s.field_len {
+                let f = prog.fields[usize.from_i64(s.field_start + i)]
+                c.fields.push(f.name)
+                c.tys.push(tc_subst(tc_ty(prog, f.ty).as_str(), names, args))
+            }
+            out.push(c)
+            return out
+        }
+    }
+    for ed in prog.enums {
+        if ast_str_eq(ed.name.as_str(), head) {
+            let names = chk_collect_tparams(prog, ed.tp_start, ed.tp_len)
+            for vi in 0..ed.var_len {
+                let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)]
+                let mut c = VfyCtor(name: v.name, fields: Vec.new(), tys: Vec.new())
+                for i in 0..v.field_len {
+                    c.fields.push(i.to_string())
+                    c.tys.push(tc_subst(tc_ty(prog, prog.fields[usize.from_i64(v.field_start + i)].ty).as_str(), names, args))
+                }
+                out.push(c)
+            }
+            return out
+        }
+    }
+    return out
+}
+
+// Whether a value of type `t` can hold one of type `target`; such types stay unknown.
+fn vfy_reaches(prog: Program, t: str, target: str, inout seen: Vec<String>) -> bool uses [Alloc] {
+    let n = vfy_norm(t)
+    if vfy_text_kind(n.as_str()) != TypeKind.TyNamed || vfy_has_str(seen, n.as_str()) {
+        return false
+    }
+    seen.push(n)
+    let mut parts: Vec<String> = Vec.new()
+    if ast_str_eq(tc_head(n.as_str()), "Vec") {
+        parts = tc_args(n.as_str())
+    }
+    for c in vfy_ctors(prog, n.as_str()) {
+        for ty in c.tys {
+            parts.push(ty)
+        }
+    }
+    for p in parts {
+        if ast_str_eq(vfy_norm(p.as_str()).as_str(), target) || vfy_reaches(prog, p.as_str(), target, inout seen) {
+            return true
+        }
+    }
+    return false
+}
+
+fn vfy_quote(a: str, b: str, c: str) -> String uses [Alloc] {
+    return tc_cat("|", a, b, c, "|")
+}
+
+// The constructors of a type that the solver knows as a datatype; none for any other type.
+fn vfy_shape(ctx: VfyCtx, t: str) -> Vec<VfyCtor> uses [Alloc] {
+    let ctors = vfy_ctors(ctx.prog, t)
+    let mut seen: Vec<String> = Vec.new()
+    if ctors.len() == 0 || vfy_reaches(ctx.prog, t, t, inout seen) {
+        return Vec.new()
+    }
+    return ctors
+}
+
+fn vfy_is_list(ctx: VfyCtx, t: str) -> bool uses [Alloc] {
+    let mut seen: Vec<String> = Vec.new()
+    return ast_str_eq(tc_head(t), "Vec") && !vfy_reaches(ctx.prog, t, t, inout seen)
+}
+
+// The sort of a type, declared when it is first needed.
+fn vfy_sort_of(inout ctx: VfyCtx, t: str) -> String uses [Alloc] {
+    let k = vfy_text_kind(t)
+    if k != TypeKind.TyNamed {
+        return vfy_kind_sort(if k == TypeKind.TyUnit { TypeKind.TyBool } else { k }, ctx.bitvec).to_string()
+    }
+    let n = vfy_norm(t)
+    let sort = vfy_quote(n.as_str(), "", "")
+    if vfy_has_str(ctx.declared, sort.as_str()) {
+        return sort
+    }
+    ctx.declared.push(sort)
+    ctx.rich = true
+    let int = vfy_kind_sort(TypeKind.TyI64, ctx.bitvec)
+    if ast_str_eq(n.as_str(), "str") {
+        vfy_emit(inout ctx, "(declare-sort ", "|str| 0")
+        vfy_emit(inout ctx, "(declare-fun ", tc_cat("|str.len| (|str|) ", int, "", "", "").as_str())
+        vfy_emit(inout ctx, "(declare-fun ", tc_cat("|str.at| (|str| ", int, ") ", int, "").as_str())
+        return sort
+    }
+    let mut body = StringBuilder.new()
+    if vfy_is_list(ctx, n.as_str()) {
+        let elem = vfy_sort_of(inout ctx, tc_arg0(n.as_str()).as_str())
+        body.push_str(tc_cat("(", vfy_quote(n.as_str(), ".mk", "").as_str(), " (", vfy_quote(n.as_str(), ".len", "").as_str(), " ").as_str())
+        body.push_str(tc_cat(int, ") (", vfy_quote(n.as_str(), ".at", "").as_str(), " (Array ", int).as_str())
+        body.push_str(tc_cat(" ", elem.as_str(), ")))", "", "").as_str())
+    } else {
+        for c in vfy_shape(ctx, n.as_str()) {
+            body.push_str(tc_cat("(", vfy_quote(n.as_str(), ".", c.name.as_str()).as_str(), "", "", "").as_str())
+            let mut i: usize = 0
+            while i < c.tys.len() {
+                let part = vfy_sort_of(inout ctx, c.tys[i].as_str())
+                body.push_str(tc_cat(" (", vfy_part_name(n.as_str(), c, i).as_str(), " ", part.as_str(), ")").as_str())
+                i = i + 1
+            }
+            body.push_str(")")
+        }
+    }
+    let ctors = body.finish()
+    if ctors.len() == 0 {
+        vfy_emit(inout ctx, "(declare-sort ", tc_cat(sort.as_str(), " 0", "", "", "").as_str())
+    } else {
+        vfy_emit(inout ctx, "(declare-datatypes ", tc_cat("((", sort.as_str(), " 0)) ((", ctors.as_str(), "))").as_str())
+    }
+    return sort
+}
+
+fn vfy_part_name(t: str, c: VfyCtor, i: usize) -> String uses [Alloc] {
+    return vfy_quote(tc_cat(t, ".", c.name.as_str(), ".", "").as_str(), c.fields[i].as_str(), "")
+}
+
+// A value of type `t` from its term.
+fn vfy_typed(smt: String, t: str) -> VfyVal uses [Alloc] {
+    let k = vfy_text_kind(t)
+    if k == TypeKind.TyUnit {
+        return vfy_scalar("".to_string(), k)
+    }
+    let mut v = vfy_scalar(smt, k)
+    if k == TypeKind.TyNamed {
+        v.ty = vfy_norm(t)
+    }
+    return v
+}
+
+// A term for a value that goes into a datatype.
+fn vfy_term(v: VfyVal) -> String {
+    return if v.smt.len() == 0 { "true".to_string() } else { v.smt }
+}
+
+fn vfy_int(ctx: VfyCtx, n: i64) -> String uses [Alloc] {
+    return if ctx.bitvec { vfy_bv_i64_lit(n) } else { n.to_string() }
+}
+
+fn vfy_build(inout ctx: VfyCtx, t: str, ctor: str, parts: Vec<VfyVal>) -> VfyVal uses [Alloc] {
+    let n = vfy_norm(t)
+    let _ = vfy_sort_of(inout ctx, n.as_str())
+    let mut sb = StringBuilder.new()
+    if parts.len() > 0 {
+        sb.push_str("(")
+    }
+    sb.push_str(vfy_quote(n.as_str(), ".", ctor).as_str())
+    for p in parts {
+        sb.push_str(" ")
+        sb.push_str(vfy_term(p).as_str())
+    }
+    if parts.len() > 0 {
+        sb.push_str(")")
+    }
+    return vfy_typed(sb.finish(), n.as_str())
+}
+
+// Part `i` of `v`, which `c` built. A number in it fits its type.
+fn vfy_part(inout ctx: VfyCtx, v: VfyVal, c: VfyCtor, i: usize) -> VfyVal uses [Alloc] {
+    let out = vfy_typed(vfy_wrap_unary(vfy_part_name(v.ty.as_str(), c, i).as_str(), v.smt.as_str()), c.tys[i].as_str())
+    if vfy_is_int_kind(out.kind) {
+        vfy_fact(inout ctx, vfy_range(ctx, out.smt.as_str(), out.kind).as_str())
+    }
+    return out
+}
+
+fn vfy_is_ctor(v: VfyVal, ctor: str) -> String uses [Alloc] {
+    return vfy_wrap_unary(tc_cat("(_ is ", vfy_quote(v.ty.as_str(), ".", ctor).as_str(), ")", "", "").as_str(), v.smt.as_str())
+}
+
+fn vfy_find_ctor(ctors: Vec<VfyCtor>, name: str) -> i64 {
+    let mut i: usize = 0
+    while i < ctors.len() {
+        if ast_str_eq(ctors[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The length of a list or a text.
+fn vfy_len(inout ctx: VfyCtx, v: VfyVal) -> VfyVal uses [Alloc] {
+    let out = vfy_scalar(vfy_wrap_unary(vfy_quote(v.ty.as_str(), ".len", "").as_str(), v.smt.as_str()), TypeKind.TyUsize)
+    vfy_fact(inout ctx, vfy_range(ctx, out.smt.as_str(), out.kind).as_str())
+    return out
+}
+
+fn vfy_cells(v: VfyVal) -> String uses [Alloc] {
+    return vfy_wrap_unary(vfy_quote(v.ty.as_str(), ".at", "").as_str(), v.smt.as_str())
+}
+
+// The element at `idx`, which has to be inside.
+fn vfy_elem(inout ctx: VfyCtx, v: VfyVal, idx: str) -> VfyVal uses [Alloc] {
+    let mut out = vfy_bad()
+    if ast_str_eq(v.ty.as_str(), "str") {
+        out = vfy_scalar(vfy_wrap_binary("|str.at|", v.smt.as_str(), idx), TypeKind.TyU8)
+    } else {
+        out = vfy_typed(vfy_wrap_binary("select", vfy_cells(v).as_str(), idx), tc_arg0(v.ty.as_str()).as_str())
+    }
+    if vfy_is_int_kind(out.kind) {
+        vfy_fact(inout ctx, vfy_range(ctx, out.smt.as_str(), out.kind).as_str())
+    }
+    return out
+}
+
+fn vfy_make_list(inout ctx: VfyCtx, t: str, len: String, cells: String) -> VfyVal uses [Alloc] {
+    return vfy_build(inout ctx, t, "mk", [vfy_scalar(len, TypeKind.TyUsize), vfy_scalar(cells, TypeKind.TyNamed)])
+}
+
+fn vfy_text(inout ctx: VfyCtx, s: str) -> VfyVal uses [Alloc] {
+    let _ = vfy_sort_of(inout ctx, "str")
+    let mut at = ast_index_of(ctx.texts, s)
+    let is_new = at < 0
+    if is_new {
+        at = i64.from_usize(ctx.texts.len())
+        ctx.texts.push(s.to_string())
+    }
+    let v = vfy_typed(tc_cat("|text ", at.to_string().as_str(), "|", "", ""), "str")
+    if is_new {
+        vfy_declare(inout ctx, v.smt.as_str(), "|str|")
+        let len = vfy_wrap_unary("|str.len|", v.smt.as_str())
+        vfy_emit(inout ctx, "(assert ", vfy_wrap_binary("=", len.as_str(), vfy_int(ctx, i64.from_usize(s.len())).as_str()).as_str())
+        let mut i: usize = 0
+        // shortcut: of a longer text only the first bytes are known.
+        while i < s.len() && i < 64 {
+            let byte = vfy_wrap_binary("|str.at|", v.smt.as_str(), vfy_int(ctx, i64.from_usize(i)).as_str())
+            vfy_emit(inout ctx, "(assert ", vfy_wrap_binary("=", byte.as_str(), vfy_int(ctx, i64.from_u8(s.byte_at(i))).as_str()).as_str())
+            i = i + 1
+        }
+    }
+    return v
+}
+
+// The type that the type checker found for an expression, or "?".
+fn vfy_ty_of(ctx: VfyCtx, expr_id: i64) -> String uses [Alloc] {
+    if expr_id < 0 || usize.from_i64(expr_id) >= ctx.prog.expr_ty.len() {
+        return "?".to_string()
+    }
+    let t = ctx.prog.expr_ty[usize.from_i64(expr_id)]
+    return if t.len() == 0 { "?".to_string() } else { t }
+}
+
+fn vfy_is_known(t: str) -> bool uses [Alloc] {
+    return !ast_str_eq(t, "!") && tc_is_known(tc_default(t).as_str())
+}
+
+// Evaluates `expr_id` as a value of type `t`. Outside of contracts and @total functions a value
+// that cannot be translated becomes an unknown one.
+fn vfy_as(inout ctx: VfyCtx, expr_id: i64, t: str) -> VfyVal uses [Alloc] {
+    let k = vfy_text_kind(t)
+    let had = ctx.want_ty
+    ctx.want_ty = t.to_string()
+    let v = vfy_expr(inout ctx, expr_id, k)
+    ctx.want_ty = had
+    if v.ok && v.arr_len < 0 && (v.kind == k || (k == TypeKind.TyUnit && v.smt.len() == 0)) && (k != TypeKind.TyNamed || ast_str_eq(v.ty.as_str(), vfy_norm(t).as_str())) {
+        return v
+    }
+    if ctx.in_spec || ctx.is_total || !vfy_is_opaque(ctx, expr_id) || !vfy_is_known(t) {
+        return vfy_bad()
+    }
+    ctx.imprecise = true
+    return vfy_typed(vfy_unknown(inout ctx, k, -1, vfy_norm(t).as_str()), t)
+}
+
+fn vfy_variant(inout ctx: VfyCtx, e: ExprNode, t: str, ctor: str) -> VfyVal uses [Alloc] {
+    if !vfy_is_known(t) {
+        return vfy_bad()
+    }
+    let n = vfy_norm(t)
+    let ctors = vfy_shape(ctx, n.as_str())
+    let at = vfy_find_ctor(ctors, ctor)
+    if at < 0 || ctors[usize.from_i64(at)].tys.len() != usize.from_i64(e.arg_len) {
+        return vfy_bad()
+    }
+    let writes = ctx.writes
+    let mut parts: Vec<VfyVal> = Vec.new()
+    for i in 0..e.arg_len {
+        let v = vfy_as(inout ctx, ctx.prog.expr_ids[usize.from_i64(e.arg_start + i)], ctors[usize.from_i64(at)].tys[usize.from_i64(i)].as_str())
+        if !v.ok {
+            return v
+        }
+        parts.push(v)
+    }
+    if ctx.writes != writes {
+        return vfy_bad()
+    }
+    return vfy_build(inout ctx, n.as_str(), ctor, parts)
+}
+
+fn vfy_struct_lit(inout ctx: VfyCtx, e: ExprNode, t: str) -> VfyVal uses [Alloc] {
+    let n = vfy_norm(t)
+    let ctors = if vfy_is_known(t) { vfy_shape(ctx, n.as_str()) } else { Vec.new() }
+    if ctors.len() != 1 {
+        return vfy_bad()
+    }
+    let writes = ctx.writes
+    let mut parts: Vec<VfyVal> = Vec.new()
+    for _ in ctors[0].fields {
+        parts.push(vfy_bad())
+    }
+    for i in 0..e.field_init_len {
+        let init = ctx.prog.field_inits[usize.from_i64(e.field_init_start + i)]
+        let at = ast_index_of(ctors[0].fields, init.name.as_str())
+        if at < 0 {
+            return vfy_bad()
+        }
+        let v = vfy_as(inout ctx, init.expr, ctors[0].tys[usize.from_i64(at)].as_str())
+        if !v.ok {
+            return v
+        }
+        parts[usize.from_i64(at)] = v
+    }
+    if ctx.writes != writes || i64.from_usize(parts.len()) != e.field_init_len {
+        return vfy_bad()
+    }
+    return vfy_build(inout ctx, n.as_str(), "mk", parts)
+}
+
+fn vfy_field(inout ctx: VfyCtx, base: VfyVal, name: str) -> VfyVal uses [Alloc] {
+    if !base.ok || base.kind != TypeKind.TyNamed || base.smt.len() == 0 {
+        return vfy_bad()
+    }
+    let ctors = vfy_shape(ctx, base.ty.as_str())
+    if ctors.len() != 1 {
+        return vfy_bad()
+    }
+    let at = ast_index_of(ctors[0].fields, name)
+    return if at < 0 { vfy_bad() } else { vfy_part(inout ctx, base, ctors[0], usize.from_i64(at)) }
+}
+
+// A list literal of a list type; an array of fixed size is `vfy_array_lit`.
+fn vfy_list_lit(inout ctx: VfyCtx, e: ExprNode, t: str) -> VfyVal uses [Alloc] {
+    let n = vfy_norm(t)
+    if !vfy_is_known(t) || !vfy_is_list(ctx, n.as_str()) || e.int_val > 0 {
+        return vfy_bad()
+    }
+    let elem = tc_arg0(n.as_str())
+    let writes = ctx.writes
+    let _ = vfy_sort_of(inout ctx, n.as_str())
+    let mut cells = vfy_cells(vfy_typed(vfy_unknown(inout ctx, TypeKind.TyNamed, -1, n.as_str()), n.as_str()))
+    for i in 0..e.arg_len {
+        let v = vfy_as(inout ctx, ctx.prog.expr_ids[usize.from_i64(e.arg_start + i)], elem.as_str())
+        if !v.ok || ctx.writes != writes {
+            return vfy_bad()
+        }
+        cells = tc_cat("(store ", cells.as_str(), " ", vfy_int(ctx, i).as_str(), tc_cat(" ", vfy_term(v).as_str(), ")", "", "").as_str())
+    }
+    return vfy_make_list(inout ctx, n.as_str(), vfy_int(ctx, e.arg_len), cells)
+}
+
+// Writes `v` to a place: a variable, a field of a place or an element of one.
+fn vfy_store(inout ctx: VfyCtx, place: i64, v: VfyVal, stmt_id: i64) uses [Alloc] {
+    let e = ctx.prog.exprs[usize.from_i64(place)]
+    let is_dotted = e.kind == ExprKind.ExprEnumLit && e.arg_len == 0
+    if e.kind == ExprKind.ExprIdent {
+        let vi = vfy_find_var(ctx.env, e.name.as_str())
+        if vi < 0 || v.kind != ctx.env[usize.from_i64(vi)].kind || v.arr_len != ctx.env[usize.from_i64(vi)].arr_len {
+            ctx.unsupported = true
+            return
+        }
+        if ctx.env[usize.from_i64(vi)].smt.len() == 0 {
+            ctx.writes = ctx.writes + 1
+            return
+        }
+        let whole = vfy_define(inout ctx, v)
+        vfy_set_var(inout ctx, usize.from_i64(vi), whole)
+        return
+    }
+    if e.kind == ExprKind.ExprField || is_dotted {
+        let base_id = if is_dotted { p_make_expr_ident(inout ctx.prog, e.op) } else { e.left }
+        let base = vfy_expr(inout ctx, base_id, TypeKind.TyNamed)
+        let ctors = if base.ok && base.kind == TypeKind.TyNamed { vfy_shape(ctx, base.ty.as_str()) } else { Vec.new() }
+        if ctors.len() != 1 {
+            ctx.unsupported = true
+            return
+        }
+        let mut parts: Vec<VfyVal> = Vec.new()
+        let mut i: usize = 0
+        while i < ctors[0].fields.len() {
+            parts.push(if ast_str_eq(ctors[0].fields[i].as_str(), e.name.as_str()) { v } else { vfy_part(inout ctx, base, ctors[0], i) })
+            i = i + 1
+        }
+        let next = vfy_build(inout ctx, base.ty.as_str(), "mk", parts)
+        vfy_store(inout ctx, base_id, next, -1)
+        return
+    }
+    if e.kind == ExprKind.ExprIndex {
+        vfy_store_elem(inout ctx, e.left, e.right, v, stmt_id)
+        return
+    }
+    ctx.unsupported = true
+}
+
+fn vfy_store_elem(inout ctx: VfyCtx, list: i64, index: i64, v: VfyVal, stmt_id: i64) uses [Alloc] {
+    let base = vfy_expr(inout ctx, list, TypeKind.TyNamed)
+    let idx = vfy_expr(inout ctx, index, TypeKind.TyUnit)
+    let is_list = base.ok && base.kind == TypeKind.TyNamed && ast_str_eq(tc_head(base.ty.as_str()), "Vec")
+    if !base.ok || !idx.ok || idx.arr_len >= 0 || idx.kind == TypeKind.TyBool || !(base.arr_len >= 0 || is_list) || !v.ok {
+        ctx.unsupported = true
+        return
+    }
+    let len = if is_list { vfy_len(inout ctx, base).smt } else { vfy_int(ctx, base.arr_len) }
+    let oob = vfy_outside(ctx, idx, len.as_str())
+    vfy_ob(inout ctx, 0, oob.as_str(), -1, if is_list { -1 } else { stmt_id })
+    vfy_assume(inout ctx, vfy_wrap_unary("not", oob.as_str()).as_str())
+    let cells = if is_list { vfy_cells(base) } else { base.smt }
+    let stored = tc_cat("(store ", cells.as_str(), " ", idx.smt.as_str(), tc_cat(" ", vfy_term(v).as_str(), ")", "", "").as_str())
+    let mut next = base
+    if is_list {
+        next = vfy_make_list(inout ctx, base.ty.as_str(), len, stored)
+    } else {
+        next.smt = stored
+    }
+    vfy_store(inout ctx, list, next, -1)
+}
+
+fn vfy_outside(ctx: VfyCtx, idx: VfyVal, len: str) -> String uses [Alloc] {
+    if ctx.bitvec {
+        return vfy_wrap_binary("bvuge", idx.smt.as_str(), len)
+    }
+    return vfy_wrap_binary("or", vfy_wrap_binary("<", idx.smt.as_str(), "0").as_str(), vfy_wrap_binary(">=", idx.smt.as_str(), len).as_str())
+}
+
+// Methods of the built-in types.
+fn vfy_builtin(inout ctx: VfyCtx, e: ExprNode, v: VfyVal) -> VfyVal uses [Alloc] {
+    let m = e.name.as_str()
+    let is_text = ast_str_eq(v.ty.as_str(), "str")
+    let is_list = !is_text && ast_str_eq(tc_head(v.ty.as_str()), "Vec")
+    if e.arg_len == 0 && (ast_str_eq(m, "is_some") || ast_str_eq(m, "is_none")) && vfy_shape(ctx, v.ty.as_str()).len() == 2 {
+        return vfy_scalar(vfy_is_ctor(v, if ast_str_eq(m, "is_some") { "Some" } else { "None" }), TypeKind.TyBool)
+    }
+    if !is_text && !(is_list && vfy_is_list(ctx, v.ty.as_str())) {
+        return vfy_bad()
+    }
+    if e.arg_len == 0 && ast_str_eq(m, "len") {
+        return vfy_len(inout ctx, v)
+    }
+    if e.arg_len == 0 && ast_str_eq(m, "is_empty") {
+        let n = vfy_len(inout ctx, v)
+        return vfy_scalar(vfy_wrap_binary("=", n.smt.as_str(), vfy_int(ctx, 0).as_str()), TypeKind.TyBool)
+    }
+    if e.arg_len == 0 && is_text && (ast_str_eq(m, "as_str") || ast_str_eq(m, "to_string") || ast_str_eq(m, "copy")) {
+        return v
+    }
+    if e.arg_len == 0 && is_list && (ast_str_eq(m, "copy") || ast_str_eq(m, "as_slice")) {
+        return v
+    }
+    if e.arg_len == 2 && ast_str_eq(m, "slice") {
+        let a = vfy_as(inout ctx, ctx.prog.expr_ids[usize.from_i64(e.arg_start)], "usize")
+        let b = vfy_as(inout ctx, ctx.prog.expr_ids[usize.from_i64(e.arg_start + 1)], "usize")
+        if !a.ok || !b.ok || ctx.in_spec {
+            return vfy_bad()
+        }
+        // Only the length of the part is known.
+        let len = vfy_len(inout ctx, v)
+        let fits = vfy_wrap_binary("and", vfy_cmp(ctx, "<=", a.smt.as_str(), b.smt.as_str(), TypeKind.TyUsize).as_str(), vfy_cmp(ctx, "<=", b.smt.as_str(), len.smt.as_str(), TypeKind.TyUsize).as_str())
+        vfy_ob(inout ctx, 0, vfy_wrap_unary("not", fits.as_str()).as_str(), -1, -1)
+        vfy_assume(inout ctx, fits.as_str())
+        let part = vfy_typed(vfy_unknown(inout ctx, TypeKind.TyNamed, -1, v.ty.as_str()), v.ty.as_str())
+        let n = vfy_len(inout ctx, part)
+        vfy_assume(inout ctx, vfy_wrap_binary("=", n.smt.as_str(), vfy_wrap_binary(if ctx.bitvec { "bvsub" } else { "-" }, b.smt.as_str(), a.smt.as_str()).as_str()).as_str())
+        ctx.imprecise = true
+        return part
+    }
+    if is_text && ast_str_eq(m, "byte_at") {
+        let idx = vfy_as(inout ctx, ctx.prog.expr_ids[usize.from_i64(e.arg_start)], "usize")
+        if !idx.ok {
+            return idx
+        }
+        let len = vfy_len(inout ctx, v)
+        let oob = vfy_outside(ctx, idx, len.smt.as_str())
+        vfy_ob(inout ctx, 0, oob.as_str(), -1, -1)
+        vfy_assume(inout ctx, vfy_wrap_unary("not", oob.as_str()).as_str())
+        return vfy_elem(inout ctx, v, idx.smt.as_str())
+    }
+    if !is_list || ctx.in_spec {
+        return vfy_bad()
+    }
+    let elem = tc_arg0(v.ty.as_str())
+    let len = vfy_len(inout ctx, v)
+    if ast_str_eq(m, "push") && e.arg_len == 1 {
+        let x = vfy_as(inout ctx, ctx.prog.expr_ids[usize.from_i64(e.arg_start)], elem.as_str())
+        if !x.ok {
+            return x
+        }
+        let more = if ctx.bitvec { vfy_wrap_binary("bvadd", len.smt.as_str(), "(_ bv1 64)") } else { vfy_wrap_binary("+", len.smt.as_str(), "1") }
+        // Memory ends long before the numbers do.
+        vfy_assume(inout ctx, vfy_cmp(ctx, "<", len.smt.as_str(), more.as_str(), TypeKind.TyUsize).as_str())
+        vfy_assume(inout ctx, vfy_range(ctx, more.as_str(), TypeKind.TyUsize).as_str())
+        let cells = tc_cat("(store ", vfy_cells(v).as_str(), " ", len.smt.as_str(), tc_cat(" ", vfy_term(x).as_str(), ")", "", "").as_str())
+        let next = vfy_make_list(inout ctx, v.ty.as_str(), more, cells)
+        vfy_store(inout ctx, e.left, next, -1)
+        return vfy_scalar("".to_string(), TypeKind.TyUnit)
+    }
+    if ast_str_eq(m, "clear") && e.arg_len == 0 {
+        let next = vfy_make_list(inout ctx, v.ty.as_str(), vfy_int(ctx, 0), vfy_cells(v))
+        vfy_store(inout ctx, e.left, next, -1)
+        return vfy_scalar("".to_string(), TypeKind.TyUnit)
+    }
+    if ast_str_eq(m, "pop") && e.arg_len == 0 {
+        let is_empty = vfy_wrap_binary("=", len.smt.as_str(), vfy_int(ctx, 0).as_str())
+        let last = if ctx.bitvec { vfy_wrap_binary("bvsub", len.smt.as_str(), "(_ bv1 64)") } else { vfy_wrap_binary("-", len.smt.as_str(), "1") }
+        let shorter = vfy_make_list(inout ctx, v.ty.as_str(), last, vfy_cells(v))
+        let opt = tc_wrap("Option", elem.as_str())
+        let item = vfy_typed(vfy_wrap_binary("select", vfy_cells(v).as_str(), last.as_str()), elem.as_str())
+        let some = vfy_build(inout ctx, opt.as_str(), "Some", [item])
+        let none = vfy_build(inout ctx, opt.as_str(), "None", Vec.new())
+        let next = vfy_typed(vfy_wrap_ite(is_empty.as_str(), v.smt.as_str(), shorter.smt.as_str()), v.ty.as_str())
+        vfy_store(inout ctx, e.left, next, -1)
+        return vfy_typed(vfy_wrap_ite(is_empty.as_str(), none.smt.as_str(), some.smt.as_str()), opt.as_str())
+    }
+    return vfy_bad()
+}
+
+// Every call through a value of a type: enum variants, functions of a type, methods.
+fn vfy_method(inout ctx: VfyCtx, expr_id: i64, e: ExprNode) -> VfyVal uses [Alloc] {
+    let recv = ctx.prog.exprs[usize.from_i64(e.left)]
+    if recv.kind == ExprKind.ExprIdent && vfy_find_var(ctx.env, recv.name.as_str()) < 0 {
+        let t = vfy_ty_of(ctx, expr_id)
+        if ast_str_eq(recv.name.as_str(), "Vec") && ast_str_eq(e.name.as_str(), "new") {
+            return vfy_list_lit(inout ctx, e, if vfy_is_known(t.as_str()) { t.as_str() } else { ctx.want_ty.as_str() })
+        }
+        if ast_find_enum(ctx.prog, recv.name.as_str()) >= 0 && ast_str_eq(tc_head(t.as_str()), recv.name.as_str()) {
+            let v = vfy_variant(inout ctx, e, t.as_str(), e.name.as_str())
+            if v.ok {
+                return v
+            }
+        }
+        let own = vfy_find_fn_idx(ctx.prog, tc_cat(recv.name.as_str(), "__", e.name.as_str(), "", "").as_str())
+        if own >= 0 {
+            return vfy_call_fn(inout ctx, own, e, -1)
+        }
+        return vfy_bad()
+    }
+    let writes = ctx.writes
+    let v = vfy_expr(inout ctx, e.left, TypeKind.TyNamed)
+    if !v.ok || ctx.writes != writes || v.arr_len >= 0 {
+        return vfy_bad()
+    }
+    if v.kind == TypeKind.TyNamed {
+        let own = vfy_find_fn_idx(ctx.prog, tc_cat(tc_head(v.ty.as_str()), "__", e.name.as_str(), "", "").as_str())
+        if own >= 0 {
+            return vfy_call_fn(inout ctx, own, e, e.left)
+        }
+        return vfy_builtin(inout ctx, e, v)
+    }
+    return vfy_bad()
+}
+
+// `match`: the first arm that fits runs. `tail` tells an expression from a statement.
+fn vfy_match(inout ctx: VfyCtx, v: VfyVal, start: i64, len: i64, is_expr: bool, want: TypeKind) -> VfyVal uses [Alloc] {
+    let arm = ctx.prog.match_arms[usize.from_i64(start)]
+    let k = arm.pat_kind
+    let mut test = "true".to_string()
+    let mut binds: Vec<VfyVar> = Vec.new()
+    if k == 4 {
+        test = vfy_wrap_binary("=", v.smt.as_str(), vfy_int(ctx, arm.pat_int).as_str())
+        if v.kind == TypeKind.TyNamed || (arm.pat_int < 0 && !vfy_is_signed_kind(v.kind)) {
+            return vfy_bad()
+        }
+    } else if k == 5 {
+        test = if arm.pat_int != 0 { v.smt } else { vfy_wrap_unary("not", v.smt.as_str()) }
+    } else if k != 0 {
+        let name = if k == 1 { arm.pat_variant.as_str() } else if k == 2 { "Ok" } else if k == 3 { "Err" } else if k == 6 { "Some" } else { "None" }
+        let ctors = vfy_shape(ctx, v.ty.as_str())
+        let at = vfy_find_ctor(ctors, name)
+        if at < 0 {
+            return vfy_bad()
+        }
+        let c = ctors[usize.from_i64(at)]
+        test = vfy_is_ctor(v, name)
+        let mut i: usize = 0
+        while i < c.tys.len() {
+            let bind = if k == 1 { ctx.prog.match_binds[usize.from_i64(arm.bind_start) + i] } else { arm.pat_bind }
+            let part = vfy_typed(vfy_wrap_unary(vfy_part_name(v.ty.as_str(), c, i).as_str(), v.smt.as_str()), c.tys[i].as_str())
+            binds.push(VfyVar(name: bind, smt: part.smt, kind: part.kind, arr_len: -1, ty: part.ty))
+            i = i + 1
+        }
+    }
+    let base = vfy_path(ctx)
+    if k != 0 {
+        ctx.pc.push(test)
+    }
+    for b in binds {
+        if vfy_is_int_kind(b.kind) {
+            vfy_fact(inout ctx, vfy_range(ctx, b.smt.as_str(), b.kind).as_str())
+        }
+        if b.name.len() > 0 && !ast_str_eq(b.name.as_str(), "_") {
+            ctx.env.push(b)
+        }
+    }
+    let mut a = vfy_scalar("".to_string(), TypeKind.TyUnit)
+    if is_expr {
+        a = vfy_expr(inout ctx, arm.tail_expr, want)
+    } else {
+        vfy_stmts(inout ctx, arm.body_start, arm.body_len)
+    }
+    let pa = vfy_path(ctx)
+    if k == 0 || len == 1 {
+        // The patterns cover everything, so the last one fits what is left.
+        vfy_cut_env(inout ctx, base.env.len())
+        return a
+    }
+    vfy_set_path(inout ctx, base)
+    ctx.pc.push(vfy_wrap_unary("not", test.as_str()))
+    let b = vfy_match(inout ctx, v, start + 1, len - 1, is_expr, want)
+    let pb = vfy_path(ctx)
+    vfy_join(inout ctx, base, test.as_str(), pa, pb)
+    return vfy_either(test.as_str(), a, pa.live, b, pb.live)
+}
+
+// The value of whichever branch ran.
+fn vfy_either(c: str, a: VfyVal, a_live: bool, b: VfyVal, b_live: bool) -> VfyVal uses [Alloc] {
+    if !a.ok || !b.ok {
+        return vfy_bad()
+    }
+    if !a_live {
+        return b
+    }
+    if !b_live {
+        return a
+    }
+    if !vfy_same_kind(a.kind, b.kind) || a.arr_len != b.arr_len || (a.smt.len() == 0) != (b.smt.len() == 0) || !ast_str_eq(a.ty.as_str(), b.ty.as_str()) {
+        return vfy_bad()
+    }
+    if a.smt.len() == 0 {
+        return a
+    }
+    return VfyVal(ok: true, smt: vfy_wrap_ite(c, a.smt.as_str(), b.smt.as_str()), kind: vfy_pick_kind(a.kind, b.kind), arr_len: a.arr_len, ty: a.ty)
+}
+
+// `e?`: an error leaves the function.
+fn vfy_try(inout ctx: VfyCtx, e: ExprNode) -> VfyVal uses [Alloc] {
+    let v = vfy_expr(inout ctx, e.left, TypeKind.TyNamed)
+    if !v.ok || v.kind != TypeKind.TyNamed || ctx.in_spec {
+        return vfy_bad()
+    }
+    let ctors = vfy_shape(ctx, v.ty.as_str())
+    let ret = tc_ty(ctx.prog, ctx.prog.fns[ctx.cur_fn_idx].ret_ty)
+    if ctors.len() != 2 || !ast_str_eq(ctors[1].name.as_str(), "Err") || !ast_str_eq(tc_head(ret.as_str()), "Result") {
+        return vfy_bad()
+    }
+    let failed = vfy_is_ctor(v, "Err")
+    let base = vfy_path(ctx)
+    ctx.pc.push(failed)
+    let err = vfy_part(inout ctx, v, ctors[1], 0)
+    let out = vfy_build(inout ctx, ret.as_str(), "Err", [err])
+    vfy_leave(inout ctx, out)
+    vfy_set_path(inout ctx, base)
+    ctx.pc.push(vfy_wrap_unary("not", failed.as_str()))
+    return vfy_part(inout ctx, v, ctors[0], 0)
+}
+
+// `forall(a..b, |i| ...)` and `exists`.
+fn vfy_quant(inout ctx: VfyCtx, e: ExprNode) -> VfyVal uses [Alloc] {
+    let lo = vfy_expr(inout ctx, e.field_init_start, TypeKind.TyUnit)
+    let hi = vfy_expr(inout ctx, e.field_init_len, lo.kind)
+    let k = vfy_pick_kind(vfy_pick_kind(lo.kind, hi.kind), TypeKind.TyI64)
+    if !lo.ok || !hi.ok || !vfy_same_kind(lo.kind, hi.kind) || !vfy_is_int_kind(k) {
+        return vfy_bad()
+    }
+    let all = ast_str_eq(e.op.as_str(), "forall")
+    let name = tc_cat("|", e.name.as_str(), " ", ctx.quants.to_string().as_str(), "|")
+    ctx.quants = ctx.quants + 1
+    let env = ctx.env
+    let facts = ctx.quant_facts
+    let was_in = ctx.in_quant
+    let was_spec = ctx.in_spec
+    let next = ctx.next_id
+    ctx.quant_facts = Vec.new()
+    ctx.in_quant = true
+    ctx.in_spec = true
+    ctx.env.push(VfyVar(name: e.name, smt: name, kind: k, arr_len: -1, ty: "".to_string()))
+    let r = vfy_expr(inout ctx, e.int_val, TypeKind.TyBool)
+    let mut given = ctx.quant_facts
+    ctx.env = env
+    ctx.quant_facts = facts
+    ctx.in_quant = was_in
+    ctx.in_spec = was_spec
+    if ctx.next_id != next {
+        // A constant stands for one value, and not for one per `i`.
+        ctx.unsupported = true
+    }
+    if !r.ok || r.kind != TypeKind.TyBool || ctx.unsupported {
+        return vfy_bad()
+    }
+    let sort = vfy_kind_sort(TypeKind.TyI64, ctx.bitvec)
+    let var = tc_cat(name.as_str(), " ", sort, "", "")
+    if given.len() > 0 {
+        // What types say holds for every value of the variable, whoever states the rest.
+        given.push("true".to_string())
+        let known = tc_cat("(forall ((", var.as_str(), ")) (and ", tc_join_strs(given, " ").as_str(), "))")
+        if was_in {
+            ctx.quant_facts.push(known)
+        } else {
+            vfy_emit(inout ctx, "(assert ", known.as_str())
+        }
+    }
+    given = Vec.new()
+    given.push(vfy_cmp(ctx, "<=", lo.smt.as_str(), name.as_str(), k))
+    given.push(vfy_cmp(ctx, "<", name.as_str(), hi.smt.as_str(), k))
+    if !all {
+        given.push(r.smt)
+    }
+    let mut body = tc_cat("(and ", tc_join_strs(given, " ").as_str(), ")", "", "")
+    if all {
+        body = vfy_wrap_binary("=>", body.as_str(), r.smt.as_str())
+    }
+    ctx.rich = true
+    return vfy_scalar(tc_cat(if all { "(forall ((" } else { "(exists ((" }, var.as_str(), ")) ", body.as_str(), ")"), TypeKind.TyBool)
+}
+
+// Runs the `defer` blocks above `keep`, the last one first.
+fn vfy_run_defers(inout ctx: VfyCtx, keep: usize) uses [Alloc] {
+    let all = ctx.defers
+    ctx.defers = Vec.new()
+    let mut i = all.len()
+    while i > keep && ctx.live {
+        i = i - 1
+        let s = ctx.prog.stmts[usize.from_i64(all[i])]
+        vfy_stmts(inout ctx, s.then_start, s.then_len)
+    }
+    ctx.defers = all
+}
+
+fn vfy_leave(inout ctx: VfyCtx, v: VfyVal) uses [Alloc] {
+    vfy_run_defers(inout ctx, 0)
+    vfy_on_return(inout ctx, v)
+    ctx.live = false
+}
+
+// Runs a function without a contract in the place of the call. Gives up without a trace when the
+// body holds something that cannot be translated.
+fn vfy_inline(inout ctx: VfyCtx, idx: i64, args: Vec<VfyVar>, inout outs: Vec<String>) -> VfyVal uses [Alloc] {
+    let f = ctx.prog.fns[usize.from_i64(idx)]
+    if ctx.stack.len() >= 4 || ast_index_of(ctx.stack, f.name.as_str()) >= 0 || usize.from_i64(idx) == ctx.root_fn_idx {
+        return vfy_bad()
+    }
+    let was = ctx
+    ctx.stack.push(f.name)
+    ctx.env = args
+    ctx.param_len = args.len()
+    ctx.rets = Vec.new()
+    ctx.loops = Vec.new()
+    ctx.defers = Vec.new()
+    ctx.cur_fn_idx = usize.from_i64(idx)
+    vfy_stmts(inout ctx, f.body_stmt_start, f.body_stmt_len)
+    let ret = tc_ty(ctx.prog, f.ret_ty)
+    if ctx.live && !ctx.unsupported && ast_str_eq(ret.as_str(), "()") {
+        vfy_leave(inout ctx, vfy_scalar("".to_string(), TypeKind.TyUnit))
+    }
+    if ctx.live || ctx.unsupported || ctx.rets.len() == 0 {
+        ctx = was
+        return vfy_bad()
+    }
+    let rets = ctx.rets
+    let out = vfy_typed(vfy_result_term(ctx), ret.as_str())
+    for i in 0..f.param_len {
+        if ctx.prog.params[usize.from_i64(f.param_start + i)].is_inout {
+            let mut j = rets.len() - 1
+            let mut t = rets[j].outs[outs.len()]
+            while j > 0 {
+                j = j - 1
+                t = vfy_wrap_ite(rets[j].cond.as_str(), rets[j].outs[outs.len()].as_str(), t.as_str())
+            }
+            outs.push(t)
+        }
+    }
+    let mut conds: Vec<String> = Vec.new()
+    for r in rets {
+        conds.push(r.cond)
+    }
+    ctx.stack = was.stack
+    ctx.env = was.env
+    ctx.param_len = was.param_len
+    ctx.rets = was.rets
+    ctx.loops = was.loops
+    ctx.defers = was.defers
+    ctx.cur_fn_idx = was.cur_fn_idx
+    ctx.pc = was.pc
+    ctx.live = was.live
+    ctx.writes = was.writes
+    if !ctx.in_spec {
+        // The call came back, so one of the returns was reached.
+        vfy_assume(inout ctx, if conds.len() == 1 { conds[0].as_str() } else { tc_cat("(or ", tc_join_strs(conds, " ").as_str(), ")", "", "").as_str() })
+    }
+    return out
+}
+
+fn tc_join_strs(xs: Vec<String>, sep: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < xs.len() {
+        if i > 0 {
+            sb.push_str(sep)
+        }
+        sb.push_str(xs[i].as_str())
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+// The value of `v` in a counterexample, as Faro would write it. `terms` collects what to ask the
+// solver; `vals` holds its answers in the same order, or is empty while collecting.
+fn vfy_show(ctx: VfyCtx, v: VfyVal, depth: i64, vals: Vec<String>, inout terms: Vec<String>) -> String uses [Alloc] {
+    if v.smt.len() == 0 {
+        return "?".to_string()
+    }
+    if v.arr_len >= 0 {
+        let mut cells = v
+        cells.arr_len = -1
+        cells.smt = v.smt
+        return vfy_show_items(ctx, v.smt.as_str(), cells, v.arr_len, depth, vals, inout terms)
+    }
+    if v.kind != TypeKind.TyNamed {
+        return vfy_show_scalar(v, vals, inout terms)
+    }
+    if ast_str_eq(v.ty.as_str(), "str") {
+        return vfy_show_text(ctx, v, vals, inout terms)
+    }
+    if depth > 3 {
+        return "...".to_string()
+    }
+    if vfy_is_list(ctx, v.ty.as_str()) {
+        let len = vfy_show_scalar(vfy_scalar(vfy_wrap_unary(vfy_quote(v.ty.as_str(), ".len", "").as_str(), v.smt.as_str()), TypeKind.TyUsize), vals, inout terms)
+        let item = vfy_typed("?".to_string(), tc_arg0(v.ty.as_str()).as_str())
+        return vfy_show_items(ctx, vfy_cells(v).as_str(), item, if len.len() > 9 { 1000000000 } else { ast_parse_i64(len.as_str()) }, depth, vals, inout terms)
+    }
+    let ctors = vfy_shape(ctx, v.ty.as_str())
+    let mut out = "?".to_string()
+    for c in ctors {
+        let is_it = ctors.len() == 1 || ast_str_eq(vfy_show_scalar(vfy_scalar(vfy_is_ctor(v, c.name.as_str()), TypeKind.TyBool), vals, inout terms).as_str(), "true")
+        let mut sb = StringBuilder.new()
+        let head = tc_head(v.ty.as_str())
+        let is_builtin = ast_str_eq(head, "Option") || ast_str_eq(head, "Result")
+        let is_struct = ast_str_eq(c.name.as_str(), "mk")
+        sb.push_str(if is_builtin { "" } else { head })
+        sb.push_str(if is_builtin || is_struct { "" } else { "." })
+        sb.push_str(if is_struct { "" } else { c.name.as_str() })
+        let mut i: usize = 0
+        while i < c.tys.len() {
+            sb.push_str(if i == 0 { "(" } else { ", " })
+            if is_struct {
+                sb.push_str(c.fields[i].as_str())
+                sb.push_str(": ")
+            }
+            let part = vfy_typed(vfy_wrap_unary(vfy_part_name(v.ty.as_str(), c, i).as_str(), v.smt.as_str()), c.tys[i].as_str())
+            sb.push_str(vfy_show(ctx, part, depth + 1, vals, inout terms).as_str())
+            i = i + 1
+        }
+        sb.push_str(if i > 0 { ")" } else { "" })
+        if is_it {
+            out = sb.finish()
+        }
+    }
+    return out
+}
+
+fn vfy_show_items(ctx: VfyCtx, cells: str, item: VfyVal, len: i64, depth: i64, vals: Vec<String>, inout terms: Vec<String>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("[")
+    for i in 0..4 {
+        let mut x = item
+        x.smt = vfy_wrap_binary("select", cells, vfy_int(ctx, i).as_str())
+        let text = vfy_show(ctx, x, depth + 1, vals, inout terms)
+        if i < len {
+            sb.push_str(if i > 0 { ", " } else { "" })
+            sb.push_str(text.as_str())
+        }
+    }
+    sb.push_str("]")
+    if len > 4 {
+        return tc_cat(sb.finish().as_str(), " and more, ", len.to_string().as_str(), " in all", "")
+    }
+    return sb.finish()
+}
+
+fn vfy_show_scalar(v: VfyVal, vals: Vec<String>, inout terms: Vec<String>) -> String uses [Alloc] {
+    let at = terms.len()
+    terms.push(v.smt)
+    if at >= vals.len() {
+        return "0".to_string()
+    }
+    let t = vals[at].as_str()
+    if t.starts_with("(- ") {
+        return tc_cat("-", t.slice(3, t.len() - 1), "", "", "")
+    }
+    if !t.starts_with("#x") {
+        return t.to_string()
+    }
+    let mut n: u64 = 0
+    for i in 2..t.len() {
+        let c = t.byte_at(i)
+        n = n << 4 | u64.from_u8(if c >= 0x61 { c - 0x61 + 10 } else { c - 0x30 })
+    }
+    return if vfy_is_signed_kind(v.kind) { (n as i64).to_string() } else { n.to_string() }
+}
+
+// shortcut: a text with other than plain bytes, or a long one, shows only its length.
+fn vfy_show_text(ctx: VfyCtx, v: VfyVal, vals: Vec<String>, inout terms: Vec<String>) -> String uses [Alloc] {
+    let len = vfy_show_scalar(vfy_scalar(vfy_wrap_unary("|str.len|", v.smt.as_str()), TypeKind.TyUsize), vals, inout terms)
+    let mut sb = StringBuilder.new()
+    sb.push_str("\"")
+    let mut is_plain = len.len() < 2
+    for i in 0..9 {
+        let byte = vfy_show_scalar(vfy_scalar(vfy_wrap_binary("|str.at|", v.smt.as_str(), vfy_int(ctx, i).as_str()), TypeKind.TyU8), vals, inout terms)
+        let b = if byte.len() > 3 || byte.as_str().starts_with("-") { 0 } else { ast_parse_i64(byte.as_str()) }
+        if is_plain && i < ast_parse_i64(len.as_str()) {
+            is_plain = b >= 32 && b < 127 && b != 34 && b != 92
+            if is_plain {
+                sb.push_byte(u8.from_i64(b))
+            }
+        }
+    }
+    sb.push_str("\"")
+    return if is_plain { sb.finish() } else { tc_cat("a text of ", len.as_str(), " bytes", "", "") }
+}
+
+fn ast_parse_i64(s: str) -> i64 {
+    let mut n: i64 = 0
+    for i in 0..s.len() {
+        if s.byte_at(i) >= 0x30 && s.byte_at(i) <= 0x39 {
+            n = n * 10 + i64.from_u8(s.byte_at(i) - 0x30)
+        }
+    }
+    return n
+}
+
+fn vfy_show_vars(ctx: VfyCtx, vars: Vec<VfyVar>, vals: Vec<String>, inout terms: Vec<String>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for x in vars {
+        let text = vfy_show(ctx, VfyVal(ok: true, smt: x.smt, kind: x.kind, arr_len: x.arr_len, ty: x.ty), 0, vals, inout terms)
+        if !ast_str_eq(text.as_str(), "?") && !x.name.as_str().starts_with("__") {
+            sb.push_str(if sb.len() > 0 { ", " } else { "" })
+            sb.push_str(tc_cat(x.name.as_str(), " = ", text.as_str(), "", "").as_str())
+        }
+    }
+    return sb.finish()
+}
+
+// The inputs with which obligation `bad` fails, as lines of the report.
+fn vfy_counterexample(ctx: VfyCtx, script: str, bad: usize) -> String uses [Alloc, Clock, Env, Fs, Process] {
+    let mark = "(check-sat)\n"
+    let mut sb = StringBuilder.new()
+    let mut seen: usize = 0
+    let mut i: usize = 0
+    let mut from: usize = 0
+    while seen <= bad && i + mark.len() <= script.len() {
+        if script.byte_at(i) == 0x28 && script.slice(i, i + 11).eq("(check-sat)") {
+            // Only the failed one is asked again.
+            sb.push_str(script.slice(from, if seen == bad { i + mark.len() } else { i }))
+            seen = seen + 1
+            i = i + mark.len()
+            from = i
+        } else {
+            i = i + 1
+        }
+    }
+    let o = ctx.obs[bad]
+    let locals = if o.kind >= 4 { o.env } else { Vec.new() }
+    let mut terms: Vec<String> = Vec.new()
+    let none: Vec<String> = Vec.new()
+    let _ = vfy_show_vars(ctx, ctx.entry, none, inout terms)
+    let _ = vfy_show_vars(ctx, locals, none, inout terms)
+    if terms.len() == 0 {
+        return "".to_string()
+    }
+    for t in terms {
+        sb.push_str(tc_cat("(eval ", t.as_str(), " :completion true)\n", "", "").as_str())
+    }
+    let lines = vfy_ask(sb.finish().as_str())
+    if lines.len() != terms.len() + 1 || !ast_str_eq(lines[0].as_str(), "sat") {
+        return "".to_string()
+    }
+    let mut vals: Vec<String> = Vec.new()
+    for j in 1..lines.len() {
+        vals.push(lines[j])
+    }
+    let mut again: Vec<String> = Vec.new()
+    let inputs = vfy_show_vars(ctx, ctx.entry, vals, inout again)
+    let state = vfy_show_vars(ctx, locals, vals, inout again)
+    let mut out = StringBuilder.new()
+    if inputs.len() > 0 {
+        out.push_str(tc_cat("  with ", inputs.as_str(), "\n", "", "").as_str())
+    }
+    if state.len() > 0 {
+        out.push_str(tc_cat("  in the loop: ", state.as_str(), "\n", "", "").as_str())
+    }
+    return out.finish()
+}
+
+fn vfy_guess_add(inout ctx: VfyCtx, key: i64, line: i64, op: str, a: i64, at: str, b: i64, bt: str) uses [Alloc] {
+    let text = tc_cat(at, " ", op, " ", bt)
+    for g in ctx.guesses {
+        if g.key == key && ast_str_eq(g.text.as_str(), text.as_str()) {
+            return
+        }
+    }
+    let e = p_make_expr_binary(inout ctx.prog, op, a, b)
+    ctx.guesses.push(VfyGuess(key: key, line: line, expr: e, text: text))
+}
+
+fn vfy_guess_len(inout ctx: VfyCtx, name: String) -> i64 uses [Alloc] {
+    let list = p_make_expr_ident(inout ctx.prog, name)
+    let none: Vec<i64> = Vec.new()
+    return p_make_expr_call(inout ctx.prog, ExprKind.ExprMethod, list, "len".to_string(), p_append_expr_ids(inout ctx.prog, none))
+}
+
+// `a < b` in the condition of a loop bounds `a` by `b` when it ends, and `b - a` shrinks.
+fn vfy_guess_cond(inout ctx: VfyCtx, s: StmtNode, cond: i64) uses [Alloc] {
+    let c = ctx.prog.exprs[usize.from_i64(cond)]
+    if c.kind != ExprKind.ExprBinary {
+        return
+    }
+    let op = c.op.as_str()
+    if ast_str_eq(op, "&&") {
+        vfy_guess_cond(inout ctx, s, c.left)
+        vfy_guess_cond(inout ctx, s, c.right)
+        return
+    }
+    let up = ast_str_eq(op, "<") || ast_str_eq(op, "!=")
+    if !up && !ast_str_eq(op, ">") {
+        return
+    }
+    let a = vfy_guess_text(ctx.prog, c.left)
+    let b = vfy_guess_text(ctx.prog, c.right)
+    vfy_guess_add(inout ctx, s.then_start, s.line, if up { "<=" } else { ">=" }, c.left, a.as_str(), c.right, b.as_str())
+}
+
+fn vfy_guess_text(prog: Program, id: i64) -> String uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(id)]
+    if e.kind == ExprKind.ExprIdent {
+        return e.name
+    }
+    if e.kind == ExprKind.ExprInt {
+        return e.u64_val.to_string()
+    }
+    if e.kind == ExprKind.ExprEnumLit && e.arg_len == 0 {
+        return tc_cat(e.op.as_str(), ".", e.name.as_str(), "", "")
+    }
+    if e.kind == ExprKind.ExprMethod && e.arg_len == 0 {
+        return tc_cat(vfy_guess_text(prog, e.left).as_str(), ".", e.name.as_str(), "()", "")
+    }
+    if e.kind == ExprKind.ExprBinary {
+        return tc_cat("(", vfy_guess_text(prog, e.left).as_str(), tc_cat(" ", e.op.as_str(), " ", "", "").as_str(), vfy_guess_text(prog, e.right).as_str(), ")")
+    }
+    return "...".to_string()
+}
+
+// What shrinks in `while a < b`, for a loop of a @total function that does not say it; or -1.
+fn vfy_guess_measure(inout ctx: VfyCtx, cond: i64) -> i64 uses [Alloc] {
+    let c = ctx.prog.exprs[usize.from_i64(cond)]
+    if c.kind != ExprKind.ExprBinary {
+        return -1
+    }
+    let op = c.op.as_str()
+    if ast_str_eq(op, "&&") {
+        let m = vfy_guess_measure(inout ctx, c.left)
+        return if m >= 0 { m } else { vfy_guess_measure(inout ctx, c.right) }
+    }
+    if ast_str_eq(op, "<") || ast_str_eq(op, "<=") {
+        return p_make_expr_binary(inout ctx.prog, "-", c.right, c.left)
+    }
+    if ast_str_eq(op, ">") || ast_str_eq(op, ">=") {
+        return p_make_expr_binary(inout ctx.prog, "-", c.left, c.right)
+    }
+    return -1
+}
+
+// Collects simple facts that a loop may keep: about signs, about which of two variables is
+// larger, and about lengths. Those that turn out wrong are dropped by `vfy_with_guesses`.
+fn vfy_guess(inout ctx: VfyCtx, s: StmtNode, env: Vec<VfyVar>) uses [Alloc] {
+    if !ctx.is_guessing || s.then_len == 0 || ctx.stack.len() > 0 {
+        return
+    }
+    for k in ctx.guessed {
+        if k == s.then_start {
+            return
+        }
+    }
+    ctx.guessed.push(s.then_start)
+    let mut writes: Vec<String> = Vec.new()
+    cg_scan_mutated_range(ctx.prog, 0, s.then_start, s.then_len, inout writes)
+    let is_range = s.kind == StmtKind.StmtForRange
+    if is_range {
+        writes.push(s.name)
+    } else if s.kind == StmtKind.StmtWhile {
+        vfy_guess_cond(inout ctx, s, s.expr)
+    }
+    let had = ctx.guesses.len()
+    let mut i = env.len()
+    while i > 0 && ctx.guesses.len() < had + 60 {
+        i = i - 1
+        let v = env[i]
+        let name = v.name.as_str()
+        if v.smt.len() == 0 || v.arr_len >= 0 || name.starts_with("__") || !vfy_has_str(writes, name) || vfy_find_var(env, name) != i64.from_usize(i) {
+            continue
+        }
+        let is_int = vfy_is_int_kind(v.kind)
+        let is_var = is_range && ast_str_eq(name, s.name.as_str())
+        let is_list = v.kind == TypeKind.TyNamed && ast_str_eq(tc_head(v.ty.as_str()), "Vec")
+        if is_int && vfy_is_signed_kind(v.kind) && !is_var {
+            let id = p_make_expr_ident(inout ctx.prog, v.name)
+            let zero = p_make_expr_int(inout ctx.prog, 0, 0, "0".to_string())
+            vfy_guess_add(inout ctx, s.then_start, s.line, ">=", id, name, zero, "0")
+        }
+        let mut j: usize = 0
+        while j < env.len() {
+            let w = env[j]
+            j = j + 1
+            let other = w.name.as_str()
+            if w.smt.len() == 0 || w.arr_len >= 0 || other.starts_with("__") || ast_str_eq(other, name) || vfy_find_var(env, other) != i64.from_usize(j - 1) {
+                continue
+            }
+            let w_list = w.kind == TypeKind.TyNamed && ast_str_eq(tc_head(w.ty.as_str()), "Vec")
+            // Of two variables that change, one order is enough.
+            let is_second = vfy_has_str(writes, other) && j - 1 > i
+            if is_int && w.kind == v.kind && !is_second {
+                for op in ["==", "<=", ">="] {
+                    let a = p_make_expr_ident(inout ctx.prog, v.name)
+                    let b = p_make_expr_ident(inout ctx.prog, w.name)
+                    vfy_guess_add(inout ctx, s.then_start, s.line, op, a, name, b, other)
+                }
+                if is_var && s.is_mut {
+                    let a = p_make_expr_ident(inout ctx.prog, w.name)
+                    let b = p_make_expr_ident(inout ctx.prog, v.name)
+                    let one = p_make_expr_int(inout ctx.prog, 1, 1, "1".to_string())
+                    let less = p_make_expr_binary(inout ctx.prog, "-", b, one)
+                    vfy_guess_add(inout ctx, s.then_start, s.line, "==", a, other, less, tc_cat(name, " - 1", "", "", "").as_str())
+                }
+            } else if is_int && w_list && v.kind == TypeKind.TyUsize && !vfy_has_str(writes, other) {
+                let a = p_make_expr_ident(inout ctx.prog, v.name)
+                let b = vfy_guess_len(inout ctx, w.name)
+                vfy_guess_add(inout ctx, s.then_start, s.line, "<=", a, name, b, tc_cat(other, ".len()", "", "", "").as_str())
+            } else if is_list && w.kind == TypeKind.TyUsize {
+                for op in ["==", "<="] {
+                    let a = vfy_guess_len(inout ctx, v.name)
+                    let b = p_make_expr_ident(inout ctx.prog, w.name)
+                    vfy_guess_add(inout ctx, s.then_start, s.line, op, a, tc_cat(name, ".len()", "", "", "").as_str(), b, other)
+                }
+            } else if is_list && w_list && !is_second {
+                let a = vfy_guess_len(inout ctx, v.name)
+                let b = vfy_guess_len(inout ctx, w.name)
+                vfy_guess_add(inout ctx, s.then_start, s.line, "==", a, tc_cat(name, ".len()", "", "", "").as_str(), b, tc_cat(other, ".len()", "", "", "").as_str())
+            }
+        }
+    }
+}
+
+fn vfy_has_guess(ctx: VfyCtx, key: i64) -> bool {
+    for g in ctx.guesses {
+        if g.key == key {
+            return true
+        }
+    }
+    return false
+}
+
+// Proves a function with invariants that nobody wrote: all guesses are assumed at first, and those
+// that a loop does not keep are dropped until the rest holds. `res` gets the answers for the
+// obligations of the returned state, which is marked unsupported if nothing came of it.
+fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, inout res: String) -> VfyCtx uses [Alloc, Clock, Env, Fs, Process] {
+    let mut p = prog
+    let mut guesses: Vec<VfyGuess> = Vec.new()
+    let mut guessed: Vec<i64> = Vec.new()
+    let mut ctx = vfy_generate(p, this, bitvec, true, guesses, guessed)
+    for _ in 0..12 {
+        if ctx.unsupported || ctx.no_measure {
+            break
+        }
+        let mut sb = StringBuilder.new()
+        sb.push_str("(set-option :timeout 300)\n")
+        sb.push_str(vfy_script_of(ctx).as_str())
+        let quick = vfy_solve(sb.finish().as_str(), ctx.obs.len())
+        if quick.len() != ctx.obs.len() || ctx.obs.len() == 0 {
+            break
+        }
+        let mut drop = ctx.dropped
+        let mut i: usize = 0
+        while i < ctx.obs.len() {
+            if ctx.obs[i].guess >= 0 && quick.as_str().byte_at(i) != 0x31 {
+                drop.push(ctx.obs[i].guess)
+            }
+            i = i + 1
+        }
+        if drop.len() == 0 {
+            res = vfy_solve(vfy_script_of(ctx).as_str(), ctx.obs.len())
+            return ctx
+        }
+        guesses = Vec.new()
+        i = 0
+        while i < ctx.guesses.len() {
+            let mut is_kept = true
+            for d in drop {
+                is_kept = is_kept && d != i64.from_usize(i)
+            }
+            if is_kept {
+                guesses.push(ctx.guesses[i])
+            }
+            i = i + 1
+        }
+        p = ctx.prog
+        guessed = ctx.guessed
+        ctx = vfy_generate(p, this, bitvec, true, guesses, guessed)
+    }
+    ctx.unsupported = true
+    return ctx
+}
+
+// `a <= b` next to `a == b` or `b == a` adds nothing for a reader.
+fn vfy_is_said(ctx: VfyCtx, g: VfyGuess) -> bool uses [Alloc] {
+    let parts = ctx.prog.exprs[usize.from_i64(g.expr)]
+    if ast_str_eq(parts.op.as_str(), "==") {
+        return false
+    }
+    let a = vfy_guess_text(ctx.prog, parts.left)
+    let b = vfy_guess_text(ctx.prog, parts.right)
+    for h in ctx.guesses {
+        if h.key == g.key && (ast_str_eq(h.text.as_str(), tc_cat(a.as_str(), " == ", b.as_str(), "", "").as_str()) || ast_str_eq(h.text.as_str(), tc_cat(b.as_str(), " == ", a.as_str(), "", "").as_str())) {
+            return true
+        }
+    }
+    return false
+}
+
+fn vfy_guess_report(ctx: VfyCtx) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for key in ctx.guessed {
+        let mut n: usize = 0
+        for g in ctx.guesses {
+            let is_said = vfy_is_said(ctx, g)
+            if g.key == key && !is_said {
+                sb.push_str(if n == 0 { tc_cat("  found for the loop in line ", g.line.to_string().as_str(), ": invariant ", "", "") } else { " && ".to_string() }.as_str())
+                sb.push_str(g.text.as_str())
+                n = n + 1
+            }
+        }
+        sb.push_str(if n > 0 { "\n" } else { "" })
+    }
+    return sb.finish()
+}
+
+fn vfy_script_of(ctx: VfyCtx) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(if ctx.bitvec && !ctx.rich { "(set-logic QF_AUFBV)\n" } else { "(set-logic ALL)\n" })
+    sb.push_str(ctx.script.finish().as_str())
+    return sb.finish()
+}

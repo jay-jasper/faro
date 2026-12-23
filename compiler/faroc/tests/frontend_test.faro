@@ -1931,8 +1931,11 @@ fn test_phase3a_loop_clauses_in_every_backend() {
     let rc = emit_c11_program(r, false)
     assert(helper_replace(rc.as_str(), "loop invariant failed", "").len() + 2 * "loop invariant failed".len() == rc.len())
     let mut incl = program_new()
-    parse_into_program("fn f() {\n    for i in 0..=3 invariant i > 0 { }\n}\n", inout incl)
-    assert(incl.error_msg.as_str().contains("only 'for i in a..b'"))
+    parse_into_program("pub fn f(n: u8) -> i64 {\n    let mut s: i64 = 0\n    for i in n..=255 invariant i > 0 && s < 9 { s = s + 1 }\n    return s\n}\n", inout incl)
+    assert(incl.error_msg.len() == 0)
+    assert(emit_wasm_binary(incl, inout skipped).len() > 0 && emit_arm64_macho_obj(incl, inout skipped).len() > 0)
+    assert(skipped.len() == 0)
+    assert(emit_c11_program(incl, false).as_str().contains("loop invariant failed"))
     let mut dec = program_new()
     parse_into_program("fn f() {\n    for i in 0..3 decreases i { }\n}\n", inout dec)
     assert(dec.error_msg.as_str().contains("only for 'while'"))
@@ -2051,9 +2054,29 @@ fn helper_replace(s: str, from: str, to: str) -> String uses [Alloc] {
 }
 
 @test
+fn test_comptime_counts_to_the_end_of_an_inclusive_range() {
+    let src = "fn sum(n: i64) -> i64 {\n    let mut s: i64 = 0\n    for i in 1..=n { s = s + i }\n    return s\n}\ncomptime { assert(sum(4) == 10 && sum(0) == 0) }\n"
+    assert(helper_check_src(src).len() == 0)
+}
+
+@test
 fn test_phase3a_format_loop_clauses() {
     let src = "fn f(n: i64) {\n    let mut i = n\n    while i > 0\n        invariant i >= 0\n        decreases i\n    {\n        i = i - 1\n    }\n}\n"
     assert(ast_str_eq(cli_format_faro_source(src).as_str(), src))
+}
+
+@test
+fn test_verify_reports_inputs_and_found_invariants() {
+    if !verify_z3_available() {
+        return
+    }
+    let bad = "enum S { Dot, Box(i64) }\npub fn f(s: S, xs: Vec<u8>) -> i64 contract {\n    require xs.len() == 1 && xs[0] == 7\n    ensure result == 1\n} {\n    match s {\n        S.Dot => { return 1 },\n        S.Box(n) => { return if n == 5 { 0 } else { 1 } },\n    }\n}\n"
+    assert(helper_verify(bad, false).as_str().contains("FAILED (counterexample)\n  with s = S.Box(5), xs = [7]\n"))
+    assert(helper_verify(bad, true).as_str().contains("with s = S.Box(5), xs = [7]\n"))
+    let text = "pub fn f(s: str) -> bool contract {\n    require s.len() == 2 && s.byte_at(0) == 72 && s.byte_at(1) == 105\n    ensure result\n} { return false }\n"
+    assert(helper_verify(text, false).as_str().contains("with s = \"Hi\"\n"))
+    let up = "@total\npub fn f(n: i64) -> i64 contract {\n    require n >= 0\n    ensure result == n\n} {\n    let mut i = 0\n    while i < n { i = i + 1 }\n    return i\n}\n"
+    assert(helper_verify(up, false).as_str().contains("PROVED (Z3, @total)\n  found for the loop in line 7: invariant i <= n && i >= 0\n"))
 }
 
 fn helper_audit(old_src: str, new_src: str) -> String uses [Alloc, Clock, Env, Fs, Process] {
@@ -2079,6 +2102,17 @@ fn test_phase3a_semantic_audit_diff() {
         assert(helper_audit(base, helper_replace(base, "y > 0", "!(y < 1)").as_str()).as_str().contains("OK"))
         assert(helper_audit(base, helper_replace(base, "y > 0", "y != 0").as_str()).as_str().contains("OK"))
         assert(helper_audit(base, helper_replace(base, "result >= 0", "result >= 0 && result <= x").as_str()).as_str().contains("OK"))
+    }
+    let data = "struct P { x: i64, y: i64 }\nconst LIMIT: i64 = 10\nimpl P { fn top(self) -> i64 { return self.x + self.y } }\npub fn f(n: i64) -> i64 contract { ensure result <= LIMIT } { return 1 }\npub fn g(p: P) -> i64 contract { ensure result == p.top() } { return p.x + p.y }\npub fn h(inout p: P, a: i64) contract { ensure p.x == old(p.x) + 1 } { p.x = p.x + 1 }\npub fn k(p: P) -> P contract { ensure result == p } { return p }\n"
+    assert(helper_audit(data, data).as_str().contains("OK"))
+    // A new `==` renumbers the functions that the compiler writes for them.
+    assert(helper_audit(data, helper_replace(data, "const", "enum E { A(i64) }\nfn same(a: E, b: E) -> bool { return a == b }\nconst").as_str()).as_str().contains("OK"))
+    assert(helper_audit(data, helper_replace(data, "= 10", "= 20").as_str()).as_str().contains("f (LIMIT changed)"))
+    assert(helper_audit(data, helper_replace(data, "self.x + self.y", "self.x - self.y").as_str()).as_str().contains("g (P__top changed)"))
+    assert(helper_audit(data, helper_replace(data, "old(p.x)", "old(p.y)").as_str()).as_str().contains("ENSURE_WEAKENED: h"))
+    if verify_z3_available() {
+        assert(helper_audit(data, helper_replace(data, "p.x == old(p.x) + 1", "p.x - 1 == old(p.x)").as_str()).as_str().contains("OK"))
+        assert(helper_audit(data, helper_replace(data, "result == p }", "p == result }").as_str()).as_str().contains("OK"))
     }
 }
 

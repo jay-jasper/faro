@@ -19,8 +19,64 @@ OPS = {"==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: a
        "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
 
 
+# Values that are no plain numbers, and calls that change their arguments.
+PRELUDE = """
+struct S { a: i64, b: u8, c: i16 }
+enum K { A(i64), B(u8, i64), C }
+enum Why { Low }
+fn bump(inout s: S, n: i64) -> u8 { s.a = i64.wrapping_add(s.a, n)
+    return s.b }
+fn cap(inout n: i64)
+\tcontract { ensure n >= 0 && n <= 10 && (old(n) < 0 || old(n) > 10 || n == old(n)) }
+{ if n < 0 { n = 0 } else if n > 10 { n = 10 } }
+fn small(n: i64) -> i64 ! Why
+\tcontract { ensure result < 100 && result == n }
+{ if n >= 100 { fail Why.Low }
+    return n }
+fn twice(n: i64) -> i64 ! Why { let x = small(n)?
+    return x + x }
+""".split("\n")
+
+
 class ContractGen(Gen):
     """Lines that start with a tab belong to a contract."""
+
+    def rich(self, env, muts, depth, loop, ind):
+        """Statements with structs, enums, lists, `defer` and `inout`; the names they add."""
+        r, pad, n = self.rng, "    " * ind, self.n
+        k = r.randint(0, 6)
+        if k == 0:
+            f = [(f"s{n}.a", "i64"), (f"s{n}.b", "u8"), (f"s{n}.c", "i16")]
+            args = ", ".join(f"{x[-1]}: {self.expr(t, env, 1) if t != 'i16' else r.randint(-9, 9)}" for x, t in f)
+            out = [f"{pad}let mut s{n} = S({args})"]
+            if r.random() < 0.5:
+                out.append(f"{pad}let t{n} = bump(inout s{n}, {self.expr('i64', env, 1)})")
+                return out, f[:2] + [(f"t{n}", "u8")], f[:2]
+            return out + [f"{pad}s{n}.c = i16.wrapping_add(s{n}.c, 7)"], f[:2] + [(f"i64.from_i16(s{n}.c)", "i64")], f[:2]
+        if k == 1:
+            size = r.randint(1, 3)
+            out = [f"{pad}let mut w{n}: Vec<i64> = [{', '.join(self.expr('i64', env, 1) for _ in range(size))}]"]
+            if r.random() < 0.6:
+                out.append(f"{pad}w{n}.push({self.expr('i64', env, 1)})")
+                size += 1
+            if r.random() < 0.3:
+                out.append(f"{pad}let _ = w{n}.pop()")
+            names = [(f"w{n}[{i}]", "i64") for i in range(size)]
+            return out, names + [(f"i64.from_usize(w{n}.len())", "i64")], names
+        if k == 2:
+            new = f"if {self.expr('bool', env, 1)} {{ K.A({self.expr('i64', env, 1)}) }} else if {self.expr('bool', env, 1)} {{ K.B({self.expr('u8', env, 1)}, {self.expr('i64', env, 1)}) }} else {{ K.C }}"
+            out = [f"{pad}let k{n} = {new}", f"{pad}match k{n} {{"]
+            for pat, more in ((f"K.A(x{n})", [(f"x{n}", "i64")]), (f"K.B(y{n}, z{n})", [(f"y{n}", "u8"), (f"z{n}", "i64")]), (r.choice(["K.C", "_"]), [])):
+                out += [f"{pad}    {pat} => {{", *self.block(env + more, muts, 0, loop, ind + 2), f"{pad}    }}"]
+            return out + [f"{pad}}}"], [], []
+        if k == 3:
+            name, ty = r.choice(muts)
+            return [f"{pad}defer {{ {name} = {self.expr(ty, env, 1)} }}"], [], []
+        ints = [m for m, t in muts if t == "i64"]
+        if k == 4 and ints:
+            return [f"{pad}cap(inout {r.choice(ints)})"], [], []
+        out = [f"{pad}let r{n} = match {r.choice(['small', 'twice'])}({self.expr('i64', env, 1)}) {{ Ok(v) => v, Err(_) => {r.randint(-3, 3)} }}"]
+        return out, [(f"r{n}", "i64")], []
 
     def expr(self, ty, env, depth, typed=True):
         r = self.rng
@@ -63,10 +119,14 @@ class ContractGen(Gen):
         for _ in range(r.randint(1, 3)):
             k = r.random()
             self.n += 1
+            if r.random() < 0.3:
+                lines, names, places = self.rich(env, muts, depth, loop, ind)
+                out, env, muts = out + lines, env + names, muts + places
+                continue
             if k < 0.25:
                 ty = r.choice(["i64", "i64", "u8", "i32", "bool", "u64"])
                 # Sometimes hides an outer variable.
-                hide = [n for n, _ in env if n[0] != "i"]
+                hide = [n for n, _ in env if n[0] != "i" and n.isalnum()]
                 name = r.choice(hide) if hide and r.random() < 0.15 else f"v{self.n}"
                 if ind == 1 and name in hide:
                     ty = dict(env)[name]  # `return acc` follows in this scope
@@ -153,7 +213,7 @@ def main():
         run([a.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-Dmain=faro_main", "-Iruntime", "-c", work / f"{tag}.c", "-o", obj])
         return host(a.cc, work, tag, "faro_fn_", gen.fns, cases, [obj, "runtime/faro_rt.c", "-Iruntime"])
 
-    plain = build("plain", [ln for f in fns for ln in f if not ln.startswith("\t")])
+    plain = build("plain", [ln for f in [PRELUDE, *fns] for ln in f if not ln.startswith("\t")])
 
     # Guess from what the calls returned: some clauses fit every sample and some do not.
     ensures = {}
@@ -174,7 +234,7 @@ def main():
             if all(good) == want:
                 break
         ensures[n] = text
-    full = [f"contract {{ ensure {ensures[ln.split()[1]]} }}" if ln.startswith("\tENSURE") else ln for f in fns for ln in f]
+    full = [f"contract {{ ensure {ensures[ln.split()[1]]} }}" if ln.startswith("\tENSURE") else ln for f in [PRELUDE, *fns] for ln in f]
 
     checked = build("checked", full)
     elided = build("elided", full, "--verify-elide")
@@ -206,7 +266,7 @@ def main():
     count = {s: list(status.values()).count(s) for s in ("PROVED", "FAILED", "SKIPPED")}
     print(f"verify-sound: seed {a.seed}, {count['PROVED']} proved, {count['FAILED']} failed, {count['SKIPPED']} skipped; "
           f"{len(cases)} calls, {broken} broke a contract, {bad} unsound")
-    if len(status) != len(gen.fns) or count["PROVED"] == 0:
+    if not set(calls) <= set(status) or count["PROVED"] == 0:
         sys.exit("verify-sound: the verifier did not judge every function")
     sys.exit(1 if bad else 0)
 
