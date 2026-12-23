@@ -401,7 +401,7 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/f
 
 # Independent parts, so `make -j` runs them side by side.
 SAN_STD := $(addprefix san-std-,core collections text http crypto kv compress sync)
-SAN_LANG := $(addprefix san-lang-,caps generic_enum ints parallel pointers static_str statics syntax)
+SAN_LANG := $(addprefix san-lang-,arrays caps generic_enum ints parallel pointers static_str statics syntax)
 .PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-c-abi san-os-primitives san-compiler
 test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-c-abi san-os-primitives san-compiler
 

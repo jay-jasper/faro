@@ -597,6 +597,9 @@ fn tc_can_eq(prog: Program, cx: TcCx, t: str, depth: i64) -> bool uses [Alloc] {
     }
     let head = tc_head(t)
     let args = tc_args(t)
+    if ast_str_eq(head, "[") {
+        return tc_can_eq(prog, cx, args[0].as_str(), depth + 1)
+    }
     let mut i: usize = 0
     if ast_str_eq(head, "Option") || ast_str_eq(head, "Result") || ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") {
         while i < args.len() {
@@ -1334,6 +1337,16 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
     }
     tc_check_pure(prog, inout cx, expr_id, shown, f.uses_caps.as_str())
     tc_add_need(prog, inout cx, expr_id, "", fidx, shown)
+    // An array literal is a list unless the place of the call wants an array.
+    let mut wanted = tc_empty_strs(names.len())
+    tc_unify(ret.as_str(), expected, names, inout wanted)
+    let mut wi: usize = 0
+    while wi < wanted.len() {
+        if tys[wi].len() == 0 && wanted[wi].as_str().starts_with("[") {
+            tys[wi] = wanted[wi]
+        }
+        wi = wi + 1
+    }
     tc_call_args(inout prog, inout cx, expr_id, shown, f.param_start, f.param_len, skip, names, inout tys)
     // What the arguments leave open, the place of the call may decide.
     let mut from_place = tc_empty_strs(names.len())
@@ -2798,6 +2811,15 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         tc_visit_args(inout prog, inout cx, e)
         return promised
     }
+    if ast_str_eq(head, "[") && ast_str_eq(m, "slice") {
+        let mut root = e.left
+        while root >= 0 && (prog.exprs[usize.from_i64(root)].kind == ExprKind.ExprField || prog.exprs[usize.from_i64(root)].kind == ExprKind.ExprIndex) {
+            root = prog.exprs[usize.from_i64(root)].left
+        }
+        if root >= 0 && prog.exprs[usize.from_i64(root)].kind != ExprKind.ExprIdent {
+            tc_err(prog, inout cx, expr_id, "E_VIEW_TEMP: a slice points into its array, and this array is gone after the expression; give it a name with 'let' first".to_string())
+        }
+    }
     let builtin = if ast_str_eq(head, "String") { "str" } else if ast_str_eq(head, "[") { "Slice" } else { head }
     if ast_str_eq(head, "Vec") && ast_str_eq(m, "slice") {
         // `xs[a..b]` of a Vec is that part of the whole of it.
@@ -3032,7 +3054,14 @@ fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
     while prog.expr_ty.len() <= usize.from_i64(expr_id) {
         prog.expr_ty.push("".to_string())
     }
-    prog.expr_ty[usize.from_i64(expr_id)] = if tc_is_known(t.as_str()) || !tc_fits(expected, t.as_str()) { t } else { tc_join(expected, t.as_str()) }
+    let whole = if tc_is_known(t.as_str()) || !tc_fits(expected, t.as_str()) { t } else { tc_join(expected, t.as_str()) }
+    prog.expr_ty[usize.from_i64(expr_id)] = whole
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if (e.kind == ExprKind.ExprArray || (e.kind == ExprKind.ExprCall && ast_str_eq(e.name.as_str(), "Some"))) && tc_is_known(whole.as_str()) {
+        // The backends see less through these when nothing around them names the type.
+        let known = parse_type_text(tc_default(whole.as_str()).as_str(), inout prog)
+        prog.exprs[usize.from_i64(expr_id)].cast_ty = known
+    }
     return t
 }
 
@@ -3343,7 +3372,7 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 tc_push(inout cx, s.name.as_str(), t.as_str())
                 let k = if s.expr < 0 { ExprKind.ExprUnit } else { prog.exprs[usize.from_i64(s.expr)].kind }
                 let init = prog.exprs[usize.from_i64(s.expr)]
-                if !s.has_ty && tc_is_known(t.as_str()) && (chk_is_unique_struct_name(prog, tc_head(t.as_str())) || (init.kind == ExprKind.ExprCall && init.cast_ty.sig_len > 0)) {
+                if !s.has_ty && tc_is_known(t.as_str()) && (chk_is_unique_struct_name(prog, tc_head(t.as_str())) || (init.kind == ExprKind.ExprCall && init.cast_ty.sig_len > 0) || tc_find_byte(t.as_str(), 0x3C, 0) < t.len() || tc_find_byte(t.as_str(), 0x5B, 0) < t.len()) {
                     // The checker of moves and the closures around go by what the binding says it is.
                     let known = parse_type_text(t.as_str(), inout prog)
                     prog.stmts[usize.from_i64(sid)].has_ty = true
@@ -3543,6 +3572,11 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
     i = 0
     while i < prog.extern_fns.len() {
         let _ = cx.externs.insert(prog.extern_fns[i].name.as_str(), i64.from_usize(i))
+        if prog.extern_fns[i].ret_ty.kind == TypeKind.TyArray {
+            cx.file = prog.extern_fns[i].file_name
+            cx.line = prog.extern_fns[i].decl_line
+            tc_err(prog, inout cx, -1, tc_cat("E_RET_MISMATCH: '", prog.extern_fns[i].name.as_str(), "' is a C function, and those cannot return an array; let it fill an 'inout' one", "", ""))
+        }
         i = i + 1
     }
     i = 0

@@ -62,6 +62,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `[T; N]` is a value everywhere: as an argument, result, `inout` parameter, element, field, closure capture, enum value and type argument, in `for`, and with `==`. `let b: [i64; 3] = a` used to give zeros without a word, and most other uses did not compile. Arrays of strings and structs are copied and dropped with their elements. A C function sees `const T *` (`T *` for `inout`).
+- `let x = Some(value)`, `Some(Some(v))` and lists of lists without a written type; the generated C lacked their types.
 - `for i in a..=b` in code that runs while compiling left out the last pass.
 - Syntax errors name the file they are in.
 - With GCC, a comparison that always has the same answer (`a_u8 <= 255`) did not compile.

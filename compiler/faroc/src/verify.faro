@@ -2279,6 +2279,11 @@ fn vfy_c11_tokenize(body: str) -> Vec<CTok> uses [Alloc] {
             }
             continue
         }
+        if b == 0x2E && i + 2 < n && body.byte_at(i + 1) == 0x61 && body.byte_at(i + 2) == 0x5B {
+            // `xs.a[i]` is how C says `xs[i]`.
+            i = i + 2
+            continue
+        }
         if b == 0x22 {
             let start = i
             i = i + 1
@@ -2883,7 +2888,8 @@ fn vfy_c11_parse_stmts(inout cp: C11Parser, stop_at_rbrace: bool) -> SmtRes uses
             sb.push_str(")")
             return SmtRes(ok: true, smt: sb.finish())
         }
-        if t.kind == 1 && vfy_c11_is_type_kw(t.text.as_str()) {
+        let is_arr = t.text.as_str().starts_with("FaroArr_")
+        if t.kind == 1 && (is_arr || vfy_c11_is_type_kw(t.text.as_str())) {
             cp.pos = cp.pos + 1
             let vtok = vfy_c11_cur(cp)
             if vtok.kind != 1 {
@@ -2891,7 +2897,7 @@ fn vfy_c11_parse_stmts(inout cp: C11Parser, stop_at_rbrace: bool) -> SmtRes uses
                 return SmtRes(ok: false, smt: "".to_string())
             }
             cp.pos = cp.pos + 1
-            if vfy_c11_at(cp, "[") {
+            if is_arr {
                 cp.arr_names.push(vtok.text)
                 vfy_c11_skip_stmt_semi(inout cp)
                 continue

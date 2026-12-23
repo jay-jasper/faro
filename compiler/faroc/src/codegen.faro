@@ -420,7 +420,17 @@ fn cg_opt_tag_of(prog: Program, inner: TypeRef) -> String {
     if inner.kind == TypeKind.TyFn {
         return cg_c_type(prog, inner)
     }
+    if inner.kind == TypeKind.TyArray {
+        return cg_arr_tag(prog, inner)
+    }
     return inner.name.to_string()
+}
+
+// `[T; N]` is a C struct around the C array, so it can be copied, returned and stored like any value.
+fn cg_arr_tag(prog: Program, ty: TypeRef) -> String {
+    let elem = cg_elem_ty_of(prog, ty)
+    let inner = if elem.kind == TypeKind.TyArray { cg_arr_tag(prog, elem) } else if elem.kind == TypeKind.TyString { "str".to_string() } else { ast_type_mangle(prog, elem) }
+    return tc_cat("Arr_", ty.array_len.to_string().as_str(), "_", inner.as_str(), "")
 }
 
 fn cg_is_copy_type(prog: Program, ty: TypeRef) -> bool {
@@ -521,7 +531,7 @@ fn cg_c_type(prog: Program, ty: TypeRef) -> String {
         TypeKind.TyChanStr => return "FaroChanStr".to_string(),
         TypeKind.TySlice => return "FaroSlice".to_string(),
         TypeKind.TyTaskScope => return "FaroTaskScope *".to_string(),
-        TypeKind.TyArray => return cg_c_type(prog, cg_elem_ty_of(prog, ty)),
+        TypeKind.TyArray => return tc_cat("Faro", cg_arr_tag(prog, ty).as_str(), "", "", ""),
         TypeKind.TyFn => {
             if ty.name.len() > 0 && ty.name.as_str().starts_with("FaroClosure_") {
                 return ty.name.as_str().to_string()
@@ -570,16 +580,6 @@ fn cg_c_type(prog: Program, ty: TypeRef) -> String {
 }
 
 fn cg_c_var_decl(prog: Program, ty: TypeRef, cname: str) -> String {
-    if ty.kind == TypeKind.TyArray {
-        let elem = cg_elem_ty_of(prog, ty)
-        let mut sb = StringBuilder.new()
-        sb.push_str(cname)
-        sb.push_str("[")
-        sb.push_str(ty.array_len.to_string().as_str())
-        sb.push_str("]")
-        let inner = sb.finish()
-        return cg_c_var_decl(prog, elem, inner.as_str())
-    }
     let c_t = cg_c_type(prog, ty)
     let mut sb = StringBuilder.new()
     sb.push_str(c_t.as_str())
@@ -649,6 +649,8 @@ fn cg_dup_expr_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) -
         sb.push_str("faro_dup_")
         sb.push_str(ty.name.as_str())
         sb.push_str("(")
+    } else if ty.kind == TypeKind.TyArray {
+        sb.push_str(tc_cat("faro_dup_", cg_arr_tag(prog, ty).as_str(), "(", "", "").as_str())
     } else {
         return expr.to_string()
     }
@@ -718,6 +720,8 @@ fn cg_drop_stmt_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) 
         sb.push_str("faro_drop_")
         sb.push_str(ty.name.as_str())
         sb.push_str("(")
+    } else if ty.kind == TypeKind.TyArray {
+        sb.push_str(tc_cat("faro_drop_", cg_arr_tag(prog, ty).as_str(), "(", "", "").as_str())
     } else {
         return "".to_string()
     }
@@ -808,6 +812,9 @@ fn cg_elem_ops_name_ty(prog: Program, ty: TypeRef) -> String {
             return sb.finish()
         }
     }
+    if ty.kind == TypeKind.TyArray {
+        return tc_cat("FARO_OPS_", cg_arr_tag(prog, ty).as_str(), "", "", "")
+    }
     return cg_elem_ops_name(ty.kind, ty.name.as_str())
 }
 
@@ -877,6 +884,43 @@ fn cg_emit_static_init_expr(prog: Program, expr_id: i64, ty: TypeRef, inout sb: 
     cg_emit_static_init_node(prog, prog.exprs[usize.from_i64(expr_id)], ty, inout sb)
 }
 
+// The elements of an array literal, in braces.
+fn cg_emit_static_list(prog: Program, e: ExprNode, elem_ty: TypeRef, inout sb: StringBuilder) {
+    if e.int_val > 0 && e.arg_len >= 1 {
+        let e0_id = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let e0 = prog.exprs[usize.from_i64(e0_id)]
+        if (e0.kind == ExprKind.ExprInt && e0.int_val == 0 && e0.u64_val == 0) || (e0.kind == ExprKind.ExprBool && !e0.bool_val) {
+            sb.push_str("{0}")
+            return
+        }
+        sb.push_str("{ ")
+        let mut i: i64 = 0
+        while i < e.int_val {
+            if i > 0 {
+                sb.push_str(", ")
+            }
+            cg_emit_static_init_expr(prog, e0_id, elem_ty, inout sb)
+            i = i + 1
+        }
+        sb.push_str(" }")
+        return
+    }
+    if e.arg_len == 0 {
+        sb.push_str("{0}")
+        return
+    }
+    sb.push_str("{ ")
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        if i > 0 {
+            sb.push_str(", ")
+        }
+        cg_emit_static_init_expr(prog, prog.expr_ids[usize.from_i64(e.arg_start + i)], elem_ty, inout sb)
+        i = i + 1
+    }
+    sb.push_str(" }")
+}
+
 fn cg_emit_static_init_node(prog: Program, e: ExprNode, ty: TypeRef, inout sb: StringBuilder) {
     if ty.kind == TypeKind.TySlice && e.kind == ExprKind.ExprArray {
         let n = if e.int_val > 0 { e.int_val } else { e.arg_len }
@@ -884,11 +928,8 @@ fn cg_emit_static_init_node(prog: Program, e: ExprNode, ty: TypeRef, inout sb: S
             sb.push_str("{0}")
             return
         }
-        let mut table = ty
-        table.kind = TypeKind.TyArray
-        table.array_len = n
         sb.push_str(tc_cat("{ .ptr = (const ", cg_c_type(prog, cg_elem_ty_of(prog, ty)).as_str(), "[", n.to_string().as_str(), "])").as_str())
-        cg_emit_static_init_node(prog, e, table, inout sb)
+        cg_emit_static_list(prog, e, cg_elem_ty_of(prog, ty), inout sb)
         sb.push_str(tc_cat(", .len = ", n.to_string().as_str(), "u }", "", "").as_str())
         return
     }
@@ -903,39 +944,8 @@ fn cg_emit_static_init_node(prog: Program, e: ExprNode, ty: TypeRef, inout sb: S
         return
     }
     if ty.kind == TypeKind.TyArray && e.kind == ExprKind.ExprArray {
-        let elem_ty = cg_elem_ty_of(prog, ty)
-        if e.int_val > 0 && e.arg_len >= 1 {
-            let e0_id = prog.expr_ids[usize.from_i64(e.arg_start)]
-            let e0 = prog.exprs[usize.from_i64(e0_id)]
-            if (e0.kind == ExprKind.ExprInt && e0.int_val == 0 && e0.u64_val == 0) || (e0.kind == ExprKind.ExprBool && !e0.bool_val) {
-                sb.push_str("{0}")
-                return
-            }
-            sb.push_str("{ ")
-            let mut i: i64 = 0
-            while i < e.int_val {
-                if i > 0 {
-                    sb.push_str(", ")
-                }
-                cg_emit_static_init_expr(prog, e0_id, elem_ty, inout sb)
-                i = i + 1
-            }
-            sb.push_str(" }")
-            return
-        }
-        if e.arg_len == 0 {
-            sb.push_str("{0}")
-            return
-        }
         sb.push_str("{ ")
-        let mut i: i64 = 0
-        while i < e.arg_len {
-            if i > 0 {
-                sb.push_str(", ")
-            }
-            cg_emit_static_init_expr(prog, prog.expr_ids[usize.from_i64(e.arg_start + i)], elem_ty, inout sb)
-            i = i + 1
-        }
+        cg_emit_static_list(prog, e, cg_elem_ty_of(prog, ty), inout sb)
         sb.push_str(" }")
         return
     }
@@ -1277,7 +1287,7 @@ fn cg_gen_lvalue_ptr(prog: Program, inout cg: Cg, expr_id: i64, inout out: Strin
             let mut sb = StringBuilder.new()
             sb.push_str("(&(")
             sb.push_str(arr_expr.as_str())
-            sb.push_str("[")
+            sb.push_str(".a[")
             sb.push_str(idx_tmp.as_str())
             sb.push_str("]))")
             return ExprRes(c_expr: sb.finish(), ty: elem_ty)
@@ -1328,6 +1338,9 @@ fn cg_ptr_kind(prog: Program, ty: TypeRef) -> i64 {
 
 fn cg_c_side_type(prog: Program, ty: TypeRef) -> String {
     let k = cg_ptr_kind(prog, ty)
+    if ty.kind == TypeKind.TyArray {
+        return tc_cat("const ", cg_c_side_type(prog, cg_elem_ty_of(prog, ty)).as_str(), " *", "", "")
+    }
     return if k == 1 { "const void *".to_string() } else if k == 2 { "void *".to_string() } else { cg_c_type(prog, ty) }
 }
 
@@ -1337,6 +1350,9 @@ fn cg_from_c_side(prog: Program, ty: TypeRef, value: str) -> String {
 }
 
 fn cg_to_c_side(prog: Program, ty: TypeRef, value: str) -> String {
+    if ty.kind == TypeKind.TyArray {
+        return tc_cat("(", value, ").a", "", "")
+    }
     return if cg_ptr_kind(prog, ty) == 0 { value.to_string() } else { tc_cat("((", cg_c_side_type(prog, ty).as_str(), ")(uintptr_t)(", value, ").f___addr)") }
 }
 
@@ -1689,6 +1705,9 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
             return if ast_str_eq(e.name.as_str(), "__ptr_read") { e.cast_ty } else if ast_str_eq(e.name.as_str(), "__ptr_size") { type_ref_simple(TypeKind.TyUsize, "usize") } else { type_ref_unit() }
         }
         if ast_str_eq(e.name.as_str(), "Some") && e.arg_len == 1 {
+            if e.cast_ty.kind == TypeKind.TyOption {
+                return e.cast_ty
+            }
             let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
             let inner = cg_infer_expr_ty(prog, cg, a0)
             return TypeRef(
@@ -1758,6 +1777,9 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
         return type_ref_unit()
     }
     if e.kind == ExprKind.ExprArray {
+        if e.cast_ty.kind != TypeKind.TyUnit {
+            return e.cast_ty
+        }
         let mut elem_ty = type_ref_simple(TypeKind.TyStr, "str")
         if e.arg_len > 0 {
             let e0 = prog.expr_ids[usize.from_i64(e.arg_start)]
@@ -2218,7 +2240,11 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
             if ast_str_eq(mname, "is_empty") {
                 return type_ref_simple(TypeKind.TyBool, "bool")
             }
-            return if ast_str_eq(mname, "slice") { rty } else { type_ref_unit() }
+            let mut part = rty
+            part.kind = TypeKind.TySlice
+            part.name = "Slice".to_string()
+            part.array_len = 0
+            return if ast_str_eq(mname, "slice") { part } else { type_ref_unit() }
         }
         if rty.kind == TypeKind.TyOption {
             if ast_str_eq(mname, "is_some") || ast_str_eq(mname, "is_none") {
@@ -3566,8 +3592,11 @@ fn cg_is_borrow_place(prog: Program, cg: Cg, expr_id: i64) -> bool {
         return cg_is_borrow_place(prog, cg, e.left)
     }
     if e.kind == ExprKind.ExprIndex {
-        return !cg.freestanding && cg_is_borrow_place(prog, cg, e.left) &&
-            cg_infer_expr_ty(prog, cg, e.left).kind == TypeKind.TyVec && cg_is_simple_expr(prog, cg, e.right)
+        if !cg_is_borrow_place(prog, cg, e.left) || !cg_is_simple_expr(prog, cg, e.right) {
+            return false
+        }
+        let k = cg_infer_expr_ty(prog, cg, e.left).kind
+        return k == TypeKind.TyArray || (k == TypeKind.TyVec && !cg.freestanding)
     }
     return false
 }
@@ -3589,6 +3618,9 @@ fn cg_borrow_place_expr(prog: Program, inout cg: Cg, expr_id: i64, inout out: St
         return ExprRes(c_expr: sb.finish(), ty: fty)
     }
     let elem_ty = cg_elem_ty_of(prog, base.ty)
+    if base.ty.kind == TypeKind.TyArray {
+        return ExprRes(c_expr: cg_gen_array_elem(prog, inout cg, e, base.c_expr.as_str(), base.ty, inout out, indent), ty: elem_ty)
+    }
     let elem_c = cg_c_type(prog, elem_ty)
     let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
     let ptr_tmp = cg_next_tmp(inout cg)
@@ -3629,7 +3661,7 @@ fn cg_read_borrow_place(prog: Program, inout cg: Cg, expr_id: i64, inout out: St
 // `let name = place` may alias the place when neither side is written in this function:
 // the root keeps the only reference it needs for as long as `name` is in scope.
 fn cg_can_borrow_let(prog: Program, cg: Cg, s: StmtNode) -> bool {
-    if cg.freestanding || s.is_mut || s.has_ty || s.expr < 0 || !cg_is_borrow_place(prog, cg, s.expr) {
+    if cg.freestanding || s.is_mut || s.expr < 0 || !cg_is_borrow_place(prog, cg, s.expr) {
         return false
     }
     let root = cg_root_name(prog, s.expr)
@@ -3641,7 +3673,7 @@ fn cg_can_borrow_let(prog: Program, cg: Cg, s: StmtNode) -> bool {
         return false
     }
     let ty = cg_infer_expr_ty(prog, cg, s.expr)
-    return ty.kind != TypeKind.TyArray && !cg_is_copy_type(prog, ty)
+    return !cg_is_copy_type(prog, ty) && (!s.has_ty || ast_str_eq(cg_c_type(prog, ty).as_str(), cg_c_type(prog, s.ty).as_str()))
 }
 
 fn cg_gen_field_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
@@ -3696,51 +3728,46 @@ fn cg_gen_field_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ino
     return ExprRes(c_expr: field_tmp, ty: fty)
 }
 
+// The C place of element `e.right` of the array at the C place `arr`, after its bounds check.
+fn cg_gen_array_elem(prog: Program, inout cg: Cg, e: ExprNode, arr: str, arr_ty: TypeRef, inout out: StringBuilder, indent: i64) -> String {
+    let idx = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+    let idx_tmp = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent)
+    out.push_str(tc_cat("size_t ", idx_tmp.as_str(), " = (size_t)(", idx.c_expr.as_str(), ");\n").as_str())
+    cg_emit_array_bounds_check(e.bool_val, idx_tmp.as_str(), arr_ty.array_len, inout out, indent)
+    return tc_cat("(", arr, ".a[", idx_tmp.as_str(), "])")
+}
+
 fn cg_gen_index_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
     let inferred_left_ty = cg_infer_expr_ty(prog, cg, e.left)
-    if inferred_left_ty.kind == TypeKind.TyArray {
-        let mut arr_expr = "".to_string()
-        if cg_is_plain_place(prog, e.left) {
-            arr_expr = cg_place_expr(prog, cg, e.left).c_expr
-        } else {
-            let arr_ptr = cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent)
-            let mut psb = StringBuilder.new()
-            psb.push_str("(*")
-            psb.push_str(arr_ptr.c_expr.as_str())
-            psb.push_str(")")
-            arr_expr = psb.finish()
-        }
-        let elem_ty = cg_elem_ty_of(prog, inferred_left_ty)
-        let elem_c = cg_c_type(prog, elem_ty)
-        let idx_res = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
-        let idx_tmp = cg_next_tmp(inout cg)
-        cg_push_indent(inout out, indent)
-        out.push_str("size_t ")
-        out.push_str(idx_tmp.as_str())
-        out.push_str(" = (size_t)(")
-        out.push_str(idx_res.c_expr.as_str())
-        out.push_str(");\n")
-        cg_emit_array_bounds_check(e.bool_val, idx_tmp.as_str(), inferred_left_ty.array_len, inout out, indent)
-        let elem_tmp = cg_next_tmp(inout cg)
-        let mut get_sb = StringBuilder.new()
-        get_sb.push_str("(")
-        get_sb.push_str(arr_expr.as_str())
-        get_sb.push_str("[")
-        get_sb.push_str(idx_tmp.as_str())
-        get_sb.push_str("])")
-        let get_s = get_sb.finish()
-        let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
-        cg_push_indent(inout out, indent)
-        out.push_str(elem_c.as_str())
-        out.push_str(" ")
-        out.push_str(elem_tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(dup_s.as_str())
-        out.push_str(";\n")
-        return ExprRes(c_expr: elem_tmp, ty: elem_ty)
-    }
     if cg_is_borrow_place(prog, cg, expr_id) {
         return cg_read_borrow_place(prog, inout cg, expr_id, inout out, indent)
+    }
+    if inferred_left_ty.kind == TypeKind.TyArray {
+        let in_place = cg_is_plain_place(prog, e.left)
+        let mut arr = "".to_string()
+        if in_place {
+            arr = cg_place_expr(prog, cg, e.left).c_expr
+        } else {
+            let left = cg_gen_expr(prog, inout cg, e.left, inferred_left_ty, inout out, indent)
+            arr = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(tc_cat(cg_c_type(prog, inferred_left_ty).as_str(), " ", arr.as_str(), " = ", left.c_expr.as_str()).as_str())
+            out.push_str(";\n")
+        }
+        let elem_ty = cg_elem_ty_of(prog, inferred_left_ty)
+        let at = cg_gen_array_elem(prog, inout cg, e, arr.as_str(), inferred_left_ty, inout out, indent)
+        let elem_tmp = cg_next_tmp(inout cg)
+        cg_push_indent(inout out, indent)
+        out.push_str(tc_cat(cg_c_type(prog, elem_ty).as_str(), " ", elem_tmp.as_str(), " = ", cg_dup_expr_mode(prog, elem_ty, at.as_str(), cg.freestanding).as_str()).as_str())
+        out.push_str(";\n")
+        let drop_a = if in_place { "".to_string() } else { cg_drop_stmt_mode(prog, inferred_left_ty, arr.as_str(), cg.freestanding) }
+        if drop_a.len() > 0 {
+            cg_push_indent(inout out, indent)
+            out.push_str(drop_a.as_str())
+            out.push_str("\n")
+        }
+        return ExprRes(c_expr: elem_tmp, ty: elem_ty)
     }
     let left_res = cg_gen_expr(prog, inout cg, e.left, type_ref_unit(), inout out, indent)
     let elem_ty = cg_elem_ty_of(prog, left_res.ty)
@@ -3822,62 +3849,12 @@ fn cg_gen_index_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ino
     return ExprRes(c_expr: elem_tmp, ty: elem_ty)
 }
 
-// The C initializer of an array field. What C cannot initialize in place goes into `fills`: the
-// part after the name of the finished struct.
-fn cg_gen_array_field(prog: Program, inout cg: Cg, fi: FieldInit, ty: TypeRef, inout fills: Vec<String>, inout out: StringBuilder, indent: i64) -> String {
-    let e = prog.exprs[usize.from_i64(fi.expr)]
-    let elem = cg_elem_ty_of(prog, ty)
-    let mut fill = StringBuilder.new()
-    fill.push_str(".f_")
-    fill.push_str(fi.name.as_str())
-    if e.kind != ExprKind.ExprArray {
-        let from = cg_gen_expr(prog, inout cg, fi.expr, ty, inout out, indent)
-        fill.push_str("[_i] = (")
-        fill.push_str(from.c_expr.as_str())
-        fill.push_str(")[_i];")
-        fills.push(fill.finish())
-        return "{0}".to_string()
-    }
-    let mut list = StringBuilder.new()
-    list.push_str("{ ")
-    let mut i: i64 = 0
-    while i < e.arg_len {
-        let v = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + i)], elem, inout out, indent)
-        let tmp = cg_next_tmp(inout cg)
-        cg_push_indent(inout out, indent)
-        out.push_str(cg_c_type(prog, elem).as_str())
-        out.push_str(" ")
-        out.push_str(tmp.as_str())
-        out.push_str(" = ")
-        out.push_str(v.c_expr.as_str())
-        out.push_str(";\n")
-        if e.int_val > 0 {
-            fill.push_str("[_i] = ")
-            fill.push_str(tmp.as_str())
-            fill.push_str(";")
-            fills.push(fill.finish())
-            return "{0}".to_string()
-        }
-        list.push_str(if i > 0 { ", " } else { "" })
-        list.push_str(tmp.as_str())
-        i = i + 1
-    }
-    list.push_str(" }")
-    return list.finish()
-}
-
 fn cg_gen_struct_lit_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringBuilder, indent: i64) -> ExprRes {
     let mut val_exprs: Vec<String> = Vec.new()
-    let mut fills: Vec<String> = Vec.new()
     let mut i: i64 = 0
     while i < e.field_init_len {
         let fi = prog.field_inits[usize.from_i64(e.field_init_start + i)]
         let fty = cg_find_struct_field_ty(prog, e.name.as_str(), fi.name.as_str())
-        if fty.kind == TypeKind.TyArray {
-            val_exprs.push(cg_gen_array_field(prog, inout cg, fi, fty, inout fills, inout out, indent))
-            i = i + 1
-            continue
-        }
         let fval = cg_gen_expr(prog, inout cg, fi.expr, fty, inout out, indent)
         let ftmp = cg_next_tmp(inout cg)
         let fc = cg_c_type(prog, fty)
@@ -3915,23 +3892,6 @@ fn cg_gen_struct_lit_expr(prog: Program, inout cg: Cg, e: ExprNode, inout out: S
         }
     }
     out.push_str(" };\n")
-    let mut k: usize = 0
-    while k < fills.len() {
-        let fill = fills[k].as_str()
-        cg_push_indent(inout out, indent)
-        out.push_str("for (size_t _i = 0; _i < sizeof(")
-        let field = fill.slice(0, tc_find_byte(fill, 0x5B, 0))
-        out.push_str(lit_tmp.as_str())
-        out.push_str(field)
-        out.push_str(") / sizeof(")
-        out.push_str(lit_tmp.as_str())
-        out.push_str(field)
-        out.push_str("[0]); _i++) { ")
-        out.push_str(lit_tmp.as_str())
-        out.push_str(fill)
-        out.push_str(" }\n")
-        k = k + 1
-    }
     return ExprRes(c_expr: lit_tmp, ty: type_ref_simple(TypeKind.TyNamed, e.name.as_str()))
 }
 
@@ -3939,14 +3899,14 @@ fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeR
     if ast_str_eq(e.name.as_str(), "Some") && e.arg_len == 1 {
         let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
         let mut inner_exp = type_ref_unit()
-        if expected_ty.kind == TypeKind.TyOption {
-            inner_exp = cg_elem_ty_of(prog, expected_ty)
+        let mut opt_ty = if expected_ty.kind == TypeKind.TyOption && expected_ty.elem_kind != TypeKind.TyUnit { expected_ty } else { e.cast_ty }
+        if opt_ty.kind == TypeKind.TyOption {
+            inner_exp = cg_elem_ty_of(prog, opt_ty)
         } else {
             inner_exp = cg_infer_expr_ty(prog, cg, a0)
         }
         let r0 = cg_gen_expr(prog, inout cg, a0, inner_exp, inout out, indent)
-        let mut opt_ty = expected_ty
-        if !(expected_ty.kind == TypeKind.TyOption && expected_ty.elem_kind != TypeKind.TyUnit) {
+        if opt_ty.kind != TypeKind.TyOption {
             let inner_ty = r0.ty
             opt_ty = TypeRef(
                 kind: TypeKind.TyOption,
@@ -4132,20 +4092,16 @@ fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeR
                 exp_p = prog.type_refs[usize.from_i64(fn_ty.sig_start + 1 + i)]
             }
             let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-            if ares.ty.kind == TypeKind.TyArray {
-                arg_strs.push(ares.c_expr)
-            } else {
-                let atmp = cg_next_tmp(inout cg)
-                let ac = cg_c_type(prog, ares.ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(ac.as_str())
-                out.push_str(" ")
-                out.push_str(atmp.as_str())
-                out.push_str(" = ")
-                out.push_str(ares.c_expr.as_str())
-                out.push_str(";\n")
-                arg_strs.push(atmp)
-            }
+            let atmp = cg_next_tmp(inout cg)
+            let ac = cg_c_type(prog, ares.ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(ac.as_str())
+            out.push_str(" ")
+            out.push_str(atmp.as_str())
+            out.push_str(" = ")
+            out.push_str(ares.c_expr.as_str())
+            out.push_str(";\n")
+            arg_strs.push(atmp)
             i = i + 1
         }
         let call_tmp = cg_next_tmp(inout cg)
@@ -4271,27 +4227,23 @@ fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeR
         let anode = prog.exprs[usize.from_i64(aid)]
         if anode.kind == ExprKind.ExprInoutArg {
             let ptr_res = cg_gen_lvalue_ptr(prog, inout cg, anode.left, inout out, indent)
-            arg_strs.push(ptr_res.c_expr)
+            arg_strs.push(if is_extern_call && ptr_res.ty.kind == TypeKind.TyArray { tc_cat("(", ptr_res.c_expr.as_str(), ")->a", "", "") } else { ptr_res.c_expr })
         } else {
             let mut exp_p = type_ref_unit()
             if i < param_len {
                 exp_p = prog.params[usize.from_i64(param_start + i)].ty
             }
             let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-            if ares.ty.kind == TypeKind.TyArray {
-                arg_strs.push(ares.c_expr)
-            } else {
-                let atmp = cg_next_tmp(inout cg)
-                let ac = cg_c_type(prog, ares.ty)
-                cg_push_indent(inout out, indent)
-                out.push_str(ac.as_str())
-                out.push_str(" ")
-                out.push_str(atmp.as_str())
-                out.push_str(" = ")
-                out.push_str(ares.c_expr.as_str())
-                out.push_str(";\n")
-                arg_strs.push(if is_extern_call { cg_to_c_side(prog, ares.ty, atmp.as_str()) } else { atmp })
-            }
+            let atmp = cg_next_tmp(inout cg)
+            let ac = cg_c_type(prog, ares.ty)
+            cg_push_indent(inout out, indent)
+            out.push_str(ac.as_str())
+            out.push_str(" ")
+            out.push_str(atmp.as_str())
+            out.push_str(" = ")
+            out.push_str(ares.c_expr.as_str())
+            out.push_str(";\n")
+            arg_strs.push(if is_extern_call { cg_to_c_side(prog, ares.ty, atmp.as_str()) } else { atmp })
         }
         i = i + 1
     }
@@ -4360,10 +4312,63 @@ fn cg_gen_call_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeR
     return ExprRes(c_expr: call_tmp, ty: ret_ty)
 }
 
+fn cg_vec_of(known: TypeRef, is_known: bool, elem_ty: TypeRef) -> TypeRef {
+    return if is_known { known } else { type_ref_elem(TypeKind.TyVec, "Vec", elem_ty.name.as_str(), elem_ty.kind) }
+}
+
+fn cg_gen_fixed_array(prog: Program, inout cg: Cg, e: ExprNode, ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
+    let elem_ty = cg_elem_ty_of(prog, ty)
+    let elem_c = cg_c_type(prog, elem_ty)
+    let mut list = StringBuilder.new()
+    let mut zero = e.arg_len == 0
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        let id = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+        let v = prog.exprs[usize.from_i64(id)]
+        let r = cg_gen_expr(prog, inout cg, id, elem_ty, inout out, indent)
+        let is_lit = v.kind == ExprKind.ExprInt || v.kind == ExprKind.ExprBool || v.kind == ExprKind.ExprFloat
+        zero = zero || (e.int_val > 0 && ((v.kind == ExprKind.ExprInt && v.int_val == 0 && v.u64_val == 0) || (v.kind == ExprKind.ExprBool && !v.bool_val)))
+        list.push_str(if i > 0 { ", " } else { "" })
+        if is_lit {
+            list.push_str(r.c_expr.as_str())
+        } else {
+            let tmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(tc_cat(elem_c.as_str(), " ", tmp.as_str(), " = ", r.c_expr.as_str()).as_str())
+            out.push_str(";\n")
+            list.push_str(tmp.as_str())
+        }
+        i = i + 1
+    }
+    let first = list.finish()
+    let arr = cg_next_tmp(inout cg)
+    cg_push_indent(inout out, indent)
+    out.push_str(tc_cat(cg_c_type(prog, ty).as_str(), " ", arr.as_str(), "", "").as_str())
+    if zero {
+        out.push_str(" = {0};\n")
+    } else if e.int_val == 0 {
+        out.push_str(tc_cat(" = { { ", first.as_str(), " } };\n", "", "").as_str())
+    } else {
+        let copy = cg_dup_expr_mode(prog, elem_ty, first.as_str(), cg.freestanding)
+        out.push_str(";\n")
+        cg_push_indent(inout out, indent)
+        out.push_str(tc_cat("for (size_t _i = 0; _i < (size_t)", e.int_val.to_string().as_str(), "ULL; _i++) { ", arr.as_str(), ".a[_i] = ").as_str())
+        out.push_str(tc_cat(copy.as_str(), "; }\n", "", "", "").as_str())
+        let drop_e = cg_drop_stmt_mode(prog, elem_ty, first.as_str(), cg.freestanding)
+        if drop_e.len() > 0 {
+            cg_push_indent(inout out, indent)
+            out.push_str(tc_cat(drop_e.as_str(), "\n", "", "", "").as_str())
+        }
+    }
+    return ExprRes(c_expr: arr, ty: ty)
+}
+
 fn cg_gen_array_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
     let mut elem_ty = type_ref_simple(TypeKind.TyStr, "str")
-    if expected_ty.kind == TypeKind.TyVec || expected_ty.kind == TypeKind.TyArray {
-        elem_ty = cg_elem_ty_of(prog, expected_ty)
+    let list_ty = if expected_ty.kind == TypeKind.TyVec || expected_ty.kind == TypeKind.TyArray { expected_ty } else { e.cast_ty }
+    let typed = list_ty.kind == TypeKind.TyVec || list_ty.kind == TypeKind.TyArray
+    if typed {
+        elem_ty = cg_elem_ty_of(prog, list_ty)
     }
     if ast_is_static_slice(expected_ty) {
         let name = tc_cat("faro_table_", cg_next_id(inout cg).to_string().as_str(), "", "", "")
@@ -4372,11 +4377,14 @@ fn cg_gen_array_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
         cg.extra_decls.push_str(tc_cat("static const FaroSlice ", name.as_str(), " = ", table.finish().as_str(), ";\n").as_str())
         return ExprRes(c_expr: name, ty: expected_ty)
     }
+    if list_ty.kind == TypeKind.TyArray {
+        return cg_gen_fixed_array(prog, inout cg, e, list_ty, inout out, indent)
+    }
     let arr_tmp = cg_next_tmp(inout cg)
     if e.int_val > 0 && e.arg_len >= 1 {
         let e0_id = prog.expr_ids[usize.from_i64(e.arg_start)]
         let r0 = cg_gen_expr(prog, inout cg, e0_id, elem_ty, inout out, indent)
-        if expected_ty.kind != TypeKind.TyVec && expected_ty.kind != TypeKind.TyArray {
+        if !typed {
             elem_ty = r0.ty
         }
         let etmp = cg_next_tmp(inout cg)
@@ -4422,25 +4430,14 @@ fn cg_gen_array_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
             out.push_str(drop_e.as_str())
             out.push_str("\n")
         }
-        return ExprRes(
-            c_expr: arr_tmp,
-            ty: TypeRef(
-                kind: TypeKind.TyVec,
-                name: "Vec".to_string(),
-                elem_name: elem_ty.name,
-                elem_kind: elem_ty.kind,
-                sig_start: 0,
-                sig_len: 0,
-                array_len: 0,
-            ),
-        )
+        return ExprRes(c_expr: arr_tmp, ty: cg_vec_of(list_ty, typed, elem_ty))
     }
     let mut elems_c: Vec<String> = Vec.new()
     let mut i: i64 = 0
     while i < e.arg_len {
         let eid = prog.expr_ids[usize.from_i64(e.arg_start + i)]
         let r = cg_gen_expr(prog, inout cg, eid, elem_ty, inout out, indent)
-        if i == 0 && expected_ty.kind != TypeKind.TyVec && expected_ty.kind != TypeKind.TyArray {
+        if i == 0 && !typed {
             elem_ty = r.ty
         }
         let etmp = cg_next_tmp(inout cg)
@@ -4474,18 +4471,7 @@ fn cg_gen_array_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
         out.push_str(");\n")
         j = j + 1
     }
-    return ExprRes(
-        c_expr: arr_tmp,
-        ty: TypeRef(
-            kind: TypeKind.TyVec,
-            name: "Vec".to_string(),
-            elem_name: elem_ty.name,
-            elem_kind: elem_ty.kind,
-            sig_start: 0,
-            sig_len: 0,
-            array_len: 0,
-        ),
-    )
+    return ExprRes(c_expr: arr_tmp, ty: cg_vec_of(list_ty, typed, elem_ty))
 }
 
 fn cg_gen_block_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRef, inout out: StringBuilder, indent: i64) -> ExprRes {
@@ -6338,20 +6324,16 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     exp_p = prog.type_refs[usize.from_i64(field_fty.sig_start + 1 + ai)]
                 }
                 let ares = cg_gen_expr(prog, inout cg, aid, exp_p, inout out, indent)
-                if ares.ty.kind == TypeKind.TyArray {
-                    arg_strs.push(ares.c_expr)
-                } else {
-                    let atmp = cg_next_tmp(inout cg)
-                    let ac = cg_c_type(prog, ares.ty)
-                    cg_push_indent(inout out, indent)
-                    out.push_str(ac.as_str())
-                    out.push_str(" ")
-                    out.push_str(atmp.as_str())
-                    out.push_str(" = ")
-                    out.push_str(ares.c_expr.as_str())
-                    out.push_str(";\n")
-                    arg_strs.push(atmp)
-                }
+                let atmp = cg_next_tmp(inout cg)
+                let ac = cg_c_type(prog, ares.ty)
+                cg_push_indent(inout out, indent)
+                out.push_str(ac.as_str())
+                out.push_str(" ")
+                out.push_str(atmp.as_str())
+                out.push_str(" = ")
+                out.push_str(ares.c_expr.as_str())
+                out.push_str(";\n")
+                arg_strs.push(atmp)
                 ai = ai + 1
             }
             let call_tmp = cg_next_tmp(inout cg)
@@ -6603,6 +6585,30 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         lsb.push_str(recv_inferred_ty.array_len.to_string().as_str())
         lsb.push_str("ULL)")
         return ExprRes(c_expr: lsb.finish(), ty: type_ref_simple(TypeKind.TyUsize, "usize"))
+    }
+    if recv_inferred_ty.kind == TypeKind.TyArray && ast_str_eq(mname, "is_empty") {
+        return ExprRes(c_expr: if recv_inferred_ty.array_len == 0 { "true".to_string() } else { "false".to_string() }, ty: type_ref_simple(TypeKind.TyBool, "bool"))
+    }
+
+    if recv_inferred_ty.kind == TypeKind.TyArray && ast_str_eq(mname, "slice") && e.arg_len == 2 {
+        // The slice points into the array; the type checker made sure that it is a place.
+        let arr = if cg_is_borrow_place(prog, cg, e.left) {
+            cg_borrow_place_expr(prog, inout cg, e.left, inout out, indent).c_expr
+        } else {
+            tc_cat("(*", cg_gen_lvalue_ptr(prog, inout cg, e.left, inout out, indent).c_expr.as_str(), ")", "", "")
+        }
+        let from = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start)], type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+        let to = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + 1)], type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+        let elem_c = cg_c_type(prog, cg_elem_ty_of(prog, recv_inferred_ty))
+        let mut sb = StringBuilder.new()
+        sb.push_str(tc_cat("faro_slice_part((FaroSlice){ .ptr = ", arr.as_str(), ".a, .len = (size_t)", recv_inferred_ty.array_len.to_string().as_str(), "ULL }, ").as_str())
+        sb.push_str(tc_cat(from.c_expr.as_str(), ", ", to.c_expr.as_str(), ", sizeof(", elem_c.as_str()).as_str())
+        sb.push_str("))")
+        let mut part = recv_inferred_ty
+        part.kind = TypeKind.TySlice
+        part.name = "Slice".to_string()
+        part.array_len = 0
+        return ExprRes(c_expr: sb.finish(), ty: part)
     }
 
     // Length and byte reads look at the receiver in place.
@@ -7564,20 +7570,6 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         if s.has_ty {
             exp_ty = s.ty
         }
-        if exp_ty.kind == TypeKind.TyArray {
-            let cname = cg_alloc_var(inout cg, s.name.as_str(), exp_ty, false)
-            let decl_s = cg_c_var_decl(prog, exp_ty, cname.as_str())
-            cg_push_indent(inout out, indent)
-            out.push_str(decl_s.as_str())
-            out.push_str(" = ")
-            cg_emit_static_init_expr(prog, s.expr, exp_ty, inout out)
-            out.push_str(";\n")
-            cg_push_indent(inout out, indent)
-            out.push_str("(void)")
-            out.push_str(cname.as_str())
-            out.push_str(";\n")
-            return false
-        }
         let borrowed = cg_can_borrow_let(prog, cg, s)
         let val = if borrowed {
             cg_borrow_place_expr(prog, inout cg, s.expr, inout out, indent)
@@ -7763,7 +7755,8 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             } else {
                 let vidx = cg_find_var_idx(cg, s.name.as_str())
                 if vidx >= 0 {
-                    arr_place = cg.vars[usize.from_i64(vidx)].c_name
+                    let v = cg.vars[usize.from_i64(vidx)]
+                    arr_place = if v.is_inout { tc_cat("(*", v.c_name.as_str(), ")", "", "") } else { v.c_name }
                 } else {
                     let mut psb = StringBuilder.new()
                     psb.push_str("faro_stat_")
@@ -7791,13 +7784,15 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str(" = ")
             out.push_str(rhs.c_expr.as_str())
             out.push_str(";\n")
+            let elem_c = tc_cat("(", arr_place.as_str(), ".a[", idx_tmp.as_str(), "])")
+            let drop_old = cg_drop_stmt_mode(prog, elem_ty, elem_c.as_str(), cg.freestanding)
+            if drop_old.len() > 0 {
+                cg_push_indent(inout out, indent)
+                out.push_str(drop_old.as_str())
+                out.push_str("\n")
+            }
             cg_push_indent(inout out, indent)
-            out.push_str(arr_place.as_str())
-            out.push_str("[")
-            out.push_str(idx_tmp.as_str())
-            out.push_str("] = ")
-            out.push_str(rhs_tmp.as_str())
-            out.push_str(";\n")
+            out.push_str(tc_cat(elem_c.as_str(), " = ", rhs_tmp.as_str(), ";\n", "").as_str())
             return false
         }
         let mut arr_ptr_s = "".to_string()
@@ -8081,9 +8076,13 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         cg_push_indent(inout out, indent)
         let mut more_sb = StringBuilder.new()
         more_sb.push_str(idx_var.as_str())
-        more_sb.push_str(if coll.ty.kind == TypeKind.TySlice { " < " } else { " < faro_vec_len(" })
-        more_sb.push_str(coll_var.as_str())
-        more_sb.push_str(if coll.ty.kind == TypeKind.TySlice { ".len" } else { ")" })
+        if coll.ty.kind == TypeKind.TyArray {
+            more_sb.push_str(tc_cat(" < (size_t)", coll.ty.array_len.to_string().as_str(), "ULL", "", "").as_str())
+        } else {
+            more_sb.push_str(if coll.ty.kind == TypeKind.TySlice { " < " } else { " < faro_vec_len(" })
+            more_sb.push_str(coll_var.as_str())
+            more_sb.push_str(if coll.ty.kind == TypeKind.TySlice { ".len" } else { ")" })
+        }
         let more = more_sb.finish()
         out.push_str("for (size_t ")
         out.push_str(idx_var.as_str())
@@ -8108,7 +8107,9 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         }
         let evar = cg_alloc_var(inout cg, bind_name.as_str(), elem_ty, false)
         let mut get_sb = StringBuilder.new()
-        if coll.ty.kind == TypeKind.TySlice {
+        if coll.ty.kind == TypeKind.TyArray {
+            get_sb.push_str(tc_cat("(", coll_var.as_str(), ".a[", idx_var.as_str(), "])").as_str())
+        } else if coll.ty.kind == TypeKind.TySlice {
             get_sb.push_str("(((const ")
             get_sb.push_str(elem_c.as_str())
             get_sb.push_str(" *)")
@@ -9190,7 +9191,7 @@ fn cg_collect_opt_inners(prog: Program) -> Vec<TypeRef> {
     oi = 0
     while oi < prog.exprs.len() {
         let ex = prog.exprs[oi]
-        if ex.kind == ExprKind.ExprCast {
+        if ex.kind == ExprKind.ExprCast || ex.kind == ExprKind.ExprCall {
             cg_collect_opt_add(prog, inout opt_inners, ex.cast_ty)
         } else if ex.kind == ExprKind.ExprMethod {
             if ast_str_eq(ex.name.as_str(), "pop") {
@@ -9431,6 +9432,128 @@ fn cg_emit_fn_type_defs(prog: Program, fn_tys: Vec<TypeRef>, freestanding: bool,
     }
 }
 
+fn cg_collect_array_add(prog: Program, inout arrs: Vec<TypeRef>, ty: TypeRef) {
+    if ty.kind == TypeKind.TyFn {
+        return
+    }
+    if ty.sig_len > 0 || ty.elem_kind == TypeKind.TyArray {
+        let mut i: i64 = 0
+        while i < ty.sig_len {
+            cg_collect_array_add(prog, inout arrs, prog.type_refs[usize.from_i64(ty.sig_start + i)])
+            i = i + 1
+        }
+    }
+    if ty.kind != TypeKind.TyArray {
+        return
+    }
+    let tag = cg_arr_tag(prog, ty)
+    for a in arrs {
+        if tc_eq(cg_arr_tag(prog, a), tag.as_str()) {
+            return
+        }
+    }
+    arrs.push(ty)
+}
+
+// Every array type of the program, the ones inside others first.
+fn cg_collect_arrays(prog: Program) -> Vec<TypeRef> {
+    let mut arrs: Vec<TypeRef> = Vec.new()
+    let mut i: usize = 0
+    while i < prog.type_refs.len() {
+        cg_collect_array_add(prog, inout arrs, prog.type_refs[i])
+        i = i + 1
+    }
+    i = 0
+    while i < prog.fields.len() {
+        cg_collect_array_add(prog, inout arrs, prog.fields[i].ty)
+        i = i + 1
+    }
+    i = 0
+    while i < prog.params.len() {
+        cg_collect_array_add(prog, inout arrs, prog.params[i].ty)
+        i = i + 1
+    }
+    i = 0
+    while i < prog.fns.len() {
+        cg_collect_array_add(prog, inout arrs, prog.fns[i].ret_ty)
+        i = i + 1
+    }
+    i = 0
+    while i < prog.stmts.len() {
+        if prog.stmts[i].has_ty {
+            cg_collect_array_add(prog, inout arrs, prog.stmts[i].ty)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < prog.statics.len() {
+        cg_collect_array_add(prog, inout arrs, prog.statics[i].ty)
+        i = i + 1
+    }
+    i = 0
+    while i < prog.closure_caps.len() {
+        cg_collect_array_add(prog, inout arrs, prog.closure_caps[i].ty)
+        i = i + 1
+    }
+    i = 0
+    while i < prog.exprs.len() {
+        if prog.exprs[i].cast_ty.kind != TypeKind.TyUnit {
+            cg_collect_array_add(prog, inout arrs, prog.exprs[i].cast_ty)
+        }
+        i = i + 1
+    }
+    return arrs
+}
+
+fn cg_emit_array_body(prog: Program, ty: TypeRef, inout sb: StringBuilder) {
+    // C has no arrays of no elements.
+    let n = if ty.array_len > 0 { ty.array_len } else { 1 }
+    sb.push_str(tc_cat("struct ", cg_c_type(prog, ty).as_str(), " { ", cg_c_type(prog, cg_elem_ty_of(prog, ty)).as_str(), " a[").as_str())
+    sb.push_str(tc_cat(n.to_string().as_str(), "]; };\n\n", "", "", "").as_str())
+}
+
+// With `body` false only the declarations, which other types may need first.
+fn cg_emit_array_rc(prog: Program, ty: TypeRef, freestanding: bool, body: bool, inout sb: StringBuilder) {
+    let tag = cg_arr_tag(prog, ty)
+    let c = cg_c_type(prog, ty)
+    let elem = cg_elem_ty_of(prog, ty)
+    let plain = cg_is_copy_type(prog, ty)
+    for w in ["dup", "drop"] {
+        if plain {
+            break
+        }
+        let is_dup = ast_str_eq(w.as_str(), "dup")
+        sb.push_str(tc_cat("FARO_MAYBE_UNUSED static inline ", if is_dup { c.as_str() } else { "void" }, " faro_", w.as_str(), "_").as_str())
+        sb.push_str(tc_cat(tag.as_str(), "(", c.as_str(), if body { " v) {\n" } else { " v);\n" }, "").as_str())
+        if body {
+            let step = if is_dup { tc_cat("v.a[_i] = ", cg_dup_expr_mode(prog, elem, "v.a[_i]", freestanding).as_str(), ";", "", "") } else { cg_drop_stmt_mode(prog, elem, "v.a[_i]", freestanding) }
+            if ty.array_len > 0 && step.len() > 0 {
+                sb.push_str(tc_cat("    for (size_t _i = 0; _i < (size_t)", ty.array_len.to_string().as_str(), "ULL; _i++) { ", step.as_str(), " }\n").as_str())
+            }
+            sb.push_str(if is_dup { "    return v;\n}\n" } else { "    (void)v;\n}\n" })
+        }
+        if !freestanding {
+            sb.push_str(tc_cat("FARO_MAYBE_UNUSED static void faro_elem_", w.as_str(), "_", tag.as_str(), if is_dup { "(void *dst, const void *src)" } else { "(void *elem)" }).as_str())
+            if body {
+                sb.push_str(tc_cat(" {\n    ", c.as_str(), " tmp;\n    memcpy(&tmp, ", if is_dup { "src" } else { "elem" }, ", sizeof(tmp));\n    ").as_str())
+                sb.push_str(tc_cat(if is_dup { "tmp = " } else { "" }, "faro_", w.as_str(), "_", tag.as_str()).as_str())
+                sb.push_str(if is_dup { "(tmp);\n    memcpy(dst, &tmp, sizeof(tmp));\n}\n" } else { "(tmp);\n}\n" })
+            } else {
+                sb.push_str(";\n")
+            }
+        }
+    }
+    if !body && !freestanding {
+        sb.push_str(tc_cat("FARO_MAYBE_UNUSED static const FaroElemOps FARO_OPS_", tag.as_str(), " = { sizeof(", c.as_str(), "), ").as_str())
+        if plain {
+            sb.push_str("NULL, NULL")
+        } else {
+            sb.push_str(tc_cat("faro_elem_dup_", tag.as_str(), ", faro_elem_drop_", tag.as_str(), "").as_str())
+        }
+        sb.push_str(", NULL, NULL, NULL };\n")
+    }
+}
+
 fn cg_type_body_emitted(
     prog: Program,
     ty: TypeRef,
@@ -9440,7 +9563,20 @@ fn cg_type_body_emitted(
     res_emitted: Vec<bool>,
     struct_emitted: Vec<bool>,
     enum_emitted: Vec<bool>,
+    arrs: Vec<TypeRef>,
+    arr_emitted: Vec<bool>,
 ) -> bool {
+    if ty.kind == TypeKind.TyArray {
+        let tag = cg_arr_tag(prog, ty)
+        let mut i: usize = 0
+        while i < arrs.len() {
+            if tc_eq(cg_arr_tag(prog, arrs[i]), tag.as_str()) {
+                return arr_emitted[i]
+            }
+            i = i + 1
+        }
+        return true
+    }
     if ty.kind == TypeKind.TyNamed {
         let sidx = cg_find_struct_idx(prog, ty.name.as_str())
         if sidx >= 0 {
@@ -9485,10 +9621,15 @@ fn cg_type_body_emitted(
 
 // An Option of this kind of value needs no type of the program, so it can come before them all.
 fn cg_opt_is_early(k: TypeKind) -> bool {
-    return k != TypeKind.TyNamed && k != TypeKind.TyFn && k != TypeKind.TyResult && k != TypeKind.TyOption
+    return k != TypeKind.TyNamed && k != TypeKind.TyFn && k != TypeKind.TyResult && k != TypeKind.TyOption && k != TypeKind.TyArray
 }
 
 fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef>, fn_tys: Vec<TypeRef>, freestanding: bool, inout sb: StringBuilder) {
+    let arrs = cg_collect_arrays(prog)
+    let mut arr_emitted: Vec<bool> = Vec.new()
+    for _ in arrs {
+        arr_emitted.push(false)
+    }
     let mut opt_emitted: Vec<bool> = Vec.new()
     let mut oi: usize = 0
     while oi < opt_inners.len() {
@@ -9608,6 +9749,10 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
         }
         oi = oi + 1
     }
+    for a in arrs {
+        let c = cg_c_type(prog, a)
+        sb.push_str(tc_cat("typedef struct ", c.as_str(), " ", c.as_str(), ";\n").as_str())
+    }
     if prog.structs.len() > 0 || res_pairs.len() > 0 {
         sb.push_str("\n")
     }
@@ -9625,6 +9770,15 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
     while progressed {
         progressed = false
         i = 0
+        while i < arrs.len() {
+            if !arr_emitted[i] && cg_type_body_emitted(prog, cg_elem_ty_of(prog, arrs[i]), opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted, arrs, arr_emitted) {
+                cg_emit_array_body(prog, arrs[i], inout sb)
+                arr_emitted[i] = true
+                progressed = true
+            }
+            i = i + 1
+        }
+        i = 0
         while i < prog.structs.len() {
             if !struct_emitted[i] {
                 let sdef = prog.structs[i]
@@ -9632,7 +9786,7 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
                 let mut j: i64 = 0
                 while j < sdef.field_len {
                     let f = prog.fields[usize.from_i64(sdef.field_start + j)]
-                    if !cg_type_body_emitted(prog, f.ty, opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted) {
+                    if !cg_type_body_emitted(prog, f.ty, opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted, arrs, arr_emitted) {
                         ready = false
                         break
                     }
@@ -9657,7 +9811,7 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
                     let mut k: i64 = 0
                     while k < vdef.field_len {
                         let f = prog.fields[usize.from_i64(vdef.field_start + k)]
-                        if !cg_type_body_emitted(prog, f.ty, opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted) {
+                        if !cg_type_body_emitted(prog, f.ty, opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted, arrs, arr_emitted) {
                             ready = false
                             break
                         }
@@ -9681,7 +9835,7 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
             if !res_emitted[i] {
                 let ok_t = cg_result_ok_ty(prog, res_pairs[i])
                 let err_t = cg_result_err_ty(prog, res_pairs[i])
-                if cg_type_body_emitted(prog, ok_t, opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted) && cg_type_body_emitted(prog, err_t, opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted) {
+                if cg_type_body_emitted(prog, ok_t, opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted, arrs, arr_emitted) && cg_type_body_emitted(prog, err_t, opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted, arrs, arr_emitted) {
                     cg_emit_res_body(prog, res_pairs[i], inout sb)
                     res_emitted[i] = true
                     progressed = true
@@ -9692,7 +9846,7 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
         oi = 0
         while oi < opt_inners.len() {
             if !opt_emitted[oi] {
-                if cg_type_body_emitted(prog, opt_inners[oi], opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted) {
+                if cg_type_body_emitted(prog, opt_inners[oi], opt_inners, opt_emitted, res_pairs, res_emitted, struct_emitted, enum_emitted, arrs, arr_emitted) {
                     cg_emit_opt_struct_body(prog, opt_inners[oi], false, inout sb)
                     opt_emitted[oi] = true
                     progressed = true
@@ -9737,6 +9891,10 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
     }
 
     let mut has_rc_types = false
+    for a in arrs {
+        cg_emit_array_rc(prog, a, freestanding, false, inout sb)
+        has_rc_types = true
+    }
     i = 0
     while i < prog.structs.len() {
         cg_emit_rc_forward_decls(prog.structs[i].name.as_str(), freestanding, inout sb)
@@ -9768,6 +9926,9 @@ fn cg_emit_types(prog: Program, opt_inners: Vec<TypeRef>, res_pairs: Vec<TypeRef
     }
     if has_rc_types {
         sb.push_str("\n")
+    }
+    for a in arrs {
+        cg_emit_array_rc(prog, a, freestanding, true, inout sb)
     }
 
     i = 0
@@ -10032,14 +10193,6 @@ fn cg_fn_c_name(fdef: FnDef, freestanding: bool) -> String {
 }
 
 fn cg_emit_param_decl(prog: Program, p: ParamDef, inout sb: StringBuilder) {
-    if p.ty.kind == TypeKind.TyArray && !p.is_inout {
-        let mut pname_sb = StringBuilder.new()
-        pname_sb.push_str("v_")
-        pname_sb.push_str(p.name.as_str())
-        let decl = cg_c_var_decl(prog, p.ty, pname_sb.finish().as_str())
-        sb.push_str(decl.as_str())
-        return
-    }
     let pc = cg_c_type(prog, p.ty)
     sb.push_str(pc.as_str())
     if p.is_inout {
@@ -10054,17 +10207,6 @@ fn cg_fn_has_inout(prog: Program, fdef: FnDef) -> bool {
     let mut i: i64 = 0
     while i < fdef.param_len {
         if prog.params[usize.from_i64(fdef.param_start + i)].is_inout {
-            return true
-        }
-        i = i + 1
-    }
-    return false
-}
-
-fn cg_fn_has_array_param(prog: Program, fdef: FnDef) -> bool {
-    let mut i: i64 = 0
-    while i < fdef.param_len {
-        if prog.params[usize.from_i64(fdef.param_start + i)].ty.kind == TypeKind.TyArray {
             return true
         }
         i = i + 1
@@ -10143,7 +10285,7 @@ fn cg_ensure_mentions_params(prog: Program, fdef: FnDef) -> bool {
 }
 
 fn cg_fn_is_tco_eligible(prog: Program, fdef: FnDef) -> bool {
-    if fdef.is_closure || fdef.tp_len > 0 || cg_fn_has_inout(prog, fdef) || cg_fn_has_array_param(prog, fdef) {
+    if fdef.is_closure || fdef.tp_len > 0 || cg_fn_has_inout(prog, fdef) {
         return false
     }
     if fdef.ens_len > 0 && cg_ensure_mentions_params(prog, fdef) {
@@ -11282,7 +11424,7 @@ fn mono_has_generics(prog: Program) -> bool {
     i = 0
     while i < prog.exprs.len() {
         let ex = prog.exprs[i]
-        if (ex.kind == ExprKind.ExprStructLit || ex.kind == ExprKind.ExprCall) && ex.cast_ty.kind != TypeKind.TyUnit {
+        if (ex.kind == ExprKind.ExprStructLit || ex.kind == ExprKind.ExprCall) && ex.cast_ty.kind == TypeKind.TyNamed {
             return true
         }
         i = i + 1
@@ -11791,9 +11933,12 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
         ))
     }
     if e.kind == ExprKind.ExprArray {
+        let list_ty = mono_subst_type_ref(src, inout ms, e.cast_ty, tp_names, tp_args)
         let mut exp_elem = type_ref_unit()
-        if expected_ty.kind == TypeKind.TyVec {
+        if expected_ty.kind == TypeKind.TyVec || expected_ty.kind == TypeKind.TyArray {
             exp_elem = cg_elem_ty_of(ms.dst, expected_ty)
+        } else if list_ty.kind != TypeKind.TyUnit {
+            exp_elem = cg_elem_ty_of(ms.dst, list_ty)
         }
         let mut ids: Vec<i64> = Vec.new()
         let mut i: i64 = 0
@@ -11817,7 +11962,7 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
             arg_len: i64.from_usize(ids.len()),
             field_init_start: 0,
             field_init_len: 0,
-            cast_ty: type_ref_unit(),
+            cast_ty: list_ty,
         ))
     }
     if e.kind == ExprKind.ExprStructLit {
@@ -12013,7 +12158,9 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
         }
         let new_left = mono_clone_expr(src, inout ms, inout cg, e.left, type_ref_unit(), tp_names, tp_args)
         let mut kept_ty = type_ref_unit()
-        if e.name.as_str().starts_with("__ptr_") {
+        if e.cast_ty.kind == TypeKind.TyOption {
+            kept_ty = mono_subst_type_ref(src, inout ms, e.cast_ty, tp_names, tp_args)
+        } else if e.name.as_str().starts_with("__ptr_") {
             kept_ty = mono_subst_type_ref(src, inout ms, mono_args_of(src, e.cast_ty)[0], tp_names, tp_args)
         }
         let mut ids: Vec<i64> = Vec.new()
@@ -13003,7 +13150,8 @@ fn cg_emit_statics_and_externs(prog: Program, inout sb: StringBuilder) {
                     sb.push_str(", ")
                 }
                 let p = prog.params[usize.from_i64(ef.param_start + pi)]
-                let pc = cg_c_side_type(prog, p.ty)
+                let whole = if p.is_inout && p.ty.kind == TypeKind.TyArray { cg_elem_ty_of(prog, p.ty) } else { p.ty }
+                let pc = cg_c_side_type(prog, whole)
                 sb.push_str(pc.as_str())
                 if p.is_inout {
                     sb.push_str(" *v_")

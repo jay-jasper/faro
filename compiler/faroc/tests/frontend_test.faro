@@ -1691,7 +1691,7 @@ fn test_os_kernel_primitives_frontend_and_codegen() {
     assert(fs_c.as_str().contains("#define FARO_HAS_PANIC_HANDLER 1"))
     assert(fs_c.as_str().contains("#include \"faro_rt_freestanding.h\""))
     assert(fs_c.as_str().contains("struct __attribute__((packed)) Faro_Regs"))
-    assert(fs_c.as_str().contains("_Alignas(64) __attribute__((section(\".bss.kernel\"))) uint64_t faro_stat_BITMAP[8] = {0};"))
+    assert(fs_c.as_str().contains("_Alignas(64) __attribute__((section(\".bss.kernel\"))) FaroArr_8_u64 faro_stat_BITMAP = { {0} };"))
     assert(fs_c.as_str().contains("extern int64_t ext_switch(int64_t v_a, int64_t v_b);"))
     assert(fs_c.as_str().contains("extern void ext_ping(void);"))
     assert(fs_c.as_str().contains("__attribute__((used)) FaroUnit irq_tick(void)"))
