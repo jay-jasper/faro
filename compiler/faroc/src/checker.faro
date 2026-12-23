@@ -147,6 +147,8 @@ pub struct CheckDiag {
     pub msg: String,
     pub line: i64,
     pub col: i64,
+    // Empty for a declaration that does not record its file.
+    pub file: String,
 }
 
 struct ChkVar {
@@ -446,7 +448,7 @@ fn chk_scan_expr_firewall(
     line: i64,
 ) -> CheckDiag uses [Alloc] {
     if expr_id < 0 {
-        return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+        return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
     }
     let e = prog.exprs[usize.from_i64(expr_id)]
     if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprCast || e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprInoutArg || e.kind == ExprKind.ExprTry {
@@ -468,6 +470,7 @@ fn chk_scan_expr_firewall(
                         msg: chk_firewall_err(pol.dep_name.as_str(), "Ffi", pol.allow_caps.as_str()),
                         line: line,
                         col: 0,
+                        file: "".to_string(),
                     )
                 }
             }
@@ -484,7 +487,7 @@ fn chk_scan_expr_firewall(
             }
             i = i + 1
         }
-        return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+        return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
     }
     if e.kind == ExprKind.ExprMethod {
         if e.left >= 0 {
@@ -495,6 +498,7 @@ fn chk_scan_expr_firewall(
                         msg: chk_firewall_err(pol.dep_name.as_str(), recv.name.as_str(), pol.allow_caps.as_str()),
                         line: line,
                         col: 0,
+                        file: "".to_string(),
                     )
                 }
             }
@@ -511,7 +515,7 @@ fn chk_scan_expr_firewall(
             }
             i = i + 1
         }
-        return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+        return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
     }
     if e.kind == ExprKind.ExprStructLit {
         let mut i: i64 = 0
@@ -523,7 +527,7 @@ fn chk_scan_expr_firewall(
             }
             i = i + 1
         }
-        return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+        return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
     }
     if e.kind == ExprKind.ExprIf {
         let d0 = chk_scan_expr_firewall(prog, pol, local_vars, e.left, line)
@@ -563,9 +567,9 @@ fn chk_scan_expr_firewall(
             }
             ai = ai + 1
         }
-        return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+        return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
     }
-    return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+    return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
 }
 
 fn chk_scan_expr_ids_firewall(prog: Program, pol: DepCapPolicy, local_vars: Vec<String>, start: i64, len: i64, line: i64) -> CheckDiag uses [Alloc] {
@@ -577,7 +581,7 @@ fn chk_scan_expr_ids_firewall(prog: Program, pol: DepCapPolicy, local_vars: Vec<
         }
         i = i + 1
     }
-    return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+    return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
 }
 
 fn chk_scan_stmt_range_firewall(
@@ -657,12 +661,12 @@ fn chk_scan_stmt_range_firewall(
         }
         i = i + 1
     }
-    return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+    return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
 }
 
 pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
     if prog.dep_policies.len() == 0 {
-        return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+        return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
     }
 
     let mut exi: usize = 0
@@ -677,6 +681,7 @@ pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
                         msg: chk_firewall_err(pol.dep_name.as_str(), "Ffi", pol.allow_caps.as_str()),
                         line: ef.decl_line,
                         col: ef.decl_col,
+                        file: "".to_string(),
                     )
                 }
             }
@@ -714,6 +719,7 @@ pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
                                 msg: chk_firewall_err(pol.dep_name.as_str(), cap, pol.allow_caps.as_str()),
                                 line: fdef.decl_line,
                                 col: fdef.decl_col,
+                                file: "".to_string(),
                             )
                         }
                     }
@@ -744,7 +750,7 @@ pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
         fni = fni + 1
     }
 
-    return CheckDiag(msg: "".to_string(), line: 0, col: 0)
+    return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
 }
 
 fn chk_infer_unique_type(prog: Program, ctx: ChkCtx, ty: TypeRef, has_ty: bool, expr_id: i64) -> String uses [Alloc] {
@@ -1847,6 +1853,7 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef) -> CheckDiag uses [Alloc] {
                     msg: sb.finish(),
                     line: fdef.decl_line,
                     col: fdef.decl_col,
+                    file: "".to_string(),
                 )
             }
         }
@@ -1891,6 +1898,7 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef) -> CheckDiag uses [Alloc] {
         msg: ctx.err_msg,
         line: ctx.err_line,
         col: ctx.err_col,
+        file: "".to_string(),
     )
 }
 
@@ -1908,6 +1916,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate struct", sdef.name.as_str()),
                 line: sdef.decl_line,
                 col: sdef.decl_col,
+                file: "".to_string(),
             )
         }
         seen_types.push(sdef.name)
@@ -1927,6 +1936,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                     msg: sb.finish(),
                     line: sdef.decl_line,
                     col: sdef.decl_col,
+                    file: "".to_string(),
                 )
             }
             seen_fields.push(f.name)
@@ -1936,6 +1946,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                     msg: terr,
                     line: sdef.decl_line,
                     col: sdef.decl_col,
+                    file: "".to_string(),
                 )
             }
             fi = fi + 1
@@ -1955,6 +1966,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                         msg: "E_VIEW_ESCAPE: view type cannot be stored in non-view struct/static".to_string(),
                         line: sdef.decl_line,
                         col: sdef.decl_col,
+                        file: "".to_string(),
                     )
                 }
                 fi = fi + 1
@@ -1971,6 +1983,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate enum", edef.name.as_str()),
                 line: edef.decl_line,
                 col: edef.decl_col,
+                file: "".to_string(),
             )
         }
         seen_types.push(edef.name)
@@ -1990,6 +2003,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                     msg: sb.finish(),
                     line: edef.decl_line,
                     col: edef.decl_col,
+                    file: "".to_string(),
                 )
             }
             seen_vars.push(vdef.name)
@@ -2003,6 +2017,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                         msg: terr,
                         line: edef.decl_line,
                         col: edef.decl_col,
+                        file: "".to_string(),
                     )
                 }
                 pfi = pfi + 1
@@ -2021,6 +2036,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate trait", tdef.name.as_str()),
                 line: tdef.decl_line,
                 col: tdef.decl_col,
+                file: "".to_string(),
             )
         }
         seen_traits.push(tdef.name)
@@ -2038,6 +2054,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                     msg: sb.finish(),
                     line: tdef.decl_line,
                     col: tdef.decl_col,
+                    file: "".to_string(),
                 )
             }
             seen_tmethods.push(tm.name)
@@ -2055,6 +2072,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate fn", fdef.name.as_str()),
                 line: fdef.decl_line,
                 col: fdef.decl_col,
+                file: "".to_string(),
             )
         }
         seen_fns.push(fdef.name)
@@ -2068,6 +2086,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: sb.finish(),
                 line: fdef.decl_line,
                 col: fdef.decl_col,
+                file: "".to_string(),
             )
         }
 
@@ -2081,6 +2100,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                     msg: perr,
                     line: fdef.decl_line,
                     col: fdef.decl_col,
+                    file: "".to_string(),
                 )
             }
             pi = pi + 1
@@ -2093,6 +2113,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                     msg: rerr,
                     line: fdef.decl_line,
                     col: fdef.decl_col,
+                    file: "".to_string(),
                 )
             }
         }
@@ -2109,6 +2130,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate static", sdef.name.as_str()),
                 line: sdef.decl_line,
                 col: sdef.decl_col,
+                file: "".to_string(),
             )
         }
         seen_statics.push(sdef.name)
@@ -2118,6 +2140,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: st_err,
                 line: sdef.decl_line,
                 col: sdef.decl_col,
+                file: "".to_string(),
             )
         }
         if chk_is_view_type(prog, sdef.ty) {
@@ -2125,6 +2148,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: "E_VIEW_ESCAPE: view type cannot be stored in non-view struct/static".to_string(),
                 line: sdef.decl_line,
                 col: sdef.decl_col,
+                file: "".to_string(),
             )
         }
         sti = sti + 1
@@ -2139,6 +2163,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate extern fn", ef.name.as_str()),
                 line: ef.decl_line,
                 col: ef.decl_col,
+                file: "".to_string(),
             )
         }
         seen_externs.push(ef.name)
@@ -2151,6 +2176,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                     msg: perr,
                     line: ef.decl_line,
                     col: ef.decl_col,
+                    file: "".to_string(),
                 )
             }
             pi = pi + 1
@@ -2161,6 +2187,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: rerr,
                 line: ef.decl_line,
                 col: ef.decl_col,
+                file: "".to_string(),
             )
         }
         exi = exi + 1
@@ -2183,6 +2210,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: chk_err_msg("E_UNKNOWN_TRAIT", "unknown trait", irec.trait_name.as_str()),
                 line: irec.decl_line,
                 col: irec.decl_col,
+                file: "".to_string(),
             )
         }
         if !chk_has_str(seen_types, irec.type_name.as_str()) {
@@ -2190,6 +2218,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                 msg: chk_err_msg("E_UNKNOWN_TYPE", "unknown type", irec.type_name.as_str()),
                 line: irec.decl_line,
                 col: irec.decl_col,
+                file: "".to_string(),
             )
         }
         let tdef = prog.traits[usize.from_i64(tidx)]
@@ -2213,6 +2242,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
                     msg: sb.finish(),
                     line: irec.decl_line,
                     col: irec.decl_col,
+                    file: "".to_string(),
                 )
             }
             mi = mi + 1
@@ -2224,8 +2254,9 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
     while fni < prog.fns.len() {
         let fdef = prog.fns[fni]
         if !fdef.is_closure {
-            let bdiag = chk_check_fn_body(prog, fdef)
+            let mut bdiag = chk_check_fn_body(prog, fdef)
             if bdiag.msg.len() > 0 {
+                bdiag.file = fdef.file_name
                 return bdiag
             }
         }
@@ -2236,6 +2267,7 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
         msg: "".to_string(),
         line: 0,
         col: 0,
+        file: "".to_string(),
     )
 }
 
@@ -2256,4 +2288,15 @@ pub fn check_diag_line0(diag: CheckDiag) -> i64 {
         line = 0
     }
     return line
+}
+
+// Everything wrong with the program. Types are checked only once names and moves are sound.
+pub fn check_program_all(prog: Program) -> Vec<CheckDiag> uses [Alloc] {
+    let first = check_program_diag(prog)
+    if first.msg.len() > 0 {
+        let mut out: Vec<CheckDiag> = Vec.new()
+        out.push(CheckDiag(msg: first.msg, line: check_diag_line0(first), col: first.col, file: first.file))
+        return out
+    }
+    return check_types(prog)
 }

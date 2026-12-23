@@ -15,6 +15,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/parser.faro \
 	compiler/faroc/src/codegen.faro \
 	compiler/faroc/src/checker.faro \
+	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/src/lsp.faro \
 	compiler/faroc/src/verify.faro \
@@ -30,6 +31,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/parser.faro \
 	compiler/faroc/src/codegen.faro \
 	compiler/faroc/src/checker.faro \
+	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/src/lsp.faro \
 	compiler/faroc/src/verify.faro \

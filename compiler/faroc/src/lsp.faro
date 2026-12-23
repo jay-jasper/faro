@@ -925,43 +925,36 @@ pub fn lsp_find_def_in_text(text: str, word: str, inout out_line: i64, inout out
 fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Fs, Io] {
     let prog = lsp_parse_package(uri, text)
 
-    let mut diag_msg = "".to_string()
-    let mut diag_line: i64 = 0
-    let mut diag_col: i64 = 0
+    let mut diags: Vec<CheckDiag> = Vec.new()
     if prog.error_msg.len() > 0 {
-        diag_msg = prog.error_msg
-        diag_line = prog.error_line
-        diag_col = prog.error_col
+        diags.push(CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: prog.cur_file))
     } else {
-        let diag = check_program_diag(prog)
-        diag_msg = diag.msg
-        diag_line = check_diag_line0(diag)
-        diag_col = diag.col
-    }
-    if diag_line < 0 {
-        diag_line = 0
-    }
-    if diag_col < 0 {
-        diag_col = 0
+        diags = check_program_all(prog)
     }
 
     let mut sb = StringBuilder.new()
     sb.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
     lsp_push_json_str(inout sb, uri)
     sb.push_str(",\"diagnostics\":[")
-    if diag_msg.len() > 0 {
-        let end_col = diag_col + 1
-        sb.push_str("{\"range\":{\"start\":{\"line\":")
-        sb.push_str(diag_line.to_string().as_str())
-        sb.push_str(",\"character\":")
-        sb.push_str(diag_col.to_string().as_str())
-        sb.push_str("},\"end\":{\"line\":")
-        sb.push_str(diag_line.to_string().as_str())
-        sb.push_str(",\"character\":")
-        sb.push_str(end_col.to_string().as_str())
-        sb.push_str("}},\"severity\":1,\"source\":\"faroc\",\"message\":")
-        lsp_push_json_str(inout sb, diag_msg.as_str())
-        sb.push_str("}")
+    let mut any = false
+    let mut i: usize = 0
+    while i < diags.len() {
+        let d = diags[i]
+        // Another file of the package reports its own errors when it is open.
+        if d.file.len() == 0 || uri.ends_with(d.file.as_str()) {
+            if any {
+                sb.push_str(",")
+            }
+            any = true
+            let line = if d.line < 0 { 0 } else { d.line }
+            let col = if d.col < 0 { 0 } else { d.col }
+            sb.push_str("{\"range\":")
+            lsp_push_range_json(inout sb, line, col, line, col + 1)
+            sb.push_str(",\"severity\":1,\"source\":\"faroc\",\"message\":")
+            lsp_push_json_str(inout sb, d.msg.as_str())
+            sb.push_str("}")
+        }
+        i = i + 1
     }
     sb.push_str("]}}")
     let body = sb.finish()

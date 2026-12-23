@@ -68,6 +68,8 @@ class ContractGen(Gen):
                 # Sometimes hides an outer variable.
                 hide = [n for n, _ in env if n[0] != "i"]
                 name = r.choice(hide) if hide and r.random() < 0.15 else f"v{self.n}"
+                if ind == 1 and name in hide:
+                    ty = dict(env)[name]  # `return acc` follows in this scope
                 out.append(f"{pad}let mut {name}: {ty} = {self.expr(ty, env, 2)}")
                 env = [e for e in env if e[0] != name] + [(name, ty)]
                 muts = [e for e in muts if e[0] != name] + [(name, ty)]

@@ -837,8 +837,13 @@ fn p_parse_field_inits(inout p: Parser, inout prog: Program, close: TokKind, clo
     return p_append_field_inits(inout prog, inits)
 }
 
+fn p_mark_pos(inout prog: Program, tok: Token) {
+    prog.cur_pos = tok.line * 4096 + (if tok.col < 4096 { tok.col } else { 4095 })
+}
+
 fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
     let tok = p_cur(p)
+    p_mark_pos(inout prog, tok)
     let k = tok.kind
     if k == TokKind.IntLit {
         let _ = p_bump(inout p)
@@ -1106,14 +1111,18 @@ fn p_wrapping_op(prog: Program, recv: i64, member: str) -> str {
 }
 
 fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool) -> i64 {
+    let first_tok = p_cur(p)
     let mut expr_id = p_parse_primary(inout p, inout prog)
     while !p.has_error {
         let k = p_kind(p)
         if k == TokKind.Dot {
             let _ = p_bump(inout p)
+            let member_tok = p_cur(p)
             let member = p_expect_ident(inout p, "field or method name")
+            p_mark_pos(inout prog, member_tok)
             if p_eat(inout p, TokKind.LParen) {
                 let args_range = p_parse_call_args(inout p, inout prog)
+                p_mark_pos(inout prog, member_tok)
                 let wrap_op = p_wrapping_op(prog, expr_id, member.as_str())
                 if wrap_op.len() == 0 {
                     expr_id = p_make_expr_call(inout prog, ExprKind.ExprMethod, expr_id, member, args_range)
@@ -1161,6 +1170,7 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
             let _ = p_bump(inout p)
             if is_struct_lit {
                 let fi_range = p_parse_field_inits(inout p, inout prog, TokKind.RParen, "')'")
+                p_mark_pos(inout prog, first_tok)
                 expr_id = p_make_expr_struct_lit(inout prog, struct_name, fi_range)
             } else {
                 let args_range = p_parse_call_args(inout p, inout prog)
@@ -1201,12 +1211,14 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
             if p_at(p, TokKind.LBrace) && allow_struct_lit {
                 let _ = p_bump(inout p)
                 let fi_range = p_parse_field_inits(inout p, inout prog, TokKind.RBrace, "'}'")
+                p_mark_pos(inout prog, first_tok)
                 expr_id = p_make_expr_struct_lit_typed(inout prog, ident_name, fi_range, spec_ty)
             } else if p_at(p, TokKind.LParen) {
                 let is_struct_lit = p_peek(p, 1).kind == TokKind.Ident && p_peek(p, 2).kind == TokKind.Colon
                 let _ = p_bump(inout p)
                 if is_struct_lit {
                     let fi_range = p_parse_field_inits(inout p, inout prog, TokKind.RParen, "')'")
+                    p_mark_pos(inout prog, first_tok)
                     expr_id = p_make_expr_struct_lit_typed(inout prog, ident_name, fi_range, spec_ty)
                 } else {
                     let args_range = p_parse_call_args(inout p, inout prog)
@@ -1234,6 +1246,7 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
             }
             let _ = p_bump(inout p)
             let fi_range = p_parse_field_inits(inout p, inout prog, TokKind.RBrace, "'}'")
+            p_mark_pos(inout prog, first_tok)
             expr_id = p_make_expr_struct_lit(inout prog, struct_name, fi_range)
         } else {
             break
@@ -1256,8 +1269,13 @@ fn p_parse_unary_inner(inout p: Parser, inout prog: Program, allow_struct_lit: b
         let operand = p_parse_unary(inout p, inout prog, allow_struct_lit)
         return p_make_expr_unary(inout prog, "!", operand)
     }
+    let minus_tok = p_cur(p)
     if p_eat(inout p, TokKind.Minus) {
         let operand = p_parse_unary(inout p, inout prog, allow_struct_lit)
+        if operand >= 0 {
+            p_mark_pos(inout prog, minus_tok)
+            prog.expr_pos[usize.from_i64(operand)] = prog.cur_pos
+        }
         return p_make_expr_unary(inout prog, "-", operand)
     }
     return p_parse_postfix(inout p, inout prog, allow_struct_lit)

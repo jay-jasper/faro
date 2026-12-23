@@ -286,6 +286,9 @@ pub struct Program {
     pub match_arms: Vec<MatchArm>,
     pub match_binds: Vec<String>,
     pub exprs: Vec<ExprNode>,
+    // Where each expression starts: line * 4096 + column, from 0.
+    pub expr_pos: Vec<i64>,
+    pub cur_pos: i64,
     pub expr_ids: Vec<i64>,
     pub field_inits: Vec<FieldInit>,
     pub dep_policies: Vec<DepCapPolicy>,
@@ -353,6 +356,8 @@ pub fn program_new() -> Program uses [Alloc] {
         match_arms: Vec.new(),
         match_binds: Vec.new(),
         exprs: Vec.new(),
+        expr_pos: Vec.new(),
+        cur_pos: 0,
         expr_ids: Vec.new(),
         field_inits: Vec.new(),
         dep_policies: Vec.new(),
@@ -365,6 +370,11 @@ pub fn program_new() -> Program uses [Alloc] {
 }
 
 pub fn ast_add_expr(inout prog: Program, node: ExprNode) -> i64 uses [Alloc] {
+    let mut pos = prog.cur_pos
+    if node.left >= 0 && node.left < i64.from_usize(prog.expr_pos.len()) && node.kind != ExprKind.ExprMethod && node.kind != ExprKind.ExprField && node.kind != ExprKind.ExprBlock {
+        pos = prog.expr_pos[usize.from_i64(node.left)]
+    }
+    prog.expr_pos.push(pos)
     let idx = i64.from_usize(prog.exprs.len())
     prog.exprs.push(node)
     return idx

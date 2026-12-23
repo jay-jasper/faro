@@ -48,7 +48,7 @@ Common workflow commands:
 faroc run src/main.faro        # compile and run a file or package directory
 faroc test .                   # compile and run all @test functions (with leak checking)
 faroc fmt src/main.faro        # format in-place (--check to verify without modifying)
-faroc check .                  # parse + type/capability check (JSON output)
+faroc check .                  # types, capabilities, moves (JSON output, every type error)
 faroc audit .                  # capability, contract, and safety audit summary
 ```
 

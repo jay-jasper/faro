@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `make test-sanitizers`, `make test-fuzz` and `make test-diff` (the C11, ARM64 and Wasm backends must agree on random programs).
 - `T.wrapping_add(a, b)`, `T.wrapping_sub(a, b)` and `T.wrapping_mul(a, b)` for every integer type, on all three backends and in `faroc verify`.
 - The checker reports undefined names and functions (`E_UNDEFINED_IDENT`) wherever they are read, and `unique` values still unconsumed at a `?` (`E_UNIQUE_NOT_CONSUMED`). The C compiler used to find the first; nothing found the second.
+- A type checker. It reports wrong argument, return, field and element types (`E_TYPE_MISMATCH`, `E_ARG_MISMATCH`, `E_RET_MISMATCH`), missing or unknown fields, methods and enum variants, mixed integer widths, numbers that do not fit their type, conditions that are not `bool`, a missing `inout`, and contracts that are not pure (`E_CONTRACT_IMPURE`). 1.0.0 announced part of this, but the self-hosted compiler never had it: most of these reached the C compiler, and some compiled silently.
+- Type errors carry a line and column, and `faroc check`, the language server and `faro_check` list all of them (`errors` in the JSON output).
 - `while` loops accept `invariant` and `decreases` clauses, and `for i in a..b` accepts `invariant`. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_loops/verified_loops.faro)).
 - `faroc audit --baseline` and the MCP tool `faro_audit_diff` compare contracts by meaning with Z3 instead of counting clauses, and report changed functions that contracts call (`CONTRACT_HELPER_CHANGED`).
 - `faroc build`, `run`, `test` and `bench` reuse C objects from `.faro-cache/obj`, keyed by the SHA-256 of the C source, runtime header, flags and C compiler version. With `--debug` on macOS the debug info stays in those objects; run `dsymutil` on the binary to keep a copy.
@@ -24,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **Breaking:** integer `+`, `-`, `*`, unary `-`, division by zero and out-of-range shifts trap on every backend, for signed and unsigned types. Overflow used to wrap or was undefined in the generated C. Code that relies on wrap-around, such as hashes, needs `T.wrapping_*`.
+- **Breaking:** `faroc build`, `run`, `test`, `bench`, `emit-c` and `verify` refuse programs that `faroc check` rejects. They used to run only the dependency firewall.
 - Checked arithmetic is inlined from the new header `runtime/faro_arith.h`. The generated C and the runtime need GCC or Clang for the overflow builtins.
 - Reads that only borrow no longer touch reference counts, struct fields are ordered by alignment, and the ARM64 backend keeps locals in registers. See the [measurements](docs/benchmarks/safety_perf_report.md).
 - The runtime and std packages limit input sizes, nesting and memory use, and resist hash flooding.
@@ -31,6 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- Two `faroc run` or `faroc bench` commands at the same time overwrote each other's files.
+- `faroc` started by path uses the runtime next to it. It used to prefer an older installed copy.
 - `faroc lsp` and the MCP tool `faro_check` marked the line below the error for several checker errors; `faroc check` did for `E_UNIQUE_NOT_CONSUMED` and `E_UNSAFE_REQUIRED`.
 - The bare-metal ARM64 example uses only features the compiler has, and `make test-examples` compiles it. It had stopped parsing.
 - `std/testing` and `std/text` can be used in one program. Both defined `str_contains`.

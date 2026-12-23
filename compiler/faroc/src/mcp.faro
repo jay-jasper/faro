@@ -140,32 +140,37 @@ fn mcp_push_str_array(inout sb: StringBuilder, xs: Vec<String>) uses [Alloc] {
     sb.push_str("]")
 }
 
+fn mcp_push_diag(inout sb: StringBuilder, d: CheckDiag) uses [Alloc] {
+    sb.push_str("\"line\":")
+    sb.push_str(d.line.to_string().as_str())
+    sb.push_str(",\"col\":")
+    sb.push_str(d.col.to_string().as_str())
+    sb.push_str(",\"error\":")
+    lsp_push_json_str(inout sb, d.msg.as_str())
+}
+
 fn mcp_tool_check(id_str: str, code: str) -> String uses [Alloc] {
     let prog = mcp_parse_code(code)
-    let mut err_msg = "".to_string()
-    let mut err_line: i64 = 0
-    let mut err_col: i64 = 0
-
+    let mut diags: Vec<CheckDiag> = Vec.new()
     if prog.error_msg.len() > 0 {
-        err_msg = prog.error_msg
-        err_line = prog.error_line
-        err_col = prog.error_col
+        diags.push(CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: "".to_string()))
     } else {
-        let diag = check_program_diag(prog)
-        err_msg = diag.msg
-        err_line = check_diag_line0(diag)
-        err_col = diag.col
+        diags = check_program_all(prog)
     }
 
     let mut sb = StringBuilder.new()
-    if err_msg.len() > 0 {
-        sb.push_str("{\"ok\":false,\"line\":")
-        sb.push_str(err_line.to_string().as_str())
-        sb.push_str(",\"col\":")
-        sb.push_str(err_col.to_string().as_str())
-        sb.push_str(",\"error\":")
-        lsp_push_json_str(inout sb, err_msg.as_str())
-        sb.push_str("}")
+    if diags.len() > 0 {
+        sb.push_str("{\"ok\":false,")
+        mcp_push_diag(inout sb, diags[0])
+        sb.push_str(",\"errors\":[")
+        let mut i: usize = 0
+        while i < diags.len() {
+            sb.push_str(if i == 0 { "{" } else { ",{" })
+            mcp_push_diag(inout sb, diags[i])
+            sb.push_str("}")
+            i = i + 1
+        }
+        sb.push_str("]}")
     } else {
         sb.push_str("{\"ok\":true,\"structs\":")
         sb.push_str(i64.from_usize(prog.structs.len()).to_string().as_str())
