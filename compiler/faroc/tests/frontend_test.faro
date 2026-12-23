@@ -838,19 +838,23 @@ fn test_lsp_positions_completion_and_inlay_hints() {
     assert(ast_str_eq(prog.fns[1].uses_caps.as_str(), "Alloc, Io"))
     assert(lsp_find_hover_sig(prog, "io_fn").as_str().contains("uses [Alloc, Io]"))
 
-    let comp_fs = lsp_completion_json(prog, src, 6, 7)
+    let docs: Map<String, String> = Map.new()
+    // Both lines before the end break the syntax.
+    let comp_fs = lsp_completion_json("file:///t.faro", src, 6, 7, docs)
     assert(comp_fs.as_str().contains("\"read_to_string\""))
     assert(comp_fs.as_str().contains("\"create_dir_all\""))
+    assert(!comp_fs.as_str().contains("\"push\""))
 
-    let comp_pt = lsp_completion_json(prog, src, 7, 6)
-    assert(comp_pt.as_str().contains("\"x\""))
+    let comp_pt = lsp_completion_json("file:///t.faro", src, 7, 6, docs)
+    assert(comp_pt.as_str().contains("{\"label\":\"x\",\"kind\":5,\"detail\":\"i64\"}"))
     assert(comp_pt.as_str().contains("\"y\""))
-    assert(comp_pt.as_str().contains("\"to_string\""))
+    assert(!comp_pt.as_str().contains("\"to_string\""))
 
-    let comp_id = lsp_completion_json(prog, src, 8, 4)
+    let comp_id = lsp_completion_json("file:///t.faro", src, 8, 4, docs)
     assert(comp_id.as_str().contains("\"pure_fn\""))
     assert(comp_id.as_str().contains("\"Pt\""))
     assert(comp_id.as_str().contains("\"contract\""))
+    assert(comp_id.as_str().contains("{\"label\":\"p\",\"kind\":6,\"detail\":\"Pt\"}"))
 
     let hints = lsp_inlay_hints_json(src)
     assert(hints.as_str().contains(" // pure"))
@@ -1218,17 +1222,17 @@ fn test_lsp_m5_symbols_refs_and_code_actions() {
     assert(syms.as_str().contains("\"line\":3,\"character\":7"))
 
     let ca_src1 = "fn pure_bad() {\n    Io.print(\"hi\")\n}\n"
-    let ca1 = lsp_code_actions_json("file:///ca1.faro", ca_src1)
+    let ca1 = lsp_code_actions_json("file:///ca1.faro", ca_src1, Map.new())
     assert(ca1.as_str().contains("Add 'Io' to uses [...]"))
     assert(ca1.as_str().contains("\"kind\":\"quickfix\""))
     assert(ca1.as_str().contains("\"newText\":\" uses [Io]\""))
 
     let ca_src2 = "fn fs_bad() uses [Alloc] {\n    let _ = Fs.exists(\"Makefile\")\n}\n"
-    let ca2 = lsp_code_actions_json("file:///ca2.faro", ca_src2)
+    let ca2 = lsp_code_actions_json("file:///ca2.faro", ca_src2, Map.new())
     assert(ca2.as_str().contains("Add 'Fs' to uses [...]"))
     assert(ca2.as_str().contains("\"newText\":\", Fs\""))
 
-    let ca_clean = lsp_code_actions_json("file:///clean.faro", "pub fn ok() -> i64 {\nreturn 1\n}\n")
+    let ca_clean = lsp_code_actions_json("file:///clean.faro", "pub fn ok() -> i64 {\nreturn 1\n}\n", Map.new())
     assert(ca_clean.as_str().contains("\"title\":\"Format Document\""))
     assert(ca_clean.as_str().contains("    return 1"))
 }

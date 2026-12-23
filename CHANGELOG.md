@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `T.wrapping_add(a, b)`, `T.wrapping_sub(a, b)` and `T.wrapping_mul(a, b)` for every integer type, on all three backends and in `faroc verify`.
 - The checker reports undefined names and functions (`E_UNDEFINED_IDENT`) wherever they are read, and `unique` values still unconsumed at a `?` (`E_UNIQUE_NOT_CONSUMED`). The C compiler used to find the first; nothing found the second.
 - A type checker. It reports wrong argument, return, field and element types (`E_TYPE_MISMATCH`, `E_ARG_MISMATCH`, `E_RET_MISMATCH`), missing or unknown fields, methods and enum variants, mixed integer widths, numbers that do not fit their type, conditions that are not `bool`, a missing `inout`, and contracts that are not pure (`E_CONTRACT_IMPURE`). 1.0.0 announced part of this, but the self-hosted compiler never had it: most of these reached the C compiler, and some compiled silently.
+- `faroc lsp` knows types: after a dot it offers the fields, methods and variants of that type with their signatures, and elsewhere the variables in scope, also while the line does not parse yet. Hover, go to definition, references and rename tell a local variable, a field of one struct and a method of one type from others of the same name, and reach into other packages.
+- Errors about unknown names, fields, methods and variants suggest the closest known one (`did you mean 'x'?`), and editors can apply it.
 - Type errors carry a line and column, and `faroc check`, the language server and `faro_check` list all of them (`errors` in the JSON output).
 - Errors as the specification writes them: `fail e`, error sets `T ! A | B`, `return v` for success, and `?` from a smaller error set into a larger one.
 - Tuples `(a, b)` as types, values and patterns, in `let` and `for` too. Patterns nest (`Err(DbErr.NotFound)`, `(0, Some(n))`) and match strings; a match arm can be `return`, `break`, `continue` or `fail`.
@@ -97,6 +99,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Two `faroc run` or `faroc bench` commands at the same time overwrote each other's files.
 - `faroc test` failed to compile when an old `faro_rt.h` lay in `/tmp`. Every run now has its own files, and removes them.
 - `faroc` started by path uses the runtime next to it. It used to prefer an older installed copy.
+- `faroc lsp` renamed every word that was spelled like the one at the cursor. A rename now changes nothing if the file has a syntax error, or if the type before one of the `.name`s is not known.
+- `faroc lsp` counted columns in bytes; editors count UTF-16 units, so positions were wrong after text such as `"你好"`.
+- `faroc lsp` offered to add a missing capability to the open file when the error was in another one.
 - `faroc lsp` and the MCP tool `faro_check` marked the line below the error for several checker errors; `faroc check` did for `E_UNIQUE_NOT_CONSUMED` and `E_UNSAFE_REQUIRED`.
 - The bare-metal ARM64 example uses only features the compiler has, and `make test-examples` compiles it. It had stopped parsing.
 - `std/testing` and `std/text` can be used in one program. Both defined `str_contains`.

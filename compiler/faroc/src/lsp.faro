@@ -625,7 +625,8 @@ fn lsp_collect_pkg_files(uri: str) -> Vec<String> uses [Alloc, Fs] {
     return single
 }
 
-fn lsp_parse_package(uri: str, text: str) -> Program uses [Alloc, Fs] {
+// The package around a file, with the contents that the editor shows.
+fn lsp_parse_package(uri: str, text: str, docs: Map<String, String>) -> Program uses [Alloc, Fs, Process] {
     let file_path = lsp_uri_to_path(uri)
     let mut sources: Vec<SourceFile> = Vec.new()
     let mut dirs: Vec<String> = Vec.new()
@@ -636,9 +637,9 @@ fn lsp_parse_package(uri: str, text: str) -> Program uses [Alloc, Fs] {
             sources.push(proj_source(fp.as_str(), text.to_string(), inout dirs, inout names))
             has_current = true
         } else {
-            match Fs.read_to_string(fp.as_str()) {
-                Ok(src) => { sources.push(proj_source(fp.as_str(), src, inout dirs, inout names)) },
-                Err(_) => {},
+            match lsp_read(String.concat("file://", fp.as_str()).as_str(), fp.as_str(), docs) {
+                Some(src) => { sources.push(proj_source(fp.as_str(), src, inout dirs, inout names)) },
+                None => {},
             }
         }
     }
@@ -907,8 +908,8 @@ pub fn lsp_find_def_in_text(text: str, word: str, inout out_line: i64, inout out
     return false
 }
 
-fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Fs, Io] {
-    let prog = lsp_parse_package(uri, text)
+fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
+    let prog = lsp_parse_package(uri, text, docs)
 
     let mut diags: Vec<CheckDiag> = Vec.new()
     if prog.error_msg.len() > 0 {
@@ -932,7 +933,7 @@ fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Fs, Io] {
             }
             any = true
             let line = if d.line < 0 { 0 } else { d.line }
-            let col = if d.col < 0 { 0 } else { d.col }
+            let col = if d.col < 0 { 0 } else { lsp_column(text, line, d.col, false) }
             sb.push_str("{\"range\":")
             lsp_push_range_json(inout sb, line, col, line, col + 1)
             sb.push_str(",\"severity\":1,\"source\":\"faroc\",\"message\":")
@@ -942,15 +943,6 @@ fn lsp_publish_diagnostics(uri: str, text: str) uses [Alloc, Fs, Io] {
         i = i + 1
     }
     sb.push_str("]}}")
-    let body = sb.finish()
-    lsp_send(body.as_str())
-}
-
-fn lsp_send_null_result(id_str: str) uses [Alloc, Io] {
-    let mut sb = StringBuilder.new()
-    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    sb.push_str(id_str)
-    sb.push_str(",\"result\":null}")
     let body = sb.finish()
     lsp_send(body.as_str())
 }
@@ -983,173 +975,6 @@ fn lsp_handle_formatting(id_str: str, body: str, docs: Map<String, String>) uses
     sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     sb.push_str(id_str)
     sb.push_str(",\"result\":[]}")
-    let resp = sb.finish()
-    lsp_send(resp.as_str())
-}
-
-fn lsp_handle_hover(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
-    let uri = lsp_extract_str(body, "uri")
-    let line = lsp_extract_int(body, "line")
-    let character = lsp_extract_int(body, "character")
-    if uri.len() == 0 || line < 0 || character < 0 {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let mut text = "".to_string()
-    let mut has_doc = false
-    match docs.get(uri.as_str()) {
-        Some(t) => {
-            text = t
-            has_doc = true
-        },
-        None => {},
-    }
-    if !has_doc {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let word = lsp_word_at(text.as_str(), line, character)
-    if word.len() == 0 {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let prog = lsp_parse_package(uri.as_str(), text.as_str())
-    let sig = lsp_find_hover_sig(prog, word.as_str())
-    if sig.len() == 0 {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let mut md_sb = StringBuilder.new()
-    md_sb.push_str("```faro\n")
-    md_sb.push_str(sig.as_str())
-    md_sb.push_str("\n```")
-    let mut fi: usize = 0
-    while fi < prog.fns.len() {
-        let f = prog.fns[fi]
-        if ast_str_eq(f.name.as_str(), word.as_str()) {
-            md_sb.push_str("\n\nEffects: ")
-            if f.uses_caps.len() > 0 {
-                md_sb.push_str("uses [")
-                md_sb.push_str(f.uses_caps.as_str())
-                md_sb.push_str("]")
-            } else {
-                md_sb.push_str("pure")
-            }
-            md_sb.push_str(" | Contract: ")
-            if f.req_len > 0 || f.ens_len > 0 {
-                md_sb.push_str(f.req_len.to_string().as_str())
-                md_sb.push_str(" require, ")
-                md_sb.push_str(f.ens_len.to_string().as_str())
-                md_sb.push_str(" ensure")
-            } else {
-                md_sb.push_str("none")
-            }
-            break
-        }
-        fi = fi + 1
-    }
-    let md = md_sb.finish()
-
-    let mut sb = StringBuilder.new()
-    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    sb.push_str(id_str)
-    sb.push_str(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":")
-    lsp_push_json_str(inout sb, md.as_str())
-    sb.push_str("}}}")
-    let resp = sb.finish()
-    lsp_send(resp.as_str())
-}
-
-fn lsp_handle_definition(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
-    let uri = lsp_extract_str(body, "uri")
-    let line = lsp_extract_int(body, "line")
-    let character = lsp_extract_int(body, "character")
-    if uri.len() == 0 || line < 0 || character < 0 {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let mut text = "".to_string()
-    let mut has_doc = false
-    match docs.get(uri.as_str()) {
-        Some(t) => {
-            text = t
-            has_doc = true
-        },
-        None => {},
-    }
-    if !has_doc {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let word = lsp_word_at(text.as_str(), line, character)
-    if word.len() == 0 {
-        lsp_send_null_result(id_str)
-        return
-    }
-
-    let mut found = false
-    let mut target_uri = uri.as_str().to_string()
-    let mut def_line: i64 = 0
-    let mut def_char: i64 = 0
-    if lsp_find_def_in_text(text.as_str(), word.as_str(), inout def_line, inout def_char) {
-        found = true
-    } else {
-        let file_path = lsp_uri_to_path(uri.as_str())
-        let files = lsp_collect_pkg_files(uri.as_str())
-        let mut i: usize = 0
-        while i < files.len() {
-            let fp = files[i]
-            if !ast_str_eq(fp.as_str(), file_path.as_str()) {
-                let mut furi_sb = StringBuilder.new()
-                furi_sb.push_str("file://")
-                furi_sb.push_str(fp.as_str())
-                let furi = furi_sb.finish()
-                let mut fsrc = "".to_string()
-                let mut has_src = false
-                match docs.get(furi.as_str()) {
-                    Some(buf) => {
-                        fsrc = buf
-                        has_src = true
-                    },
-                    None => {
-                        match Fs.read_to_string(fp.as_str()) {
-                            Ok(s) => {
-                                fsrc = s
-                                has_src = true
-                            },
-                            Err(_) => {},
-                        }
-                    },
-                }
-                if has_src && lsp_find_def_in_text(fsrc.as_str(), word.as_str(), inout def_line, inout def_char) {
-                    target_uri = furi
-                    found = true
-                    break
-                }
-            }
-            i = i + 1
-        }
-    }
-
-    if !found {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let end_char = def_char + i64.from_usize(word.len())
-    let mut sb = StringBuilder.new()
-    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    sb.push_str(id_str)
-    sb.push_str(",\"result\":{\"uri\":")
-    lsp_push_json_str(inout sb, target_uri.as_str())
-    sb.push_str(",\"range\":{\"start\":{\"line\":")
-    sb.push_str(def_line.to_string().as_str())
-    sb.push_str(",\"character\":")
-    sb.push_str(def_char.to_string().as_str())
-    sb.push_str("},\"end\":{\"line\":")
-    sb.push_str(def_line.to_string().as_str())
-    sb.push_str(",\"character\":")
-    sb.push_str(end_char.to_string().as_str())
-    sb.push_str("}}}}")
     let resp = sb.finish()
     lsp_send(resp.as_str())
 }
@@ -1202,7 +1027,7 @@ fn lsp_comp_has_label(seen: Vec<String>, label: str) -> bool {
     return false
 }
 
-fn lsp_push_comp_item(inout sb: StringBuilder, inout seen: Vec<String>, inout count: i64, label: str, kind: i64) uses [Alloc] {
+fn lsp_push_comp_item(inout sb: StringBuilder, inout seen: Vec<String>, inout count: i64, label: str, kind: i64, detail: str) uses [Alloc] {
     if label.len() == 0 || lsp_comp_has_label(seen, label) {
         return
     }
@@ -1214,291 +1039,12 @@ fn lsp_push_comp_item(inout sb: StringBuilder, inout seen: Vec<String>, inout co
     lsp_push_json_str(inout sb, label)
     sb.push_str(",\"kind\":")
     sb.push_str(kind.to_string().as_str())
+    if detail.len() > 0 {
+        sb.push_str(",\"detail\":")
+        lsp_push_json_str(inout sb, detail)
+    }
     sb.push_str("}")
     count = count + 1
-}
-
-fn lsp_push_comp_list(inout sb: StringBuilder, inout seen: Vec<String>, inout count: i64, items: Vec<String>, kind: i64) uses [Alloc] {
-    let mut i: usize = 0
-    while i < items.len() {
-        lsp_push_comp_item(inout sb, inout seen, inout count, items[i].as_str(), kind)
-        i = i + 1
-    }
-}
-
-fn lsp_resolve_var_struct(prog: Program, ident: str) -> String uses [Alloc] {
-    let mut si: usize = 0
-    while si < prog.structs.len() {
-        if ast_str_eq(prog.structs[si].name.as_str(), ident) {
-            return prog.structs[si].name
-        }
-        si = si + 1
-    }
-
-    let mut sti = prog.stmts.len()
-    while sti > 0 {
-        sti = sti - 1
-        let st = prog.stmts[sti]
-        if st.kind == StmtKind.StmtLet && ast_str_eq(st.name.as_str(), ident) {
-            if st.has_ty && st.ty.kind == TypeKind.TyNamed {
-                return st.ty.name
-            }
-            if st.expr >= 0 {
-                let e = prog.exprs[usize.from_i64(st.expr)]
-                if e.kind == ExprKind.ExprStructLit {
-                    return e.name
-                }
-                if e.kind == ExprKind.ExprCall {
-                    let mut fi: usize = 0
-                    while fi < prog.fns.len() {
-                        if ast_str_eq(prog.fns[fi].name.as_str(), e.name.as_str()) {
-                            if prog.fns[fi].ret_ty.kind == TypeKind.TyNamed {
-                                return prog.fns[fi].ret_ty.name
-                            }
-                            break
-                        }
-                        fi = fi + 1
-                    }
-                }
-            }
-        }
-    }
-
-    let mut pi = prog.params.len()
-    while pi > 0 {
-        pi = pi - 1
-        let p = prog.params[pi]
-        if ast_str_eq(p.name.as_str(), ident) && p.ty.kind == TypeKind.TyNamed {
-            return p.ty.name
-        }
-    }
-
-    return "".to_string()
-}
-
-pub fn lsp_completion_json(prog: Program, text: str, line: i64, character: i64) -> String uses [Alloc] {
-    let mut line_start: usize = 0
-    let mut line_end: usize = 0
-    let mut is_dot = false
-    let mut dot_prefix = "".to_string()
-    if line >= 0 && character >= 0 && lsp_line_bounds(text, line, inout line_start, inout line_end) {
-        let mut cur = line_start + usize.from_i64(character)
-        if cur > line_end {
-            cur = line_end
-        }
-        let mut ident_start = cur
-        while ident_start > line_start && lsp_is_ident_char(text.byte_at(ident_start - 1)) {
-            ident_start = ident_start - 1
-        }
-        if ident_start > line_start && text.byte_at(ident_start - 1) == 0x2E {
-            let dot_pos = ident_start - 1
-            let mut p_start = dot_pos
-            while p_start > line_start && lsp_is_ident_char(text.byte_at(p_start - 1)) {
-                p_start = p_start - 1
-            }
-            if p_start < dot_pos {
-                let fb = text.byte_at(p_start)
-                if !(fb >= 0x30 && fb <= 0x39) {
-                    is_dot = true
-                    dot_prefix = text.slice(p_start, dot_pos).to_string()
-                }
-            }
-        }
-    }
-
-    let mut sb = StringBuilder.new()
-    sb.push_str("[")
-    let mut seen: Vec<String> = Vec.new()
-    let mut count: i64 = 0
-
-    if is_dot {
-        let px = dot_prefix.as_str()
-        if ast_str_eq(px, "Fs") {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "read_to_string".to_string(),
-                "write".to_string(),
-                "append".to_string(),
-                "rename".to_string(),
-                "file_size".to_string(),
-                "exists".to_string(),
-                "is_dir".to_string(),
-                "read_dir".to_string(),
-                "create_dir_all".to_string(),
-                "remove_file".to_string(),
-                "remove_dir".to_string(),
-            ], 3)
-        } else if ast_str_eq(px, "Env") {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "args".to_string(),
-                "var".to_string(),
-                "temp_dir".to_string(),
-                "current_dir".to_string(),
-            ], 3)
-        } else if ast_str_eq(px, "Io") {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "print".to_string(),
-                "eprint".to_string(),
-                "exit".to_string(),
-                "read_line".to_string(),
-                "read_exact".to_string(),
-            ], 3)
-        } else if ast_str_eq(px, "Process") {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "exec".to_string(),
-                "install_sigint_handler".to_string(),
-                "should_exit".to_string(),
-            ], 3)
-        } else if ast_str_eq(px, "Clock") {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "now_unix_ms".to_string(),
-                "monotonic_ns".to_string(),
-                "sleep_ms".to_string(),
-            ], 3)
-        } else if ast_str_eq(px, "Rand") {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "bytes".to_string(),
-                "u64".to_string(),
-            ], 3)
-        } else if ast_str_eq(px, "Net") {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "tcp_listen".to_string(),
-                "tcp_local_port".to_string(),
-                "tcp_accept".to_string(),
-                "tcp_connect".to_string(),
-                "tcp_set_timeout_ms".to_string(),
-                "tcp_read".to_string(),
-                "tcp_write".to_string(),
-                "tcp_close".to_string(),
-            ], 3)
-        } else if ast_str_eq(px, "Task") {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "scope_begin".to_string(),
-                "spawn_parallel".to_string(),
-                "scope_end".to_string(),
-            ], 3)
-        } else if ast_str_eq(px, "Vec") || ast_str_eq(px, "Map") || ast_str_eq(px, "StringBuilder") || ast_str_eq(px, "AtomicI64") || ast_str_eq(px, "MutexI64") || ast_str_eq(px, "ChanI64") || ast_str_eq(px, "ChanStr") {
-            lsp_push_comp_item(inout sb, inout seen, inout count, "new", 3)
-        } else {
-            lsp_push_comp_list(inout sb, inout seen, inout count, [
-                "len".to_string(),
-                "is_empty".to_string(),
-                "push".to_string(),
-                "pop".to_string(),
-                "as_str".to_string(),
-                "to_string".to_string(),
-                "slice".to_string(),
-                "byte_at".to_string(),
-                "push_str".to_string(),
-                "push_byte".to_string(),
-                "finish".to_string(),
-                "insert".to_string(),
-                "get".to_string(),
-                "contains".to_string(),
-                "remove".to_string(),
-                "load".to_string(),
-                "store".to_string(),
-                "fetch_add".to_string(),
-                "cas".to_string(),
-                "send".to_string(),
-                "recv".to_string(),
-                "close".to_string(),
-            ], 2)
-
-            let sname = lsp_resolve_var_struct(prog, px)
-            if sname.len() > 0 {
-                let mut si: usize = 0
-                while si < prog.structs.len() {
-                    let s = prog.structs[si]
-                    if ast_str_eq(s.name.as_str(), sname.as_str()) {
-                        let mut fdi: i64 = 0
-                        while fdi < s.field_len {
-                            let fd = prog.fields[usize.from_i64(s.field_start + fdi)]
-                            lsp_push_comp_item(inout sb, inout seen, inout count, fd.name.as_str(), 5)
-                            fdi = fdi + 1
-                        }
-                    }
-                    si = si + 1
-                }
-            }
-
-            let mut ei: usize = 0
-            while ei < prog.enums.len() {
-                let e = prog.enums[ei]
-                if ast_str_eq(e.name.as_str(), px) {
-                    let mut vi: i64 = 0
-                    while vi < e.var_len {
-                        let ev = prog.enum_variants[usize.from_i64(e.var_start + vi)]
-                        lsp_push_comp_item(inout sb, inout seen, inout count, ev.name.as_str(), 20)
-                        vi = vi + 1
-                    }
-                }
-                ei = ei + 1
-            }
-        }
-    } else {
-        let mut fi: usize = 0
-        while fi < prog.fns.len() {
-            lsp_push_comp_item(inout sb, inout seen, inout count, prog.fns[fi].name.as_str(), 3)
-            fi = fi + 1
-        }
-        let mut si: usize = 0
-        while si < prog.structs.len() {
-            lsp_push_comp_item(inout sb, inout seen, inout count, prog.structs[si].name.as_str(), 7)
-            si = si + 1
-        }
-        let mut ei: usize = 0
-        while ei < prog.enums.len() {
-            lsp_push_comp_item(inout sb, inout seen, inout count, prog.enums[ei].name.as_str(), 13)
-            ei = ei + 1
-        }
-        lsp_push_comp_list(inout sb, inout seen, inout count, [
-            "fn".to_string(),
-            "pub".to_string(),
-            "struct".to_string(),
-            "enum".to_string(),
-            "impl".to_string(),
-            "let".to_string(),
-            "mut".to_string(),
-            "if".to_string(),
-            "else".to_string(),
-            "while".to_string(),
-            "for".to_string(),
-            "match".to_string(),
-            "return".to_string(),
-            "defer".to_string(),
-            "uses".to_string(),
-            "contract".to_string(),
-            "require".to_string(),
-            "ensure".to_string(),
-        ], 14)
-    }
-
-    sb.push_str("]")
-    return sb.finish()
-}
-
-fn lsp_handle_completion(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
-    let uri = lsp_extract_str(body, "uri")
-    let line = lsp_extract_int(body, "line")
-    let character = lsp_extract_int(body, "character")
-    let mut result_json = "[]".to_string()
-    if uri.len() > 0 && line >= 0 && character >= 0 {
-        match docs.get(uri.as_str()) {
-            Some(text) => {
-                let prog = lsp_parse_package(uri.as_str(), text.as_str())
-                result_json = lsp_completion_json(prog, text.as_str(), line, character)
-            },
-            None => {},
-        }
-    }
-    let mut sb = StringBuilder.new()
-    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    sb.push_str(id_str)
-    sb.push_str(",\"result\":")
-    sb.push_str(result_json.as_str())
-    sb.push_str("}")
-    let resp = sb.finish()
-    lsp_send(resp.as_str())
 }
 
 pub fn lsp_inlay_hints_json(text: str) -> String uses [Alloc] {
@@ -1571,6 +1117,968 @@ fn lsp_push_range_json(inout sb: StringBuilder, start_line: i64, start_char: i64
     sb.push_str(",\"character\":")
     sb.push_str(end_char.to_string().as_str())
     sb.push_str("}}")
+}
+
+// What a request asks about: a place in an open file.
+struct LspAsk {
+    ok: bool,
+    uri: String,
+    path: String,
+    text: String,
+    line: i64,
+    character: i64,
+    word: String,
+}
+
+struct LspFile {
+    uri: String,
+    path: String,
+    text: String,
+    toks: Vec<Token>,
+}
+
+struct LspOcc {
+    line: i64,
+    start_char: i64,
+    end_char: i64,
+}
+
+// What a name stands for: kind 0 is something at the top level, 1 a local variable, 2 a member of
+// the type `owner`, and -1 not known.
+struct LspTarget {
+    kind: i64,
+    owner: String,
+    // The whole type of the value before the dot at the cursor, if there is one.
+    recv: String,
+}
+
+// Token positions: a function starts at `from`, its body at `body`, and `to` is after its end.
+struct LspSpan {
+    from: usize,
+    body: usize,
+    to: usize,
+}
+
+// Editors count columns in UTF-16 units and the compiler in bytes. Turns column `col` of a line
+// into the other unit: into bytes with `to_bytes`.
+fn lsp_column(text: str, line: i64, col: i64, to_bytes: bool) -> i64 {
+    let mut from: usize = 0
+    let mut to: usize = 0
+    if col <= 0 || !lsp_line_bounds(text, line, inout from, inout to) {
+        return col
+    }
+    let mut units: i64 = 0
+    let mut bytes: i64 = 0
+    while from < to && (if to_bytes { units } else { bytes }) < col {
+        let b = text.byte_at(from)
+        let size: usize = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+        units = units + (if size == 4 { 2 } else { 1 })
+        bytes = bytes + i64.from_usize(size)
+        from = from + size
+    }
+    return if to_bytes { bytes } else { units }
+}
+
+fn lsp_ask(body: str, docs: Map<String, String>) -> LspAsk uses [Alloc] {
+    let uri = lsp_extract_str(body, "uri")
+    let line = lsp_extract_int(body, "line")
+    let character = lsp_extract_int(body, "character")
+    let mut ask = LspAsk(ok: false, uri: uri, path: lsp_uri_to_path(uri.as_str()), text: "".to_string(), line: line, character: character, word: "".to_string())
+    match docs.get(uri.as_str()) {
+        Some(text) => {
+            ask.ok = line >= 0 && character >= 0
+            ask.text = text
+            if ask.ok {
+                ask.character = lsp_column(text.as_str(), line, character, true)
+                ask.word = lsp_word_at(text.as_str(), line, ask.character)
+            }
+        },
+        None => {},
+    }
+    return ask
+}
+
+fn lsp_reply(id_str: str, result: str) uses [Alloc, Io] {
+    lsp_send(String.concat(["{\"jsonrpc\":\"2.0\",\"id\":", id_str, ",\"result\":", result, "}"]).as_str())
+}
+
+// The files of the package as the editor shows them; what is not open comes from the disk.
+fn lsp_files(ask: LspAsk, docs: Map<String, String>) -> Vec<LspFile> uses [Alloc, Fs, Process] {
+    let mut out: Vec<LspFile> = Vec.new()
+    out.push(LspFile(uri: ask.uri, path: ask.path, text: ask.text, toks: lex_tokens(ask.text.as_str())))
+    for path in lsp_collect_pkg_files(ask.uri.as_str()) {
+        if ast_str_eq(path.as_str(), ask.path.as_str()) {
+            continue
+        }
+        let uri = String.concat("file://", path.as_str())
+        match lsp_read(uri.as_str(), path.as_str(), docs) {
+            Some(text) => { out.push(LspFile(uri: uri, path: path, text: text, toks: lex_tokens(text.as_str()))) },
+            None => {},
+        }
+    }
+    return out
+}
+
+fn lsp_read(uri: str, path: str, docs: Map<String, String>) -> Option<String> uses [Alloc, Fs] {
+    match docs.get(uri) {
+        Some(text) => return Some(text),
+        None => {},
+    }
+    match Fs.read_to_string(path) {
+        Ok(text) => return Some(text),
+        Err(_) => return None,
+    }
+}
+
+fn lsp_is_word(toks: Vec<Token>, i: usize, word: str) -> bool {
+    return i < toks.len() && toks[i].kind == TokKind.Ident && ast_str_eq(toks[i].text.as_str(), word)
+}
+
+fn lsp_occ(t: Token) -> LspOcc {
+    return LspOcc(line: t.line, start_char: t.col, end_char: t.col + i64.from_usize(t.text.len()))
+}
+
+// The function around `line`; `to` is 0 if there is none.
+fn lsp_fn_span(toks: Vec<Token>, line: i64) -> LspSpan {
+    let mut i: usize = 0
+    while i + 1 < toks.len() && toks[i].line <= line {
+        if toks[i].kind != TokKind.KwFn || toks[i + 1].kind != TokKind.Ident {
+            i = i + 1
+            continue
+        }
+        let mut j = i + 2
+        while j < toks.len() && toks[j].kind != TokKind.RBrace && toks[j].kind != TokKind.KwFn {
+            if toks[j].kind == TokKind.LBrace && toks[j - 1].kind != TokKind.KwContract {
+                break
+            }
+            j = if nm_opens(toks[j].kind) { nm_skip(toks, j) } else { j + 1 }
+        }
+        if j >= toks.len() || toks[j].kind != TokKind.LBrace {
+            i = i + 1
+            continue
+        }
+        let end = nm_skip(toks, j)
+        if toks[end - 1].line >= line {
+            return LspSpan(from: i, body: j, to: end)
+        }
+        i = end
+    }
+    return LspSpan(from: 0, body: 0, to: 0)
+}
+
+// Position of the bracket that is open around `i`, or -1.
+fn lsp_opener(toks: Vec<Token>, i: usize) -> i64 {
+    let mut depth: i64 = 0
+    let mut j = i
+    while j > 0 {
+        j = j - 1
+        if nm_closes(toks[j].kind) {
+            depth = depth + 1
+        } else if nm_opens(toks[j].kind) {
+            if depth == 0 {
+                return i64.from_usize(j)
+            }
+            depth = depth - 1
+        }
+    }
+    return -1
+}
+
+// True for `x` of `Point(x: 1)` in a function body, and not for the `|x: i64|` of a closure.
+fn lsp_is_label(toks: Vec<Token>, span: LspSpan, i: usize) -> bool {
+    if !nm_is(toks, i + 1, TokKind.Colon) || i <= span.body {
+        return false
+    }
+    let mut j = i
+    while j > span.body {
+        j = j - 1
+        let k = toks[j].kind
+        if k == TokKind.LParen {
+            return j > 0 && toks[j - 1].kind == TokKind.Ident
+        }
+        if k == TokKind.Pipe || k == TokKind.KwLet || k == TokKind.LBrace {
+            return false
+        }
+        if nm_closes(k) {
+            let open = lsp_opener(toks, j)
+            if open < 0 {
+                return false
+            }
+            j = usize.from_i64(open)
+        }
+    }
+    return false
+}
+
+// True where a parameter or a variable gets its name.
+fn lsp_is_decl(toks: Vec<Token>, span: LspSpan, i: usize) -> bool {
+    if i <= span.from + 1 || i >= span.to {
+        return false
+    }
+    let before = toks[i - 1].kind
+    if before == TokKind.KwLet || before == TokKind.KwMut || before == TokKind.KwFor {
+        return true
+    }
+    if nm_is(toks, i + 1, TokKind.Colon) {
+        return !lsp_is_label(toks, span, i)
+    }
+    // `|a, b|` starts after something that takes a value.
+    return before == TokKind.Pipe && i >= 2 && (nm_opens(toks[i - 2].kind) || toks[i - 2].kind == TokKind.Comma || toks[i - 2].kind == TokKind.Eq || toks[i - 2].kind == TokKind.KwReturn)
+}
+
+// A place that uses `word` as the member of a value or type, by its position.
+fn lsp_member_sight(sights: Vec<TcSight>, path: str, t: Token) -> i64 {
+    for i in 0..sights.len() {
+        let s = sights[i]
+        if s.line == t.line && s.col == t.col && !ast_str_eq(s.recv.as_str(), "=") && ast_str_eq(s.file.as_str(), path) {
+            return i64.from_usize(i)
+        }
+    }
+    return -1
+}
+
+// `Shape` for the `Dot` of `Shape.Dot`, which a pattern writes too, or empty.
+fn lsp_type_before(toks: Vec<Token>, i: usize) -> str {
+    let is_type = i >= 2 && toks[i - 1].kind == TokKind.Dot && toks[i - 2].kind == TokKind.Ident && p_is_upper_start(toks[i - 2].text.as_str())
+    return if is_type { toks[i - 2].text.as_str() } else { "" }
+}
+
+// True if the name after a dot stands for something at the top level, as in `text.split(s)`.
+fn lsp_is_named(sights: Vec<TcSight>, path: str, toks: Vec<Token>, i: usize) -> bool {
+    let t = toks[i]
+    for s in sights {
+        if s.line == t.line && (s.col == t.col || (i >= 2 && s.col == toks[i - 2].col)) && s.ty.len() == 0 && ast_str_eq(s.recv.as_str(), "=") && ast_str_eq(s.file.as_str(), path) {
+            return true
+        }
+    }
+    return p_is_upper_start(t.text.as_str())
+}
+
+fn lsp_pkg_of(prog: Program, path: str) -> str {
+    let i = ast_index_of(prog.src_files, path)
+    return if i < 0 { "" } else { prog.src_pkgs[usize.from_i64(i)].as_str() }
+}
+
+// How the files of the package around `path` write `name`, which may end in `_in_package`.
+fn lsp_name_in(prog: Program, name: str, path: str) -> String uses [Alloc] {
+    let tail = String.concat("_in_", lsp_pkg_of(prog, path))
+    let is_own = tail.len() > 4 && name.len() > tail.len() && name.ends_with(tail.as_str())
+    return name.slice(0, if is_own { name.len() - tail.len() } else { name.len() }).to_string()
+}
+
+// True if more than one package defines `name`.
+fn lsp_is_shared(prog: Program, name: str) -> bool uses [Alloc] {
+    for pkg in prog.src_pkgs {
+        let full = String.concat([name, "_in_", pkg.as_str()])
+        for f in prog.fns {
+            if ast_str_eq(f.name.as_str(), full.as_str()) {
+                return true
+            }
+        }
+        for s in prog.structs {
+            if ast_str_eq(s.name.as_str(), full.as_str()) {
+                return true
+            }
+        }
+        for e in prog.enums {
+            if ast_str_eq(e.name.as_str(), full.as_str()) {
+                return true
+            }
+        }
+        for t in prog.traits {
+            if ast_str_eq(t.name.as_str(), full.as_str()) {
+                return true
+            }
+        }
+        for s in prog.statics {
+            if ast_str_eq(s.name.as_str(), full.as_str()) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn lsp_owner_of(recv: str) -> str {
+    return if recv.starts_with(":") { recv.slice(1, recv.len()) } else { tc_head(recv) }
+}
+
+fn lsp_target(prog: Program, sights: Vec<TcSight>, toks: Vec<Token>, ask: LspAsk) -> LspTarget uses [Alloc] {
+    let word = ask.word.as_str()
+    let none = "".to_string()
+    let mut at: usize = 0
+    while at < toks.len() && !(lsp_is_word(toks, at, word) && toks[at].line == ask.line && toks[at].col <= ask.character && ask.character <= toks[at].col + i64.from_usize(word.len())) {
+        at = at + 1
+    }
+    if at == toks.len() {
+        return LspTarget(kind: -1, owner: none, recv: none)
+    }
+    let sight = lsp_member_sight(sights, ask.path.as_str(), toks[at])
+    if sight >= 0 {
+        let recv = sights[usize.from_i64(sight)].recv
+        return LspTarget(kind: 2, owner: lsp_owner_of(recv.as_str()).to_string(), recv: recv)
+    }
+    if lsp_type_before(toks, at).len() > 0 {
+        return LspTarget(kind: 2, owner: lsp_type_before(toks, at).to_string(), recv: none)
+    }
+    if at > 0 && toks[at - 1].kind == TokKind.Dot && !lsp_is_named(sights, ask.path.as_str(), toks, at) {
+        return LspTarget(kind: -1, owner: none, recv: none)
+    }
+    if at > 0 && toks[at - 1].kind == TokKind.KwFn {
+        for f in prog.fns {
+            if f.decl_line == ask.line && ast_str_eq(f.file_name.as_str(), ask.path.as_str()) && f.name.len() > word.len() + 2 && f.name.as_str().ends_with(String.concat("__", word).as_str()) {
+                return LspTarget(kind: 2, owner: f.name.as_str().slice(0, f.name.len() - word.len() - 2).to_string(), recv: none)
+            }
+        }
+        return LspTarget(kind: 0, owner: none, recv: none)
+    }
+    let span = lsp_fn_span(toks, ask.line)
+    let open = lsp_opener(toks, at)
+    if span.to == 0 || at < span.from {
+        // A field stands in `struct Name { ... }`, a variant in `enum Name { ... }`.
+        let mut j = if open < 0 { 0 } else { usize.from_i64(open) }
+        while j > 0 && open >= 0 {
+            j = j - 1
+            if toks[j].kind == TokKind.KwStruct || toks[j].kind == TokKind.KwEnum {
+                let is_name = toks[j].kind == TokKind.KwEnum || nm_is(toks, at + 1, TokKind.Colon)
+                return if is_name { LspTarget(kind: 2, owner: toks[j + 1].text, recv: none) } else { LspTarget(kind: 0, owner: none, recv: none) }
+            }
+            if nm_closes(toks[j].kind) && toks[j].kind == TokKind.RBrace {
+                break
+            }
+        }
+        return LspTarget(kind: 0, owner: none, recv: none)
+    }
+    if lsp_is_label(toks, span, at) {
+        return LspTarget(kind: 2, owner: toks[usize.from_i64(open) - 1].text, recv: none)
+    }
+    let mut i = span.from
+    while i < span.to {
+        if lsp_is_word(toks, i, word) && lsp_is_decl(toks, span, i) {
+            return LspTarget(kind: 1, owner: none, recv: none)
+        }
+        i = i + 1
+    }
+    for s in sights {
+        if s.ty.len() > 0 && s.line >= toks[span.from].line && s.line <= toks[span.to - 1].line && ast_str_eq(s.file.as_str(), ask.path.as_str()) {
+            return LspTarget(kind: 1, owner: none, recv: none)
+        }
+    }
+    return LspTarget(kind: 0, owner: none, recv: none)
+}
+
+// The uses of a local variable in its function.
+fn lsp_local_uses(toks: Vec<Token>, span: LspSpan, word: str) -> Vec<LspOcc> uses [Alloc] {
+    let mut out: Vec<LspOcc> = Vec.new()
+    let mut i = span.from + 2
+    while i < span.to {
+        if lsp_is_word(toks, i, word) && toks[i - 1].kind != TokKind.Dot && !lsp_is_label(toks, span, i) {
+            out.push(lsp_occ(toks[i]))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Where `struct owner` or `enum owner` names `word`, as a token position in `toks`, or -1.
+fn lsp_find_member(toks: Vec<Token>, owner: str, word: str) -> i64 {
+    let mut i: usize = 0
+    while i + 1 < toks.len() {
+        if (toks[i].kind == TokKind.KwStruct || toks[i].kind == TokKind.KwEnum) && lsp_is_word(toks, i + 1, owner) {
+            let mut j = i + 2
+            while j < toks.len() && toks[j].kind != TokKind.LBrace {
+                j = j + 1
+            }
+            let end = nm_skip(toks, j)
+            let is_struct = toks[i].kind == TokKind.KwStruct
+            j = j + 1
+            while j < end {
+                if lsp_is_word(toks, j, word) && (!is_struct || nm_is(toks, j + 1, TokKind.Colon)) {
+                    return i64.from_usize(j)
+                }
+                j = if nm_opens(toks[j].kind) { nm_skip(toks, j) } else { j + 1 }
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The uses of what `target` names in one file. `is_unsure` is set if the type of some value before
+// a `.word` is not known.
+fn lsp_uses(prog: Program, sights: Vec<TcSight>, file: LspFile, target: LspTarget, word: str, inout is_unsure: bool) -> Vec<LspOcc> uses [Alloc] {
+    let toks = file.toks
+    let own = lsp_name_in(prog, target.owner.as_str(), file.path.as_str())
+    let mut out: Vec<LspOcc> = Vec.new()
+    let member = if target.kind == 2 { lsp_find_member(toks, own.as_str(), word) } else { -1 }
+    let mut span = LspSpan(from: 0, body: 0, to: 0)
+    let mut is_shadowed = false
+    for i in 0..toks.len() {
+        if i >= span.to && toks[i].kind == TokKind.KwFn {
+            span = lsp_fn_span(toks, toks[i].line)
+            is_shadowed = false
+            for j in span.from..span.to {
+                is_shadowed = is_shadowed || (lsp_is_word(toks, j, word) && lsp_is_decl(toks, span, j))
+            }
+        }
+        if !lsp_is_word(toks, i, word) {
+            continue
+        }
+        let in_fn = i >= span.from && i < span.to
+        let sight = lsp_member_sight(sights, file.path.as_str(), toks[i])
+        let is_member = i > 0 && toks[i - 1].kind == TokKind.Dot
+        let before = lsp_type_before(toks, i)
+        if is_member && (if sight >= 0 { ast_str_eq(sights[usize.from_i64(sight)].recv.as_str(), "?") } else { before.len() == 0 && in_fn && !lsp_is_named(sights, file.path.as_str(), toks, i) }) {
+            is_unsure = true
+            continue
+        }
+        let mut is_use = false
+        if target.kind == 2 {
+            let owner = target.owner.as_str()
+            if sight >= 0 {
+                is_use = ast_str_eq(lsp_owner_of(sights[usize.from_i64(sight)].recv.as_str()), owner)
+            } else if i64.from_usize(i) == member {
+                is_use = true
+            } else if before.len() > 0 {
+                is_use = ast_str_eq(before, own.as_str())
+            } else if in_fn && lsp_is_label(toks, span, i) {
+                is_use = lsp_is_word(toks, usize.from_i64(lsp_opener(toks, i)) - 1, own.as_str())
+            } else if i > 0 && toks[i - 1].kind == TokKind.KwFn {
+                let full = String.concat([owner, "__", word])
+                for f in prog.fns {
+                    is_use = is_use || (f.decl_line == toks[i].line && ast_str_eq(f.name.as_str(), full.as_str()) && ast_str_eq(f.file_name.as_str(), file.path.as_str()))
+                }
+            }
+        } else {
+            let is_local = in_fn && i > span.from + 1 && (is_shadowed || lsp_is_label(toks, span, i))
+            is_use = sight < 0 && !is_local && before.len() == 0
+        }
+        if is_use {
+            out.push(lsp_occ(toks[i]))
+        }
+    }
+    return out
+}
+
+fn lsp_push_occ(inout sb: StringBuilder, file: LspFile, occ: LspOcc) uses [Alloc] {
+    let text = file.text.as_str()
+    lsp_push_range_json(inout sb, occ.line, lsp_column(text, occ.line, occ.start_char, false), occ.line, lsp_column(text, occ.line, occ.end_char, false))
+}
+
+fn lsp_location(file: LspFile, occ: LspOcc) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"uri\":")
+    lsp_push_json_str(inout sb, file.uri.as_str())
+    sb.push_str(",\"range\":")
+    lsp_push_occ(inout sb, file, occ)
+    sb.push_str("}")
+    return sb.finish()
+}
+
+fn lsp_handle_definition(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
+    let ask = lsp_ask(body, docs)
+    if !ask.ok || ask.word.len() == 0 {
+        lsp_reply(id_str, "null")
+        return
+    }
+    let word = ask.word.as_str()
+    let files = lsp_files(ask, docs)
+    let mut prog = lsp_parse_package(ask.uri.as_str(), ask.text.as_str(), docs)
+    let sights = if prog.error_msg.len() == 0 { tc_look(inout prog, word, ask.path.as_str(), ask.line) } else { Vec.new() }
+    let target = lsp_target(prog, sights, files[0].toks, ask)
+    if target.kind == 1 {
+        let toks = files[0].toks
+        let span = lsp_fn_span(toks, ask.line)
+        let mut found: i64 = -1
+        let mut i = span.from
+        while i < span.to {
+            // The last declaration before the cursor, or the first use if a pattern binds the name.
+            if lsp_is_word(toks, i, word) && (found < 0 || (lsp_is_decl(toks, span, i) && toks[i].line <= ask.line)) {
+                found = i64.from_usize(i)
+            }
+            i = i + 1
+        }
+        lsp_reply(id_str, lsp_location(files[0], lsp_occ(toks[usize.from_i64(found)])).as_str())
+        return
+    }
+    if target.kind == 2 {
+        let full = String.concat([target.owner.as_str(), "__", word])
+        for file in files {
+            for f in prog.fns {
+                if ast_str_eq(f.name.as_str(), full.as_str()) && ast_str_eq(f.file_name.as_str(), file.path.as_str()) {
+                    for t in file.toks {
+                        if t.line == f.decl_line && t.kind == TokKind.Ident && ast_str_eq(t.text.as_str(), word) {
+                            lsp_reply(id_str, lsp_location(file, lsp_occ(t)).as_str())
+                            return
+                        }
+                    }
+                }
+            }
+            let at = lsp_find_member(file.toks, lsp_name_in(prog, target.owner.as_str(), file.path.as_str()).as_str(), word)
+            if at >= 0 {
+                lsp_reply(id_str, lsp_location(file, lsp_occ(file.toks[usize.from_i64(at)])).as_str())
+                return
+            }
+        }
+        lsp_reply(id_str, "null")
+        return
+    }
+    let mut line: i64 = 0
+    let mut col: i64 = 0
+    // If two packages define the name, the use at the cursor tells which one it is.
+    let mut full = ""
+    let mut col_before: i64 = -1
+    for s in sights {
+        if s.line == ask.line && s.col <= ask.character && s.col > col_before {
+            col_before = s.col
+            full = s.name.as_str()
+        }
+    }
+    if full.len() == word.len() {
+        full = ""
+    }
+    for file in files {
+        if full.len() > 0 && !ast_str_eq(lsp_name_in(prog, full, file.path.as_str()).as_str(), word) {
+            continue
+        }
+        if lsp_find_def_in_text(file.text.as_str(), word, inout line, inout col) {
+            let occ = LspOcc(line: line, start_char: col, end_char: col + i64.from_usize(word.len()))
+            lsp_reply(id_str, lsp_location(file, occ).as_str())
+            return
+        }
+    }
+    lsp_reply(id_str, "null")
+}
+
+fn lsp_handle_references(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
+    let ask = lsp_ask(body, docs)
+    if !ask.ok || ask.word.len() == 0 {
+        lsp_reply(id_str, "[]")
+        return
+    }
+    let files = lsp_files(ask, docs)
+    let mut prog = lsp_parse_package(ask.uri.as_str(), ask.text.as_str(), docs)
+    let sights = if prog.error_msg.len() == 0 { tc_look(inout prog, ask.word.as_str(), "", -1) } else { Vec.new() }
+    let target = lsp_target(prog, sights, files[0].toks, ask)
+    let mut is_unsure = false
+    let mut sb = StringBuilder.new()
+    let mut count: i64 = 0
+    for file in files {
+        let is_here = ast_str_eq(file.uri.as_str(), ask.uri.as_str())
+        if target.kind < 0 || (target.kind == 1 && !is_here) {
+            continue
+        }
+        let occs = if target.kind == 1 { lsp_local_uses(file.toks, lsp_fn_span(file.toks, ask.line), ask.word.as_str()) } else { lsp_uses(prog, sights, file, target, ask.word.as_str(), inout is_unsure) }
+        for occ in occs {
+            sb.push_str(if count > 0 { "," } else { "" })
+            sb.push_str(lsp_location(file, occ).as_str())
+            count = count + 1
+        }
+    }
+    lsp_reply(id_str, String.concat(["[", sb.finish().as_str(), "]"]).as_str())
+}
+
+fn lsp_is_trait_method(prog: Program, name: str) -> bool {
+    for m in prog.trait_methods {
+        if ast_str_eq(m.name.as_str(), name) {
+            return true
+        }
+    }
+    return false
+}
+
+// Renames only what surely is the same thing, and nothing while the program has a syntax error.
+fn lsp_handle_rename(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
+    let ask = lsp_ask(body, docs)
+    let new_name = lsp_extract_str(body, "newName")
+    let as_toks = lex_tokens(new_name.as_str())
+    if !ask.ok || ask.word.len() == 0 || !lsp_is_word(as_toks, 0, new_name.as_str()) {
+        lsp_reply(id_str, "null")
+        return
+    }
+    let files = lsp_files(ask, docs)
+    let mut prog = lsp_parse_package(ask.uri.as_str(), ask.text.as_str(), docs)
+    let is_broken = prog.error_msg.len() > 0
+    let sights = if is_broken { Vec.new() } else { tc_look(inout prog, ask.word.as_str(), "", -1) }
+    let target = lsp_target(prog, sights, files[0].toks, ask)
+    // shortcut: the methods of a trait and names that two packages define keep their names; rename them when asked for.
+    let is_shared = target.kind != 1 && !is_broken && lsp_is_shared(prog, if target.kind == 2 { target.owner.as_str() } else { ask.word.as_str() })
+    if is_broken || is_shared || target.kind < 0 || (target.kind == 2 && (target.owner.as_str().contains("_in_") || lsp_is_trait_method(prog, ask.word.as_str()))) {
+        lsp_reply(id_str, "null")
+        return
+    }
+    let mut sb = StringBuilder.new()
+    let mut n_files: i64 = 0
+    let mut is_unsure = false
+    for file in files {
+        let is_here = ast_str_eq(file.uri.as_str(), ask.uri.as_str())
+        if target.kind == 1 && !is_here {
+            continue
+        }
+        let occs = if target.kind == 1 { lsp_local_uses(file.toks, lsp_fn_span(file.toks, ask.line), ask.word.as_str()) } else { lsp_uses(prog, sights, file, target, ask.word.as_str(), inout is_unsure) }
+        if occs.len() == 0 {
+            continue
+        }
+        sb.push_str(if n_files > 0 { "," } else { "" })
+        n_files = n_files + 1
+        lsp_push_json_str(inout sb, file.uri.as_str())
+        sb.push_str(":[")
+        for i in 0..occs.len() {
+            sb.push_str(if i > 0 { ",{\"range\":" } else { "{\"range\":" })
+            lsp_push_occ(inout sb, file, occs[i])
+            sb.push_str(",\"newText\":")
+            lsp_push_json_str(inout sb, new_name.as_str())
+            sb.push_str("}")
+        }
+        sb.push_str("]")
+    }
+    lsp_reply(id_str, if is_unsure { "null".to_string() } else { String.concat(["{\"changes\":{", sb.finish().as_str(), "}}"]) }.as_str())
+}
+
+// `(i64, str) -> bool` of a built-in signature, with the type arguments of `recv` in place.
+fn lsp_builtin_text(sig: str, recv: str) -> String uses [Alloc] {
+    let bar = tc_find_byte(sig, 0x7C, 0)
+    let mut sb = StringBuilder.new()
+    sb.push_str("(")
+    let params = sig.slice(0, bar)
+    let mut n: i64 = 0
+    if params.len() > 0 {
+        for p in tc_split(params) {
+            sb.push_str(if n > 0 { ", " } else { "" })
+            sb.push_str(if ast_str_eq(p.as_str(), "#") { "usize" } else if ast_str_eq(p.as_str(), "?") { "_" } else { p.as_str() })
+            n = n + 1
+        }
+    }
+    sb.push_str(")")
+    let ret = sig.slice(bar + 1, sig.len())
+    if !ast_str_eq(ret, "()") {
+        sb.push_str(" -> ")
+        sb.push_str(ret)
+    }
+    return tc_subst(sb.finish().as_str(), ["$0".to_string(), "$1".to_string()], tc_args(recv))
+}
+
+// The built-in methods in `tc_builtin_sigs` that start with `prefix`, such as `Vec.` or `Fs:`.
+fn lsp_push_builtins(inout sb: StringBuilder, inout seen: Vec<String>, inout count: i64, prefix: str, recv: str, kind: i64) uses [Alloc] {
+    let table = tc_builtin_sigs()
+    let mut from: usize = 0
+    while from < table.len() {
+        let to = tc_find_byte(table, 0x3B, from)
+        let eq = tc_find_byte(table, 0x3D, from)
+        if table.slice(from, eq).starts_with(prefix) {
+            lsp_push_comp_item(inout sb, inout seen, inout count, table.slice(from + prefix.len(), eq), kind, lsp_builtin_text(table.slice(eq + 1, to), recv).as_str())
+        }
+        from = to + 1
+    }
+}
+
+// Functions named `owner__x`: methods, or with `is_static` those that take no `self`.
+fn lsp_push_methods(prog: Program, inout sb: StringBuilder, inout seen: Vec<String>, inout count: i64, owner: str, is_static: bool) uses [Alloc] {
+    let prefix = String.concat(owner, "__")
+    for f in prog.fns {
+        if !f.name.as_str().starts_with(prefix.as_str()) {
+            continue
+        }
+        let has_self = f.param_len > 0 && ast_str_eq(prog.params[usize.from_i64(f.param_start)].name.as_str(), "self")
+        if has_self != is_static {
+            lsp_push_comp_item(inout sb, inout seen, inout count, f.name.as_str().slice(prefix.len(), f.name.len()), if is_static { 3 } else { 2 }, lsp_find_hover_sig(prog, f.name.as_str()).as_str())
+        }
+    }
+}
+
+// What can follow the dot after a value of type `recv`, or after the name in `:Name`.
+fn lsp_push_members(prog: Program, inout sb: StringBuilder, inout seen: Vec<String>, inout count: i64, recv: str) uses [Alloc] {
+    let is_static = recv.starts_with(":")
+    let owner = lsp_owner_of(recv)
+    if is_static {
+        for e in prog.enums {
+            let mut i: i64 = 0
+            while i < e.var_len && ast_str_eq(e.name.as_str(), owner) {
+                lsp_push_comp_item(inout sb, inout seen, inout count, prog.enum_variants[usize.from_i64(e.var_start + i)].name.as_str(), 20, "")
+                i = i + 1
+            }
+        }
+        lsp_push_methods(prog, inout sb, inout seen, inout count, owner, true)
+        lsp_push_builtins(inout sb, inout seen, inout count, String.concat(owner, ":").as_str(), "", 3)
+        if cg_is_int_kind(cg_type_kind_from_name(owner)) {
+            for from in ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64"] {
+                if !ast_str_eq(from, owner) {
+                    lsp_push_comp_item(inout sb, inout seen, inout count, String.concat("from_", from).as_str(), 3, String.concat(["(", from, ") -> ", owner]).as_str())
+                }
+            }
+            for op in ["wrapping_add", "wrapping_sub", "wrapping_mul"] {
+                lsp_push_comp_item(inout sb, inout seen, inout count, op, 3, String.concat(["(", owner, ", ", owner, ") -> ", owner]).as_str())
+            }
+        }
+        return
+    }
+    for s in prog.structs {
+        let mut i: i64 = 0
+        let names = if ast_str_eq(s.name.as_str(), owner) { chk_collect_tparams(prog, s.tp_start, s.tp_len) } else { Vec.new() }
+        while i < s.field_len && ast_str_eq(s.name.as_str(), owner) {
+            let f = prog.fields[usize.from_i64(s.field_start + i)]
+            lsp_push_comp_item(inout sb, inout seen, inout count, f.name.as_str(), 5, tc_subst(tc_ty(prog, f.ty).as_str(), names, tc_args(recv)).as_str())
+            i = i + 1
+        }
+    }
+    lsp_push_methods(prog, inout sb, inout seen, inout count, owner, false)
+    let builtin = if ast_str_eq(owner, "String") { "str" } else if ast_str_eq(owner, "[") { "Slice" } else { owner }
+    lsp_push_builtins(inout sb, inout seen, inout count, String.concat(builtin, ".").as_str(), recv, 2)
+    if ast_str_eq(builtin, "str") {
+        lsp_push_comp_item(inout sb, inout seen, inout count, "chars", 2, "() -> Vec<char>")
+        lsp_push_comp_item(inout sb, inout seen, inout count, "parse_i64", 2, "() -> Option<i64>")
+        lsp_push_comp_item(inout sb, inout seen, inout count, "parse_u64", 2, "() -> Option<u64>")
+    } else if cg_is_int_kind(cg_type_kind_from_name(owner)) || ast_str_eq(owner, "f32") || ast_str_eq(owner, "f64") || ast_str_eq(owner, "char") {
+        lsp_push_comp_item(inout sb, inout seen, inout count, "to_string", 2, "() -> String")
+    }
+}
+
+fn lsp_offset(text: str, line: i64, character: i64) -> usize {
+    let mut from: usize = 0
+    let mut to: usize = 0
+    if !lsp_line_bounds(text, line, inout from, inout to) {
+        return text.len()
+    }
+    let at = from + usize.from_i64(character)
+    return if at > to { to } else { at }
+}
+
+// Looks at the program as if the word at the cursor were `__probe`. While a line is being written it
+// often breaks the syntax; then only `let _ = value.__probe` stays of it, and nothing of the function after it.
+fn lsp_probe(uri: str, text: str, line: i64, character: i64, docs: Map<String, String>, inout prog: Program) -> Option<TcSight> uses [Alloc, Fs, Process] {
+    let at = lsp_offset(text, line, character)
+    let mut from = at
+    while from > 0 && lsp_is_ident_char(text.byte_at(from - 1)) {
+        from = from - 1
+    }
+    let mut to = at
+    while to < text.len() && lsp_is_ident_char(text.byte_at(to)) {
+        to = to + 1
+    }
+    let path = lsp_uri_to_path(uri)
+    prog = lsp_parse_package(uri, String.concat([text.slice(0, from), "__probe", text.slice(to, text.len())]).as_str(), docs)
+    let mut sights = if prog.error_msg.len() == 0 { tc_look(inout prog, "__probe", path.as_str(), line) } else { Vec.new() }
+    // `names.` and `p.` on the next line parse as one expression, of no known type.
+    if sights.len() == 0 {
+        let toks = lex_tokens(text.slice(0, from))
+        let mut start = toks.len()
+        // Back over `a.b(c)[d].`: names, dots and whole brackets.
+        while start > 0 {
+            let t = toks[start - 1]
+            if t.kind == TokKind.Eof || t.is_virtual_semi {
+                start = start - 1
+                continue
+            }
+            if t.kind == TokKind.Dot && start < toks.len() && toks[start].line > t.line && toks[start].kind != TokKind.Eof {
+                // The line before ends in a dot: it is not finished either.
+                break
+            }
+            let is_name = t.kind == TokKind.Ident && (start == toks.len() || toks[start].kind != TokKind.Ident)
+            if nm_closes(t.kind) && t.kind != TokKind.RBrace {
+                let open = lsp_opener(toks, start - 1)
+                if open < 0 {
+                    break
+                }
+                start = usize.from_i64(open)
+            } else if is_name || t.kind == TokKind.Dot || t.kind == TokKind.StrLit {
+                start = start - 1
+            } else {
+                break
+            }
+        }
+        let cut = if start < toks.len() && toks[start].kind != TokKind.Eof { lsp_offset(text, toks[start].line, toks[start].col) } else { from }
+        let mut line_from: usize = 0
+        let mut line_to: usize = 0
+        let _ = lsp_line_bounds(text, lsp_line_of(text, cut), inout line_from, inout line_to)
+        // The next item starts at the left edge.
+        let mut next = line_to
+        while next < text.len() && !(text.byte_at(next) == 0x0A && next + 1 < text.len() && lsp_is_ident_char(text.byte_at(next + 1))) {
+            next = next + 1
+        }
+        let mut before = text.slice(0, line_from).to_string()
+        for tries in 0..4 {
+            let mut sb = StringBuilder.new()
+            sb.push_str(before.as_str())
+            sb.push_str("let _ = ")
+            sb.push_str(text.slice(cut, from))
+            sb.push_str("__probe\n")
+            let mut depth: i64 = 0
+            for t in lex_tokens(before.as_str()) {
+                if t.kind == TokKind.LBrace {
+                    depth = depth + 1
+                } else if t.kind == TokKind.RBrace {
+                    depth = depth - 1
+                }
+            }
+            while depth > 0 {
+                sb.push_str("}")
+                depth = depth - 1
+            }
+            sb.push_str("\n")
+            sb.push_str(text.slice(next, text.len()))
+            prog = lsp_parse_package(uri, sb.finish().as_str(), docs)
+            if prog.error_msg.len() == 0 {
+                break
+            }
+            let probe_line = lsp_line_of(text, line_from)
+            if tries == 3 || prog.error_line > probe_line || !ast_str_eq(prog.cur_file.as_str(), path.as_str()) {
+                return None
+            }
+            // An earlier line is not finished either. Its error can show at the line after it.
+            before = lsp_blank_line(before.as_str(), if prog.error_line == probe_line { probe_line - 1 } else { prog.error_line })
+        }
+        sights = tc_look(inout prog, "__probe", path.as_str(), line)
+    }
+    if sights.len() == 0 {
+        return None
+    }
+    return Some(sights[0])
+}
+
+// Empties a line, or the first one before it that is not empty yet.
+fn lsp_blank_line(text: str, line: i64) -> String uses [Alloc] {
+    let mut at = line
+    let mut from: usize = 0
+    let mut to: usize = 0
+    while at >= 0 && lsp_line_bounds(text, at, inout from, inout to) && text.slice(from, to).trim().len() == 0 {
+        at = at - 1
+    }
+    return String.concat([text.slice(0, from), text.slice(to, text.len())])
+}
+
+fn lsp_line_of(text: str, offset: usize) -> i64 {
+    let mut line: i64 = 0
+    let mut col: i64 = 0
+    lsp_offset_to_pos(text, offset, inout line, inout col)
+    return line
+}
+
+fn lsp_handle_hover(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
+    let ask = lsp_ask(body, docs)
+    if !ask.ok || ask.word.len() == 0 {
+        lsp_reply(id_str, "null")
+        return
+    }
+    let word = ask.word.as_str()
+    let mut prog = lsp_parse_package(ask.uri.as_str(), ask.text.as_str(), docs)
+    let sights = if prog.error_msg.len() == 0 { tc_look(inout prog, word, ask.path.as_str(), ask.line) } else { Vec.new() }
+    let mut name = ask.word
+    let mut sig = "".to_string()
+    let toks = lex_tokens(ask.text.as_str())
+    let target = lsp_target(prog, sights, toks, ask)
+    if target.kind == 1 {
+        for s in sights {
+            if s.ty.len() > 0 && (sig.len() == 0 || s.line <= ask.line) {
+                sig = String.concat(["let ", word, ": ", tc_show(s.ty.as_str())])
+            }
+        }
+    } else if target.kind == 2 {
+        name = String.concat([target.owner.as_str(), "__", word])
+        sig = lsp_find_hover_sig(prog, name.as_str())
+        if sig.len() == 0 {
+            // The list for the completion holds every member with its type.
+            let recv = if target.recv.len() > 0 { target.recv } else { target.owner }
+            let mut sb = StringBuilder.new()
+            let mut seen: Vec<String> = Vec.new()
+            let mut count: i64 = 0
+            lsp_push_members(prog, inout sb, inout seen, inout count, recv.as_str())
+            let items = sb.finish()
+            let key = String.concat(["{\"label\":\"", word, "\","])
+            let at = lsp_find_substr(items.as_str(), key.as_str(), 0)
+            if at >= 0 {
+                let rest = items.as_str().slice(usize.from_i64(at), items.len())
+                let detail = lsp_extract_str(rest.slice(0, tc_find_byte(rest, 0x7D, 0)), "detail")
+                sig = String.concat([recv.as_str(), ".", word, if detail.as_str().starts_with("(") { "" } else { ": " }, detail.as_str()])
+            }
+        }
+    } else {
+        sig = lsp_find_hover_sig(prog, word)
+    }
+    if sig.len() == 0 {
+        lsp_reply(id_str, "null")
+        return
+    }
+    let mut md = StringBuilder.new()
+    md.push_str("```faro\n")
+    md.push_str(sig.as_str())
+    md.push_str("\n```")
+    for f in prog.fns {
+        if !ast_str_eq(f.name.as_str(), name.as_str()) || target.kind == 1 {
+            continue
+        }
+        md.push_str("\n\nEffects: ")
+        md.push_str(if f.uses_caps.len() > 0 { String.concat(["uses [", f.uses_caps.as_str(), "]"]) } else { "pure".to_string() }.as_str())
+        md.push_str(" | Contract: ")
+        if f.req_len > 0 || f.ens_len > 0 {
+            md.push_str(String.concat([f.req_len.to_string().as_str(), " require, ", f.ens_len.to_string().as_str(), " ensure"]).as_str())
+        } else {
+            md.push_str("none")
+        }
+        break
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"contents\":{\"kind\":\"markdown\",\"value\":")
+    lsp_push_json_str(inout sb, md.finish().as_str())
+    sb.push_str("}}")
+    lsp_reply(id_str, sb.finish().as_str())
+}
+
+pub fn lsp_completion_json(uri: str, text: str, line: i64, character: i64, docs: Map<String, String>) -> String uses [Alloc, Fs, Process] {
+    let mut prog = program_new()
+    let mut sb = StringBuilder.new()
+    let mut seen: Vec<String> = Vec.new()
+    let mut count: i64 = 0
+    let mut at = lsp_offset(text, line, character)
+    while at > 0 && lsp_is_ident_char(text.byte_at(at - 1)) {
+        at = at - 1
+    }
+    let is_member = at > 0 && text.byte_at(at - 1) == 0x2E
+    match lsp_probe(uri, text, line, character, docs, inout prog) {
+        Some(sight) => {
+            if is_member {
+                lsp_push_members(prog, inout sb, inout seen, inout count, sight.recv.as_str())
+            } else {
+                let mut i = sight.vars.len()
+                while i > 0 {
+                    i = i - 1
+                    if !sight.vars[i].name.as_str().starts_with("__") {
+                        lsp_push_comp_item(inout sb, inout seen, inout count, sight.vars[i].name.as_str(), 6, tc_show(sight.vars[i].ty.as_str()))
+                    }
+                }
+            }
+        },
+        None => {},
+    }
+    if !is_member {
+        for f in prog.fns {
+            if !f.is_closure && !f.name.as_str().contains("__") {
+                lsp_push_comp_item(inout sb, inout seen, inout count, f.name.as_str(), 3, lsp_find_hover_sig(prog, f.name.as_str()).as_str())
+            }
+        }
+        for s in prog.structs {
+            if !s.name.as_str().starts_with("__") {
+                lsp_push_comp_item(inout sb, inout seen, inout count, s.name.as_str(), 7, "")
+            }
+        }
+        for e in prog.enums {
+            lsp_push_comp_item(inout sb, inout seen, inout count, e.name.as_str(), 13, "")
+        }
+        for s in prog.statics {
+            lsp_push_comp_item(inout sb, inout seen, inout count, s.name.as_str(), 21, tc_ty(prog, s.ty).as_str())
+        }
+        for cap in ["Fs", "Env", "Io", "Process", "Clock", "Rand", "Net"] {
+            lsp_push_comp_item(inout sb, inout seen, inout count, cap, 9, "")
+        }
+        for word in ["fn", "pub", "struct", "enum", "impl", "let", "mut", "if", "else", "while", "for", "match", "return", "defer", "uses", "contract", "require", "ensure"] {
+            lsp_push_comp_item(inout sb, inout seen, inout count, word, 14, "")
+        }
+    }
+    return String.concat(["[", sb.finish().as_str(), "]"])
+}
+
+fn lsp_handle_completion(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
+    let ask = lsp_ask(body, docs)
+    lsp_reply(id_str, if ask.ok { lsp_completion_json(ask.uri.as_str(), ask.text.as_str(), ask.line, ask.character, docs) } else { "[]".to_string() }.as_str())
 }
 
 fn lsp_line_start_offset(text: str, target_line: i64) -> usize {
@@ -1721,289 +2229,6 @@ fn lsp_handle_document_symbol(id_str: str, body: str, docs: Map<String, String>)
     sb.push_str(",\"result\":")
     sb.push_str(result_json.as_str())
     sb.push_str("}")
-    let resp = sb.finish()
-    lsp_send(resp.as_str())
-}
-
-struct LspOcc {
-    line: i64,
-    start_char: i64,
-    end_char: i64,
-}
-
-fn lsp_find_word_occurrences(text: str, word: str) -> Vec<LspOcc> uses [Alloc] {
-    let mut out: Vec<LspOcc> = Vec.new()
-    let wlen = word.len()
-    if wlen == 0 {
-        return out
-    }
-    let n = text.len()
-    let mut pos: usize = 0
-    let mut line_num: i64 = 0
-    let mut comment_depth: i64 = 0
-
-    while pos < n {
-        let line_start = pos
-        let mut line_end = pos
-        while line_end < n && text.byte_at(line_end) != 0x0A {
-            line_end = line_end + 1
-        }
-        if line_end < n {
-            pos = line_end + 1
-        } else {
-            pos = n
-        }
-        if line_end > line_start && text.byte_at(line_end - 1) == 0x0D {
-            line_end = line_end - 1
-        }
-
-        let mut i = line_start
-        while i < line_end {
-            let b = text.byte_at(i)
-            if comment_depth > 0 {
-                if i + 1 < line_end && b == 0x2F && text.byte_at(i + 1) == 0x2A {
-                    comment_depth = comment_depth + 1
-                    i = i + 2
-                } else if i + 1 < line_end && b == 0x2A && text.byte_at(i + 1) == 0x2F {
-                    comment_depth = comment_depth - 1
-                    i = i + 2
-                } else {
-                    i = i + 1
-                }
-            } else if b == 0x22 {
-                i = i + 1
-                while i < line_end {
-                    let sb_b = text.byte_at(i)
-                    if sb_b == 0x5C && i + 1 < line_end {
-                        i = i + 2
-                    } else if sb_b == 0x22 {
-                        i = i + 1
-                        break
-                    } else {
-                        i = i + 1
-                    }
-                }
-            } else if i + 1 < line_end && b == 0x2F && text.byte_at(i + 1) == 0x2F {
-                break
-            } else if i + 1 < line_end && b == 0x2F && text.byte_at(i + 1) == 0x2A {
-                comment_depth = comment_depth + 1
-                i = i + 2
-            } else if lsp_is_ident_char(b) {
-                let id_start = i
-                i = i + 1
-                while i < line_end && lsp_is_ident_char(text.byte_at(i)) {
-                    i = i + 1
-                }
-                let is_num = b >= 0x30 && b <= 0x39
-                if !is_num && (i - id_start) == wlen && ast_str_eq(text.slice(id_start, i), word) {
-                    out.push(LspOcc(
-                        line: line_num,
-                        start_char: i64.from_usize(id_start - line_start),
-                        end_char: i64.from_usize(i - line_start),
-                    ))
-                }
-            } else {
-                i = i + 1
-            }
-        }
-        line_num = line_num + 1
-    }
-    return out
-}
-
-fn lsp_append_refs_for_file(inout sb: StringBuilder, inout count: i64, furi: str, fsrc: str, word: str) uses [Alloc] {
-    let occs = lsp_find_word_occurrences(fsrc, word)
-    let mut i: usize = 0
-    while i < occs.len() {
-        let occ = occs[i]
-        if count > 0 {
-            sb.push_str(",")
-        }
-        sb.push_str("{\"uri\":")
-        lsp_push_json_str(inout sb, furi)
-        sb.push_str(",\"range\":")
-        lsp_push_range_json(inout sb, occ.line, occ.start_char, occ.line, occ.end_char)
-        sb.push_str("}")
-        count = count + 1
-        i = i + 1
-    }
-}
-
-fn lsp_handle_references(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
-    let uri = lsp_extract_str(body, "uri")
-    let line = lsp_extract_int(body, "line")
-    let character = lsp_extract_int(body, "character")
-    if uri.len() == 0 || line < 0 || character < 0 {
-        let mut empty_sb = StringBuilder.new()
-        empty_sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-        empty_sb.push_str(id_str)
-        empty_sb.push_str(",\"result\":[]}")
-        lsp_send(empty_sb.finish().as_str())
-        return
-    }
-    let mut text = "".to_string()
-    let mut has_doc = false
-    match docs.get(uri.as_str()) {
-        Some(t) => {
-            text = t
-            has_doc = true
-        },
-        None => {},
-    }
-    if !has_doc {
-        let mut empty_sb = StringBuilder.new()
-        empty_sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-        empty_sb.push_str(id_str)
-        empty_sb.push_str(",\"result\":[]}")
-        lsp_send(empty_sb.finish().as_str())
-        return
-    }
-    let word = lsp_word_at(text.as_str(), line, character)
-    if word.len() == 0 {
-        let mut empty_sb = StringBuilder.new()
-        empty_sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-        empty_sb.push_str(id_str)
-        empty_sb.push_str(",\"result\":[]}")
-        lsp_send(empty_sb.finish().as_str())
-        return
-    }
-
-    let mut sb = StringBuilder.new()
-    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    sb.push_str(id_str)
-    sb.push_str(",\"result\":[")
-    let mut count: i64 = 0
-    lsp_append_refs_for_file(inout sb, inout count, uri.as_str(), text.as_str(), word.as_str())
-
-    let file_path = lsp_uri_to_path(uri.as_str())
-    let files = lsp_collect_pkg_files(uri.as_str())
-    let mut i: usize = 0
-    while i < files.len() {
-        let fp = files[i]
-        if !ast_str_eq(fp.as_str(), file_path.as_str()) {
-            let mut furi_sb = StringBuilder.new()
-            furi_sb.push_str("file://")
-            furi_sb.push_str(fp.as_str())
-            let furi = furi_sb.finish()
-            match docs.get(furi.as_str()) {
-                Some(buf) => {
-                    lsp_append_refs_for_file(inout sb, inout count, furi.as_str(), buf.as_str(), word.as_str())
-                },
-                None => {
-                    match Fs.read_to_string(fp.as_str()) {
-                        Ok(s) => {
-                            lsp_append_refs_for_file(inout sb, inout count, furi.as_str(), s.as_str(), word.as_str())
-                        },
-                        Err(_) => {},
-                    }
-                },
-            }
-        }
-        i = i + 1
-    }
-
-    sb.push_str("]}")
-    let resp = sb.finish()
-    lsp_send(resp.as_str())
-}
-
-fn lsp_append_rename_for_file(
-    inout sb: StringBuilder,
-    inout file_count: i64,
-    furi: str,
-    fsrc: str,
-    word: str,
-    new_name: str,
-) uses [Alloc] {
-    let occs = lsp_find_word_occurrences(fsrc, word)
-    if occs.len() == 0 {
-        return
-    }
-    if file_count > 0 {
-        sb.push_str(",")
-    }
-    lsp_push_json_str(inout sb, furi)
-    sb.push_str(":[")
-    let mut i: usize = 0
-    while i < occs.len() {
-        let occ = occs[i]
-        if i > 0 {
-            sb.push_str(",")
-        }
-        sb.push_str("{\"range\":")
-        lsp_push_range_json(inout sb, occ.line, occ.start_char, occ.line, occ.end_char)
-        sb.push_str(",\"newText\":")
-        lsp_push_json_str(inout sb, new_name)
-        sb.push_str("}")
-        i = i + 1
-    }
-    sb.push_str("]")
-    file_count = file_count + 1
-}
-
-fn lsp_handle_rename(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io] {
-    let uri = lsp_extract_str(body, "uri")
-    let line = lsp_extract_int(body, "line")
-    let character = lsp_extract_int(body, "character")
-    let new_name = lsp_extract_str(body, "newName")
-    if uri.len() == 0 || line < 0 || character < 0 || new_name.len() == 0 {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let mut text = "".to_string()
-    let mut has_doc = false
-    match docs.get(uri.as_str()) {
-        Some(t) => {
-            text = t
-            has_doc = true
-        },
-        None => {},
-    }
-    if !has_doc {
-        lsp_send_null_result(id_str)
-        return
-    }
-    let word = lsp_word_at(text.as_str(), line, character)
-    if word.len() == 0 {
-        lsp_send_null_result(id_str)
-        return
-    }
-
-    let mut sb = StringBuilder.new()
-    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    sb.push_str(id_str)
-    sb.push_str(",\"result\":{\"changes\":{")
-    let mut file_count: i64 = 0
-    lsp_append_rename_for_file(inout sb, inout file_count, uri.as_str(), text.as_str(), word.as_str(), new_name.as_str())
-
-    let file_path = lsp_uri_to_path(uri.as_str())
-    let files = lsp_collect_pkg_files(uri.as_str())
-    let mut i: usize = 0
-    while i < files.len() {
-        let fp = files[i]
-        if !ast_str_eq(fp.as_str(), file_path.as_str()) {
-            let mut furi_sb = StringBuilder.new()
-            furi_sb.push_str("file://")
-            furi_sb.push_str(fp.as_str())
-            let furi = furi_sb.finish()
-            match docs.get(furi.as_str()) {
-                Some(buf) => {
-                    lsp_append_rename_for_file(inout sb, inout file_count, furi.as_str(), buf.as_str(), word.as_str(), new_name.as_str())
-                },
-                None => {
-                    match Fs.read_to_string(fp.as_str()) {
-                        Ok(s) => {
-                            lsp_append_rename_for_file(inout sb, inout file_count, furi.as_str(), s.as_str(), word.as_str(), new_name.as_str())
-                        },
-                        Err(_) => {},
-                    }
-                },
-            }
-        }
-        i = i + 1
-    }
-
-    sb.push_str("}}}")
     let resp = sb.finish()
     lsp_send(resp.as_str())
 }
@@ -2197,47 +2422,74 @@ fn lsp_build_missing_cap_edit(
     return false
 }
 
-pub fn lsp_code_actions_json(uri: str, text: str) -> String uses [Alloc, Fs] {
-    let prog = lsp_parse_package(uri, text)
+fn lsp_push_fix(inout sb: StringBuilder, uri: str, text: str, title: str, from: usize, to: usize, new_text: str) uses [Alloc] {
+    let mut sl: i64 = 0
+    let mut sc: i64 = 0
+    let mut el: i64 = 0
+    let mut ec: i64 = 0
+    lsp_offset_to_pos(text, from, inout sl, inout sc)
+    lsp_offset_to_pos(text, to, inout el, inout ec)
+    sb.push_str(if sb.len() > 0 { ",{\"title\":" } else { "{\"title\":" })
+    lsp_push_json_str(inout sb, title)
+    sb.push_str(",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{\"changes\":{")
+    lsp_push_json_str(inout sb, uri)
+    sb.push_str(":[{\"range\":")
+    lsp_push_range_json(inout sb, sl, lsp_column(text, sl, sc, false), el, lsp_column(text, el, ec, false))
+    sb.push_str(",\"newText\":")
+    lsp_push_json_str(inout sb, new_text)
+    sb.push_str("}]}}}")
+}
+
+pub fn lsp_code_actions_json(uri: str, text: str, docs: Map<String, String>) -> String uses [Alloc, Fs] {
+    let mut prog = lsp_parse_package(uri, text, docs)
     if prog.error_msg.len() > 0 {
         return "[]".to_string()
     }
-    let diag = check_program_diag(prog)
-    if diag.msg.len() > 0 {
-        if diag.msg.as_str().starts_with("E_MISSING_CAP:") {
-            let cap = lsp_extract_missing_cap(diag.msg.as_str())
-            if cap.len() > 0 {
-                let mut start_off: usize = 0
-                let mut end_off: usize = 0
-                let mut new_text = "".to_string()
-                if lsp_build_missing_cap_edit(text, diag.line, cap.as_str(), inout start_off, inout end_off, inout new_text) {
-                    let mut sl: i64 = 0
-                    let mut sc: i64 = 0
-                    let mut el: i64 = 0
-                    let mut ec: i64 = 0
-                    lsp_offset_to_pos(text, start_off, inout sl, inout sc)
-                    lsp_offset_to_pos(text, end_off, inout el, inout ec)
-                    let mut title_sb = StringBuilder.new()
-                    title_sb.push_str("Add '")
-                    title_sb.push_str(cap.as_str())
-                    title_sb.push_str("' to uses [...]")
-                    let title = title_sb.finish()
-
-                    let mut sb = StringBuilder.new()
-                    sb.push_str("[{\"title\":")
-                    lsp_push_json_str(inout sb, title.as_str())
-                    sb.push_str(",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{\"changes\":{")
-                    lsp_push_json_str(inout sb, uri)
-                    sb.push_str(":[{\"range\":")
-                    lsp_push_range_json(inout sb, sl, sc, el, ec)
-                    sb.push_str(",\"newText\":")
-                    lsp_push_json_str(inout sb, new_text.as_str())
-                    sb.push_str("}]}}}]")
-                    return sb.finish()
-                }
+    let diags = check_program_all(inout prog)
+    let mut fixes = StringBuilder.new()
+    for d in diags {
+        // An error in another file is not for this one.
+        if d.file.len() > 0 && !uri.ends_with(d.file.as_str()) {
+            continue
+        }
+        let msg = d.msg.as_str()
+        if msg.starts_with("E_MISSING_CAP:") {
+            let cap = lsp_extract_missing_cap(msg)
+            let mut start_off: usize = 0
+            let mut end_off: usize = 0
+            let mut new_text = "".to_string()
+            if cap.len() > 0 && lsp_build_missing_cap_edit(text, d.line, cap.as_str(), inout start_off, inout end_off, inout new_text) {
+                lsp_push_fix(inout fixes, uri, text, String.concat(["Add '", cap.as_str(), "' to uses [...]"]).as_str(), start_off, end_off, new_text.as_str())
+            }
+            continue
+        }
+        // `... 'wrong'; did you mean 'right'?`
+        let hint = lsp_find_substr(msg, "'; did you mean '", 0)
+        if hint < 0 {
+            continue
+        }
+        let quote = usize.from_i64(hint)
+        let mut from = quote
+        while from > 0 && msg.byte_at(from - 1) != 0x27 {
+            from = from - 1
+        }
+        let wrong = msg.slice(from, quote)
+        let right = msg.slice(quote + 17, msg.len() - 2)
+        // The error about a field of a literal stands at the value, after the name.
+        let is_label = msg.starts_with("E_UNKNOWN_FIELD: struct ")
+        let mut col: i64 = -1
+        for t in lex_tokens(text) {
+            if t.line == d.line && t.kind == TokKind.Ident && ast_str_eq(t.text.as_str(), wrong) && (if is_label { t.col < d.col } else { t.col >= d.col && col < 0 }) {
+                col = t.col
             }
         }
-        return "[]".to_string()
+        if col >= 0 {
+            let at = lsp_offset(text, d.line, col)
+            lsp_push_fix(inout fixes, uri, text, String.concat(["Change '", wrong, "' to '", right, "'"]).as_str(), at, at + wrong.len(), right)
+        }
+    }
+    if diags.len() > 0 {
+        return String.concat(["[", fixes.finish().as_str(), "]"])
     }
 
     let formatted = cli_format_faro_source(text)
@@ -2259,7 +2511,7 @@ fn lsp_handle_code_action(id_str: str, body: str, docs: Map<String, String>) use
     if uri.len() > 0 {
         match docs.get(uri.as_str()) {
             Some(text) => {
-                result_json = lsp_code_actions_json(uri.as_str(), text.as_str())
+                result_json = lsp_code_actions_json(uri.as_str(), text.as_str(), docs)
             },
             None => {},
         }
@@ -2339,7 +2591,7 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
             let text = lsp_extract_str(body.as_str(), "text")
             if uri.len() > 0 {
                 let _ = docs.insert(uri.as_str().to_string(), text.as_str().to_string())
-                lsp_publish_diagnostics(uri.as_str(), text.as_str())
+                lsp_publish_diagnostics(uri.as_str(), text.as_str(), docs)
             }
         } else if ast_str_eq(method.as_str(), "textDocument/didClose") {
             let uri = lsp_extract_str(body.as_str(), "uri")
@@ -2387,12 +2639,12 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io] {
             if id_str.len() > 0 {
                 rid = id_str
             }
-            lsp_send_null_result(rid.as_str())
+            lsp_reply(rid.as_str(), "null")
         } else if ast_str_eq(method.as_str(), "exit") {
             running = false
             break
         } else if id_str.len() > 0 {
-            lsp_send_null_result(id_str.as_str())
+            lsp_reply(id_str.as_str(), "null")
         }
     }
     return 0

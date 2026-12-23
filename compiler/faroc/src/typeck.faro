@@ -1,9 +1,9 @@
 // Static types, checked before any backend runs. A type is its source spelling, such as
 // `Vec<Option<i64>>`. Four spellings exist only here: `?` is not known (yet) and fits every type,
 // `!` never yields a value, and `int` and `float` are literals that still adopt a type.
-struct TcVar {
-    name: String,
-    ty: String,
+pub struct TcVar {
+    pub name: String,
+    pub ty: String,
 }
 
 // A function uses `cap`, or what function `callee` turns out to use. The error is for one that
@@ -30,7 +30,26 @@ struct TcScope {
     lent: Vec<VarEntry>,
 }
 
+// One place where a program uses the name that an editor asks about.
+pub struct TcSight {
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub name: String,
+    // The type of the value before the dot, `:Name` for `Name.x`, or `=` if nothing is before it.
+    pub recv: String,
+    // The type of a local variable, or empty.
+    pub ty: String,
+    // The variables that can be used there; only for the name `__probe`.
+    pub vars: Vec<TcVar>,
+}
+
 struct TcCx {
+    // An editor's question: the name, and the function around this line of a file (all if below 0).
+    look: String,
+    look_file: String,
+    look_line: i64,
+    sights: Vec<TcSight>,
     scope: TcScope,
     sigs: Map<String, String>,
     fns: Map<String, i64>,
@@ -391,6 +410,21 @@ fn tc_err(prog: Program, inout cx: TcCx, expr_id: i64, msg: String) uses [Alloc]
     }
     let file = cx.file
     cx.errs.push(CheckDiag(msg: msg, line: line, col: col, file: file))
+}
+
+// Notes a use of the name that `tc_look` asks for. A name that two packages define got `_in_package`.
+fn tc_see(prog: Program, inout cx: TcCx, expr_id: i64, name: str, recv: str, ty: str) uses [Alloc] {
+    let look = cx.look.as_str()
+    if look.len() == 0 || !name.starts_with(look) || expr_id < 0 {
+        return
+    }
+    if name.len() > look.len() && !name.slice(look.len(), name.len()).starts_with("_in_") {
+        return
+    }
+    let pos = prog.expr_pos[usize.from_i64(expr_id)]
+    let vars = if ast_str_eq(look, "__probe") { cx.vars } else { Vec.new() }
+    let head = if ast_str_eq(recv, "$str") { "str" } else { recv }
+    cx.sights.push(TcSight(file: cx.file, line: pos / 4096, col: pos % 4096, name: name.to_string(), recv: head.to_string(), ty: ty.to_string(), vars: vars))
 }
 
 fn tc_push(inout cx: TcCx, name: str, ty: str) uses [Alloc] {
@@ -1589,6 +1623,7 @@ fn tc_field_ty(prog: Program, inout cx: TcCx, expr_id: i64, base: str, field: st
     if ast_str_eq(base, "?") || ast_str_eq(base, "!") {
         return "?".to_string()
     }
+    tc_see(prog, inout cx, expr_id, field, base, "")
     if ast_str_eq(base, "ProcessOutput") {
         if ast_str_eq(field, "code") {
             return "i32".to_string()
@@ -1615,7 +1650,7 @@ fn tc_field_ty(prog: Program, inout cx: TcCx, expr_id: i64, base: str, field: st
             i = i + 1
         }
     }
-    tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_FIELD: ", tc_show(base), " has no field '", field, "'"))
+    tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_FIELD: ", tc_show(base), " has no field '", field, tc_cat("'", tc_near_member(prog, base, field, false).as_str(), "", "", "").as_str()))
     return "?".to_string()
 }
 
@@ -1664,8 +1699,100 @@ fn tc_variant(prog: Program, inout cx: TcCx, expr_id: i64, ename: str, vname: st
     return -1
 }
 
+// The known name that is closest to a wrong one.
+pub struct TcNear {
+    pub want: String,
+    pub best: String,
+    pub cost: usize,
+}
+
+pub fn tc_near(want: str) -> TcNear uses [Alloc] {
+    // One slip in a short name, and one more for every three letters.
+    return TcNear(want: want.to_string(), best: "".to_string(), cost: want.len() / 3 + 1)
+}
+
+// Counts letters that are missing, added, different or swapped.
+pub fn tc_near_add(inout near: TcNear, name: str) uses [Alloc] {
+    let want = near.want.as_str()
+    let n = name.len()
+    let longer = if n > want.len() { n - want.len() } else { want.len() - n }
+    if name.starts_with("__") || want.len() < 2 || longer > near.cost || ast_str_eq(name, want) {
+        return
+    }
+    let mut before: Vec<usize> = Vec.new()
+    let mut above: Vec<usize> = Vec.new()
+    for j in 0..n + 1 {
+        above.push(j)
+    }
+    for i in 0..want.len() {
+        let mut row: Vec<usize> = Vec.new()
+        row.push(i + 1)
+        for j in 0..n {
+            let is_same = want.byte_at(i) == name.byte_at(j)
+            let mut cost = above[j] + (if is_same { 0 } else { 1 })
+            cost = if above[j + 1] + 1 < cost { above[j + 1] + 1 } else { cost }
+            cost = if row[j] + 1 < cost { row[j] + 1 } else { cost }
+            if i > 0 && j > 0 && want.byte_at(i) == name.byte_at(j - 1) && want.byte_at(i - 1) == name.byte_at(j) && before[j - 1] + 1 < cost {
+                cost = before[j - 1] + 1
+            }
+            row.push(cost)
+        }
+        before = above
+        above = row
+    }
+    // A name that shares nothing with the wrong one is no help.
+    if above[n] < want.len() && (above[n] < near.cost || (above[n] == near.cost && near.best.len() == 0)) {
+        near.best = name.to_string()
+        near.cost = above[n]
+    }
+}
+
+// `; did you mean 'x'?`, or empty if no name is close.
+pub fn tc_near_text(near: TcNear) -> String uses [Alloc] {
+    return if near.best.len() == 0 { "".to_string() } else { tc_cat("; did you mean '", near.best.as_str(), "'?", "", "") }
+}
+
+fn tc_near_member(prog: Program, ty: str, name: str, is_static: bool) -> String uses [Alloc] {
+    let mut near = tc_near(name)
+    let owner = tc_head(ty)
+    for s in prog.structs {
+        let mut i: i64 = 0
+        while !is_static && i < s.field_len && ast_str_eq(s.name.as_str(), owner) {
+            tc_near_add(inout near, prog.fields[usize.from_i64(s.field_start + i)].name.as_str())
+            i = i + 1
+        }
+    }
+    for e in prog.enums {
+        let mut i: i64 = 0
+        while is_static && i < e.var_len && ast_str_eq(e.name.as_str(), owner) {
+            tc_near_add(inout near, prog.enum_variants[usize.from_i64(e.var_start + i)].name.as_str())
+            i = i + 1
+        }
+    }
+    let prefix = tc_cat(owner, "__", "", "", "")
+    for f in prog.fns {
+        if f.name.as_str().starts_with(prefix.as_str()) {
+            let has_self = f.param_len > 0 && ast_str_eq(prog.params[usize.from_i64(f.param_start)].name.as_str(), "self")
+            if has_self != is_static {
+                tc_near_add(inout near, f.name.as_str().slice(prefix.len(), f.name.len()))
+            }
+        }
+    }
+    let table = tc_builtin_sigs()
+    let base = if ast_str_eq(owner, "String") || ast_str_eq(owner, "$str") { "str" } else if ast_str_eq(owner, "[") { "Slice" } else { owner }
+    let start = tc_cat(base, if is_static { ":" } else { "." }, "", "", "")
+    let mut from: usize = 0
+    while from < table.len() {
+        if table.slice(from, table.len()).starts_with(start.as_str()) {
+            tc_near_add(inout near, table.slice(from + start.len(), tc_find_byte(table, 0x3D, from)))
+        }
+        from = tc_find_byte(table, 0x3B, from) + 1
+    }
+    return tc_near_text(near)
+}
+
 fn tc_unknown_variant(prog: Program, inout cx: TcCx, expr_id: i64, ename: str, vname: str) uses [Alloc] {
-    tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_VARIANT: enum ", ename, " has no variant '", vname, "'"))
+    tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_VARIANT: enum ", ename, " has no variant '", vname, tc_cat("'", tc_near_member(prog, ename, vname, true).as_str(), "", "", "").as_str()))
 }
 
 fn tc_struct_lit(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
@@ -1706,7 +1833,7 @@ fn tc_struct_lit(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: st
             fi = fi + 1
         }
         if fi == s.field_len {
-            tc_err(prog, inout cx, init.expr, tc_cat("E_UNKNOWN_FIELD: struct ", e.name.as_str(), " has no field '", init.name.as_str(), "'"))
+            tc_err(prog, inout cx, init.expr, tc_cat("E_UNKNOWN_FIELD: struct ", e.name.as_str(), " has no field '", init.name.as_str(), tc_cat("'", tc_near_member(prog, e.name.as_str(), init.name.as_str(), false).as_str(), "", "", "").as_str()))
         } else if chk_has_str(seen, init.name.as_str()) {
             tc_err(prog, inout cx, init.expr, tc_cat("E_DUPLICATE_DEF: field '", init.name.as_str(), "' is set twice", "", ""))
         } else {
@@ -2467,6 +2594,7 @@ fn tc_closure(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, expe
 
 fn tc_ident(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, expected: str) -> String uses [Alloc] {
     let local = tc_var_ty(cx, name)
+    tc_see(prog, inout cx, expr_id, name, "=", local.as_str())
     if local.len() > 0 {
         return local
     }
@@ -2639,6 +2767,7 @@ fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
     let e = prog.exprs[usize.from_i64(expr_id)]
     let name = e.name.as_str()
     let local = if name.len() > 0 { tc_var_ty(cx, name) } else { "".to_string() }
+    tc_see(prog, inout cx, expr_id, name, "=", local.as_str())
     if name.len() > 0 && local.len() == 0 {
         let first = if e.arg_len > 0 { prog.expr_ids[usize.from_i64(e.arg_start)] } else { -1 }
         let ea = tc_args(expected)
@@ -2789,6 +2918,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     if recv.kind == ExprKind.ExprIdent && tc_var_ty(cx, recv.name.as_str()).len() == 0 && tc_lookup(cx.statics, recv.name.as_str()) < 0 {
         let rname = recv.name.as_str()
         let shown = tc_cat(rname, ".", m, "", "")
+        tc_see(prog, inout cx, expr_id, m, tc_cat(":", rname, "", "", "").as_str(), "")
         let none: Vec<String> = Vec.new()
         let own = tc_cat(rname, "__", m, "", "")
         let lib = if tc_lookup(cx.fns, own.as_str()) < 0 { tc_library_fn(inout prog, inout cx, tc_cat(rname, ":", m, "", "").as_str()) } else { "".to_string() }
@@ -2887,7 +3017,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         if eidx >= 0 {
             tc_unknown_variant(prog, inout cx, expr_id, rname, m)
         } else {
-            tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", rname, " has no function '", m, "'"))
+            tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", rname, " has no function '", m, tc_cat("'", tc_near_member(prog, rname, m, true).as_str(), "", "", "").as_str()))
         }
         tc_visit_args(inout prog, inout cx, e)
         return "?".to_string()
@@ -2907,6 +3037,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         r = "str"
     }
     tc_literal(inout prog, inout cx, e.left, r)
+    tc_see(prog, inout cx, expr_id, m, r, "")
     if (ast_str_eq(tc_head(r), "Ptr") || ast_str_eq(tc_head(r), "MutPtr")) && (ast_str_eq(m, "read") || ast_str_eq(m, "write")) && tc_lookup(cx.structs, tc_head(r)) >= 0 {
         tc_raw_mem(prog, inout cx, expr_id, tc_cat(tc_head(r), ".", m, "", "").as_str())
         if el_layout(prog, tc_arg0(r).as_str(), 0).size < 0 {
@@ -2998,7 +3129,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         }
     }
     if !chk_has_str(cx.tparams, r) {
-        tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", r, " has no method '", m, "'"))
+        tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", r, " has no method '", m, tc_cat("'", tc_near_member(prog, r, m, false).as_str(), "", "", "").as_str()))
     }
     tc_visit_args(inout prog, inout cx, e)
     return "?".to_string()
@@ -3282,11 +3413,12 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
                 }
                 return tc_field_ty(prog, inout cx, expr_id, base.as_str(), e.name.as_str())
             }
+            tc_see(prog, inout cx, expr_id, e.name.as_str(), tc_cat(":", ename, "", "", "").as_str(), "")
             if tc_lookup(cx.enums, ename) < 0 {
                 if ast_str_eq(ename, "IoErr") {
                     return "IoErr".to_string()
                 }
-                tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_FIELD: ", ename, " has no member '", e.name.as_str(), "'"))
+                tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_FIELD: ", ename, " has no member '", e.name.as_str(), tc_cat("'", tc_near_member(prog, ename, e.name.as_str(), true).as_str(), "", "", "").as_str()))
                 return "?".to_string()
             }
             let v = tc_variant(prog, inout cx, expr_id, ename, e.name.as_str())
@@ -3526,8 +3658,10 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
         },
         StmtKind.StmtFieldAssign => {
             let base = tc_expr(inout prog, inout cx, s.idx_expr, "?")
-            let want = tc_field_ty(prog, inout cx, s.idx_expr, base.as_str(), s.field_name.as_str())
-            tc_write_field(prog, inout cx, s.idx_expr, base.as_str(), s.field_name.as_str())
+            // The parser keeps the whole place, which knows where the name of the field stands.
+            let place = if s.target_expr >= 0 { s.target_expr } else { s.idx_expr }
+            let want = tc_field_ty(prog, inout cx, place, base.as_str(), s.field_name.as_str())
+            tc_write_field(prog, inout cx, place, base.as_str(), s.field_name.as_str())
             tc_write(inout prog, inout cx, s.idx_expr)
             tc_want(inout prog, inout cx, s.expr, want.as_str(), "E_TYPE_MISMATCH", tc_cat("field '", s.field_name.as_str(), "'", "", "").as_str())
         },
@@ -3665,6 +3799,10 @@ fn tc_sig_map() -> Map<String, String> uses [Alloc] {
 
 fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
     let mut cx = TcCx(
+        look: "".to_string(),
+        look_file: "".to_string(),
+        look_line: -1,
+        sights: Vec.new(),
         scope: tc_no_scope(),
         sigs: sigs,
         fns: Map.new(),
@@ -3730,10 +3868,33 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
 
 // Every type error, in source order.
 pub fn check_types(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
+    return tc_run(inout prog, "", "", -1).errs
+}
+
+// Where the program uses `name`. With a line it looks only at the function around it.
+pub fn tc_look(inout prog: Program, name: str, file: str, line: i64) -> Vec<TcSight> uses [Alloc] {
+    return tc_run(inout prog, name, file, line).sights
+}
+
+// The line where the last function at or before `line` starts, or -1.
+fn tc_fn_line(prog: Program, file: str, line: i64) -> i64 {
+    let mut best: i64 = -1
+    for f in prog.fns {
+        if f.decl_line <= line && f.decl_line > best && ast_str_eq(f.file_name.as_str(), file) && !f.is_closure {
+            best = f.decl_line
+        }
+    }
+    return best
+}
+
+fn tc_run(inout prog: Program, look: str, look_file: str, look_line: i64) -> TcCx uses [Alloc] {
     let sigs = tc_sig_map()
     let early = el_prepare(inout prog, sigs)
     let mut cx = tc_new(prog, sigs)
     cx.errs = early
+    cx.look = look.to_string()
+    cx.look_file = look_file.to_string()
+    cx.look_line = if look_line < 0 { -1 } else { tc_fn_line(prog, look_file, look_line) }
     let mut ki: usize = 0
     while ki < prog.traits.len() {
         cx.has_caps = cx.has_caps || prog.traits[ki].is_cap
@@ -3751,7 +3912,7 @@ pub fn check_types(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
     i = 0
     while i < prog.fns.len() {
         let f = prog.fns[i]
-        if !f.is_closure {
+        if !f.is_closure && (cx.look_line < 0 || (f.decl_line == cx.look_line && tc_eq(f.file_name, cx.look_file.as_str()))) {
             tc_pop_to(inout cx, 0)
             cx.tparams = chk_collect_tparams(prog, f.tp_start, f.tp_len)
             cx.ret_ty = tc_ty(prog, f.ret_ty)
@@ -3823,6 +3984,9 @@ pub fn check_types(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
         let _ = tc_expr(inout prog, inout cx, prog.comptimes[i], "?")
         i = i + 1
     }
+    if look.len() > 0 {
+        return cx
+    }
     tc_settle_caps(inout prog, inout cx)
     tc_check_thread_caps(prog, inout cx)
     i = 0
@@ -3848,5 +4012,5 @@ pub fn check_types(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
         }
         i = i + 1
     }
-    return cx.errs
+    return cx
 }

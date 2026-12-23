@@ -2389,7 +2389,7 @@ fn p_finish_assign_or_expr_stmt(inout p: Parser, inout prog: Program, lhs_id: i6
                 ty: type_ref_unit(),
                 expr: rhs_id,
                 idx_expr: lhs.left,
-                target_expr: -1,
+                target_expr: lhs_id,
                 then_start: 0,
                 then_len: 0,
                 else_start: 0,

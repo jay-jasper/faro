@@ -1392,7 +1392,35 @@ fn chk_check_name(prog: Program, inout ctx: ChkCtx, name: str, role: i64, line: 
     sb.push_str(" '")
     sb.push_str(name)
     sb.push_str("'")
+    sb.push_str(chk_near_name(prog, ctx, name, role).as_str())
     chk_set_err(inout ctx, sb.finish(), line, 0)
+}
+
+// `; did you mean 'x'?` for a name that nothing has.
+fn chk_near_name(prog: Program, ctx: ChkCtx, name: str, role: i64) -> String uses [Alloc] {
+    let mut near = tc_near(name)
+    for v in ctx.vars {
+        tc_near_add(inout near, v.name.as_str())
+    }
+    for s in prog.statics {
+        tc_near_add(inout near, s.name.as_str())
+    }
+    for f in prog.fns {
+        if role == 2 && !f.name.as_str().contains("__") {
+            tc_near_add(inout near, f.name.as_str())
+        }
+    }
+    if role > 0 {
+        for s in prog.structs {
+            tc_near_add(inout near, s.name.as_str())
+        }
+    }
+    if role == 1 {
+        for e in prog.enums {
+            tc_near_add(inout near, e.name.as_str())
+        }
+    }
+    return tc_near_text(near)
 }
 
 fn chk_ident_name(prog: Program, expr_id: i64) -> String uses [Alloc] {
@@ -1764,6 +1792,7 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
             sb.push_str("E_UNDEFINED_IDENT: undefined variable '")
             sb.push_str(s.name.as_str())
             sb.push_str("'")
+            sb.push_str(chk_near_name(prog, ctx, s.name.as_str(), 0).as_str())
             chk_set_err(inout ctx, sb.finish(), s.line, 0)
             return
         }
