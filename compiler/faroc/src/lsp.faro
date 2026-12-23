@@ -609,14 +609,16 @@ pub fn lsp_word_at(text: str, line: i64, character: i64) -> String uses [Alloc] 
     return text.slice(start, end).to_string()
 }
 
-fn lsp_collect_pkg_files(uri: str) -> Vec<String> uses [Alloc, Fs] {
+// Fetches nothing: to open a project in an editor must not get code from its manifest's addresses.
+fn lsp_collect_pkg_files(uri: str, inout err_msg: String) -> Vec<String> uses [Alloc, Fs, Process] {
     let file_path = lsp_uri_to_path(uri)
     let pkg_root = lsp_find_pkg_root(file_path.as_str())
     if pkg_root.len() > 0 {
         let include_tests = lsp_contains_str(file_path.as_str(), "/tests/")
         let mut roots: Vec<String> = Vec.new()
         roots.push(pkg_root)
-        return expand_input_paths(roots, include_tests)
+        let mut policies: Vec<DepCapPolicy> = Vec.new()
+        return expand_input_paths_opts(roots, include_tests, true, inout policies, inout err_msg)
     }
     let mut single: Vec<String> = Vec.new()
     if file_path.len() > 0 {
@@ -632,7 +634,14 @@ fn lsp_parse_package(uri: str, text: str, docs: Map<String, String>) -> Program 
     let mut dirs: Vec<String> = Vec.new()
     let mut names: Vec<String> = Vec.new()
     let mut has_current = false
-    for fp in lsp_collect_pkg_files(uri) {
+    let mut dep_err = "".to_string()
+    let paths = lsp_collect_pkg_files(uri, inout dep_err)
+    if dep_err.len() > 0 {
+        let mut stopped = program_new()
+        ast_set_error_at(inout stopped, String.concat("the dependencies are not ready; run `faroc check` in the package: ", dep_err.as_str()).as_str(), 0, 0)
+        return stopped
+    }
+    for fp in paths {
         if ast_str_eq(fp.as_str(), file_path.as_str()) {
             sources.push(proj_source(fp.as_str(), text.to_string(), inout dirs, inout names))
             has_current = true
@@ -1206,7 +1215,8 @@ fn lsp_reply(id_str: str, result: str) uses [Alloc, Io] {
 fn lsp_files(ask: LspAsk, docs: Map<String, String>) -> Vec<LspFile> uses [Alloc, Fs, Process] {
     let mut out: Vec<LspFile> = Vec.new()
     out.push(LspFile(uri: ask.uri, path: ask.path, text: ask.text, toks: lex_tokens(ask.text.as_str())))
-    for path in lsp_collect_pkg_files(ask.uri.as_str()) {
+    let mut dep_err = "".to_string()
+    for path in lsp_collect_pkg_files(ask.uri.as_str(), inout dep_err) {
         if ast_str_eq(path.as_str(), ask.path.as_str()) {
             continue
         }

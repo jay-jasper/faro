@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `T.wrapping_add(a, b)`, `T.wrapping_sub(a, b)` and `T.wrapping_mul(a, b)` for every integer type, on all three backends and in `faroc verify`.
 - The checker reports undefined names and functions (`E_UNDEFINED_IDENT`) wherever they are read, and `unique` values still unconsumed at a `?` (`E_UNIQUE_NOT_CONSUMED`). The C compiler used to find the first; nothing found the second.
 - A type checker. It reports wrong argument, return, field and element types (`E_TYPE_MISMATCH`, `E_ARG_MISMATCH`, `E_RET_MISMATCH`), missing or unknown fields, methods and enum variants, mixed integer widths, numbers that do not fit their type, conditions that are not `bool`, a missing `inout`, and contracts that are not pure (`E_CONTRACT_IMPURE`). 1.0.0 announced part of this, but the self-hosted compiler never had it: most of these reached the C compiler, and some compiled silently.
+- Dependencies by version from a registry, which is a git repository with one text file for each package: `[registry] url = "..."` and `json = "1.2"` in `faro.toml`, and `faroc pkg add`, `update`, `search`, `publish` and `yank`. A program gets the lowest version that is enough for all who ask, and the code must have the SHA-256 that the registry records.
+- Releases carry a bill of materials (`make sbom`: the compiler and all std packages), and signed statements of the commit and workflow that made them (`gh attestation verify`) once the repository is public. `make test-sbom` checks the document against the CycloneDX 1.5 schema.
 - `faroc test --coverage` shows which lines the tests did not run, and `--coverage=<file>` writes LCOV. `faroc run --profile` shows which functions use the processor, in all threads, and `--profile=<file>` writes stacks for flame graph tools.
 - `faroc debug <file>` starts lldb (or gdb) on a program. In lldb, `locals` shows variables with the names, types and values of the source.
 - `Process.run(program, args)` runs a program on the same terminal and gives its exit code.
@@ -76,6 +78,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- A git dependency with another `rev` in `faro.toml` gets the other code; the first checkout used to stay.
+- `faroc audit`, `verify`, `doc`, `fmt`, `bench` and the MCP server stop with an error if a dependency cannot be had. They used to go on without it.
+- `faroc fmt` no longer rewrites the fetched code of dependencies.
+- The language server no longer fetches dependencies by itself; it asks to run `faroc check` first. Addresses in a manifest cannot run commands (`ext::`, or a leading `-`).
 - `f64.from_f32(x) == 0.1` compiles with clang, which rejected the generated C.
 - Emptying a full `.faro-cache/obj` no longer deletes what another `faroc` is writing there.
 - Operands and arguments run from left to right: `x + f(inout x)` read `x` after `f` had changed it.

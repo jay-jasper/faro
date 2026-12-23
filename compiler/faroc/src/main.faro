@@ -308,12 +308,12 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Clock, Env, Fs, Io, Process
     }
 
     if has_baseline {
-        let old_files = expand_input_paths(baseline_raw, false)
+        let old_files = cli_expand(baseline_raw, false)
         if old_files.len() == 0 {
             cli_eprint_err("no .faro input files found in baseline")
             Io.exit(1)
         }
-        let new_files = expand_input_paths(raw_files, false)
+        let new_files = cli_expand(raw_files, false)
         if new_files.len() == 0 {
             cli_eprint_err("no .faro input files found")
             Io.exit(1)
@@ -329,7 +329,7 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Clock, Env, Fs, Io, Process
         return
     }
 
-    let files = expand_input_paths(raw_files, false)
+    let files = cli_expand(raw_files, false)
     if files.len() == 0 {
         cli_print_error("no .faro input files found")
         Io.exit(1)
@@ -430,7 +430,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
         Io.exit(1)
     }
 
-    let files = expand_input_paths(raw_files, false)
+    let files = cli_expand(raw_files, false)
     if files.len() == 0 {
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
@@ -524,14 +524,6 @@ fn cli_cc_flags(
     cc_args.push(inc_flag.to_string())
     cc_args.push("-pthread".to_string())
     return cc_args
-}
-
-fn cli_read_or_empty(path: str) -> String uses [Alloc, Fs] {
-    match Fs.read_to_string(path) {
-        Ok(s) => { return s },
-        Err(_) => {},
-    }
-    return "".to_string()
 }
 
 // The C compiler: `CC` from the environment, or `cc`.
@@ -646,7 +638,7 @@ fn cli_cc_run_all(jobs: Vec<CcJob>, flags: Vec<String>, inout out_err: String) -
 
 // The jobs for a generated C file: one for each part, or a single one for a small program.
 fn cli_part_jobs(c_path: str, header: str, cc_version: str, flags: Vec<String>, inout jobs: Vec<CcJob>) uses [Alloc, Fs] {
-    let whole = cli_read_or_empty(c_path)
+    let whole = proj_read_or_empty(c_path)
     let text = whole.as_str()
     let mut starts: Vec<usize> = Vec.new()
     let mut line: usize = 0
@@ -710,7 +702,7 @@ fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<
     }
     if cache_ok {
         let mut jobs: Vec<CcJob> = Vec.new()
-        jobs.push(cli_cc_job(rt_c, -1, cli_read_or_empty(rt_c).as_str(), header, cc_version, flags))
+        jobs.push(cli_cc_job(rt_c, -1, proj_read_or_empty(rt_c).as_str(), header, cc_version, flags))
         cli_part_jobs(out_c, header, cc_version, flags, inout jobs)
         let mut code = cli_cc_run_all(jobs, flags, inout out_err)
         if code != 0 {
@@ -754,8 +746,8 @@ fn cli_compile_c11_opts(
     let inc_flag = inc_sb.finish()
     let rt_c = cli_join_path(rt_dir, "faro_rt.c")
     let mut hdr_sb = StringBuilder.new()
-    hdr_sb.push_str(cli_read_or_empty(cli_join_path(rt_dir, "faro_rt.h").as_str()).as_str())
-    hdr_sb.push_str(cli_read_or_empty(cli_join_path(rt_dir, "faro_arith.h").as_str()).as_str())
+    hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_rt.h").as_str()).as_str())
+    hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_arith.h").as_str()).as_str())
     let header = hdr_sb.finish()
     let cc_version = cli_cc_version()
 
@@ -1209,7 +1201,7 @@ fn cli_pad(text: str, width: usize) -> String uses [Alloc] {
 }
 
 fn cli_report_coverage(cov_path: str, roots: Vec<String>, lcov_path: str, to_stderr: bool) uses [Alloc, Fs, Io] {
-    let raw = cli_read_or_empty(cov_path)
+    let raw = proj_read_or_empty(cov_path)
     let _ = Fs.remove_file(cov_path)
     let files = cov_read(raw.as_str(), roots)
     let mut lcov = StringBuilder.new()
@@ -1449,7 +1441,7 @@ fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
         Io.exit(1)
     }
 
-    let files = expand_input_paths(raw_files, true)
+    let files = cli_expand(raw_files, true)
     if files.len() == 0 {
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
@@ -1763,7 +1755,7 @@ fn prof_read(raw: str) -> Vec<ProfFn> uses [Alloc] {
 }
 
 fn cli_report_profile(prof_path: str, folded_path: str) uses [Alloc, Fs, Io] {
-    let raw = cli_read_or_empty(prof_path)
+    let raw = proj_read_or_empty(prof_path)
     let _ = Fs.remove_file(prof_path)
     if folded_path.len() > 0 {
         cli_write_file(folded_path, raw.as_str())
@@ -1924,7 +1916,7 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
         Io.exit(1)
     }
 
-    let files = expand_input_paths(raw_files, true)
+    let files = cli_expand(raw_files, true)
     if files.len() == 0 {
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
@@ -1934,6 +1926,11 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     let mut fi: usize = 0
     while fi < files.len() {
         let path = files[fi]
+        // Fetched code has to stay as its hash says.
+        if path.as_str().contains(".faro_cache/") {
+            fi = fi + 1
+            continue
+        }
         let mut src = "".to_string()
         let mut read_ok = false
         match Fs.read_to_string(path.as_str()) {
@@ -2006,7 +2003,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
         Io.exit(1)
     }
 
-    let files = expand_input_paths(raw_files, false)
+    let files = cli_expand(raw_files, false)
     if files.len() == 0 {
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
@@ -2063,7 +2060,7 @@ fn cli_cmd_doc(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
         Io.exit(1)
     }
 
-    let files = expand_input_paths(raw_files, false)
+    let files = cli_expand(raw_files, false)
     if files.len() == 0 {
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
@@ -2084,12 +2081,110 @@ fn cli_cmd_doc(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     }
 }
 
+// The files of the packages and their dependencies; stops if one of them cannot be had.
+fn cli_expand(raw_paths: Vec<String>, include_tests: bool) -> Vec<String> uses [Alloc, Fs, Process, Io] {
+    let mut policies: Vec<DepCapPolicy> = Vec.new()
+    let mut err = "".to_string()
+    let files = expand_input_paths_opts(raw_paths, include_tests, false, inout policies, inout err)
+    cli_stop_on(err.as_str())
+    return files
+}
+
+fn cli_stop_on(err_msg: str) uses [Io] {
+    if err_msg.len() > 0 {
+        cli_eprint_err(err_msg)
+        Io.exit(1)
+    }
+}
+
+// The commands that work with a registry; false for the others.
+fn cli_pkg_registry(sub: str, args: Vec<String>, at: usize) -> bool uses [Alloc, Fs, Process, Io] {
+    let n = args.len() - at
+    let mut err = "".to_string()
+    if ast_str_eq(sub, "publish") && (n == 1 || n == 2) {
+        let dir = if n == 2 { args[at + 1] } else { ".".to_string() }
+        // A package that does not compile helps nobody.
+        let mut policies: Vec<DepCapPolicy> = Vec.new()
+        let files = expand_input_paths_opts([dir], false, false, inout policies, inout err)
+        cli_stop_on(err.as_str())
+        let mut prog = cli_parse_files(files, false)
+        cli_require_ok(inout prog, false)
+        let what = reg_publish(args[at].as_str(), dir.as_str(), inout err)
+        cli_stop_on(err.as_str())
+        Io.print(String.concat(["Added ", what.as_str(), " to ", args[at].as_str(), " as a commit. Push it, or open a pull request.\n"]).as_str())
+        return true
+    }
+    if ast_str_eq(sub, "yank") && n == 3 {
+        reg_yank(args[at].as_str(), args[at + 1].as_str(), args[at + 2].as_str(), inout err)
+        cli_stop_on(err.as_str())
+        Io.print("Marked it, as a commit. Push it, or open a pull request.\n")
+        return true
+    }
+    let is_add = ast_str_eq(sub, "add") && n == 1
+    let is_search = ast_str_eq(sub, "search") && n == 1
+    if !is_add && !is_search && !(ast_str_eq(sub, "update") && n == 0) {
+        return false
+    }
+    let st = reg_open(".", false, inout err)
+    cli_stop_on(err.as_str())
+    reg_refresh(st, inout err)
+    cli_stop_on(err.as_str())
+    if is_search {
+        for name in reg_names(st.index.as_str()) {
+            let entries = reg_read(st.index.as_str(), name.as_str())
+            let best = reg_best(entries, "", true)
+            if name.as_str().contains(args[at].as_str()) && best >= 0 {
+                Io.print(String.concat([name.as_str(), " ", entries[usize.from_i64(best)].version.as_str(), "\n"]).as_str())
+            }
+        }
+        return true
+    }
+    let mut src = proj_read_or_empty("faro.toml")
+    let mut names: Vec<String> = Vec.new()
+    let mut wants: Vec<String> = Vec.new()
+    if is_add {
+        let split = tc_find_byte(args[at].as_str(), 0x40, 0)
+        names.push(args[at].as_str().slice(0, split).to_string())
+        wants.push(if split < args[at].len() { args[at].as_str().slice(split + 1, args[at].len()).to_string() } else { "".to_string() })
+        if wants[0].len() > 0 && !reg_is_version(wants[0].as_str()) {
+            cli_stop_on(String.concat(["'", wants[0].as_str(), "' is not a version"]).as_str())
+        }
+    } else {
+        let mut a = "".to_string()
+        let mut b = "".to_string()
+        for dep in proj_parse_manifest(src.as_str(), inout a, inout b) {
+            if dep.version.len() > 0 {
+                names.push(dep.name)
+                wants.push(dep.version)
+            }
+        }
+    }
+    for i in 0..names.len() {
+        let name = names[i].as_str()
+        let entries = reg_read(st.index.as_str(), name)
+        let best = reg_best(entries, wants[i].as_str(), !is_add || wants[i].len() == 0)
+        if best < 0 {
+            cli_stop_on(String.concat(["the registry has no version of '", name, "'", if wants[i].len() > 0 { " that is enough for " } else { "" }, wants[i].as_str()]).as_str())
+        }
+        let version = entries[usize.from_i64(best)].version
+        if is_add || reg_less(wants[i].as_str(), version.as_str()) {
+            src = reg_set_dependency(src.as_str(), name, version.as_str())
+            Io.print(String.concat([name, " = \"", version.as_str(), "\"\n"]).as_str())
+        }
+    }
+    cli_write_file("faro.toml", src.as_str())
+    return true
+}
+
 fn cli_cmd_pkg(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Process, Io] {
     if start_idx >= args.len() {
-        cli_eprint_err("usage: faroc pkg <lock|verify> [dir]")
+        cli_eprint_err("usage: faroc pkg <lock|verify> [dir]\n       faroc pkg add <name>[@<version>]\n       faroc pkg update\n       faroc pkg search <text>\n       faroc pkg publish <registry_clone> [dir]\n       faroc pkg yank <registry_clone> <name> <version>")
         Io.exit(1)
     }
     let sub = args[start_idx]
+    if cli_pkg_registry(sub.as_str(), args, start_idx + 1) {
+        return
+    }
     let mut dir = ".".to_string()
     let mut has_dir = false
     let mut i = start_idx + 1
@@ -2106,7 +2201,7 @@ fn cli_cmd_pkg(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Process, Io
             dir = a
             has_dir = true
         } else {
-            cli_eprint_err("usage: faroc pkg <lock|verify> [dir]")
+            cli_eprint_err("usage: faroc pkg <lock|verify> [dir]\n       faroc pkg add <name>[@<version>]\n       faroc pkg update\n       faroc pkg search <text>\n       faroc pkg publish <registry_clone> [dir]\n       faroc pkg yank <registry_clone> <name> <version>")
             Io.exit(1)
         }
         i = i + 1
@@ -2163,7 +2258,7 @@ fn cli_cmd_pkg(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Process, Io
         Io.exit(1)
     }
 
-    cli_eprint_err("usage: faroc pkg <lock|verify> [dir]")
+    cli_eprint_err("usage: faroc pkg <lock|verify> [dir]\n       faroc pkg add <name>[@<version>]\n       faroc pkg update\n       faroc pkg search <text>\n       faroc pkg publish <registry_clone> [dir]\n       faroc pkg yank <registry_clone> <name> <version>")
     Io.exit(1)
 }
 

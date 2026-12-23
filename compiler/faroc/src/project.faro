@@ -145,6 +145,8 @@ fn proj_scan_string(src: str, pos: usize, end: usize, inout next_pos: usize) -> 
 
 struct ProjDepSpec {
     name: String,
+    // The lowest version from the registry that is enough, or empty for `path` and `git`.
+    version: String,
     is_git: bool,
     path_or_url: String,
     rev: String,
@@ -614,10 +616,13 @@ fn proj_parse_manifest(src: str, inout pkg_name: String, inout pkg_version: Stri
                 Some(p) => {
                     if p.len() > 0 {
                         let empty_caps: Vec<String> = Vec.new()
+                        // `x = "1.2"` is a version, and `x = "../x"` a path.
+                        let is_version = reg_is_version(p.as_str())
                         deps.push(ProjDepSpec(
                             name: dep_name.to_string(),
+                            version: if is_version { p } else { "".to_string() },
                             is_git: false,
-                            path_or_url: p,
+                            path_or_url: if is_version { "".to_string() } else { p },
                             rev: "".to_string(),
                             has_allow_caps: false,
                             allow_caps: empty_caps,
@@ -632,6 +637,7 @@ fn proj_parse_manifest(src: str, inout pkg_name: String, inout pkg_version: Stri
             let mut has_git = false
             let mut git_val = "".to_string()
             let mut rev_val = "".to_string()
+            let mut version_val = "".to_string()
             let mut has_allow_caps = false
             let mut allow_caps: Vec<String> = Vec.new()
 
@@ -683,6 +689,8 @@ fn proj_parse_manifest(src: str, inout pkg_name: String, inout pkg_version: Stri
                                 git_val = sval
                             } else if ast_str_eq(tkey, "rev") && sval.len() > 0 {
                                 rev_val = sval
+                            } else if ast_str_eq(tkey, "version") && reg_is_version(sval.as_str()) {
+                                version_val = sval
                             }
                             i = proj_skip_ws(src, np, trimmed_end)
                             if i < trimmed_end && src.byte_at(i) == 0x2C {
@@ -700,15 +708,17 @@ fn proj_parse_manifest(src: str, inout pkg_name: String, inout pkg_version: Stri
                 }
                 deps.push(ProjDepSpec(
                     name: dep_name.to_string(),
+                    version: "".to_string(),
                     is_git: true,
                     path_or_url: git_val,
                     rev: rev_val,
                     has_allow_caps: has_allow_caps,
                     allow_caps: allow_caps,
                 ))
-            } else if has_path {
+            } else if has_path || version_val.len() > 0 {
                 deps.push(ProjDepSpec(
                     name: dep_name.to_string(),
+                    version: if has_path { "".to_string() } else { version_val },
                     is_git: false,
                     path_or_url: path_val,
                     rev: "".to_string(),
@@ -742,106 +752,24 @@ fn proj_resolve_git_dep(
     frozen: bool,
     inout err_msg: String,
 ) -> String uses [Alloc, Fs, Process] {
-    let cache_parent = proj_join(root_dir, ".faro_cache/git")
-    let cache_dir = proj_join(cache_parent.as_str(), dep.name.as_str())
-    let cache_toml = proj_join(cache_dir.as_str(), "faro.toml")
-
-    if !Fs.exists(cache_toml.as_str()) {
-        if frozen {
-            let mut esb = StringBuilder.new()
-            esb.push_str("frozen build error: git dependency '")
-            esb.push_str(dep.name.as_str())
-            esb.push_str("' is not cached locally (network/git fetch forbidden under --frozen)")
-            err_msg = esb.finish()
-            return cache_dir
-        }
-        match Fs.create_dir_all(cache_parent.as_str()) {
-            Ok(_) => {},
-            Err(_) => {
-                let mut esb = StringBuilder.new()
-                esb.push_str("failed to create git cache directory: ")
-                esb.push_str(cache_parent.as_str())
-                err_msg = esb.finish()
-                return cache_dir
-            },
-        }
-
-        let mut clone_src = dep.path_or_url
-        if proj_is_local_rel_git_url(dep.path_or_url.as_str()) {
-            let candidate = proj_join(pkg_dir, dep.path_or_url.as_str())
-            if Fs.exists(candidate.as_str()) {
-                clone_src = candidate
-            }
-        }
-
-        let mut clone_ok = false
-        let mut clone_code: i32 = 1
-        let mut clone_err = "".to_string()
-        match Process.exec("git", [
-            "clone".to_string(),
-            "--quiet".to_string(),
-            clone_src,
-            cache_dir.as_str().to_string(),
-        ]) {
-            Ok(out) => {
-                clone_ok = true
-                clone_code = out.code
-                clone_err = out.stderr
-            },
-            Err(_) => {
-                clone_ok = false
-            },
-        }
-        if !clone_ok || clone_code != 0 {
-            let mut esb = StringBuilder.new()
-            esb.push_str("git clone failed for dependency '")
-            esb.push_str(dep.name.as_str())
-            esb.push_str("'")
-            if clone_err.len() > 0 {
-                esb.push_str(": ")
-                esb.push_str(clone_err.as_str())
-            }
-            err_msg = esb.finish()
-            return cache_dir
-        }
-
-        if dep.rev.len() > 0 {
-            let mut co_ok = false
-            let mut co_code: i32 = 1
-            let mut co_err = "".to_string()
-            match Process.exec("git", [
-                "-C".to_string(),
-                cache_dir.as_str().to_string(),
-                "checkout".to_string(),
-                "--quiet".to_string(),
-                dep.rev.as_str().to_string(),
-            ]) {
-                Ok(out) => {
-                    co_ok = true
-                    co_code = out.code
-                    co_err = out.stderr
-                },
-                Err(_) => {
-                    co_ok = false
-                },
-            }
-            if !co_ok || co_code != 0 {
-                let mut esb = StringBuilder.new()
-                esb.push_str("git checkout failed for dependency '")
-                esb.push_str(dep.name.as_str())
-                esb.push_str("' at rev '")
-                esb.push_str(dep.rev.as_str())
-                esb.push_str("'")
-                if co_err.len() > 0 {
-                    esb.push_str(": ")
-                    esb.push_str(co_err.as_str())
-                }
-                err_msg = esb.finish()
-                return cache_dir
-            }
+    // One directory for each address and revision, so that a changed manifest gets the other code.
+    let key = proj_sha256_hex(String.concat([dep.path_or_url.as_str(), "#", dep.rev.as_str()]).as_str())
+    let cache_dir = proj_join(root_dir, String.concat([".faro_cache/git/", dep.name.as_str(), "-", key.as_str().slice(0, 12)]).as_str())
+    if Fs.is_dir(cache_dir.as_str()) {
+        return cache_dir
+    }
+    if frozen {
+        err_msg = String.concat(["frozen build error: git dependency '", dep.name.as_str(), "' is not cached locally (network/git fetch forbidden under --frozen)"])
+        return cache_dir
+    }
+    let mut clone_src = dep.path_or_url
+    if proj_is_local_rel_git_url(dep.path_or_url.as_str()) {
+        let candidate = proj_join(pkg_dir, dep.path_or_url.as_str())
+        if Fs.exists(candidate.as_str()) {
+            clone_src = candidate
         }
     }
-
+    reg_checkout(clone_src.as_str(), dep.rev.as_str(), cache_dir.as_str(), dep.name.as_str(), inout err_msg)
     return cache_dir
 }
 
@@ -983,6 +911,7 @@ fn proj_expand_pkg_dir(
     fallback_name: str,
     has_cap_limit: bool,
     cap_limit: Vec<String>,
+    inout reg: RegState,
     inout visiting: Vec<String>,
     inout visited: Vec<String>,
     inout out: Vec<String>,
@@ -1062,6 +991,12 @@ fn proj_expand_pkg_dir(
         return
     }
 
+    if is_root {
+        reg = reg_resolve(norm.as_str(), frozen, inout err_msg)
+        if err_msg.len() > 0 {
+            return
+        }
+    }
     let mut pkg_name = "".to_string()
     let mut pkg_version = "".to_string()
     let mut dep_dirs: Vec<String> = Vec.new()
@@ -1099,6 +1034,7 @@ fn proj_expand_pkg_dir(
                         dep.name.as_str(),
                         child_has_limit,
                         child_caps,
+                        inout reg,
                         inout visiting,
                         inout visited,
                         inout out,
@@ -1107,7 +1043,9 @@ fn proj_expand_pkg_dir(
                         inout err_msg,
                     )
                 } else {
-                    let dep_dir = proj_join(norm.as_str(), dep.path_or_url.as_str())
+                    let is_versioned = dep.version.len() > 0
+                    let dep_dir = if is_versioned { reg_dir(reg, dep.name.as_str()) } else { proj_join(norm.as_str(), dep.path_or_url.as_str()) }
+                    let label = if is_versioned { reg_source(reg, dep.name.as_str()) } else { dep.path_or_url }
                     dep_dirs.push(proj_normalize_path(dep_dir.as_str()))
                     proj_expand_pkg_dir(
                         dep_dir.as_str(),
@@ -1115,10 +1053,11 @@ fn proj_expand_pkg_dir(
                         false,
                         false,
                         frozen,
-                        dep.path_or_url.as_str(),
+                        label.as_str(),
                         dep.name.as_str(),
                         child_has_limit,
                         child_caps,
+                        inout reg,
                         inout visiting,
                         inout visited,
                         inout out,
@@ -1198,6 +1137,7 @@ pub fn expand_input_paths_opts(
     let mut visited: Vec<String> = Vec.new()
     let mut pkgs: Vec<ProjLockedPkg> = Vec.new()
     let empty_caps: Vec<String> = Vec.new()
+    let mut reg = reg_no_state()
     err_msg = "".to_string()
 
     let mut i: usize = 0
@@ -1214,6 +1154,7 @@ pub fn expand_input_paths_opts(
                 "",
                 false,
                 empty_caps,
+                inout reg,
                 inout visiting,
                 inout visited,
                 inout out,
@@ -1233,18 +1174,13 @@ pub fn expand_input_paths_opts(
     return out
 }
 
-pub fn expand_input_paths(raw_paths: Vec<String>, include_tests: bool) -> Vec<String> uses [Alloc, Fs, Process] {
-    let mut policies: Vec<DepCapPolicy> = Vec.new()
-    let mut err_msg = "".to_string()
-    return expand_input_paths_opts(raw_paths, include_tests, false, inout policies, inout err_msg)
-}
-
 fn proj_collect_locked_pkgs(dir: str, frozen: bool, inout pkgs: Vec<ProjLockedPkg>, inout err_msg: String) uses [Alloc, Fs, Process] {
     let mut out: Vec<String> = Vec.new()
     let mut visiting: Vec<String> = Vec.new()
     let mut visited: Vec<String> = Vec.new()
     let mut policies: Vec<DepCapPolicy> = Vec.new()
     let empty_caps: Vec<String> = Vec.new()
+    let mut reg = reg_no_state()
     err_msg = "".to_string()
 
     proj_expand_pkg_dir(
@@ -1257,6 +1193,7 @@ fn proj_collect_locked_pkgs(dir: str, frozen: bool, inout pkgs: Vec<ProjLockedPk
         "",
         false,
         empty_caps,
+        inout reg,
         inout visiting,
         inout visited,
         inout out,
@@ -1441,6 +1378,39 @@ pub fn proj_generate_sbom(dir: str, inout err_msg: String) -> String uses [Alloc
         return "".to_string()
     }
     return out
+}
+
+pub fn proj_read_or_empty(path: str) -> String uses [Alloc, Fs] {
+    match Fs.read_to_string(path) {
+        Ok(s) => { return s },
+        Err(_) => {},
+    }
+    return "".to_string()
+}
+
+// The text of `key` in `[section]`, or empty.
+pub fn proj_manifest_value(src: str, section: str, key: str) -> String uses [Alloc] {
+    let mut is_here = false
+    let mut from: usize = 0
+    while from < src.len() {
+        let to = tc_find_byte(src, 0x0A, from)
+        let line = src.slice(from, to).trim()
+        from = to + 1
+        if line.starts_with("[") {
+            is_here = line.starts_with(String.concat(["[", section, "]"]).as_str())
+            continue
+        }
+        let eq = tc_find_byte(line, 0x3D, 0)
+        if is_here && eq < line.len() && ast_str_eq(line.slice(0, eq).trim(), key) {
+            let at = proj_skip_ws(line, eq + 1, line.len())
+            let mut next: usize = at
+            match proj_scan_string(line, at, line.len(), inout next) {
+                Some(v) => return v,
+                None => return "".to_string(),
+            }
+        }
+    }
+    return "".to_string()
 }
 
 fn proj_parse_usize(s: str) -> usize {

@@ -452,6 +452,37 @@ Functions need no contract for this: in `while i < v.len() { t = t + v[i]; i = i
 
 `faroc audit --baseline <old> <new>` exits non-zero if the new version promises less or demands more than the old one. Clauses are compared by meaning, so renaming a parameter or rewriting a condition is accepted, while replacing an `ensure` with `true` is reported as `ENSURE_WEAKENED`. A clause Z3 cannot compare must be unchanged. A changed function, method, constant or static that a contract uses is reported as `CONTRACT_HELPER_CHANGED`.
 
+### Dependencies
+
+```toml
+[registry]
+url = "https://example.com/faro-registry.git"
+
+[dependencies]
+json = "1.2"                                        # from the registry: 1.2.0 or later, below 2.0.0
+http = { version = "0.4", allow_caps = ["Net"] }    # 0.4.0 or later, below 0.5.0
+util = "../util"                                    # a directory
+tool = { git = "https://example.com/tool.git", rev = "v1.0" }
+```
+
+```bash
+faroc pkg add json              # the newest version; json@1.2 for the lowest that is enough
+faroc pkg update                # raises the versions in faro.toml to the newest compatible ones
+faroc pkg search js
+faroc pkg lock                  # writes faro.lock, which --frozen builds and `pkg verify` check
+```
+
+A program holds every package once. Its version is the lowest that is enough for all who ask for it, so the same manifests always give the same versions. If two packages need versions that do not fit each other, the build stops and names both. Only the `[registry]` of the program itself counts, not those of its dependencies.
+
+A registry is a git repository with one text file for each package, `index/<name>`, and one line in it for each version: version, commit, SHA-256, directory, address. The code stays in the repositories of its authors, and must have the recorded SHA-256. To publish, clone the registry and run:
+
+```bash
+faroc pkg publish ../registry .             # one commit in the clone; push it, or open a pull request
+faroc pkg yank ../registry json 1.3.0       # no new program picks this version
+```
+
+`publish` refuses code that does not compile, uncommitted changes, a version that exists already, and dependencies that are not from a registry. `yank` also stops programs that need that version and have no compatible later one. There is no public registry yet.
+
 ### Bill of materials (`faroc audit --sbom`)
 
 `faroc audit --sbom <pkg_dir>` prints a CycloneDX 1.5 JSON document that lists the package and all its dependencies. Each entry has the SHA-256 that `faro.lock` records, the capabilities its functions declare, and its number of `unsafe` blocks. The same sources always give the same bytes.

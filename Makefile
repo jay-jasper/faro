@@ -19,6 +19,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/elab.faro \
 	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
+	compiler/faroc/src/registry.faro \
 	compiler/faroc/src/lsp.faro \
 	compiler/faroc/src/model.faro \
 	compiler/faroc/src/verify.faro \
@@ -39,6 +40,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/elab.faro \
 	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
+	compiler/faroc/src/registry.faro \
 	compiler/faroc/src/lsp.faro \
 	compiler/faroc/src/model.faro \
 	compiler/faroc/src/verify.faro \
@@ -355,7 +357,7 @@ test-sbom: build/faroc
 	@mkdir -p build
 	./build/faroc audit --sbom examples/production_service > build/sbom.json
 	./build/faroc audit --sbom examples/production_service | cmp - build/sbom.json
-	python3 -c "import json; d = json.load(open('build/sbom.json')); c = d['components'] + [d['metadata']['component']]; r = {x['bom-ref'] for x in c}; assert len(r) == len(c) == 11 and all(len(x['hashes'][0]['content']) == 64 for x in c); assert {x['ref'] for x in d['dependencies']} == r and all(set(x['dependsOn']) <= r for x in d['dependencies'])"
+	python3 tools/check_sbom.py build/sbom.json
 
 test-obj-cache: build/faroc
 	@rm -rf build/objcache && mkdir -p build/objcache && cp examples/verified_ai/verified_math.faro build/objcache/m.faro
@@ -382,6 +384,7 @@ test-diff: build/faroc
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 2
 
 test-pkg: build/faroc
+	python3 tools/pkg_test.py ./build/faroc
 	@rm -rf build/pkg_test
 	@mkdir -p build/pkg_test/dep_repo/src build/pkg_test/app/src
 	@printf '[package]\nname = "dep_repo"\nversion = "0.1.0"\nkind = "lib"\n' > build/pkg_test/dep_repo/faro.toml
@@ -402,7 +405,7 @@ test-pkg: build/faroc
 	@grep -Eq '^sha256 = "[0-9a-f]{64}"$$' build/pkg_test/app/faro.lock
 	./build/faroc build --frozen --rt runtime -o build/pkg_test/app_bin build/pkg_test/app
 	./build/faroc check --frozen build/pkg_test/app
-	@printf ' ' >> build/pkg_test/app/.faro_cache/git/dep_repo/src/lib.faro
+	@for f in build/pkg_test/app/.faro_cache/git/dep_repo-*/src/lib.faro; do printf ' ' >> $$f; done
 	@if ./build/faroc pkg verify build/pkg_test/app; then echo "tampered dependency not detected"; exit 1; fi
 	@if ./build/faroc build --frozen --rt runtime -o build/pkg_test/app_bin build/pkg_test/app; then echo "--frozen accepted a tampered dependency"; exit 1; fi
 	@rm build/pkg_test/app/faro.lock
@@ -477,7 +480,15 @@ install: build/faroc
 	cp -R runtime $(PREFIX)/share/faro/runtime
 	cp -R std $(PREFIX)/share/faro/std
 
-dist: build/faroc
+# What a release holds: the compiler and every std package.
+sbom: build/faroc
+	@rm -rf build/release_sbom && mkdir -p build/release_sbom
+	@{ printf '[package]\nname = "faro"\nversion = "$(DIST_VERSION)"\n\n[dependencies]\nfaroc = "../../compiler/faroc"\n'; \
+		for d in std/*/; do printf '%s = "../../%s"\n' "$$(basename $$d)" "$${d%/}"; done; } > build/release_sbom/faro.toml
+	./build/faroc audit --sbom build/release_sbom > build/faro-$(DIST_VERSION)-sbom.json
+	python3 tools/check_sbom.py build/faro-$(DIST_VERSION)-sbom.json
+
+dist: build/faroc sbom
 	@rm -rf build/faro-$(DIST_VERSION)-dist build/faro-$(DIST_VERSION)-dist.tar.gz
 	@mkdir -p build/faro-$(DIST_VERSION)-dist/bin build/faro-$(DIST_VERSION)-dist/bootstrap build/faro-$(DIST_VERSION)-dist/editors
 	cp build/faroc build/faro-$(DIST_VERSION)-dist/bin/faroc

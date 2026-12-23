@@ -59,11 +59,17 @@ fn mcp_parse_code(code: str) -> Program uses [Alloc] {
     return prog
 }
 
-fn mcp_parse_paths(raw_path: str) -> Program uses [Alloc, Fs] {
+fn mcp_parse_paths(raw_path: str) -> Program uses [Alloc, Fs, Process] {
     let mut raw: Vec<String> = Vec.new()
     raw.push(raw_path.to_string())
-    let files = expand_input_paths(raw, false)
+    let mut policies: Vec<DepCapPolicy> = Vec.new()
+    let mut err = "".to_string()
+    let files = expand_input_paths_opts(raw, false, false, inout policies, inout err)
     let mut prog = program_new()
+    if err.len() > 0 {
+        ast_set_error_at(inout prog, err.as_str(), 0, 0)
+        return prog
+    }
     if files.len() == 0 {
         ast_set_error_at(inout prog, "no .faro input files found", 0, 0)
         return prog

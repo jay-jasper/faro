@@ -1,0 +1,543 @@
+// Packages by version. A registry is a git repository with one file for each package, `index/<name>`,
+// and in it one line for each version:
+//
+//     <version> <commit> <sha256> <directory> <git address> [yanked]
+//
+// The code stays in the repositories of its authors. The hash is the one that faro.lock records, so
+// neither the author nor the host can change a version after it is in the registry.
+//
+// Every package is in a program once. Its version is the lowest that is enough for all the packages
+// that ask for it, so the same manifests give the same versions, also after new ones come out.
+
+pub struct RegEntry {
+    pub version: String,
+    pub rev: String,
+    pub sha256: String,
+    // Where the package is in its repository; "." for the top.
+    pub dir: String,
+    pub url: String,
+    pub is_yanked: bool,
+}
+
+// A package that the program uses, at one version.
+pub struct RegPick {
+    pub name: String,
+    pub version: String,
+    pub dir: String,
+    // Who asked for this version, for messages.
+    pub asked_by: String,
+}
+
+pub struct RegState {
+    // The address of the registry, and the local copy of it.
+    pub url: String,
+    pub index: String,
+    pub picks: Vec<RegPick>,
+}
+
+pub fn reg_no_state() -> RegState uses [Alloc] {
+    return RegState(url: "".to_string(), index: "".to_string(), picks: Vec.new())
+}
+
+// The three numbers of `1.2.3`; `1` and `1.2` stand for `1.0.0` and `1.2.0`. Empty if it is no version.
+pub fn reg_version(text: str) -> Vec<i64> uses [Alloc] {
+    let none: Vec<i64> = Vec.new()
+    let mut out: Vec<i64> = Vec.new()
+    let mut from: usize = 0
+    while from <= text.len() {
+        let to = tc_find_byte(text, 0x2E, from)
+        let part = text.slice(from, to)
+        for b in part.bytes() {
+            if !proj_is_digit(b) {
+                return none
+            }
+        }
+        if part.len() == 0 || part.len() > 9 || out.len() == 3 || (part.len() > 1 && part.byte_at(0) == 0x30) {
+            return none
+        }
+        out.push(i64.from_usize(proj_parse_usize(part)))
+        from = to + 1
+    }
+    while out.len() < 3 {
+        out.push(0)
+    }
+    return out
+}
+
+pub fn reg_is_version(text: str) -> bool uses [Alloc] {
+    return reg_version(text).len() == 3
+}
+
+pub fn reg_less(a: str, b: str) -> bool uses [Alloc] {
+    let x = reg_version(a)
+    let y = reg_version(b)
+    for i in 0..3 {
+        if x[i] != y[i] {
+            return x[i] < y[i]
+        }
+    }
+    return false
+}
+
+// Whether code for one version can use the other: the first number that is not zero is the same.
+pub fn reg_compatible(a: str, b: str) -> bool uses [Alloc] {
+    let x = reg_version(a)
+    let y = reg_version(b)
+    for i in 0..3 {
+        if x[i] != y[i] {
+            return false
+        }
+        if x[i] != 0 {
+            return true
+        }
+    }
+    return true
+}
+
+// git with the rules for addresses that come from somebody else: `ext::` would run any command.
+fn reg_git(args: Vec<String>, inout out: String) -> bool uses [Alloc, Process] {
+    let mut all: Vec<String> = ["-c".to_string(), "protocol.ext.allow=never".to_string()]
+    for a in args {
+        all.push(a)
+    }
+    match Process.exec("git", all) {
+        Ok(res) => {
+            out = if res.code == 0 { res.stdout } else { res.stderr }
+            return res.code == 0
+        },
+        Err(_) => {
+            out = "git not found".to_string()
+            return false
+        },
+    }
+}
+
+fn reg_git_in(dir: str, args: Vec<String>, inout out: String) -> bool uses [Alloc, Process] {
+    let mut all: Vec<String> = ["-C".to_string(), dir.to_string()]
+    for a in args {
+        all.push(a)
+    }
+    return reg_git(all, inout out)
+}
+
+// Puts one commit of a repository at `dest`. The directory appears only when it is complete.
+pub fn reg_checkout(url: str, rev: str, dest: str, what: str, inout err_msg: String) uses [Alloc, Fs, Process] {
+    if url.starts_with("-") || rev.starts_with("-") {
+        err_msg = String.concat(["git clone failed for dependency '", what, "': the address or revision starts with '-'"])
+        return
+    }
+    match Fs.create_dir_all(lsp_parent_dir(dest).as_str()) {
+        Ok(_) => {},
+        Err(_) => {
+            err_msg = String.concat("failed to create git cache directory: ", lsp_parent_dir(dest).as_str())
+            return
+        },
+    }
+    // Keeps the cache out of the repository of the program.
+    let cache = lsp_find_substr(dest, ".faro_cache/", 0)
+    if cache >= 0 {
+        let _ = Fs.write(String.concat(dest.slice(0, usize.from_i64(cache) + 12), ".gitignore").as_str(), "*\n")
+    }
+    let tmp = String.concat(dest, ".tmp")
+    reg_remove_tree(tmp.as_str())
+    let mut out = "".to_string()
+    if !reg_git(["clone".to_string(), "--quiet".to_string(), "--".to_string(), url.to_string(), tmp], inout out) {
+        err_msg = String.concat(["git clone failed for dependency '", what, "': ", out.as_str()])
+        return
+    }
+    if !reg_git_in(tmp.as_str(), ["checkout".to_string(), "--quiet".to_string(), "--detach".to_string(), rev.to_string()], inout out) {
+        err_msg = String.concat(["git checkout failed for dependency '", what, "' at rev '", rev, "': ", out.as_str()])
+        return
+    }
+    match Fs.rename(tmp.as_str(), dest) {
+        Ok(_) => {},
+        // Another faroc was faster.
+        Err(_) => { if !Fs.is_dir(dest) { err_msg = String.concat("failed to write ", dest) } },
+    }
+}
+
+// Only for the unfinished checkouts of `reg_checkout`.
+fn reg_remove_tree(dir: str) uses [Alloc, Fs] {
+    match Fs.read_dir(dir) {
+        Ok(names) => {
+            for name in names {
+                let path = String.concat([dir, "/", name.as_str()])
+                match Fs.remove_file(path.as_str()) {
+                    Ok(_) => {},
+                    Err(_) => reg_remove_tree(path.as_str()),
+                }
+            }
+        },
+        Err(_) => {},
+    }
+    let _ = Fs.remove_dir(dir)
+}
+
+fn reg_fields(line: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let mut from: usize = 0
+    while from < line.len() {
+        let to = tc_find_byte(line, 0x20, from)
+        if to > from {
+            out.push(line.slice(from, to).to_string())
+        }
+        from = to + 1
+    }
+    return out
+}
+
+pub fn reg_parse_index(text: str) -> Vec<RegEntry> uses [Alloc] {
+    let mut out: Vec<RegEntry> = Vec.new()
+    let mut from: usize = 0
+    while from < text.len() {
+        let to = tc_find_byte(text, 0x0A, from)
+        let f = reg_fields(text.slice(from, to))
+        if f.len() >= 5 && reg_is_version(f[0].as_str()) {
+            out.push(RegEntry(version: f[0], rev: f[1], sha256: f[2], dir: f[3], url: f[4], is_yanked: f.len() > 5 && ast_str_eq(f[5].as_str(), "yanked")))
+        }
+        from = to + 1
+    }
+    return out
+}
+
+fn reg_read(index: str, name: str) -> Vec<RegEntry> uses [Alloc, Fs] {
+    match Fs.read_to_string(String.concat([index, "/index/", name]).as_str()) {
+        Ok(text) => return reg_parse_index(text.as_str()),
+        Err(_) => return Vec.new(),
+    }
+}
+
+pub fn reg_names(index: str) -> Vec<String> uses [Alloc, Fs] {
+    let mut names: Vec<String> = Vec.new()
+    match Fs.read_dir(String.concat(index, "/index").as_str()) {
+        Ok(found) => { names = found },
+        Err(_) => {},
+    }
+    proj_sort_strings(inout names)
+    return names
+}
+
+// The lowest version that is enough for `want`, or the highest one; -1 if there is none.
+pub fn reg_best(entries: Vec<RegEntry>, want: str, highest: bool) -> i64 uses [Alloc] {
+    let mut best: i64 = -1
+    for i in 0..entries.len() {
+        let v = entries[i].version.as_str()
+        if entries[i].is_yanked || (want.len() > 0 && (reg_less(v, want) || !reg_compatible(v, want))) {
+            continue
+        }
+        if best < 0 || (if highest { reg_less(entries[usize.from_i64(best)].version.as_str(), v) } else { reg_less(v, entries[usize.from_i64(best)].version.as_str()) }) {
+            best = i64.from_usize(i)
+        }
+    }
+    return best
+}
+
+// The registry that the manifest in `root` names, with a local copy.
+pub fn reg_open(root: str, frozen: bool, inout err_msg: String) -> RegState uses [Alloc, Fs, Process] {
+    let mut st = reg_no_state()
+    match Fs.read_to_string(proj_join(root, "faro.toml").as_str()) {
+        Ok(src) => { st.url = proj_manifest_value(src.as_str(), "registry", "url") },
+        Err(_) => {},
+    }
+    if st.url.len() == 0 {
+        err_msg = "a dependency has a version, but faro.toml names no registry; add:\n\n[registry]\nurl = \"<git address>\"".to_string()
+        return st
+    }
+    st.index = proj_join(root, String.concat(".faro_cache/registry/", proj_sha256_hex(st.url.as_str()).as_str().slice(0, 16)).as_str())
+    if !Fs.is_dir(st.index.as_str()) {
+        if frozen {
+            err_msg = "frozen build error: the registry is not cached locally (network/git fetch forbidden under --frozen)".to_string()
+            return st
+        }
+        let from = if proj_is_local_rel_git_url(st.url.as_str()) { proj_join(root, st.url.as_str()) } else { st.url }
+        reg_checkout(from.as_str(), "HEAD", st.index.as_str(), "registry", inout err_msg)
+    }
+    return st
+}
+
+// Gets what is new in the registry.
+pub fn reg_refresh(st: RegState, inout err_msg: String) uses [Alloc, Process] {
+    let mut out = "".to_string()
+    if !reg_git_in(st.index.as_str(), ["fetch".to_string(), "--quiet".to_string(), "origin".to_string(), "HEAD".to_string()], inout out) || !reg_git_in(st.index.as_str(), ["checkout".to_string(), "--quiet".to_string(), "--detach".to_string(), "FETCH_HEAD".to_string()], inout out) {
+        err_msg = String.concat("cannot update the registry: ", out.as_str())
+    }
+}
+
+fn reg_pick_of(st: RegState, name: str) -> i64 {
+    for i in 0..st.picks.len() {
+        if ast_str_eq(st.picks[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+    }
+    return -1
+}
+
+// The directory of the version that the program uses.
+pub fn reg_dir(st: RegState, name: str) -> String {
+    let at = reg_pick_of(st, name)
+    return if at < 0 { "".to_string() } else { st.picks[usize.from_i64(at)].dir }
+}
+
+pub fn reg_source(st: RegState, name: str) -> String uses [Alloc] {
+    let at = reg_pick_of(st, name)
+    return if at < 0 { "".to_string() } else { String.concat([st.url.as_str(), "#", name, "@", st.picks[usize.from_i64(at)].version.as_str()]) }
+}
+
+// Gets one version, and compares it with the hash in the registry.
+fn reg_fetch(root: str, name: str, e: RegEntry, frozen: bool, inout err_msg: String) -> String uses [Alloc, Fs, Process] {
+    let dest = proj_join(root, String.concat([".faro_cache/pkgs/", name, "-", e.version.as_str()]).as_str())
+    if !Fs.is_dir(dest.as_str()) {
+        if frozen {
+            err_msg = String.concat(["frozen build error: '", name, "' ", e.version.as_str(), " is not cached locally (network/git fetch forbidden under --frozen)"])
+            return dest
+        }
+        reg_checkout(e.url.as_str(), e.rev.as_str(), dest.as_str(), name, inout err_msg)
+        if err_msg.len() > 0 {
+            return dest
+        }
+    }
+    let dir = proj_join(dest.as_str(), e.dir.as_str())
+    if !dir.as_str().starts_with(dest.as_str()) {
+        err_msg = String.concat(["the registry names a directory outside of '", name, "'"])
+        return dest
+    }
+    let mut files: usize = 0
+    let mut sha = "".to_string()
+    let _ = proj_hash_package(dir.as_str(), inout files, inout sha, inout err_msg)
+    if err_msg.len() == 0 && !ast_str_eq(sha.as_str(), e.sha256.as_str()) {
+        err_msg = String.concat(["'", name, "' ", e.version.as_str(), " is not what the registry has: expected sha256 ", e.sha256.as_str(), ", got ", sha.as_str(), " in ", dir.as_str()])
+    }
+    return dir
+}
+
+struct RegWalk {
+    dir: String,
+    // The package there, for messages.
+    name: String,
+}
+
+// Chooses a version for each package that the manifests ask for, starting with the one in `root`.
+pub fn reg_resolve(root: str, frozen: bool, inout err_msg: String) -> RegState uses [Alloc, Fs, Process] {
+    let mut st = reg_no_state()
+    let mut todo: Vec<RegWalk> = [RegWalk(dir: root.to_string(), name: "this package".to_string())]
+    let mut seen: Vec<String> = Vec.new()
+    let mut next: usize = 0
+    let mut is_fresh = frozen
+    while next < todo.len() {
+        let here = todo[next]
+        next = next + 1
+        if proj_contains_str(seen, here.dir.as_str()) {
+            continue
+        }
+        seen.push(here.dir)
+        let mut pkg = "".to_string()
+        let mut version = "".to_string()
+        let src = proj_read_or_empty(proj_join(here.dir.as_str(), "faro.toml").as_str())
+        for dep in proj_parse_manifest(src.as_str(), inout pkg, inout version) {
+            if dep.version.len() == 0 {
+                let dir = if dep.is_git { proj_resolve_git_dep(root, here.dir.as_str(), dep, frozen, inout err_msg) } else { proj_join(here.dir.as_str(), dep.path_or_url.as_str()) }
+                if err_msg.len() > 0 {
+                    return st
+                }
+                todo.push(RegWalk(dir: dir, name: dep.name))
+                continue
+            }
+            if st.index.len() == 0 {
+                st = reg_open(root, frozen, inout err_msg)
+                if err_msg.len() > 0 {
+                    return st
+                }
+            }
+            let name = dep.name.as_str()
+            let at = reg_pick_of(st, name)
+            if at >= 0 {
+                let old = st.picks[usize.from_i64(at)]
+                if !reg_compatible(old.version.as_str(), dep.version.as_str()) {
+                    err_msg = String.concat([old.asked_by.as_str(), " needs '", name, "' ", old.version.as_str(), ", and ", here.name.as_str(), " needs ", dep.version.as_str(), "; a program can hold only one of them"])
+                    return st
+                }
+                if !reg_less(old.version.as_str(), dep.version.as_str()) {
+                    continue
+                }
+            }
+            let mut entries = reg_read(st.index.as_str(), name)
+            let mut best = reg_best(entries, dep.version.as_str(), false)
+            if best < 0 && !is_fresh {
+                // It may be newer than the local copy of the registry.
+                is_fresh = true
+                reg_refresh(st, inout err_msg)
+                if err_msg.len() > 0 {
+                    return st
+                }
+                entries = reg_read(st.index.as_str(), name)
+                best = reg_best(entries, dep.version.as_str(), false)
+            }
+            if best < 0 {
+                err_msg = String.concat(["the registry has no version of '", name, "' that is enough for ", dep.version.as_str(), ", which ", here.name.as_str(), " needs"])
+                return st
+            }
+            let e = entries[usize.from_i64(best)]
+            let dir = reg_fetch(root, name, e, frozen, inout err_msg)
+            if err_msg.len() > 0 {
+                return st
+            }
+            let pick = RegPick(name: dep.name, version: e.version, dir: dir, asked_by: here.name)
+            if at >= 0 {
+                st.picks[usize.from_i64(at)] = pick
+            } else {
+                st.picks.push(pick)
+            }
+            todo.push(RegWalk(dir: dir, name: dep.name))
+        }
+    }
+    return st
+}
+
+// The manifest with `name` at `version`: in place if it is there, or else as the first dependency.
+pub fn reg_set_dependency(src: str, name: str, version: str) -> String uses [Alloc] {
+    let mut out = StringBuilder.new()
+    let mut in_deps = false
+    let mut is_done = false
+    let mut header: i64 = -1
+    let mut from: usize = 0
+    while from < src.len() {
+        let to = tc_find_byte(src, 0x0A, from)
+        let line = src.slice(from, to)
+        from = to + 1
+        let text = line.trim()
+        if text.starts_with("[") {
+            in_deps = text.starts_with("[dependencies]")
+        }
+        let eq = tc_find_byte(line, 0x3D, 0)
+        if in_deps && !is_done && eq < line.len() && ast_str_eq(line.slice(0, eq).trim(), name) {
+            is_done = true
+            // `x = "1.0"` or `x = { version = "1.0", ... }`
+            let key = lsp_find_substr(line, "version", eq)
+            let q = tc_find_byte(line, 0x22, if key >= 0 { usize.from_i64(key) } else { eq })
+            if q < line.len() {
+                let end = tc_find_byte(line, 0x22, q + 1)
+                out.push_str(String.concat([line.slice(0, q + 1), version, line.slice(end, line.len()), "\n"]).as_str())
+                continue
+            }
+        }
+        out.push_str(line)
+        out.push_str("\n")
+        if text.starts_with("[dependencies]") {
+            header = i64.from_usize(out.len())
+        }
+    }
+    let all = out.finish()
+    if is_done {
+        return all
+    }
+    let row = String.concat([name, " = \"", version, "\"\n"])
+    if header < 0 {
+        return String.concat([all.as_str(), "\n[dependencies]\n", row.as_str()])
+    }
+    let at = usize.from_i64(header)
+    return String.concat([all.as_str().slice(0, at), row.as_str(), all.as_str().slice(at, all.len())])
+}
+
+fn reg_line_of(e: RegEntry) -> String uses [Alloc] {
+    return String.concat([e.version.as_str(), " ", e.rev.as_str(), " ", e.sha256.as_str(), " ", e.dir.as_str(), " ", e.url.as_str(), if e.is_yanked { " yanked\n" } else { "\n" }])
+}
+
+fn reg_write_entry(registry: str, name: str, entries: Vec<RegEntry>, message: str, inout err_msg: String) uses [Alloc, Fs, Process] {
+    let mut sb = StringBuilder.new()
+    for e in entries {
+        sb.push_str(reg_line_of(e).as_str())
+    }
+    let _ = Fs.create_dir_all(proj_join(registry, "index").as_str())
+    let rel = String.concat("index/", name)
+    match Fs.write(proj_join(registry, rel.as_str()).as_str(), sb.finish().as_str()) {
+        Ok(_) => {},
+        Err(_) => {
+            err_msg = String.concat(["cannot write ", rel.as_str(), " in ", registry])
+            return
+        },
+    }
+    let mut out = "".to_string()
+    if !reg_git_in(registry, ["add".to_string(), "--".to_string(), rel], inout out) || !reg_git_in(registry, ["commit".to_string(), "--quiet".to_string(), "-m".to_string(), message.to_string(), "--".to_string(), rel], inout out) {
+        err_msg = String.concat("cannot commit to the registry: ", out.as_str())
+    }
+}
+
+// Adds the package in `dir` to a local clone of a registry, as one commit. Pushes nothing.
+pub fn reg_publish(registry: str, dir: str, inout err_msg: String) -> String uses [Alloc, Fs, Process] {
+    let none = "".to_string()
+    let mut name = "".to_string()
+    let mut version = "".to_string()
+    let src = proj_read_or_empty(proj_join(dir, "faro.toml").as_str())
+    let deps = proj_parse_manifest(src.as_str(), inout name, inout version)
+    let mut is_name = name.len() > 0
+    for b in name.as_str().bytes() {
+        is_name = is_name && proj_is_bare_char(b)
+    }
+    // `1.2` in a manifest that others ask for by version is one version, not many.
+    if !is_name || !reg_is_version(version.as_str()) || reg_fields(version.as_str()).len() != 1 || !version.as_str().contains(".") {
+        err_msg = "faro.toml needs a 'name' of letters, digits, '-' and '_', and a 'version' such as \"1.2.3\"".to_string()
+        return none
+    }
+    for dep in deps {
+        if dep.version.len() == 0 {
+            err_msg = String.concat(["'", dep.name.as_str(), "' has no version; a published package can depend only on packages of the registry"])
+            return none
+        }
+    }
+    let entries0 = reg_read(registry, name.as_str())
+    for e in entries0 {
+        if !reg_less(e.version.as_str(), version.as_str()) && !reg_less(version.as_str(), e.version.as_str()) {
+            err_msg = String.concat(["the registry has '", name.as_str(), "' ", version.as_str(), " already; a version never changes"])
+            return none
+        }
+    }
+    let mut out = "".to_string()
+    if !reg_git_in(dir, ["status".to_string(), "--porcelain".to_string(), "--".to_string(), ".".to_string()], inout out) || out.len() > 0 {
+        err_msg = String.concat("commit the package first: ", out.as_str())
+        return none
+    }
+    if !reg_git_in(dir, ["rev-parse".to_string(), "HEAD".to_string()], inout out) {
+        err_msg = out
+        return none
+    }
+    let rev = out.as_str().trim().to_string()
+    if !reg_git_in(dir, ["rev-parse".to_string(), "--show-prefix".to_string()], inout out) {
+        err_msg = out
+        return none
+    }
+    let prefix = out.as_str().trim()
+    let sub = if prefix.len() == 0 { ".".to_string() } else { proj_normalize_path(prefix) }
+    if !reg_git_in(dir, ["remote".to_string(), "get-url".to_string(), "origin".to_string()], inout out) {
+        err_msg = "the repository of the package has no remote 'origin', where others can get it".to_string()
+        return none
+    }
+    let url = out.as_str().trim().to_string()
+    if url.as_str().contains(" ") || sub.as_str().contains(" ") {
+        err_msg = "the address and the directory of the package can hold no space".to_string()
+        return none
+    }
+    let mut files: usize = 0
+    let mut sha = "".to_string()
+    let _ = proj_hash_package(dir, inout files, inout sha, inout err_msg)
+    if err_msg.len() > 0 {
+        return none
+    }
+    let mut entries = entries0
+    entries.push(RegEntry(version: version, rev: rev, sha256: sha, dir: sub, url: url, is_yanked: false))
+    let what = String.concat([name.as_str(), " ", version.as_str()])
+    reg_write_entry(registry, name.as_str(), entries, what.as_str(), inout err_msg)
+    return what
+}
+
+// Marks a version, so that no program starts to use it.
+pub fn reg_yank(registry: str, name: str, version: str, inout err_msg: String) uses [Alloc, Fs, Process] {
+    let mut entries = reg_read(registry, name)
+    for i in 0..entries.len() {
+        if ast_str_eq(entries[i].version.as_str(), version) && !entries[i].is_yanked {
+            entries[i].is_yanked = true
+            reg_write_entry(registry, name, entries, String.concat(["yank ", name, " ", version]).as_str(), inout err_msg)
+            return
+        }
+    }
+    err_msg = String.concat(["the registry has no '", name, "' ", version, " to yank"])
+}
