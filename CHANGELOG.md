@@ -50,6 +50,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc build --emit=x64-obj`, `--emit=x64-elf` and `--emit=arm64-elf` write objects for Intel Macs and for Linux. All native objects come from one code generator, which gives registers to the locals that are used most.
 - `faroc build --emit=wasi` compiles a program with text and console output into a module that a WASI host runs.
 - Large programs are compiled in parts, up to four at a time, and `.faro-cache/obj` keeps each part. After a change inside one function only its part is compiled again: for `faroc` itself 3.5 s instead of 20.8 s, and 9.8 s from scratch.
+- Reading, writing and extending a `Vec` no longer calls the runtime for each element. Loops over lists take about a third of the time.
+- `--verify-elide` also removes checks in functions without a contract, and the bounds checks of `Vec`.
+- `make test-perf` fails if a program executes over 5 % more instructions than with the compiler of another git revision (`PERF_BASE`, by default `origin/main`).
 - `faroc audit --sbom <pkg_dir>` prints a reproducible CycloneDX 1.5 SBOM with the source hash, capabilities and unsafe blocks of every package.
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
 
@@ -68,6 +71,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `f64.from_f32(x) == 0.1` compiles with clang, which rejected the generated C.
+- Emptying a full `.faro-cache/obj` no longer deletes what another `faroc` is writing there.
 - Operands and arguments run from left to right: `x + f(inout x)` read `x` after `f` had changed it.
 - A float that does not fit the integer type it is converted to traps. The result used to be undefined.
 - `?` checks the `ensure` clauses of the function that it leaves.

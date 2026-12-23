@@ -1320,11 +1320,11 @@ fn cg_gen_lvalue_ptr(prog: Program, inout cg: Cg, expr_id: i64, inout out: Strin
         let mut sb = StringBuilder.new()
         sb.push_str("((")
         sb.push_str(elem_c.as_str())
-        sb.push_str(" *)faro_vec_get_mut(")
+        sb.push_str(" *)faro_vec_at_mut(")
         sb.push_str(vec_ptr.c_expr.as_str())
         sb.push_str(", (size_t)(")
         sb.push_str(idx_res.c_expr.as_str())
-        sb.push_str("), ")
+        sb.push_str(tc_cat("), sizeof(", elem_c.as_str(), "), ", "", "").as_str())
         sb.push_str(cg.at.as_str())
         sb.push_str("))")
         return ExprRes(c_expr: sb.finish(), ty: elem_ty)
@@ -3489,7 +3489,7 @@ fn cg_scan_mutated_expr(prog: Program, rule: i64, expr_id: i64, inout names: Vec
     if e.kind == ExprKind.ExprInoutArg {
         cg_note_mutated(prog, e.left, inout names)
     }
-    if e.kind == ExprKind.ExprMethod && (rule == 0 || !cg_is_read_method(e.name.as_str())) && (rule < 2 || cg_method_writes(prog, e.name.as_str())) {
+    if e.kind == ExprKind.ExprMethod && (rule <= 0 || !cg_is_read_method(e.name.as_str())) && (rule < 2 || cg_method_writes(prog, e.name.as_str())) {
         cg_note_mutated(prog, e.left, inout names)
     }
     if e.kind == ExprKind.ExprMatch {
@@ -3544,6 +3544,7 @@ fn cg_scan_mutated_arms(prog: Program, rule: i64, start: i64, len: i64, inout na
     }
 }
 
+// With a rule below 0, `xs[i] = v` does not count: the length of `xs` stays.
 fn cg_scan_mutated_range(prog: Program, rule: i64, start: i64, len: i64, inout names: Vec<String>) {
     let mut i: i64 = 0
     while i < len {
@@ -3557,12 +3558,13 @@ fn cg_scan_mutated_range(prog: Program, rule: i64, start: i64, len: i64, inout n
             cg_note_mutated(prog, s.expr, inout names)
         }
         if s.kind == StmtKind.StmtAssign || s.kind == StmtKind.StmtFieldAssign || s.kind == StmtKind.StmtIndexAssign {
-            if s.name.len() > 0 && cg_find_str_in(names, s.name.as_str()) < 0 {
+            let keeps_len = rule < 0 && s.kind == StmtKind.StmtIndexAssign && (s.target_expr < 0 || prog.exprs[usize.from_i64(s.target_expr)].kind == ExprKind.ExprIdent)
+            if s.name.len() > 0 && !keeps_len && cg_find_str_in(names, s.name.as_str()) < 0 {
                 names.push(s.name)
             }
             if s.kind == StmtKind.StmtFieldAssign {
                 cg_note_mutated(prog, s.idx_expr, inout names)
-            } else if s.kind == StmtKind.StmtIndexAssign {
+            } else if s.kind == StmtKind.StmtIndexAssign && !keeps_len {
                 cg_note_mutated(prog, s.target_expr, inout names)
             }
         }
@@ -3677,13 +3679,9 @@ fn cg_borrow_place_expr(prog: Program, inout cg: Cg, expr_id: i64, inout out: St
     out.push_str(ptr_tmp.as_str())
     out.push_str(" = (const ")
     out.push_str(elem_c.as_str())
-    out.push_str(" *)faro_vec_get(")
-    out.push_str(base.c_expr.as_str())
-    out.push_str(", (size_t)(")
-    out.push_str(idx_res.c_expr.as_str())
-    out.push_str("), ")
-    out.push_str(cg.at.as_str())
-    out.push_str(");\n")
+    out.push_str(" *)")
+    out.push_str(cg_vec_at(cg, e.bool_val, base.c_expr.as_str(), idx_res.c_expr.as_str(), elem_c.as_str()).as_str())
+    out.push_str(";\n")
     sb.push_str("(*")
     sb.push_str(ptr_tmp.as_str())
     sb.push_str(")")
@@ -3799,6 +3797,23 @@ fn cg_gen_slice_elem(prog: Program, inout cg: Cg, e: ExprNode, sl: str, elem_ty:
     return tc_cat("(((const ", cg_c_type(prog, elem_ty).as_str(), " *)", sl, tc_cat(".ptr)[", idx_tmp.as_str(), "])", "", "").as_str())
 }
 
+fn cg_convert(prog: Program, to: TypeRef, from: ExprRes) -> String {
+    if to.kind == TypeKind.TyF64 && from.ty.kind == TypeKind.TyF32 {
+        // A cast would let clang reject `(double)x == 0.1`, which no float can equal.
+        return tc_cat("faro_f64_from_f32(", from.c_expr.as_str(), ")", "", "")
+    }
+    return tc_cat("((", cg_c_type(prog, to).as_str(), ")(", from.c_expr.as_str(), "))")
+}
+
+// The C address of element `idx` of the vector `v`.
+fn cg_vec_at(cg: Cg, proved: bool, v: str, idx: str, elem_c: str) -> String {
+    let what = tc_cat(v, ", (size_t)(", idx, "), sizeof(", elem_c)
+    if proved {
+        return tc_cat("faro_vec_at_proved(", what.as_str(), "))", "", "")
+    }
+    return tc_cat("faro_vec_at(", what.as_str(), "), ", cg.at.as_str(), ")")
+}
+
 // The C place of element `e.right` of the array at the C place `arr`, after its bounds check.
 fn cg_gen_array_elem(prog: Program, inout cg: Cg, e: ExprNode, arr: str, arr_ty: TypeRef, inout out: StringBuilder, indent: i64) -> String {
     let idx = cg_gen_expr(prog, inout cg, e.right, type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
@@ -3877,13 +3892,9 @@ fn cg_gen_index_expr(prog: Program, inout cg: Cg, expr_id: i64, e: ExprNode, ino
     let mut get_sb = StringBuilder.new()
     get_sb.push_str("(*(const ")
     get_sb.push_str(elem_c.as_str())
-    get_sb.push_str(" *)faro_vec_get(")
-    get_sb.push_str(vec_tmp.as_str())
-    get_sb.push_str(", (size_t)(")
-    get_sb.push_str(idx_res.c_expr.as_str())
-    get_sb.push_str("), ")
-    get_sb.push_str(cg.at.as_str())
-    get_sb.push_str("))")
+    get_sb.push_str(" *)")
+    get_sb.push_str(cg_vec_at(cg, e.bool_val, vec_tmp.as_str(), idx_res.c_expr.as_str(), elem_c.as_str()).as_str())
+    get_sb.push_str(")")
     let get_s = get_sb.finish()
     let dup_s = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)
     cg_push_indent(inout out, indent)
@@ -4526,11 +4537,11 @@ fn cg_gen_array_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Type
     let mut j: usize = 0
     while j < elems_c.len() {
         cg_push_indent(inout out, indent)
-        out.push_str("faro_vec_push(&")
+        out.push_str("faro_vec_add(&")
         out.push_str(arr_tmp.as_str())
         out.push_str(", &")
         out.push_str(elems_c[j].as_str())
-        out.push_str(");\n")
+        out.push_str(tc_cat(", sizeof(", elems_c[j].as_str(), "));\n", "", "").as_str())
         j = j + 1
     }
     return ExprRes(c_expr: arr_tmp, ty: cg_vec_of(list_ty, typed, elem_ty))
@@ -4863,14 +4874,7 @@ fn cg_gen_expr(prog: Program, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, 
         if cg_is_int_kind(e.cast_ty.kind) && (sub.ty.kind == TypeKind.TyF64 || sub.ty.kind == TypeKind.TyF32) {
             return ExprRes(c_expr: cg_float_to_int(cg, e.cast_ty.kind, sub.c_expr.as_str()), ty: e.cast_ty)
         }
-        let c_ty = cg_c_type(prog, e.cast_ty)
-        let mut sb = StringBuilder.new()
-        sb.push_str("((")
-        sb.push_str(c_ty.as_str())
-        sb.push_str(")(")
-        sb.push_str(sub.c_expr.as_str())
-        sb.push_str("))")
-        return ExprRes(c_expr: sb.finish(), ty: e.cast_ty)
+        return ExprRes(c_expr: cg_convert(prog, e.cast_ty, sub), ty: e.cast_ty)
     }
 
     if e.kind == ExprKind.ExprTry {
@@ -6128,12 +6132,7 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             } else if cg_is_int_kind(to_kind) && (r0.ty.kind == TypeKind.TyF64 || r0.ty.kind == TypeKind.TyF32) {
                 sb.push_str(cg_float_to_int(cg, to_kind, r0.c_expr.as_str()).as_str())
             } else {
-                let c_t = cg_c_type(prog, target_ty)
-                sb.push_str("((")
-                sb.push_str(c_t.as_str())
-                sb.push_str(")(")
-                sb.push_str(r0.c_expr.as_str())
-                sb.push_str("))")
+                sb.push_str(cg_convert(prog, target_ty, r0).as_str())
             }
             return ExprRes(c_expr: sb.finish(), ty: target_ty)
         }
@@ -6525,11 +6524,11 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
         out.push_str(r0.c_expr.as_str())
         out.push_str(";\n")
         cg_push_indent(inout out, indent)
-        out.push_str("faro_vec_push(")
+        out.push_str("faro_vec_add(")
         out.push_str(ptr_res.c_expr.as_str())
         out.push_str(", &")
         out.push_str(etmp.as_str())
-        out.push_str(");\n")
+        out.push_str(tc_cat(", sizeof(", ec.as_str(), "));\n", "", "").as_str())
         return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
     }
     if ast_str_eq(mname, "clear") && e.arg_len == 0 {
@@ -7941,6 +7940,18 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         out.push_str(" = ")
         out.push_str(rhs.c_expr.as_str())
         out.push_str(";\n")
+        if cg_is_copy_type(prog, elem_ty) {
+            cg_push_indent(inout out, indent)
+            let at = if s.is_mut {
+                tc_cat("faro_vec_at_mut_proved(", arr_ptr_s.as_str(), ", (size_t)(", idx_res.c_expr.as_str(), "), ")
+            } else {
+                tc_cat("faro_vec_at_mut(", arr_ptr_s.as_str(), ", (size_t)(", idx_res.c_expr.as_str(), "), ")
+            }
+            out.push_str(tc_cat("*(", ec.as_str(), " *)", at.as_str(), "sizeof(").as_str())
+            out.push_str(tc_cat(ec.as_str(), "), ", cg.at.as_str(), ") = ", rhs_tmp.as_str()).as_str())
+            out.push_str(";\n")
+            return false
+        }
         cg_push_indent(inout out, indent)
         out.push_str("faro_vec_set(")
         out.push_str(arr_ptr_s.as_str())
@@ -8236,13 +8247,9 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
         } else {
             get_sb.push_str("(*(const ")
             get_sb.push_str(elem_c.as_str())
-            get_sb.push_str(" *)faro_vec_get(")
-            get_sb.push_str(coll_var.as_str())
-            get_sb.push_str(", ")
-            get_sb.push_str(idx_var.as_str())
-            get_sb.push_str(", ")
-            get_sb.push_str(cg.at.as_str())
-            get_sb.push_str("))")
+            get_sb.push_str(" *)")
+            get_sb.push_str(cg_vec_at(cg, false, coll_var.as_str(), idx_var.as_str(), elem_c.as_str()).as_str())
+            get_sb.push_str(")")
         }
         let get_s = get_sb.finish()
         let dup_e = cg_dup_expr_mode(prog, elem_ty, get_s.as_str(), cg.freestanding)

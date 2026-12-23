@@ -59,3 +59,12 @@ fn an_if_whose_condition_is_a_match_has_a_value() {
     let b: i64 = if true { if if a == 2 { true } else { false } { 5 } else { 6 } } else { 7 }
     assert(b == 5)
 }
+
+@test
+fn test_f32_as_f64_next_to_a_literal() {
+    let x: f32 = 255.9
+    assert(x == 255.9)
+    // No f32 is exactly 255.9, which clang must not take for a mistake.
+    assert(!(f64.from_f32(x) == 255.9))
+    assert(f64.from_f32(0.5) == 0.5)
+}

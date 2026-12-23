@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* Unit representation (ISO C11 forbids zero-sized structs). */
 typedef struct FaroUnit {
@@ -38,6 +39,10 @@ typedef struct FaroRcHeader {
     size_t alloc_size;
     FaroDropFn drop_fn;
 } FaroRcHeader;
+
+/* Set before the first thread starts and never cleared. From then on every count is atomic: marking
+ * single objects misses what they refer to, such as the vectors inside a vector. */
+extern _Atomic bool faro_g_threads;
 
 void *faro_rc_alloc(size_t payload_size, uint32_t tag, FaroDropFn drop_fn);
 void faro_rc_inc(void *payload);
@@ -184,7 +189,11 @@ FaroSlice faro_slice_part(FaroSlice s, size_t start, size_t end, size_t elem_siz
 FaroStr faro_str_concat_slice(FaroSlice parts);
 FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args);
 
-void faro_slice_bounds_check(size_t idx, size_t len, const char *file, uint32_t offset);
+static inline void faro_slice_bounds_check(size_t idx, size_t len, const char *file, uint32_t offset) {
+    if (idx >= len) {
+        faro_trap("bounds", "slice index out of bounds", file, offset);
+    }
+}
 
 /* Element operations descriptor for hosted collections.
  * - dup_elem == NULL: bitwise memcpy(dst, src, elem_size)
@@ -210,7 +219,13 @@ void faro_str_elem_mark_mt(void *elem);
 extern const FaroElemOps FARO_ELEM_OPS_STR;
 
 /* Dynamic array with Perceus RC and FBIP unique-in-place / CoW mutation */
-typedef struct FaroVecInner FaroVecInner;
+typedef struct FaroVecInner {
+    FaroElemOps ops;
+    size_t len;
+    size_t cap;
+    char *data;
+    uint8_t zero_dummy;
+} FaroVecInner;
 
 /* Bindings made by `with` belong to the thread that made them. */
 #define FARO_THREAD_LOCAL _Thread_local
@@ -225,7 +240,9 @@ FaroVec faro_vec_dup(FaroVec v);
 void faro_vec_drop(FaroVec v);
 /* Deep-copies every element via ops.dup_elem into a fresh unique FaroVec. */
 FaroVec faro_vec_copy(FaroVec v);
-size_t faro_vec_len(FaroVec v);
+static inline size_t faro_vec_len(FaroVec v) {
+    return v.inner != NULL ? v.inner->len : 0u;
+}
 bool faro_vec_is_empty(FaroVec v);
 /* A cell is a vector of at most one element that all its owners see change. The first moves *elem in. */
 void faro_cell_set(FaroVec cell, const void *elem);
@@ -246,6 +263,37 @@ void faro_vec_swap(FaroVec *v, size_t i, size_t j, const char *file, uint32_t of
 void faro_vec_set(FaroVec *v, size_t idx, const void *elem, const char *file, uint32_t offset);
 /* Drops all elements in v (mutates in-place if unique, detaches if shared). */
 void faro_vec_clear(FaroVec *v);
+
+/* What compiled code uses: `size` is the size of an element, known when the C is compiled. */
+static inline const void *faro_vec_at(FaroVec v, size_t idx, size_t size, const char *file, uint32_t offset) {
+    faro_slice_bounds_check(idx, faro_vec_len(v), file, offset);
+    return v.inner->data + idx * size;
+}
+/* Only for an index that is proved to be inside. */
+static inline const void *faro_vec_at_proved(FaroVec v, size_t idx, size_t size) {
+    return v.inner->data + idx * size;
+}
+/* False if the vector has other owners, or if threads run: then the slower functions decide. */
+static inline bool faro_vec_is_own(FaroVec v) {
+    const FaroRcHeader *hdr = (const FaroRcHeader *)((const char *)v.inner - sizeof(FaroRcHeader));
+    return hdr->flags == 0u && !atomic_load_explicit(&faro_g_threads, memory_order_relaxed) && hdr->rc == 1;
+}
+static inline void *faro_vec_at_mut(FaroVec *v, size_t idx, size_t size, const char *file, uint32_t offset) {
+    faro_slice_bounds_check(idx, faro_vec_len(*v), file, offset);
+    return faro_vec_is_own(*v) ? (void *)(v->inner->data + idx * size) : faro_vec_get_mut(v, idx, file, offset);
+}
+static inline void *faro_vec_at_mut_proved(FaroVec *v, size_t idx, size_t size, const char *file, uint32_t offset) {
+    return faro_vec_is_own(*v) ? (void *)(v->inner->data + idx * size) : faro_vec_get_mut(v, idx, file, offset);
+}
+static inline void faro_vec_add(FaroVec *v, const void *elem, size_t size) {
+    FaroVecInner *vec = v->inner;
+    if (vec != NULL && vec->len < vec->cap && faro_vec_is_own(*v)) {
+        memcpy(vec->data + vec->len * size, elem, size);
+        vec->len += 1u;
+    } else {
+        faro_vec_push(v, elem);
+    }
+}
 /* Without an owner: valid only while `v` is. */
 FaroSlice faro_vec_as_slice(FaroVec v);
 FaroSlice faro_vec_as_mut_slice(FaroVec *v);

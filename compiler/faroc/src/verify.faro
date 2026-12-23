@@ -1263,7 +1263,7 @@ fn vfy_expr(inout ctx: VfyCtx, expr_id: i64, want: TypeKind) -> VfyVal uses [All
         if arr.kind == TypeKind.TyNamed && arr.arr_len < 0 {
             let len = vfy_len(inout ctx, arr)
             let oob = vfy_outside(ctx, idx, len.smt.as_str())
-            vfy_ob(inout ctx, 0, oob.as_str(), -1, -1)
+            vfy_ob(inout ctx, 0, oob.as_str(), expr_id, -1)
             vfy_assume(inout ctx, vfy_wrap_unary("not", oob.as_str()).as_str())
             return vfy_elem(inout ctx, arr, idx.smt.as_str())
         }
@@ -1556,12 +1556,22 @@ fn vfy_havoc(inout ctx: VfyCtx, s: StmtNode) uses [Alloc] {
     if s.kind == StmtKind.StmtWhile {
         cg_scan_mutated_expr(ctx.prog, 0, s.expr, inout names)
     }
+    let mut resized: Vec<String> = Vec.new()
+    cg_scan_mutated_range(ctx.prog, -1, s.then_start, s.then_len, inout resized)
+    if s.kind == StmtKind.StmtWhile {
+        cg_scan_mutated_expr(ctx.prog, -1, s.expr, inout resized)
+    }
     let mut i: usize = 0
     while i < ctx.env.len() {
         let v = ctx.env[i]
         if v.smt.len() > 0 && vfy_has_str(names, v.name.as_str()) {
             let fresh = vfy_unknown(inout ctx, v.kind, v.arr_len, v.ty.as_str())
             vfy_set_var(inout ctx, i, fresh)
+            if v.arr_len < 0 && ast_str_eq(tc_head(v.ty.as_str()), "Vec") && !vfy_has_str(resized, v.name.as_str()) {
+                let had = vfy_len(inout ctx, vfy_typed(v.smt, v.ty.as_str()))
+                let has = vfy_len(inout ctx, vfy_typed(fresh, v.ty.as_str()))
+                vfy_emit(inout ctx, "(assert ", vfy_wrap_binary("=", had.smt.as_str(), has.smt.as_str()).as_str())
+            }
         }
         i = i + 1
     }
@@ -3241,7 +3251,70 @@ fn vfy_translation_check(prog: Program, f: FnDef, ctx: VfyCtx, facts: str, c11_s
     return " ... MISMATCH\n"
 }
 
-// out_marks gets the checks a proof makes redundant: an expression id, or -1 - a statement id.
+// Adds the checks that a proof makes redundant: an expression id, or -1 - a statement id.
+fn vfy_push_marks(obs: Vec<VfyOb>, res: str, inout out_marks: Vec<i64>) {
+    let mut oi: usize = 0
+    while oi < obs.len() {
+        let o = obs[oi]
+        let mut good = o.expr >= 0 || o.stmt >= 0
+        let mut oj: usize = 0
+        while good && oj < obs.len() {
+            if obs[oj].expr == o.expr && obs[oj].stmt == o.stmt && res.byte_at(oj) != 0x31 {
+                good = false
+            }
+            oj = oj + 1
+        }
+        if good {
+            out_marks.push(if o.stmt >= 0 { -1 - o.stmt } else { o.expr })
+        }
+        oi = oi + 1
+    }
+}
+
+const VFY_SHORT: static str = "(set-option :timeout 300)\n"
+// Counts the solver's steps, so that the same program gets the same checks on every computer.
+const VFY_LIMIT: static str = "(set-option :rlimit 100000)\n"
+
+// Finds the checks that cannot fail in functions that have no contract, or whose contract is not
+// proved. Each proof uses only what still is checked at run time, so it holds without the others;
+// invariants that nobody wrote are not checked, so those must all hold.
+fn vfy_mark_rest(prog: Program, proved: Vec<String>, first: usize) -> Vec<i64> uses [Alloc, Clock, Env, Fs, Process] {
+    let mut out_marks: Vec<i64> = Vec.new()
+    let mut at = first
+    while at < prog.fns.len() {
+        let fi = at
+        at = at + 4
+        let f = prog.fns[fi]
+        if f.tp_len > 0 || vfy_has_str(proved, f.name.as_str()) {
+            continue
+        }
+        let mut ctx = vfy_generate(prog, fi, false, false, Vec.new(), Vec.new())
+        let mut has_check = false
+        for o in ctx.obs {
+            has_check = has_check || o.expr >= 0 || o.stmt >= 0
+        }
+        // shortcut: large functions keep all their checks; ask only about the checks to raise this limit.
+        if ctx.unsupported || !has_check || ctx.obs.len() > 150 {
+            continue
+        }
+        let mut res = "".to_string()
+        if ctx.has_loop {
+            ctx = vfy_with_guesses(prog, fi, false, VFY_LIMIT, true, inout res)
+            for i in 0..ctx.obs.len() {
+                if i < res.len() && ctx.obs[i].guess >= 0 && res.as_str().byte_at(i) != 0x31 {
+                    ctx.unsupported = true
+                }
+            }
+        } else {
+            res = vfy_solve(String.concat(VFY_LIMIT, vfy_script_of(ctx).as_str()).as_str(), ctx.obs.len())
+        }
+        if !ctx.unsupported && res.len() == ctx.obs.len() {
+            vfy_push_marks(ctx.obs, res.as_str(), inout out_marks)
+        }
+    }
+    return out_marks
+}
+
 fn verify_run_z3_opts(
     prog: Program,
     use_cache: bool,
@@ -3277,7 +3350,7 @@ fn verify_run_z3_opts(
         let mut res = "".to_string()
         if lost && ctx.no_measure && ctx.has_loop {
             // shortcut: found invariants are not cached; keep them once proofs with them take long.
-            let ctx2 = vfy_with_guesses(prog, this, bitvec_mode, inout res)
+            let ctx2 = vfy_with_guesses(prog, this, bitvec_mode, VFY_SHORT, false, inout res)
             if !ctx2.unsupported && vfy_all_required_proved(ctx2.obs, res.as_str(), bitvec_mode) && !vfy_in_call_cycle(prog, this, ctx2.called_fns, bitvec_mode) {
                 ctx = ctx2
                 lost = false
@@ -3316,7 +3389,7 @@ fn verify_run_z3_opts(
         }
         if ctx.has_loop && !cached && !is_found && !vfy_all_required_proved(ctx.obs, res.as_str(), bitvec_mode) {
             let mut res2 = "".to_string()
-            let ctx2 = vfy_with_guesses(prog, this, bitvec_mode, inout res2)
+            let ctx2 = vfy_with_guesses(prog, this, bitvec_mode, VFY_SHORT, false, inout res2)
             if !ctx2.unsupported && vfy_all_required_proved(ctx2.obs, res2.as_str(), bitvec_mode) {
                 ctx = ctx2
                 res = res2
@@ -3333,26 +3406,7 @@ fn verify_run_z3_opts(
             rep_sb.push_str(found.as_str())
             out_proved.push(f.name)
             proved = proved + 1
-            let mut oi: usize = 0
-            while oi < ctx.obs.len() {
-                let o = ctx.obs[oi]
-                let mut mark = o.expr
-                if o.stmt >= 0 {
-                    mark = -1 - o.stmt
-                }
-                let mut good = o.expr >= 0 || o.stmt >= 0
-                let mut oj: usize = 0
-                while good && oj < ctx.obs.len() {
-                    if ctx.obs[oj].expr == o.expr && ctx.obs[oj].stmt == o.stmt && res.as_str().byte_at(oj) != 0x31 {
-                        good = false
-                    }
-                    oj = oj + 1
-                }
-                if good {
-                    out_marks.push(mark)
-                }
-                oi = oi + 1
-            }
+            vfy_push_marks(ctx.obs, res.as_str(), inout out_marks)
             if translation_check && !bitvec_mode && vfy_is_smt_type(f.ret_ty) {
                 let verdict = vfy_translation_check(prog, f, ctx, facts.as_str(), c11_src.as_str())
                 vfy_append_line(inout rep_sb, "translation-check ", name, verdict)
@@ -3415,12 +3469,31 @@ pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 
 
 // Marks every check that is proved redundant, for the C11 emitter to leave out, and returns
 // the functions whose `ensure` and loop invariants are proved. `require` always stays: it
-// guards against callers that were not verified.
-pub fn verify_mark_proved(inout prog: Program) -> Vec<String> uses [Alloc, Clock, Env, Fs, Process] {
+// guards against callers that were not verified. `is_all` looks at functions without a contract
+// too, which takes a solver run for each.
+pub fn verify_mark_proved(inout prog: Program, is_all: bool) -> Vec<String> uses [Alloc, Async, Clock, Env, Fs, Process] {
     let mut report = "".to_string()
     let mut proved_fns: Vec<String> = Vec.new()
     let mut marks: Vec<i64> = Vec.new()
     let _ = verify_run_z3_opts(prog, true, false, false, inout report, inout proved_fns, inout marks)
+    if is_all {
+        let all = prog
+        let mut a: Vec<i64> = Vec.new()
+        let mut b: Vec<i64> = Vec.new()
+        let mut c: Vec<i64> = Vec.new()
+        let mut d: Vec<i64> = Vec.new()
+        task.scope(|s| {
+            s.spawn_parallel(|| { b = vfy_mark_rest(all, proved_fns, 1) })
+            s.spawn_parallel(|| { c = vfy_mark_rest(all, proved_fns, 2) })
+            s.spawn_parallel(|| { d = vfy_mark_rest(all, proved_fns, 3) })
+            a = vfy_mark_rest(all, proved_fns, 0)
+        })
+        for part in [a, b, c, d] {
+            for mark in part {
+                marks.push(mark)
+            }
+        }
+    }
     let mut i: usize = 0
     while i < marks.len() {
         if marks[i] >= 0 {

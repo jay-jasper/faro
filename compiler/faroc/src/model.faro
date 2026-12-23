@@ -462,7 +462,7 @@ fn vfy_store_elem(inout ctx: VfyCtx, list: i64, index: i64, v: VfyVal, stmt_id: 
     }
     let len = if is_list { vfy_len(inout ctx, base).smt } else { vfy_int(ctx, base.arr_len) }
     let oob = vfy_outside(ctx, idx, len.as_str())
-    vfy_ob(inout ctx, 0, oob.as_str(), -1, if is_list { -1 } else { stmt_id })
+    vfy_ob(inout ctx, 0, oob.as_str(), -1, stmt_id)
     vfy_assume(inout ctx, vfy_wrap_unary("not", oob.as_str()).as_str())
     let cells = if is_list { vfy_cells(base) } else { base.smt }
     let stored = tc_cat("(store ", cells.as_str(), " ", idx.smt.as_str(), tc_cat(" ", vfy_term(v).as_str(), ")", "", "").as_str())
@@ -1220,7 +1220,8 @@ fn vfy_has_guess(ctx: VfyCtx, key: i64) -> bool {
 // Proves a function with invariants that nobody wrote: all guesses are assumed at first, and those
 // that a loop does not keep are dropped until the rest holds. `res` gets the answers for the
 // obligations of the returned state, which is marked unsupported if nothing came of it.
-fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, inout res: String) -> VfyCtx uses [Alloc, Clock, Env, Fs, Process] {
+// `limit` holds the solver options for the search; `is_quick` keeps them for the answers too.
+fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, limit: str, is_quick: bool, inout res: String) -> VfyCtx uses [Alloc, Clock, Env, Fs, Process] {
     let mut p = prog
     let mut guesses: Vec<VfyGuess> = Vec.new()
     let mut guessed: Vec<i64> = Vec.new()
@@ -1230,7 +1231,7 @@ fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, inout res: String)
             break
         }
         let mut sb = StringBuilder.new()
-        sb.push_str("(set-option :timeout 300)\n")
+        sb.push_str(limit)
         sb.push_str(vfy_script_of(ctx).as_str())
         let quick = vfy_solve(sb.finish().as_str(), ctx.obs.len())
         if quick.len() != ctx.obs.len() || ctx.obs.len() == 0 {
@@ -1245,7 +1246,7 @@ fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, inout res: String)
             i = i + 1
         }
         if drop.len() == 0 {
-            res = vfy_solve(vfy_script_of(ctx).as_str(), ctx.obs.len())
+            res = if is_quick { quick } else { vfy_solve(vfy_script_of(ctx).as_str(), ctx.obs.len()) }
             return ctx
         }
         guesses = Vec.new()

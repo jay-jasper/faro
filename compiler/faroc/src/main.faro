@@ -439,7 +439,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
     cli_require_ok(inout prog, false)
     let mut elide_fns: Vec<String> = Vec.new()
     if verify_elide {
-        elide_fns = verify_mark_proved(inout prog)
+        elide_fns = verify_mark_proved(inout prog, verify_elide)
     }
     let mut c_src = "".to_string()
     if freestanding {
@@ -681,11 +681,18 @@ fn cli_part_jobs(c_path: str, header: str, cc_version: str, flags: Vec<String>, 
 fn cli_trim_objs(limit: usize) uses [Alloc, Fs] {
     match Fs.read_dir(".faro-cache/obj") {
         Ok(names) => {
-            if names.len() <= limit {
-                return
+            // Another faroc may be writing some of these now; many of them are left from runs that died.
+            let mut n_tmp: usize = 0
+            for name in names {
+                if name.as_str().ends_with(".tmp") {
+                    n_tmp = n_tmp + 1
+                }
             }
             for name in names {
-                let _ = Fs.remove_file(cli_join_path(".faro-cache/obj", name.as_str()).as_str())
+                let is_tmp = name.as_str().ends_with(".tmp")
+                if (is_tmp && n_tmp > 200) || (!is_tmp && names.len() - n_tmp > limit) {
+                    let _ = Fs.remove_file(cli_join_path(".faro-cache/obj", name.as_str()).as_str())
+                }
             }
         },
         Err(_) => {},
@@ -1073,7 +1080,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, F
     } else {
         let mut elide_fns: Vec<String> = Vec.new()
         if verify_elide || (release_mode && verify_z3_available()) {
-            elide_fns = verify_mark_proved(inout prog)
+            elide_fns = verify_mark_proved(inout prog, verify_elide)
         }
         let c_src = emit_c11_program_opts(prog, check_leaks, debug_lines, elide_fns)
         cli_write_file(out_c.as_str(), c_src.as_str())

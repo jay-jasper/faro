@@ -438,6 +438,8 @@ More examples: [examples/verified_loops/verified_loops.faro](../examples/verifie
 
 `faroc build --verify-elide` removes a run-time check only where Z3 proved that this check cannot fail. `require` checks always stay, because callers may not be verified.
 
+Functions need no contract for this: in `while i < v.len() { t = t + v[i]; i = i + 1 }` the check of `v[i]` goes and that of `t + v[i]` stays. The solver looks at every function, which takes minutes for a program of tens of thousands of lines. `--release` does the same only for functions with a contract.
+
 ### Comparing contracts (`faroc audit --baseline`)
 
 `faroc audit --baseline <old> <new>` exits non-zero if the new version promises less or demands more than the old one. Clauses are compared by meaning, so renaming a parameter or rewriting a condition is accepted, while replacing an `ensure` with `true` is reported as `ENSURE_WEAKENED`. A clause Z3 cannot compare must be unchanged. A changed function, method, constant or static that a contract uses is reported as `CONTRACT_HELPER_CHANGED`.

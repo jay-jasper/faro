@@ -148,7 +148,7 @@ class ContractGen(Gen):
             elif k < 0.84 and self.ret:
                 out.append(f"{pad}if {self.expr('bool', env, 1)} {{ return {self.expr(self.ret, env, 1)} }}")
             elif k < 0.89 and depth > 0:
-                i, lo, hi, dots = f"i{self.n}", r.randint(0, 2), r.randint(0, 4), r.choice(["..", "..", "..="])
+                i, lo, hi, dots = f"it{self.n}", r.randint(0, 2), r.randint(0, 4), r.choice(["..", "..", "..="])
                 out.append(f"{pad}for {i} in {lo}{dots}{hi}")
                 if dots == "..":
                     out.append(f"\t invariant {i} >= {lo} && {i} <= {max(lo, hi) - r.choice([0, 0, 0, 1])}")
@@ -156,10 +156,10 @@ class ContractGen(Gen):
                         if ty != "bool":
                             out.append(f"\t invariant {name} {r.choice(['>=', '<=', '!=', '<', '>'])} {r.choice([0, 0, 1, 100] + [i] * (ty == 'i64'))}")
                 out.append(f"{pad}{{")
-                out += self.block(env + [(f"i{self.n}", "i64")], muts, depth - 1, "for", ind + 1)
+                out += self.block(env + [(f"it{self.n}", "i64")], muts, depth - 1, "for", ind + 1)
                 out.append(f"{pad}}}")
             elif k < 0.96 and depth > 0:
-                i, top = f"i{self.n}", r.randint(0, 5)
+                i, top = f"it{self.n}", r.randint(0, 5)
                 out += [f"{pad}let mut {i}: i64 = 0", f"{pad}while {i} < {top}", f"\t invariant {i} >= 0 && {i} <= {top}"]
                 for name, ty in r.sample(muts, min(len(muts), r.randint(0, 2))):
                     if ty != "bool":

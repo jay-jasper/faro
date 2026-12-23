@@ -49,7 +49,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
+.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
 
 check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-properties test-sbom test-pkg
 
@@ -362,10 +362,16 @@ test-obj-cache: build/faroc
 		../faroc build --release --rt ../../runtime -o m m.faro; test "$$(n)" = 4; \
 		sed -i.bak 's/sum_down(5)/sum_down(4)/' m.faro; \
 		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 5; test "$$(./m)" = "10 42 30"; \
-		for i in $$(seq 1 400); do touch .faro-cache/obj/old$$i.o; done; \
-		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 2; test "$$(./m)" = "10 42 30"; \
+		for i in $$(seq 1 400); do touch .faro-cache/obj/old$$i.o; done; touch .faro-cache/obj/other.tmp; \
+		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 2; test -e .faro-cache/obj/other.tmp; test "$$(./m)" = "10 42 30"; \
 		echo "obj cache: ok"
 	python3 tools/build_parts_test.py ./build/faroc
+
+# Fails if a program became slower than with the compiler and runtime of the last pushed commit.
+PERF_BASE ?= origin/main
+PERF_LIMIT ?= 1.05
+test-perf: build/faroc
+	python3 tools/perf_compare.py --base $(PERF_BASE) --limit $(PERF_LIMIT) --new ./build/faroc --new-rt runtime
 
 test-diff: build/faroc
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 1

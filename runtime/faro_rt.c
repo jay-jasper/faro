@@ -357,9 +357,7 @@ static void faro_rc_free(void *payload) {
     faro_block_put(hdr, total);
 }
 
-/* Set before the first thread starts and never cleared. From then on every count is atomic: marking
- * single objects misses what they refer to, such as the vectors inside a vector. */
-static _Atomic bool faro_g_threads = false;
+_Atomic bool faro_g_threads = false;
 
 static inline bool faro_rc_is_shared(const FaroRcHeader *hdr) {
     return (hdr->flags & FARO_RC_MT) != 0u || atomic_load_explicit(&faro_g_threads, memory_order_relaxed);
@@ -852,12 +850,6 @@ FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args) {
 }
 
 /* Slices */
-void faro_slice_bounds_check(size_t idx, size_t len, const char *file, uint32_t offset) {
-    if (idx >= len) {
-        faro_trap("bounds", "slice index out of bounds", file, offset);
-    }
-}
-
 typedef struct FaroHeapHdr {
     _Alignas(max_align_t) size_t size;
 } FaroHeapHdr;
@@ -1065,14 +1057,6 @@ const FaroElemOps FARO_ELEM_OPS_STR = {
 };
 
 /* FaroVec: RC-managed dynamic array with FBIP unique-in-place / CoW mutation */
-struct FaroVecInner {
-    FaroElemOps ops;
-    size_t len;
-    size_t cap;
-    char *data;
-    uint8_t zero_dummy;
-};
-
 static void faro_vec_inner_drop(void *payload) {
     FaroVecInner *vec = (FaroVecInner *)payload;
     if (vec->ops.drop_elem != NULL) {
@@ -1171,10 +1155,6 @@ FaroVec faro_vec_copy(FaroVec v) {
     FaroVec out;
     out.inner = dst;
     return out;
-}
-
-size_t faro_vec_len(FaroVec v) {
-    return v.inner != NULL ? v.inner->len : 0u;
 }
 
 bool faro_vec_is_empty(FaroVec v) {

@@ -644,6 +644,7 @@ int main(void) {
     %(load)s
     Res *res = mmap(NULL, sizeof(Res) * N, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     volatile int *pos = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    int tries = 0;
     while (*pos < N) {
         pid_t pid = fork();
         if (pid == 0) {
@@ -662,6 +663,9 @@ int main(void) {
             }
             _exit(0);
         }
+        /* No process to be had right now: that says nothing about the case. */
+        if (pid < 0 && tries++ < 3000) { usleep(10000); continue; }
+        if (pid < 0) { perror("fork"); return 1; }
         int st;
         waitpid(pid, &st, 0);
         if (WIFSIGNALED(st) && WTERMSIG(st) == 14) { fprintf(stderr, "case %%d timed out\\n", *pos); return 1; }

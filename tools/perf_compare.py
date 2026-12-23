@@ -3,12 +3,19 @@
 
 Runs of the versions alternate, and each figure is the least CPU time of all rounds, so other
 load on the machine changes the result little. Prints Markdown.
+
+With --base the old version is that of a git revision, and the run fails if a workload became
+slower. It then counts instructions where the system can (macOS), which other load does not change.
 """
 import argparse
+import io
+import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
+import tarfile
 
 MAIN = "pub fn main() uses [Alloc, Io] {\n    Io.print(run().to_string().as_str())\n}\n"
 WORKLOADS = {
@@ -124,10 +131,57 @@ def cpu(cmd, cwd=None):
     return after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime, p.stdout
 
 
+def instructions(cmd):
+    """The instructions that a program executes, in thousand millions, or None."""
+    if sys.platform != "darwin":
+        return None
+    p = subprocess.run(["/usr/bin/time", "-l", *map(str, cmd)], capture_output=True, text=True)
+    m = re.search(r"(\d+)  instructions retired", p.stderr)
+    return int(m[1]) / 1e9 if m and p.returncode == 0 else None
+
+
+def checkout(rev, work):
+    """Builds the compiler of a git revision; returns it and its runtime."""
+    root = Path(__file__).resolve().parent.parent
+    tree = work.resolve() / "base"
+    data = subprocess.run(["git", "archive", rev, "bootstrap", "runtime"], cwd=root, capture_output=True, check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        tar.extractall(tree, filter="data")
+    faroc = tree / "faroc"
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", f"-I{tree}/runtime", tree / "bootstrap/faroc.c",
+                    tree / "runtime/faro_rt.c", "-pthread", "-o", faroc], check=True)
+    return faroc, tree / "runtime"
+
+
+def gate(a, old, old_rt):
+    """Exits 1 if a workload takes more than --limit times what it took in the old version."""
+    slow = []
+    for n, (name, src) in enumerate(WORKLOADS.items()):
+        f = a.work.resolve() / f"g{n}.faro"
+        f.write_text(src + MAIN)
+        bins = []
+        for tag, faroc, rt in (("old", old, old_rt), ("new", a.new.resolve(), a.new_rt.resolve())):
+            bins.append(a.work.resolve() / f"g{n}_{tag}")
+            cpu([faroc, "build", "--rt", rt, "-o", bins[-1], f], cwd=a.work)
+        counts, unit, limit = [instructions([b]) for b in bins], "G instructions", a.limit
+        if None in counts:
+            rounds = [[cpu([b])[0] for b in bins] for _ in range(a.rounds)]
+            counts, unit, limit = [min(r[i] for r in rounds) for i in (0, 1)], "s", max(a.limit, 1.3)
+        ratio = counts[1] / counts[0]
+        print(f"{ratio:.2f}  {name}: {counts[0]:.3f} {unit} before, {counts[1]:.3f} now", flush=True)
+        if ratio > limit:
+            slow.append(name)
+    if slow:
+        sys.exit(f"perf: slower than before: {', '.join(slow)}")
+    print("perf: ok")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--old", required=True, type=Path)
-    ap.add_argument("--old-rt", required=True, type=Path)
+    ap.add_argument("--base", help="git revision to compare with, in place of --old and --old-rt")
+    ap.add_argument("--limit", default=1.05, type=float, help="for --base; times are allowed 1.3 at least")
+    ap.add_argument("--old", type=Path)
+    ap.add_argument("--old-rt", type=Path)
     ap.add_argument("--new", required=True, type=Path)
     ap.add_argument("--new-rt", required=True, type=Path)
     ap.add_argument("--work", default="build/perf", type=Path)
@@ -135,6 +189,11 @@ def main():
     ap.add_argument("--sources", nargs="*", default=[], help="compiler sources that both versions translate to C")
     a = ap.parse_args()
     a.work.mkdir(parents=True, exist_ok=True)
+    if a.base:
+        gate(a, *checkout(a.base, a.work))
+        return
+    if not a.old or not a.old_rt:
+        ap.error("give --base, or --old and --old-rt")
     old, new = a.old.resolve(), a.new.resolve()
     variants = [("old", old, a.old_rt.resolve(), []), ("new", new, a.new_rt.resolve(), []),
                 ("new --release", new, a.new_rt.resolve(), ["--release"])]

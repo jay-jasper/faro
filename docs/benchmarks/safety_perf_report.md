@@ -37,6 +37,14 @@ A later measurement (2026-12-23, least CPU time of 3 rounds) compares the runtim
 | small lists (3M of 4 numbers) | 0.187 s | 0.127 s | 0.68 |
 | characters as texts (5M) | 0.149 s | 0.061 s | 0.40 |
 
+Compiled code also reads and writes the elements of a `Vec` itself instead of calling the runtime. CPU time before and after:
+
+| Workload | before | after | after / before |
+| --- | ---: | ---: | ---: |
+| sieve (5M, 4 rounds) | 0.434 s | 0.127 s | 0.29 |
+| structs in a vector (40M reads) | 0.069 s | 0.023 s | 0.33 |
+| small lists (3M of 4 numbers) | 0.124 s | 0.084 s | 0.68 |
+
 Texts are not stored inside the `String` value itself: views (`str`) and C code hold the address of the bytes, which would change whenever the value moves.
 
 ## Run it again

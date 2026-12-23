@@ -2000,7 +2000,7 @@ fn test_phase3a_verifier_proves_loops_and_rejects_false_contracts() {
     // The overflow check stays, because only its absence of a proof is known here.
     let mut prog = program_new()
     parse_into_program("pub fn inc(a: i64, t: [i64; 4]) -> i64 contract { ensure result > a } {\n    let i: i64 = 3\n    let z = t[i] / 2\n    return a + 1\n}\n", inout prog)
-    let names = verify_mark_proved(inout prog)
+    let names = verify_mark_proved(inout prog, true)
     assert(names.len() == 1)
     let c = emit_c11_program_opts(prog, false, false, names)
     assert(c.as_str().contains("faro_add_i64("))
@@ -2010,12 +2010,34 @@ fn test_phase3a_verifier_proves_loops_and_rejects_false_contracts() {
     // Proved, because it never runs. The C compiler still rejects an unchecked overflow here.
     let mut dead = program_new()
     parse_into_program("pub fn f(a: i32) -> i32 contract {\n    require a > 0\n    ensure result == 0\n} {\n    let z = a - 1\n    if a < 0 {\n        let x = i32.wrapping_sub(2147483646, 7) + 4102\n        let y = a / i32.from_i64(0)\n        return x + y\n    }\n    return 0\n}\n", inout dead)
-    let dead_names = verify_mark_proved(inout dead)
+    let dead_names = verify_mark_proved(inout dead, true)
     assert(dead_names.len() == 1)
     let dc = emit_c11_program_opts(dead, false, false, dead_names)
     assert(dc.as_str().contains("faro_add_i32("))
     assert(dc.as_str().contains("faro_div_i32("))
     assert(dc.as_str().contains("/* arith elided: Z3 PROVED */"))
+}
+
+@test
+fn test_checks_removed_without_a_contract() {
+    let sum = "fn sum(v: Vec<i64>) -> i64 {\n    let mut t: i64 = 0\n    let mut i: usize = 0\n    while i < v.len() {\n        t = t + v[i]\n        i = i + 1\n    }\n    return t\n}\n"
+    let bump = "fn bump(inout v: Vec<i64>) {\n    for i in 0..v.len() { v[i] = 1 }\n}\n"
+    // One step too far, and a list that shrinks while the loop runs.
+    let far = "fn far(v: Vec<i64>) -> i64 {\n    let mut t: i64 = 0\n    let mut i: usize = 0\n    while i <= v.len() {\n        t = v[i]\n        i = i + 1\n    }\n    return t\n}\n"
+    let less = "fn less(inout v: Vec<i64>) {\n    let n = v.len()\n    for i in 0..n {\n        v[i] = 1\n        let _ = v.pop()\n    }\n}\n"
+    let mut good = program_new()
+    parse_into_program(String.concat(sum, bump).as_str(), inout good)
+    let names = verify_mark_proved(inout good, true)
+    let c = emit_c11_program_opts(good, false, false, names)
+    assert(c.as_str().contains("faro_vec_at_proved("))
+    assert(c.as_str().contains("faro_vec_at_mut_proved("))
+    assert(c.as_str().contains("faro_add_i64("))
+    let mut bad = program_new()
+    parse_into_program(String.concat(far, less).as_str(), inout bad)
+    let bad_names = verify_mark_proved(inout bad, true)
+    let bc = emit_c11_program_opts(bad, false, false, bad_names)
+    assert(!bc.as_str().contains("faro_vec_at_proved("))
+    assert(!bc.as_str().contains("faro_vec_at_mut_proved("))
 }
 
 // Traps if `ensure` reads the local `a` instead of the parameter.

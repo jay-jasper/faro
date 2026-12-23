@@ -81,6 +81,10 @@ FARO_IMPL_UNSIGNED_ARITH(usize, size_t)
 #undef FARO_IMPL_SIGNED_ARITH
 #undef FARO_IMPL_UNSIGNED_ARITH
 
+static inline double faro_f64_from_f32(float v) {
+    return (double)v;
+}
+
 /* Float to integer drops the fraction and traps when the result does not fit; NaN never fits. LO and
  * HI are the nearest doubles that are already out of range. */
 #define FARO_IMPL_FROM_F64(SUFFIX, T, LO, HI)                                                        \

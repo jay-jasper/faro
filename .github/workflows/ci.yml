@@ -19,12 +19,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Verify C11 runtime (strict ISO C11)
         run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
       - name: Bootstrap faroc, verify 3-stage fixed point, and run all std + compiler tests
         run: make check-all && make clean
+
+      - name: Programs are not slower than with the last release
+        run: |
+          base=$(git describe --tags --abbrev=0 HEAD^)
+          make test-perf PERF_BASE="$base" PERF_LIMIT=1.25
 
       - name: Grammar LL(1), primer token budget, & benchmark report tests
         run: |
