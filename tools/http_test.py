@@ -345,12 +345,24 @@ def http2(port):
         (frame(WINDOW, 0, 0, b"1"), 6),
         (frame(GOAWAY, 0, 1, bytes(8)), 1),
         (frame(DATA, 0, 1, bytes(16385)), 6),
-        (one + frame(HEADERS, END_STREAM | END_HEADERS, 1, hello), 5),
     ]
     for data, code in bad_connections:
         c = H2(port)
         c.send(data)
         assert c.code() == code, (data[:40], code)
+
+    # Many requests one after the other, whose bodies never end.
+    begin = time.time()
+    c = H2(port)
+    endless = request("/hello", "POST")
+    for n in range(1, 20001, 2):
+        c.send(frame(HEADERS, END_HEADERS, n, endless))
+        if n % 100 == 99:
+            assert c.reset(n) == 0
+    c.send(frame(HEADERS, END_STREAM | END_HEADERS, 1, hello))
+    assert c.reset(1) == 5
+    c.send(frame(HEADERS, END_STREAM | END_HEADERS, 20001, hello))
+    assert c.body(20001) == b"hello\n"
 
     # Clients that start requests only to give them up, or ask but never read. They may be cut off with
     # ENHANCE_YOUR_CALM; nobody else notices.
@@ -366,7 +378,7 @@ def http2(port):
             while kind != GOAWAY:
                 kind, _, _, data = c.next()
             assert data[4:8] == struct.pack(">I", 11)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError, EOFError, TimeoutError):
             pass
         c = H2(port)
         c.send(one)

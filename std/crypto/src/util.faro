@@ -20,18 +20,28 @@ pub fn ct_eq_str(a: str, b: str) -> bool {
     return diff == 0
 }
 
+// Random bytes, for keys and nonces.
+pub fn random_bytes(n: usize) -> String uses [Alloc, Rand] {
+    let mut sb = StringBuilder.new()
+    if n > 0 {
+        let raw = Rand.bytes(n)
+        sb.push_bytes(raw[0..n])
+    }
+    return sb.finish()
+}
+
 pub fn random_hex(byte_len: i64) -> String uses [Alloc, Rand] {
     if byte_len <= 0 {
         return "".to_string()
     }
-    let raw = Rand.bytes(usize.from_i64(byte_len))
+    return util_hex(random_bytes(usize.from_i64(byte_len)).as_str())
+}
+
+fn util_hex(bytes: str) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
-    let mut i: usize = 0
-    while i < raw.len() {
-        let b = raw[i]
+    for b in bytes.bytes() {
         sb.push_byte(util_hex_nibble(b / 16))
         sb.push_byte(util_hex_nibble(b % 16))
-        i = i + 1
     }
     return sb.finish()
 }

@@ -263,3 +263,9 @@ fn test_json_nesting_depth_limit() {
     let doc_arr64 = json_parse(arr64_s.as_str())
     assert(doc_arr64.ok)
 }
+
+@test
+fn test_split_into_characters() {
+    let parts = str_split("aé€😀b", "")
+    assert(parts.len() == 5 && parts[1].as_str().eq("é") && parts[2].as_str().eq("€") && parts[3].as_str().eq("😀"))
+}

@@ -5,26 +5,6 @@ fn sha256_rotr(x: u32, n: u32) -> u32 {
     return (x >> n) | (x << (32 - n))
 }
 
-fn sha256_hex_nibble(v: u8) -> u8 {
-    if v < 10 {
-        return 0x30 + v
-    }
-    return 0x61 + (v - 10)
-}
-
-fn sha256_bytes_to_hex(bytes: Vec<u8>) -> String uses [Alloc] {
-    let mut sb = StringBuilder.new()
-    let n = bytes.len()
-    let mut i: usize = 0
-    while i < n {
-        let b = bytes[i]
-        sb.push_byte(sha256_hex_nibble(b / 16))
-        sb.push_byte(sha256_hex_nibble(b % 16))
-        i = i + 1
-    }
-    return sb.finish()
-}
-
 fn sha256_k_table() -> Vec<u32> uses [Alloc] {
     let mut k: Vec<u32> = Vec.with_capacity(64)
     k.push(0x428a2f98)
@@ -216,55 +196,53 @@ pub fn sha256_bytes(msg: str) -> Vec<u8> uses [Alloc] {
 }
 
 pub fn sha256_hex(msg: str) -> String uses [Alloc] {
-    let digest = sha256_bytes(msg)
-    return sha256_bytes_to_hex(digest)
+    return util_hex(bytes_to_text(sha256_bytes(msg)).as_str())
 }
 
 pub fn hmac_sha256_hex(key: str, msg: str) -> String uses [Alloc] {
-    let mut k_block: Vec<u8> = Vec.with_capacity(64)
-    let klen = key.len()
-    if klen > 64 {
-        let hashed = sha256_bytes(key)
-        let mut i: usize = 0
-        while i < hashed.len() {
-            k_block.push(hashed[i])
-            i = i + 1
-        }
-        while k_block.len() < 64 {
-            k_block.push(0x00)
-        }
-    } else {
-        let mut i: usize = 0
-        while i < klen {
-            k_block.push(key.byte_at(i))
-            i = i + 1
-        }
-        while k_block.len() < 64 {
-            k_block.push(0x00)
-        }
-    }
+    return util_hex(hmac_sha256(key, msg).as_str())
+}
 
-    let mut inner_sb = StringBuilder.new()
-    let mut i: usize = 0
-    while i < 64 {
-        inner_sb.push_byte(k_block[i] ^ 0x36)
-        i = i + 1
+// HMAC-SHA-256 (RFC 2104), as 32 bytes.
+pub fn hmac_sha256(key: str, msg: str) -> String uses [Alloc] {
+    let short = if key.len() > 64 { bytes_to_text(sha256_bytes(key)) } else { key.to_string() }
+    let mut inner = StringBuilder.new()
+    let mut outer = StringBuilder.new()
+    for i in 0..usize.from_i64(64) {
+        let b: u8 = if i < short.len() { short.as_str().byte_at(i) } else { 0 }
+        inner.push_byte(b ^ 0x36)
+        outer.push_byte(b ^ 0x5C)
     }
-    inner_sb.push_str(msg)
-    let inner_str = inner_sb.finish()
-    let inner_hash = sha256_bytes(inner_str.as_str())
+    inner.push_str(msg)
+    outer.push_str(bytes_to_text(sha256_bytes(inner.finish().as_str())).as_str())
+    return bytes_to_text(sha256_bytes(outer.finish().as_str()))
+}
 
-    let mut outer_sb = StringBuilder.new()
-    i = 0
-    while i < 64 {
-        outer_sb.push_byte(k_block[i] ^ 0x5C)
-        i = i + 1
+fn bytes_to_text(bytes: Vec<u8>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_bytes(bytes[0..bytes.len()])
+    return sb.finish()
+}
+
+// Makes keys of any length from a secret that is not a password (RFC 5869): `info` tells what a key is for,
+// so that one secret gives a different key for each use. None for more than 8160 bytes.
+pub fn hkdf_sha256(secret: str, salt: str, info: str, len: usize) -> Option<String> uses [Alloc] {
+    if len > 255 * 32 {
+        return None
     }
-    i = 0
-    while i < inner_hash.len() {
-        outer_sb.push_byte(inner_hash[i])
-        i = i + 1
+    let key = hmac_sha256(salt, secret)
+    let mut out = StringBuilder.new()
+    let mut last = "".to_string()
+    let mut n: u8 = 0
+    while out.len() < len {
+        n = n + 1
+        let mut msg = StringBuilder.new()
+        msg.push_str(last.as_str())
+        msg.push_str(info)
+        msg.push_byte(n)
+        last = hmac_sha256(key.as_str(), msg.finish().as_str())
+        let room = len - out.len()
+        out.push_bytes(last.as_str().bytes()[0..if room < 32 { room } else { 32 }])
     }
-    let outer_str = outer_sb.finish()
-    return sha256_hex(outer_str.as_str())
+    return Some(out.finish())
 }

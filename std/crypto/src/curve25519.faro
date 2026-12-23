@@ -1,0 +1,480 @@
+// X25519 (RFC 7748) and Ed25519 (RFC 8032). Secrets decide neither branches nor indices here.
+//
+// Numbers modulo 2^255 - 19 are ten limbs of 26 and 25 bits in turn. Limbs have a sign, so that a sum or a
+// difference of two results needs no carry before the next product.
+struct Fe { v: [i64; 10] }
+
+const FE_D: [i64; 10] = [56195235, 13857412, 51736253, 6949390, 114729, 24766616, 60832955, 30306712, 48412415, 21499315]
+const FE_2D: [i64; 10] = [45281625, 27714825, 36363642, 13898781, 229458, 15978800, 54557047, 27058993, 29715967, 9444199]
+const FE_SQRT_M1: [i64; 10] = [34513072, 25610706, 9377949, 3500415, 12389472, 33281959, 41962654, 31548777, 326685, 11406482]
+const ED_BASE_X: [i64; 10] = [52811034, 25909283, 16144682, 17082669, 27570973, 30858332, 40966398, 8378388, 20764389, 8758491]
+const ED_BASE_Y: [i64; 10] = [40265304, 26843545, 13421772, 20132659, 26843545, 6710886, 53687091, 13421772, 40265318, 26843545]
+// The order of the base point, 2^252 + 27742317777372353535851937790883648493, lowest byte first.
+const ED_ORDER: [i64; 32] = [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16]
+
+fn fe_small(n: i64) -> Fe {
+    let mut v: [i64; 10] = [0; 10]
+    v[0] = n
+    return Fe(v: v)
+}
+
+fn fe_add(a: Fe, b: Fe) -> Fe {
+    let mut v = a.v
+    for i in 0..10 {
+        v[i] = v[i] + b.v[i]
+    }
+    return Fe(v: v)
+}
+
+fn fe_sub(a: Fe, b: Fe) -> Fe {
+    let mut v = a.v
+    for i in 0..10 {
+        v[i] = v[i] - b.v[i]
+    }
+    return Fe(v: v)
+}
+
+fn fe_carry(x: [i64; 10]) -> Fe {
+    let mut v = x
+    for i in 0..5 {
+        let a = (v[i * 2] + 0x2000000) >> 26
+        v[i * 2] = v[i * 2] - a * 0x4000000
+        v[i * 2 + 1] = v[i * 2 + 1] + a
+        let b = (v[i * 2 + 1] + 0x1000000) >> 25
+        v[i * 2 + 1] = v[i * 2 + 1] - b * 0x2000000
+        if i < 4 {
+            v[i * 2 + 2] = v[i * 2 + 2] + b
+        } else {
+            v[0] = v[0] + b * 19
+        }
+    }
+    let c = (v[0] + 0x2000000) >> 26
+    v[0] = v[0] - c * 0x4000000
+    v[1] = v[1] + c
+    return Fe(v: v)
+}
+
+fn fe_times_19(g: [i64; 10]) -> [i64; 10] {
+    let mut n = g
+    for i in 0..10 {
+        n[i] = n[i] * 19
+    }
+    return n
+}
+
+fn fe_mul(a: Fe, b: Fe) -> Fe {
+    let f = a.v
+    let g = b.v
+    let n = fe_times_19(g)
+    return fe_carry([
+        f[0] * g[0] + f[1] * 2 * n[9] + f[2] * n[8] + f[3] * 2 * n[7] + f[4] * n[6] + f[5] * 2 * n[5] + f[6] * n[4] + f[7] * 2 * n[3] + f[8] * n[2] + f[9] * 2 * n[1],
+        f[0] * g[1] + f[1] * g[0] + f[2] * n[9] + f[3] * n[8] + f[4] * n[7] + f[5] * n[6] + f[6] * n[5] + f[7] * n[4] + f[8] * n[3] + f[9] * n[2],
+        f[0] * g[2] + f[1] * 2 * g[1] + f[2] * g[0] + f[3] * 2 * n[9] + f[4] * n[8] + f[5] * 2 * n[7] + f[6] * n[6] + f[7] * 2 * n[5] + f[8] * n[4] + f[9] * 2 * n[3],
+        f[0] * g[3] + f[1] * g[2] + f[2] * g[1] + f[3] * g[0] + f[4] * n[9] + f[5] * n[8] + f[6] * n[7] + f[7] * n[6] + f[8] * n[5] + f[9] * n[4],
+        f[0] * g[4] + f[1] * 2 * g[3] + f[2] * g[2] + f[3] * 2 * g[1] + f[4] * g[0] + f[5] * 2 * n[9] + f[6] * n[8] + f[7] * 2 * n[7] + f[8] * n[6] + f[9] * 2 * n[5],
+        f[0] * g[5] + f[1] * g[4] + f[2] * g[3] + f[3] * g[2] + f[4] * g[1] + f[5] * g[0] + f[6] * n[9] + f[7] * n[8] + f[8] * n[7] + f[9] * n[6],
+        f[0] * g[6] + f[1] * 2 * g[5] + f[2] * g[4] + f[3] * 2 * g[3] + f[4] * g[2] + f[5] * 2 * g[1] + f[6] * g[0] + f[7] * 2 * n[9] + f[8] * n[8] + f[9] * 2 * n[7],
+        f[0] * g[7] + f[1] * g[6] + f[2] * g[5] + f[3] * g[4] + f[4] * g[3] + f[5] * g[2] + f[6] * g[1] + f[7] * g[0] + f[8] * n[9] + f[9] * n[8],
+        f[0] * g[8] + f[1] * 2 * g[7] + f[2] * g[6] + f[3] * 2 * g[5] + f[4] * g[4] + f[5] * 2 * g[3] + f[6] * g[2] + f[7] * 2 * g[1] + f[8] * g[0] + f[9] * 2 * n[9],
+        f[0] * g[9] + f[1] * g[8] + f[2] * g[7] + f[3] * g[6] + f[4] * g[5] + f[5] * g[4] + f[6] * g[3] + f[7] * g[2] + f[8] * g[1] + f[9] * g[0],
+    ])
+}
+
+fn fe_sq(a: Fe) -> Fe {
+    let f = a.v
+    let n = fe_times_19(f)
+    return fe_carry([
+        f[0] * f[0] + f[1] * 4 * n[9] + f[2] * 2 * n[8] + f[3] * 4 * n[7] + f[4] * 2 * n[6] + f[5] * 2 * n[5],
+        f[0] * 2 * f[1] + f[2] * 2 * n[9] + f[3] * 2 * n[8] + f[4] * 2 * n[7] + f[5] * 2 * n[6],
+        f[0] * 2 * f[2] + f[1] * 2 * f[1] + f[3] * 4 * n[9] + f[4] * 2 * n[8] + f[5] * 4 * n[7] + f[6] * n[6],
+        f[0] * 2 * f[3] + f[1] * 2 * f[2] + f[4] * 2 * n[9] + f[5] * 2 * n[8] + f[6] * 2 * n[7],
+        f[0] * 2 * f[4] + f[1] * 4 * f[3] + f[2] * f[2] + f[5] * 4 * n[9] + f[6] * 2 * n[8] + f[7] * 2 * n[7],
+        f[0] * 2 * f[5] + f[1] * 2 * f[4] + f[2] * 2 * f[3] + f[6] * 2 * n[9] + f[7] * 2 * n[8],
+        f[0] * 2 * f[6] + f[1] * 4 * f[5] + f[2] * 2 * f[4] + f[3] * 2 * f[3] + f[7] * 4 * n[9] + f[8] * n[8],
+        f[0] * 2 * f[7] + f[1] * 2 * f[6] + f[2] * 2 * f[5] + f[3] * 2 * f[4] + f[8] * 2 * n[9],
+        f[0] * 2 * f[8] + f[1] * 4 * f[7] + f[2] * 2 * f[6] + f[3] * 4 * f[5] + f[4] * f[4] + f[9] * 2 * n[9],
+        f[0] * 2 * f[9] + f[1] * 2 * f[8] + f[2] * 2 * f[7] + f[3] * 2 * f[6] + f[4] * 2 * f[5],
+    ])
+}
+
+fn fe_sq_times(a: Fe, n: i64) -> Fe {
+    let mut x = a
+    for _ in 0..n {
+        x = fe_sq(x)
+    }
+    return x
+}
+
+// a^(2^250 - 1), and a^11, from which both powers below come.
+fn fe_pow_250(a: Fe) -> (Fe, Fe) {
+    let a2 = fe_sq(a)
+    let a9 = fe_mul(a, fe_sq_times(a2, 2))
+    let a11 = fe_mul(a2, a9)
+    let e5 = fe_mul(a9, fe_sq(a11))
+    let e10 = fe_mul(fe_sq_times(e5, 5), e5)
+    let e20 = fe_mul(fe_sq_times(e10, 10), e10)
+    let e40 = fe_mul(fe_sq_times(e20, 20), e20)
+    let e50 = fe_mul(fe_sq_times(e40, 10), e10)
+    let e100 = fe_mul(fe_sq_times(e50, 50), e50)
+    let e200 = fe_mul(fe_sq_times(e100, 100), e100)
+    return (fe_mul(fe_sq_times(e200, 50), e50), a11)
+}
+
+// 1/a, and 0 for 0.
+fn fe_invert(a: Fe) -> Fe {
+    let (e250, a11) = fe_pow_250(a)
+    return fe_mul(fe_sq_times(e250, 5), a11)
+}
+
+// a^((p - 5) / 8), for square roots.
+fn fe_pow_p58(a: Fe) -> Fe {
+    let (e250, _) = fe_pow_250(a)
+    return fe_mul(fe_sq_times(e250, 2), a)
+}
+
+// 32 bytes, lowest first; the highest bit is left out.
+fn fe_from_bytes(b: str) -> Fe {
+    let mut v: [i64; 10] = [0; 10]
+    let mut bits: i64 = 0
+    let mut have: i64 = 0
+    let mut at: usize = 0
+    for i in 0..10 {
+        let size: i64 = 26 - i % 2
+        while have < size && at < 32 {
+            let byte = i64.from_u8(b.byte_at(at))
+            bits = bits | ((if at == 31 { byte & 0x7f } else { byte }) << have)
+            have = have + 8
+            at = at + 1
+        }
+        v[i] = bits & ((1 << size) - 1)
+        bits = bits >> size
+        have = have - size
+    }
+    return Fe(v: v)
+}
+
+fn fe_to_bytes(a: Fe) -> [u8; 32] {
+    let mut v = fe_carry(a.v).v
+    // How often p goes into it: -1, 0 or 1.
+    let mut q = (v[9] * 19 + 0x1000000) >> 25
+    for i in 0..10 {
+        q = (v[i] + q) >> (26 - i % 2)
+    }
+    v[0] = v[0] + q * 19
+    for i in 0..10 {
+        let size: i64 = 26 - i % 2
+        let c = v[i] >> size
+        v[i] = v[i] - c * (1 << size)
+        if i < 9 {
+            v[i + 1] = v[i + 1] + c
+        }
+    }
+    let mut out: [u8; 32] = [0; 32]
+    let mut bits: i64 = 0
+    let mut have: i64 = 0
+    let mut at: usize = 0
+    for i in 0..10 {
+        bits = bits | (v[i] << have)
+        have = have + 26 - i % 2
+        while at < 32 && (have >= 8 || i == 9) {
+            out[at] = u8.from_i64(bits & 0xff)
+            bits = bits >> 8
+            have = have - 8
+            at = at + 1
+        }
+    }
+    return out
+}
+
+fn fe_is_zero(a: Fe) -> bool {
+    let mut all: u8 = 0
+    for b in fe_to_bytes(a) {
+        all = all | b
+    }
+    return all == 0
+}
+
+// b if `bit` is 1 and a if it is 0.
+fn fe_pick(a: Fe, b: Fe, bit: i64) -> Fe {
+    let mut v = a.v
+    for i in 0..10 {
+        v[i] = v[i] ^ ((v[i] ^ b.v[i]) & (0 - bit))
+    }
+    return Fe(v: v)
+}
+
+fn bytes_text(b: [u8; 32]) -> String uses [Alloc] {
+    let mut out = StringBuilder.new()
+    out.push_bytes(b[0..32])
+    return out.finish()
+}
+
+// The secret that two sides share: each uses its own secret and the public key of the other. Both have 32
+// bytes. None if the public key is one of the few that give the same result for every secret. Use the result
+// as the input of `hkdf_sha256`, not as a key.
+pub fn x25519(secret: str, public: str) -> Option<String> uses [Alloc] {
+    if secret.len() != 32 || public.len() != 32 {
+        return None
+    }
+    let x1 = fe_from_bytes(public)
+    let mut x2 = fe_small(1)
+    let mut z2 = fe_small(0)
+    let mut x3 = x1
+    let mut z3 = fe_small(1)
+    let mut swap: i64 = 0
+    for i in 0..255 {
+        let at = 254 - i
+        let mut byte = i64.from_u8(secret.byte_at(usize.from_i64(at / 8)))
+        if at / 8 == 31 {
+            byte = (byte & 0x7f) | 0x40
+        } else if at < 8 {
+            byte = byte & 0xf8
+        }
+        let bit = (byte >> at % 8) & 1
+        swap = swap ^ bit
+        let a2 = fe_pick(x2, x3, swap)
+        let a3 = fe_pick(x3, x2, swap)
+        let b2 = fe_pick(z2, z3, swap)
+        let b3 = fe_pick(z3, z2, swap)
+        swap = bit
+        let a = fe_add(a2, b2)
+        let b = fe_sub(a2, b2)
+        let aa = fe_sq(a)
+        let bb = fe_sq(b)
+        let e = fe_sub(aa, bb)
+        let da = fe_mul(fe_sub(a3, b3), a)
+        let cb = fe_mul(fe_add(a3, b3), b)
+        x3 = fe_sq(fe_add(da, cb))
+        z3 = fe_mul(x1, fe_sq(fe_sub(da, cb)))
+        x2 = fe_mul(aa, bb)
+        z2 = fe_mul(e, fe_add(aa, fe_mul(e, fe_small(121665))))
+    }
+    let x = fe_mul(fe_pick(x2, x3, swap), fe_invert(fe_pick(z2, z3, swap)))
+    if fe_is_zero(x) {
+        return None
+    }
+    return Some(bytes_text(fe_to_bytes(x)))
+}
+
+// The public key for a secret of 32 random bytes.
+pub fn x25519_public(secret: str) -> Option<String> uses [Alloc] {
+    let mut base: [u8; 32] = [0; 32]
+    base[0] = 9
+    return x25519(secret, bytes_text(base).as_str())
+}
+
+// A point of the curve -x^2 + y^2 = 1 + d x^2 y^2 as (X/Z, Y/Z), with T = XY/Z.
+struct EdPoint { x: Fe, y: Fe, z: Fe, t: Fe }
+
+fn ed_zero() -> EdPoint {
+    return EdPoint(x: fe_small(0), y: fe_small(1), z: fe_small(1), t: fe_small(0))
+}
+
+// Works for all points, also for equal ones and for zero.
+fn ed_add(p: EdPoint, q: EdPoint) -> EdPoint {
+    let a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x))
+    let b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x))
+    let c = fe_mul(fe_mul(p.t, Fe(v: FE_2D)), q.t)
+    let zz = fe_mul(p.z, q.z)
+    let dd = fe_add(zz, zz)
+    return ed_join(fe_sub(b, a), fe_sub(dd, c), fe_add(dd, c), fe_add(b, a))
+}
+
+fn ed_double(p: EdPoint) -> EdPoint {
+    let xx = fe_sq(p.x)
+    let yy = fe_sq(p.y)
+    let zz = fe_sq(p.z)
+    let h = fe_add(yy, xx)
+    let g = fe_sub(yy, xx)
+    return ed_join(fe_sub(fe_sq(fe_add(p.x, p.y)), h), fe_sub(fe_add(zz, zz), g), g, h)
+}
+
+fn ed_join(e: Fe, f: Fe, g: Fe, h: Fe) -> EdPoint {
+    return EdPoint(x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h))
+}
+
+fn ed_pick(p: EdPoint, q: EdPoint, bit: i64) -> EdPoint {
+    return EdPoint(x: fe_pick(p.x, q.x, bit), y: fe_pick(p.y, q.y, bit), z: fe_pick(p.z, q.z, bit), t: fe_pick(p.t, q.t, bit))
+}
+
+// Four bits at a time. All 16 multiples are read each time, so that the memory shows nothing.
+fn ed_times(p: EdPoint, n: [u8; 32]) -> EdPoint {
+    let mut table: [EdPoint; 16] = [ed_zero(); 16]
+    for i in 1..16 {
+        table[i] = ed_add(table[i - 1], p)
+    }
+    let mut out = ed_zero()
+    for i in 0..64 {
+        let at = 63 - i
+        let part = (i64.from_u8(n[at / 2]) >> at % 2 * 4) & 15
+        for _ in 0..4 {
+            out = ed_double(out)
+        }
+        let mut q = ed_zero()
+        for j in 1..16 {
+            // 1 if they are equal.
+            let bit = ((part ^ j) - 1) >> 63 & 1
+            q = ed_pick(q, table[j], bit)
+        }
+        out = ed_add(out, q)
+    }
+    return out
+}
+
+fn ed_base() -> EdPoint {
+    let x = Fe(v: ED_BASE_X)
+    let y = Fe(v: ED_BASE_Y)
+    return EdPoint(x: x, y: y, z: fe_small(1), t: fe_mul(x, y))
+}
+
+fn ed_encode(p: EdPoint) -> [u8; 32] {
+    let z = fe_invert(p.z)
+    let mut out = fe_to_bytes(fe_mul(p.y, z))
+    out[31] = out[31] | ((fe_to_bytes(fe_mul(p.x, z))[0] & 1) << 7)
+    return out
+}
+
+fn ed_decode(b: str) -> Option<EdPoint> uses [Alloc] {
+    let sign = b.byte_at(31) >> 7
+    let y = fe_from_bytes(b)
+    // Each number has one form only.
+    let mut plain = fe_to_bytes(y)
+    plain[31] = plain[31] | (sign << 7)
+    if !ct_eq_str(bytes_text(plain).as_str(), b) {
+        return None
+    }
+    // x^2 = u / v
+    let yy = fe_sq(y)
+    let u = fe_sub(yy, fe_small(1))
+    let v = fe_add(fe_mul(yy, Fe(v: FE_D)), fe_small(1))
+    let v3 = fe_mul(fe_sq(v), v)
+    let mut x = fe_mul(fe_mul(u, v3), fe_pow_p58(fe_mul(u, fe_mul(fe_sq(v3), v))))
+    let vxx = fe_mul(v, fe_sq(x))
+    if !fe_is_zero(fe_sub(vxx, u)) {
+        if !fe_is_zero(fe_add(vxx, u)) {
+            return None
+        }
+        x = fe_mul(x, Fe(v: FE_SQRT_M1))
+    }
+    if fe_to_bytes(x)[0] & 1 != sign {
+        if fe_is_zero(x) {
+            return None
+        }
+        x = fe_sub(fe_small(0), x)
+    }
+    return Some(EdPoint(x: x, y: y, z: fe_small(1), t: fe_mul(x, y)))
+}
+
+// A number of up to 64 bytes modulo the order of the base point.
+fn ed_reduce(n: [i64; 64]) -> [u8; 32] {
+    let mut x = n
+    for step in 0..32 {
+        let i = 63 - step
+        let mut carry: i64 = 0
+        for j in i - 32..i - 12 {
+            x[j] = x[j] + carry - 16 * x[i] * ED_ORDER[j - (i - 32)]
+            carry = (x[j] + 128) >> 8
+            x[j] = x[j] - carry * 256
+        }
+        x[i - 12] = x[i - 12] + carry
+        x[i] = 0
+    }
+    let mut carry: i64 = 0
+    let top = x[31] >> 4
+    for j in 0..32 {
+        x[j] = x[j] + carry - top * ED_ORDER[j]
+        carry = x[j] >> 8
+        x[j] = x[j] & 255
+    }
+    for j in 0..32 {
+        x[j] = x[j] - carry * ED_ORDER[j]
+    }
+    let mut out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        x[i + 1] = x[i + 1] + (x[i] >> 8)
+        out[i] = u8.from_i64(x[i] & 255)
+    }
+    return out
+}
+
+fn ed_hash(parts: Vec<str>) -> [u8; 32] uses [Alloc] {
+    let hash = sha512(String.concat(parts).as_str())
+    let mut n: [i64; 64] = [0; 64]
+    for i in 0..64 {
+        n[i] = i64.from_u8(hash.as_str().byte_at(usize.from_i64(i)))
+    }
+    return ed_reduce(n)
+}
+
+// The secret number of a seed, and the part of its hash that hides the number behind each signature.
+fn ed_expand(seed: str) -> ([u8; 32], String) uses [Alloc] {
+    let hash = sha512(seed)
+    let mut n: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        n[i] = hash.as_str().byte_at(usize.from_i64(i))
+    }
+    n[0] = n[0] & 0xf8
+    n[31] = (n[31] & 0x7f) | 0x40
+    let mut rest = StringBuilder.new()
+    rest.push_bytes(hash.as_str().bytes()[32..64])
+    return (n, rest.finish())
+}
+
+// The public key for a seed of 32 random bytes, which is the secret key.
+pub fn ed25519_public(seed: str) -> Option<String> uses [Alloc] {
+    if seed.len() != 32 {
+        return None
+    }
+    let (n, _) = ed_expand(seed)
+    return Some(bytes_text(ed_encode(ed_times(ed_base(), n))))
+}
+
+// A signature of 64 bytes.
+pub fn ed25519_sign(seed: str, msg: str) -> Option<String> uses [Alloc] {
+    if seed.len() != 32 {
+        return None
+    }
+    let (n, prefix) = ed_expand(seed)
+    let public = bytes_text(ed_encode(ed_times(ed_base(), n)))
+    let r = ed_hash([prefix.as_str(), msg])
+    let point = bytes_text(ed_encode(ed_times(ed_base(), r)))
+    let k = ed_hash([point.as_str(), public.as_str(), msg])
+    // k * n + r
+    let mut sum: [i64; 64] = [0; 64]
+    for i in 0..32 {
+        sum[i] = sum[i] + i64.from_u8(r[i])
+        for j in 0..32 {
+            sum[i + j] = sum[i + j] + i64.from_u8(k[i]) * i64.from_u8(n[j])
+        }
+    }
+    return Some(String.concat(point.as_str(), bytes_text(ed_reduce(sum)).as_str()))
+}
+
+// Whether the owner of `public` signed exactly this message.
+pub fn ed25519_verify(public: str, msg: str, signature: str) -> bool uses [Alloc] {
+    if public.len() != 32 || signature.len() != 64 {
+        return false
+    }
+    let mut n: [u8; 32] = [0; 32]
+    let mut wide: [i64; 64] = [0; 64]
+    for i in 0..32 {
+        n[i] = signature.byte_at(usize.from_i64(32 + i))
+        wide[i] = i64.from_u8(n[i])
+    }
+    // The second half has one form only, or others could make a new signature from this one.
+    if !ct_eq_str(bytes_text(ed_reduce(wide)).as_str(), bytes_text(n).as_str()) {
+        return false
+    }
+    let mut half = StringBuilder.new()
+    half.push_bytes(signature.bytes()[0..32])
+    let point = half.finish()
+    match ed_decode(public) {
+        Some(a) => {
+            let k = ed_hash([point.as_str(), public, msg])
+            let minus = EdPoint(x: fe_sub(fe_small(0), a.x), y: a.y, z: a.z, t: fe_sub(fe_small(0), a.t))
+            let back = ed_add(ed_times(ed_base(), n), ed_times(minus, k))
+            return ct_eq_str(bytes_text(ed_encode(back)).as_str(), point.as_str())
+        },
+        None => return false,
+    }
+}

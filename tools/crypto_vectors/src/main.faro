@@ -1,0 +1,104 @@
+// Runs std/crypto on the test vectors of wycheproof.txt, whose path is the first argument. Further lines
+// "sign <seed> <message>" print a public key and a signature.
+fn unhex(text: str) -> String uses [Alloc] {
+    return match hex_decode(if text.eq("-") { "" } else { text }) {
+        Some(bytes) => bytes,
+        None => "?".to_string(),
+    }
+}
+
+fn is(got: Option<String>, want: String) -> bool {
+    return match got {
+        Some(bytes) => bytes.as_str().eq(want.as_str()),
+        None => false,
+    }
+}
+
+// Whether std/crypto agrees with a line. `result` is "valid", "invalid" or "acceptable".
+fn holds(kind: str, result: str, f: Vec<String>) -> bool uses [Alloc] {
+    let is_valid = result.eq("valid")
+    if kind.eq("chacha20_poly1305") {
+        let sealed = String.concat(f[4].as_str(), f[5].as_str())
+        let opened = chacha20_poly1305_open(f[0].as_str(), f[1].as_str(), sealed.as_str(), f[2].as_str())
+        if !is_valid {
+            return opened.is_none()
+        }
+        return is(opened, f[3]) && is(chacha20_poly1305_seal(f[0].as_str(), f[1].as_str(), f[3].as_str(), f[2].as_str()), sealed)
+    }
+    if kind.eq("x25519") {
+        // "acceptable" are public keys in an unusual form, and those that give zero, which are refused.
+        let got = x25519(f[0].as_str(), f[1].as_str())
+        let mut is_zero = true
+        for b in f[2].as_str().bytes() {
+            is_zero = is_zero && b == 0
+        }
+        return if is_zero { got.is_none() } else { is(got, f[2]) }
+    }
+    if kind.eq("ed25519") {
+        // "acceptable" are signatures that some rules accept and others do not.
+        return result.eq("acceptable") || ed25519_verify(f[0].as_str(), f[1].as_str(), f[2].as_str()) == is_valid
+    }
+    if kind.eq("hmac_sha256") {
+        // Tags may be cut short.
+        let tag = hmac_sha256(f[0].as_str(), f[1].as_str())
+        let same = hex_encode(tag.as_str()).as_str().starts_with(hex_encode(f[2].as_str()).as_str())
+        return same == is_valid
+    }
+    return false
+}
+
+fn number(text: str) -> usize {
+    let mut n: usize = 0
+    for b in text.bytes() {
+        n = n * 10 + usize.from_u8(b - 0x30)
+    }
+    return n
+}
+
+fn main() uses [Alloc, Fs, Io] {
+    let args = Env.args()
+    match Fs.read_to_string(args[1].as_str()) {
+        Ok(text) => {
+            let mut ran: i64 = 0
+            let mut wrong: i64 = 0
+            for line in str_split(text.as_str(), "\n") {
+                let words = str_split(line.as_str(), " ")
+                if line.as_str().starts_with("#") || words.len() < 3 {
+                    continue
+                }
+                let kind = words[0].as_str()
+                if kind.eq("sign") {
+                    let seed = unhex(words[1].as_str())
+                    match ed25519_sign(seed.as_str(), unhex(words[2].as_str()).as_str()) {
+                        Some(sig) => println(hex_encode(sig.as_str()).as_str()),
+                        None => println("none"),
+                    }
+                    continue
+                }
+                ran = ran + 1
+                let mut fields: Vec<String> = []
+                for i in 2..words.len() {
+                    fields.push(unhex(words[i].as_str()))
+                }
+                let ok = if kind.eq("hkdf_sha256") {
+                    let got = hkdf_sha256(fields[0].as_str(), fields[1].as_str(), fields[2].as_str(), number(words[5].as_str()))
+                    if words[1].as_str().eq("valid") { is(got, fields[4]) } else { got.is_none() }
+                } else {
+                    holds(kind, words[1].as_str(), fields)
+                }
+                if !ok {
+                    wrong = wrong + 1
+                    println(String.concat("wrong: ", line.as_str()))
+                }
+            }
+            println(String.concat([ran.to_string().as_str(), " vectors, ", wrong.to_string().as_str(), " wrong"]).as_str())
+            if wrong > 0 {
+                Io.exit(1)
+            }
+        },
+        Err(_) => {
+            println("cannot read the vectors")
+            Io.exit(1)
+        },
+    }
+}

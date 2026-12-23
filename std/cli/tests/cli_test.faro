@@ -121,3 +121,13 @@ fn test_cli_empty_and_trailing_value_flag() {
     assert(ev)
     assert(cli_has_flag(r2, "out"))
 }
+
+@test
+fn test_cli_flags_that_are_not_ascii() {
+    let parsed = cli_parse(["-vé".to_string(), "x".to_string()], ["é".to_string()])
+    assert(cli_has_flag(parsed, "v"))
+    match cli_get_opt(parsed, "é") {
+        Some(v) => assert(v.as_str().eq("x")),
+        None => assert(false),
+    }
+}

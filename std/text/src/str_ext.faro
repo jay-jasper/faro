@@ -78,6 +78,16 @@ pub fn str_trim_ascii(s: str) -> String uses [Alloc] {
     return s.slice(start, end).to_string()
 }
 
+// Where the character that starts at `at` ends.
+fn str_char_end(s: str, at: usize) -> usize {
+    let mut end = at + 1
+    while end < s.len() && end < at + 4 && s.byte_at(end) & 0xC0 == 0x80 {
+        end = end + 1
+    }
+    return end
+}
+
+// The parts between the separators. An empty separator gives each character.
 pub fn str_split(s: str, sep: str) -> Vec<String> uses [Alloc] {
     let mut out: Vec<String> = Vec.new()
     let slen = s.len()
@@ -85,8 +95,9 @@ pub fn str_split(s: str, sep: str) -> Vec<String> uses [Alloc] {
     if seplen == 0 {
         let mut i: usize = 0
         while i < slen {
-            out.push(s.slice(i, i + 1).to_string())
-            i = i + 1
+            let end = str_char_end(s, i)
+            out.push(s.slice(i, end).to_string())
+            i = end
         }
         return out
     }

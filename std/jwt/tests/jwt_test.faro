@@ -193,3 +193,76 @@ fn test_jwt_alg_none_and_strict_claims() {
     let expired_past = jwt_verify_hs256_strict(tok.as_str(), secret, 2500)
     assert(!expired_past.valid)
 }
+
+fn accepts(header: str) -> bool uses [Alloc] {
+    return jwt_verify_hs256(jwt_test_sign_custom_hdr(header, "{}", "k").as_str(), "k").valid
+}
+
+fn claims_error(payload: str) -> String uses [Alloc] {
+    return jwt_verify_hs256_strict(jwt_sign_hs256(payload, "k").as_str(), "k", 1000).error
+}
+
+// The header is read before the signature, so anybody can send any bytes there.
+@test
+fn test_jwt_header_with_any_bytes() {
+    assert(!accepts("{\"a\":né€,\"alg\":\"HS256\"}"))
+    assert(!accepts("{\"a\":té€,\"alg\":\"HS256\"}"))
+    assert(!accepts("{\"a\":fé€€,\"alg\":\"HS256\"}"))
+    assert(accepts("{\"a\":\"né€\",\"alg\":\"HS256\"}"))
+}
+
+// Other readers of JSON see the same names here.
+@test
+fn test_jwt_escapes() {
+    assert(claims_error("{\"exp\":1}").as_str().eq("token expired"))
+    assert(claims_error("{\"e\\u0078p\":1}").as_str().eq("token expired"))
+    assert(claims_error("{\"\\u0065xp\":1}").as_str().eq("token expired"))
+    assert(claims_error("{\"exp\\u0000\":1}").len() == 0)
+    assert(claims_error("{\"exp\":2000,\"\\u0065\\u0078\\u0070\":3000}").as_str().eq("duplicate exp claim"))
+    assert(claims_error("{\"a\":\"\\ud83d\\ude00\\u00e9\\u20ac\"}").len() == 0)
+    for bad in ["\\u12", "\\u12g4", "\\ud83d", "\\ud83dx", "\\ud83d\\u0041", "\\ude00", "\\x41", "\\", "\n"] {
+        assert(claims_error(String.concat(["{\"a\":\"", bad, "\"}"]).as_str()).as_str().eq("invalid payload json"))
+    }
+    assert(accepts("{\"al\\u0067\":\"HS\\u003256\"}"))
+}
+
+// RFC 7515, 4.1.11: whoever does not know a critical extension refuses the token.
+@test
+fn test_jwt_critical_header() {
+    assert(!accepts("{\"alg\":\"HS256\",\"crit\":[\"exp\"],\"exp\":1}"))
+    assert(!accepts("{\"alg\":\"HS256\",\"alg\":\"HS256\"}"))
+}
+
+@test
+fn test_jwt_json_values() {
+    for good in ["null", "true", "false", "0", "-0.5e+3", "12E2", "[]", "[ 1 , [2] ]", "{}", "{ \"b\" : { } , \"c\" : [ ] }", "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\""] {
+        assert(claims_error(String.concat(["{ \"a\" : ", good, " , \"exp\" : 1001 }"]).as_str()).len() == 0)
+    }
+    for bad in ["", "nul", "tru", "falsE", "01", "-", "1.", "1e", "1e+", ".5", "+1", "[1", "[1 2]", "[,]", "{\"b\"}", "{\"b\":1", "{\"b\":1 2}", "{1:2}", "\"x", "x"] {
+        assert(claims_error(String.concat(["{\"a\":", bad, "}"]).as_str()).as_str().eq("invalid payload json"))
+    }
+    let mut deep = StringBuilder.new()
+    for _ in 0..100000 {
+        deep.push_str("[")
+    }
+    assert(claims_error(String.concat(["{\"a\":", deep.finish().as_str(), "}"]).as_str()).as_str().eq("invalid payload json"))
+}
+
+@test
+fn test_jwt_claims() {
+    assert(claims_error(" { } ").len() == 0 && claims_error("{} x").as_str().eq("trailing payload json"))
+    assert(claims_error("{\"exp\":1001} x").as_str().eq("trailing payload json"))
+    assert(claims_error("[]").as_str().eq("invalid payload json") && claims_error("").as_str().eq("malformed token: empty segment"))
+    assert(claims_error("{\"exp\":9223372036854775807,\"nbf\":-9223372036854775808}").len() == 0)
+    for bad in ["9223372036854775808", "-9223372036854775809", "\"1\"", "-", "01", "null", ""] {
+        assert(claims_error(String.concat(["{\"exp\":", bad, "}"]).as_str()).as_str().eq("invalid exp claim"))
+        assert(claims_error(String.concat(["{\"nbf\":", bad, "}"]).as_str()).as_str().eq("invalid nbf claim"))
+    }
+    // A time with a fraction is not read as something else.
+    assert(claims_error("{\"exp\":1001.5}").len() > 0 && claims_error("{\"exp\":2e9}").len() > 0)
+    assert(claims_error("{\"nbf\":1,\"nbf\":2}").as_str().eq("duplicate nbf claim"))
+    assert(claims_error("{\"nbf\":0,\"exp\":0}").as_str().eq("token expired"))
+    for bad in ["{\"exp\"}", "{\"exp\":1001", "{\"exp\":1001 2}", "{\"exp\":1001,}", "{exp:1}"] {
+        assert(claims_error(bad).as_str().eq("invalid payload json"))
+    }
+}

@@ -116,15 +116,19 @@ pub fn cli_parse(argv: Vec<String>, value_flags: Vec<String>) -> CliArgs uses [A
             } else {
                 let mut j: usize = 0
                 while j < rest.len() {
-                    let ch = rest.slice(j, j + 1)
-                    if cli_is_value_flag(value_flags, ch) && j + 1 == rest.len() && i + 1 < n {
+                    let mut end = j + 1
+                    while end < rest.len() && end < j + 4 && rest.byte_at(end) & 0xC0 == 0x80 {
+                        end = end + 1
+                    }
+                    let ch = rest.slice(j, end)
+                    if cli_is_value_flag(value_flags, ch) && end == rest.len() && i + 1 < n {
                         i = i + 1
                         let v = argv[i].as_str()
                         opts.push(CliOpt(key: ch.to_string(), val: v.to_string()))
                     } else {
                         cli_push_unique_flag(inout flags, ch)
                     }
-                    j = j + 1
+                    j = end
                 }
             }
             i = i + 1

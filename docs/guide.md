@@ -589,6 +589,25 @@ fn main() uses [Alloc, Async, Clock, Io, Net] {
 - HTTP/2 works for clients that start with it (`curl --http2-prior-knowledge`, or a proxy in front). The server has no TLS: put a proxy before it on open networks.
 - `conn_pool_new(host, port, max)` in `std/net` shares connections between tasks and threads, for any protocol: `conn_pool_take`, then `conn_pool_give`. `http_pool_get` and `http_pool_send` use it to keep connections to a server open.
 
+### Encryption and signatures
+
+Keys, nonces and signatures are texts of raw bytes. `hex_encode` in `std/text` makes them readable.
+
+```faro
+// `key` comes from `random_bytes(32)`, or from `x25519` through `hkdf_sha256`.
+fn seal_letter(key: str, text: str) -> Option<String> uses [Alloc, Rand] {
+    let nonce = random_bytes(12)
+    return match chacha20_poly1305_seal(key, nonce.as_str(), text, "") {
+        Some(sealed) => Some(String.concat(nonce.as_str(), sealed.as_str())),
+        None => None,
+    }
+}
+```
+
+- A nonce is for one message only. Random ones are fine for up to four billion messages with one key.
+- `chacha20_poly1305_open` and `ed25519_verify` say no to anything that was changed.
+- In this code no branch and no index depends on a secret. The C compiler and the processor are not checked for that, and nobody outside the project has audited it. For high stakes, use a library that has been.
+
 ### Statics
 
 A `static` holds plain data that the compiler can compute: numbers, structs, enums without values, arrays, `static str`, and tables of type `static Slice<T>`. For state that threads share there are three types. Using one needs `uses [Global]`:

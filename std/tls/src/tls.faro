@@ -121,7 +121,17 @@ fn tls_parse_curl_output(stdout_str: str) -> HttpsResponse uses [Alloc] {
     )
 }
 
-fn tls_exec_curl(args: Vec<String>) -> HttpsResponse uses [Alloc, Process] {
+// shortcut: a body is an argument of curl, which other users of this computer can see while it runs, and
+// which ends at a zero byte. Process needs a way to write to the input of a program.
+fn tls_exec_curl(more: Vec<String>) -> HttpsResponse uses [Alloc, Process] {
+    // No settings of the user, such as "insecure"; no patterns in the URL; no endless wait to connect.
+    let mut args: Vec<String> = []
+    for option in ["-q", "-sS", "--globoff", "--proto", "=https", "--connect-timeout", "30"] {
+        args.push(option.to_string())
+    }
+    for arg in more {
+        args.push(arg)
+    }
     match Process.exec("curl", args) {
         Ok(out) => {
             if out.code != 0 {
@@ -142,7 +152,6 @@ pub fn https_get(url: str) -> HttpsResponse uses [Alloc, Process] {
         return tls_err_response("URL must use https:// with a non-empty host")
     }
     let mut args: Vec<String> = Vec.new()
-    args.push("-sS".to_string())
     args.push("-w".to_string())
     args.push("\n%{http_code}".to_string())
     args.push(url.to_string())
@@ -153,8 +162,12 @@ pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse uses 
     if !tls_is_https_url(url) {
         return tls_err_response("URL must use https:// with a non-empty host")
     }
+    for b in content_type.bytes() {
+        if b < 0x20 || b == 0x7F {
+            return tls_err_response("the content type cannot be in a header")
+        }
+    }
     let mut args: Vec<String> = Vec.new()
-    args.push("-sS".to_string())
     args.push("-X".to_string())
     args.push("POST".to_string())
     if content_type.len() > 0 {
@@ -174,6 +187,10 @@ pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse uses 
 
 pub fn tls_generate_self_signed_cert(cert_path: str, key_path: str, common_name: str) -> bool uses [Alloc, Process] {
     if cert_path.len() == 0 || key_path.len() == 0 || common_name.len() == 0 {
+        return false
+    }
+    // openssl would read what follows as another field of the name.
+    if common_name.contains("/") || common_name.contains("+") {
         return false
     }
     let mut subj = StringBuilder.new()

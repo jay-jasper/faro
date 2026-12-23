@@ -1,0 +1,8 @@
+[package]
+name = "crypto_vectors"
+version = "0.1.0"
+kind = "bin"
+
+[dependencies]
+std_crypto = { path = "../../std/crypto" }
+std_text = { path = "../../std/text" }

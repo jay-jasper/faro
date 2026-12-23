@@ -93,3 +93,30 @@ fn test_tls_live_x509_cert_generation_and_subject_inspection() {
         Err(_) => assert(false),
     }
 }
+
+@test
+fn test_tls_parse_broken_curl_output() {
+    assert(tls_parse_curl_output("301").ok && tls_parse_curl_output("301").status == 301)
+    for bad in ["", "2000", "abc", "body\n", "body\n20x", "body\n099", "body\n600"] {
+        let r = tls_parse_curl_output(bad)
+        assert(!r.ok && r.error.len() > 0)
+    }
+}
+
+@test
+fn test_https_errors() uses [Alloc, Process] {
+    // Nothing listens on port 1.
+    let refused = https_get("https://127.0.0.1:1/")
+    assert(!refused.ok && refused.error.as_str().contains("curl: (7)"))
+    // Without --globoff, curl would read the brackets as a list of URLs.
+    assert(https_get("https://127.0.0.1:1/[1-2]").error.as_str().contains("curl: (7)"))
+    assert(https_post("https://127.0.0.1:1/", "text/plain", "@/etc/hosts").error.as_str().contains("curl: (7)"))
+    assert(https_post("https://127.0.0.1:1/", "text/plain\r\nX-Other: 1", "").error.as_str().contains("content type"))
+}
+
+@test
+fn test_tls_certificate_errors() uses [Alloc, Process] {
+    assert(!tls_generate_self_signed_cert("", "k", "n") && !tls_generate_self_signed_cert("/no/such/dir/c", "/no/such/dir/k", "n"))
+    assert(!tls_generate_self_signed_cert("c", "k", "a/O=Bank") && tls_inspect_cert_subject("").len() == 0)
+    assert(tls_inspect_cert_subject("/no/such/file").len() == 0)
+}

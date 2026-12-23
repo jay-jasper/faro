@@ -398,3 +398,18 @@ fn test_http_security_limits_crlf_and_smuggling() {
     assert(!http_parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n").ok)
     assert(!http_parse_request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000000\r\n\r\n").ok)
 }
+
+// One byte from the middle of a character, right after a separator, used to end the program.
+@test
+fn test_paths_with_any_bytes() {
+    for b in 0x80..0x100 {
+        let mut odd = StringBuilder.new()
+        odd.push_byte(u8.from_i64(b))
+        let c = odd.finish()
+        let path = String.concat(["/", c.as_str(), "/a", c.as_str(), "?", c.as_str(), "=", c.as_str(), "&", c.as_str(), "&k=", c.as_str()])
+        let split = split_path_and_query(path.as_str())
+        assert(split.path.len() == 5 && parse_query_string(split.query.as_str()).len() == 2)
+        assert(route_match("/:x/:y", split.path.as_str()).matched)
+        assert(http_parse_request(String.concat(["GET ", path.as_str(), " HTTP/1.1\r\nHost: ", c.as_str(), "\r\n", c.as_str(), ":", c.as_str(), "\r\n\r\n"]).as_str()).ok)
+    }
+}

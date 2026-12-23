@@ -504,7 +504,7 @@ fn h2_on_headers(inout r: H2Reader, f: H2Frame) -> Option<HttpExchange> uses [Al
     if known >= 0 || f.id <= r.last_id {
         // Fields after the body. Nobody asks for them; they only end it.
         if known < 0 || r.open[usize.from_i64(known)].s.is_ended.load() != 0 {
-            h2_fail(inout r, 5)
+            h2_reset(inout r, f.id, 5)
         } else if !is_last {
             h2_reset(inout r, f.id, 1)
         } else {
@@ -513,13 +513,16 @@ fn h2_on_headers(inout r: H2Reader, f: H2Frame) -> Option<HttpExchange> uses [Al
         return None
     }
     r.last_id = f.id
-    let mut open: Vec<H2Open> = []
-    for o in r.open {
-        if o.s.is_answered.load() == 0 || (o.s.is_ended.load() == 0 && o.s.is_dead.load() == 0) {
-            open.push(o)
+    // Only now and then, or many short requests would cost the square of their number.
+    if r.open.len() > usize.from_i64(r.conn.running.load()) + 64 {
+        let mut open: Vec<H2Open> = []
+        for o in r.open {
+            if o.s.is_answered.load() == 0 {
+                open.push(o)
+            }
         }
+        r.open = open
     }
-    r.open = open
     if r.conn.running.load() >= r.limits.streams {
         h2_reset(inout r, f.id, 7)
         return None
@@ -663,8 +666,8 @@ fn h2_on_other(inout r: H2Reader, f: H2Frame) uses [Alloc, Clock, Net] {
             if r.conn.window.fetch_add(more) + more > 2147483647 {
                 h2_fail(inout r, 3)
             }
-            for o in r.open {
-                h2_wake(o.s)
+            for i in 0..r.open.len() {
+                h2_wake(r.open[i].s)
             }
         } else if known >= 0 {
             let s = r.open[usize.from_i64(known)].s
@@ -677,7 +680,7 @@ fn h2_on_other(inout r: H2Reader, f: H2Frame) uses [Alloc, Clock, Net] {
 }
 
 fn h2_wake(s: H2Stream) {
-    if s.wake.len() == 0 {
+    if s.is_waiting.load() != 0 && s.wake.len() == 0 {
         let _ = s.wake.send(0)
     }
 }

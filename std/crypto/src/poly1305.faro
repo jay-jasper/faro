@@ -1,0 +1,152 @@
+// Poly1305 and AEAD_CHACHA20_POLY1305 (RFC 8439). Nothing here branches on a secret or uses one as an index.
+fn poly1305_u32(b: Slice<u8>, at: usize) -> i64 {
+    return i64.from_u8(b[at]) | (i64.from_u8(b[at + 1]) << 8) | (i64.from_u8(b[at + 2]) << 16) | (i64.from_u8(b[at + 3]) << 24)
+}
+
+// 16 bytes as five limbs of 26 bits, with `top` above them.
+fn poly1305_limbs(b: Slice<u8>, at: usize, top: i64) -> [i64; 5] {
+    let a0 = poly1305_u32(b, at)
+    let a1 = poly1305_u32(b, at + 4)
+    let a2 = poly1305_u32(b, at + 8)
+    let a3 = poly1305_u32(b, at + 12)
+    let m: i64 = 0x3ffffff
+    return [a0 & m, ((a0 >> 26) | (a1 << 6)) & m, ((a1 >> 20) | (a2 << 12)) & m, ((a2 >> 14) | (a3 << 18)) & m, (a3 >> 8) | (top << 24)]
+}
+
+fn poly1305_carry(x: [i64; 5]) -> [i64; 5] {
+    let m: i64 = 0x3ffffff
+    let mut h = x
+    for i in 0..4 {
+        h[i + 1] = h[i + 1] + (h[i] >> 26)
+        h[i] = h[i] & m
+    }
+    h[0] = h[0] + (h[4] >> 26) * 5
+    h[4] = h[4] & m
+    h[1] = h[1] + (h[0] >> 26)
+    h[0] = h[0] & m
+    return h
+}
+
+// The tag of a message. `key` has 32 bytes and is for one message only.
+fn poly1305(key: Slice<u8>, msg: Slice<u8>) -> [u8; 16] {
+    let mut r = poly1305_limbs(key, 0, 0)
+    for i in 0..5 {
+        let clamp: [i64; 5] = [0x3ffffff, 0x3ffff03, 0x3ffc0ff, 0x3f03fff, 0x00fffff]
+        r[i] = r[i] & clamp[i]
+    }
+    let s = [r[0] * 5, r[1] * 5, r[2] * 5, r[3] * 5, r[4] * 5]
+    let mut h: [i64; 5] = [0; 5]
+    let mut at: usize = 0
+    while at < msg.len() {
+        let mut c: [i64; 5] = [0; 5]
+        if at + 16 <= msg.len() {
+            c = poly1305_limbs(msg, at, 1)
+        } else {
+            let mut last: [u8; 16] = [0; 16]
+            for i in 0..msg.len() - at {
+                last[i] = msg[at + i]
+            }
+            last[msg.len() - at] = 1
+            c = poly1305_limbs(last[0..16], 0, 0)
+        }
+        for i in 0..5 {
+            h[i] = h[i] + c[i]
+        }
+        h = poly1305_carry([
+            h[0] * r[0] + h[1] * s[4] + h[2] * s[3] + h[3] * s[2] + h[4] * s[1],
+            h[0] * r[1] + h[1] * r[0] + h[2] * s[4] + h[3] * s[3] + h[4] * s[2],
+            h[0] * r[2] + h[1] * r[1] + h[2] * r[0] + h[3] * s[4] + h[4] * s[3],
+            h[0] * r[3] + h[1] * r[2] + h[2] * r[1] + h[3] * r[0] + h[4] * s[4],
+            h[0] * r[4] + h[1] * r[3] + h[2] * r[2] + h[3] * r[1] + h[4] * r[0],
+        ])
+        at = at + 16
+    }
+    h = poly1305_carry(h)
+    // h or h - p, whichever is in range.
+    let mut g = h
+    g[0] = g[0] + 5
+    for i in 0..4 {
+        g[i + 1] = g[i + 1] + (g[i] >> 26)
+        g[i] = g[i] & 0x3ffffff
+    }
+    g[4] = g[4] - 0x4000000
+    let keep = g[4] >> 63
+    for i in 0..5 {
+        h[i] = (h[i] & keep) | (g[i] & (-1 ^ keep))
+    }
+    let words = [h[0] | (h[1] << 26), (h[1] >> 6) | (h[2] << 20), (h[2] >> 12) | (h[3] << 14), (h[3] >> 18) | (h[4] << 8)]
+    let mut out: [u8; 16] = [0; 16]
+    let mut carry: i64 = 0
+    for i in 0..4 {
+        carry = carry + (words[i] & 0xffffffff) + poly1305_u32(key, usize.from_i64(16 + i * 4))
+        for j in 0..4 {
+            out[i * 4 + j] = u8.from_i64(carry & 0xff)
+            carry = carry >> 8
+        }
+    }
+    return out
+}
+
+fn chacha20_from_1(key: str, nonce: str, input: str) -> String uses [Alloc] {
+    let mut state = chacha20_state(key.bytes(), nonce.bytes())
+    state[12] = 1
+    return chacha20_stream(state, input.bytes())
+}
+
+fn aead_tag(key: str, nonce: str, cipher: str, aad: str) -> [u8; 16] uses [Alloc] {
+    // Block 0 is the key of Poly1305 for this nonce.
+    let one_time = chacha20_block(chacha20_state(key.bytes(), nonce.bytes()))
+    let mut text = StringBuilder.new()
+    for part in [aad, cipher] {
+        text.push_str(part)
+        while text.len() % 16 != 0 {
+            text.push_byte(0)
+        }
+    }
+    for part in [aad, cipher] {
+        let mut n = part.len()
+        for _ in 0..8 {
+            text.push_byte(u8.from_usize(n % 256))
+            n = n / 256
+        }
+    }
+    let all = text.finish()
+    return poly1305(one_time[0..32], all.as_str().bytes())
+}
+
+// Encrypts `plain` and protects it and `aad` against changes: the ciphertext and a tag of 16 bytes. The key
+// has 32 bytes and the nonce 12, otherwise None. Never use a nonce twice with one key: that gives away both
+// messages and lets others forge new ones.
+pub fn chacha20_poly1305_seal(key: str, nonce: str, plain: str, aad: str) -> Option<String> uses [Alloc] {
+    // 2^32 - 1 blocks of 64 bytes, then the counter would start again.
+    if key.len() != 32 || nonce.len() != 12 || plain.len() > 274877906880 {
+        return None
+    }
+    let cipher = chacha20_from_1(key, nonce, plain)
+    let mut out = StringBuilder.new()
+    out.push_str(cipher.as_str())
+    for b in aead_tag(key, nonce, cipher.as_str(), aad) {
+        out.push_byte(b)
+    }
+    return Some(out.finish())
+}
+
+// The plain text, or None if anything was changed or the key is not the right one.
+pub fn chacha20_poly1305_open(key: str, nonce: str, sealed: str, aad: str) -> Option<String> uses [Alloc] {
+    if key.len() != 32 || nonce.len() != 12 || sealed.len() < 16 || sealed.len() - 16 > 274877906880 {
+        return None
+    }
+    let n = sealed.len() - 16
+    let mut sb = StringBuilder.new()
+    sb.push_bytes(sealed.bytes()[0..n])
+    let cipher = sb.finish()
+    let tag = aead_tag(key, nonce, cipher.as_str(), aad)
+    let mut diff: u8 = 0
+    for i in 0..16 {
+        diff = diff | (tag[i] ^ sealed.byte_at(n + usize.from_i64(i)))
+    }
+    if diff != 0 {
+        return None
+    }
+    return Some(chacha20_from_1(key, nonce, cipher.as_str()))
+}

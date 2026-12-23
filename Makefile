@@ -51,9 +51,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
+.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-vectors test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-vectors test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
 	@mkdir -p build
@@ -383,6 +383,12 @@ test-diff: build/faroc
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 1
 	python3 tools/fuzz/diff_backends.py --faroc ./build/faroc --cc $(CC) --seed 2
 
+# The test vectors of Project Wycheproof, on std/crypto.
+test-vectors: build/faroc
+	@mkdir -p build
+	./build/faroc build --release --rt runtime -o build/crypto_vectors tools/crypto_vectors
+	./build/crypto_vectors tools/crypto_vectors/wycheproof.txt
+
 # What clients send to the server of std/http when they are slow, broken or hostile.
 test-http: build/faroc
 	@mkdir -p build
@@ -433,7 +439,7 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/f
 	$(CC) $(SAN_CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc_san
 
 # Independent parts, so `make -j` runs them side by side.
-SAN_STD := $(addprefix san-std-,core collections text http crypto kv compress sync)
+SAN_STD := $(addprefix san-std-,core collections text http crypto jwt kv compress sync)
 SAN_LANG := $(addprefix san-lang-,arrays await caps generic_enum ints parallel pointers slices static_str statics syntax)
 .PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-http-server san-c-abi san-os-primitives san-compiler
 test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-http-server san-c-abi san-os-primitives san-compiler

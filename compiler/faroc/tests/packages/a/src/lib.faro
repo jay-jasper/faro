@@ -1,8 +1,9 @@
 const LIMIT: i64 = 3
+static STEPS: static Slice<i64> = [0, 3]
 pub struct Item { pub id: i64 }
 enum Kind { Item, Other }
 impl Item { pub fn show(self) -> i64 { return self.id + helper(1) } }
-fn helper(n: i64) -> i64 { return n + LIMIT }
+fn helper(n: i64) -> i64 { return n + STEPS[1] }
 pub fn parse(s: str) -> Item { return Item(id: helper(i64.from_usize(s.len()))) }
 pub fn kinds() -> i64 {
     let k = if LIMIT == 3 { Kind.Item } else { Kind.Other }

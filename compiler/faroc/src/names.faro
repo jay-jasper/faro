@@ -63,8 +63,12 @@ fn nm_skip(toks: Vec<Token>, at: usize) -> usize {
 fn nm_starts_item(toks: Vec<Token>, i: usize) -> bool {
     let t = toks[i]
     let k = t.kind
-    if k == TokKind.KwFn || k == TokKind.KwStruct || k == TokKind.KwEnum || k == TokKind.KwTrait || k == TokKind.KwStatic {
-        return nm_is(toks, i + 1, TokKind.Ident) || nm_is(toks, i + 1, TokKind.KwMut)
+    if k == TokKind.KwStatic {
+        // `static NAME: T`, but not the type `static Slice<T>`.
+        return nm_is(toks, i + 1, TokKind.KwMut) || (nm_is(toks, i + 1, TokKind.Ident) && nm_is(toks, i + 2, TokKind.Colon))
+    }
+    if k == TokKind.KwFn || k == TokKind.KwStruct || k == TokKind.KwEnum || k == TokKind.KwTrait {
+        return nm_is(toks, i + 1, TokKind.Ident)
     }
     let word = t.text.as_str()
     return k == TokKind.Ident && nm_is(toks, i + 1, TokKind.Ident) && (ast_str_eq(word, "const") || ast_str_eq(word, "cap") || ast_str_eq(word, "type"))

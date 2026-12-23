@@ -645,6 +645,7 @@ int main(void) {
     Res *res = mmap(NULL, sizeof(Res) * N, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     volatile int *pos = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     int tries = 0;
+    int crashes = 0;
     while (*pos < N) {
         pid_t pid = fork();
         if (pid == 0) {
@@ -669,10 +670,17 @@ int main(void) {
         int st;
         waitpid(pid, &st, 0);
         if (WIFSIGNALED(st) && WTERMSIG(st) == 14) { fprintf(stderr, "case %%d timed out\\n", *pos); return 1; }
+        /* No trap ends like this. Code that is wrong does it every time; a system under load may do it once. */
+        if (WIFSIGNALED(st)) {
+            fprintf(stderr, "case %%d ended with signal %%d\\n", *pos, WTERMSIG(st));
+            if (crashes++ < 3) { continue; }
+            res[*pos].done = -WTERMSIG(st);
+        }
+        crashes = 0;
         if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) { *pos = *pos + 1; }
     }
     for (int i = 0; i < N; i++) {
-        if (res[i].done) { printf("%%lld\\n", (long long)res[i].v); } else { puts("trap"); }
+        if (res[i].done < 0) { printf("signal%%d\\n", -res[i].done); } else if (res[i].done) { printf("%%lld\\n", (long long)res[i].v); } else { puts("trap"); }
     }
     return 0;
 }
@@ -770,7 +778,10 @@ def host(cc, work, tag, prefix, sigs, cases, link, flags=(), elf=None):
     exe = work / f"host_{tag}"
     # -O0 for this harness only: one huge switch takes the optimizer most of a minute.
     run([cc, "-std=gnu11", "-O0", *flags, "-I", work, src, *link, "-pthread", "-o", exe])
-    return run([exe]).stdout.split()
+    p = run([exe])
+    if p.stderr:
+        print(f"{tag}: {p.stderr.strip()}")
+    return p.stdout.split()
 
 
 def main():

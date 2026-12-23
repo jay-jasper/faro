@@ -526,10 +526,23 @@ FaroStr faro_str_concat(FaroStr a, FaroStr b) {
     return s;
 }
 
+/* Whether `at` is between the bytes of one character. A byte that only looks like the middle of one, because
+ * nothing before it starts one, is data like any other: whoever sends it must not stop the program. */
+static bool faro_str_cuts_char(FaroStr s, size_t at) {
+    if (at >= s.len || ((uint8_t)s.data[at] & 0xC0u) != 0x80u) {
+        return false;
+    }
+    for (size_t k = 1u; k <= 3u && k <= at; k += 1u) {
+        uint8_t b = (uint8_t)s.data[at - k];
+        if ((b & 0xC0u) != 0x80u) {
+            return (b >= 0xF0u ? 4u : b >= 0xE0u ? 3u : b >= 0xC0u ? 2u : 1u) > k;
+        }
+    }
+    return false;
+}
+
 FaroStr faro_str_slice(FaroStr s, size_t start, size_t end, const char *file, uint32_t offset) {
-    if (start > end || end > s.len ||
-        (start < s.len && (((uint8_t)s.data[start] & 0xC0u) == 0x80u)) ||
-        (end < s.len && (((uint8_t)s.data[end] & 0xC0u) == 0x80u))) {
+    if (start > end || end > s.len || faro_str_cuts_char(s, start) || faro_str_cuts_char(s, end)) {
         faro_trap("bounds", "string slice out of bounds", file, offset);
     }
     size_t slice_len = end - start;
@@ -2170,6 +2183,8 @@ typedef struct FaroLoop {
     size_t waits_len;
     int poller;
     unsigned turns;
+    /* Calls to the network since something else ran. */
+    unsigned busy;
     /* Tasks that other threads made ready, and a pipe that ends the waiting then. */
     pthread_mutex_t mu;
     FaroFiber *inbox;
@@ -2535,6 +2550,7 @@ static void faro_loop_go(FaroLoop *l, FaroFiber *to) {
 
 /* Something else runs until somebody makes this task ready. */
 static void faro_loop_park(FaroLoop *l) {
+    l->busy = 0u;
     for (;;) {
         l->turns += 1u;
         /* Tasks that are always ready must not keep the others from their events. */
@@ -5250,10 +5266,18 @@ static void faro_net_set_up(int fd) {
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
 }
 
-/* With tasks on this thread, a socket must not stop all of them. */
+/* With tasks on this thread, a socket must not stop all of them, and neither must one that always has data. */
 static void faro_net_share(int fd) {
-    if (faro_loop != NULL) {
-        faro_net_no_block(fd);
+    FaroLoop *l = faro_loop;
+    if (l == NULL) {
+        return;
+    }
+    faro_net_no_block(fd);
+    l->busy += 1u;
+    if (l->busy >= 8u) {
+        faro_loop_ready(l, l->cur);
+        faro_loop_poll(l);
+        faro_loop_park(l);
     }
 }
 

@@ -28,3 +28,17 @@ fn static_text() uses [Alloc] {
     names.push(any)
     assert(names.len() == 3)
 }
+
+// `slice` refuses to cut a character, but not a byte that belongs to none.
+@test
+fn slices_of_broken_text() {
+    let mut sb = StringBuilder.new()
+    for b in [0x3F, 0x80, 0x61, 0xC3, 0xA9, 0xBF, 0xE2, 0x82] {
+        sb.push_byte(u8.from_i64(b))
+    }
+    let s = sb.finish()
+    for pair in [(0, 1), (1, 2), (2, 5), (5, 6), (6, 8), (1, 8)] {
+        let (from, to) = pair
+        assert(s.as_str().slice(usize.from_i64(from), usize.from_i64(to)).len() == usize.from_i64(to - from))
+    }
+}

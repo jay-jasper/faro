@@ -196,6 +196,21 @@ static inline uint8_t faro_str_byte_at(FaroStr s, size_t idx, const char *file, 
     return (uint8_t)s.data[idx];
 }
 
+/* Whether `at` is between the bytes of one character. A byte that only looks like the middle of one, because
+ * nothing before it starts one, is data like any other: whoever sends it must not stop the program. */
+static inline bool faro_str_cuts_char(FaroStr s, size_t at) {
+    if (at >= s.len || ((uint8_t)s.data[at] & 0xC0u) != 0x80u) {
+        return false;
+    }
+    for (size_t k = 1u; k <= 3u && k <= at; k += 1u) {
+        uint8_t b = (uint8_t)s.data[at - k];
+        if ((b & 0xC0u) != 0x80u) {
+            return (b >= 0xF0u ? 4u : b >= 0xE0u ? 3u : b >= 0xC0u ? 2u : 1u) > k;
+        }
+    }
+    return false;
+}
+
 static inline FaroStr faro_str_slice(
     FaroStr s,
     size_t start,
@@ -203,9 +218,7 @@ static inline FaroStr faro_str_slice(
     const char *file,
     uint32_t offset
 ) {
-    if (start > end || end > s.len ||
-        (start < s.len && (((uint8_t)s.data[start] & 0xC0u) == 0x80u)) ||
-        (end < s.len && (((uint8_t)s.data[end] & 0xC0u) == 0x80u))) {
+    if (start > end || end > s.len || faro_str_cuts_char(s, start) || faro_str_cuts_char(s, end)) {
         faro_trap("bounds", "string slice out of bounds", file, offset);
     }
     size_t slice_len = end - start;
