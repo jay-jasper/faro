@@ -164,6 +164,8 @@ typedef struct FaroSlice {
 } FaroSlice;
 
 FaroSlice faro_str_as_bytes(FaroStr s);
+/* Elements start to end, without the last. */
+FaroSlice faro_slice_part(FaroSlice s, size_t start, size_t end, size_t elem_size);
 FaroStr faro_str_concat_slice(FaroSlice parts);
 FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args);
 
@@ -195,6 +197,9 @@ extern const FaroElemOps FARO_ELEM_OPS_STR;
 /* Dynamic array with Perceus RC and FBIP unique-in-place / CoW mutation */
 typedef struct FaroVecInner FaroVecInner;
 
+/* Bindings made by `with` belong to the thread that made them. */
+#define FARO_THREAD_LOCAL _Thread_local
+
 typedef struct FaroVec {
     FaroVecInner *inner;
 } FaroVec;
@@ -207,6 +212,9 @@ void faro_vec_drop(FaroVec v);
 FaroVec faro_vec_copy(FaroVec v);
 size_t faro_vec_len(FaroVec v);
 bool faro_vec_is_empty(FaroVec v);
+/* A cell is a vector of at most one element that all its owners see change. The first moves *elem in. */
+void faro_cell_set(FaroVec cell, const void *elem);
+void faro_cell_clear(FaroVec cell);
 /* Moves *elem into v (transfers ownership from caller to v). */
 void faro_vec_push(FaroVec *v, const void *elem);
 /* Pops last element: moves it into *out_elem if out_elem != NULL, else drops it. */
@@ -473,28 +481,50 @@ void faro_process_install_sigint_handler(void);
 bool faro_process_should_exit(void);
 
 /* Kernel / hardware MMIO, zero-heap raw atomics, barriers, and CPU pause */
+#if defined(FARO_SIM_MMIO)
+/* Test programs keep registers below 4 GiB, where no process has memory, in simulated pages. */
+volatile void *faro_sim_mmio(size_t addr);
+#endif
+
+static inline volatile void *faro_mmio_at(size_t addr) {
+#if defined(FARO_SIM_MMIO)
+    if ((uint64_t)addr < UINT64_C(0x100000000)) {
+        return faro_sim_mmio(addr);
+    }
+#endif
+    return (volatile void *)(uintptr_t)addr;
+}
+
 static inline uint8_t faro_mmio_read_u8(size_t addr) {
-    return *(volatile const uint8_t *)(uintptr_t)addr;
+    return *(volatile const uint8_t *)faro_mmio_at(addr);
 }
 
 static inline void faro_mmio_write_u8(size_t addr, uint8_t v) {
-    *(volatile uint8_t *)(uintptr_t)addr = v;
+    *(volatile uint8_t *)faro_mmio_at(addr) = v;
+}
+
+static inline uint16_t faro_mmio_read_u16(size_t addr) {
+    return *(volatile const uint16_t *)faro_mmio_at(addr);
+}
+
+static inline void faro_mmio_write_u16(size_t addr, uint16_t v) {
+    *(volatile uint16_t *)faro_mmio_at(addr) = v;
 }
 
 static inline uint32_t faro_mmio_read_u32(size_t addr) {
-    return *(volatile const uint32_t *)(uintptr_t)addr;
+    return *(volatile const uint32_t *)faro_mmio_at(addr);
 }
 
 static inline void faro_mmio_write_u32(size_t addr, uint32_t v) {
-    *(volatile uint32_t *)(uintptr_t)addr = v;
+    *(volatile uint32_t *)faro_mmio_at(addr) = v;
 }
 
 static inline uint64_t faro_mmio_read_u64(size_t addr) {
-    return *(volatile const uint64_t *)(uintptr_t)addr;
+    return *(volatile const uint64_t *)faro_mmio_at(addr);
 }
 
 static inline void faro_mmio_write_u64(size_t addr, uint64_t v) {
-    *(volatile uint64_t *)(uintptr_t)addr = v;
+    *(volatile uint64_t *)faro_mmio_at(addr) = v;
 }
 
 static inline uint64_t faro_atomic_raw_load_u64(size_t addr) {

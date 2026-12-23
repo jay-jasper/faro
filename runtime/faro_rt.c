@@ -445,6 +445,16 @@ bool faro_str_ends_with(FaroStr s, FaroStr suffix) {
     return memcmp(s.data + (s.len - suffix.len), suffix.data, suffix.len) == 0;
 }
 
+FaroSlice faro_slice_part(FaroSlice s, size_t start, size_t end, size_t elem_size) {
+    if (start > end || end > s.len) {
+        faro_trap("bounds", "slice range out of bounds", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroSlice out;
+    out.len = end - start;
+    out.ptr = (out.len == 0u) ? NULL : (const void *)((const char *)s.ptr + start * elem_size);
+    return out;
+}
+
 FaroSlice faro_str_as_bytes(FaroStr s) {
     FaroSlice out;
     out.ptr = (s.len == 0u) ? NULL : (const void *)s.data;
@@ -1101,6 +1111,59 @@ const void *faro_vec_get(FaroVec v, size_t idx, const char *file, uint32_t offse
         return &v.inner->zero_dummy;
     }
     return (const void *)(v.inner->data + idx * v.inner->ops.elem_size);
+}
+
+#define FARO_SIM_PAGES 64u
+#define FARO_SIM_PAGE_SIZE 4096u
+
+volatile void *faro_sim_mmio(size_t addr);
+
+volatile void *faro_sim_mmio(size_t addr) {
+    static struct {
+        bool used;
+        size_t page;
+        _Alignas(8) unsigned char bytes[FARO_SIM_PAGE_SIZE];
+    } sim[FARO_SIM_PAGES];
+    size_t page = addr / FARO_SIM_PAGE_SIZE;
+    for (size_t i = 0u; i < FARO_SIM_PAGES; i++) {
+        if (!sim[i].used) {
+            sim[i].used = true;
+            sim[i].page = page;
+        }
+        if (sim[i].page == page) {
+            return sim[i].bytes + addr % FARO_SIM_PAGE_SIZE;
+        }
+    }
+    faro_trap("mmio", "a test can use at most 64 simulated pages of registers", __FILE__, (uint32_t)__LINE__);
+}
+
+void faro_cell_set(FaroVec cell, const void *elem) {
+    FaroVecInner *vec = cell.inner;
+    if (vec == NULL || vec->len != 1u) {
+        faro_trap("signal", "write to a value that was disposed", __FILE__, (uint32_t)__LINE__);
+    }
+    size_t size = vec->ops.elem_size;
+    if (size == 0u) {
+        return;
+    }
+    /* Dropping the old value may run code that reads the cell, so put the new one in first. */
+    char *old = (char *)faro_rt_malloc(size);
+    memcpy(old, vec->data, size);
+    memcpy(vec->data, elem, size);
+    if (vec->ops.drop_elem != NULL) {
+        vec->ops.drop_elem(old);
+    }
+    faro_rt_free(old);
+}
+
+void faro_cell_clear(FaroVec cell) {
+    FaroVecInner *vec = cell.inner;
+    if (vec != NULL && vec->len == 1u) {
+        vec->len = 0u;
+        if (vec->ops.drop_elem != NULL) {
+            vec->ops.drop_elem(vec->data);
+        }
+    }
 }
 
 void *faro_vec_get_mut(FaroVec *v, size_t idx, const char *file, uint32_t offset) {

@@ -1,0 +1,960 @@
+// What the type checker needs in place before it looks at expressions: the types of the prelude,
+// aliases and constants by value, capabilities as functions, and code that runs while compiling.
+
+fn prelude_has(name: str) -> bool {
+    return ast_str_eq(name, "Handle") || ast_str_eq(name, "Store") || ast_str_eq(name, "Signal") || ast_str_eq(name, "View") ||
+        ast_str_eq(name, "ui") || ast_str_eq(name, "Ui") || ast_str_eq(name, "Shared") || ast_str_eq(name, "Atomic") ||
+        ast_str_eq(name, "Ordering") || ast_str_eq(name, "Mmio") || ast_str_eq(name, "Volatile")
+}
+
+fn el_defines(prog: Program, name: str) -> bool uses [Alloc] {
+    let mut i: usize = 0
+    while i < prog.structs.len() {
+        if ast_str_eq(prog.structs[i].name.as_str(), name) {
+            return true
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < prog.enums.len() {
+        if ast_str_eq(prog.enums[i].name.as_str(), name) {
+            return true
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < prog.traits.len() {
+        if ast_str_eq(prog.traits[i].name.as_str(), name) {
+            return true
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < prog.aliases.len() {
+        if ast_str_eq(prog.aliases[i].name.as_str(), name) {
+            return true
+        }
+        i = i + 1
+    }
+    let prefix = tc_cat(name, "__", "", "", "")
+    i = 0
+    while i < prog.fns.len() {
+        if prog.fns[i].name.as_str().starts_with(prefix.as_str()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Adds `src` when the program names one of `names`, unless it defines one of them itself.
+fn el_add(inout prog: Program, names: str, src: str) uses [Alloc] {
+    let all = tc_split(names)
+    let mut used = false
+    let mut i: usize = 0
+    while i < all.len() {
+        used = used || ast_index_of(prog.mentions, all[i].as_str()) >= 0
+        if el_defines(prog, all[i].as_str()) {
+            return
+        }
+        i = i + 1
+    }
+    if used {
+        el_parse(inout prog, src)
+    }
+}
+
+fn el_parse(inout prog: Program, src: str) uses [Alloc] {
+    let file = prog.cur_file
+    prog.cur_file = ast_made_file().to_string()
+    parse_into_program(src, inout prog)
+    prog.cur_file = file
+}
+
+fn el_prelude(inout prog: Program) uses [Alloc] {
+    if prog.mentions.len() == 0 {
+        return
+    }
+    el_add(inout prog, "Handle,Store", "pub struct Handle<T> { pub index: usize, pub gen: u64 }\npub struct Store<T> { slots: Vec<Option<T>>, gens: Vec<u64>, free: Vec<usize>, count: usize }\nimpl<T> Store<T> {\npub fn new() -> Store<T> uses [Alloc] { return Store(slots: Vec.new(), gens: Vec.new(), free: Vec.new(), count: 0) }\npub fn len(self) -> usize { return self.count }\npub fn is_empty(self) -> bool { return self.count == 0 }\npub fn insert(inout self, value: T) -> Handle<T> uses [Alloc] {\nself.count = self.count + 1\nmatch self.free.pop() {\nSome(i) => { self.slots[i] = Some(value); return Handle(index: i, gen: self.gens[i]) },\nNone => {},\n}\nself.slots.push(Some(value))\nself.gens.push(1)\nreturn Handle(index: self.slots.len() - 1, gen: 1)\n}\npub fn contains(self, h: Handle<T>) -> bool {\nreturn h.index < self.gens.len() && self.gens[h.index] == h.gen && self.slots[h.index].is_some()\n}\npub fn get(self, h: Handle<T>) -> Option<T> {\nif !self.contains(h) { return None }\nreturn self.slots[h.index]\n}\npub fn remove(inout self, h: Handle<T>) -> Option<T> {\nif !self.contains(h) { return None }\nlet was = self.slots[h.index]\nself.slots[h.index] = None\nself.gens[h.index] = self.gens[h.index] + 1\nself.free.push(h.index)\nself.count = self.count - 1\nreturn was\n}\npub fn handles(self) -> Vec<Handle<T>> uses [Alloc] {\nlet mut out: Vec<Handle<T>> = Vec.new()\nlet mut i: usize = 0\nwhile i < self.slots.len() {\nif self.slots[i].is_some() { out.push(Handle(index: i, gen: self.gens[i])) }\ni = i + 1\n}\nreturn out\n}\n}\n")
+    // All copies of a signal are the same cell.
+    el_add(inout prog, "Signal,Ui", "pub struct Signal<T> { cell: Vec<T> }\npub fn Ui__signal<T>(initial: T) -> Signal<T> uses [Alloc] {\nlet mut cell: Vec<T> = Vec.new()\ncell.push(initial)\nreturn Signal(cell: cell)\n}\npub fn Ui__read<T>(sig: Signal<T>) -> T {\nif sig.cell.is_empty() { panic(\"read of a signal that was disposed\") }\nreturn sig.cell[0]\n}\npub fn Ui__try_read<T>(sig: Signal<T>) -> Option<T> {\nif sig.cell.is_empty() { return None }\nreturn Some(sig.cell[0])\n}\npub fn Ui__set<T>(sig: Signal<T>, value: T) { __cell_set(sig.cell, value) }\npub fn Ui__update<T>(sig: Signal<T>, f: fn(T) -> T) {\nlet next = f(Ui__read(sig))\n__cell_set(sig.cell, next)\n}\npub fn Ui__dispose<T>(sig: Signal<T>) { __cell_clear(sig.cell) }\n")
+    el_add(inout prog, "View,ui", "pub enum View {\nText(String),\nVStack(u32, Vec<View>),\nHStack(u32, Vec<View>),\nButton(String, fn()),\nInput(String, fn(String)),\nCheckbox(bool, fn(bool)),\n}\npub fn ui__text(content: String) -> View { return View.Text(content) }\npub fn ui__vstack(gap: u32, children: Vec<View>) -> View { return View.VStack(gap, children) }\npub fn ui__hstack(gap: u32, children: Vec<View>) -> View { return View.HStack(gap, children) }\npub fn ui__button(label: String, on_click: fn()) -> View { return View.Button(label, on_click) }\npub fn ui__input(value: String, on_change: fn(String)) -> View { return View.Input(value, on_change) }\npub fn ui__checkbox(checked: bool, on_toggle: fn(bool)) -> View { return View.Checkbox(checked, on_toggle) }\n")
+    el_add(inout prog, "Shared", "pub struct Shared<T> { cell: Vec<T> }\nimpl<T> Shared<T> {\npub fn new(value: T) -> Shared<T> uses [Alloc] {\nlet mut cell: Vec<T> = Vec.new()\ncell.push(value)\nreturn Shared(cell: cell)\n}\npub fn get(self) -> T { return self.cell[0] }\npub fn update(s: Shared<T>, f: fn(T) -> T) -> Shared<T> uses [Alloc] {\nlet next = f(s.cell[0])\nreturn Shared.new(next)\n}\n}\n")
+    el_add(inout prog, "Ordering", "pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }\n")
+    el_add(inout prog, "Atomic", "pub struct Atomic<T> { __value: T }\n")
+    el_add(inout prog, "Mmio,Volatile", "pub unique struct Mmio<T> { __addr: usize }\npub struct Volatile<T> { __addr: usize }\npub fn Hardware__map<T>(addr: usize) -> Mmio<T> { return Mmio(__addr: addr) }\npub fn Mmio__at(addr: usize, i: usize, n: usize, size: usize) -> usize {\nif i >= n { panic(\"register index out of bounds\") }\nreturn addr + i * size\n}\n")
+}
+
+// ---------------------------------------------------------------- code that runs while compiling
+
+// kind: 0 (), 1 integer, 2 bool, 3 text
+struct CtVal {
+    kind: i64,
+    int: i64,
+    text: String,
+}
+
+struct CtVar {
+    name: String,
+    val: CtVal,
+}
+
+struct CtEnv {
+    vars: Vec<CtVar>,
+    // The variables below it belong to the callers.
+    base: usize,
+    steps: i64,
+    depth: i64,
+    err: String,
+    // 0 goes on, 1 returned, 2 `break`, 3 `continue`
+    flow: i64,
+    ret: CtVal,
+}
+
+fn ct_unit() -> CtVal uses [Alloc] {
+    return CtVal(kind: 0, int: 0, text: "".to_string())
+}
+
+fn ct_int(v: i64) -> CtVal uses [Alloc] {
+    return CtVal(kind: 1, int: v, text: "".to_string())
+}
+
+fn ct_bool(v: bool) -> CtVal uses [Alloc] {
+    return CtVal(kind: 2, int: if v { 1 } else { 0 }, text: "".to_string())
+}
+
+fn ct_new() -> CtEnv uses [Alloc] {
+    return CtEnv(vars: Vec.new(), base: 0, steps: 0, depth: 0, err: "".to_string(), flow: 0, ret: ct_unit())
+}
+
+fn ct_fail(inout env: CtEnv, msg: str) -> CtVal uses [Alloc] {
+    if env.err.len() == 0 {
+        env.err = msg.to_string()
+    }
+    return ct_unit()
+}
+
+fn ct_find(env: CtEnv, name: str) -> i64 {
+    let mut i = env.vars.len()
+    while i > env.base {
+        i = i - 1
+        if ast_str_eq(env.vars[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+    }
+    return -1
+}
+
+fn ct_pop_to(inout env: CtEnv, len: usize) {
+    while env.vars.len() > len {
+        let _ = env.vars.pop()
+    }
+}
+
+// shortcut: integers are 64-bit signed while compiling, so a constant above the largest i64 must
+// be a literal, and a smaller type overflows only where the result is stored.
+fn ct_arith(inout env: CtEnv, op: str, a: i64, b: i64) -> CtVal uses [Alloc] {
+    let over = "the result does not fit in 64 bits"
+    if ast_str_eq(op, "+") {
+        let r = i64.wrapping_add(a, b)
+        return if ((a ^ r) & (b ^ r)) < 0 { ct_fail(inout env, over) } else { ct_int(r) }
+    }
+    if ast_str_eq(op, "-") {
+        let r = i64.wrapping_sub(a, b)
+        return if ((a ^ b) & (a ^ r)) < 0 { ct_fail(inout env, over) } else { ct_int(r) }
+    }
+    if ast_str_eq(op, "*") {
+        let r = i64.wrapping_mul(a, b)
+        let least: i64 = -9223372036854775807 - 1
+        if a != 0 && ((a == -1 && b == least) || (b == -1 && a == least) || r / a != b) {
+            return ct_fail(inout env, over)
+        }
+        return ct_int(r)
+    }
+    if ast_str_eq(op, "/") || ast_str_eq(op, "%") {
+        if b == 0 {
+            return ct_fail(inout env, "division by zero")
+        }
+        if b == -1 {
+            return if ast_str_eq(op, "%") { ct_int(0) } else { ct_arith(inout env, "-", 0, a) }
+        }
+        return ct_int(if ast_str_eq(op, "/") { a / b } else { a % b })
+    }
+    if ast_str_eq(op, "<<") || ast_str_eq(op, ">>") {
+        if b < 0 || b > 62 {
+            return ct_fail(inout env, "shift out of range")
+        }
+        if ast_str_eq(op, ">>") {
+            return ct_int(a >> b)
+        }
+        let r = a << b
+        return if (r >> b) != a { ct_fail(inout env, over) } else { ct_int(r) }
+    }
+    if ast_str_eq(op, "&") {
+        return ct_int(a & b)
+    }
+    if ast_str_eq(op, "|") {
+        return ct_int(a | b)
+    }
+    if ast_str_eq(op, "^") {
+        return ct_int(a ^ b)
+    }
+    return ct_fail(inout env, "this operator does not work while compiling")
+}
+
+fn ct_binary(prog: Program, inout env: CtEnv, e: ExprNode) -> CtVal uses [Alloc] {
+    let op = e.op.as_str()
+    let a = ct_expr(prog, inout env, e.left)
+    if env.err.len() > 0 {
+        return a
+    }
+    if ast_str_eq(op, "&&") || ast_str_eq(op, "||") {
+        return if (a.int == 1) == ast_str_eq(op, "&&") { ct_expr(prog, inout env, e.right) } else { a }
+    }
+    let b = ct_expr(prog, inout env, e.right)
+    if env.err.len() > 0 {
+        return b
+    }
+    if a.kind != b.kind {
+        return ct_fail(inout env, "the two sides have different types")
+    }
+    let same = a.int == b.int && ast_str_eq(a.text.as_str(), b.text.as_str())
+    if ast_str_eq(op, "==") {
+        return ct_bool(same)
+    }
+    if ast_str_eq(op, "!=") {
+        return ct_bool(!same)
+    }
+    if a.kind != 1 {
+        return ct_fail(inout env, "this operator does not work while compiling")
+    }
+    if ast_str_eq(op, "<") {
+        return ct_bool(a.int < b.int)
+    }
+    if ast_str_eq(op, "<=") {
+        return ct_bool(a.int <= b.int)
+    }
+    if ast_str_eq(op, ">") {
+        return ct_bool(a.int > b.int)
+    }
+    if ast_str_eq(op, ">=") {
+        return ct_bool(a.int >= b.int)
+    }
+    return ct_arith(inout env, op, a.int, b.int)
+}
+
+fn ct_call(prog: Program, inout env: CtEnv, e: ExprNode) -> CtVal uses [Alloc] {
+    let name = e.name.as_str()
+    if (ast_str_eq(name, "size_of") || ast_str_eq(name, "align_of")) && e.arg_len == 1 {
+        let l = el_layout(prog, prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])].name.as_str(), 0)
+        if l.size < 0 {
+            return ct_fail(inout env, "the layout of this type is not known")
+        }
+        return ct_int(if ast_str_eq(name, "size_of") { l.size } else { l.align })
+    }
+    let mut args: Vec<CtVal> = Vec.new()
+    let mut i: i64 = 0
+    while i < e.arg_len {
+        args.push(ct_expr(prog, inout env, prog.expr_ids[usize.from_i64(e.arg_start + i)]))
+        i = i + 1
+    }
+    if env.err.len() > 0 {
+        return ct_unit()
+    }
+    if ast_str_eq(name, "assert") && args.len() == 1 {
+        return if args[0].int == 1 { ct_unit() } else { ct_fail(inout env, "assertion failed") }
+    }
+    if ast_str_eq(name, "assert_eq") && args.len() == 2 {
+        return if args[0].int == args[1].int && ast_str_eq(args[0].text.as_str(), args[1].text.as_str()) { ct_unit() } else { ct_fail(inout env, "assert_eq failed") }
+    }
+    if ast_str_eq(name, "panic") && args.len() == 1 {
+        return ct_fail(inout env, args[0].text.as_str())
+    }
+    let fidx = chk_find_fn_idx(prog, name)
+    if fidx < 0 {
+        return ct_fail(inout env, tc_cat("'", name, "' cannot run while compiling", "", "").as_str())
+    }
+    let f = prog.fns[usize.from_i64(fidx)]
+    if f.param_len != e.arg_len || f.tp_len > 0 || (f.uses_caps.len() > 0 && !ast_str_eq(f.uses_caps.as_str(), "Alloc")) {
+        return ct_fail(inout env, tc_cat("'", name, "' cannot run while compiling", "", "").as_str())
+    }
+    if env.depth >= 60 {
+        return ct_fail(inout env, "too many nested calls")
+    }
+    let len = env.vars.len()
+    let base = env.base
+    i = 0
+    while i < f.param_len {
+        env.vars.push(CtVar(name: prog.params[usize.from_i64(f.param_start + i)].name, val: args[usize.from_i64(i)]))
+        i = i + 1
+    }
+    env.base = len
+    env.depth = env.depth + 1
+    ct_stmts(prog, inout env, f.body_stmt_start, f.body_stmt_len)
+    env.depth = env.depth - 1
+    env.base = base
+    ct_pop_to(inout env, len)
+    let out = env.ret
+    env.flow = 0
+    env.ret = ct_unit()
+    return out
+}
+
+fn ct_expr(prog: Program, inout env: CtEnv, expr_id: i64) -> CtVal uses [Alloc] {
+    if expr_id < 0 || env.err.len() > 0 {
+        return ct_unit()
+    }
+    env.steps = env.steps + 1
+    if env.steps > 5000000 {
+        return ct_fail(inout env, "this takes too long")
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    match e.kind {
+        ExprKind.ExprUnit => return ct_unit(),
+        ExprKind.ExprInt => return if e.u64_val > 9223372036854775807 { ct_fail(inout env, "this number is too large to compute with") } else { ct_int(e.int_val) },
+        ExprKind.ExprBool => return ct_bool(e.bool_val),
+        ExprKind.ExprStr => return CtVal(kind: 3, int: 0, text: e.str_val),
+        ExprKind.ExprIdent => {
+            let v = ct_find(env, e.name.as_str())
+            if v >= 0 {
+                return env.vars[usize.from_i64(v)].val
+            }
+            let st = chk_find_static_idx(prog, e.name.as_str())
+            if st >= 0 && !prog.statics[usize.from_i64(st)].is_mut {
+                if env.depth >= 60 {
+                    return ct_fail(inout env, "this constant needs itself")
+                }
+                env.depth = env.depth + 1
+                let base = env.base
+                env.base = env.vars.len()
+                let out = ct_expr(prog, inout env, prog.statics[usize.from_i64(st)].init_expr)
+                env.base = base
+                env.depth = env.depth - 1
+                return out
+            }
+            return ct_fail(inout env, tc_cat("'", e.name.as_str(), "' is not known while compiling", "", "").as_str())
+        },
+        ExprKind.ExprUnary => {
+            let a = ct_expr(prog, inout env, e.left)
+            return if ast_str_eq(e.op.as_str(), "!") { ct_bool(a.int == 0) } else { ct_arith(inout env, "-", 0, a.int) }
+        },
+        ExprKind.ExprCast => return ct_expr(prog, inout env, e.left),
+        ExprKind.ExprBinary => return ct_binary(prog, inout env, e),
+        ExprKind.ExprCall => return ct_call(prog, inout env, e),
+        ExprKind.ExprMethod => {
+            let r = prog.exprs[usize.from_i64(e.left)]
+            if e.arg_len == 1 && r.kind == ExprKind.ExprIdent && e.name.as_str().starts_with("from_") && tc_is_int(r.name.as_str()) {
+                let v = ct_expr(prog, inout env, prog.expr_ids[usize.from_i64(e.arg_start)])
+                if !el_int_fits(r.name.as_str(), v.int) {
+                    return ct_fail(inout env, "a conversion is out of range")
+                }
+                return v
+            }
+            if e.arg_len == 0 && ast_str_eq(e.name.as_str(), "len") {
+                let v = ct_expr(prog, inout env, e.left)
+                if v.kind == 3 {
+                    return ct_int(i64.from_usize(v.text.len()))
+                }
+            }
+            return ct_fail(inout env, tc_cat("'", e.name.as_str(), "' cannot run while compiling", "", "").as_str())
+        },
+        ExprKind.ExprIf => {
+            let c = ct_expr(prog, inout env, e.left)
+            return ct_expr(prog, inout env, if c.int == 1 { e.right } else { e.arg_start })
+        },
+        ExprKind.ExprBlock => {
+            let len = env.vars.len()
+            ct_stmts(prog, inout env, e.arg_start, e.arg_len)
+            let out = if env.flow == 0 { ct_expr(prog, inout env, e.left) } else { ct_unit() }
+            ct_pop_to(inout env, len)
+            return out
+        },
+        ExprKind.ExprMatch => {
+            let v = ct_expr(prog, inout env, e.left)
+            let at = ct_arm(prog, inout env, v, e.arg_start, e.arg_len)
+            return if at < 0 { ct_unit() } else { ct_expr(prog, inout env, prog.match_arms[usize.from_i64(at)].tail_expr) }
+        },
+        _ => return ct_fail(inout env, "this expression does not work while compiling"),
+    }
+}
+
+fn ct_arm(prog: Program, inout env: CtEnv, v: CtVal, start: i64, len: i64) -> i64 uses [Alloc] {
+    let mut i: i64 = 0
+    while i < len {
+        let arm = prog.match_arms[usize.from_i64(start + i)]
+        if arm.pat_kind == 0 || ((arm.pat_kind == 4 || arm.pat_kind == 5) && arm.pat_int == v.int) {
+            return start + i
+        }
+        if arm.pat_kind != 4 && arm.pat_kind != 5 {
+            break
+        }
+        i = i + 1
+    }
+    let _ = ct_fail(inout env, "this 'match' does not work while compiling")
+    return -1
+}
+
+fn ct_stmts(prog: Program, inout env: CtEnv, start: i64, len: i64) uses [Alloc] {
+    let mut i: i64 = 0
+    while i < len && env.err.len() == 0 && env.flow == 0 {
+        ct_stmt(prog, inout env, prog.stmt_ids[usize.from_i64(start + i)])
+        i = i + 1
+    }
+}
+
+fn ct_scope(prog: Program, inout env: CtEnv, start: i64, len: i64) uses [Alloc] {
+    let saved = env.vars.len()
+    ct_stmts(prog, inout env, start, len)
+    ct_pop_to(inout env, saved)
+}
+
+fn ct_stmt(prog: Program, inout env: CtEnv, sid: i64) uses [Alloc] {
+    let s = prog.stmts[usize.from_i64(sid)]
+    match s.kind {
+        StmtKind.StmtLet => {
+            let v = ct_expr(prog, inout env, s.expr)
+            if s.has_ty && v.kind == 1 && !el_int_fits(s.ty.name.as_str(), v.int) {
+                let _ = ct_fail(inout env, tc_cat("the value of '", s.name.as_str(), "' does not fit in ", s.ty.name.as_str(), "").as_str())
+            }
+            env.vars.push(CtVar(name: s.name, val: v))
+        },
+        StmtKind.StmtAssign => {
+            let v = ct_expr(prog, inout env, s.expr)
+            let at = ct_find(env, s.name.as_str())
+            if at < 0 {
+                let _ = ct_fail(inout env, "only local variables can change while compiling")
+            } else {
+                env.vars[usize.from_i64(at)].val = v
+            }
+        },
+        StmtKind.StmtIf => {
+            let c = ct_expr(prog, inout env, s.expr)
+            if c.int == 1 {
+                ct_scope(prog, inout env, s.then_start, s.then_len)
+            } else {
+                ct_scope(prog, inout env, s.else_start, s.else_len)
+            }
+        },
+        StmtKind.StmtWhile => {
+            while env.err.len() == 0 && ct_expr(prog, inout env, s.expr).int == 1 {
+                ct_scope(prog, inout env, s.then_start, s.then_len)
+                if env.flow == 1 {
+                    return
+                }
+                let stop = env.flow == 2
+                env.flow = 0
+                if stop {
+                    return
+                }
+            }
+        },
+        StmtKind.StmtForRange => {
+            let mut i = ct_expr(prog, inout env, s.expr).int
+            let end = ct_expr(prog, inout env, s.idx_expr).int
+            while env.err.len() == 0 && i < end {
+                env.steps = env.steps + 1
+                let saved = env.vars.len()
+                env.vars.push(CtVar(name: s.name, val: ct_int(i)))
+                ct_stmts(prog, inout env, s.then_start, s.then_len)
+                ct_pop_to(inout env, saved)
+                if env.flow == 1 {
+                    return
+                }
+                let stop = env.flow == 2
+                env.flow = 0
+                if stop {
+                    return
+                }
+                i = i + 1
+            }
+        },
+        StmtKind.StmtReturn => {
+            let v = ct_expr(prog, inout env, s.expr)
+            env.ret = v
+            env.flow = 1
+        },
+        StmtKind.StmtBreak => {
+            env.flow = 2
+        },
+        StmtKind.StmtContinue => {
+            env.flow = 3
+        },
+        StmtKind.StmtExpr => {
+            let _ = ct_expr(prog, inout env, s.expr)
+        },
+        StmtKind.StmtMatch => {
+            let v = ct_expr(prog, inout env, s.expr)
+            let at = if env.err.len() == 0 { ct_arm(prog, inout env, v, s.arm_start, s.arm_len) } else { -1 }
+            if at >= 0 {
+                let arm = prog.match_arms[usize.from_i64(at)]
+                ct_scope(prog, inout env, arm.body_start, arm.body_len)
+            }
+        },
+        _ => {
+            let _ = ct_fail(inout env, "this statement does not work while compiling")
+        },
+    }
+}
+
+fn el_int_fits(ty: str, v: i64) -> bool {
+    if !tc_is_int(ty) {
+        return true
+    }
+    let bits = cg_int_bits(cg_type_kind_from_name(ty))
+    if ty.starts_with("u") {
+        return v >= 0 && (bits == 64 || v < (1 << bits))
+    }
+    return bits == 64 || (v < (1 << (bits - 1)) && v >= 0 - (1 << (bits - 1)))
+}
+
+// Replaces an expression by the value it has now. The message is empty when that worked.
+fn ct_fold(inout prog: Program, expr_id: i64) -> String uses [Alloc] {
+    let mut env = ct_new()
+    let v = ct_expr(prog, inout env, expr_id)
+    if env.err.len() > 0 {
+        return env.err
+    }
+    prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+    let mut lit: i64 = -1
+    if v.kind == 0 {
+        lit = p_make_expr_unit(inout prog)
+    } else if v.kind == 2 {
+        lit = p_make_expr_bool(inout prog, v.int == 1)
+    } else if v.kind == 3 {
+        lit = p_make_expr_str(inout prog, v.text)
+    } else {
+        let size = if v.int < 0 { u64.from_i64(0 - (v.int + 1)) + 1 } else { u64.from_i64(v.int) }
+        lit = p_make_expr_int(inout prog, if v.int < 0 { 0 - (v.int + 1) } else { v.int }, size, size.to_string())
+        if v.int < 0 {
+            prog.exprs[usize.from_i64(lit)].int_val = if size > 9223372036854775807 { v.int } else { 0 - v.int }
+            lit = p_make_expr_unary(inout prog, "-", lit)
+        }
+    }
+    tc_replace(inout prog, expr_id, lit)
+    return "".to_string()
+}
+
+// ---------------------------------------------------------------- layout
+
+struct ElLayout {
+    size: i64,
+    align: i64,
+}
+
+// Size and alignment in C, in bytes; size is -1 when it depends on the runtime.
+fn el_layout(prog: Program, t: str, depth: i64) -> ElLayout uses [Alloc] {
+    if tc_is_int(t) {
+        let bits = cg_int_bits(cg_type_kind_from_name(t))
+        return ElLayout(size: bits / 8, align: bits / 8)
+    }
+    if ast_str_eq(t, "f64") || ast_str_eq(t, "f32") {
+        let n: i64 = if ast_str_eq(t, "f64") { 8 } else { 4 }
+        return ElLayout(size: n, align: n)
+    }
+    if ast_str_eq(t, "bool") {
+        return ElLayout(size: 1, align: 1)
+    }
+    let unknown = ElLayout(size: -1, align: 1)
+    let head = tc_head(t)
+    if depth > 32 {
+        return unknown
+    }
+    if ast_str_eq(head, "[") {
+        let args = tc_args(t)
+        let one = el_layout(prog, args[0].as_str(), depth + 1)
+        let n = el_parse_int(args[1].as_str())
+        return if one.size < 0 || n < 0 { unknown } else { ElLayout(size: one.size * n, align: one.align) }
+    }
+    if ast_str_eq(head, "Volatile") {
+        return el_layout(prog, tc_arg0(t).as_str(), depth + 1)
+    }
+    let sidx = cg_find_struct_idx(prog, head)
+    if sidx < 0 {
+        return unknown
+    }
+    let s = prog.structs[usize.from_i64(sidx)]
+    return el_fields_layout(prog, s, t, "", depth)
+}
+
+// The layout of a struct, or with `stop` the offset of that field as the size.
+fn el_fields_layout(prog: Program, s: StructDef, t: str, stop: str, depth: i64) -> ElLayout uses [Alloc] {
+    let names = chk_collect_tparams(prog, s.tp_start, s.tp_len)
+    let args = tc_args(t)
+    let mut at: i64 = 0
+    let mut align: i64 = 1
+    let mut i: i64 = 0
+    while i < s.field_len {
+        let f = prog.fields[usize.from_i64(s.field_start + i)]
+        let one = el_layout(prog, tc_subst(tc_ty(prog, f.ty).as_str(), names, args).as_str(), depth + 1)
+        if one.size < 0 {
+            return one
+        }
+        at = (at + one.align - 1) / one.align * one.align
+        if ast_str_eq(f.name.as_str(), stop) {
+            return ElLayout(size: at, align: one.align)
+        }
+        at = at + one.size
+        align = if one.align > align { one.align } else { align }
+        i = i + 1
+    }
+    return ElLayout(size: (at + align - 1) / align * align, align: align)
+}
+
+fn el_parse_int(s: str) -> i64 {
+    if s.len() == 0 || s.len() > 18 {
+        return -1
+    }
+    let mut v: i64 = 0
+    let mut i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            return -1
+        }
+        v = v * 10 + i64.from_u8(b - 0x30)
+        i = i + 1
+    }
+    return v
+}
+
+// ---------------------------------------------------------------- constants and aliases
+
+fn el_err(inout errs: Vec<CheckDiag>, msg: String, line: i64, file: str) uses [Alloc] {
+    errs.push(CheckDiag(msg: msg, line: line, col: 0, file: file.to_string()))
+}
+
+fn el_is_literal(prog: Program, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return true
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    return e.kind == ExprKind.ExprInt || e.kind == ExprKind.ExprFloat || e.kind == ExprKind.ExprBool || e.kind == ExprKind.ExprStr ||
+        e.kind == ExprKind.ExprArray || e.kind == ExprKind.ExprStructLit || e.kind == ExprKind.ExprEnumLit ||
+        (e.kind == ExprKind.ExprUnary && el_is_literal(prog, e.left)) || e.kind == ExprKind.ExprMethod
+}
+
+// C computes these forms itself, also where they need more than 64 signed bits, or floats.
+fn el_is_plain(prog: Program, expr_id: i64) -> bool {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprBinary {
+        return el_is_plain(prog, e.left) && el_is_plain(prog, e.right)
+    }
+    return el_is_literal(prog, expr_id) || (e.kind == ExprKind.ExprCast && el_is_plain(prog, e.left))
+}
+
+fn el_constants(inout prog: Program, inout names: Vec<String>, inout texts: Vec<String>, inout errs: Vec<CheckDiag>) uses [Alloc] {
+    let mut i: usize = 0
+    while i < prog.statics.len() {
+        let st = prog.statics[i]
+        if !el_is_literal(prog, st.init_expr) {
+            let err = ct_fold(inout prog, st.init_expr)
+            if err.len() > 0 && !el_is_plain(prog, st.init_expr) {
+                el_err(inout errs, tc_cat("E_COMPTIME: cannot compute '", st.name.as_str(), "': ", err.as_str(), ""), st.decl_line, st.file_name.as_str())
+            }
+        }
+        if st.init_expr >= 0 && !st.is_mut {
+            let e = prog.exprs[usize.from_i64(st.init_expr)]
+            if e.kind == ExprKind.ExprInt {
+                names.push(st.name)
+                texts.push(e.u64_val.to_string())
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn el_swap_ty(inout prog: Program, ty: TypeRef, names: Vec<String>, texts: Vec<String>) -> TypeRef uses [Alloc] {
+    if ty.kind == TypeKind.TyUnit || (ty.kind == TypeKind.TyNamed && ast_str_eq(ty.name.as_str(), "__infer__")) {
+        return ty
+    }
+    let old = ast_type_human_name(prog, ty)
+    let new = tc_subst(old.as_str(), names, texts)
+    return if ast_str_eq(old.as_str(), new.as_str()) { ty } else { parse_type_text(new.as_str(), inout prog) }
+}
+
+// Writes the meaning of each alias, and the value of each constant used as a length, into every type.
+fn el_apply(inout prog: Program, names: Vec<String>, texts: Vec<String>, n_alias: usize) uses [Alloc] {
+    let mut i: usize = 0
+    while i < prog.params.len() {
+        let t = el_swap_ty(inout prog, prog.params[i].ty, names, texts)
+        prog.params[i].ty = t
+        i = i + 1
+    }
+    i = 0
+    while i < prog.fields.len() {
+        let t = el_swap_ty(inout prog, prog.fields[i].ty, names, texts)
+        prog.fields[i].ty = t
+        i = i + 1
+    }
+    i = 0
+    while i < prog.fns.len() {
+        let t = el_swap_ty(inout prog, prog.fns[i].ret_ty, names, texts)
+        prog.fns[i].ret_ty = t
+        i = i + 1
+    }
+    i = 0
+    while i < prog.trait_methods.len() {
+        let t = el_swap_ty(inout prog, prog.trait_methods[i].ret_ty, names, texts)
+        prog.trait_methods[i].ret_ty = t
+        i = i + 1
+    }
+    i = 0
+    while i < prog.extern_fns.len() {
+        let t = el_swap_ty(inout prog, prog.extern_fns[i].ret_ty, names, texts)
+        prog.extern_fns[i].ret_ty = t
+        i = i + 1
+    }
+    i = 0
+    while i < prog.statics.len() {
+        let t = el_swap_ty(inout prog, prog.statics[i].ty, names, texts)
+        prog.statics[i].ty = t
+        i = i + 1
+    }
+    i = 0
+    while i < prog.stmts.len() {
+        if prog.stmts[i].has_ty {
+            let t = el_swap_ty(inout prog, prog.stmts[i].ty, names, texts)
+            prog.stmts[i].ty = t
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < prog.exprs.len() {
+        let e = prog.exprs[i]
+        if e.cast_ty.kind != TypeKind.TyUnit {
+            let t = el_swap_ty(inout prog, e.cast_ty, names, texts)
+            prog.exprs[i].cast_ty = t
+        }
+        if e.kind == ExprKind.ExprArray && e.name.len() > 0 {
+            let at = ast_index_of(names, e.name.as_str())
+            if at >= 0 {
+                prog.exprs[i].int_val = el_parse_int(texts[usize.from_i64(at)].as_str())
+                prog.exprs[i].name = "".to_string()
+            }
+        }
+        if n_alias > 0 && (e.kind == ExprKind.ExprIdent || e.kind == ExprKind.ExprStructLit || e.kind == ExprKind.ExprEnumLit) {
+            let at = ast_index_of(names, if e.kind == ExprKind.ExprEnumLit { e.op.as_str() } else { e.name.as_str() })
+            if at >= 0 && usize.from_i64(at) < n_alias {
+                let head = tc_head(texts[usize.from_i64(at)].as_str()).to_string()
+                if e.kind == ExprKind.ExprEnumLit {
+                    prog.exprs[i].op = head
+                } else {
+                    prog.exprs[i].name = head
+                }
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < prog.match_arms.len() {
+        let at = ast_index_of(names, prog.match_arms[i].pat_enum.as_str())
+        if at >= 0 && usize.from_i64(at) < n_alias {
+            prog.match_arms[i].pat_enum = texts[usize.from_i64(at)]
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < prog.pats.len() {
+        let at = ast_index_of(names, prog.pats[i].enum_name.as_str())
+        if at >= 0 && usize.from_i64(at) < n_alias {
+            prog.pats[i].enum_name = texts[usize.from_i64(at)]
+        }
+        i = i + 1
+    }
+}
+
+// Names each capability in `caps`, with every alias replaced by its members.
+fn el_expand_caps(names: Vec<String>, texts: Vec<String>, caps: str) -> String uses [Alloc] {
+    let mut now = caps.to_string()
+    let mut round: usize = 0
+    while round <= names.len() {
+        let next = tc_subst(now.as_str(), names, texts)
+        if ast_str_eq(next.as_str(), now.as_str()) {
+            break
+        }
+        now = next
+        round = round + 1
+    }
+    return now
+}
+
+// ---------------------------------------------------------------- capabilities
+
+fn el_cap_idx(prog: Program, name: str) -> i64 {
+    let mut i: usize = 0
+    while i < prog.traits.len() {
+        if prog.traits[i].is_cap && ast_str_eq(prog.traits[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The number of the impl of capability `cap` for `ty`, from 1, or 0.
+fn el_impl_tag(prog: Program, cap: str, ty: str) -> i64 {
+    let mut i: usize = 0
+    while i < prog.impl_traits.len() {
+        if ast_str_eq(prog.impl_traits[i].trait_name.as_str(), cap) && ast_str_eq(prog.impl_traits[i].type_name.as_str(), ty) {
+            return i64.from_usize(i) + 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// `Cap__op(...)`: finds the value that `with` bound and calls the operation of its type.
+fn el_dispatcher(prog: Program, k: usize, name: str, params: i64, param_len: i64, ret: TypeRef, uses_caps: str, builtin: str) -> String uses [Alloc] {
+    let cap = prog.traits[k].name.as_str()
+    let mut sb = StringBuilder.new()
+    let mut args = StringBuilder.new()
+    sb.push_str(tc_cat("fn ", cap, "__", name, "(").as_str())
+    let mut i: i64 = 1
+    while i < param_len {
+        let p = prog.params[usize.from_i64(params + i)]
+        let sep = if i > 1 { ", " } else { "" }
+        let mode = if p.is_inout { "inout " } else { "" }
+        sb.push_str(tc_cat(sep, mode, p.name.as_str(), ": ", ast_type_human_name(prog, p.ty).as_str()).as_str())
+        args.push_str(tc_cat(sep, mode, p.name.as_str(), "", "").as_str())
+        i = i + 1
+    }
+    let given = args.finish()
+    sb.push_str(")")
+    let is_unit = ret.kind == TypeKind.TyUnit
+    if !is_unit {
+        sb.push_str(tc_cat(" -> ", ast_type_human_name(prog, ret).as_str(), "", "", "").as_str())
+    }
+    if uses_caps.len() > 0 {
+        sb.push_str(tc_cat(" uses [", uses_caps, "]", "", "").as_str())
+    }
+    let num = k.to_string()
+    sb.push_str(tc_cat(" {\n    let __tag = __cap_tag(", num.as_str(), ")\n", "", "").as_str())
+    let mut ii: usize = 0
+    while ii < prog.impl_traits.len() {
+        let rec = prog.impl_traits[ii]
+        if ast_str_eq(rec.trait_name.as_str(), cap) {
+            let tag = (ii + 1).to_string()
+            sb.push_str(tc_cat("    if __tag == ", tag.as_str(), " {\n        let inout __to: ", rec.type_name.as_str(), " = __cap_ptr(").as_str())
+            sb.push_str(tc_cat(num.as_str(), ")\n        ", if is_unit { "" } else { "return " }, "__to.", name).as_str())
+            sb.push_str(tc_cat("(", given.as_str(), if is_unit { ")\n        return\n    }\n" } else { ")\n    }\n" }, "", "").as_str())
+        }
+        ii = ii + 1
+    }
+    if builtin.len() > 0 {
+        sb.push_str(tc_cat("    ", if is_unit { "" } else { "return " }, builtin, "(", given.as_str()).as_str())
+        sb.push_str(")\n}\n")
+    } else {
+        sb.push_str(tc_cat("    panic(\"no value is bound to the capability ", cap, "\")\n}\n", "", "").as_str())
+    }
+    return sb.finish()
+}
+
+fn el_caps(inout prog: Program, builtin: Map<String, String>, inout errs: Vec<CheckDiag>) uses [Alloc] {
+    // An impl of a built-in capability makes it one that `with` can bind.
+    let mut i: usize = 0
+    while i < prog.impl_traits.len() {
+        let rec = prog.impl_traits[i]
+        if chk_is_cap_namespace(rec.trait_name.as_str()) && el_cap_idx(prog, rec.trait_name.as_str()) < 0 {
+            ast_push_trait(inout prog, TraitDef(name: rec.trait_name, is_pub: false, is_cap: true, method_start: 0, method_len: 0, decl_line: rec.decl_line, decl_col: rec.decl_col))
+        }
+        i = i + 1
+    }
+    let mut k: usize = 0
+    let n = prog.traits.len()
+    while k < n {
+        let t = prog.traits[k]
+        if t.is_cap && chk_is_cap_namespace(t.name.as_str()) {
+            let mut seen: Vec<String> = Vec.new()
+            i = 0
+            while i < prog.impl_traits.len() {
+                let rec = prog.impl_traits[i]
+                let mut fi = rec.fn_start
+                while ast_str_eq(rec.trait_name.as_str(), t.name.as_str()) && fi < rec.fn_start + rec.fn_len {
+                    let f = prog.fns[usize.from_i64(fi)]
+                    let op = f.name.as_str().slice(rec.type_name.len() + 2, f.name.len()).to_string()
+                    if !f.is_closure && !chk_has_str(seen, op.as_str()) {
+                        seen.push(op)
+                        let mut real = "".to_string()
+                        if ast_str_eq(t.name.as_str(), "Clock") && ast_str_eq(op.as_str(), "now") {
+                            real = "__real_now".to_string()
+                            el_parse(inout prog, "fn __real_now() -> u64 uses [Clock] { return u64.from_i64(Clock.now_unix_ms()) }")
+                        } else {
+                            match builtin.get(tc_cat(t.name.as_str(), ":", op.as_str(), "", "").as_str()) {
+                                Some(_) => {
+                                    real = tc_cat(t.name.as_str(), ".", op.as_str(), "", "")
+                                },
+                                None => {},
+                            }
+                        }
+                        let src = el_dispatcher(prog, k, op.as_str(), f.param_start, f.param_len, f.ret_ty, f.uses_caps.as_str(), real.as_str())
+                        el_parse(inout prog, src.as_str())
+                    }
+                    fi = fi + 1
+                }
+                i = i + 1
+            }
+        } else if t.is_cap {
+            let mut mi: i64 = 0
+            while mi < t.method_len {
+                let m = prog.trait_methods[usize.from_i64(t.method_start + mi)]
+                if m.param_len == 0 || !ast_str_eq(prog.params[usize.from_i64(m.param_start)].name.as_str(), "self") {
+                    el_err(inout errs, tc_cat("E_CAP_IMPL: operation '", m.name.as_str(), "' of ", t.name.as_str(), " needs 'self' first"), t.decl_line, "")
+                } else {
+                    let src = el_dispatcher(prog, k, m.name.as_str(), m.param_start, m.param_len, m.ret_ty, m.uses_caps.as_str(), "")
+                    el_parse(inout prog, src.as_str())
+                }
+                mi = mi + 1
+            }
+        }
+        k = k + 1
+    }
+}
+
+// Runs first, so that everything after it sees plain types, functions and values.
+fn el_prepare(inout prog: Program, builtin: Map<String, String>) -> Vec<CheckDiag> uses [Alloc] {
+    let mut errs: Vec<CheckDiag> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    let mut texts: Vec<String> = Vec.new()
+    let mut cap_names: Vec<String> = Vec.new()
+    let mut cap_texts: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    while i < prog.aliases.len() {
+        let a = prog.aliases[i]
+        if a.is_cap {
+            cap_names.push(a.name)
+            cap_texts.push(a.text)
+        } else {
+            names.push(a.name)
+            texts.push(a.text)
+        }
+        i = i + 1
+    }
+    let n_alias = names.len()
+    el_constants(inout prog, inout names, inout texts, inout errs)
+    // An alias may name another one, or a constant.
+    i = 0
+    while i < n_alias {
+        let whole = el_expand_caps(names, texts, texts[i].as_str())
+        let again = tc_subst(whole.as_str(), names, texts)
+        if !ast_str_eq(again.as_str(), whole.as_str()) {
+            el_err(inout errs, tc_cat("E_UNKNOWN_TYPE: type '", names[i].as_str(), "' is defined by itself", "", ""), 0, "")
+            return errs
+        }
+        texts[i] = whole
+        i = i + 1
+    }
+    el_prelude(inout prog)
+    if names.len() > 0 {
+        el_apply(inout prog, names, texts, n_alias)
+    }
+    i = 0
+    while cap_names.len() > 0 && i < prog.fns.len() {
+        if prog.fns[i].uses_caps.len() > 0 {
+            let all = el_expand_caps(cap_names, cap_texts, prog.fns[i].uses_caps.as_str())
+            prog.fns[i].uses_caps = all
+        }
+        i = i + 1
+    }
+    el_caps(inout prog, builtin, inout errs)
+    return errs
+}

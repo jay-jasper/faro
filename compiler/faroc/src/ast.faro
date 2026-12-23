@@ -122,6 +122,7 @@ pub struct StaticDef {
     pub init_expr: i64,
     pub align_bytes: i64,
     pub section_name: String,
+    pub file_name: String,
     pub decl_line: i64,
     pub decl_col: i64,
 }
@@ -138,11 +139,17 @@ pub struct ExternFnDef {
 
 pub struct TraitMethodDef {
     pub name: String,
+    pub param_start: i64,
+    pub param_len: i64,
+    pub ret_ty: TypeRef,
+    pub uses_caps: String,
 }
 
 pub struct TraitDef {
     pub name: String,
     pub is_pub: bool,
+    // Declared with `cap`: `with` binds a value that implements it.
+    pub is_cap: bool,
     pub method_start: i64,
     pub method_len: i64,
     pub decl_line: i64,
@@ -152,8 +159,17 @@ pub struct TraitDef {
 pub struct ImplTraitRecord {
     pub trait_name: String,
     pub type_name: String,
+    pub fn_start: i64,
+    pub fn_len: i64,
     pub decl_line: i64,
     pub decl_col: i64,
+}
+
+// `type name = text`, or `cap name = [text]` when is_cap.
+pub struct AliasDef {
+    pub name: String,
+    pub is_cap: bool,
+    pub text: String,
 }
 
 pub struct ClosureCap {
@@ -292,6 +308,13 @@ pub struct Program {
     pub impl_traits: Vec<ImplTraitRecord>,
     pub closure_caps: Vec<ClosureCap>,
     pub type_params: Vec<String>,
+    // The traits that each type parameter must implement, separated by commas.
+    pub type_bounds: Vec<String>,
+    pub aliases: Vec<AliasDef>,
+    // Names in the source that the prelude defines.
+    pub mentions: Vec<String>,
+    pub comptimes: Vec<i64>,
+    pub comptime_files: Vec<String>,
     pub type_refs: Vec<TypeRef>,
     pub stmts: Vec<StmtNode>,
     pub stmt_ids: Vec<i64>,
@@ -349,6 +372,22 @@ pub fn type_ref_elem(kind: TypeKind, name: str, elem_name: str, elem_kind: TypeK
     )
 }
 
+// The file name of code that the compiler itself writes.
+pub fn ast_made_file() -> str {
+    return "<faro>"
+}
+
+pub fn ast_index_of(xs: Vec<String>, target: str) -> i64 {
+    let mut i: usize = 0
+    while i < xs.len() {
+        if ast_str_eq(xs[i].as_str(), target) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
 pub fn program_new() -> Program uses [Alloc] {
     return Program(
         structs: Vec.new(),
@@ -364,6 +403,11 @@ pub fn program_new() -> Program uses [Alloc] {
         impl_traits: Vec.new(),
         closure_caps: Vec.new(),
         type_params: Vec.new(),
+        type_bounds: Vec.new(),
+        aliases: Vec.new(),
+        mentions: Vec.new(),
+        comptimes: Vec.new(),
+        comptime_files: Vec.new(),
         type_refs: Vec.new(),
         stmts: Vec.new(),
         stmt_ids: Vec.new(),
@@ -452,6 +496,7 @@ pub fn ast_push_closure_cap(inout prog: Program, c: ClosureCap) uses [Alloc] {
 
 pub fn ast_push_type_param(inout prog: Program, name: String) uses [Alloc] {
     prog.type_params.push(name)
+    prog.type_bounds.push("".to_string())
 }
 
 pub fn ast_push_type_ref(inout prog: Program, tr: TypeRef) -> i64 uses [Alloc] {
@@ -712,6 +757,16 @@ pub fn ast_type_human_name(prog: Program, ty: TypeRef) -> String uses [Alloc] {
             sb.push_str(s.as_str())
         } else {
             sb.push_str(ty.elem_name.as_str())
+        }
+        if ty.array_len < 0 {
+            // The length is still the name of a `const`.
+            let mut at = ty.name.len()
+            while at > 0 && ty.name.as_str().byte_at(at - 1) != 0x3B {
+                at = at - 1
+            }
+            sb.push_str(";")
+            sb.push_str(ty.name.as_str().slice(at, ty.name.len()))
+            return sb.finish()
         }
         sb.push_str("; ")
         sb.push_str(ty.array_len.to_string().as_str())

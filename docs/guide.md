@@ -1,4 +1,4 @@
-# Faro Language & Toolchain Guide (`v0.5.0`)
+# Faro Language & Toolchain Guide
 
 Faro is a self-hosted, memory-safe, zero-GC systems-to-application programming language designed around two principles: **AI writes it reliably, humans audit it accurately**. It compiles directly to deterministic ISO C11 with Perceus exact reference counting and FBIP (Functional But In-Place) reuse.
 
@@ -178,6 +178,43 @@ Functions without `uses [...]` are **pure**—they cannot allocate, touch the fi
 - `Rand` — OS CSPRNG (`Rand.bytes`, `Rand.u64`)
 - `Env` / `Process` — CLI args, environment variables, subprocess execution
 
+### Capabilities of your own (`cap`, `with`)
+
+`cap` declares operations that a function may need without saying who carries them out. `with` binds a
+value for the length of a block. Tests bind a fake in the same way. A type whose methods take
+`inout self` is bound with `inout`, and the block has it to itself.
+
+```faro
+pub cap Journal {
+    fn note(inout self, line: str)
+}
+
+struct Lines {
+    all: Vec<String>,
+}
+
+impl Journal for Lines {
+    fn note(inout self, line: str) {
+        self.all.push(line.to_string())
+    }
+}
+
+pub fn close_day(total: i64) uses [Journal, Alloc] {
+    Journal.note(String.fmt("closed with {}", [total.to_string()]))
+}
+
+fn main() {
+    let mut lines = Lines(all: Vec.new())
+    with { Journal: inout lines } {
+        close_day(12)
+    }
+    assert(lines.all[0] == "closed with 12")
+}
+```
+
+A `pub` function, or one with `uses`, has to name each such capability that it or its callees need. A private
+function without `uses` gets them from its body. Built-in capabilities are always written out.
+
 ### Contracts (`contract { require / ensure }`)
 Attach preconditions and postconditions directly to function signatures (`result` refers to the return value):
 
@@ -194,6 +231,100 @@ contract {
         return hi
     }
     return val
+}
+```
+
+In `ensure`, `old(e)` is what `e` was when the function began. In a function that can fail, `ensure` speaks
+about success and `onfail` about failure. A struct can carry an `invariant`, and `forall(a..b, |i| ...)` and
+`exists(...)` range over integers:
+
+```faro
+enum MoveErr { Short }
+
+struct Account {
+    cents: i64,
+    invariant cents >= 0
+}
+
+fn shift(inout from: Account, inout to: Account, n: i64) -> () ! MoveErr contract {
+    require n >= 0
+    ensure from.cents + to.cents == old(from.cents + to.cents)
+    onfail from.cents == old(from.cents)
+} {
+    if from.cents < n { fail MoveErr.Short }
+    from.cents = from.cents - n
+    to.cents = to.cents + n
+}
+```
+
+The invariant is checked where a literal builds the struct and after each function that takes it as `inout`,
+not after an assignment to a field elsewhere.
+
+### Values that must be given back (`unique`)
+
+A `unique struct` is never copied, and every path has to consume it by passing it to a `take` parameter.
+If it has a method `discard(take self)`, then `fail` and `?` call that on the way out.
+
+```faro
+unique struct Lease {
+    id: i64,
+}
+
+impl Lease {
+    fn discard(take self) {
+        println(self.id.to_string().as_str())
+    }
+}
+
+fn step(ok: bool) -> i64 ! String {
+    if !ok { fail "stopped" }
+    return 1
+}
+
+fn work(ok: bool) -> i64 ! String {
+    let lease = Lease(id: 7)
+    let n = step(ok)?
+    lease.discard()
+    return n
+}
+```
+
+### Work done while compiling (`comptime`)
+
+`const` values, `comptime { ... }`, `size_of(T)` and `align_of(T)` are computed by the compiler. It runs integer,
+`bool` and text code, with calls and loops. A failing `assert` in a top-level `comptime` block stops the build.
+
+```faro
+const SIDE: usize = 4
+
+struct Grid {
+    cells: [u8; SIDE],
+}
+
+comptime { assert(size_of(Grid) == SIDE) }
+```
+
+### Collections with handles, places and slices
+
+```faro
+struct Item {
+    n: i64,
+}
+
+fn main() {
+    let mut store: Store<Item> = Store.new()
+    let key = store.insert(Item(n: 1))
+    match store.get_mut(key) {
+        Some(item) => { item.n = 5 }
+        None => {}
+    }
+    let gone = store.remove(key)
+    assert(gone.is_some() && store.get(key).is_none())
+
+    let mut xs: Vec<i64> = [1, 2, 3, 4]
+    for inout x in xs { x = x * 10 }
+    let middle = xs[1..3]
+    assert(middle.len() == 2 && middle[0] == 20)
 }
 ```
 
@@ -289,6 +420,11 @@ Task.spawn_parallel(sc, worker_fn, listener_fd)
 // ... main thread continues work ...
 Task.scope_end(sc)
 ```
+
+`task.scope(|s| { s.spawn(|| ...) })` has the shape of the specification, but for now its tasks run one after
+the other. A task that fails ends the scope with its error.
+
+A `static` can be an `Atomic<T>` of any integer type, with `load`, `store`, `swap`, `fetch_add` and `fetch_sub`.
 
 See [examples/api_server/](../examples/api_server/) for a complete multi-threaded HTTP microservice using `Task.spawn_parallel` and `std/net`.
 

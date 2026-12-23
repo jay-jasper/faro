@@ -179,6 +179,16 @@ static inline FaroSlice faro_str_as_bytes(FaroStr s) {
     return out;
 }
 
+static inline FaroSlice faro_slice_part(FaroSlice s, size_t start, size_t end, size_t elem_size) {
+    if (start > end || end > s.len) {
+        faro_trap("bounds", "slice range out of bounds", "", 0u);
+    }
+    FaroSlice out;
+    out.len = end - start;
+    out.ptr = (out.len == 0u) ? NULL : (const void *)((const char *)s.ptr + start * elem_size);
+    return out;
+}
+
 static inline uint8_t faro_str_byte_at(FaroStr s, size_t idx, const char *file, uint32_t offset) {
     if (idx >= s.len) {
         faro_trap("bounds", "str.byte_at index out of bounds", file, offset);
@@ -214,6 +224,9 @@ static inline void faro_slice_bounds_check(
     }
 }
 
+/* No threads here: one core runs the program. */
+#define FARO_THREAD_LOCAL
+
 /* Freestanding / kernel MMIO, zero-heap raw atomics, barriers, and CPU pause */
 static inline uint8_t faro_mmio_read_u8(size_t addr) {
     return *(volatile const uint8_t *)(uintptr_t)addr;
@@ -221,6 +234,14 @@ static inline uint8_t faro_mmio_read_u8(size_t addr) {
 
 static inline void faro_mmio_write_u8(size_t addr, uint8_t v) {
     *(volatile uint8_t *)(uintptr_t)addr = v;
+}
+
+static inline uint16_t faro_mmio_read_u16(size_t addr) {
+    return *(volatile const uint16_t *)(uintptr_t)addr;
+}
+
+static inline void faro_mmio_write_u16(size_t addr, uint16_t v) {
+    *(volatile uint16_t *)(uintptr_t)addr = v;
 }
 
 static inline uint32_t faro_mmio_read_u32(size_t addr) {

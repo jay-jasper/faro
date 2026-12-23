@@ -2464,6 +2464,49 @@ fn test_well_typed_code_has_no_type_errors() {
 }
 
 @test
+fn test_errors_of_capabilities_places_and_unique_values() uses [Alloc] {
+    let types = "cap Log { fn note(inout self, n: i64) }\nstruct Sink { n: i64 }\nimpl Log for Sink { fn note(inout self, n: i64) { self.n = self.n + n } }\nunique struct Tok { id: i64 }\nimpl Tok { fn peek(self) -> i64 { return self.id }\nfn discard(take self) { } }\nunique struct Raw { id: i64 }\nfn use_raw(take r: Raw) { }\nfn may() -> i64 ! String { return 1 }\ntrait Show { fn show(self) -> String }\nstruct Pos { n: i64, invariant n > 0 }\nfn shown<T: Show>(v: T) -> String { return v.show() }\nstruct Regs { a: Volatile<u32> }\n"
+    let cases: Vec<String> = [
+        "E_CAP_IMPL fn f() { let mut p = Pos(n: 1)\nwith { Log: inout p } { Log.note(1) } }",
+        "E_CAP_IMPL fn f() { let s = Sink(n: 0)\nwith { Log: s } { Log.note(1) } }",
+        "E_MISSING_CAP pub fn f() { Log.note(1) }",
+        "E_MISSING_CAP fn g() { Log.note(1) }\npub fn f() { g() }",
+        "E_INOUT_ALIAS fn f() -> i64 { let mut s = Sink(n: 0)\nwith { Log: inout s } { return s.n } }",
+        "E_INOUT_ALIAS fn f() { let mut xs: Vec<i64> = [1]\nfor inout x in xs { x = xs[0] } }",
+        "E_TYPE_MISMATCH fn f() { let s = shown(Sink(n: 1)) }",
+        "E_COMPTIME fn slow(n: i64) -> i64 { return slow(n + 1) }\nfn f() { let x = comptime { slow(0) } }",
+        "E_COMPTIME comptime { assert(1 == 2) }",
+        "E_COMPTIME static X: u8 = comptime { 1 / 0 }",
+        "E_UNSAFE_REQUIRED fn f() -> Mmio<Regs> uses [Hardware] { return Hardware.map(0x1000) }",
+        "E_MISSING_CAP pub fn f(r: Mmio<Regs>) -> u32 { return r.a.read() }",
+        "E_UNKNOWN_FIELD fn f(r: Mmio<Regs>) uses [Hardware] { r.b.write(1) }",
+        "E_ARG_MISMATCH fn f(r: Mmio<Regs>) uses [Hardware] { r.a.write(\"x\") }",
+        "E_USE_AFTER_MOVE impl Raw { fn out(self) -> Raw { return self } }",
+        "E_UNIQUE_NOT_CONSUMED fn f() -> i64 ! String { let r = Raw(id: 1)\nlet n = may()?\nuse_raw(r)\nreturn n }",
+        "E_UNIQUE_NOT_CONSUMED fn f() -> i64 { let t = Tok(id: 1)\nreturn t.peek() }",
+        "E_UNIQUE_NOT_CONSUMED fn mk() -> Raw ! String { return Raw(id: 1) }\nfn f() -> i64 ! String { let r = mk()?\nreturn 1 }",
+        "E_TYPE_MISMATCH fn f() { let a = Atomic.new(1) }",
+        "E_CONTRACT_IMPURE fn f(x: i64) contract { ensure old(boom(x)) == 1 } { }\nfn boom(x: i64) -> i64 uses [Fs] { return x }",
+        "OK fn f() -> i64 ! String { let t = Tok(id: 1)\nlet n = may()?\nt.discard()\nreturn n }",
+        "OK fn g() { Log.note(1) }\nfn f() { let mut s = Sink(n: 0)\nwith { Log: inout s } { g() } }",
+    ]
+    for line in cases {
+        let text = line.as_str()
+        let gap = tc_find_byte(text, 0x20, 0)
+        let mut sb = StringBuilder.new()
+        sb.push_str(types)
+        sb.push_str(text.slice(gap + 1, text.len()))
+        sb.push_str("\n")
+        let errs = type_errors(sb.finish().as_str())
+        let as_said = if gap == 2 { errs.len() == 0 } else { errs.len() > 0 && errs[0].msg.as_str().starts_with(text.slice(0, gap)) }
+        if !as_said {
+            println(text)
+        }
+        assert(as_said)
+    }
+}
+
+@test
 fn test_type_errors_have_positions_and_do_not_stop_at_the_first() {
     let errs = type_errors("fn a() -> i64 {\n    return \"x\"\n}\nfn b(u: u32) {\n    let v: u64 = 1 + u\n    let w = u.nope()\n}\n")
     assert(errs.len() == 3)

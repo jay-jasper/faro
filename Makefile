@@ -15,6 +15,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/parser.faro \
 	compiler/faroc/src/codegen.faro \
 	compiler/faroc/src/checker.faro \
+	compiler/faroc/src/elab.faro \
 	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/src/lsp.faro \
@@ -31,6 +32,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/parser.faro \
 	compiler/faroc/src/codegen.faro \
 	compiler/faroc/src/checker.faro \
+	compiler/faroc/src/elab.faro \
 	compiler/faroc/src/typeck.faro \
 	compiler/faroc/src/project.faro \
 	compiler/faroc/src/lsp.faro \
@@ -91,10 +93,11 @@ test-compiler: build/faroc
 
 # The language the specification describes: programs that use it, and how many files of the
 # specification and its benchmarks the compiler accepts. Raise the number when more pass.
-SPEC_ACCEPTED := 9
+SPEC_ACCEPTED := 53
 test-lang: build/faroc
 	@for f in compiler/faroc/tests/lang/*_test.faro; do ./build/faroc test --rt runtime $$f || exit 1; done
 	sh tools/spec_accept.sh ./build/faroc $(SPEC_ACCEPTED)
+	sh tools/spec_tests.sh ./build/faroc 29
 
 test-c-abi: build/faroc
 	@mkdir -p build
@@ -389,13 +392,19 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/f
 
 # Independent parts, so `make -j` runs them side by side.
 SAN_STD := $(addprefix san-std-,core collections text http crypto kv compress sync)
-.PHONY: $(SAN_STD) san-c-abi san-os-primitives san-compiler
-test-sanitizers: $(SAN_STD) san-c-abi san-os-primitives san-compiler
+SAN_LANG := $(addprefix san-lang-,caps syntax)
+.PHONY: $(SAN_STD) $(SAN_LANG) san-c-abi san-os-primitives san-compiler
+test-sanitizers: $(SAN_STD) $(SAN_LANG) san-c-abi san-os-primitives san-compiler
 
 $(SAN_STD): san-std-%: build/faroc_san
 	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_$*.c std/$*
 	$(CC) $(SAN_CFLAGS) -Iruntime build/san_test_$*.c runtime/faro_rt.c -pthread -o build/san_test_$*
 	$(SAN_ENV) ./build/san_test_$*
+
+$(SAN_LANG): san-lang-%: build/faroc_san
+	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_lang_$*.c compiler/faroc/tests/lang/$*_test.faro
+	$(CC) $(SAN_CFLAGS) -Iruntime build/san_lang_$*.c runtime/faro_rt.c -pthread -o build/san_lang_$*
+	$(SAN_ENV) ./build/san_lang_$*
 
 san-c-abi: build/faroc_san
 	@mkdir -p build/c_abi_san

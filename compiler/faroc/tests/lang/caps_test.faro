@@ -1,0 +1,205 @@
+// Capabilities, contracts on errors and old values, compile-time code, places, scopes and the
+// types that the language brings along.
+pub cap Log {
+    fn note(inout self, n: i64)
+    fn total(self) -> i64
+}
+struct Sum { all: i64 }
+impl Log for Sum {
+    fn note(inout self, n: i64) { self.all = self.all + n }
+    fn total(self) -> i64 { return self.all }
+}
+struct Twice { all: i64 }
+impl Log for Twice {
+    fn note(inout self, n: i64) { self.all = self.all + 2 * n }
+    fn total(self) -> i64 { return self.all }
+}
+// A private function gets its capabilities from its body.
+fn add_all(xs: Vec<i64>) {
+    for x in xs { Log.note(x) }
+}
+pub fn work(n: i64) -> i64 uses [Log, Alloc] {
+    add_all([n, n + 1])
+    return Log.total()
+}
+
+@test
+fn with_binds_and_restores() uses [Alloc] {
+    let mut a = Sum(all: 0)
+    let mut b = Twice(all: 100)
+    with { Log: inout a } {
+        assert_eq(work(1), 3)
+        with { Log: inout b } {
+            assert_eq(work(1), 106)
+        }
+        Log.note(4)
+    }
+    assert_eq(a.all, 7)
+    assert_eq(b.all, 106)
+}
+
+enum MoveErr { Short, Same }
+struct Account { cents: i64, invariant cents >= 0 }
+fn shift(inout from: Account, inout to: Account, n: i64) -> () ! MoveErr contract {
+    require n >= 0
+    ensure from.cents == old(from.cents) - n
+    ensure from.cents + to.cents == old(from.cents + to.cents)
+    onfail from.cents == old(from.cents) && to.cents == old(to.cents)
+} {
+    if n == 0 { fail MoveErr.Same }
+    if from.cents < n { fail MoveErr.Short }
+    from.cents = from.cents - n
+    to.cents = to.cents + n
+}
+@test
+fn contracts_see_old_values() {
+    let mut a = Account(cents: 10)
+    let mut b = Account(cents: 0)
+    assert(shift(inout a, inout b, 4) == Ok(()))
+    assert(shift(inout a, inout b, 40) == Err(MoveErr.Short))
+    assert(shift(inout a, inout b, 0) == Err(MoveErr.Same))
+    assert_eq(a.cents * 100 + b.cents, 604)
+}
+
+fn sorted(xs: Vec<i64>) -> bool contract {
+    ensure result == forall(1..xs.len(), |i| xs[i - 1] <= xs[i])
+} {
+    for i in 1..xs.len() {
+        if xs[i - 1] > xs[i] { return false }
+    }
+    return true
+}
+@test
+fn quantifiers() uses [Alloc] {
+    assert(sorted([1, 2, 2, 9]))
+    assert(!sorted([1, 3, 2]))
+    assert(exists(0..4, |i| i * i == 9))
+    assert(!exists(0..3, |i| i * i == 9))
+}
+
+const SIDE: usize = 4
+struct Grid { cells: [u8; SIDE] }
+comptime { assert(size_of(Grid) == SIDE) }
+fn table() -> i64 {
+    let mut sum: i64 = 0
+    for i in 0..5 { sum = sum + i * i }
+    return sum
+}
+@test
+fn runs_while_compiling() {
+    let n = comptime { table() + 1 }
+    assert_eq(n, 31)
+    let g = Grid(cells: [7; SIDE])
+    assert(g.cells[3] == 7)
+}
+
+struct Item { n: i64, tags: Vec<String> }
+@test
+fn places() uses [Alloc] {
+    let mut xs: Vec<Item> = Vec.new()
+    xs.push(Item(n: 1, tags: Vec.new()))
+    xs.push(Item(n: 2, tags: Vec.new()))
+    for inout x in xs {
+        x.n = x.n * 10
+        x.tags.push("t".to_string())
+    }
+    assert_eq(xs[0].n + xs[1].n, 30)
+    assert(xs[1].tags.len() == 1)
+    let ns: Vec<i64> = [1, 2, 3, 4, 5]
+    let mid = ns[1..4]
+    assert(mid.len() == 3)
+    assert_eq(mid[0] + mid[2], 6)
+}
+
+@test
+fn handles_and_text() uses [Alloc] {
+    let mut store: Store<Item> = Store.new()
+    let a = store.insert(Item(n: 1, tags: Vec.new()))
+    let b = store.insert(Item(n: 2, tags: Vec.new()))
+    match store.get_mut(a) {
+        Some(x) => { x.n = 41 }
+        None => assert(false),
+    }
+    match store.get(a) {
+        Some(x) => assert_eq(x.n, 41),
+        None => assert(false),
+    }
+    assert(store.remove(b).is_some())
+    assert(store.get(b).is_none())
+    let c = store.insert(Item(n: 3, tags: Vec.new()))
+    assert(store.get(b).is_none())
+    assert(store.contains(c))
+    assert(String.fmt("{} of {}", ["a", "b"]) == "a of b")
+    assert("18446744073709551615".parse_u64() == Some(18446744073709551615))
+    assert("18446744073709551616".parse_u64().is_none())
+    assert("-9223372036854775808".parse_i64() == Some(-9223372036854775807 - 1))
+    assert("9223372036854775808".parse_i64().is_none())
+    assert("-".parse_i64().is_none() && "".parse_u64().is_none())
+}
+
+unique struct Lease { id: i64 }
+static mut RELEASED: i64 = 0
+impl Lease {
+    fn id_of(self) -> i64 { return self.id }
+    fn discard(take self) { RELEASED = RELEASED * 10 + self.id }
+}
+fn open(id: i64) -> Lease ! MoveErr {
+    if id == 0 { fail MoveErr.Short }
+    return Lease(id: id)
+}
+fn both(a: i64, b: i64, stop: bool) -> i64 ! MoveErr {
+    let x = open(a)?
+    let y = open(b)?
+    if stop { fail MoveErr.Same }
+    let sum = x.id_of() + y.id_of()
+    y.discard()
+    x.discard()
+    return sum
+}
+@test
+fn errors_release_unique_values() {
+    RELEASED = 0
+    assert(both(1, 2, false) == Ok(3))
+    assert_eq(RELEASED, 21)
+    RELEASED = 0
+    assert(both(1, 2, true) == Err(MoveErr.Same))
+    assert_eq(RELEASED, 21)
+    RELEASED = 0
+    assert(both(1, 0, false) == Err(MoveErr.Short))
+    assert_eq(RELEASED, 1)
+}
+
+static HITS: Atomic<u64> = Atomic.new(5)
+fn step(n: i64) -> i64 ! MoveErr {
+    if n < 0 { fail MoveErr.Short }
+    return n
+}
+fn scoped(n: i64) -> () ! MoveErr {
+    task.scope(|s| {
+        s.spawn(|| step(1))
+        s.spawn(|| step(n))
+    })?
+}
+@test
+fn scopes_and_atomics() {
+    assert(scoped(1) == Ok(()))
+    assert(scoped(-1) == Err(MoveErr.Short))
+    let was = HITS.fetch_add(2, Ordering.Relaxed)
+    assert(was == 5 && HITS.load(Ordering.SeqCst) == 7)
+    HITS.store(1, Ordering.Release)
+    assert(HITS.load(Ordering.Acquire) == 1)
+}
+
+@test
+fn signals_and_views() uses [Alloc] {
+    let n = Ui.signal(1)
+    let half = Ui.signal("a")
+    Ui.update(n, |v| v + 4)
+    Ui.set(half, "b")
+    let shown = ui.vstack(gap: 1, children: [
+        ui.text(String.fmt("{}{}", [Ui.read(n).to_string(), Ui.read(half)])),
+        ui.button(label: "+", on_click: || Ui.set(n, 0)),
+    ])
+    let _ = shown
+    assert_eq(Ui.read(n), 5)
+}

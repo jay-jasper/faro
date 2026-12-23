@@ -21,6 +21,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Tuples `(a, b)` as types, values and patterns, in `let` and `for` too. Patterns nest (`Err(DbErr.NotFound)`, `(0, Some(n))`) and match strings; a match arm can be `return`, `break`, `continue` or `fail`.
 - Named arguments (`resize(width: 3, height: 4)`), and closure parameters without a type where the place of the closure decides it.
 - `==` and `!=` on structs, enums with values, `Option`, `Result`, tuples and lists.
+- Capabilities that a program declares itself: `cap Name { ... }`, an `impl` for a type, and `with { Name: value } { ... }` to bind one for a block. `uses` reaches through calls; private functions without `uses` get theirs from their bodies.
+- `old(e)` in `ensure`, `onfail` for what holds after an error, `forall` and `exists` over ranges, and an `invariant` in a struct, checked whenever a literal builds it and after every function that changes it. These run as checks; `faroc verify` skips functions that need them.
+- `const`, type aliases, `comptime { ... }`, `size_of` and `align_of`, computed by the compiler.
+- `for inout x in xs`, slices `xs[a..b]`, `match` on `store.get_mut(h)`, `unique` parameters taken with `take self`, blocks as values, and closures with an `inout` parameter.
+- A `unique` value with a `discard(take self)` method is discarded when `fail` or `?` leaves the function, the last one first.
+- `Store<T>` with `Handle<T>`, `Shared<T>`, `Signal<T>` with `Ui` and `View`, `Atomic<T>` in statics, and `Mmio<T>` with `Volatile<T>` registers. Tests see registers as plain memory.
+- `task.scope(|s| { s.spawn(...) })`. Its tasks run one after the other for now; the first error ends the scope.
+- `String.fmt`, `parse_u64` and `parse_i64` on text, and methods on values of generic types.
 - `while` loops accept `invariant` and `decreases` clauses, and `for i in a..b` accepts `invariant`. Invariants are checked at run time on all three backends, and `faroc verify` uses both to prove loops ([examples](examples/verified_loops/verified_loops.faro)).
 - `faroc audit --baseline` and the MCP tool `faro_audit_diff` compare contracts by meaning with Z3 instead of counting clauses, and report changed functions that contracts call (`CONTRACT_HELPER_CHANGED`).
 - `faroc build`, `run`, `test` and `bench` reuse C objects from `.faro-cache/obj`, keyed by the SHA-256 of the C source, runtime header, flags and C compiler version. With `--debug` on macOS the debug info stays in those objects; run `dsymutil` on the binary to keep a copy.
@@ -38,6 +46,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `unique` values from a call with `?` were not tracked, so nothing reported one that was never consumed. A plain `self` method no longer counts as consuming the value; `take self` does.
+- Struct literals with an array field, closures inside generic functions and `Option<Option<T>>` of a struct did not compile.
 - Two `faroc run` or `faroc bench` commands at the same time overwrote each other's files.
 - `faroc test` failed to compile when an old `faro_rt.h` lay in `/tmp`. Every run now has its own files, and removes them.
 - `faroc` started by path uses the runtime next to it. It used to prefer an older installed copy.
