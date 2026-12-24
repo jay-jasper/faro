@@ -1,6 +1,6 @@
 # Faro v0.6.0 → v1.0.0 GA 商业完整版总体实施方案
 
-> **基线状态（2026-12-22，`v0.6.0` / commit `c351ae5`）**：
+> **基线状态（2026-12-22，`v0.6.0` / commit `aec6411`）**：
 > Faro 已完全脱离 Rust 宿主依赖，拥有 100% 纯 Faro 自举的 `faroc 0.6.0`（三阶段自举不动点 `bootstrap/faroc.c`）、零第三方依赖 ISO C11 运行时 `runtime/faro_rt.{h,c}`、19 个零泄漏标准库包（71 项 `@test`）、30 项编译器自测、Z3 Tier 3 验证、`faroc lsp`/`faroc mcp`/`faroc doc`、Zed & VS Code 插件及多线程 HTTP+JWT+KV 实战样板。
 
 本文档是面向 **Faro v1.0.0 商业正式版（GA）** 的一次性完整工程规划，按 **6 个里程碑（M1–M6）** 自底向上闭环推进，覆盖语言语义、运行时、后端、形式化验证、标准库、IDE/工具链与生产交付的全部缺口。

@@ -1,6 +1,6 @@
 # Speed before and after the safety and optimization work
 
-- **Old:** `faroc` built from commit `52e2afa`, before the work. **New:** `faroc` with all changes up to inlined overflow checks.
+- **Old:** `faroc` built from commit `7f1f90e`, before the work. **New:** `faroc` with all changes up to inlined overflow checks.
 - **Date:** 2026-12-22, `Darwin 27.3.0 arm64`, Apple clang, `-O2` (`--release`: `-O3` with link-time optimization).
 - **Method:** least CPU time (user and system) of 4 rounds; runs of the versions alternate. The machine was under other load, so small differences (a few percent) mean nothing.
 
@@ -50,7 +50,7 @@ Texts are not stored inside the `String` value itself: views (`str`) and C code 
 ## Run it again
 
 ```bash
-git worktree add ../faro-old 52e2afa
+git worktree add ../faro-old 7f1f90e
 cc -std=c11 -O2 -I../faro-old/runtime ../faro-old/bootstrap/faroc.c ../faro-old/runtime/faro_rt.c -pthread -o ../faro-old/faroc
 python3 tools/perf_compare.py --old ../faro-old/faroc --old-rt ../faro-old/runtime \
     --new build/faroc --new-rt runtime --sources ../faro-old/compiler/faroc/src/*.faro

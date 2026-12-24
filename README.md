@@ -3,7 +3,7 @@
 **Faro (`2.0.0`)** is a self-hosted systems-to-application programming language designed around two core principles: **AI writes it reliably, humans audit it accurately**.
 
 - **100% Self-Hosted, Zero-Rust Build**: `faroc` is written in Faro (`compiler/faroc/`), compiles to deterministic ISO C11 linked against `runtime/faro_rt.{h,c}` (zero third-party dependencies), and bootstraps from the frozen C11 seed [`bootstrap/faroc.c`](bootstrap/faroc.c) using only a standard C11 compiler (`cc`).
-  - *Historical note*: the original v1 Rust bootstrap compiler (`crates/`) is permanently preserved at git tag **`v1-rust-bootstrap`**.
+  - *Historical note*: the original v1 Rust bootstrap compiler (`crates/`) is permanently preserved in the history, at commit **`0078cc4`**.
 - **Strict LL(1) grammar** (`spec/grammar/faro.ebnf`, 0 conflicts) with a compact AI primer (`spec/ai-primer.md`, ≤ 6k tokens) + std card (`spec/ai-std-card.md`, ≤ 1.5k tokens).
 - **Static Type, Capability & Exhaustiveness Checking**: `faroc` enforces types, immutability, exhaustive `match`, and explicit capability boundaries (`uses [Alloc, Clock, Env, Fs, Io, Net, Process, Rand]`) at compile time; `--freestanding` emits zero heap allocations, zero libc imports, and zero reference counting.
 - **Perceus Exact Reference Counting + FBIP** (`runtime/faro_rt.{h,c}`) with automatic `--check-leaks` (`faro_rt_live_allocs() == 0`) verification across the compiler, the standard library, and all examples.

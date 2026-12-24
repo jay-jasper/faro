@@ -22,6 +22,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Without Z3 the checks of the verifier skip themselves.
+      - name: Install Z3
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3; fi && z3 --version
+
       - name: Verify C11 runtime (strict ISO C11)
         run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
@@ -30,7 +34,7 @@ jobs:
 
       - name: Programs are not slower than with the last release
         run: |
-          base=$(git describe --tags --abbrev=0 HEAD^)
+          base=$(git describe --tags --abbrev=0 HEAD^) || { echo "no earlier release to compare with"; exit 0; }
           make test-perf PERF_BASE="$base" PERF_LIMIT=1.25
 
       - name: Grammar LL(1), primer token budget, & benchmark report tests

@@ -1,6 +1,6 @@
 # Faro v1 → v2 长期演进与自实现编译器（Self-Hosting）路线图
 
-> **基线状态（2026-12-21，commit `defb8cf`）**：Faro v1 路线（SP1–SP5）及工具链扩展（SP6–SP7）已全部落地——12 个零第三方依赖 Rust crate、510 项 Rust 测试 + 110 项 Python 测试、托管 Perceus/FBIP C11 运行时 + 零 libc Freestanding C11 后端、结构化并发（`kqueue`/`epoll` + `pthread`）、Tier 1/2/3（Z3）三档验证、`faro fmt`、`faro mcp` 与 `faro.toml` 多包路径依赖均已闭环。
+> **基线状态（2026-12-21，commit `e585a85`）**：Faro v1 路线（SP1–SP5）及工具链扩展（SP6–SP7）已全部落地——12 个零第三方依赖 Rust crate、510 项 Rust 测试 + 110 项 Python 测试、托管 Perceus/FBIP C11 运行时 + 零 libc Freestanding C11 后端、结构化并发（`kqueue`/`epoll` + `pthread`）、Tier 1/2/3（Z3）三档验证、`faro fmt`、`faro mcp` 与 `faro.toml` 多包路径依赖均已闭环。
 
 ---
 

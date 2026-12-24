@@ -27,6 +27,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Without Z3 the checks of the verifier skip themselves.
+      - name: Install Z3
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3; fi && z3 --version
+
       - name: Run full zero-Rust check suite and build release tarball
         run: make check-all && make dist
 
