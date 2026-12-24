@@ -5,7 +5,7 @@ fn test_lists_of_any_type() {
     let jobs = [Job(name: "b", cost: 2), Job(name: "a", cost: 5), Job(name: "c", cost: 2), Job(name: "d", cost: 1)]
     let by_cost = sort_by(jobs, |x, y| x.cost < y.cost)
     assert(vec_map(by_cost, |j| j.name) == ["d", "b", "c", "a"])
-    assert(vec_map(sort_by(jobs, |x, y| str_less(y.name, x.name)), |j| j.cost) == [1, 2, 2, 5])
+    assert(vec_map(sort_by(jobs, |x, y| y.name < x.name), |j| j.cost) == [1, 2, 2, 5])
     assert(jobs[0].name == "b")
     assert(vec_fold(jobs, "", |acc, j| String.concat(acc, j.name)) == "bacd")
     assert(vec_filter([1, 2, 3, 4], |n| n % 2 == 0) == [2, 4])
@@ -16,6 +16,8 @@ fn test_lists_of_any_type() {
         None => assert(false),
     }
     assert(vec_position(["x", "y"], |s| s == "y") == Some(1) && vec_contains([1.5, 2.5], 2.5) && !vec_contains(["x"], "y"))
+    assert(vec_contains(jobs, Job(name: "a", cost: 5)) && !vec_contains(jobs, Job(name: "a", cost: 6)))
+    assert(sort(["b", "ab", "", "é", "a"]) == ["", "a", "ab", "b", "é"] && sort([2.5, -1.0]) == [-1.0, 2.5])
     let mut xs = vec_concat([1, 2], [3])
     vec_reverse(inout xs)
     vec_insert(inout xs, 1, 9)

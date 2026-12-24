@@ -682,10 +682,7 @@ fn lw_is_place(prog: Program, cx: LwCx, expr_id: i64) -> bool {
 }
 
 fn lw_typed(inout prog: Program, id: i64, t: str) -> i64 uses [Alloc] {
-    while prog.expr_ty.len() <= usize.from_i64(id) {
-        prog.expr_ty.push("".to_string())
-    }
-    prog.expr_ty[usize.from_i64(id)] = t.to_string()
+    tc_note(inout prog, id, t)
     return id
 }
 
@@ -1642,8 +1639,13 @@ fn lw_map_method(inout prog: Program, inout cx: LwCx, e: ExprNode, args: Vec<i64
     let m = e.name.as_str()
     let t = lw_ty(prog, cx, e.left)
     let tys = tc_args(t.as_str())
-    let kk = lw_scalar_kind(tys[0].as_str())
+    let mut kk = lw_scalar_kind(tys[0].as_str())
     let is_text = lw_is_text(tys[0].as_str())
+    if !is_text && kk == TypeKind.TyUnit {
+        // An enum without values is a number.
+        let of_enum = lw_kinds(prog, inout cx, tys[0].as_str())
+        kk = if of_enum.len() == 1 { of_enum[0] } else { kk }
+    }
     if !is_text && kk == TypeKind.TyUnit {
         lw_fail(inout cx, tc_cat("uses `", tys[0].as_str(), "` as the key of a `Map`", "", "").as_str())
         return Vec.new()
@@ -1891,6 +1893,13 @@ fn lw_wasi_method(inout prog: Program, inout cx: LwCx, e: ExprNode, head: str, i
     if !is_type && (ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[")) {
         return lw_list_method(inout prog, inout cx, e, args, inout buf)
     }
+    if !is_type && ast_str_eq(head, "Option") && (ast_str_eq(m, "is_some") || ast_str_eq(m, "is_none")) {
+        let vals = lw_settled(inout prog, inout cx, e.left, lw_ty(prog, cx, e.left).as_str(), inout buf)
+        if cx.why.len() > 0 {
+            return Vec.new()
+        }
+        return lw_one(if ast_str_eq(m, "is_some") { vals[0] } else { p_make_expr_unary(inout prog, "!", vals[0]) })
+    }
     if !is_type && ast_str_eq(head, "Map") {
         return lw_map_method(inout prog, inout cx, e, args, inout buf)
     }
@@ -2067,6 +2076,26 @@ fn lw_binary(inout prog: Program, inout cx: LwCx, expr_id: i64, e: ExprNode, ino
         let a = p_make_expr_cast(inout prog, x, ty)
         let b = p_make_expr_cast(inout prog, y, ty)
         return lw_one(p_make_expr_binary(inout prog, op, a, b))
+    }
+    if e.cast_ty.kind == TypeKind.TyNamed {
+        // An operator on a type parameter: some types have a function for it.
+        let is_eq = ast_str_eq(op, "==") || ast_str_eq(op, "!=")
+        let ty = lw_decl_ty(prog, cx, e.cast_ty)
+        let known = parse_type_text(ty.as_str(), inout prog)
+        let key = if is_eq { ast_type_c_tag(prog, known) } else if lw_is_text(ty.as_str()) { "cmp".to_string() } else { "".to_string() }
+        match prog.op_fns.get(key.as_str()) {
+            Some(f) => {
+                let args = p_append_expr_ids(inout prog, lw_two(lw_one(e.left), lw_one(e.right)))
+                let call = p_make_expr_call(inout prog, ExprKind.ExprCall, -1, f, args)
+                let got = lw_call_fn(inout prog, inout cx, call, usize.from_i64(cg_find_fn_idx(prog, f.as_str())), lw_two(lw_one(e.left), lw_one(e.right)), inout buf)
+                if cx.why.len() > 0 || ast_str_eq(op, "==") {
+                    return got
+                }
+                let zero = lw_int(inout prog, 0, TypeKind.TyI64)
+                return lw_one(if is_eq { p_make_expr_unary(inout prog, "!", got[0]) } else { p_make_expr_binary(inout prog, op, got[0], zero) })
+            },
+            None => {},
+        }
     }
     let mut lt = lw_raw_ty(prog, cx, e.left)
     let rt = lw_raw_ty(prog, cx, e.right)

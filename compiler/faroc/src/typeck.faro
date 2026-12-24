@@ -8,6 +8,22 @@ pub struct TcVar {
 
 // A function uses `cap`, or what function `callee` turns out to use. The error is for one that
 // declares its capabilities; a private function without `uses` gets them from its body.
+// What a generic function does with values of a type that has one of its type parameters in it:
+// an operator, `key` for the key of a `Map`, or `.name` for a method.
+struct TcOp {
+    fn_idx: i64,
+    op: String,
+    ty: String,
+}
+
+// A call of a generic function, with its type arguments as `__of<...>`.
+struct TcInst {
+    fn_idx: i64,
+    callee: i64,
+    tys: String,
+    err: CheckDiag,
+}
+
 struct TcCapNeed {
     fn_idx: i64,
     cap: String,
@@ -89,6 +105,11 @@ struct TcCx {
     errs: Vec<CheckDiag>,
     // The arms that `tc_lower_rows` found a value for.
     arms: Vec<i64>,
+    ops: Vec<TcOp>,
+    insts: Vec<TcInst>,
+    // How many of `insts` are followed, and those that were met.
+    insts_done: usize,
+    insts_met: Map<String, bool>,
 }
 
 // Built-in methods as `name=params|result`. `Type:name` has no receiver value, `Type.name` has one.
@@ -1549,7 +1570,12 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
         let mut gi: i64 = 0
         while gi < given.arg_len && skip + gi < f.param_len {
             let pt = tc_default(tc_subst(tc_ty(prog, prog.params[usize.from_i64(f.param_start + skip + gi)].ty).as_str(), names, tys).as_str())
-            tc_literal(inout prog, inout cx, prog.expr_ids[usize.from_i64(given.arg_start + gi)], pt.as_str())
+            let aid = prog.expr_ids[usize.from_i64(given.arg_start + gi)]
+            tc_literal(inout prog, inout cx, aid, pt.as_str())
+            if tc_is_known(pt.as_str()) && chk_ty(prog, aid).as_str().contains("?") {
+                // So is `None` or `[]`.
+                let _ = tc_expr(inout prog, inout cx, aid, pt.as_str())
+            }
             gi = gi + 1
         }
     }
@@ -1560,7 +1586,7 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
         tc_check_bound(prog, inout cx, expr_id, prog.type_bounds[usize.from_i64(f.tp_start) + k].as_str(), names[k].as_str(), tys[k].as_str())
         k = k + 1
     }
-    if known && recv.len() > 0 {
+    if (known || tc_is_plain(recv)) && recv.len() > 0 {
         // The backends find a function of a generic type by its name and type arguments.
         let mut args: Vec<i64> = Vec.new()
         args.push(if prog.params[usize.from_i64(f.param_start)].is_inout { p_make_expr_inout(inout prog, e.left) } else { e.left })
@@ -1571,6 +1597,9 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
             ai = ai + 1
         }
         tc_replace_call(inout prog, expr_id, f.name.as_str(), args)
+    }
+    if known {
+        tc_add_inst(prog, inout cx, expr_id, fidx, tc_default(tc_build("__of", tys).as_str()).as_str())
     }
     if known && (recv.len() > 0 || e.cast_ty.sig_len == 0) {
         // The backends see only the arguments, so tell them what the place of the call decided.
@@ -1600,7 +1629,139 @@ fn tc_implements(prog: Program, cx: TcCx, name: str, ty: str) -> bool uses [Allo
     if at >= 0 && usize.from_i64(at) < cx.bounds.len() {
         return chk_has_str(tc_split(cx.bounds[usize.from_i64(at)].as_str()), name)
     }
-    return el_impl_tag(prog, name, tc_head(ty)) > 0
+    let known = tc_default(ty)
+    return el_impl_tag(prog, name, if tc_is_text(ty) { "str" } else { tc_head(known.as_str()) }) > 0
+}
+
+fn tc_is_plain(t: str) -> bool {
+    return tc_is_int(t) || tc_is_float(t) || tc_is_text(t) || ast_str_eq(t, "bool") || ast_str_eq(t, "char")
+}
+
+// Notes `op` on values of type `ty`, if that depends on a type parameter of this function.
+fn tc_add_op(inout cx: TcCx, op: str, ty: str) uses [Alloc] {
+    if tc_generics_of(cx, ty).len() > 0 {
+        cx.ops.push(TcOp(fn_idx: cx.fn_idx, op: op.to_string(), ty: ty.to_string()))
+    }
+}
+
+fn tc_add_inst(prog: Program, inout cx: TcCx, expr_id: i64, callee: i64, tys: str) uses [Alloc] {
+    let pos = prog.expr_pos[usize.from_i64(expr_id)]
+    let at = CheckDiag(msg: "".to_string(), line: if pos > 0 { pos / 4096 } else { cx.line - 1 }, col: pos % 4096, file: cx.file)
+    cx.insts.push(TcInst(fn_idx: cx.fn_idx, callee: callee, tys: tys.to_string(), err: at))
+}
+
+// Follows every call of a generic function from where its types are known, and looks at what it and
+// the functions that it calls do with them. Can add functions that compare.
+fn tc_follow_insts(inout prog: Program, inout cx: TcCx) uses [Alloc] {
+    let mut todo: Vec<TcInst> = Vec.new()
+    let from = cx.insts_done
+    cx.insts_done = cx.insts.len()
+    for i in from..cx.insts.len() {
+        let c = cx.insts[i]
+        if c.fn_idx < 0 || prog.fns[usize.from_i64(c.fn_idx)].tp_len == 0 {
+            todo.push(c)
+        }
+    }
+    let mut at: usize = 0
+    // shortcut: a generic function that calls itself with ever larger types is followed 20000 calls far.
+    while at < todo.len() && at < 20000 {
+        let c = todo[at]
+        at = at + 1
+        if !cx.insts_met.insert(tc_cat(c.callee.to_string().as_str(), c.tys.as_str(), "", "", "").as_str(), true) {
+            continue
+        }
+        let f = prog.fns[usize.from_i64(c.callee)]
+        let names = chk_collect_tparams(prog, f.tp_start, f.tp_len)
+        let tys = tc_args(c.tys.as_str())
+        for k in 0..cx.ops.len() {
+            let o = cx.ops[k]
+            if o.fn_idx == c.callee {
+                tc_check_op(inout prog, inout cx, c, f.name.as_str(), o, tc_subst(o.ty.as_str(), names, tys).as_str(), inout todo)
+            }
+        }
+        for k in 0..cx.insts.len() {
+            let d = cx.insts[k]
+            if d.fn_idx == c.callee {
+                todo.push(TcInst(fn_idx: -1, callee: d.callee, tys: tc_subst(d.tys.as_str(), names, tys), err: c.err))
+            }
+        }
+    }
+}
+
+// Whether the call `c` of generic function `name` can do `o` on `ty`, which has no type parameter.
+fn tc_check_op(inout prog: Program, inout cx: TcCx, c: TcInst, name: str, o: TcOp, ty: str, inout todo: Vec<TcInst>) uses [Alloc] {
+    let op = o.op.as_str()
+    let is_num = tc_is_int(ty) || tc_is_float(ty)
+    let mut ok = true
+    if ast_str_eq(op, "==") || ast_str_eq(op, "!=") {
+        let eidx = tc_lookup(cx.enums, ty)
+        ok = tc_can_eq(prog, cx, ty, 0) && !ast_str_eq(ty, "()")
+        if ok && !tc_is_plain(ty) && !ast_str_eq(ty, "IoErr") && !(eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload) {
+            let kept = cx.tparams
+            cx.tparams = Vec.new()
+            let f = tc_eq_fn(inout prog, inout cx, ty)
+            cx.tparams = kept
+            let t = parse_type_text(ty, inout prog)
+            let _ = prog.op_fns.insert(ast_type_c_tag(prog, t), f)
+        }
+    } else if ast_str_eq(op, "<") || ast_str_eq(op, "<=") || ast_str_eq(op, ">") || ast_str_eq(op, ">=") {
+        ok = is_num || tc_is_text(ty) || ast_str_eq(ty, "char")
+        if tc_is_text(ty) {
+            let _ = tc_cmp_fn(inout prog, inout cx)
+        }
+    } else if ast_str_eq(op, "key") {
+        ok = tc_can_key(prog, cx, ty)
+    } else if ast_str_eq(op, "neg") {
+        ok = is_num && !ty.starts_with("u")
+    } else if ast_str_eq(op, "as") {
+        let eidx = tc_lookup(cx.enums, ty)
+        ok = is_num || ast_str_eq(ty, "bool") || ast_str_eq(ty, "char") || (eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload)
+    } else if op.starts_with(".") {
+        let m = op.slice(1, op.len())
+        let head = tc_head(ty)
+        let kind = if tc_is_text(ty) { "str" } else if ast_str_eq(head, "[") { "Slice" } else { head }
+        let fidx = tc_lookup(cx.fns, tc_cat(kind, "__", m, "", "").as_str())
+        if fidx >= 0 && prog.fns[usize.from_i64(fidx)].tp_len > 0 {
+            todo.push(TcInst(fn_idx: -1, callee: fidx, tys: tc_build("__of", tc_args(ty)), err: c.err))
+        }
+        ok = fidx >= 0 || cx.sigs.contains(tc_cat(kind, ".", m, "", "").as_str()) || (ast_str_eq(m, "to_string") && (is_num || ast_str_eq(ty, "bool") || ast_str_eq(ty, "char")))
+    } else {
+        ok = tc_is_int(ty) || (tc_is_float(ty) && (ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*") || ast_str_eq(op, "/")))
+    }
+    if ok || cx.errs.len() >= 100 {
+        return
+    }
+    let mut err = c.err
+    let shown = if name.starts_with("__made_") { "==" } else { name }
+    err.msg = if ast_str_eq(op, "key") {
+        tc_cat(tc_key_error(ty).as_str(), "; '", shown, "' uses it as one", "")
+    } else if op.starts_with(".") {
+        tc_cat("E_UNKNOWN_METHOD: ", ty, " has no method '", op.slice(1, op.len()), tc_cat("', which '", shown, "' calls", "", "").as_str())
+    } else {
+        tc_cat("E_TYPE_MISMATCH: '", if ast_str_eq(op, "neg") { "-" } else { op }, "' does not work on ", tc_show(ty), tc_cat(", and '", shown, "' uses it", "", "").as_str())
+    }
+    for old in cx.errs {
+        if old.line == err.line && old.col == err.col && ast_str_eq(old.msg.as_str(), err.msg.as_str()) {
+            return
+        }
+    }
+    cx.errs.push(err)
+}
+
+fn tc_can_key(prog: Program, cx: TcCx, ty: str) -> bool uses [Alloc] {
+    let eidx = tc_lookup(cx.enums, ty)
+    return ast_str_eq(ty, "?") || (tc_is_plain(ty) && !tc_is_float(ty)) || (eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload)
+}
+
+fn tc_key_error(ty: str) -> String uses [Alloc] {
+    return tc_cat("E_TYPE_MISMATCH: ", tc_show(ty), " cannot be the key of a Map; a key is an integer, bool, char, text or an enum without values", "", "")
+}
+
+// The function that gives -1, 0 or 1 for the order of two texts, byte by byte.
+fn tc_cmp_fn(inout prog: Program, inout cx: TcCx) -> String uses [Alloc] {
+    let f = tc_make_fn(inout prog, inout cx, "cmp", "fn @(a: str, b: str) -> i64 { let n = if a.len() < b.len() { a.len() } else { b.len() }; let mut i: usize = 0; while i < n { if a.byte_at(i) != b.byte_at(i) { return if a.byte_at(i) < b.byte_at(i) { -1 } else { 1 } }; i = i + 1 }; return if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 } }")
+    let _ = prog.op_fns.insert("cmp", f)
+    return f
 }
 
 fn tc_check_bound(prog: Program, inout cx: TcCx, expr_id: i64, bound: str, param: str, ty: str) uses [Alloc] {
@@ -2917,10 +3078,33 @@ fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
                 tc_replace(inout prog, expr_id, not)
             }
             tc_replace_call(inout prog, target, f.as_str(), args)
+            tc_note(inout prog, target, "bool")
+            let fidx = tc_lookup(cx.fns, f.as_str())
+            let made = prog.fns[usize.from_i64(fidx)]
+            if made.tp_len > 0 {
+                tc_add_inst(prog, inout cx, expr_id, fidx, tc_build("__of", chk_collect_tparams(prog, made.tp_start, made.tp_len)).as_str())
+            }
             return "bool".to_string()
         }
+    } else if is_cmp && tc_is_text(t) {
+        // The order of the bytes, which is the order of the characters too.
+        let f = tc_cmp_fn(inout prog, inout cx)
+        let mut args: Vec<i64> = Vec.new()
+        args.push(e.left)
+        args.push(e.right)
+        prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+        let order = tc_copy(inout prog, expr_id)
+        tc_replace_call(inout prog, order, f.as_str(), args)
+        let zero = p_make_expr_int(inout prog, 0, 0, "0".to_string())
+        let test = p_make_expr_binary(inout prog, op, order, zero)
+        tc_replace(inout prog, expr_id, test)
+        return tc_expr(inout prog, inout cx, expr_id, "bool")
     } else if ast_str_eq(op, "%") || ast_str_eq(op, "&") || ast_str_eq(op, "|") || ast_str_eq(op, "^") {
         ok = opaque || tc_is_int(t)
+    }
+    if chk_has_str(cx.tparams, t) {
+        tc_add_op(inout cx, op, t)
+        prog.exprs[usize.from_i64(expr_id)].cast_ty = parse_type_text(t, inout prog)
     }
     if !ok {
         if ast_str_eq(op, "+") && tc_is_text(t) {
@@ -3242,7 +3426,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     if (ast_str_eq(head, "SpinLock") || ast_str_eq(head, "Mutex")) && tc_lookup(cx.fns, "__spin_with") >= 0 {
         return tc_lock(inout prog, inout cx, expr_id, r, expected)
     }
-    let fidx = tc_lookup(cx.fns, tc_cat(head, "__", m, "", "").as_str())
+    let fidx = tc_lookup(cx.fns, tc_cat(if tc_is_text(r) { "str" } else { head }, "__", m, "", "").as_str())
     if fidx >= 0 {
         return tc_call_fn(inout prog, inout cx, expr_id, fidx, m, r, expected)
     }
@@ -3258,6 +3442,16 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     if ast_str_eq(head, "Map") && m.starts_with("__") && !ast_str_eq(cx.file.as_str(), ast_made_file()) {
         tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", tc_show(r), " has no method '", m, "'"))
         return "?".to_string()
+    }
+    if ast_str_eq(head, "Map") {
+        let key = tc_default(tc_arg0(r).as_str())
+        tc_add_op(inout cx, "key", key.as_str())
+        if tc_generics_of(cx, key.as_str()).len() == 0 && !tc_can_key(prog, cx, key.as_str()) {
+            tc_err(prog, inout cx, expr_id, tc_key_error(key.as_str()))
+        }
+    }
+    if chk_has_str(cx.tparams, r) {
+        tc_add_op(inout cx, tc_cat(".", m, "", "", "").as_str(), r)
     }
     let promised = tc_bound_method(prog, cx, r, m)
     if promised.len() > 0 {
@@ -3357,7 +3551,8 @@ fn tc_order(inout prog: Program, inout cx: TcCx, at: i64, bad_a: str, bad_b: str
 
 // A function for the map type `ty`; `rest` is its text after the first parameter, `m`.
 fn tc_map_fn(inout prog: Program, inout cx: TcCx, ty: str, what: str, rest: str) -> String uses [Alloc] {
-    let head = tc_cat("fn @", tc_generics_of(cx, ty).as_str(), "(m: ", ty, rest)
+    // A literal has its default type here.
+    let head = tc_default(tc_cat("fn @", tc_generics_of(cx, ty).as_str(), "(m: ", ty, rest).as_str())
     return tc_make_fn(inout prog, inout cx, tc_cat("map:", what, head.as_str(), "", "").as_str(), head.as_str())
 }
 
@@ -3551,16 +3746,21 @@ fn tc_never_back(inout prog: Program, expr_id: i64, t: str) uses [Alloc] {
     tc_replace(inout prog, expr_id, block)
 }
 
+// Writes down the type of an expression.
+fn tc_note(inout prog: Program, expr_id: i64, t: str) uses [Alloc] {
+    while prog.expr_ty.len() <= usize.from_i64(expr_id) {
+        prog.expr_ty.push("".to_string())
+    }
+    prog.expr_ty[usize.from_i64(expr_id)] = t.to_string()
+}
+
 fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     if expr_id < 0 {
         return "()".to_string()
     }
     let t = tc_expr_ty(inout prog, inout cx, expr_id, expected)
-    while prog.expr_ty.len() <= usize.from_i64(expr_id) {
-        prog.expr_ty.push("".to_string())
-    }
     let whole = if tc_is_known(t.as_str()) || !tc_fits(expected, t.as_str()) { t } else { tc_join(expected, t.as_str()) }
-    prog.expr_ty[usize.from_i64(expr_id)] = whole
+    tc_note(inout prog, expr_id, whole.as_str())
     let e = prog.exprs[usize.from_i64(expr_id)]
     if (e.kind == ExprKind.ExprArray || (e.kind == ExprKind.ExprCall && ast_str_eq(e.name.as_str(), "Some"))) && tc_is_known(whole.as_str()) {
         // The backends see less through these when nothing around them names the type.
@@ -3605,6 +3805,9 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
             if !(tc_is_int(u) || tc_is_float(u) || ast_str_eq(u, "?") || chk_has_str(cx.tparams, u)) || u.starts_with("u") {
                 tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '-' does not work on ", tc_show(u), "", "", ""))
             }
+            if chk_has_str(cx.tparams, u) {
+                tc_add_op(inout cx, "neg", u)
+            }
             return t
         },
         ExprKind.ExprCast => {
@@ -3614,6 +3817,9 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
             }
             let from = tc_expr(inout prog, inout cx, e.left, "?")
             let f = from.as_str()
+            if chk_has_str(cx.tparams, f) {
+                tc_add_op(inout cx, "as", f)
+            }
             let eidx = tc_lookup(cx.enums, f)
             let ok_from = ast_str_eq(f, "?") || tc_is_int(f) || tc_is_float(f) || ast_str_eq(f, "bool") || ast_str_eq(f, "char") || chk_has_str(cx.tparams, f) || (eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload)
             let ok_to = (tc_eq(to, "char") && ast_str_eq(cx.file.as_str(), ast_made_file())) || tc_is_int(to.as_str()) || tc_is_float(to.as_str()) || chk_has_str(cx.tparams, to.as_str())
@@ -4106,6 +4312,10 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
         line: 1,
         errs: Vec.new(),
         arms: Vec.new(),
+        ops: Vec.new(),
+        insts: Vec.new(),
+        insts_done: 0,
+        insts_met: Map.new(),
     )
     let mut i: usize = 0
     while i < prog.fns.len() {
@@ -4184,7 +4394,13 @@ fn tc_run(inout prog: Program, look: str, look_file: str, look_line: i64) -> TcC
         i = i + 1
     }
     i = 0
-    while i < prog.fns.len() {
+    while true {
+        if i >= prog.fns.len() && look.len() == 0 {
+            tc_follow_insts(inout prog, inout cx)
+        }
+        if i >= prog.fns.len() {
+            break
+        }
         let f = prog.fns[i]
         if !f.is_closure && (cx.look_line < 0 || (f.decl_line == cx.look_line && tc_eq(f.file_name, cx.look_file.as_str()))) {
             tc_pop_to(inout cx, 0)

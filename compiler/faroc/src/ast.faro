@@ -324,6 +324,9 @@ pub struct Program {
     pub type_params: Vec<String>,
     // The traits that each type parameter must implement, separated by commas.
     pub type_bounds: Vec<String>,
+    // The functions that compare values for an operator of a generic function: by `cmp`, or by the C
+    // name of the type for `==`.
+    pub op_fns: Map<String, String>,
     pub aliases: Vec<AliasDef>,
     // Names in the source that the prelude defines.
     pub mentions: Vec<String>,
@@ -426,6 +429,7 @@ pub fn program_new() -> Program uses [Alloc] {
         closure_caps: Vec.new(),
         type_params: Vec.new(),
         type_bounds: Vec.new(),
+        op_fns: Map.new(),
         aliases: Vec.new(),
         mentions: Vec.new(),
         comptimes: Vec.new(),
@@ -556,10 +560,6 @@ pub fn ast_push_match_arm(inout prog: Program, arm: MatchArm) uses [Alloc] {
 
 pub fn ast_push_match_bind(inout prog: Program, name: String) uses [Alloc] {
     prog.match_binds.push(name)
-}
-
-pub fn ast_set_error(inout prog: Program, msg: str) uses [Alloc] {
-    prog.error_msg = msg.to_string()
 }
 
 pub fn ast_set_error_at(inout prog: Program, msg: str, line: i64, col: i64) uses [Alloc] {

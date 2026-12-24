@@ -204,6 +204,36 @@ fn count<T>(t: Tree<T>) -> i64 {
 }
 ```
 
+A generic function can use an operator on its type parameter. Each call is checked with the types that it
+has: `==` works on everything but functions and `unique` values, `<` on numbers, `char` and text (by its
+bytes). Traits can be implemented for built-in types too:
+
+```faro
+struct Point { x: i64, y: i64 }
+
+trait Show { fn show(self) -> String }
+impl Show for i64 { fn show(self) -> String { return self.to_string() } }
+impl Show for str { fn show(self) -> String { return String.concat(["'", self, "'"]) } }
+
+fn largest<T: Show>(xs: Vec<T>) -> String {
+    let mut best = xs[0]
+    for x in xs { if x > best { best = x } }
+    return best.show()
+}
+
+fn position<T>(xs: Vec<T>, wanted: T) -> Option<usize> {
+    for i in 0..xs.len() { if xs[i] == wanted { return Some(i) } }
+    return None
+}
+
+fn main() {
+    assert(largest([3, 9, 4]) == "9" && largest(["ab", "b"]) == "'b'")
+    assert(position([Point(x: 1, y: 2), Point(x: 3, y: 4)], Point(x: 3, y: 4)) == Some(1))
+}
+```
+
+`largest` of points is an error at the call: `'>' does not work on Point, and 'largest' uses it`.
+
 ### Characters and text that never goes away
 
 A `char` is one Unicode character: `'a'`, `'\n'`, `'é'`, `'\u{1F600}'`. `s.chars()` splits text into them, `sb.push_char(c)` and `c.to_string()` go back, `u32.from_char(c)` gives the number, and `char.from_u32(n)` traps when `n` is no character.

@@ -424,27 +424,6 @@ bool faro_rc_is_unique(const void *payload) {
     return atomic_load_explicit((_Atomic int64_t *)ap, memory_order_acquire) == 1;
 }
 
-void *faro_rc_reset_reuse(void *payload, size_t new_size, uint32_t tag, FaroDropFn drop_fn) {
-    if (payload != NULL && faro_rc_is_unique(payload)) {
-        FaroRcHeader *hdr = faro_rc_hdr_mut(payload);
-        if (hdr->alloc_size >= new_size) {
-            /* Object is uniquely owned; drop old payload children, then reset to RC=1 in-place. */
-            if (hdr->drop_fn != NULL) {
-                hdr->drop_fn(payload);
-            }
-            hdr->flags = 0u;
-            hdr->rc = 1;
-            hdr->tag = tag;
-            hdr->drop_fn = drop_fn;
-            return payload;
-        }
-    }
-    if (payload != NULL) {
-        faro_rc_dec(payload);
-    }
-    return faro_rc_alloc(new_size, tag, drop_fn);
-}
-
 void faro_rc_mark_mt(void *payload) {
     if (payload == NULL) {
         return;
@@ -459,15 +438,6 @@ void faro_rc_mark_mt(void *payload) {
 
 int64_t faro_rt_live_allocs(void) {
     return atomic_load_explicit(&faro_g_live_allocs, memory_order_seq_cst);
-}
-
-size_t faro_rt_live_heap_bytes(void) {
-    return atomic_load_explicit(&faro_g_live_heap_bytes, memory_order_seq_cst);
-}
-
-void faro_rt_reset_stats(void) {
-    atomic_store_explicit(&faro_g_live_allocs, 0, memory_order_seq_cst);
-    atomic_store_explicit(&faro_g_live_heap_bytes, 0, memory_order_seq_cst);
 }
 
 /* Strings */
@@ -663,37 +633,6 @@ FaroStr faro_str_from_u64(uint64_t val) {
     return faro_str_from_bytes(buf, (size_t)n);
 }
 
-FaroStr faro_str_from_char(uint32_t cp) {
-    char buf[4];
-    size_t len = 0u;
-    if (cp <= 0x7Fu) {
-        buf[0] = (char)cp;
-        len = 1u;
-    } else if (cp <= 0x7FFu) {
-        buf[0] = (char)(0xC0u | (cp >> 6u));
-        buf[1] = (char)(0x80u | (cp & 0x3Fu));
-        len = 2u;
-    } else if (cp <= 0xFFFFu) {
-        buf[0] = (char)(0xE0u | (cp >> 12u));
-        buf[1] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
-        buf[2] = (char)(0x80u | (cp & 0x3Fu));
-        len = 3u;
-    } else if (cp <= 0x10FFFFu) {
-        buf[0] = (char)(0xF0u | (cp >> 18u));
-        buf[1] = (char)(0x80u | ((cp >> 12u) & 0x3Fu));
-        buf[2] = (char)(0x80u | ((cp >> 6u) & 0x3Fu));
-        buf[3] = (char)(0x80u | (cp & 0x3Fu));
-        len = 4u;
-    } else {
-        /* Replacement character U+FFFD */
-        buf[0] = (char)0xEFu;
-        buf[1] = (char)0xBFu;
-        buf[2] = (char)0xBDu;
-        len = 3u;
-    }
-    return faro_str_from_bytes(buf, len);
-}
-
 FaroStr faro_str_from_f32(float val) {
     if (isnan(val)) {
         return faro_str_static("NaN", 3u);
@@ -731,73 +670,6 @@ FaroStr faro_str_from_f64(double val) {
     return faro_str_from_bytes(buf, (size_t)n);
 }
 
-bool faro_str_parse_u64(FaroStr s, uint64_t *out) {
-    if (s.len == 0u || s.data == NULL) {
-        return false;
-    }
-    size_t i = 0u;
-    if (s.data[i] == '+') {
-        i += 1u;
-    }
-    if (i >= s.len) {
-        return false;
-    }
-    uint64_t acc = 0u;
-    for (; i < s.len; i += 1u) {
-        uint8_t ch = (uint8_t)s.data[i];
-        if (ch < (uint8_t)'0' || ch > (uint8_t)'9') {
-            return false;
-        }
-        uint64_t d = (uint64_t)(ch - (uint8_t)'0');
-        if (acc > (UINT64_MAX - d) / UINT64_C(10)) {
-            return false;
-        }
-        acc = acc * UINT64_C(10) + d;
-    }
-    if (out != NULL) {
-        *out = acc;
-    }
-    return true;
-}
-
-bool faro_str_parse_i64(FaroStr s, int64_t *out) {
-    if (s.len == 0u || s.data == NULL) {
-        return false;
-    }
-    size_t i = 0u;
-    bool neg = false;
-    if (s.data[i] == '-') {
-        neg = true;
-        i += 1u;
-    } else if (s.data[i] == '+') {
-        i += 1u;
-    }
-    if (i >= s.len) {
-        return false;
-    }
-    uint64_t limit = neg ? ((uint64_t)INT64_MAX + UINT64_C(1)) : (uint64_t)INT64_MAX;
-    uint64_t acc = 0u;
-    for (; i < s.len; i += 1u) {
-        uint8_t ch = (uint8_t)s.data[i];
-        if (ch < (uint8_t)'0' || ch > (uint8_t)'9') {
-            return false;
-        }
-        uint64_t d = (uint64_t)(ch - (uint8_t)'0');
-        if (acc > (limit - d) / UINT64_C(10)) {
-            return false;
-        }
-        acc = acc * UINT64_C(10) + d;
-    }
-    if (out != NULL) {
-        if (neg) {
-            *out = (acc == (uint64_t)INT64_MAX + UINT64_C(1)) ? INT64_MIN : -(int64_t)acc;
-        } else {
-            *out = (int64_t)acc;
-        }
-    }
-    return true;
-}
-
 FaroStr faro_str_concat_slice(FaroSlice parts) {
     if (parts.ptr == NULL && parts.len > 0u) {
         faro_trap("null", "null slice pointer with non-zero length", __FILE__, (uint32_t)__LINE__);
@@ -827,66 +699,6 @@ FaroStr faro_str_concat_slice(FaroSlice parts) {
     s.len = total;
     s.is_heap = true;
     return s;
-}
-
-FaroStr faro_str_fmt(FaroStr tmpl, FaroSlice args) {
-    if (tmpl.data == NULL && tmpl.len > 0u) {
-        faro_trap("null", "null template pointer with non-zero string length", __FILE__, (uint32_t)__LINE__);
-    }
-    if (args.ptr == NULL && args.len > 0u) {
-        faro_trap("null", "null args slice pointer with non-zero length", __FILE__, (uint32_t)__LINE__);
-    }
-    const FaroStr *arr = (const FaroStr *)args.ptr;
-    size_t total = 0u;
-    size_t arg_idx = 0u;
-    size_t i = 0u;
-    while (i < tmpl.len) {
-        if (i + 1u < tmpl.len && tmpl.data[i] == '{' && tmpl.data[i + 1u] == '}' &&
-            arg_idx < args.len) {
-            if (arr[arg_idx].data == NULL && arr[arg_idx].len > 0u) {
-                faro_trap("null", "null arg pointer with non-zero string length", __FILE__, (uint32_t)__LINE__);
-            }
-            size_t alen = arr[arg_idx].len;
-            if (alen > SIZE_MAX - 1u - total) {
-                faro_trap("overflow", "string fmt length overflow", __FILE__, (uint32_t)__LINE__);
-            }
-            total += alen;
-            arg_idx += 1u;
-            i += 2u;
-        } else {
-            if (total >= SIZE_MAX - 1u) {
-                faro_trap("overflow", "string fmt length overflow", __FILE__, (uint32_t)__LINE__);
-            }
-            total += 1u;
-            i += 1u;
-        }
-    }
-    char *buf = (char *)faro_rc_alloc(total + 1u, FARO_TAG_STR, NULL);
-    size_t pos = 0u;
-    arg_idx = 0u;
-    i = 0u;
-    while (i < tmpl.len) {
-        if (i + 1u < tmpl.len && tmpl.data[i] == '{' && tmpl.data[i + 1u] == '}' &&
-            arg_idx < args.len) {
-            FaroStr a = arr[arg_idx];
-            if (a.len > 0u && a.data != NULL) {
-                memcpy(buf + pos, a.data, a.len);
-                pos += a.len;
-            }
-            arg_idx += 1u;
-            i += 2u;
-        } else {
-            buf[pos] = tmpl.data[i];
-            pos += 1u;
-            i += 1u;
-        }
-    }
-    buf[total] = '\0';
-    FaroStr out;
-    out.data = buf;
-    out.len = total;
-    out.is_heap = true;
-    return out;
 }
 
 /* Slices */
@@ -1437,13 +1249,6 @@ FaroSlice faro_vec_as_slice(FaroVec v) {
     return s;
 }
 
-FaroSlice faro_vec_as_mut_slice(FaroVec *v) {
-    FaroVecInner *vec = faro_vec_ensure_unique(v);
-    FaroVec view;
-    view.inner = vec;
-    return faro_vec_as_slice(view);
-}
-
 void faro_vec_mark_mt(FaroVec v) {
     if (v.inner == NULL) {
         return;
@@ -1776,279 +1581,6 @@ void faro_map_mark_mt(FaroMap m) {
             m.inner->val_ops.mark_mt_elem(faro_map_val_slot(m.inner, i));
         }
     }
-}
-
-/* FaroStore: RC-managed generational arena */
-struct FaroStoreInner {
-    FaroElemOps ops;
-    size_t live_len;
-    size_t total_slots;
-    size_t slot_cap;
-    uint32_t *gens;
-    uint8_t *occupied;
-    char *elems;
-    uint32_t *freelist;
-    size_t free_len;
-    size_t free_cap;
-    uint64_t total_inserts;
-    uint64_t total_removes;
-    uint8_t zero_dummy;
-};
-
-static void faro_store_inner_drop(void *payload) {
-    FaroStoreInner *store = (FaroStoreInner *)payload;
-    if (store->ops.drop_elem != NULL) {
-        for (size_t i = 0u; i < store->total_slots; i += 1u) {
-            if (store->occupied[i] != 0u) {
-                void *slot = store->ops.elem_size > 0u
-                    ? (void *)(store->elems + i * store->ops.elem_size)
-                    : (void *)&store->zero_dummy;
-                store->ops.drop_elem(slot);
-            }
-        }
-    }
-    faro_rt_free(store->gens);
-    faro_rt_free(store->occupied);
-    faro_rt_free(store->elems);
-    faro_rt_free(store->freelist);
-    store->gens = NULL;
-    store->occupied = NULL;
-    store->elems = NULL;
-    store->freelist = NULL;
-    store->live_len = 0u;
-    store->total_slots = 0u;
-    store->slot_cap = 0u;
-    store->free_len = 0u;
-    store->free_cap = 0u;
-}
-
-static bool faro_store_handle_valid(const FaroStoreInner *store, FaroHandle h) {
-    if (store == NULL || h.gen == 0u || (size_t)h.index >= store->total_slots) {
-        return false;
-    }
-    return store->occupied[h.index] != 0u && store->gens[h.index] == h.gen;
-}
-
-FaroStore faro_store_new(FaroElemOps ops) {
-    FaroStoreInner *inner = (FaroStoreInner *)faro_rc_alloc(
-        sizeof(FaroStoreInner), FARO_TAG_STORE, faro_store_inner_drop);
-    inner->ops = ops;
-    inner->live_len = 0u;
-    inner->total_slots = 0u;
-    inner->slot_cap = 0u;
-    inner->gens = NULL;
-    inner->occupied = NULL;
-    inner->elems = NULL;
-    inner->freelist = NULL;
-    inner->free_len = 0u;
-    inner->free_cap = 0u;
-    inner->total_inserts = 0u;
-    inner->total_removes = 0u;
-    inner->zero_dummy = 0u;
-    FaroStore s;
-    s.inner = inner;
-    return s;
-}
-
-FaroStore faro_store_dup(FaroStore s) {
-    faro_rc_inc(s.inner);
-    return s;
-}
-
-void faro_store_drop(FaroStore s) {
-    faro_rc_dec(s.inner);
-}
-
-FaroHandle faro_store_insert(FaroStore *s, const void *elem) {
-    if (s == NULL || s->inner == NULL) {
-        faro_trap("null", "null FaroStore", __FILE__, (uint32_t)__LINE__);
-    }
-    FaroStoreInner *store = s->inner;
-    if (store->ops.elem_size > 0u && elem == NULL) {
-        faro_trap("null", "null element pointer in faro_store_insert", __FILE__, (uint32_t)__LINE__);
-    }
-
-    uint32_t idx;
-    uint32_t gen;
-    if (store->free_len > 0u) {
-        store->free_len -= 1u;
-        idx = store->freelist[store->free_len];
-        gen = store->gens[idx];
-    } else {
-        if (store->total_slots >= (size_t)UINT32_MAX) {
-            faro_trap("overflow", "store slot index overflow", __FILE__, (uint32_t)__LINE__);
-        }
-        if (store->total_slots == store->slot_cap) {
-            size_t new_cap;
-            if (store->slot_cap == 0u) {
-                new_cap = 16u;
-            } else if (store->slot_cap > (size_t)UINT32_MAX / 2u) {
-                new_cap = (size_t)UINT32_MAX;
-            } else {
-                new_cap = store->slot_cap * 2u;
-            }
-            store->gens = (uint32_t *)faro_rt_realloc(
-                store->gens, faro_rt_mul_size(new_cap, sizeof(uint32_t)));
-            store->occupied = (uint8_t *)faro_rt_realloc(
-                store->occupied, faro_rt_mul_size(new_cap, sizeof(uint8_t)));
-            if (store->ops.elem_size > 0u) {
-                store->elems = (char *)faro_rt_realloc(
-                    store->elems, faro_rt_mul_size(new_cap, store->ops.elem_size));
-            }
-            store->slot_cap = new_cap;
-        }
-        idx = (uint32_t)store->total_slots;
-        store->total_slots += 1u;
-        gen = 1u;
-        store->gens[idx] = gen;
-    }
-
-    store->occupied[idx] = 1u;
-    if (store->ops.elem_size > 0u) {
-        faro_elem_move(store->ops.elem_size, store->elems + (size_t)idx * store->ops.elem_size, elem);
-    }
-    store->live_len += 1u;
-    store->total_inserts += 1u;
-
-    FaroHandle h;
-    h.index = idx;
-    h.gen = gen;
-    return h;
-}
-
-const void *faro_store_get(FaroStore s, FaroHandle h) {
-    if (!faro_store_handle_valid(s.inner, h)) {
-        return NULL;
-    }
-    if (s.inner->ops.elem_size == 0u) {
-        return &s.inner->zero_dummy;
-    }
-    return (const void *)(s.inner->elems + (size_t)h.index * s.inner->ops.elem_size);
-}
-
-void *faro_store_get_mut(FaroStore *s, FaroHandle h) {
-    if (s == NULL || !faro_store_handle_valid(s->inner, h)) {
-        return NULL;
-    }
-    if (s->inner->ops.elem_size == 0u) {
-        return &s->inner->zero_dummy;
-    }
-    return (void *)(s->inner->elems + (size_t)h.index * s->inner->ops.elem_size);
-}
-
-bool faro_store_remove(FaroStore *s, FaroHandle h, void *out_elem) {
-    if (s == NULL) {
-        faro_trap("null", "null FaroStore pointer", __FILE__, (uint32_t)__LINE__);
-    }
-    if (!faro_store_handle_valid(s->inner, h)) {
-        return false;
-    }
-    FaroStoreInner *store = s->inner;
-    void *slot = store->ops.elem_size > 0u
-        ? (void *)(store->elems + (size_t)h.index * store->ops.elem_size)
-        : (void *)&store->zero_dummy;
-    if (out_elem != NULL) {
-        faro_elem_move(store->ops.elem_size, out_elem, slot);
-    } else {
-        faro_elem_drop(&store->ops, slot);
-    }
-
-    store->occupied[h.index] = 0u;
-    uint32_t next_gen = store->gens[h.index] + 1u;
-    if (next_gen == 0u) {
-        next_gen = 1u;
-    }
-    store->gens[h.index] = next_gen;
-
-    if (store->free_len == store->free_cap) {
-        size_t new_cap;
-        if (store->free_cap == 0u) {
-            new_cap = 16u;
-        } else if (store->free_cap > SIZE_MAX / 2u) {
-            faro_trap("overflow", "store freelist capacity overflow", __FILE__, (uint32_t)__LINE__);
-        } else {
-            new_cap = store->free_cap * 2u;
-        }
-        store->freelist = (uint32_t *)faro_rt_realloc(
-            store->freelist, faro_rt_mul_size(new_cap, sizeof(uint32_t)));
-        store->free_cap = new_cap;
-    }
-    store->freelist[store->free_len] = h.index;
-    store->free_len += 1u;
-    store->live_len -= 1u;
-    store->total_removes += 1u;
-    return true;
-}
-
-size_t faro_store_len(FaroStore s) {
-    return s.inner != NULL ? s.inner->live_len : 0u;
-}
-
-FaroVec faro_store_handles(FaroStore s, FaroElemOps handle_ops) {
-    size_t cap = (s.inner != NULL) ? s.inner->live_len : 0u;
-    FaroVec out = faro_vec_with_capacity(handle_ops, cap);
-    if (s.inner != NULL) {
-        const FaroStoreInner *store = s.inner;
-        for (size_t i = 0u; i < store->total_slots; i += 1u) {
-            if (store->occupied[i] != 0u) {
-                FaroHandle h;
-                h.index = (uint32_t)i;
-                h.gen = store->gens[i];
-                faro_vec_push(&out, &h);
-            }
-        }
-    }
-    return out;
-}
-
-FaroStoreStats faro_store_stats(FaroStore s) {
-    FaroStoreStats stats = { 0u, 0u, 0u, 0u, 0u };
-    if (s.inner != NULL) {
-        stats.live_len = s.inner->live_len;
-        stats.total_slots = s.inner->total_slots;
-        stats.free_slots = s.inner->free_len;
-        stats.total_inserts = s.inner->total_inserts;
-        stats.total_removes = s.inner->total_removes;
-    }
-    return stats;
-}
-
-void faro_store_mark_mt(FaroStore s) {
-    if (s.inner == NULL) {
-        return;
-    }
-    faro_rc_mark_mt((void *)s.inner);
-    if (s.inner->ops.mark_mt_elem != NULL) {
-        for (size_t i = 0u; i < s.inner->total_slots; i += 1u) {
-            if (s.inner->occupied[i] != 0u) {
-                void *slot = s.inner->ops.elem_size > 0u
-                    ? (void *)(s.inner->elems + i * s.inner->ops.elem_size)
-                    : (void *)&s.inner->zero_dummy;
-                s.inner->ops.mark_mt_elem(slot);
-            }
-        }
-    }
-}
-
-/* Shared<T> heap payload helpers */
-void *faro_shared_new(const void *val, size_t size, FaroDropFn drop_fn) {
-    size_t alloc_size = size > 0u ? size : 1u;
-    void *payload = faro_rc_alloc(alloc_size, FARO_TAG_SHARED, drop_fn);
-    if (size > 0u && val != NULL) {
-        memcpy(payload, val, size);
-    }
-    return payload;
-}
-
-const void *faro_shared_get(const void *ptr) {
-    if (ptr == NULL) {
-        faro_trap("null", "null Shared pointer", __FILE__, (uint32_t)__LINE__);
-    }
-    return ptr;
-}
-
-bool faro_shared_is_unique(const void *ptr) {
-    return faro_rc_is_unique(ptr);
 }
 
 /* Structured concurrency */
@@ -4890,16 +4422,6 @@ static ssize_t faro_pipe_write(int fd, const char *data, size_t len) {
 }
 #endif
 
-bool faro_process_exec(
-    FaroStr prog,
-    FaroSlice args,
-    int32_t *out_code,
-    FaroStr *out_stdout,
-    FaroStr *out_stderr,
-    int32_t *err_code) {
-    return faro_process_exec_input(prog, args, NULL, out_code, out_stdout, out_stderr, err_code);
-}
-
 bool faro_process_exec_input(
     FaroStr prog,
     FaroSlice args,
@@ -5300,8 +4822,6 @@ bool faro_process_should_exit(void) {
 
 /* ======================================================================== */
 /* Clock, Rand (CSPRNG), Net (POSIX TCP)                                    */
-/* ======================================================================== */
-
 int64_t faro_clock_now_unix_ms(void) {
 #if FARO_HOST_POSIX
     struct timespec ts;

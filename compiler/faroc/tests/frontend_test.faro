@@ -3188,6 +3188,30 @@ fn test_loops_over_maps() {
 }
 
 @test
+fn test_operators_of_generic_functions() {
+    let max = "struct P { x: i64 }\nfn max<T>(a: T, b: T) -> T { return if a > b { a } else { b } }\n"
+    let wrong = [
+        (String.concat(max, "fn main() { let p = max(P(x: 1), P(x: 2)) }"), "'>' does not work on P, and 'max' uses it"),
+        (String.concat(max, "fn top<T>(xs: Vec<T>) -> T { return max(xs[0], xs[1]) }\nfn main() { let p = top([P(x: 1)]) }"), "'>' does not work on P, and 'max' uses it"),
+        ("fn add<T>(a: T, b: T) -> T { return a + b }\nfn main() { let s = add(\"a\", \"b\") }", "'+' does not work on str"),
+        ("fn neg<T>(a: T) -> T { return -a }\nfn main() { let b = neg(true) }", "'-' does not work on bool"),
+        ("struct F { f: fn(i64) -> i64 }\nfn same<T>(a: T, b: T) -> bool { return a == b }\nfn main() { let b = same(F(f: |x| x), F(f: |x| x)) }", "'==' does not work on F"),
+        ("fn size<T>(a: T) -> usize { return a.len() }\nfn main() { let n = size(5) }", "E_UNKNOWN_METHOD: i64 has no method 'len', which 'size' calls"),
+        ("struct P { x: i64 }\nfn main() { let mut m: Map<P, i64> = Map.new()\n let _ = m.insert(P(x: 1), 1) }", "P cannot be the key of a Map"),
+        ("struct P { x: i64 }\nfn put<K>(k: K) { let mut m: Map<K, i64> = Map.new()\n let _ = m.insert(k, 1) }\nfn main() { put(P(x: 1)) }", "'put' uses it as one"),
+        ("fn main() { let b = [1] < [2] }", "'<' does not work on Vec<"),
+    ]
+    for (code, want) in wrong {
+        let json = helper_check_json(code)
+        if !json.as_str().contains(want) {
+            println(String.concat([code.as_str(), "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    assert(helper_check_json(String.concat(max, "fn main() { let s = max(max(\"a\", \"b\"), \"c\") }")) == "ok")
+}
+
+@test
 fn test_check_reports_every_function() {
     let mut prog = program_new()
     parse_into_program("fn a(v: Vec<i64>) uses [Alloc] { v.push(4) }\nfn b() uses [Alloc] {\n    let xs: Vec<i64> = []\n    xs.push(2)\n    xs.push(3)\n    let n = 1\n    n = 2\n    nope(3)\n}\nfn c() -> i64 { return true }\nfn d() { let y = zz }\nfn e() -> i64 { let q = 1 }\nfn main() { let s: str = 5 }", inout prog)

@@ -2354,10 +2354,6 @@ fn chk_check_arms(prog: Program, inout ctx: ChkCtx, m: ChkMatch, hold: ChkHold, 
     }
 }
 
-fn chk_check_expr(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i64) uses [Alloc] {
-    chk_check_expr_mode(prog, inout ctx, expr_id, cur_line, false)
-}
-
 fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
     if sid < 0 || chk_has_err(ctx) {
         return
@@ -3038,7 +3034,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs:
                 file: irec.file_name,
             )
         }
-        if !chk_has_str(seen_types, irec.type_name.as_str()) {
+        if !chk_has_str(seen_types, irec.type_name.as_str()) && !tc_is_plain(irec.type_name.as_str()) {
             return CheckDiag(
                 msg: chk_err_msg("E_UNKNOWN_TYPE", "unknown type", irec.type_name.as_str()),
                 line: irec.decl_line,

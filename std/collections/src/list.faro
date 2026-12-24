@@ -128,13 +128,7 @@ pub fn sort_by<T>(xs: Vec<T>, less: fn(T, T) -> bool) -> Vec<T> uses [Alloc] {
     return from
 }
 
-// Whether `a` comes before `b`, byte by byte. For `sort_by`.
-pub fn str_less(a: str, b: str) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0..n {
-        if a.byte_at(i) != b.byte_at(i) {
-            return a.byte_at(i) < b.byte_at(i)
-        }
-    }
-    return a.len() < b.len()
+// Sorted by `<`, which numbers, `char` and text have.
+pub fn sort<T>(xs: Vec<T>) -> Vec<T> uses [Alloc] {
+    return sort_by(xs, |a, b| a < b)
 }

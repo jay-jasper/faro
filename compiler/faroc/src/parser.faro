@@ -3569,7 +3569,11 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
         trait_name = first_tok.text
         type_name = p_expect_ident(inout p, "type name")
     }
-    let mut impl_self_ty = type_ref_simple(TypeKind.TyNamed, type_name.as_str())
+    if ast_str_eq(type_name.as_str(), "String") {
+        // Both kinds of text have the same methods.
+        type_name = "str".to_string()
+    }
+    let mut impl_self_ty = type_ref_simple(p_type_kind_from_name(type_name.as_str()), type_name.as_str())
     if p_eat(inout p, TokKind.Lt) {
         let mut args: Vec<TypeRef> = Vec.new()
         while !p.has_error && !p_at(p, TokKind.Gt) && !p_at(p, TokKind.Shr) && !p_at(p, TokKind.Eof) {

@@ -425,13 +425,6 @@ fn cg_res_custom_tag(prog: Program, ty: TypeRef) -> String {
     return sb.finish()
 }
 
-fn cg_opt_tag_name(kind: TypeKind, name: str) -> String {
-    if kind == TypeKind.TyUnit {
-        return "Unit".to_string()
-    }
-    return name.to_string()
-}
-
 fn cg_opt_tag_of(prog: Program, inner: TypeRef) -> String {
     if inner.kind == TypeKind.TyUnit {
         return "Unit".to_string()
@@ -760,14 +753,6 @@ fn cg_drop_stmt_mode(prog: Program, ty: TypeRef, expr: str, freestanding: bool) 
     sb.push_str(expr)
     sb.push_str(");")
     return sb.finish()
-}
-
-fn cg_dup_expr(prog: Program, ty: TypeRef, expr: str) -> String {
-    return cg_dup_expr_mode(prog, ty, expr, false)
-}
-
-fn cg_drop_stmt(prog: Program, ty: TypeRef, expr: str) -> String {
-    return cg_drop_stmt_mode(prog, ty, expr, false)
 }
 
 fn cg_elem_ops_name(kind: TypeKind, name: str) -> String {
@@ -1110,9 +1095,17 @@ fn cg_is_plain_key(name: str) -> bool {
     return cg_is_int_kind(k) || k == TypeKind.TyChar || k == TypeKind.TyBool
 }
 
+// The checker lets no other type with a name be a key.
+fn cg_is_enum_key(name: str) -> bool {
+    return !cg_is_plain_key(name) && name.len() > 0 && !ast_str_eq(name, "str") && !ast_str_eq(name, "String") && !ast_str_eq(name, "?") && !ast_str_eq(name, "static str")
+}
+
 fn cg_map_key_ops_name(name: str) -> String {
     if cg_is_plain_key(name) {
         return cg_elem_ops_name(cg_type_kind_from_name(name), name)
+    }
+    if cg_is_enum_key(name) {
+        return cg_elem_ops_name(TypeKind.TyNamed, name)
     }
     return "FARO_ELEM_OPS_STR".to_string()
 }
@@ -1123,6 +1116,9 @@ fn cg_map_key_ty(map_ty: TypeRef) -> TypeRef {
     }
     if ast_str_eq(map_ty.name.as_str(), "str") {
         return type_ref_simple(TypeKind.TyStr, "str")
+    }
+    if cg_is_enum_key(map_ty.name.as_str()) {
+        return type_ref_simple(TypeKind.TyNamed, map_ty.name.as_str())
     }
     return type_ref_simple(TypeKind.TyString, "String")
 }
@@ -8905,21 +8901,6 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("FARO_MAYBE_UNUSED static inline size_t faro_sh_chan_str_len(FaroChanStr c) { size_t n = faro_chan_str_len(c); faro_chan_str_drop(c); return n; }\n\n")
 }
 
-fn cg_named_type_emitted(prog: Program, ty: TypeRef, struct_emitted: Vec<bool>, enum_emitted: Vec<bool>) -> bool {
-    if ty.kind != TypeKind.TyNamed {
-        return true
-    }
-    let sidx = cg_find_struct_idx(prog, ty.name.as_str())
-    if sidx >= 0 {
-        return struct_emitted[usize.from_i64(sidx)]
-    }
-    let eidx = cg_find_enum_idx(prog, ty.name.as_str())
-    if eidx >= 0 {
-        return enum_emitted[usize.from_i64(eidx)]
-    }
-    return true
-}
-
 // Alignment estimate used only to order fields; a wrong guess costs padding, not correctness.
 fn cg_field_align(prog: Program, ty: TypeRef) -> i64 {
     if ty.kind == TypeKind.TyU8 || ty.kind == TypeKind.TyBool || ty.kind == TypeKind.TyUnit {
@@ -12173,6 +12154,62 @@ fn mono_append_stmt_ids(inout dst: Program, ids: Vec<i64>) -> i64 {
     return start
 }
 
+// `a op b` on values of type `ty` for which C has no operator, or -1.
+fn mono_compare(src: Program, inout ms: MonoState, e: ExprNode, a: i64, b: i64, ty: TypeRef) -> i64 {
+    let is_eq = ast_str_eq(e.op.as_str(), "==") || ast_str_eq(e.op.as_str(), "!=")
+    let is_text = ty.kind == TypeKind.TyStr || ty.kind == TypeKind.TyString
+    let key = if is_eq { ast_type_c_tag(ms.dst, ty) } else if is_text { "cmp".to_string() } else { "".to_string() }
+    match src.op_fns.get(key.as_str()) {
+        Some(f) => {
+            let mut ids: Vec<i64> = Vec.new()
+            ids.push(a)
+            ids.push(b)
+            let call = mono_call(inout ms, f.as_str(), ids)
+            if is_eq {
+                return if ast_str_eq(e.op.as_str(), "==") { call } else { p_make_expr_unary(inout ms.dst, "!", call) }
+            }
+            let zero = p_make_expr_int(inout ms.dst, 0, 0, "0".to_string())
+            return p_make_expr_binary(inout ms.dst, e.op.as_str(), call, zero)
+        },
+        None => return -1,
+    }
+}
+
+fn mono_call(inout ms: MonoState, name: str, ids: Vec<i64>) -> i64 {
+    let callee = p_make_expr_ident(inout ms.dst, name.to_string())
+    let args = p_append_expr_ids(inout ms.dst, ids)
+    return p_make_expr_call(inout ms.dst, ExprKind.ExprCall, callee, name.to_string(), args)
+}
+
+// A method of `T` where `T` is a built-in type or a generic one: the call of its function, or -1.
+fn mono_method_call(src: Program, inout ms: MonoState, cg: Cg, recv: i64, m: str, args: Vec<i64>) -> i64 {
+    let ty = cg_infer_expr_ty(ms.dst, cg, recv)
+    let made = if ty.kind == TypeKind.TyNamed { mono_find_str(ms.struct_names, ty.name.as_str()) } else { -1 }
+    if ty.kind == TypeKind.TyNamed && made < 0 {
+        return -1
+    }
+    let base = if made >= 0 { ms.struct_bases[usize.from_i64(made)] } else if ty.kind == TypeKind.TyString { "str".to_string() } else { ty.name }
+    let fidx = cg_find_fn_idx(src, tc_cat(base.as_str(), "__", m, "", "").as_str())
+    if fidx < 0 {
+        return -1
+    }
+    let f = src.fns[usize.from_i64(fidx)]
+    let mut name = f.name
+    if made >= 0 && f.tp_len > 0 {
+        let mut tys: Vec<TypeRef> = Vec.new()
+        for i in 0..ms.struct_arg_lens[usize.from_i64(made)] {
+            tys.push(ms.args[usize.from_i64(ms.struct_arg_starts[usize.from_i64(made)] + i)])
+        }
+        name = mono_ensure_fn(src, inout ms, fidx, tys)
+    }
+    let mut ids: Vec<i64> = Vec.new()
+    ids.push(if src.params[usize.from_i64(f.param_start)].is_inout { p_make_expr_inout(inout ms.dst, recv) } else { recv })
+    for id in args {
+        ids.push(id)
+    }
+    return mono_call(inout ms, name.as_str(), ids)
+}
+
 fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64, expected_ty: TypeRef, tp_names: Vec<String>, tp_args: Vec<TypeRef>) -> i64 {
     if expr_id < 0 {
         return -1
@@ -12239,6 +12276,12 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
     if e.kind == ExprKind.ExprBinary || e.kind == ExprKind.ExprIndex {
         let new_left = mono_clone_expr(src, inout ms, inout cg, e.left, type_ref_unit(), tp_names, tp_args)
         let new_right = mono_clone_expr(src, inout ms, inout cg, e.right, type_ref_unit(), tp_names, tp_args)
+        if e.kind == ExprKind.ExprBinary && e.cast_ty.kind != TypeKind.TyUnit {
+            let made = mono_compare(src, inout ms, e, new_left, new_right, mono_subst_type_ref(src, inout ms, e.cast_ty, tp_names, tp_args))
+            if made >= 0 {
+                return made
+            }
+        }
         return ast_add_expr(inout ms.dst, ExprNode(
             kind: e.kind,
             int_val: 0,
@@ -12567,6 +12610,12 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
                         cast_ty: type_ref_unit(),
                     )
                 }
+            }
+        }
+        if tp_args.len() > 0 {
+            let call = mono_method_call(src, inout ms, cg, new_left, e.name.as_str(), ids)
+            if call >= 0 {
+                return call
             }
         }
         let astart = mono_append_expr_ids(inout ms.dst, ids)
@@ -14041,10 +14090,6 @@ pub fn emit_c11_program(prog: Program, check_leaks: bool) -> String uses [Alloc]
 pub fn emit_c11_test_program_opts(prog: Program, check_leaks: bool, filter_pat: str, json_out: bool) -> String uses [Alloc] {
     let empty_elide: Vec<String> = Vec.new()
     return cg_emit_c11_impl(prog, check_leaks, true, false, false, false, false, empty_elide, filter_pat, json_out, cg_no_watch())
-}
-
-pub fn emit_c11_test_program(prog: Program, check_leaks: bool) -> String uses [Alloc] {
-    return emit_c11_test_program_opts(prog, check_leaks, "", false)
 }
 
 pub fn emit_c11_bench_program(prog: Program) -> String uses [Alloc] {

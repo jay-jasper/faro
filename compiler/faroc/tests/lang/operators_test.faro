@@ -1,0 +1,75 @@
+struct P { x: i64, tag: String }
+struct Crate<T> { v: T, more: Vec<T> }
+enum Color { Red, Green, Blue }
+enum Shape { Dot, Line(P, i64) }
+trait Show { fn show(self) -> String }
+trait Size { fn size(self) -> i64
+ fn grow(inout self) }
+impl Show for i64 { fn show(self) -> String { return String.concat("i", self.to_string()) } }
+impl Show for bool { fn show(self) -> String { return if self { "yes" } else { "no" } } }
+impl Show for char { fn show(self) -> String { return self.to_string() } }
+impl Show for f64 { fn show(self) -> String { return self.to_string() } }
+impl Show for str { fn show(self) -> String { return String.concat(["'", self, "'"]) } }
+impl Show for P { fn show(self) -> String { return String.concat(self.tag, self.x.show()) } }
+impl<T> Crate<T> { fn has(self, w: T) -> bool { return self.v == w || index(self.more, w) >= 0 } }
+impl Size for i64 { fn size(self) -> i64 { return self }
+ fn grow(inout self) { self = self + 1 } }
+impl i64 { fn twice(self) -> i64 { return self * 2 } }
+fn index<T>(xs: Vec<T>, w: T) -> i64 { for i in 0..xs.len() { if xs[i] == w { return i64.from_usize(i) } }
+ return -1 }
+fn uniq<T>(xs: Vec<T>) -> Vec<T> uses [Alloc] { let mut out: Vec<T> = []
+ for x in xs { if index(out, x) < 0 { out.push(x) } }
+ return out }
+fn same_all<T>(a: Vec<T>, b: Vec<T>) -> bool { return a == b && !(a != b) }
+fn max<T>(a: T, b: T) -> T { return if a > b { a } else { b } }
+fn sorted<T>(xs: Vec<T>) -> bool { for i in 1..xs.len() { if xs[i] < xs[i - 1] { return false } }
+ return true }
+fn join<T: Show>(xs: Vec<T>) -> String uses [Alloc] { let mut s = ""
+ for x in xs { s = String.concat([s, x.show(), " "]) }
+ return s }
+fn count<K>(xs: Vec<K>) -> Map<K, i64> uses [Alloc] { let mut m: Map<K, i64> = Map.new()
+ for x in xs { let n = match m.get(x) { Some(n) => n, None => 0 }
+  let _ = m.insert(x, n + 1) }
+ return m }
+fn grown<T: Size>(x: T) -> i64 { let mut y = x
+ y.grow()
+ return y.size() }
+fn opt_eq<T>(a: Option<T>, b: T) -> bool { return a == Some(b) }
+
+@test
+fn operators_work_on_the_types_that_a_generic_function_gets() {
+    let p = P(x: 1, tag: "p")
+    let q = P(x: 2, tag: "q")
+    assert(index([p, q], q) == 1 && uniq([p, q, p, q, p]).len() == 2)
+    assert(same_all([[1, 2], [3]], [[1, 2], [3]]) && !same_all([Some("a"), None], [Some("a"), Some("b")]))
+    assert(index([Shape.Dot, Shape.Line(p, 3), Shape.Line(q, 3)], Shape.Line(q, 3)) == 2)
+    assert(Crate(v: p, more: [q]).has(q))
+    assert(!Crate(v: Crate(v: "x", more: []), more: []).has(Crate(v: "x", more: ["y"])))
+    assert(max("b", "a") == "b" && max(String.concat("z", "z"), "zy") == "zz" && max(2.5, 1.0) == 2.5 && max('a', 'b') == 'b')
+    assert(sorted(["a", "ab", "b", "é"]) && !sorted([3, 2]))
+    assert(opt_eq(Some(p), p) && !opt_eq(None, p))
+}
+
+@test
+fn text_has_an_order() {
+    let a = "abc"
+    assert(a < "abd" && a <= "abc" && a > "ab" && a >= a && !("b" < "a") && "" < "a" && "z" < "é")
+    let made = String.concat("ab", "c")
+    assert(!(made < a) && made <= a && made > "abb")
+}
+
+@test
+fn built_in_types_can_have_methods_and_traits() {
+    assert(join([1, 2]) == "i1 i2 " && join(["a", "b"]) == "'a' 'b' " && join([P(x: 1, tag: "p")]) == "pi1 ")
+    assert(join([true]) == "yes " && join(['c']) == "c " && join([1.5]) == "1.5 ")
+    assert(4.twice().twice() == 16 && "abc".show() == "'abc'" && String.concat("a", "b").show() == "'ab'" && grown(5) == 6)
+}
+
+@test
+fn an_enum_without_values_can_be_a_key() {
+    let mut text = ""
+    for (c, n) in count([Color.Red, Color.Blue, Color.Red]) {
+        text = String.concat([text, match c { Color.Red => "red", Color.Green => "green", Color.Blue => "blue" }, n.to_string()])
+    }
+    assert(text == "red2blue1" && count(["a", "b", "a"]).get("a") == Some(2))
+}

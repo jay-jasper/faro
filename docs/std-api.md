@@ -264,11 +264,11 @@ its order.
 
 - Effects: `uses [Alloc]`
 
-#### `pub fn str_less(a: str, b: str) -> bool`
+#### `pub fn sort<T>(xs: Vec<T>) -> Vec<T>`
 
-Whether `a` comes before `b`, byte by byte. For `sort_by`.
+Sorted by `<`, which numbers, `char` and text have.
 
-- Effects: `pure`
+- Effects: `uses [Alloc]`
 
 #### `pub fn ordered_map_new() -> OrderedMap`
 

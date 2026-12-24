@@ -818,6 +818,9 @@ fn cli_compile_c11_opts(
         code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
     }
     if code != 0 {
+        if out_c.starts_with(cli_join_path(Env.temp_dir().as_str(), "faroc_").as_str()) {
+            let _ = Fs.remove_file(out_c)
+        }
         Io.eprint(err_out.as_str())
         Io.exit(1)
     }
@@ -874,10 +877,7 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Env, 
             rt_obj,
         ], "failed to execute cc")
 
-    match Fs.remove_file(out_path) {
-        Ok(_) => {},
-        Err(_) => {},
-    }
+    let _ = Fs.remove_file(out_path)
 
     cli_exec_checked("ar", [
             "rcs".to_string(),
@@ -886,14 +886,8 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Env, 
             rt_obj,
         ], "failed to execute ar")
 
-    match Fs.remove_file(obj_path.as_str()) {
-        Ok(_) => {},
-        Err(_) => {},
-    }
-    match Fs.remove_file(rt_obj.as_str()) {
-        Ok(_) => {},
-        Err(_) => {},
-    }
+    let _ = Fs.remove_file(obj_path.as_str())
+    let _ = Fs.remove_file(rt_obj.as_str())
 }
 
 // Functions a scalar-only backend left out: never drop one silently.
@@ -1560,14 +1554,8 @@ fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     }
 
     if !has_out {
-        match Fs.remove_file(out_c.as_str()) {
-            Ok(_) => {},
-            Err(_) => {},
-        }
-        match Fs.remove_file(bin_path.as_str()) {
-            Ok(_) => {},
-            Err(_) => {},
-        }
+        let _ = Fs.remove_file(out_c.as_str())
+        let _ = Fs.remove_file(bin_path.as_str())
     }
 
     if !run_ok {
@@ -1949,14 +1937,8 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
         },
     }
 
-    match Fs.remove_file(tmp_c.as_str()) {
-        Ok(_) => {},
-        Err(_) => {},
-    }
-    match Fs.remove_file(tmp_bin.as_str()) {
-        Ok(_) => {},
-        Err(_) => {},
-    }
+    let _ = Fs.remove_file(tmp_c.as_str())
+    let _ = Fs.remove_file(tmp_bin.as_str())
 
     if !run_ok {
         cli_eprint_err("failed to execute compiled binary")
