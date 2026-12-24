@@ -41,7 +41,7 @@ jobs:
         run: |
           python3 -B tools/ll1_check.py spec/grammar/faro.ebnf
           python3 -B tools/check_primer_budget.py
-          python3 -B -m unittest tools/tests/test_ll1_check.py tools/tests/test_grammar_smoke.py tools/tests/test_primer_budget.py tools/tests/test_bench_report.py
+          python3 -B -m unittest tools/tests/test_ll1_check.py tools/tests/test_grammar_smoke.py tools/tests/test_primer_budget.py tools/tests/test_bench_report.py tools/tests/test_audit_study.py tools/tests/test_phase0a_checker.py tools/tests/test_phase0a_eval.py
 
   sanitizers:
     name: Sanitizers

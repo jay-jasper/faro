@@ -53,7 +53,7 @@ faroc run src/main.faro        # compile and run a file or package directory
 faroc test .                   # compile and run all @test functions (with leak checking)
 faroc fmt src/main.faro        # format in-place (--check to verify without modifying)
 faroc check .                  # types, capabilities, moves (JSON output, every type error)
-faroc audit .                  # capability, contract, and safety audit summary
+faroc audit .                  # what a reviewer needs to see: everything but the bodies
 ```
 
 To see what a program does:
@@ -452,6 +452,24 @@ More examples: [examples/verified_loops/verified_loops.faro](../examples/verifie
 `faroc build --verify-elide` removes a run-time check only where Z3 proved that this check cannot fail. `require` checks always stay, because callers may not be verified.
 
 Functions need no contract for this: in `while i < v.len() { t = t + v[i]; i = i + 1 }` the check of `v[i]` goes and that of `t + v[i]` stays. The solver looks at every function, which takes minutes for a program of tens of thousands of lines. `--release` does the same only for functions with a contract.
+
+### The audit view (`faroc audit`)
+
+`faroc audit <files_or_dirs...>` prints a program without its function bodies, for the person who reviews it:
+
+```text
+pub fn try_debit(inout acc: Account, amount: u64) -> u64 ! LedgerErr
+  uses []                                allocates: no, waits: no, unsafe: no
+  errors: LedgerErr.Insufficient | LedgerErr.ZeroAmount
+```
+
+- Every type, with how its values are copied (`trivial`, `owned`, `unique` and so on) and whether they may go to another thread.
+- Every public function with its comment, signature, capabilities, contract, and what is known about the proof of the contract.
+- The errors that can really come out of it. `LedgerErr` has four variants; the compiler followed the calls and found that two of them get here. Where it cannot tell, it lists all that the signature allows, so none is missing.
+- Every `with`: which value stands in for a capability, and what that value uses itself.
+- Every `unsafe` block, raw hardware access and `static mut`, with its line.
+
+`--show-private` lists private functions too, `--verify` asks Z3 about the contracts first, and `--json` prints the same facts for tools.
 
 ### Comparing contracts (`faroc audit --baseline`)
 

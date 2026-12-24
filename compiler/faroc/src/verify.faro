@@ -3111,6 +3111,10 @@ fn vfy_cache_path(fn_name: str, hash_hex: str) -> String uses [Alloc] {
     return sb.finish()
 }
 
+fn vfy_cache_of(fn_name: str, script: str) -> String uses [Alloc] {
+    return vfy_cache_path(fn_name, proj_sha256_hex(String.concat("faro-verify-cache-v3\n", script).as_str()).as_str())
+}
+
 fn vfy_write_cache(cache_path: str, results: str) uses [Alloc, Fs] {
     match Fs.create_dir_all(".faro-cache/verify") {
         Ok(_) => {},
@@ -3371,11 +3375,7 @@ fn verify_run_z3_opts(
 
         let script = vfy_script_of(ctx)
         let facts = ctx.facts.finish()
-
-        let mut key_sb = StringBuilder.new()
-        key_sb.push_str("faro-verify-cache-v3\n")
-        key_sb.push_str(script.as_str())
-        let cpath = vfy_cache_path(name, proj_sha256_hex(key_sb.finish().as_str()).as_str())
+        let cpath = vfy_cache_of(name, script.as_str())
         let mut cached = false
         if use_cache && res.len() == 0 {
             res = vfy_read_cache(cpath.as_str())
@@ -3461,6 +3461,41 @@ pub fn verify_program_z3_bitvec_report(prog: Program, bitvec_mode: bool, inout o
     let mut proved_fns: Vec<String> = Vec.new()
     let mut marks: Vec<i64> = Vec.new()
     return verify_run_z3_opts(prog, !bitvec_mode, false, bitvec_mode, inout out_report, inout proved_fns, inout marks)
+}
+
+// What is known about the contract of each function, by its name. Asks Z3 when `run`; else it only looks
+// for proofs that `faroc verify` kept.
+pub fn verify_known(prog: Program, run: bool) -> Map<String, String> uses [Alloc, Clock, Env, Fs, Process] {
+    let mut out: Map<String, String> = Map.new()
+    if run {
+        let mut report = "".to_string()
+        let _ = verify_program_z3_bitvec_report(prog, false, inout report)
+        for line in vfy_split_lines(report.as_str()) {
+            let text = line.as_str()
+            let mut dots: usize = 7
+            while text.starts_with("verify ") && dots + 5 < text.len() && !text.slice(dots, text.len()).starts_with(" ... ") {
+                dots = dots + 1
+            }
+            if text.starts_with("verify ") && dots + 5 < text.len() {
+                let _ = out.insert(text.slice(7, dots).to_string(), text.slice(dots + 5, text.len()).to_string())
+            }
+        }
+    }
+    for i in 0..prog.fns.len() {
+        let f = prog.fns[i]
+        if (f.req_len == 0 && f.ens_len == 0) || out.contains(f.name) {
+            continue
+        }
+        let mut known = if run { "checked when it runs" } else { "checked when it runs (--verify asks Z3)" }
+        if f.ens_len > 0 && !run {
+            let ctx = vfy_generate(prog, i, false, false, Vec.new(), Vec.new())
+            if !ctx.unsupported && !ctx.no_measure && ctx.obs.len() > 0 && vfy_all_required_proved(ctx.obs, vfy_read_cache(vfy_cache_of(f.name.as_str(), vfy_script_of(ctx).as_str()).as_str()).as_str(), false) {
+                known = "PROVED (Z3, kept from the last run)"
+            }
+        }
+        let _ = out.insert(f.name, known.to_string())
+    }
+    return out
 }
 
 pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 uses [Alloc, Clock, Env, Fs, Process] {

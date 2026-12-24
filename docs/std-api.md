@@ -307,21 +307,33 @@
 
 #### `pub fn x25519(secret: str, public: str) -> Option<String>`
 
+The secret that two sides share: each uses its own secret and the public key of the other. Both have 32
+bytes. None if the public key is one of the few that give the same result for every secret. Use the result
+as the input of `hkdf_sha256`, not as a key.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn x25519_public(secret: str) -> Option<String>`
+
+The public key for a secret of 32 random bytes.
 
 - Effects: `uses [Alloc]`
 
 #### `pub fn ed25519_public(seed: str) -> Option<String>`
 
+The public key for a seed of 32 random bytes, which is the secret key.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn ed25519_sign(seed: str, msg: str) -> Option<String>`
 
+A signature of 64 bytes.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn ed25519_verify(public: str, msg: str, signature: str) -> bool`
+
+Whether the owner of `public` signed exactly this message.
 
 - Effects: `uses [Alloc]`
 
@@ -339,9 +351,15 @@
 
 #### `pub fn chacha20_poly1305_seal(key: str, nonce: str, plain: str, aad: str) -> Option<String>`
 
+Encrypts `plain` and protects it and `aad` against changes: the ciphertext and a tag of 16 bytes. The key
+has 32 bytes and the nonce 12, otherwise None. Never use a nonce twice with one key: that gives away both
+messages and lets others forge new ones.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn chacha20_poly1305_open(key: str, nonce: str, sealed: str, aad: str) -> Option<String>`
+
+The plain text, or None if anything was changed or the key is not the right one.
 
 - Effects: `uses [Alloc]`
 
@@ -359,13 +377,20 @@
 
 #### `pub fn hmac_sha256(key: str, msg: str) -> String`
 
+HMAC-SHA-256 (RFC 2104), as 32 bytes.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn hkdf_sha256(secret: str, salt: str, info: str, len: usize) -> Option<String>`
 
+Makes keys of any length from a secret that is not a password (RFC 5869): `info` tells what a key is for,
+so that one secret gives a different key for each use. None for more than 8160 bytes.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn sha512(msg: str) -> String`
+
+The 64 bytes of the hash.
 
 - Effects: `uses [Alloc]`
 
@@ -378,6 +403,8 @@
 - Effects: `pure`
 
 #### `pub fn random_bytes(n: usize) -> String`
+
+Random bytes, for keys and nonces.
 
 - Effects: `uses [Alloc, Rand]`
 
@@ -525,6 +552,8 @@
 
 #### `pub struct HpackDecoder`
 
+What a decoder of one connection remembers.
+
 #### `pub struct RouteMatch`
 
 - `matched: bool`
@@ -544,6 +573,9 @@ the same server.
 #### `pub struct HttpServer`
 
 #### `pub struct HttpExchange`
+
+One request and its answer. The handler reads the body with `http_next` or `http_body`, and answers
+with `http_reply`, or with `http_start` and `http_write` piece by piece.
 
 - `method: String`
 - `path: String`
@@ -601,22 +633,24 @@ An answer that is not complete has `ok: false`, as with `http_get`.
 
 #### `pub fn http_listen(host: str, port: i32, limits: HttpLimits) -> Result<HttpServer, IoErr>`
 
+Listens on an address such as "127.0.0.1" or "0.0.0.0". Port 0 takes a free one.
+
 - Effects: `uses [Alloc, Net]`
 
 #### `pub fn http_port(server: HttpServer) -> i32`
-
-Ends every `http_serve` of this server within moments: requests that run come to their end, idle
-connections close.
 
 - Effects: `uses [Net]`
 
 #### `pub fn http_stop(server: HttpServer)`
 
-One cell for each connection: its descriptor while it is idle, else -1.
+Ends every `http_serve` of this server within moments: requests that run come to their end, idle
+connections close.
 
 - Effects: `pure`
 
 #### `pub fn http_serve(server: HttpServer, handler: fn(HttpExchange) -> HttpExchange)`
+
+Answers requests until `http_stop`. The last call to return is the time for `http_close`.
 
 - Effects: `uses [Alloc, Async, Clock, Net]`
 
@@ -626,28 +660,39 @@ One cell for each connection: its descriptor while it is idle, else -1.
 
 #### `pub fn http_next(inout x: HttpExchange) -> Result<String, IoErr>`
 
+The next part of the request body, as it comes in; empty at its end.
+
 - Effects: `uses [Alloc, Net]`
 
 #### `pub fn http_body(inout x: HttpExchange, max: usize) -> Result<String, IoErr>`
 
-Adds a header to the answer. Call it before `http_reply` or `http_start`. False if the name or the
-value cannot be in a header, or if the server sets this one itself.
+The whole request body, or an error if it is longer than `max` bytes.
 
 - Effects: `uses [Alloc, Net]`
 
 #### `pub fn http_put_header(inout x: HttpExchange, name: str, value: str) -> bool`
 
+Adds a header to the answer. Call it before `http_reply` or `http_start`. False if the name or the
+value cannot be in a header, or if the server sets this one itself.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn http_reply(inout x: HttpExchange, status: i64, content_type: str, body: str) -> Result<(), IoErr>`
+
+Answers with a whole body.
 
 - Effects: `uses [Alloc, Net]`
 
 #### `pub fn http_start(inout x: HttpExchange, status: i64, content_type: str) -> Result<(), IoErr>`
 
+Starts an answer that goes on with `http_write`. It ends when the handler returns.
+
 - Effects: `uses [Alloc, Net]`
 
 #### `pub fn http_write(inout x: HttpExchange, part: str) -> Result<(), IoErr>`
+
+Sends a part of the answer now. Waits if the client does not keep up. After an error the client has
+gone, and the handler can stop.
 
 - Effects: `uses [Alloc, Net]`
 
@@ -843,15 +888,20 @@ Connections to one server that several tasks or threads share, for HTTP, databas
 
 #### `pub fn conn_pool_take(p: ConnPool, is_fresh: bool) -> Result<i32, IoErr>`
 
+A connection, which `conn_pool_give` has to get back. Waits while all of them are in use. The server
+may have closed one that was idle; with `is_fresh` it is a new one.
+
 - Effects: `uses [Alloc, Net]`
 
 #### `pub fn conn_pool_give(p: ConnPool, fd: i32, is_ok: bool)`
+
+Without `is_ok` the connection is closed, for example when an answer was read only in part.
 
 - Effects: `uses [Alloc, Net]`
 
 #### `pub fn conn_pool_close(p: ConnPool)`
 
-A closed channel still gives what is in it.
+Closes the idle connections, and the others when they come back.
 
 - Effects: `uses [Net]`
 
@@ -884,6 +934,9 @@ A closed channel still gives what is in it.
 - Effects: `uses [Alloc, Net]`
 
 #### `pub fn tcp_shutdown(fd: i32, is_write: bool)`
+
+Ends one direction of a connection. With `is_write` the other side sees the end of the data; otherwise
+a read here that waits sees it.
 
 - Effects: `uses [Net]`
 
@@ -1105,6 +1158,8 @@ A closed channel still gives what is in it.
 
 #### `pub fn prop_find_i64(seed: u64, runs: usize, prop: fn(i64) -> bool) -> Option<i64>`
 
+A failing input close to 0, or None if every run passed.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn prop_find_i64_pair(seed: u64, runs: usize, prop: fn(i64, i64) -> bool) -> Option<I64Pair>`
@@ -1113,9 +1168,14 @@ A closed channel still gives what is in it.
 
 #### `pub fn prop_find_vec_i64(seed: u64, runs: usize, prop: fn(Vec<i64>) -> bool) -> Option<Vec<i64>>`
 
+Lists of up to 32 values, starting with the empty one. Half of the lists use only a few
+small values, so equal elements occur.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn prop_find_str(seed: u64, runs: usize, prop: fn(str) -> bool) -> Option<String>`
+
+Valid UTF-8 texts of up to 32 characters, starting with the empty one.
 
 - Effects: `uses [Alloc]`
 
@@ -1220,6 +1280,8 @@ A closed channel still gives what is in it.
 
 #### `pub fn str_split(s: str, sep: str) -> Vec<String>`
 
+The parts between the separators. An empty separator gives each character.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn str_join(parts: Vec<String>, sep: str) -> String`
@@ -1305,9 +1367,13 @@ A closed channel still gives what is in it.
 
 #### `pub fn https_get(url: str) -> HttpsResponse`
 
+Other users of this computer can see the URL while the request runs: keep secrets out of it.
+
 - Effects: `uses [Alloc, Process]`
 
 #### `pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse`
+
+Other users of this computer can see the URL while the request runs, but not the body.
 
 - Effects: `uses [Alloc, Process]`
 

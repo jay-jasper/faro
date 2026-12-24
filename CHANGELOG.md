@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` understands structs, enums, tuples, `Option`, `Result`, lists, text, integers of every width, `match`, `?`, `defer`, `old`, `forall`, `exists`, methods and `inout` parameters. It used to skip functions with any of them.
 - `faroc verify` shows the inputs that break a contract, and finds simple loop invariants that nobody wrote down.
 - `invariant` on `for i in a..=b`, `for x in list` and `for inout x in list`.
+- Every error of `faroc check` and `faro_check` has a `code` (`E_TYPE_MISMATCH`), which stays the same when its text changes. Errors of the parser have `E_SYNTAX`.
+- `faroc audit` prints the audit view that the specification describes: types, signatures, comments, exact errors, capabilities, contracts and their proofs, `with` bindings and everything unsafe, without function bodies. `--json` gives the same facts to tools, and the MCP tool `faro_audit` takes a `path` as well as `code`. It used to print counts.
 - `faroc audit --baseline` reports changed methods, constants and statics that a contract uses, and compares what `old(...)` stands for.
 - `faroc build --release` (`-O3`, link-time optimization) and `--hardened` (stack protector, fortified libc calls, PIE); tail calls to the same function become loops, and constants are folded.
 - `unsafe { ... }` blocks, required for raw hardware access. `faroc audit` counts them.
@@ -92,6 +94,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `faroc doc` leaves out no comments. It skipped empty lines when it counted, so most functions had no text or that of another one.
 - `https_post` in `std/tls` gave the body to curl as an argument, which other users of the computer can see while it runs, and which ends at a zero byte. It goes through a pipe now (`Process.exec_input`, new).
 - A struct without fields could not be made: `A()` passed the checks and then failed in the C compiler.
 - `Task.spawn_parallel` took a closure from a variable without looking at what it holds, so two threads could share what must not be shared. That is `E_NOT_SENDABLE` now.

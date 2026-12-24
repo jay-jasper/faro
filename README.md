@@ -51,7 +51,8 @@ make clean              # removes build/
 ./build/faroc run [--rt runtime] [--check-leaks] [--debug] <file_or_dir>
 ./build/faroc fmt [--check] <files_or_dirs...>
 ./build/faroc check [--json] <files_or_dirs...>
-./build/faroc audit [--baseline <old_file_or_dir>] <files_or_dirs...>
+./build/faroc audit [--json] [--show-private] [--verify] <files_or_dirs...>
+./build/faroc audit --baseline <old_file_or_dir> <files_or_dirs...>
 ./build/faroc audit --sbom <pkg_dir>
 ./build/faroc verify <file_or_dir ...>
 ./build/faroc doc [-o <out.md>] [--title <T>] <file_or_dir ...>

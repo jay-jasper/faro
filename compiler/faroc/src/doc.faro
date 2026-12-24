@@ -19,15 +19,15 @@ fn doc_push_comment(texts: Map<String, Vec<String>>, file: str, line: i64, inout
     match texts.get(file) {
         Some(lines) => {
             let mut from = line
-            while from > 0 && usize.from_i64(from) <= lines.len() && lines[usize.from_i64(from - 1)].as_str().starts_with("//") {
+            while from > 0 && usize.from_i64(from) <= lines.len() && lines[usize.from_i64(from - 1)].as_str().trim().starts_with("//") {
                 from = from - 1
             }
             if from == line {
                 return
             }
             for i in from..line {
-                let t = lines[usize.from_i64(i)]
-                sb.push_str(t.as_str().slice(if t.as_str().starts_with("///") { 3 } else { 2 }, t.len()).trim())
+                let t = lines[usize.from_i64(i)].as_str().trim()
+                sb.push_str(t.slice(if t.starts_with("///") { 3 } else { 2 }, t.len()).trim())
                 sb.push_str("\n")
             }
             sb.push_str("\n")
@@ -41,6 +41,20 @@ fn doc_is_made(s: StructDef) -> bool {
     return s.name.len() == 6 && s.name.as_str().starts_with("Tuple") && s.name.as_str().byte_at(5) <= 0x39
 }
 
+// The lines of a text, empty ones too.
+fn doc_lines(src: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let mut start: usize = 0
+    for i in 0..src.len() {
+        if src.byte_at(i) == 0x0A {
+            out.push(src.slice(start, i).to_string())
+            start = i + 1
+        }
+    }
+    out.push(src.slice(start, src.len()).to_string())
+    return out
+}
+
 // The lines of each file of a program.
 pub fn doc_texts(prog: Program) -> Map<String, Vec<String>> uses [Alloc, Fs] {
     let mut texts: Map<String, Vec<String>> = Map.new()
@@ -51,7 +65,7 @@ pub fn doc_texts(prog: Program) -> Map<String, Vec<String>> uses [Alloc, Fs] {
     for name in names {
         if name.len() == 0 || texts.contains(name) { continue }
         match Fs.read_to_string(name.as_str()) {
-            Ok(src) => { let _ = texts.insert(name, vfy_split_lines(src.as_str())) },
+            Ok(src) => { let _ = texts.insert(name, doc_lines(src.as_str())) },
             Err(_) => {},
         }
     }

@@ -138,7 +138,7 @@ def check_faro_phase0b(
             elapsed_ms = int(payload.get("elapsed_ms", wall_ms))
             tests_passed = int(payload.get("passed", 0))
             tests_failed = int(payload.get("failed", 0))
-            raw_diags = payload.get("diagnostics", [])
+            raw_diags = payload.get("errors", [])
             if isinstance(raw_diags, list):
                 diagnostics = [d for d in raw_diags if isinstance(d, dict)]
             # Parse tests list cleanly for schema validation / fallback counts if needed.

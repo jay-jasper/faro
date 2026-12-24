@@ -433,10 +433,10 @@ class TestLiveCheckers(unittest.TestCase):
         self.assertFalse(fail_outcome.ok)
         self.assertFalse(fail_outcome.compiler_ok)
         self.assertTrue(
-            any(d.get("code") == "E_TYPE_MISMATCH" for d in fail_outcome.diagnostics),
+            any(d.get("code") == "E_RET_MISMATCH" for d in fail_outcome.diagnostics),
             fail_outcome.diagnostics,
         )
-        self.assertIn("E_TYPE_MISMATCH", fail_outcome.raw_feedback)
+        self.assertIn("E_RET_MISMATCH", fail_outcome.raw_feedback)
 
     def test_check_faro_source_reports_compliance_errors_in_raw_feedback(self):
         prob = _problem_by_id("p01_kv_lexer")

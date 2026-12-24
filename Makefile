@@ -26,6 +26,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/model.faro \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
+	compiler/faroc/src/audit.faro \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/lower.faro \
 	compiler/faroc/src/wasm.faro \
@@ -47,6 +48,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/model.faro \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
+	compiler/faroc/src/audit.faro \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/lower.faro \
 	compiler/faroc/src/wasm.faro \
@@ -232,6 +234,7 @@ test-rattle-verify: build/faroc
 	else \
 		echo "z3 not found; skipping live Z3 rattle-verify assertions"; \
 	fi
+	./build/faroc audit bench/audit_study/faro/02_ledger_service.faro | grep -q "errors: LedgerErr.Insufficient | LedgerErr.ZeroAmount$$"
 	./build/faroc audit --baseline examples/verified_ai/verified_math.faro examples/verified_ai/verified_math.faro | grep -q "audit baseline diff: OK"
 	@printf 'pub fn sum_down(n: i64) -> i64 uses [Io] {\n    return n\n}\n' > build/weak_math.faro
 	@if ./build/faroc audit --baseline examples/verified_ai/verified_math.faro build/weak_math.faro >build/weak_audit.out 2>&1; then \

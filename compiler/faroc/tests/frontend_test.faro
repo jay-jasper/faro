@@ -3019,3 +3019,64 @@ fn test_release_on_error_inside_with() {
     let inner = "pub fn g() -> i64 ! E { let mut c = C(n: 0)\n with { Wire: inout c } { let u = U(n: 1)\n let v = bad()?\n u.discard()\n return v } }\n"
     assert(helper_first_error(String.concat(head, inner).as_str()).is_empty())
 }
+
+fn helper_audit_view(src: str, as_json: bool) -> String {
+    let mut raw = program_new()
+    parse_sources([SourceFile(path: "a.faro".to_string(), pkg: "".to_string(), src: src.to_string())], inout raw)
+    let mut prog = raw
+    assert(check_program_all(inout prog).is_empty())
+    let mut texts: Map<String, Vec<String>> = Map.new()
+    let _ = texts.insert("a.faro", doc_lines(src))
+    let none: Map<String, String> = Map.new()
+    return audit_view(raw, prog, ["".to_string()], texts, verify_known(prog, false), none, false, as_json)
+}
+
+@test
+fn test_audit_view() {
+    let src = "pub enum DbErr { Timeout, Gone }\npub enum NetErr { Down(i32) }\n\n// Money of one person.\n//\n// Never below zero.\npub struct Account {\n    pub id: u64, // who\n    balance: i64,\n\n    invariant self.balance >= 0\n}\n\npub cap Log { fn put(inout self, n: i64) }\nstruct Mem { n: i64 }\nimpl Log for Mem uses [Clock] { fn put(inout self, n: i64) { self.n = n + Clock.now_unix_ms() } }\nstatic mut HITS: i64 = 0\n"
+    let more = "fn read(n: i64) -> i64 ! DbErr { if n == 0 { fail DbErr.Timeout }\n if n == 1 { fail DbErr.Gone }\n return n }\n\n/// Tries again when the time is up.\npub fn retry(n: i64) -> i64 ! DbErr | NetErr contract {\n    require n < 9 // small\n        && n > -9\n    ensure result >= n\n    onfail true\n} {\n    match read(n) {\n        Ok(v) => return v,\n        Err(DbErr.Timeout) => return n,\n        Err(e) => fail e,\n    }\n}\npub fn both(n: i64) -> i64 ! DbErr | NetErr { if n > 5 { fail NetErr.Down(3) }\n return retry(n)? }\npub fn work(at: usize) uses [Hardware, Clock] {\n    let mut m = Mem(n: 0)\n    with { Log: inout m } { Log.put(1) }\n    unsafe { Hardware.mmio_write_u32(at, 1) }\n}\n"
+    let text = helper_audit_view(String.concat(src, more).as_str(), false)
+    let has = [
+        "/// Money of one person.\n///\n/// Never below zero.\nstruct Account",
+        "[trivial, sendable]\n  pub id: u64\n  balance: i64\n  invariant self.balance >= 0\n",
+        "/// Tries again when the time is up.\npub fn retry(n: i64) -> i64 ! DbErr | NetErr\n",
+        "  errors: DbErr.Gone\n  contract\n    require n < 9 && n > -9\n    ensure  result >= n\n    onfail  true\n",
+        "  errors: DbErr.Gone | NetErr.Down\n",
+        "pub fn work(at: usize)\n  uses [Clock, Hardware]",
+        "private functions: 2, using [Clock]",
+        "Log is inout Mem, which uses [Clock]\n",
+        "the file, line 17: static mut",
+        "Hardware.mmio_write_u32 ",
+    ]
+    for h in has {
+        if !text.as_str().contains(h) {
+            println(String.concat(["not found: ", h, "\nin:\n", text.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    let json = helper_audit_view(String.concat(src, more).as_str(), true)
+    assert(json.as_str().starts_with("{\"ok\":true,\"fns\":5,\"contracted_fns\":1,\"unsafe_blocks\":1,\"modules\":[{\"module\":\"a.faro\""))
+    assert(json.as_str().contains("\"inferred_errors\":[\"DbErr.Gone\"]"))
+    assert(json.as_str().contains("\"enclosing_fn\":\"work\",\"line\""))
+}
+
+@test
+fn test_comments_in_documentation() {
+    let src = "\n\n// One.\npub fn one() -> i64 { return 1 }\n\npub fn two() -> i64 { return 2 }\n"
+    let mut prog = program_new()
+    parse_sources([SourceFile(path: "a.faro".to_string(), pkg: "".to_string(), src: src.to_string())], inout prog)
+    let mut texts: Map<String, Vec<String>> = Map.new()
+    let _ = texts.insert("a.faro", doc_lines(src))
+    let md = generate_markdown_doc(prog, "T".to_string(), ["".to_string()], texts)
+    assert(md.as_str().contains("one() -> i64`\n\nOne.\n\n- Effects"))
+    assert(md.as_str().contains("two() -> i64`\n\n- Effects"))
+}
+
+@test
+fn test_codes_of_errors() {
+    assert(ast_str_eq(diag_code("E_TYPE_MISMATCH: want i64").as_str(), "E_TYPE_MISMATCH"))
+    assert(ast_str_eq(diag_code("line 3:9: E_DUPLICATE_DEF: duplicate fn f").as_str(), "E_DUPLICATE_DEF"))
+    assert(ast_str_eq(diag_code("line 3:9: expected name, got 'E_x'").as_str(), "E_SYNTAX"))
+    assert(ast_str_eq(diag_code("line 3").as_str(), "E_SYNTAX"))
+    assert(ast_str_eq(diag_code("").as_str(), "E_SYNTAX"))
+}

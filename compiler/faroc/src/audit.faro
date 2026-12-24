@@ -1,0 +1,1200 @@
+// `faroc audit`: what a person has to know about a package, without the bodies. Types with their
+// invariants, signatures, the exact errors, capabilities, contracts and what is known about them, what
+// each `with` binds, and everything unsafe.
+
+struct AvFile {
+    lines: Vec<String>,
+    toks: Vec<Token>,
+    // Where each token starts, as line * 4096 + column, to its number.
+    at: Map<i64, usize>,
+}
+
+struct AvClause {
+    word: String,
+    text: String,
+}
+
+struct AvFn {
+    name: String,
+    is_pub: bool,
+    file: String,
+    line: i64,
+    signature: String,
+    trait_name: String,
+    // The errors it can end with, as `LedgerErr.Frozen`, and the types it declares for them.
+    errs: Vec<String>,
+    err_types: Vec<String>,
+    caps: Vec<String>,
+    clauses: Vec<AvClause>,
+    has_unsafe: bool,
+    proof: String,
+    tests: String,
+}
+
+struct AvUnsafe {
+    kind: String,
+    fn_name: String,
+    file: String,
+    line: i64,
+}
+
+struct AvWith {
+    fn_name: String,
+    cap: String,
+    ty: String,
+    is_inout: bool,
+    // What the value uses itself, so that whoever is inside does not have to.
+    caps: Vec<String>,
+    file: String,
+    line: i64,
+}
+
+struct AvBind {
+    name: String,
+    errs: Vec<String>,
+}
+
+// Finds out which errors each function can end with.
+struct AvErrs {
+    prog: Program,
+    cx: TcCx,
+    of_fn: Vec<Vec<String>>,
+    // Names around this place that hold an error or a Result, with the errors possible there.
+    binds: Vec<AvBind>,
+    now: Vec<String>,
+    // Every error that this function declares: the answer wherever the errors of a value are not known.
+    all: Vec<String>,
+}
+
+struct Av {
+    // As parsed, and after the checks. Both number functions, statements and expressions alike.
+    raw: Program,
+    prog: Program,
+    cx: TcCx,
+    files: Map<String, AvFile>,
+    fns: Vec<AvFn>,
+    unsafes: Vec<AvUnsafe>,
+    withs: Vec<AvWith>,
+}
+
+fn av_add(inout to: Vec<String>, more: Vec<String>) uses [Alloc] {
+    for m in more {
+        if !chk_has_str(to, m.as_str()) {
+            to.push(m)
+        }
+    }
+}
+
+// `IoErr` stands for all of its variants, so `IoErr.Other` beside it says nothing.
+fn av_without_parts(names: Vec<String>) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    for n in names {
+        if !n.as_str().starts_with("IoErr.") || !chk_has_str(names, "IoErr") {
+            out.push(n)
+        }
+    }
+    return out
+}
+
+fn av_sorted(names: Vec<String>) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    for n in names {
+        out.push(n)
+        let mut j = out.len() - 1
+        while j > 0 && p_str_cmp(out[j].as_str(), out[j - 1].as_str()) < 0 {
+            out.swap(j, j - 1)
+            j = j - 1
+        }
+    }
+    return out
+}
+
+fn av_join(names: Vec<String>, sep: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for i in 0..names.len() {
+        sb.push_str(if i > 0 { sep } else { "" })
+        sb.push_str(names[i].as_str())
+    }
+    return sb.finish()
+}
+
+// ---- Errors
+
+// Every value of an error type.
+fn av_all_errs(x: AvErrs, ty: str, depth: i64) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let at = tc_lookup(x.cx.enums, tc_head(ty))
+    if at < 0 || depth > 4 {
+        out.push(ty.to_string())
+        return out
+    }
+    let e = x.prog.enums[usize.from_i64(at)]
+    for i in 0..e.var_len {
+        let v = x.prog.enum_variants[usize.from_i64(e.var_start + i)]
+        if tc_is_error_set(ty) {
+            av_add(inout out, av_all_errs(x, tc_ty(x.prog, x.prog.fields[usize.from_i64(v.field_start)].ty).as_str(), depth + 1))
+        } else {
+            out.push(tc_cat(e.name.as_str(), ".", v.name.as_str(), "", ""))
+        }
+    }
+    return out
+}
+
+fn av_ty(x: AvErrs, id: i64) -> String uses [Alloc] {
+    return if id >= 0 && usize.from_i64(id) < x.prog.expr_ty.len() { x.prog.expr_ty[usize.from_i64(id)] } else { "".to_string() }
+}
+
+fn av_is_result(x: AvErrs, id: i64) -> bool uses [Alloc] {
+    if id < 0 {
+        return false
+    }
+    let ty = av_ty(x, id)
+    return ty.as_str().starts_with("Result<") || ty.is_empty()
+}
+
+// The errors that a value can hold: a Result when `is_result`, else an error itself.
+fn av_errs_of(inout x: AvErrs, id: i64, is_result: bool) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    if id < 0 {
+        return out
+    }
+    let e = x.prog.exprs[usize.from_i64(id)]
+    let name = e.name.as_str()
+    if e.kind == ExprKind.ExprIf {
+        out = av_errs_of(inout x, e.right, is_result)
+        av_add(inout out, av_errs_of(inout x, e.arg_start, is_result))
+        return out
+    }
+    if e.kind == ExprKind.ExprMatch {
+        return av_arms(inout x, e.left, e.arg_start, e.arg_len, if is_result { 1 } else { 2 })
+    }
+    if e.kind == ExprKind.ExprBlock {
+        let n = x.binds.len()
+        for i in 0..e.arg_len {
+            av_bind_let(inout x, x.prog.stmt_ids[usize.from_i64(e.arg_start + i)])
+        }
+        out = av_errs_of(inout x, e.left, is_result)
+        av_forget(inout x, n)
+        return out
+    }
+    if e.kind == ExprKind.ExprIdent {
+        let mut i = x.binds.len()
+        while i > 0 {
+            i = i - 1
+            if ast_str_eq(x.binds[i].name.as_str(), name) {
+                return x.binds[i].errs
+            }
+        }
+    }
+    if e.kind == ExprKind.ExprCall && e.arg_len == 1 {
+        // The type checker makes `fn(e: DbErr) -> DbErr | NetErr` and the same for a Result, `r`.
+        let made = tc_lookup(x.cx.fns, name)
+        if made >= 0 && ast_str_eq(x.prog.fns[usize.from_i64(made)].file_name.as_str(), ast_made_file()) && x.prog.fns[usize.from_i64(made)].param_len == 1 &&
+            ast_str_eq(x.prog.params[usize.from_i64(x.prog.fns[usize.from_i64(made)].param_start)].name.as_str(), if is_result { "r" } else { "e" }) {
+            return av_errs_of(inout x, x.prog.expr_ids[usize.from_i64(e.arg_start)], is_result)
+        }
+    }
+    if is_result && e.kind == ExprKind.ExprCall {
+        if ast_str_eq(name, "Ok") {
+            return out
+        }
+        if ast_str_eq(name, "Err") && e.arg_len == 1 {
+            return av_errs_of(inout x, x.prog.expr_ids[usize.from_i64(e.arg_start)], false)
+        }
+        let at = tc_lookup(x.cx.fns, name)
+        if at >= 0 && !x.prog.fns[usize.from_i64(at)].is_closure && !ast_str_eq(x.prog.fns[usize.from_i64(at)].file_name.as_str(), ast_made_file()) {
+            return x.of_fn[usize.from_i64(at)]
+        }
+    }
+    if !is_result && e.kind == ExprKind.ExprEnumLit {
+        if tc_is_error_set(e.str_val.as_str()) && e.arg_len == 1 {
+            return av_errs_of(inout x, x.prog.expr_ids[usize.from_i64(e.arg_start)], false)
+        }
+        out.push(tc_cat(e.str_val.as_str(), ".", name, "", ""))
+        return out
+    }
+    // `NetErr.Down(3)`
+    if !is_result && e.kind == ExprKind.ExprMethod && e.left >= 0 {
+        let of = x.prog.exprs[usize.from_i64(e.left)]
+        if of.kind == ExprKind.ExprIdent && tc_lookup(x.cx.enums, of.name.as_str()) >= 0 && !tc_is_error_set(of.name.as_str()) {
+            out.push(tc_cat(of.name.as_str(), ".", name, "", ""))
+            return out
+        }
+    }
+    return av_all_of_ty(x, id, is_result)
+}
+
+fn av_forget(inout x: AvErrs, n: usize) {
+    while x.binds.len() > n {
+        let _ = x.binds.pop()
+    }
+}
+
+fn av_bind_let(inout x: AvErrs, sid: i64) uses [Alloc] {
+    let s = x.prog.stmts[usize.from_i64(sid)]
+    if s.kind != StmtKind.StmtLet || s.expr < 0 {
+        return
+    }
+    let is_name = x.prog.exprs[usize.from_i64(s.expr)].kind == ExprKind.ExprIdent
+    let is_result = av_ty(x, s.expr).as_str().starts_with("Result<")
+    if is_result || is_name {
+        // What a variable gets later is not followed.
+        let errs = if s.is_mut { av_all_of_ty(x, s.expr, is_result) } else { av_errs_of(inout x, s.expr, is_result) }
+        x.binds.push(AvBind(name: s.name, errs: errs))
+    }
+}
+
+fn av_all_of_ty(x: AvErrs, id: i64, is_result: bool) -> Vec<String> uses [Alloc] {
+    let ty = av_ty(x, id)
+    let args = tc_args(ty.as_str())
+    if is_result && args.len() == 2 {
+        return av_all_errs(x, args[1].as_str(), 0)
+    }
+    return if is_result || ty.is_empty() { x.all } else { av_all_errs(x, ty.as_str(), 0) }
+}
+
+// The arms of a match. Mode 0 looks for places where the function ends with an error; 1 and 2 give the
+// errors of the value of the match, a Result or an error. An arm for an error that cannot come is
+// left out.
+fn av_arms(inout x: AvErrs, scrut: i64, start: i64, len: i64, mode: i64) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let subject = x.prog.exprs[usize.from_i64(scrut)]
+    let mut is_result = false
+    for i in 0..len {
+        let k = x.prog.match_arms[usize.from_i64(start + i)].pat_kind
+        is_result = is_result || k == 2 || k == 3
+    }
+    let given = av_errs_of(inout x, scrut, is_result)
+    let mut rest = given
+    for i in 0..len {
+        let arm = x.prog.match_arms[usize.from_i64(start + i)]
+        let n = x.binds.len()
+        let mut here = rest
+        if arm.pat_kind == 1 {
+            // `DbErr.Timeout`, or for a set of errors every `DbErr.` in it.
+            let is_set = tc_is_error_set(arm.pat_enum.as_str())
+            let what = if is_set { tc_cat(arm.pat_variant.as_str(), ".", "", "", "") } else { tc_cat(arm.pat_enum.as_str(), ".", arm.pat_variant.as_str(), "", "") }
+            here = Vec.new()
+            let mut other: Vec<String> = Vec.new()
+            for g in rest {
+                if ast_str_eq(g.as_str(), what.as_str()) || (is_set && g.as_str().starts_with(what.as_str())) {
+                    here.push(g)
+                } else {
+                    other.push(g)
+                }
+            }
+            rest = other
+            if here.is_empty() {
+                continue
+            }
+            if is_set && arm.bind_len == 1 {
+                x.binds.push(AvBind(name: x.prog.match_binds[usize.from_i64(arm.bind_start)], errs: here))
+            }
+        }
+        if arm.pat_kind == 3 {
+            x.binds.push(AvBind(name: arm.pat_bind, errs: given))
+        } else if !is_result && subject.kind == ExprKind.ExprIdent {
+            x.binds.push(AvBind(name: subject.name, errs: here))
+        }
+        if mode == 0 {
+            av_stmts(inout x, arm.body_start, arm.body_len)
+            av_expr(inout x, arm.tail_expr)
+        } else {
+            av_add(inout out, av_errs_of(inout x, arm.tail_expr, mode == 1))
+        }
+        av_forget(inout x, n)
+    }
+    return out
+}
+
+fn av_expr(inout x: AvErrs, id: i64) uses [Alloc] {
+    if id < 0 {
+        return
+    }
+    let e = x.prog.exprs[usize.from_i64(id)]
+    if e.kind == ExprKind.ExprMatch {
+        av_expr(inout x, e.left)
+        let _ = av_arms(inout x, e.left, e.arg_start, e.arg_len, 0)
+        return
+    }
+    if e.kind == ExprKind.ExprBlock {
+        let n = x.binds.len()
+        av_block(inout x, e.arg_start, e.arg_len)
+        av_expr(inout x, e.left)
+        av_forget(inout x, n)
+        return
+    }
+    if e.kind == ExprKind.ExprTry {
+        let errs = av_errs_of(inout x, e.left, true)
+        av_add(inout x.now, errs)
+    }
+    for c in av_children(x.prog, id) {
+        av_expr(inout x, c)
+    }
+}
+
+fn av_stmts(inout x: AvErrs, start: i64, len: i64) uses [Alloc] {
+    let n = x.binds.len()
+    av_block(inout x, start, len)
+    av_forget(inout x, n)
+}
+
+fn av_block(inout x: AvErrs, start: i64, len: i64) uses [Alloc] {
+    for i in 0..len {
+        let sid = x.prog.stmt_ids[usize.from_i64(start + i)]
+        let s = x.prog.stmts[usize.from_i64(sid)]
+        for c in av_stmt_children(s) {
+            av_expr(inout x, c)
+        }
+        av_bind_let(inout x, sid)
+        if s.kind == StmtKind.StmtReturn && av_is_result(x, s.expr) {
+            let errs = av_errs_of(inout x, s.expr, true)
+            av_add(inout x.now, errs)
+        }
+        if s.kind == StmtKind.StmtMatch {
+            let _ = av_arms(inout x, s.expr, s.arm_start, s.arm_len, 0)
+        }
+        av_stmts(inout x, s.then_start, s.then_len)
+        av_stmts(inout x, s.else_start, s.else_len)
+    }
+}
+
+// The errors of every function, by its number. What a function passes on comes from the ones it calls,
+// so this goes on until nothing changes.
+fn av_all_fn_errs(prog: Program, cx: TcCx) -> Vec<Vec<String>> uses [Alloc] {
+    let mut of_fn: Vec<Vec<String>> = Vec.new()
+    for f in prog.fns {
+        of_fn.push(Vec.new())
+    }
+    let mut x = AvErrs(prog: prog, cx: cx, of_fn: of_fn, binds: Vec.new(), now: Vec.new(), all: Vec.new())
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 0..prog.fns.len() {
+            let f = prog.fns[i]
+            if f.ret_ty.kind != TypeKind.TyResult || f.is_closure {
+                continue
+            }
+            x.now = Vec.new()
+            x.all = av_all_errs(x, tc_ty(prog, prog.type_refs[usize.from_i64(f.ret_ty.sig_start + 1)]).as_str(), 0)
+            av_stmts(inout x, f.body_stmt_start, f.body_stmt_len)
+            if x.now.len() > x.of_fn[i].len() {
+                x.of_fn[i] = x.now
+                changed = true
+            }
+        }
+    }
+    return x.of_fn
+}
+
+// ---- The program as a tree
+
+// The expressions right below one, without the arms of a match and the statements of a block.
+fn av_children(prog: Program, id: i64) -> Vec<i64> uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(id)]
+    let k = e.kind
+    let mut out: Vec<i64> = Vec.new()
+    let two = k == ExprKind.ExprBinary || k == ExprKind.ExprIndex || k == ExprKind.ExprIf
+    if two || k == ExprKind.ExprUnary || k == ExprKind.ExprCast || k == ExprKind.ExprCall || k == ExprKind.ExprMethod || k == ExprKind.ExprField ||
+        k == ExprKind.ExprInoutArg || k == ExprKind.ExprMatch || k == ExprKind.ExprBlock || k == ExprKind.ExprTry {
+        out.push(e.left)
+    }
+    if two {
+        out.push(e.right)
+    }
+    if k == ExprKind.ExprIf {
+        out.push(e.arg_start)
+    }
+    if k == ExprKind.ExprCall || k == ExprKind.ExprMethod || k == ExprKind.ExprArray || k == ExprKind.ExprEnumLit {
+        for i in 0..e.arg_len {
+            out.push(prog.expr_ids[usize.from_i64(e.arg_start + i)])
+        }
+    }
+    if k == ExprKind.ExprStructLit {
+        for i in 0..e.field_init_len {
+            out.push(prog.field_inits[usize.from_i64(e.field_init_start + i)].expr)
+        }
+    }
+    return out
+}
+
+fn av_stmt_children(s: StmtNode) -> Vec<i64> uses [Alloc] {
+    let k = s.kind
+    let mut out: Vec<i64> = Vec.new()
+    if k != StmtKind.StmtBreak && k != StmtKind.StmtContinue && k != StmtKind.StmtUnsafe && k != StmtKind.StmtDefer {
+        out.push(s.expr)
+    }
+    if k == StmtKind.StmtForRange || k == StmtKind.StmtFieldAssign || k == StmtKind.StmtIndexAssign {
+        out.push(s.idx_expr)
+    }
+    if k == StmtKind.StmtIndexAssign {
+        out.push(s.target_expr)
+    }
+    return out
+}
+
+// What a body holds, with the closures in it.
+struct AvBody {
+    exprs: Vec<i64>,
+    stmts: Vec<i64>,
+}
+
+fn av_walk(prog: Program, fns: Map<String, i64>, id: i64, inout out: AvBody) uses [Alloc] {
+    if id < 0 {
+        return
+    }
+    out.exprs.push(id)
+    let e = prog.exprs[usize.from_i64(id)]
+    if e.kind == ExprKind.ExprIdent {
+        let at = tc_lookup(fns, e.name.as_str())
+        if at >= 0 && prog.fns[usize.from_i64(at)].is_closure {
+            av_walk_stmts(prog, fns, prog.fns[usize.from_i64(at)].body_stmt_start, prog.fns[usize.from_i64(at)].body_stmt_len, inout out)
+        }
+    }
+    for c in av_children(prog, id) {
+        av_walk(prog, fns, c, inout out)
+    }
+    if e.kind == ExprKind.ExprMatch {
+        av_walk_arms(prog, fns, e.arg_start, e.arg_len, inout out)
+    }
+    if e.kind == ExprKind.ExprBlock {
+        av_walk_stmts(prog, fns, e.arg_start, e.arg_len, inout out)
+    }
+}
+
+fn av_walk_arms(prog: Program, fns: Map<String, i64>, start: i64, len: i64, inout out: AvBody) uses [Alloc] {
+    for i in 0..len {
+        let arm = prog.match_arms[usize.from_i64(start + i)]
+        av_walk_stmts(prog, fns, arm.body_start, arm.body_len, inout out)
+        av_walk(prog, fns, arm.tail_expr, inout out)
+    }
+}
+
+fn av_walk_stmts(prog: Program, fns: Map<String, i64>, start: i64, len: i64, inout out: AvBody) uses [Alloc] {
+    for i in 0..len {
+        let sid = prog.stmt_ids[usize.from_i64(start + i)]
+        let s = prog.stmts[usize.from_i64(sid)]
+        out.stmts.push(sid)
+        for c in av_stmt_children(s) {
+            av_walk(prog, fns, c, inout out)
+        }
+        if s.kind == StmtKind.StmtMatch {
+            av_walk_arms(prog, fns, s.arm_start, s.arm_len, inout out)
+        }
+        av_walk_stmts(prog, fns, s.then_start, s.then_len, inout out)
+        av_walk_stmts(prog, fns, s.else_start, s.else_len, inout out)
+    }
+}
+
+// ---- The source text
+
+// The token that starts at a place.
+fn av_tok_at(f: AvFile, line: i64, col: i64) -> usize {
+    return match f.at.get(line * 4096 + col) {
+        Some(i) => i,
+        None => 0,
+    }
+}
+
+fn av_file(lines: Vec<String>) -> AvFile uses [Alloc] {
+    let toks = lex_tokens(av_join(lines, "\n").as_str())
+    let mut at: Map<i64, usize> = Map.new()
+    for i in 0..toks.len() {
+        if !toks[i].is_virtual_semi {
+            let _ = at.insert(toks[i].line * 4096 + toks[i].col, i)
+        }
+    }
+    return AvFile(lines: lines, toks: toks, at: at)
+}
+
+// The source from one token up to another, on one line and without comments.
+fn av_text(f: AvFile, from: usize, to: usize) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut i = from
+    while i < to && i < f.toks.len() {
+        let t = f.toks[i]
+        let mut next = i + 1
+        while next < f.toks.len() && f.toks[next].is_virtual_semi {
+            next = next + 1
+        }
+        let line = f.lines[usize.from_i64(t.line)]
+        let start = usize.from_i64(t.col)
+        let is_last = next >= f.toks.len() || f.toks[next].line != t.line
+        let mut end = if is_last { line.len() } else { usize.from_i64(f.toks[next].col) }
+        if t.kind != TokKind.StrLit && t.kind != TokKind.CharLit {
+            let mut c = start
+            while c + 1 < end && !(line.as_str().byte_at(c) == 0x2F && line.as_str().byte_at(c + 1) == 0x2F) {
+                c = c + 1
+            }
+            end = if c + 1 < end { c } else { end }
+        }
+        let piece = line.as_str().slice(start, end)
+        sb.push_str(piece.trim())
+        if next < to && (is_last || piece.trim().len() < piece.len()) {
+            sb.push_str(" ")
+        }
+        i = next
+    }
+    return sb.finish()
+}
+
+fn av_is_clause_start(f: AvFile, i: usize) -> bool {
+    let before = f.toks[i - 1].kind
+    return before == TokKind.LBrace || before == TokKind.Semi || before == TokKind.Comma
+}
+
+// The clauses between the brace at `open` and its partner that start with one of `words`.
+fn av_clauses(f: AvFile, open: usize, words: str) -> Vec<AvClause> uses [Alloc] {
+    let mut out: Vec<AvClause> = Vec.new()
+    let end = nm_skip(f.toks, open) - 1
+    let mut depth: i64 = 0
+    let mut from: usize = 0
+    let mut i = open + 1
+    while i <= end {
+        let t = f.toks[i]
+        let is_word = depth == 0 && av_is_clause_start(f, i) && words.contains(tc_cat(",", t.text.as_str(), ",", "", "").as_str()) &&
+            t.text.len() > 0 && f.toks[i + 1].kind != TokKind.Colon
+        if from > 0 && depth == 0 && (is_word || i == end || t.kind == TokKind.Semi || t.kind == TokKind.Comma) {
+            out.push(AvClause(word: f.toks[from].text, text: av_text(f, from + 1, i)))
+            from = 0
+        }
+        if is_word {
+            from = i
+        }
+        if nm_opens(t.kind) {
+            depth = depth + 1
+        } else if nm_closes(t.kind) {
+            depth = depth - 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// The comment above a declaration, over its attributes.
+fn av_comment(f: AvFile, line: i64) -> Vec<String> uses [Alloc] {
+    let mut from = line
+    while from > 0 && f.lines[usize.from_i64(from - 1)].as_str().trim().starts_with("@") {
+        from = from - 1
+    }
+    let end = from
+    while from > 0 && f.lines[usize.from_i64(from - 1)].as_str().trim().starts_with("//") {
+        from = from - 1
+    }
+    let mut out: Vec<String> = Vec.new()
+    for i in from..end {
+        let t = f.lines[usize.from_i64(i)].as_str().trim()
+        out.push(t.slice(if t.starts_with("///") { 3 } else { 2 }, t.len()).trim().to_string())
+    }
+    return out
+}
+
+fn av_line(av: Av, file: str, line: i64) -> String uses [Alloc] {
+    return match av.files.get(file) {
+        Some(f) => if line >= 1 && usize.from_i64(line) <= f.lines.len() { f.lines[usize.from_i64(line - 1)].as_str().trim().to_string() } else { "".to_string() },
+        None => "".to_string(),
+    }
+}
+
+// ---- Collecting
+
+fn av_is_own(f: FnDef, name: str) -> bool {
+    return !f.is_closure && !f.is_test && !f.is_bench && !ast_str_eq(f.file_name.as_str(), ast_made_file()) && !name.starts_with("__") && !name.ends_with("__invariant")
+}
+
+// `Type.name`, with the name as the source has it.
+fn av_fn_name(f: FnDef, own: str) -> String uses [Alloc] {
+    let full = f.name.as_str()
+    let mut i: usize = 1
+    while i + 2 < full.len() {
+        if full.byte_at(i) == 0x5F && full.byte_at(i + 1) == 0x5F {
+            return tc_cat(full.slice(0, i), ".", own, "", "")
+        }
+        i = i + 1
+    }
+    return own.to_string()
+}
+
+fn av_collect_fn(inout av: Av, fi: usize, errs: Vec<String>, proofs: Map<String, String>, tests: Map<String, String>) uses [Alloc] {
+    let raw = av.raw
+    let f = raw.fns[fi]
+    match av.files.get(f.file_name) {
+        None => return,
+        Some(file) => {
+            let at = av_tok_at(file, f.decl_line, f.decl_col)
+            let name = av_fn_name(f, file.toks[at].text.as_str())
+            // The signature ends before `uses`, the contract or the body.
+            let mut end = at + 1
+            let mut open: usize = 0
+            while end < file.toks.len() && !(file.toks[end].kind == TokKind.KwUses || file.toks[end].kind == TokKind.KwContract || file.toks[end].kind == TokKind.LBrace) {
+                end = if nm_opens(file.toks[end].kind) { nm_skip(file.toks, end) } else { end + 1 }
+            }
+            let mut c = end
+            while c < file.toks.len() && file.toks[c].kind != TokKind.KwContract && file.toks[c].kind != TokKind.LBrace {
+                c = c + 1
+            }
+            if c < file.toks.len() && file.toks[c].kind == TokKind.KwContract {
+                open = c + 1
+            }
+            let clauses = if open > 0 { av_clauses(file, open, ",require,ensure,onfail,decreases,") } else { Vec.new() }
+            let mut trait_name = "".to_string()
+            for r in raw.impl_traits {
+                if i64.from_usize(fi) >= r.fn_start && i64.from_usize(fi) < r.fn_start + r.fn_len {
+                    trait_name = r.trait_name
+                }
+            }
+            let mut body = AvBody(exprs: Vec.new(), stmts: Vec.new())
+            av_walk_stmts(raw, av.cx.fns, f.body_stmt_start, f.body_stmt_len, inout body)
+            let before = av.unsafes.len()
+            av_collect_unsafe(inout av, body, name.as_str(), f.file_name.as_str())
+            av_collect_with(inout av, body, name.as_str(), f.file_name.as_str())
+            let mut err_types: Vec<String> = Vec.new()
+            if f.ret_ty.kind == TypeKind.TyResult {
+                err_types.push(ast_type_human_name(raw, raw.type_refs[usize.from_i64(f.ret_ty.sig_start + 1)]))
+            }
+            let key = f.name
+            av.fns.push(AvFn(
+                name: name,
+                is_pub: f.is_pub,
+                file: f.file_name,
+                line: f.decl_line + 1,
+                signature: av_text(file, at + 1, end),
+                trait_name: trait_name,
+                errs: av_sorted(av_without_parts(errs)),
+                err_types: err_types,
+                caps: av_sorted(tc_split(av.prog.fns[fi].uses_caps.as_str())),
+                clauses: clauses,
+                has_unsafe: av.unsafes.len() > before,
+                proof: match proofs.get(key) {
+                    Some(p) => p,
+                    None => "".to_string(),
+                },
+                tests: match tests.get(key) {
+                    Some(t) => t,
+                    None => "".to_string(),
+                },
+            ))
+        },
+    }
+}
+
+fn av_collect_unsafe(inout av: Av, body: AvBody, name: str, file: str) uses [Alloc] {
+    let raw = av.raw
+    for sid in body.stmts {
+        let s = raw.stmts[usize.from_i64(sid)]
+        if s.kind == StmtKind.StmtUnsafe {
+            av.unsafes.push(AvUnsafe(kind: "unsafe block".to_string(), fn_name: name.to_string(), file: file.to_string(), line: s.line))
+        }
+    }
+    for id in body.exprs {
+        let e = raw.exprs[usize.from_i64(id)]
+        let line = raw.expr_pos[usize.from_i64(id)] / 4096 + 1
+        let mut kind = "".to_string()
+        if e.kind == ExprKind.ExprBlock && e.bool_val {
+            kind = "unsafe block".to_string()
+        } else if e.kind == ExprKind.ExprMethod && e.left >= 0 && raw.exprs[usize.from_i64(e.left)].kind == ExprKind.ExprIdent &&
+            ast_str_eq(raw.exprs[usize.from_i64(e.left)].name.as_str(), "Hardware") {
+            kind = tc_cat("Hardware.", e.name.as_str(), "", "", "")
+        } else if e.kind == ExprKind.ExprCall && tc_lookup(av.cx.externs, e.name.as_str()) >= 0 {
+            kind = "extern call".to_string()
+        }
+        if kind.len() == 0 {
+            continue
+        }
+        // `unsafe { Hardware.map(a) }` is one entry.
+        let last = av.unsafes.len()
+        if last > 0 && av.unsafes[last - 1].line == line && ast_str_eq(av.unsafes[last - 1].file.as_str(), file) && ast_str_eq(av.unsafes[last - 1].kind.as_str(), "unsafe block") {
+            av.unsafes[last - 1].kind = kind
+        } else {
+            av.unsafes.push(AvUnsafe(kind: kind, fn_name: name.to_string(), file: file.to_string(), line: line))
+        }
+    }
+}
+
+// The parser makes `let __withClock_12 = value` of `with { Clock: value }`.
+fn av_collect_with(inout av: Av, body: AvBody, name: str, file: str) uses [Alloc] {
+    for sid in body.stmts {
+        let s = av.raw.stmts[usize.from_i64(sid)]
+        let v = s.name.as_str()
+        if s.kind != StmtKind.StmtLet || !v.starts_with("__with") {
+            continue
+        }
+        let mut end = v.len()
+        while end > 0 && v.byte_at(end - 1) != 0x5F {
+            end = end - 1
+        }
+        let cap = v.slice(6, end - 1)
+        let ty = if usize.from_i64(s.expr) < av.prog.expr_ty.len() { av.prog.expr_ty[usize.from_i64(s.expr)] } else { "".to_string() }
+        let mut needs: Vec<String> = Vec.new()
+        for r in av.prog.impl_traits {
+            if ast_str_eq(r.trait_name.as_str(), cap) && ast_str_eq(r.type_name.as_str(), tc_head(ty.as_str())) {
+                for i in r.fn_start..r.fn_start + r.fn_len {
+                    av_add(inout needs, tc_split(av.prog.fns[usize.from_i64(i)].uses_caps.as_str()))
+                }
+            }
+        }
+        av.withs.push(AvWith(fn_name: name.to_string(), cap: cap.to_string(), ty: ty, is_inout: s.is_mut, caps: av_sorted(needs), file: file.to_string(), line: s.line))
+    }
+}
+
+fn av_max(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
+}
+
+// How a value of type `t` is copied: 0 trivial, 1 shared, 2 owned, 3 view, 4 unique. A struct takes the
+// highest of its fields.
+fn av_form(av: Av, t: str, depth: i64) -> i64 uses [Alloc] {
+    let head = tc_cat(",", tc_head(t), ",", "", "")
+    if t.starts_with("static ") || depth > 8 || ",Signal,Handle,Volatile,Mmio,Atomic,Mutex,SpinLock,".contains(head.as_str()) {
+        return 0
+    }
+    if ",str,Slice,MutSlice,Ref,MutRef,".contains(head.as_str()) {
+        return 3
+    }
+    let mut form = 0
+    if ",String,Shared,fn,View,AtomicI64,MutexI64,ChanI64,ChanStr,".contains(head.as_str()) {
+        form = 1
+    } else if ",Vec,Map,StringBuilder,Store,".contains(head.as_str()) {
+        form = 2
+    }
+    for a in tc_args(t) {
+        form = av_max(form, av_form(av, a.as_str(), depth + 1))
+    }
+    let si = tc_lookup(av.cx.structs, tc_head(t))
+    let ei = tc_lookup(av.cx.enums, tc_head(t))
+    if si >= 0 {
+        let s = av.raw.structs[usize.from_i64(si)]
+        if s.is_unique || s.is_view {
+            return if s.is_unique { 4 } else { 3 }
+        }
+        for i in 0..s.field_len {
+            form = av_max(form, av_form(av, tc_ty(av.raw, av.raw.fields[usize.from_i64(s.field_start + i)].ty).as_str(), depth + 1))
+        }
+    } else if ei >= 0 {
+        let e = av.raw.enums[usize.from_i64(ei)]
+        for i in 0..e.var_len {
+            let v = av.raw.enum_variants[usize.from_i64(e.var_start + i)]
+            for j in 0..v.field_len {
+                form = av_max(form, av_form(av, tc_ty(av.raw, av.raw.fields[usize.from_i64(v.field_start + j)].ty).as_str(), depth + 1))
+            }
+        }
+    }
+    return form
+}
+
+fn av_form_name(form: i64) -> str {
+    return if form == 0 { "trivial" } else if form == 1 { "shared" } else if form == 2 { "owned" } else if form == 3 { "view" } else { "unique" }
+}
+
+// ---- Printing
+
+fn av_key(inout sb: StringBuilder, key: str) {
+    let n = sb.len()
+    if n > 0 {
+        sb.push_str(",")
+    }
+    lsp_push_json_str(inout sb, key)
+    sb.push_str(":")
+}
+
+fn av_json_str(inout sb: StringBuilder, key: str, v: str) {
+    av_key(inout sb, key)
+    lsp_push_json_str(inout sb, v)
+}
+
+// A key whose value is JSON already.
+fn av_json_raw(inout sb: StringBuilder, key: str, v: str) {
+    av_key(inout sb, key)
+    sb.push_str(v)
+}
+
+fn av_json_bool(inout sb: StringBuilder, key: str, v: bool) {
+    av_json_raw(inout sb, key, if v { "true" } else { "false" })
+}
+
+fn av_json_strs(inout sb: StringBuilder, key: str, items: Vec<String>) uses [Alloc] {
+    av_key(inout sb, key)
+    mcp_push_str_array(inout sb, items)
+}
+
+fn av_list(items: Vec<String>) -> String uses [Alloc] {
+    return String.concat(["[", av_join(items, ",").as_str(), "]"])
+}
+
+fn av_object(sb: StringBuilder) -> String uses [Alloc] {
+    let mut whole = sb
+    return String.concat(["{", whole.finish().as_str(), "}"])
+}
+
+fn av_pad(inout sb: StringBuilder, text: str, width: usize) {
+    sb.push_str(text)
+    let mut n = text.len()
+    while n < width {
+        sb.push_byte(0x20)
+        n = n + 1
+    }
+}
+
+fn av_generics(prog: Program, start: i64, len: i64) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    doc_push_type_params(prog, start, len, inout sb)
+    return sb.finish()
+}
+
+fn av_push_comment(inout sb: StringBuilder, lines: Vec<String>) uses [Alloc] {
+    for l in lines {
+        sb.push_str(String.concat(["/// ", l.as_str()]).as_str().trim())
+        sb.push_str("\n")
+    }
+}
+
+fn av_struct(av: Av, s: StructDef, as_json: bool) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    match av.files.get(s.file_name) {
+        None => {},
+        Some(file) => {
+            let at = av_tok_at(file, s.decl_line, s.decl_col)
+            let mut open = at
+            while open < file.toks.len() && file.toks[open].kind != TokKind.LBrace {
+                open = open + 1
+            }
+            let invariants = if open < file.toks.len() { av_clauses(file, open, ",invariant,") } else { Vec.new() }
+            let form = av_form_name(av_form(av, s.name.as_str(), 0))
+            let sendable = tc_sendable(av.raw, av.cx, s.name.as_str())
+            let word = if s.is_unique { "unique struct" } else if s.is_view { "view struct" } else { "struct" }
+            let generics = av_generics(av.raw, s.tp_start, s.tp_len)
+            let discard = chk_find_fn_idx(av.prog, tc_cat(s.name.as_str(), "__discard", "", "", "").as_str())
+            let caps = if discard >= 0 { av_sorted(tc_split(av.prog.fns[usize.from_i64(discard)].uses_caps.as_str())) } else { Vec.new() }
+            if as_json {
+                av_json_str(inout sb, "kind", word)
+                av_json_str(inout sb, "name", s.name.as_str())
+                av_json_str(inout sb, "generics", generics.as_str())
+                av_json_raw(inout sb, "line", (s.decl_line + 1).to_string().as_str())
+                av_json_str(inout sb, "doc", av_join(av_comment(file, s.decl_line), "\n").as_str())
+                av_json_str(inout sb, "value_form", form)
+                av_json_bool(inout sb, "sendable", sendable)
+                let mut fields: Vec<String> = Vec.new()
+                for i in 0..s.field_len {
+                    let f = av.raw.fields[usize.from_i64(s.field_start + i)]
+                    let mut fb = StringBuilder.new()
+                    av_json_str(inout fb, "name", f.name.as_str())
+                    av_json_str(inout fb, "type", tc_ty(av.raw, f.ty).as_str())
+                    av_json_bool(inout fb, "is_pub", f.is_pub)
+                    fields.push(av_object(fb))
+                }
+                av_json_raw(inout sb, "fields", av_list(fields).as_str())
+                let mut texts: Vec<String> = Vec.new()
+                for c in invariants { texts.push(c.text) }
+                av_json_strs(inout sb, "invariants", texts)
+                if s.is_unique {
+                    av_json_bool(inout sb, "has_discard", discard >= 0)
+                    av_json_strs(inout sb, "discard_uses", caps)
+                }
+                return av_object(sb)
+            }
+            av_push_comment(inout sb, av_comment(file, s.decl_line))
+            av_pad(inout sb, String.concat([word, " ", s.name.as_str(), generics.as_str()]).as_str(), 40)
+            sb.push_str(String.concat([" [", form, if sendable { ", sendable]\n" } else { ", not sendable]\n" }]).as_str())
+            for i in 0..s.field_len {
+                let f = av.raw.fields[usize.from_i64(s.field_start + i)]
+                sb.push_str(String.concat([if f.is_pub { "  pub " } else { "  " }, f.name.as_str(), ": ", tc_ty(av.raw, f.ty).as_str(), "\n"]).as_str())
+            }
+            for c in invariants {
+                sb.push_str(String.concat(["  invariant ", c.text.as_str(), "\n"]).as_str())
+            }
+            if s.is_unique {
+                sb.push_str(if discard < 0 { "  discard: none, so whoever has one must hand it on\n" } else if caps.is_empty() { "  discard: uses nothing\n" } else { "  discard: uses [" })
+                if caps.len() > 0 {
+                    sb.push_str(String.concat([av_join(caps, ", ").as_str(), "]\n"]).as_str())
+                }
+            }
+        },
+    }
+    return sb.finish()
+}
+
+fn av_enum(av: Av, e: EnumDef, as_json: bool) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    match av.files.get(e.file_name) {
+        None => {},
+        Some(file) => {
+            let form = av_form_name(av_form(av, e.name.as_str(), 0))
+            let sendable = tc_sendable(av.raw, av.cx, e.name.as_str())
+            let generics = av_generics(av.raw, e.tp_start, e.tp_len)
+            let mut variants: Vec<String> = Vec.new()
+            for i in 0..e.var_len {
+                let v = av.raw.enum_variants[usize.from_i64(e.var_start + i)]
+                let mut tys: Vec<String> = Vec.new()
+                for j in 0..v.field_len {
+                    tys.push(tc_ty(av.raw, av.raw.fields[usize.from_i64(v.field_start + j)].ty))
+                }
+                variants.push(if tys.is_empty() { v.name } else { String.concat([v.name.as_str(), "(", av_join(tys, ", ").as_str(), ")"]) })
+            }
+            if as_json {
+                av_json_str(inout sb, "kind", "enum")
+                av_json_str(inout sb, "name", e.name.as_str())
+                av_json_str(inout sb, "generics", generics.as_str())
+                av_json_raw(inout sb, "line", (e.decl_line + 1).to_string().as_str())
+                av_json_str(inout sb, "doc", av_join(av_comment(file, e.decl_line), "\n").as_str())
+                av_json_str(inout sb, "value_form", form)
+                av_json_bool(inout sb, "sendable", sendable)
+                av_json_strs(inout sb, "variants", variants)
+                return av_object(sb)
+            }
+            av_push_comment(inout sb, av_comment(file, e.decl_line))
+            av_pad(inout sb, String.concat(["enum ", e.name.as_str(), generics.as_str(), " { ", av_join(variants, ", ").as_str(), " }"]).as_str(), 40)
+            sb.push_str(String.concat([" [", form, if sendable { ", sendable]\n" } else { ", not sendable]\n" }]).as_str())
+        },
+    }
+    return sb.finish()
+}
+
+fn av_fn_json(av: Av, f: AvFn) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    av_json_str(inout sb, "name", f.name.as_str())
+    av_json_str(inout sb, "signature", String.concat(["fn ", f.name.as_str(), f.signature.as_str()]).as_str())
+    av_json_raw(inout sb, "line", f.line.to_string().as_str())
+    if f.trait_name.len() > 0 {
+        av_json_str(inout sb, "impl", f.trait_name.as_str())
+    }
+    av_json_strs(inout sb, if f.is_pub { "expanded_uses" } else { "inferred_uses" }, f.caps)
+    av_json_bool(inout sb, "alloc", chk_has_str(f.caps, "Alloc"))
+    av_json_bool(inout sb, "suspends", chk_has_str(f.caps, "Async"))
+    av_json_bool(inout sb, "has_unsafe", f.has_unsafe)
+    av_json_strs(inout sb, "declared_errors", f.err_types)
+    av_json_strs(inout sb, "inferred_errors", f.errs)
+    let words: Vec<String> = ["require".to_string(), "ensure".to_string(), "onfail".to_string(), "decreases".to_string()]
+    for w in words {
+        let mut texts: Vec<String> = Vec.new()
+        for c in f.clauses {
+            if ast_str_eq(c.word.as_str(), w.as_str()) {
+                texts.push(c.text)
+            }
+        }
+        av_json_strs(inout sb, w.as_str(), texts)
+    }
+    if f.proof.len() > 0 {
+        av_json_str(inout sb, "proof", f.proof.as_str())
+    }
+    if f.tests.len() > 0 {
+        av_json_str(inout sb, "tests", f.tests.as_str())
+    }
+    match av.files.get(f.file) {
+        Some(file) => av_json_str(inout sb, "doc", av_join(av_comment(file, f.line - 1), "\n").as_str()),
+        None => {},
+    }
+    return av_object(sb)
+}
+
+fn av_fn_text(av: Av, f: AvFn) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    match av.files.get(f.file) {
+        Some(file) => av_push_comment(inout sb, av_comment(file, f.line - 1)),
+        None => {},
+    }
+    sb.push_str(String.concat([if f.is_pub { "pub fn " } else { "fn " }, f.name.as_str(), f.signature.as_str(), if f.trait_name.len() > 0 { "   for " } else { "" }, f.trait_name.as_str(), "\n"]).as_str())
+    av_pad(inout sb, String.concat(["  uses [", av_join(f.caps, ", ").as_str(), "]"]).as_str(), 40)
+    sb.push_str(String.concat([" allocates: ", av_yes(chk_has_str(f.caps, "Alloc")), ", waits: ", av_yes(chk_has_str(f.caps, "Async")), ", unsafe: ", av_yes(f.has_unsafe), "\n"]).as_str())
+    if f.err_types.len() > 0 {
+        sb.push_str(String.concat(["  errors: ", if f.errs.is_empty() { "none" } else { av_join(f.errs, " | ").as_str() }, "\n"]).as_str())
+    }
+    if f.clauses.len() > 0 {
+        sb.push_str("  contract\n")
+        for c in f.clauses {
+            sb.push_str("    ")
+            av_pad(inout sb, c.word.as_str(), 7)
+            sb.push_str(String.concat([" ", c.text.as_str(), "\n"]).as_str())
+        }
+        sb.push_str(String.concat(["  proof: ", if f.proof.len() > 0 { f.proof.as_str() } else { "none" }, "\n"]).as_str())
+    }
+    if f.tests.len() > 0 {
+        sb.push_str(String.concat(["  tests: ", f.tests.as_str(), "\n"]).as_str())
+    }
+    return sb.finish()
+}
+
+fn av_yes(b: bool) -> str {
+    return if b { "yes" } else { "no" }
+}
+
+fn av_module_text(av: Av, file: str, show_private: bool) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(String.concat(["=== ", file, " ===\n"]).as_str())
+    let mut types = StringBuilder.new()
+    for s in av.raw.structs {
+        if s.is_pub && !doc_is_made(s) && ast_str_eq(s.file_name.as_str(), file) {
+            types.push_str(av_struct(av, s, false).as_str())
+        }
+    }
+    for e in av.raw.enums {
+        if e.is_pub && !tc_is_error_set(e.name.as_str()) && ast_str_eq(e.file_name.as_str(), file) {
+            types.push_str(av_enum(av, e, false).as_str())
+        }
+    }
+    if types.len() > 0 {
+        sb.push_str("\n")
+        sb.push_str(types.finish().as_str())
+    }
+    let mut hidden: i64 = 0
+    let mut hidden_uses: Vec<String> = Vec.new()
+    for f in av.fns {
+        if ast_str_eq(f.file.as_str(), file) && f.is_pub {
+            sb.push_str("\n")
+            sb.push_str(av_fn_text(av, f).as_str())
+        } else if ast_str_eq(f.file.as_str(), file) {
+            hidden = hidden + 1
+            av_add(inout hidden_uses, f.caps)
+        }
+    }
+    if hidden > 0 && !show_private {
+        sb.push_str(String.concat(["\nprivate functions: ", hidden.to_string().as_str(), ", using [", av_join(av_sorted(hidden_uses), ", ").as_str(), "] (--show-private lists them)\n"]).as_str())
+    } else if hidden > 0 {
+        sb.push_str("\nprivate functions\n")
+        for f in av.fns {
+            if ast_str_eq(f.file.as_str(), file) && !f.is_pub {
+                sb.push_str("  ")
+                av_pad(inout sb, f.name.as_str(), 38)
+                sb.push_str(String.concat([" uses [", av_join(f.caps, ", ").as_str(), "]", if f.has_unsafe { ", unsafe" } else { "" }, "\n"]).as_str())
+            }
+        }
+    }
+    let mut title = "\nwith\n"
+    for w in av.withs {
+        if ast_str_eq(w.file.as_str(), file) {
+            sb.push_str(title)
+            title = ""
+            sb.push_str(String.concat(["  ", w.fn_name.as_str(), ", line ", w.line.to_string().as_str(), ": ", w.cap.as_str(), " is ", if w.is_inout { "inout " } else { "" }, w.ty.as_str(), ", which uses [", av_join(w.caps, ", ").as_str(), "]\n"]).as_str())
+        }
+    }
+    title = "\nunsafe\n"
+    for u in av.unsafes {
+        if ast_str_eq(u.file.as_str(), file) {
+            sb.push_str(title)
+            title = ""
+            let place = String.concat(["  ", if u.fn_name.len() > 0 { u.fn_name.as_str() } else { "the file" }, ", line ", u.line.to_string().as_str(), ": ", u.kind.as_str()])
+            av_pad(inout sb, place.as_str(), 47)
+            sb.push_str(String.concat([" ", av_line(av, file, u.line).as_str(), "\n"]).as_str())
+        }
+    }
+    return sb.finish()
+}
+
+fn av_module_json(av: Av, file: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    av_json_str(inout sb, "module", file)
+    let mut types: Vec<String> = Vec.new()
+    for s in av.raw.structs {
+        if s.is_pub && !doc_is_made(s) && ast_str_eq(s.file_name.as_str(), file) {
+            types.push(av_struct(av, s, true))
+        }
+    }
+    for e in av.raw.enums {
+        if e.is_pub && !tc_is_error_set(e.name.as_str()) && ast_str_eq(e.file_name.as_str(), file) {
+            types.push(av_enum(av, e, true))
+        }
+    }
+    av_json_raw(inout sb, "types", av_list(types).as_str())
+    let mut open: Vec<String> = Vec.new()
+    let mut own: Vec<String> = Vec.new()
+    for f in av.fns {
+        if ast_str_eq(f.file.as_str(), file) {
+            if f.is_pub { open.push(av_fn_json(av, f)) } else { own.push(av_fn_json(av, f)) }
+        }
+    }
+    av_json_raw(inout sb, "pub_fns", av_list(open).as_str())
+    av_json_raw(inout sb, "private_fns", av_list(own).as_str())
+    let mut withs: Vec<String> = Vec.new()
+    for w in av.withs {
+        if ast_str_eq(w.file.as_str(), file) {
+            let mut wb = StringBuilder.new()
+            av_json_str(inout wb, "enclosing_fn", w.fn_name.as_str())
+            av_json_raw(inout wb, "line", w.line.to_string().as_str())
+            av_json_str(inout wb, "cap_name", w.cap.as_str())
+            av_json_str(inout wb, "impl_ty", w.ty.as_str())
+            av_json_bool(inout wb, "is_inout", w.is_inout)
+            av_json_strs(inout wb, "digested_caps", w.caps)
+            withs.push(av_object(wb))
+        }
+    }
+    av_json_raw(inout sb, "cap_bindings", av_list(withs).as_str())
+    let mut unsafes: Vec<String> = Vec.new()
+    for u in av.unsafes {
+        if ast_str_eq(u.file.as_str(), file) {
+            let mut ub = StringBuilder.new()
+            av_json_str(inout ub, "kind", u.kind.as_str())
+            av_json_str(inout ub, "enclosing_fn", u.fn_name.as_str())
+            av_json_raw(inout ub, "line", u.line.to_string().as_str())
+            av_json_str(inout ub, "detail", av_line(av, file, u.line).as_str())
+            unsafes.push(av_object(ub))
+        }
+    }
+    av_json_raw(inout sb, "unsafe_items", av_list(unsafes).as_str())
+    return av_object(sb)
+}
+
+// The view of the packages in `roots`, or of everything if that is one empty text. `raw` is the program
+// as parsed, `prog` after the checks, `texts` the lines of each file. `proofs` and `tests` say what is
+// known about the contract of a function, by its name in `prog`.
+pub fn audit_view(
+    raw: Program,
+    prog: Program,
+    roots: Vec<String>,
+    texts: Map<String, Vec<String>>,
+    proofs: Map<String, String>,
+    tests: Map<String, String>,
+    show_private: bool,
+    as_json: bool,
+) -> String uses [Alloc] {
+    let mut files: Map<String, AvFile> = Map.new()
+    let mut names: Vec<String> = Vec.new()
+    for name in raw.src_files {
+        let mut is_in = false
+        for root in roots {
+            is_in = is_in || doc_is_in(name.as_str(), root.as_str())
+        }
+        match texts.get(name) {
+            Some(lines) => {
+                if is_in && !files.contains(name) {
+                    let _ = files.insert(name, av_file(lines))
+                    names.push(name)
+                }
+            },
+            None => {},
+        }
+    }
+    let cx = tc_new(prog, tc_sig_map())
+    let mut av = Av(raw: raw, prog: prog, cx: cx, files: files, fns: Vec.new(), unsafes: Vec.new(), withs: Vec.new())
+    for s in raw.statics {
+        if s.is_mut && files.contains(s.file_name) {
+            av.unsafes.push(AvUnsafe(kind: "static mut".to_string(), fn_name: "".to_string(), file: s.file_name, line: s.decl_line + 1))
+        }
+    }
+    for x in raw.extern_fns {
+        if files.contains(x.file_name) {
+            av.unsafes.push(AvUnsafe(kind: "extern fn".to_string(), fn_name: "".to_string(), file: x.file_name, line: x.decl_line + 1))
+        }
+    }
+    let errs = av_all_fn_errs(prog, cx)
+    let mut contracted: i64 = 0
+    for i in 0..raw.fns.len() {
+        let f = raw.fns[i]
+        if av_is_own(f, f.name.as_str()) && files.contains(f.file_name) {
+            contracted = contracted + (if f.req_len > 0 || f.ens_len > 0 { 1 } else { 0 })
+            av_collect_fn(inout av, i, errs[i], proofs, tests)
+        }
+    }
+    let mut out: Vec<String> = Vec.new()
+    for name in names {
+        out.push(if as_json { av_module_json(av, name.as_str()) } else { av_module_text(av, name.as_str(), show_private) })
+    }
+    if !as_json {
+        return av_join(out, "\n")
+    }
+    let mut sb = StringBuilder.new()
+    av_json_bool(inout sb, "ok", true)
+    av_json_raw(inout sb, "fns", av.fns.len().to_string().as_str())
+    av_json_raw(inout sb, "contracted_fns", contracted.to_string().as_str())
+    av_json_raw(inout sb, "unsafe_blocks", ast_count_unsafe_blocks(raw).to_string().as_str())
+    av_json_raw(inout sb, "modules", av_list(out).as_str())
+    return String.concat([av_object(sb).as_str(), "\n"])
+}

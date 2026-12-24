@@ -387,15 +387,10 @@ def check_compliance(source: str, lang: str, compliance: dict) -> list[str]:
 
 
 def ensure_faro_binary(repo_root: Path) -> Path:
-    """Locate target/debug/faro, building `faro-cli` with cargo if absent."""
-    bin_path = repo_root / "target" / "debug" / "faro"
-    if bin_path.is_file() and os.access(bin_path, os.X_OK):
-        return bin_path
-    subprocess.run(
-        ["cargo", "build", "--locked", "-p", "faro-cli"],
-        cwd=repo_root,
-        check=True,
-    )
+    """Locate build/faroc, and bootstrap it with make if absent."""
+    bin_path = repo_root / "build" / "faroc"
+    if not os.access(bin_path, os.X_OK):
+        subprocess.run(["make", "build/faroc"], cwd=repo_root, check=True, stdout=subprocess.DEVNULL)
     if not bin_path.is_file():
         raise FileNotFoundError(f"Expected built binary at {bin_path}")
     return bin_path
@@ -443,7 +438,7 @@ def check_faro_source(
                 raise ValueError(f"Expected JSON object, got {type(payload).__name__}")
             compiler_ok = bool(payload.get("ok", False)) and proc.returncode == 0
             elapsed_ms = int(payload.get("elapsed_ms", wall_ms))
-            raw_diags = payload.get("diagnostics", [])
+            raw_diags = payload.get("errors", [])
             if isinstance(raw_diags, list):
                 diagnostics = raw_diags
         except (json.JSONDecodeError, ValueError, TypeError) as exc:

@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +16,11 @@ if __package__ in (None, ""):
     _repo_root_hint = str(Path(__file__).resolve().parents[2])
     if _repo_root_hint not in sys.path:
         sys.path.insert(0, _repo_root_hint)
+
+try:
+    from tools.phase0a.checker import ensure_faro_binary
+except ImportError:
+    from phase0a.checker import ensure_faro_binary
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STUDY_DIR = REPO_ROOT / "bench" / "audit_study"
@@ -43,26 +47,6 @@ GROUP_ALIASES = {
     "rust": "control",
     "rust_baseline": "control",
 }
-
-
-def ensure_faro_binary(repo_root: Path) -> Path:
-    """Locate `target/debug/faro`, building `faro-cli` via cargo if absent."""
-    bin_path = repo_root / "target" / "debug" / "faro"
-    if bin_path.is_file() and os.access(bin_path, os.X_OK):
-        return bin_path
-    env = os.environ.copy()
-    env.pop("RUSTFLAGS", None)
-    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    subprocess.run(
-        ["cargo", "build", "--locked", "-p", "faro-cli"],
-        cwd=repo_root,
-        env=env,
-        timeout=60,
-        check=True,
-    )
-    if not bin_path.is_file():
-        raise FileNotFoundError(f"Expected built binary at {bin_path}")
-    return bin_path
 
 
 def _normalize_modules(defects_spec: dict[str, Any]) -> dict[str, dict[str, Any]]:

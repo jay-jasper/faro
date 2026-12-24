@@ -1,12 +1,10 @@
 import contextlib
 import io
 import json
-import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -14,7 +12,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFECTS_PATH = REPO_ROOT / "bench" / "audit_study" / "defects.json"
 
 from audit_study.score_study import (  # noqa: E402
-    ensure_faro_binary,
     main,
     render_markdown,
     score_study,
@@ -389,27 +386,6 @@ class TestAuditStudyKit(unittest.TestCase):
             any("four_questions" in r for r in rep_no_4q["reasons"]),
             rep_no_4q["reasons"],
         )
-
-    def test_ensure_faro_binary_strips_rustflags_on_build(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_root = Path(tmp)
-            bin_path = tmp_root / "target" / "debug" / "faro"
-
-            def fake_run(cmd, cwd=None, env=None, timeout=None, check=None):
-                self.assertEqual(cmd, ["cargo", "build", "--locked", "-p", "faro-cli"])
-                self.assertNotIn("RUSTFLAGS", env)
-                self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
-                self.assertEqual(timeout, 60)
-                bin_path.parent.mkdir(parents=True, exist_ok=True)
-                bin_path.write_text("#!/bin/sh\n", encoding="utf-8")
-
-            with patch.dict(
-                os.environ,
-                {"RUSTFLAGS": "-D warnings", "CARGO_ENCODED_RUSTFLAGS": "-D\x1fwarnings"},
-            ):
-                with patch("audit_study.score_study.subprocess.run", side_effect=fake_run):
-                    resolved = ensure_faro_binary(tmp_root)
-            self.assertEqual(resolved, bin_path)
 
 
 if __name__ == "__main__":
