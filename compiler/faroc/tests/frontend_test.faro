@@ -532,9 +532,9 @@ fn test_project_expand_input_paths() {
     assert(test_files.len() == 4)
     assert(ast_str_eq(test_files[3].as_str(), "std/core/tests/core_test.faro"))
 
-    let pkg_files = expand_no_error(["compiler/faro_pkg".to_string()], false)
+    let pkg_files = expand_no_error(["std/http".to_string()], false)
     assert(pkg_files.len() >= 2)
-    assert(pkg_files[0].as_str().starts_with("compiler/faro_diag/src/"))
+    assert(pkg_files[0].as_str().starts_with("std/net/src/"))
 }
 
 fn helper_res_unit(flag: bool) -> Result<(), IoErr> {
@@ -1662,26 +1662,26 @@ fn test_project_git_manifest_and_lockfile() {
 
     let mut count1: usize = 0
     let mut err1 = "".to_string()
-    let lock1 = proj_generate_lockfile("compiler/faro_pkg", inout count1, inout err1)
+    let lock1 = proj_generate_lockfile("std/http", inout count1, inout err1)
     assert(err1.len() == 0)
     assert(count1 == 2)
     assert(lock1.as_str().contains("version = 1"))
-    assert(lock1.as_str().contains("name = \"faro_diag_selfhost\""))
-    assert(lock1.as_str().contains("name = \"faro_pkg_selfhost\""))
-    assert(lock1.as_str().contains("source = \"../faro_diag\""))
+    assert(lock1.as_str().contains("name = \"std_net\""))
+    assert(lock1.as_str().contains("name = \"std_http\""))
+    assert(lock1.as_str().contains("source = \"../net\""))
 
     let mut count2: usize = 0
     let mut err2 = "".to_string()
-    let lock2 = proj_generate_lockfile("compiler/faro_pkg", inout count2, inout err2)
+    let lock2 = proj_generate_lockfile("std/http", inout count2, inout err2)
     assert(err2.len() == 0)
     assert(ast_str_eq(lock1.as_str(), lock2.as_str()))
 
     let mut err3 = "".to_string()
-    let sbom = proj_generate_sbom("compiler/faro_pkg", inout err3)
+    let sbom = proj_generate_sbom("std/http", inout err3)
     assert(err3.len() == 0)
     assert(sbom.as_str().contains("\"bomFormat\":\"CycloneDX\""))
-    assert(sbom.as_str().contains("\"name\":\"faro_diag_selfhost\",\"version\":\"0.1.0\""))
-    assert(ast_str_eq(proj_generate_sbom("compiler/faro_pkg", inout err3).as_str(), sbom.as_str()))
+    assert(sbom.as_str().contains("\"name\":\"std_net\",\"version\":\"0.1.0\""))
+    assert(ast_str_eq(proj_generate_sbom("std/http", inout err3).as_str(), sbom.as_str()))
 }
 
 @test

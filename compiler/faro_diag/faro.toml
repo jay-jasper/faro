@@ -1,4 +1,0 @@
-[package]
-name = "faro_diag_selfhost"
-version = "0.1.0"
-kind = "lib"

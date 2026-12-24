@@ -109,6 +109,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - An operator or method that a generic function uses on its type parameter is looked up for each type that the function is called with. `max(p, q)` on structs passed `faroc check` and failed in the C compiler, as did `==` on them, which works now, and a struct as the key of a `Map`.
 - `run` and `test` leave no C file in the temporary directory when the C compiler fails.
+- The packages `compiler/faro_syntax`, `faro_check`, `faro_audit`, `faro_fmt`, `faro_pkg` and `faro_diag` are gone. They were the first versions of what `faroc` does.
 - Functions that no generated program called are gone from the runtime (`faro_store_*`, `faro_shared_*`, `faro_str_fmt` and others).
 - `--emit=wasi` compiles `is_some`, `is_none`, `Store`, and `None` or `[]` as an argument whose type a later argument decides.
 - `Option<str>` where `Option<String>` is wanted, and the same inside `Result`, function types and generic structs, passed `faroc check` and then failed in the C compiler.

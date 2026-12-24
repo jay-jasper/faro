@@ -1,8 +1,0 @@
-[package]
-name = "faro_pkg_selfhost"
-version = "0.1.0"
-kind = "bin"
-contracts = "pub"
-
-[dependencies]
-faro_diag_selfhost = { path = "../faro_diag" }
