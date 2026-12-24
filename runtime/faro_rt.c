@@ -64,6 +64,7 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -2782,11 +2783,48 @@ static void faro_prof_allow(bool is_on) {
     (void)pthread_sigmask(is_on ? SIG_UNBLOCK : SIG_BLOCK, &set, NULL);
 }
 
+#if defined(__linux__)
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+static bool faro_prof_is_on;
+/* A timer of the whole process looks at whichever thread the kernel picks, so each thread has its
+ * own. By system call, because older C libraries keep timer_create in a library of its own. */
+static _Thread_local int faro_prof_timer = -1;
+
+static void faro_prof_watch(bool is_on) {
+    if (!is_on && faro_prof_timer >= 0) {
+        (void)syscall(SYS_timer_delete, faro_prof_timer);
+        faro_prof_timer = -1;
+    }
+    if (!is_on || !faro_prof_is_on) {
+        return;
+    }
+    struct sigevent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.sigev_notify = SIGEV_THREAD_ID;
+    ev.sigev_signo = SIGPROF;
+    ev.sigev_notify_thread_id = (pid_t)syscall(SYS_gettid);
+    struct itimerspec every;
+    every.it_interval.tv_sec = 0;
+    every.it_interval.tv_nsec = 1000000;
+    every.it_value = every.it_interval;
+    if (syscall(SYS_timer_create, CLOCK_THREAD_CPUTIME_ID, &ev, &faro_prof_timer) != 0 || syscall(SYS_timer_settime, faro_prof_timer, 0, &every, NULL) != 0) {
+        fprintf(stderr, "faro: no profile of a thread: %s\n", strerror(errno));
+    }
+}
+#else
+static void faro_prof_watch(bool is_on) {
+    (void)is_on;
+}
+#endif
+
 static void *faro_parallel_worker(void *raw) {
     FaroParallelArg *arg = (FaroParallelArg *)raw;
     /* The first use of thread-local memory may allocate, and the profile timer must not do that. */
     faro_prof_top = NULL;
     faro_prof_allow(true);
+    faro_prof_watch(true);
     arg->fn(arg->env);
     if (arg->env != NULL) {
         faro_rc_dec(arg->env);
@@ -2796,6 +2834,7 @@ static void *faro_parallel_worker(void *raw) {
         faro_rt_yield();
     }
     faro_loop_close();
+    faro_prof_watch(false);
     atomic_store_explicit(&arg->is_done, true, memory_order_release);
     return NULL;
 }
@@ -5142,9 +5181,11 @@ static int faro_prof_cmp(const void *a, const void *b) {
 
 /* Writes `outer;inner count` lines, which flame graph tools read. */
 static void faro_prof_write(void) {
+#if !defined(__linux__)
     struct itimerval off;
     memset(&off, 0, sizeof(off));
     (void)setitimer(ITIMER_PROF, &off, NULL);
+#endif
     (void)signal(SIGPROF, SIG_IGN);
     size_t used = atomic_load(&faro_prof_used);
     size_t end = used < FARO_PROF_CAP ? used : FARO_PROF_CAP;
@@ -5203,11 +5244,16 @@ void faro_prof_start(const char *out, const char *const *names) {
     (void)sigemptyset(&act.sa_mask);
     (void)sigaction(SIGPROF, &act, NULL);
     (void)atexit(faro_prof_write);
+#if defined(__linux__)
+    faro_prof_is_on = true;
+    faro_prof_watch(true);
+#else
     struct itimerval every;
     every.it_interval.tv_sec = 0;
     every.it_interval.tv_usec = 1000;
     every.it_value = every.it_interval;
     (void)setitimer(ITIMER_PROF, &every, NULL);
+#endif
 }
 #else
 void faro_prof_start(const char *out, const char *const *names) {

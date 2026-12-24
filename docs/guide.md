@@ -331,7 +331,13 @@ not after an assignment to a field elsewhere.
 ### Values that must be given back (`unique`)
 
 A `unique struct` is never copied, and every path has to consume it by passing it to a `take` parameter.
-If it has a method `discard(take self)`, then `fail` and `?` call that on the way out.
+If it has a method `discard(take self)`, then `fail` and `?` call that on the way out, also for a value that came in as a `take` parameter.
+
+- A parameter without `take` only looks at the value, and the caller still has it afterwards. `inout` may also change it.
+- A struct with a unique value in a field is a `unique struct` too. In a function that got the whole with `take`, each such field has to be given away.
+- An enum, `Option`, `Vec`, `Store` or tuple with a unique value in it follows the same rules. `match` and `for` leave such a value where it is, unless the body gives a part of it away; then they take the whole. `for d in list { d.close() }` is how a list ends.
+- With `inout self` a method may give a field away if it puts a new value there: `let old = self.conn`, `self.conn = open()`, `old.close()`.
+- A generic function can get a unique value if it treats its `T` like one: it must not return `x` twice or forget it.
 
 ```faro
 unique struct Lease {

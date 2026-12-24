@@ -192,8 +192,27 @@ struct ChkVar {
     is_consumed: bool,
     // The variable whose place this one stands for; that one rests until this one is gone.
     lent_by: String,
-    // `self` without `take`: the caller still has it.
+    // Someone else still has it, so it cannot be given away here.
     is_borrowed: bool,
+    // An `inout` parameter: given away, it needs a new value before the function ends.
+    is_lent: bool,
+    // `x.f`, a field of the variable before it that holds a unique value.
+    is_field: bool,
+    // The `match` or `for` that gave this name to a part of a value and left the value where it was.
+    from_look: i64,
+    // The elements that a loop has not reached yet.
+    is_rest: bool,
+    // The variables with unique values that this closure uses; it is of no use once one of them is gone.
+    sees: Vec<usize>,
+}
+
+// How a name comes to a unique value.
+enum ChkHold {
+    Owned,
+    // A `take` parameter. A `unique struct` may end here, so only its fields have to go on.
+    Taken,
+    Borrowed,
+    Lent,
 }
 
 // What a failing `?` (an expression) or a `fail` (a statement) has to give up before it leaves.
@@ -224,6 +243,15 @@ struct ChkCtx {
     err_col: i64,
     ret_ty: TypeRef,
     releases: Vec<ChkRelease>,
+    // The types whose values can only be moved, without type arguments. Empty in most programs.
+    uniq: Vec<String>,
+    // The first variable of the function or closure around this point.
+    fn_base: usize,
+    looks: i64,
+    // The `match` or `for` that has to take what it looks at, because an arm gives a part of it away.
+    look_to_own: i64,
+    // Generic functions that got a unique value.
+    generic_calls: Vec<i64>,
 }
 
 fn chk_has_err(ctx: ChkCtx) -> bool {
@@ -271,6 +299,11 @@ fn chk_push_var_full(
         is_consumed: false,
         lent_by: "".to_string(),
         is_borrowed: false,
+        is_lent: false,
+        is_field: false,
+        from_look: 0,
+        is_rest: false,
+        sees: Vec.new(),
     ))
 }
 
@@ -861,109 +894,370 @@ pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
     return CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())
 }
 
-fn chk_infer_unique_type(prog: Program, ctx: ChkCtx, ty: TypeRef, has_ty: bool, expr_id: i64) -> String uses [Alloc] {
-    if has_ty {
-        if ty.kind == TypeKind.TyNamed && chk_is_unique_struct_name(prog, ty.name.as_str()) {
-            return ty.name.as_str().to_string()
+fn chk_ty(prog: Program, expr_id: i64) -> String {
+    if expr_id < 0 || usize.from_i64(expr_id) >= prog.expr_ty.len() {
+        return "".to_string()
+    }
+    return prog.expr_ty[usize.from_i64(expr_id)]
+}
+
+// Whether a value of type `t` has a unique value in it.
+fn chk_holds(uniq: Vec<String>, t: str) -> bool uses [Alloc] {
+    if uniq.is_empty() || t.len() == 0 {
+        return false
+    }
+    let head = tc_head(t)
+    if chk_has_str(uniq, head) {
+        return true
+    }
+    // These only say where a value is.
+    if ",Handle,Slice,static Slice,fn,Ptr,MutPtr,Volatile,".contains(String.concat([",", head, ","]).as_str()) {
+        return false
+    }
+    for a in tc_args(t) {
+        if chk_holds(uniq, a.as_str()) {
+            return true
         }
-        return "".to_string()
     }
-    if expr_id < 0 {
-        return "".to_string()
+    return false
+}
+
+// Containers that hand out copies of what they hold, or drop it.
+fn chk_is_sharing(head: str) -> bool uses [Alloc] {
+    return ",Shared,Signal,Map,Atomic,Mutex,SpinLock,".contains(String.concat([",", head, ","]).as_str())
+}
+
+// The unique structs, and the enums that hold one of them.
+fn chk_unique_types(prog: Program) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    for sd in prog.structs {
+        if sd.is_unique {
+            out.push(sd.name)
+        }
     }
+    let mut is_done = out.is_empty()
+    while !is_done {
+        is_done = true
+        for ed in prog.enums {
+            for vi in 0..ed.var_len {
+                let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)]
+                for fi in 0..v.field_len {
+                    if !chk_has_str(out, ed.name.as_str()) && chk_holds(out, tc_ty(prog, prog.fields[usize.from_i64(v.field_start + fi)].ty).as_str()) {
+                        out.push(ed.name)
+                        is_done = false
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn chk_struct_idx(prog: Program, name: str) -> i64 {
+    for i in 0..prog.structs.len() {
+        if ast_str_eq(prog.structs[i].name.as_str(), name) {
+            return i64.from_usize(i)
+        }
+    }
+    return -1
+}
+
+// Adds a name for a value of type `ty`, and after it one for each field with a unique value, since
+// those can be given away one by one.
+fn chk_push_typed(prog: Program, inout ctx: ChkCtx, name: str, is_mut: bool, ty: str, hold: ChkHold, from_look: i64) uses [Alloc] {
+    let n = ctx.vars.len()
+    let is_unique = chk_holds(ctx.uniq, ty)
+    chk_push_var_full(inout ctx, name, is_mut, is_unique, ty, hold == ChkHold.Owned)
+    if !is_unique || ctx.vars.len() == n {
+        return
+    }
+    let head = tc_head(ty)
+    let is_own = chk_is_unique_struct_name(prog, head)
+    let is_whole = is_own || chk_struct_idx(prog, head) < 0 || ast_str_eq(head, "Store")
+    let has = hold == ChkHold.Owned || hold == ChkHold.Taken
+    ctx.vars[n].is_borrowed = hold == ChkHold.Borrowed
+    ctx.vars[n].is_lent = hold == ChkHold.Lent
+    ctx.vars[n].from_look = from_look
+    // Nothing takes a Store or a register block apart, so a function that got one may let it end.
+    ctx.vars[n].is_local = has && is_whole && (hold == ChkHold.Owned || !(is_own || ast_str_eq(head, "Store")))
+    if ast_str_eq(head, "Store") || ast_str_eq(head, "Mmio") || chk_struct_idx(prog, head) < 0 {
+        return
+    }
+    let sd = prog.structs[usize.from_i64(chk_struct_idx(prog, head))]
+    let names = chk_collect_tparams(prog, sd.tp_start, sd.tp_len)
+    for i in 0..sd.field_len {
+        let f = prog.fields[usize.from_i64(sd.field_start + i)]
+        let field_ty = tc_subst(tc_ty(prog, f.ty).as_str(), names, tc_args(ty))
+        if chk_holds(ctx.uniq, field_ty.as_str()) {
+            let mut part = ctx.vars[n]
+            part.name = String.concat([name, ".", f.name.as_str()])
+            part.unique_type = field_ty
+            part.is_field = true
+            part.is_local = has && (hold == ChkHold.Taken || !is_own) && !ast_str_eq(tc_head(field_ty.as_str()), "Mmio")
+            ctx.vars.push(part)
+        }
+    }
+}
+
+// The field `name` of the variable at `at`, if it can be given away by itself, or -1.
+fn chk_field_var(ctx: ChkCtx, at: usize, name: str) -> i64 uses [Alloc] {
+    let whole = String.concat([ctx.vars[at].name.as_str(), ".", name])
+    let mut i = at + 1
+    while i < ctx.vars.len() && ctx.vars[i].is_field {
+        if ast_str_eq(ctx.vars[i].name.as_str(), whole.as_str()) {
+            return i64.from_usize(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The variables with unique values that a closure, or another name for one, uses.
+fn chk_seen_by(prog: Program, ctx: ChkCtx, expr_id: i64) -> Vec<usize> uses [Alloc] {
+    let mut out: Vec<usize> = Vec.new()
+    let name = if expr_id >= 0 && prog.exprs[usize.from_i64(expr_id)].kind == ExprKind.ExprIdent { prog.exprs[usize.from_i64(expr_id)].name } else { "".to_string() }
+    let at = chk_find_var(ctx, name.as_str())
+    if at >= 0 {
+        return ctx.vars[usize.from_i64(at)].sees
+    }
+    if name.as_str().starts_with("__closure_") {
+        let mut around: Vec<TcVar> = Vec.new()
+        for v in ctx.vars {
+            if v.is_unique && !v.is_field {
+                around.push(TcVar(name: v.name, ty: v.unique_type))
+            }
+        }
+        let mut inner: Vec<String> = Vec.new()
+        let mut held: Vec<String> = Vec.new()
+        let mut unused: Vec<TypeRef> = Vec.new()
+        cg_collect_free_expr(prog, expr_id, tc_as_vars(around), inout inner, inout held, inout unused)
+        for h in held {
+            out.push(usize.from_i64(chk_find_var(ctx, h.as_str())))
+        }
+    }
+    return out
+}
+
+fn chk_check_whole(inout ctx: ChkCtx, at: usize, line: i64) uses [Alloc] {
+    let mut i = at + 1
+    while !ctx.vars[at].is_field && i < ctx.vars.len() && ctx.vars[i].is_field {
+        if ctx.vars[i].is_moved {
+            chk_set_err(inout ctx, chk_uaf_err(ctx.vars[i].name.as_str()), line, 0)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn chk_borrowed_err(name: str) -> String uses [Alloc] {
+    return String.concat(["E_USE_AFTER_MOVE: '", name, "' is only borrowed here; a function can give away what it made itself or got as a 'take' parameter"])
+}
+
+fn chk_lost_err() -> String uses [Alloc] {
+    return "E_UNIQUE_NOT_CONSUMED: nothing keeps this unique value; give it a name and consume it, or pass it to a 'take' parameter".to_string()
+}
+
+fn chk_overwrite_err(name: str) -> String uses [Alloc] {
+    return String.concat(["E_UNIQUE_NOT_CONSUMED: this assignment loses the unique value in '", name, "'; give that one away first"])
+}
+
+fn chk_give_away(inout ctx: ChkCtx, at: usize, line: i64) uses [Alloc] {
+    let v = ctx.vars[at]
+    if at < ctx.fn_base {
+        chk_set_err(inout ctx, String.concat(["E_USE_AFTER_MOVE: '", v.name.as_str(), "' belongs to the code around this closure; a closure may run twice and cannot give it away"]), line, 0)
+        return
+    }
+    if v.is_borrowed {
+        ctx.look_to_own = v.from_look
+        chk_set_err(inout ctx, chk_borrowed_err(v.name.as_str()), line, 0)
+        return
+    }
+    chk_check_whole(inout ctx, at, line)
+    if !chk_has_err(ctx) {
+        chk_mark_at(inout ctx, at, true)
+    }
+}
+
+// The value at `at` with all its fields has gone, or there is a new one.
+fn chk_mark_at(inout ctx: ChkCtx, at: usize, is_gone: bool) {
+    ctx.vars[at].is_moved = is_gone
+    ctx.vars[at].is_consumed = is_gone
+    let mut root = at
+    while ctx.vars[root].is_field {
+        root = root - 1
+    }
+    for k in root + 1..ctx.vars.len() {
+        for seen in ctx.vars[k].sees {
+            ctx.vars[k].is_moved = ctx.vars[k].is_moved || seen == root
+        }
+    }
+    let mut i = at + 1
+    while !ctx.vars[at].is_field && i < ctx.vars.len() && ctx.vars[i].is_field {
+        ctx.vars[i].is_moved = is_gone
+        ctx.vars[i].is_consumed = is_gone
+        i = i + 1
+    }
+}
+
+// `at(i)` and the like show a value and leave it where it is.
+fn chk_is_look(prog: Program, expr_id: i64) -> bool uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
-    if e.kind == ExprKind.ExprStructLit {
-        if chk_is_unique_struct_name(prog, e.name.as_str()) {
-            return e.name.as_str().to_string()
-        }
-        return "".to_string()
+    if e.kind == ExprKind.ExprCall {
+        return ast_str_eq(chk_ident_name(prog, e.left).as_str(), "Store__get")
     }
+    if e.kind != ExprKind.ExprMethod || !",at,at_mut,get,get_mut,".contains(String.concat([",", e.name.as_str(), ","]).as_str()) {
+        return false
+    }
+    let head = tc_head(chk_ty(prog, e.left).as_str()).to_string()
+    return ast_str_eq(head.as_str(), "Vec") || ast_str_eq(head.as_str(), "Store") || ast_str_eq(head.as_str(), "Slice")
+}
+
+// Whether the value of an expression stays somewhere, in a variable, a field or a list.
+fn chk_is_place(prog: Program, ctx: ChkCtx, expr_id: i64) -> bool uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
     if e.kind == ExprKind.ExprIdent {
-        let vidx = chk_find_var(ctx, e.name.as_str())
-        if vidx >= 0 && ctx.vars[usize.from_i64(vidx)].is_unique {
-            return ctx.vars[usize.from_i64(vidx)].unique_type.as_str().to_string()
-        }
-        return "".to_string()
+        return chk_find_var(ctx, e.name.as_str()) >= 0 || chk_find_static_idx(prog, e.name.as_str()) >= 0
     }
-    if e.kind == ExprKind.ExprCall && e.left >= 0 {
-        let callee = prog.exprs[usize.from_i64(e.left)]
-        if callee.kind == ExprKind.ExprIdent {
-            let fidx = chk_find_fn_idx(prog, callee.name.as_str())
-            if fidx >= 0 {
-                let rty = prog.fns[usize.from_i64(fidx)].ret_ty
-                if rty.kind == TypeKind.TyNamed && chk_is_unique_struct_name(prog, rty.name.as_str()) {
-                    return rty.name.as_str().to_string()
+    if e.kind == ExprKind.ExprField {
+        return chk_is_place(prog, ctx, e.left)
+    }
+    return e.kind == ExprKind.ExprIndex || chk_is_look(prog, expr_id)
+}
+
+// `x.f`: whether both are still there, and what giving it away means for `x`.
+fn chk_check_field(prog: Program, inout ctx: ChkCtx, at: usize, field: str, is_unique: bool, line: i64, is_move: bool) uses [Alloc] {
+    let v = ctx.vars[at]
+    chk_check_lent(inout ctx, i64.from_usize(at), v.name.as_str(), line)
+    if v.is_moved {
+        chk_set_err(inout ctx, chk_uaf_err(v.name.as_str()), line, 0)
+    }
+    if chk_has_err(ctx) || !is_unique {
+        return
+    }
+    let part = chk_field_var(ctx, at, field)
+    if part < 0 {
+        if is_move {
+            ctx.look_to_own = v.from_look
+            chk_set_err(inout ctx, chk_borrowed_err(String.concat([v.name.as_str(), ".", field]).as_str()), line, 0)
+        }
+        return
+    }
+    let ui = usize.from_i64(part)
+    if ctx.vars[ui].is_moved || (is_move && ctx.vars[ui].is_consumed) {
+        chk_set_err(inout ctx, chk_uaf_err(ctx.vars[ui].name.as_str()), line, 0)
+    } else if is_move {
+        chk_give_away(inout ctx, ui, line)
+    }
+}
+
+// The parameters of what a call runs, as far as they are known.
+struct ChkSig {
+    start: i64,
+    len: i64,
+    // A function of the compiler's own, whose parameters do not say 'take'.
+    is_made: bool,
+}
+
+fn chk_call_sig(prog: Program, inout ctx: ChkCtx, e: ExprNode) -> ChkSig uses [Alloc] {
+    let none = ChkSig(start: 0, len: 0, is_made: false)
+    if e.left < 0 || ctx.uniq.is_empty() {
+        return none
+    }
+    let recv = prog.exprs[usize.from_i64(e.left)]
+    let is_name = recv.kind == ExprKind.ExprIdent && chk_find_var(ctx, recv.name.as_str()) < 0 && chk_find_static_idx(prog, recv.name.as_str()) < 0
+    let mut fidx: i64 = -1
+    if e.kind == ExprKind.ExprCall {
+        if !is_name {
+            return none
+        }
+        fidx = chk_find_fn_idx(prog, recv.name.as_str())
+    } else {
+        let ty = if is_name { recv.name } else { chk_ty(prog, e.left) }
+        fidx = chk_find_fn_idx(prog, String.concat([tc_head(ty.as_str()), "__", e.name.as_str()]).as_str())
+        if fidx < 0 && !is_name && chk_holds(ctx.uniq, ty.as_str()) {
+            // A type parameter has the methods of its traits.
+            for m in prog.trait_methods {
+                if ast_str_eq(m.name.as_str(), e.name.as_str()) {
+                    return ChkSig(start: m.param_start, len: m.param_len, is_made: false)
                 }
             }
         }
-        return "".to_string()
     }
-    if e.kind == ExprKind.ExprMethod && e.left >= 0 {
-        let recv = prog.exprs[usize.from_i64(e.left)]
-        if recv.kind == ExprKind.ExprIdent {
-            let mut mname_sb = StringBuilder.new()
-            let vidx = chk_find_var(ctx, recv.name.as_str())
-            if vidx >= 0 && ctx.vars[usize.from_i64(vidx)].is_unique {
-                mname_sb.push_str(ctx.vars[usize.from_i64(vidx)].unique_type.as_str())
-            } else {
-                mname_sb.push_str(recv.name.as_str())
-            }
-            mname_sb.push_str("__")
-            mname_sb.push_str(e.name.as_str())
-            let fidx = chk_find_fn_idx(prog, mname_sb.finish().as_str())
-            if fidx >= 0 {
-                let rty = prog.fns[usize.from_i64(fidx)].ret_ty
-                if rty.kind == TypeKind.TyNamed && chk_is_unique_struct_name(prog, rty.name.as_str()) {
-                    return rty.name.as_str().to_string()
+    if fidx < 0 {
+        return none
+    }
+    let f = prog.fns[usize.from_i64(fidx)]
+    let is_made = ast_str_eq(f.file_name.as_str(), ast_made_file())
+    if f.tp_len > 0 && !is_made {
+        let mut has = chk_holds(ctx.uniq, chk_ty(prog, e.left).as_str())
+        for i in 0..e.arg_len {
+            has = has || chk_holds(ctx.uniq, chk_ty(prog, prog.expr_ids[usize.from_i64(e.arg_start + i)]).as_str())
+        }
+        if has {
+            ctx.generic_calls.push(fidx)
+        }
+    }
+    return ChkSig(start: f.param_start, len: f.param_len, is_made: is_made)
+}
+
+fn chk_has_self(prog: Program, sig: ChkSig) -> bool {
+    return sig.len > 0 && ast_str_eq(prog.params[usize.from_i64(sig.start)].name.as_str(), "self")
+}
+
+// The arguments of a call. Code that is not known here may keep what it gets.
+fn chk_check_args(prog: Program, inout ctx: ChkCtx, e: ExprNode, sig: ChkSig, line: i64) uses [Alloc] {
+    let skip: i64 = if e.kind == ExprKind.ExprMethod && chk_has_self(prog, sig) { 1 } else { 0 }
+    // A bare name moves once every argument has its value, so that a `?` in a later one still has it.
+    for is_late in [false, true] {
+        let mut i: i64 = 0
+        while i < e.arg_len && !chk_has_err(ctx) {
+            let arg_id = prog.expr_ids[usize.from_i64(e.arg_start + i)]
+            let arg = prog.exprs[usize.from_i64(arg_id)]
+            let is_name = arg.kind == ExprKind.ExprIdent
+            let is_known = skip + i < sig.len
+            let takes = !is_known || prog.params[usize.from_i64(sig.start + skip + i)].is_take || (sig.is_made && !(i == 0 && chk_has_self(prog, sig)))
+            if !is_late {
+                chk_check_expr_mode(prog, inout ctx, arg_id, line, takes && !is_name)
+            } else if is_name && takes {
+                chk_check_expr_mode(prog, inout ctx, arg_id, line, true)
+                if is_known && !sig.is_made && !chk_has_err(ctx) {
+                    chk_mark_var_moved(inout ctx, arg.name.as_str())
                 }
             }
+            i = i + 1
         }
-        return "".to_string()
     }
-    if e.kind == ExprKind.ExprIf {
-        let t = chk_infer_unique_type(prog, ctx, ty, false, e.right)
-        if t.len() > 0 {
-            return t
-        }
-        return chk_infer_unique_type(prog, ctx, ty, false, e.arg_start)
-    }
-    if e.kind == ExprKind.ExprBlock {
-        return chk_infer_unique_type(prog, ctx, ty, false, e.left)
-    }
-    if e.kind == ExprKind.ExprMatch && e.arg_len > 0 {
-        let arm = prog.match_arms[usize.from_i64(e.arg_start)]
-        return chk_infer_unique_type(prog, ctx, ty, false, arm.tail_expr)
-    }
-    return "".to_string()
 }
 
 fn chk_mark_var_moved(inout ctx: ChkCtx, name: str) {
     let vidx = chk_find_var(ctx, name)
     if vidx >= 0 {
-        let ui = usize.from_i64(vidx)
-        ctx.vars[ui].is_moved = true
-        ctx.vars[ui].is_consumed = true
+        chk_mark_at(inout ctx, usize.from_i64(vidx), true)
     }
-}
-
-fn chk_reset_var_unmoved(inout ctx: ChkCtx, idx: usize) {
-    ctx.vars[idx].is_moved = false
-    ctx.vars[idx].is_consumed = false
 }
 
 fn chk_check_unconsumed_from(inout ctx: ChkCtx, start_idx: usize, line: i64, col: i64) uses [Alloc] {
     if chk_has_err(ctx) {
         return
     }
-    let mut i = start_idx
+    // The code around a closure goes on after it.
+    let mut i = if start_idx < ctx.fn_base { ctx.fn_base } else { start_idx }
     while i < ctx.vars.len() {
         let v = ctx.vars[i]
         if v.is_local && v.is_unique && !v.is_consumed {
             chk_set_err(inout ctx, chk_unconsumed_err(v.name.as_str()), line, col)
             return
         }
+        if v.is_lent && v.is_moved && start_idx <= ctx.fn_base {
+            chk_set_err(inout ctx, chk_unfilled_err(v.name.as_str()), line, col)
+            return
+        }
         i = i + 1
     }
+}
+
+fn chk_unfilled_err(name: str) -> String uses [Alloc] {
+    return String.concat(["E_USE_AFTER_MOVE: '", name, "' was given away and needs a new value before the function ends, since the caller still has it"])
 }
 
 // Whether a `with` around this place gives the capability; the parser names its variables so.
@@ -985,11 +1279,34 @@ fn chk_release_at_exit(prog: Program, inout ctx: ChkCtx, is_stmt: bool, id: i64,
     }
     let mut names: Vec<String> = Vec.new()
     let mut i = ctx.vars.len()
-    while i > 0 {
+    while i > ctx.fn_base {
         i = i - 1
         let v = ctx.vars[i]
-        if v.is_local && v.is_unique && !v.is_consumed {
-            let fidx = chk_find_fn_idx(prog, tc_cat(v.unique_type.as_str(), "__discard", "", "", "").as_str())
+        if v.is_lent && v.is_moved {
+            chk_set_err(inout ctx, chk_unfilled_err(v.name.as_str()), line, 0)
+            return
+        }
+        let is_taken = v.is_unique && !v.is_local && !v.is_borrowed && !v.is_lent && !v.is_field
+        if (v.is_local || is_taken) && v.is_unique && !v.is_consumed {
+            let fidx = chk_find_fn_idx(prog, String.concat([tc_head(v.unique_type.as_str()), "__discard"]).as_str())
+            let mut root = i
+            while ctx.vars[root].is_field {
+                root = root - 1
+            }
+            let mut is_whole = true
+            for k in root + 1..ctx.vars.len() {
+                if !ctx.vars[k].is_field {
+                    break
+                }
+                is_whole = is_whole && !ctx.vars[k].is_moved
+            }
+            if is_taken && (fidx < 0 || v.is_moved || !is_whole) {
+                continue
+            }
+            // The `discard` of the whole takes care of its fields.
+            if v.is_field && is_whole && !ctx.vars[root].is_moved && chk_find_fn_idx(prog, String.concat([tc_head(ctx.vars[root].unique_type.as_str()), "__discard"]).as_str()) >= 0 {
+                continue
+            }
             if fidx < 0 || v.is_moved || !prog.params[usize.from_i64(prog.fns[usize.from_i64(fidx)].param_start)].is_take || prog.fns[usize.from_i64(fidx)].param_len != 1 {
                 chk_set_err(inout ctx, chk_unconsumed_err(v.name.as_str()), line, 0)
                 return
@@ -1037,7 +1354,12 @@ fn chk_apply_releases(inout prog: Program, releases: Vec<ChkRelease>) uses [Allo
         while n < r.names.len() {
             let none: Vec<i64> = Vec.new()
             let range = p_append_expr_ids(inout prog, none)
-            let whole = tc_ident_node(inout prog, r.names[n].as_str())
+            let name = r.names[n].as_str()
+            let dot = tc_find_byte(name, 0x2E, 0)
+            let mut whole = tc_ident_node(inout prog, name.slice(0, dot))
+            if dot < name.len() {
+                whole = p_make_expr_field(inout prog, whole, name.slice(dot + 1, name.len()).to_string())
+            }
             let call = p_make_expr_call(inout prog, ExprKind.ExprMethod, whole, "discard".to_string(), range)
             ids.push(p_make_stmt_simple(inout prog, StmtKind.StmtExpr, call, line))
             n = n + 1
@@ -1257,7 +1579,34 @@ fn chk_check_loop_back_edge(inout ctx: ChkCtx, line: i64) uses [Alloc] {
     }
 }
 
-fn chk_check_loop_body(prog: Program, inout ctx: ChkCtx, s: StmtNode, loop_var: str, infinite: bool) uses [Alloc] {
+// `for x in xs` over unique values. The list keeps them unless the body gives them away; then the
+// loop takes the list, and has to reach its end.
+fn chk_check_unique_loop(prog: Program, inout ctx: ChkCtx, s: StmtNode, ty: str) uses [Alloc] {
+    let elem = tc_arg0(ty)
+    let is_place = chk_is_place(prog, ctx, s.expr)
+    if is_place {
+        let before = ctx
+        chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
+        ctx.looks = ctx.looks + 1
+        let look = ctx.looks
+        chk_check_loop_body(prog, inout ctx, s, s.name.as_str(), false, elem.as_str(), ChkHold.Borrowed, look)
+        if ctx.look_to_own != look {
+            return
+        }
+        ctx = before
+    }
+    chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)
+    let n = ctx.vars.len()
+    chk_push_var_full(inout ctx, "the rest of the list", false, true, "", true)
+    ctx.vars[n].is_rest = true
+    if ast_str_eq(s.name.as_str(), "_") {
+        chk_set_err(inout ctx, chk_lost_err(), s.line, 0)
+    }
+    chk_check_loop_body(prog, inout ctx, s, s.name.as_str(), false, elem.as_str(), ChkHold.Owned, 0)
+    chk_pop_vars_to(inout ctx.vars, n)
+}
+
+fn chk_check_loop_body(prog: Program, inout ctx: ChkCtx, s: StmtNode, loop_var: str, infinite: bool, elem: str, hold: ChkHold, look: i64) uses [Alloc] {
     let saved_len = ctx.vars.len()
     let outer_base = ctx.loop_base
     let outer_infinite = ctx.loop_infinite
@@ -1276,7 +1625,7 @@ fn chk_check_loop_body(prog: Program, inout ctx: ChkCtx, s: StmtNode, loop_var: 
     }
 
     ctx.scope_depth = ctx.scope_depth + 1
-    chk_push_var(inout ctx, loop_var, false)
+    chk_push_typed(prog, inout ctx, loop_var, false, elem, hold, look)
     chk_check_stmt_range(prog, inout ctx, s.then_start, s.then_len)
     if !chk_stmt_range_diverges(prog, s.then_start, s.then_len) {
         chk_check_loop_back_edge(inout ctx, s.line)
@@ -1391,16 +1740,99 @@ fn chk_check_match_arms(prog: Program, inout ctx: ChkCtx, arm_start: i64, arm_le
     }
 }
 
-fn chk_bind_match_arm(prog: Program, inout ctx: ChkCtx, arm: MatchArm) uses [Alloc] {
-    if arm.pat_kind == 2 || arm.pat_kind == 3 || arm.pat_kind == 6 {
-        chk_push_var(inout ctx, arm.pat_bind.as_str(), false)
-    } else if arm.pat_kind == 1 {
-        let mut bi: i64 = 0
-        while bi < arm.bind_len {
-            let bname = prog.match_binds[usize.from_i64(arm.bind_start + bi)]
-            chk_push_var(inout ctx, bname.as_str(), false)
-            bi = bi + 1
+// The types of what the pattern of an arm takes apart, for the type of the whole value.
+fn chk_payload_types(prog: Program, ty: str, kind: i64, variant: str) -> Vec<String> uses [Alloc] {
+    let args = tc_args(ty)
+    let mut out: Vec<String> = Vec.new()
+    if (kind == 6 || kind == 2) && args.len() > 0 {
+        out.push(args[0])
+    } else if kind == 3 && args.len() > 1 {
+        out.push(args[1])
+    } else if kind == 1 {
+        for ed in prog.enums {
+            if !ast_str_eq(ed.name.as_str(), tc_head(ty)) {
+                continue
+            }
+            let names = chk_collect_tparams(prog, ed.tp_start, ed.tp_len)
+            for vi in 0..ed.var_len {
+                let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)]
+                for fi in 0..(if ast_str_eq(v.name.as_str(), variant) { v.field_len } else { 0 }) {
+                    out.push(tc_subst(tc_ty(prog, prog.fields[usize.from_i64(v.field_start + fi)].ty).as_str(), names, args))
+                }
+            }
         }
+    }
+    return out
+}
+
+// Whether an arm before arm `n` has this pattern.
+fn chk_is_covered(prog: Program, m: ChkMatch, n: i64, kind: i64, variant: str) -> bool {
+    for i in 0..n {
+        let arm = prog.match_arms[usize.from_i64(m.arm_start + i)]
+        if arm.pat_kind == kind && (kind != 1 || ast_str_eq(arm.pat_variant.as_str(), variant)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn chk_any_holds(uniq: Vec<String>, tys: Vec<String>) -> bool uses [Alloc] {
+    for t in tys {
+        if chk_holds(uniq, t.as_str()) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether `_` in arm `n` stands for values with a unique value in them.
+fn chk_rest_holds(prog: Program, uniq: Vec<String>, m: ChkMatch, n: i64, ty: str) -> bool uses [Alloc] {
+    let head = tc_head(ty)
+    if ast_str_eq(head, "Option") || ast_str_eq(head, "Result") {
+        for kind in [2, 3, 6] {
+            if (kind == 6) == ast_str_eq(head, "Option") && !chk_is_covered(prog, m, n, kind, "") && chk_any_holds(uniq, chk_payload_types(prog, ty, kind, "")) {
+                return true
+            }
+        }
+        return false
+    }
+    for ed in prog.enums {
+        if ast_str_eq(ed.name.as_str(), head) {
+            for vi in 0..ed.var_len {
+                let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)].name
+                if !chk_is_covered(prog, m, n, 1, v.as_str()) && chk_any_holds(uniq, chk_payload_types(prog, ty, 1, v.as_str())) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    return true
+}
+
+fn chk_bind_match_arm(prog: Program, inout ctx: ChkCtx, m: ChkMatch, n: i64, hold: ChkHold, look: i64) uses [Alloc] {
+    let arm = prog.match_arms[usize.from_i64(m.arm_start + n)]
+    let ty = chk_ty(prog, m.scrut)
+    let is_unique = !ctx.uniq.is_empty() && chk_holds(ctx.uniq, ty.as_str())
+    let tys = if is_unique { chk_payload_types(prog, ty.as_str(), arm.pat_kind, arm.pat_variant.as_str()) } else { Vec.new() }
+    let mut names: Vec<String> = Vec.new()
+    if arm.pat_kind == 2 || arm.pat_kind == 3 || arm.pat_kind == 6 {
+        names.push(arm.pat_bind)
+    } else if arm.pat_kind == 1 {
+        for bi in 0..arm.bind_len {
+            names.push(prog.match_binds[usize.from_i64(arm.bind_start + bi)])
+        }
+    }
+    let mut is_lost = is_unique && arm.pat_kind == 0 && chk_rest_holds(prog, ctx.uniq, m, n, ty.as_str())
+    let count = if names.len() > tys.len() { names.len() } else { tys.len() }
+    for i in 0..count {
+        let name = if i < names.len() { names[i] } else { "_".to_string() }
+        let part = if i < tys.len() { tys[i] } else { "".to_string() }
+        is_lost = is_lost || ((name.len() == 0 || ast_str_eq(name.as_str(), "_")) && chk_holds(ctx.uniq, part.as_str()))
+        chk_push_typed(prog, inout ctx, name.as_str(), false, part.as_str(), hold, look)
+    }
+    if is_lost && hold == ChkHold.Owned {
+        chk_set_err(inout ctx, "E_UNIQUE_NOT_CONSUMED: an arm of this match drops a unique value; name it and consume it".to_string(), m.line, 0)
     }
 }
 
@@ -1515,10 +1947,55 @@ fn chk_ident_name(prog: Program, expr_id: i64) -> String uses [Alloc] {
     return "".to_string()
 }
 
+// `move_ident`: the value goes to someone else, so a unique one leaves the place where it was.
 fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i64, move_ident: bool) uses [Alloc] {
     if expr_id < 0 || chk_has_err(ctx) {
         return
     }
+    if ctx.uniq.is_empty() {
+        chk_check_expr_in(prog, inout ctx, expr_id, cur_line, move_ident)
+        return
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let ty = chk_ty(prog, expr_id)
+    let is_unique = chk_holds(ctx.uniq, ty.as_str())
+    if e.kind == ExprKind.ExprField && e.left >= 0 && prog.exprs[usize.from_i64(e.left)].kind == ExprKind.ExprIdent {
+        let at = chk_find_var(ctx, prog.exprs[usize.from_i64(e.left)].name.as_str())
+        if at >= 0 {
+            chk_check_field(prog, inout ctx, usize.from_i64(at), e.name.as_str(), is_unique, cur_line, move_ident)
+            return
+        }
+    }
+    chk_check_expr_in(prog, inout ctx, expr_id, cur_line, move_ident)
+    if chk_has_err(ctx) {
+        return
+    }
+    if e.kind == ExprKind.ExprMethod && chk_holds(ctx.uniq, chk_ty(prog, e.left).as_str()) && (ast_str_eq(e.name.as_str(), "clear") || ast_str_eq(e.name.as_str(), "copy")) && ast_str_eq(tc_head(chk_ty(prog, e.left).as_str()), "Vec") {
+        chk_set_err(inout ctx, String.concat(["E_UNIQUE_NOT_CONSUMED: a list of unique values has no '", e.name.as_str(), "'; go over it with 'for' and consume each"]), cur_line, 0)
+        return
+    }
+    if !is_unique {
+        return
+    }
+    let head = tc_head(ty.as_str())
+    if chk_is_sharing(head) {
+        chk_set_err(inout ctx, String.concat(["E_UNIQUE_IN_NON_UNIQUE: a ", head, " cannot hold a unique value, because it hands out copies; use a Vec or a Store"]), cur_line, 0)
+        return
+    }
+    if chk_is_place(prog, ctx, expr_id) {
+        let is_var = e.kind == ExprKind.ExprIdent && chk_find_var(ctx, e.name.as_str()) >= 0
+        if move_ident && !is_var {
+            chk_set_err(inout ctx, "E_USE_AFTER_MOVE: this unique value is only borrowed here; 'pop' or 'take_at' takes one out of a list".to_string(), cur_line, 0)
+        }
+        return
+    }
+    let is_made = e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprMethod || e.kind == ExprKind.ExprStructLit || e.kind == ExprKind.ExprEnumLit || e.kind == ExprKind.ExprArray || e.kind == ExprKind.ExprTry
+    if is_made && !move_ident {
+        chk_set_err(inout ctx, chk_lost_err(), cur_line, 0)
+    }
+}
+
+fn chk_check_expr_in(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i64, move_ident: bool) uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
     let mut left_ok = false
     if e.kind == ExprKind.ExprIdent {
@@ -1529,14 +2006,20 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
                 if cfn.is_closure && ast_str_eq(cfn.name.as_str(), e.name.as_str()) {
                     let saved_len = ctx.vars.len()
                     ctx.scope_depth = ctx.scope_depth + 1
+                    let outer_base = ctx.fn_base
+                    ctx.fn_base = saved_len
                     let mut pi: i64 = 0
                     while pi < cfn.param_len {
                         let p = prog.params[usize.from_i64(cfn.param_start + pi)]
-                        chk_push_var(inout ctx, p.name.as_str(), p.is_inout)
+                        chk_push_typed(prog, inout ctx, p.name.as_str(), p.is_inout, tc_ty(prog, p.ty).as_str(), if p.is_inout { ChkHold.Lent } else { ChkHold.Taken }, 0)
                         pi = pi + 1
                     }
                     let n_releases = ctx.releases.len()
                     chk_check_stmt_range(prog, inout ctx, cfn.body_stmt_start, cfn.body_stmt_len)
+                    if !chk_stmt_range_diverges(prog, cfn.body_stmt_start, cfn.body_stmt_len) {
+                        chk_check_unconsumed_from(inout ctx, saved_len, cur_line, 0)
+                    }
+                    ctx.fn_base = outer_base
                     if ctx.releases.len() > n_releases {
                         chk_set_err(inout ctx, chk_unconsumed_err(ctx.releases[n_releases].names[0].as_str()), cur_line, 0)
                     }
@@ -1551,20 +2034,22 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
             if vidx >= 0 {
                 let ui = usize.from_i64(vidx)
                 chk_check_lent(inout ctx, vidx, e.name.as_str(), cur_line)
+                if ctx.vars[ui].is_moved && !ctx.vars[ui].sees.is_empty() {
+                    chk_set_err(inout ctx, String.concat(["E_USE_AFTER_MOVE: the closure '", e.name.as_str(), "' uses a unique value that was given away"]), cur_line, 0)
+                    return
+                }
                 if ctx.vars[ui].is_moved {
                     chk_set_err(inout ctx, chk_uaf_err(e.name.as_str()), cur_line, 0)
                     return
                 }
-                if move_ident && ctx.vars[ui].is_borrowed {
-                    chk_set_err(inout ctx, tc_cat("E_USE_AFTER_MOVE: '", e.name.as_str(), "' is only borrowed here; the function gives it away only if its parameter is 'take ", e.name.as_str(), "'"), cur_line, 0)
-                    return
-                }
-                if move_ident && ctx.vars[ui].is_unique {
+                if ctx.vars[ui].is_unique && move_ident {
                     if ctx.vars[ui].is_consumed {
                         chk_set_err(inout ctx, chk_uaf_err(e.name.as_str()), cur_line, 0)
                         return
                     }
-                    chk_mark_var_moved(inout ctx, e.name.as_str())
+                    chk_give_away(inout ctx, ui, cur_line)
+                } else if ctx.vars[ui].is_unique {
+                    chk_check_whole(inout ctx, ui, cur_line)
                 }
             } else {
                 chk_check_name(prog, inout ctx, e.name.as_str(), 0, cur_line)
@@ -1584,7 +2069,7 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
     }
     if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprCast || e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprInoutArg || e.kind == ExprKind.ExprTry {
         if !left_ok {
-            chk_check_expr_mode(prog, inout ctx, e.left, cur_line, false)
+            chk_check_expr_mode(prog, inout ctx, e.left, cur_line, e.kind == ExprKind.ExprTry)
         }
         if e.kind == ExprKind.ExprTry {
             // `?` may return right here.
@@ -1604,7 +2089,6 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
         return
     }
     if e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprArray {
-        let mut callee_fidx: i64 = -1
         if e.kind == ExprKind.ExprCall {
             if e.left >= 0 {
                 let callee = prog.exprs[usize.from_i64(e.left)]
@@ -1613,7 +2097,6 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
                         chk_set_err(inout ctx, "E_UNSAFE_REQUIRED: privileged hardware/FFI call requires an unsafe { ... } block".to_string(), cur_line, 0)
                         return
                     }
-                    callee_fidx = chk_find_fn_idx(prog, callee.name.as_str())
                 }
             }
             chk_check_call_aliasing(prog, inout ctx, e, false, cur_line)
@@ -1624,36 +2107,10 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
                 chk_check_expr_mode(prog, inout ctx, e.left, cur_line, false)
             }
         }
-        let mut i: i64 = 0
-        while i < e.arg_len && !chk_has_err(ctx) {
-            let arg_id = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-            // A bare name moves once every argument has its value, so that a `?` in a later one
-            // still has it.
-            chk_check_expr_mode(prog, inout ctx, arg_id, cur_line, prog.exprs[usize.from_i64(arg_id)].kind != ExprKind.ExprIdent)
-            i = i + 1
-        }
-        i = 0
-        while i < e.arg_len && !chk_has_err(ctx) {
-            let arg_id = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-            if prog.exprs[usize.from_i64(arg_id)].kind == ExprKind.ExprIdent {
-                chk_check_expr_mode(prog, inout ctx, arg_id, cur_line, true)
-            }
-            if !chk_has_err(ctx) && callee_fidx >= 0 {
-                let cf = prog.fns[usize.from_i64(callee_fidx)]
-                if i < cf.param_len && prog.params[usize.from_i64(cf.param_start + i)].is_take {
-                    let arg_node = prog.exprs[usize.from_i64(arg_id)]
-                    if arg_node.kind == ExprKind.ExprIdent {
-                        chk_mark_var_moved(inout ctx, arg_node.name.as_str())
-                    }
-                }
-            }
-            i = i + 1
-        }
+        chk_check_args(prog, inout ctx, e, chk_call_sig(prog, inout ctx, e), cur_line)
         return
     }
     if e.kind == ExprKind.ExprMethod {
-        let mut recv_move = false
-        let mut method_fidx: i64 = -1
         if e.left >= 0 {
             let recv = prog.exprs[usize.from_i64(e.left)]
             if recv.kind == ExprKind.ExprIdent {
@@ -1665,21 +2122,6 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
                             return
                         }
                     }
-                } else {
-                    let rv = ctx.vars[usize.from_i64(rv_idx)]
-                    if rv.unique_type.len() > 0 {
-                        let mut mname_sb = StringBuilder.new()
-                        mname_sb.push_str(rv.unique_type.as_str())
-                        mname_sb.push_str("__")
-                        mname_sb.push_str(e.name.as_str())
-                        method_fidx = chk_find_fn_idx(prog, mname_sb.finish().as_str())
-                        if method_fidx >= 0 {
-                            let mf = prog.fns[usize.from_i64(method_fidx)]
-                            if mf.param_len > 0 && prog.params[usize.from_i64(mf.param_start)].is_take {
-                                recv_move = true
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1687,34 +2129,11 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
         if chk_has_err(ctx) {
             return
         }
+        let sig = chk_call_sig(prog, inout ctx, e)
         if !left_ok {
-            chk_check_expr_mode(prog, inout ctx, e.left, cur_line, recv_move)
+            chk_check_expr_mode(prog, inout ctx, e.left, cur_line, chk_has_self(prog, sig) && prog.params[usize.from_i64(sig.start)].is_take)
         }
-        let mut i: i64 = 0
-        while i < e.arg_len && !chk_has_err(ctx) {
-            let arg_id = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-            // A bare name moves once every argument has its value, so that a `?` in a later one
-            // still has it.
-            chk_check_expr_mode(prog, inout ctx, arg_id, cur_line, prog.exprs[usize.from_i64(arg_id)].kind != ExprKind.ExprIdent)
-            i = i + 1
-        }
-        i = 0
-        while i < e.arg_len && !chk_has_err(ctx) {
-            let arg_id = prog.expr_ids[usize.from_i64(e.arg_start + i)]
-            if prog.exprs[usize.from_i64(arg_id)].kind == ExprKind.ExprIdent {
-                chk_check_expr_mode(prog, inout ctx, arg_id, cur_line, true)
-            }
-            if !chk_has_err(ctx) && method_fidx >= 0 {
-                let mf = prog.fns[usize.from_i64(method_fidx)]
-                if 1 + i < mf.param_len && prog.params[usize.from_i64(mf.param_start + 1 + i)].is_take {
-                    let arg_node = prog.exprs[usize.from_i64(arg_id)]
-                    if arg_node.kind == ExprKind.ExprIdent {
-                        chk_mark_var_moved(inout ctx, arg_node.name.as_str())
-                    }
-                }
-            }
-            i = i + 1
-        }
+        chk_check_args(prog, inout ctx, e, sig, cur_line)
         return
     }
     if e.kind == ExprKind.ExprStructLit {
@@ -1776,45 +2195,76 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
         return
     }
     if e.kind == ExprKind.ExprMatch {
-        chk_check_expr_mode(prog, inout ctx, e.left, cur_line, false)
-        chk_check_match_arms(prog, inout ctx, e.arg_start, e.arg_len, cur_line)
-        let limit = ctx.vars.len()
-        let moved_before = chk_snapshot_moved(ctx.vars, limit)
-        let cons_before = chk_snapshot_consumed(ctx.vars, limit)
-        let mut agg_moved: Vec<bool> = Vec.new()
-        let mut agg_cons: Vec<bool> = Vec.new()
-        let mut any_arm = false
-        let mut ai: i64 = 0
-        while ai < e.arg_len && !chk_has_err(ctx) {
-            chk_restore_move_state(inout ctx.vars, limit, moved_before, cons_before)
-            let arm = prog.match_arms[usize.from_i64(e.arg_start + ai)]
-            let saved_len = ctx.vars.len()
-            ctx.scope_depth = ctx.scope_depth + 1
-            chk_bind_match_arm(prog, inout ctx, arm)
-            chk_check_expr_mode(prog, inout ctx, arm.tail_expr, cur_line, move_ident)
+        chk_check_match(prog, inout ctx, ChkMatch(scrut: e.left, arm_start: e.arg_start, arm_len: e.arg_len, line: cur_line, is_expr: true, is_move: move_ident))
+    }
+}
+
+struct ChkMatch {
+    scrut: i64,
+    arm_start: i64,
+    arm_len: i64,
+    line: i64,
+    is_expr: bool,
+    is_move: bool,
+}
+
+// A match leaves the value where it is, unless an arm gives a part of it away; then it takes the whole.
+fn chk_check_match(prog: Program, inout ctx: ChkCtx, m: ChkMatch) uses [Alloc] {
+    let is_unique = !ctx.uniq.is_empty() && chk_holds(ctx.uniq, chk_ty(prog, m.scrut).as_str())
+    let is_place = is_unique && chk_is_place(prog, ctx, m.scrut)
+    let before = ctx
+    chk_check_expr_mode(prog, inout ctx, m.scrut, m.line, is_unique && !is_place)
+    chk_check_match_arms(prog, inout ctx, m.arm_start, m.arm_len, m.line)
+    ctx.looks = ctx.looks + 1
+    let look = ctx.looks
+    chk_check_arms(prog, inout ctx, m, if is_place { ChkHold.Borrowed } else { ChkHold.Owned }, look)
+    if !is_place || ctx.look_to_own != look {
+        return
+    }
+    ctx = before
+    chk_check_expr_mode(prog, inout ctx, m.scrut, m.line, true)
+    chk_check_arms(prog, inout ctx, m, ChkHold.Owned, 0)
+}
+
+fn chk_check_arms(prog: Program, inout ctx: ChkCtx, m: ChkMatch, hold: ChkHold, look: i64) uses [Alloc] {
+    let limit = ctx.vars.len()
+    let moved_before = chk_snapshot_moved(ctx.vars, limit)
+    let cons_before = chk_snapshot_consumed(ctx.vars, limit)
+    let mut agg_moved: Vec<bool> = Vec.new()
+    let mut agg_cons: Vec<bool> = Vec.new()
+    let mut any_arm = false
+    let mut ai: i64 = 0
+    while ai < m.arm_len && !chk_has_err(ctx) {
+        chk_restore_move_state(inout ctx.vars, limit, moved_before, cons_before)
+        let arm = prog.match_arms[usize.from_i64(m.arm_start + ai)]
+        ctx.scope_depth = ctx.scope_depth + 1
+        chk_bind_match_arm(prog, inout ctx, m, ai, hold, look)
+        if m.is_expr {
+            chk_check_expr_mode(prog, inout ctx, arm.tail_expr, m.line, m.is_move)
+        } else {
+            chk_check_stmt_range(prog, inout ctx, arm.body_start, arm.body_len)
+        }
+        if !(if m.is_expr { chk_expr_leaves(prog, arm.tail_expr) } else { chk_stmt_range_diverges(prog, arm.body_start, arm.body_len) }) {
+            chk_check_unconsumed_from(inout ctx, limit, m.line, 0)
             let am = chk_snapshot_moved(ctx.vars, limit)
             let ac = chk_snapshot_consumed(ctx.vars, limit)
-            if chk_expr_leaves(prog, arm.tail_expr) {
-            } else if !any_arm {
+            if !any_arm {
                 agg_moved = am
                 agg_cons = ac
                 any_arm = true
             } else {
-                let mut vi: usize = 0
-                while vi < limit {
+                for vi in 0..limit {
                     agg_moved[vi] = agg_moved[vi] || am[vi]
                     agg_cons[vi] = agg_cons[vi] && ac[vi]
-                    vi = vi + 1
                 }
             }
-            chk_pop_vars_to(inout ctx.vars, saved_len)
-            ctx.scope_depth = ctx.scope_depth - 1
-            ai = ai + 1
         }
-        if any_arm {
-            chk_restore_move_state(inout ctx.vars, limit, agg_moved, agg_cons)
-        }
-        return
+        chk_pop_vars_to(inout ctx.vars, limit)
+        ctx.scope_depth = ctx.scope_depth - 1
+        ai = ai + 1
+    }
+    if any_arm {
+        chk_restore_move_state(inout ctx.vars, limit, agg_moved, agg_cons)
     }
 }
 
@@ -1831,16 +2281,35 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
         let root = chk_expr_root_ident(prog, s.expr)
         let n = ctx.vars.len()
-        chk_push_var(inout ctx, s.name.as_str(), s.is_mut)
+        chk_push_typed(prog, inout ctx, s.name.as_str(), s.is_mut, chk_ty(prog, s.expr).as_str(), ChkHold.Borrowed, 0)
         if s.is_mut && ctx.vars.len() > n {
             ctx.vars[n].lent_by = root
         }
         return
     }
     if s.kind == StmtKind.StmtLet {
-        let u_type = chk_infer_unique_type(prog, ctx, s.ty, s.has_ty, s.expr)
+        let ty = chk_ty(prog, s.expr)
+        if !ctx.uniq.is_empty() && chk_holds(ctx.uniq, ty.as_str()) {
+            // A name in a pattern inside a pattern: part of what a match only looks at.
+            let root = chk_expr_root_ident(prog, s.expr)
+            let at = if root.as_str().starts_with("__") { chk_find_var(ctx, root.as_str()) } else { -1 }
+            if at >= 0 && ctx.vars[usize.from_i64(at)].is_borrowed {
+                let look = ctx.vars[usize.from_i64(at)].from_look
+                chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
+                chk_push_typed(prog, inout ctx, s.name.as_str(), s.is_mut, ty.as_str(), ChkHold.Borrowed, look)
+                return
+            }
+            if ast_str_eq(s.name.as_str(), "_") {
+                chk_set_err(inout ctx, chk_lost_err(), s.line, 0)
+            }
+        }
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)
-        chk_push_var_full(inout ctx, s.name.as_str(), s.is_mut, u_type.len() > 0, u_type.as_str(), true)
+        let sees = if ctx.uniq.is_empty() { Vec.new() } else { chk_seen_by(prog, ctx, s.expr) }
+        let n = ctx.vars.len()
+        chk_push_typed(prog, inout ctx, s.name.as_str(), s.is_mut, ty.as_str(), ChkHold.Owned, 0)
+        if ctx.vars.len() > n {
+            ctx.vars[n].sees = sees
+        }
         return
     }
     if s.kind == StmtKind.StmtAssign {
@@ -1877,18 +2346,35 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
             chk_set_err(inout ctx, sb.finish(), s.line, 0)
             return
         }
-        if ctx.vars[ui].is_local && ctx.vars[ui].is_unique && !ctx.vars[ui].is_consumed {
-            chk_set_err(inout ctx, chk_unconsumed_err(s.name.as_str()), s.line, 0)
-            return
-        }
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)
+        if ctx.vars[ui].is_unique && !ctx.vars[ui].is_consumed {
+            chk_set_err(inout ctx, chk_overwrite_err(s.name.as_str()), s.line, 0)
+        }
         if !chk_has_err(ctx) && ctx.vars[ui].is_unique {
-            chk_reset_var_unmoved(inout ctx, ui)
+            chk_mark_at(inout ctx, ui, false)
         }
         return
     }
     if s.kind == StmtKind.StmtFieldAssign {
-        chk_check_expr_mode(prog, inout ctx, s.idx_expr, s.line, false)
+        if chk_holds(ctx.uniq, chk_ty(prog, s.expr).as_str()) {
+            let base = prog.exprs[usize.from_i64(s.idx_expr)]
+            let at = if base.kind == ExprKind.ExprIdent { chk_find_var(ctx, base.name.as_str()) } else { -1 }
+            chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)
+            let part = if at >= 0 { chk_field_var(ctx, usize.from_i64(at), s.field_name.as_str()) } else { -1 }
+            if part < 0 || !ctx.vars[usize.from_i64(part)].is_consumed || ctx.vars[usize.from_i64(at)].is_moved {
+                chk_set_err(inout ctx, chk_overwrite_err(s.field_name.as_str()), s.line, 0)
+            } else if !chk_has_err(ctx) {
+                chk_mark_at(inout ctx, usize.from_i64(part), false)
+            }
+            return
+        }
+        let base = prog.exprs[usize.from_i64(s.idx_expr)]
+        let at = if base.kind == ExprKind.ExprIdent && !ctx.uniq.is_empty() { chk_find_var(ctx, base.name.as_str()) } else { -1 }
+        if at >= 0 {
+            chk_check_field(prog, inout ctx, usize.from_i64(at), s.field_name.as_str(), false, s.line, false)
+        } else {
+            chk_check_expr_mode(prog, inout ctx, s.idx_expr, s.line, false)
+        }
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)
         return
     }
@@ -1910,6 +2396,9 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         chk_check_expr_mode(prog, inout ctx, s.target_expr, s.line, false)
         chk_check_expr_mode(prog, inout ctx, s.idx_expr, s.line, false)
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)
+        if chk_holds(ctx.uniq, chk_ty(prog, s.expr).as_str()) {
+            chk_set_err(inout ctx, "E_UNIQUE_NOT_CONSUMED: this assignment loses the unique value that the element has; use 'take_at' and 'push'".to_string(), s.line, 0)
+        }
         return
     }
     if s.kind == StmtKind.StmtIf {
@@ -1971,7 +2460,7 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         if s.idx_expr >= 0 {
             chk_check_expr_mode(prog, inout ctx, s.idx_expr, s.line, false)
         }
-        chk_check_loop_body(prog, inout ctx, s, "", chk_is_true_lit(prog, s.expr))
+        chk_check_loop_body(prog, inout ctx, s, "", chk_is_true_lit(prog, s.expr), "", ChkHold.Owned, 0)
         return
     }
     if s.kind == StmtKind.StmtForRange {
@@ -1985,18 +2474,26 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
             ii = ii + 1
         }
         chk_pop_vars_to(inout ctx.vars, n_vars)
-        chk_check_loop_body(prog, inout ctx, s, s.name.as_str(), false)
+        chk_check_loop_body(prog, inout ctx, s, s.name.as_str(), false, "", ChkHold.Owned, 0)
         return
     }
     if s.kind == StmtKind.StmtForEach {
-        chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
+        let ty = chk_ty(prog, s.expr)
         for ii in 0..s.arm_len {
             chk_check_expr_mode(prog, inout ctx, prog.expr_ids[usize.from_i64(s.arm_start + ii)], s.line, false)
         }
-        chk_check_loop_body(prog, inout ctx, s, s.name.as_str(), false)
+        if !ctx.uniq.is_empty() && chk_holds(ctx.uniq, ty.as_str()) {
+            chk_check_unique_loop(prog, inout ctx, s, ty.as_str())
+            return
+        }
+        chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
+        chk_check_loop_body(prog, inout ctx, s, s.name.as_str(), false, "", ChkHold.Owned, 0)
         return
     }
     if s.kind == StmtKind.StmtBreak {
+        if ctx.loop_base > 0 && ctx.vars[ctx.loop_base - 1].is_rest {
+            chk_set_err(inout ctx, chk_unconsumed_err(ctx.vars[ctx.loop_base - 1].name.as_str()), s.line, 0)
+        }
         chk_check_unconsumed_from(inout ctx, ctx.loop_base, s.line, 0)
         chk_record_loop_exit(inout ctx)
         return
@@ -2032,46 +2529,7 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         return
     }
     if s.kind == StmtKind.StmtMatch {
-        chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
-        chk_check_match_arms(prog, inout ctx, s.arm_start, s.arm_len, s.line)
-        let saved_len = ctx.vars.len()
-        let moved_before = chk_snapshot_moved(ctx.vars, saved_len)
-        let cons_before = chk_snapshot_consumed(ctx.vars, saved_len)
-        let mut agg_moved: Vec<bool> = Vec.new()
-        let mut agg_cons: Vec<bool> = Vec.new()
-        let mut any_non_ret = false
-        let mut ai: i64 = 0
-        while ai < s.arm_len && !chk_has_err(ctx) {
-            chk_restore_move_state(inout ctx.vars, saved_len, moved_before, cons_before)
-            let arm = prog.match_arms[usize.from_i64(s.arm_start + ai)]
-            ctx.scope_depth = ctx.scope_depth + 1
-            chk_bind_match_arm(prog, inout ctx, arm)
-            chk_check_stmt_range(prog, inout ctx, arm.body_start, arm.body_len)
-            let arm_ret = chk_stmt_range_diverges(prog, arm.body_start, arm.body_len)
-            if !arm_ret {
-                chk_check_unconsumed_from(inout ctx, saved_len, s.line, 0)
-                let am = chk_snapshot_moved(ctx.vars, saved_len)
-                let ac = chk_snapshot_consumed(ctx.vars, saved_len)
-                if !any_non_ret {
-                    agg_moved = am
-                    agg_cons = ac
-                    any_non_ret = true
-                } else {
-                    let mut vi: usize = 0
-                    while vi < saved_len {
-                        agg_moved[vi] = agg_moved[vi] || am[vi]
-                        agg_cons[vi] = agg_cons[vi] && ac[vi]
-                        vi = vi + 1
-                    }
-                }
-            }
-            chk_pop_vars_to(inout ctx.vars, saved_len)
-            ctx.scope_depth = ctx.scope_depth - 1
-            ai = ai + 1
-        }
-        if any_non_ret {
-            chk_restore_move_state(inout ctx.vars, saved_len, agg_moved, agg_cons)
-        }
+        chk_check_match(prog, inout ctx, ChkMatch(scrut: s.expr, arm_start: s.arm_start, arm_len: s.arm_len, line: s.line, is_expr: false, is_move: false))
         return
     }
     if s.kind == StmtKind.StmtReturn {
@@ -2097,7 +2555,9 @@ fn chk_check_stmt_range(prog: Program, inout ctx: ChkCtx, start: i64, len: i64) 
     }
 }
 
-fn chk_check_fn_body(prog: Program, fdef: FnDef, inout releases: Vec<ChkRelease>) -> CheckDiag uses [Alloc] {
+// `uniq` has the types whose values can only be moved; for a generic function that gets one, its type
+// parameters too. The generic functions that this one gives such a value to go to `generic_calls`.
+fn chk_check_fn_body(prog: Program, fdef: FnDef, uniq: Vec<String>, inout releases: Vec<ChkRelease>, inout generic_calls: Vec<i64>) -> CheckDiag uses [Alloc] {
     if !fdef.is_closure {
         let is_infer = fdef.ret_ty.kind == TypeKind.TyNamed && ast_str_eq(fdef.ret_ty.name.as_str(), "__infer__")
         let is_never = fdef.ret_ty.kind == TypeKind.TyNamed && ast_str_eq(fdef.ret_ty.name.as_str(), "Never")
@@ -2140,25 +2600,17 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, inout releases: Vec<ChkRelease>
         err_col: 0,
         ret_ty: fdef.ret_ty,
         releases: Vec.new(),
+        uniq: uniq,
+        fn_base: 0,
+        looks: 0,
+        look_to_own: 0,
+        generic_calls: Vec.new(),
     )
     let mut pi: i64 = 0
     while pi < fdef.param_len {
         let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-        let mut p_unique = false
-        let mut p_utype = "".to_string()
-        if !p.is_inout && p.ty.kind == TypeKind.TyNamed && chk_is_unique_struct_name(prog, p.ty.name.as_str()) {
-            p_unique = true
-            p_utype = p.ty.name.as_str().to_string()
-        }
-        // The caller still has what it lent out with `inout`, and uses it again.
-        let is_lent = p.is_inout && p.ty.kind == TypeKind.TyNamed && chk_is_unique_struct_name(prog, p.ty.name.as_str())
-        if is_lent {
-            p_utype = p.ty.name
-        }
-        chk_push_var_full(inout ctx, p.name.as_str(), p.is_inout, p_unique, p_utype.as_str(), false)
-        if is_lent || (p_unique && !p.is_take && ast_str_eq(p.name.as_str(), "self")) {
-            ctx.vars[usize.from_i64(pi)].is_borrowed = true
-        }
+        let hold = if p.is_inout { ChkHold.Lent } else if p.is_take { ChkHold.Taken } else { ChkHold.Borrowed }
+        chk_push_typed(prog, inout ctx, p.name.as_str(), p.is_inout, tc_ty(prog, p.ty).as_str(), hold, 0)
         pi = pi + 1
     }
     chk_check_stmt_range(prog, inout ctx, fdef.body_stmt_start, fdef.body_stmt_len)
@@ -2170,6 +2622,9 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, inout releases: Vec<ChkRelease>
         releases.push(ctx.releases[ri])
         ri = ri + 1
     }
+    for g in ctx.generic_calls {
+        generic_calls.push(g)
+    }
     return CheckDiag(
         msg: ctx.err_msg,
         // Statements number lines from 1; declarations, editors and the JSON output from 0.
@@ -2180,8 +2635,10 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, inout releases: Vec<ChkRelease>
 }
 
 pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
+    let mut typed = prog
+    let _ = check_types(inout typed)
     let mut releases: Vec<ChkRelease> = Vec.new()
-    return chk_check_program(prog, inout releases)
+    return chk_check_program(typed, inout releases)
 }
 
 fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDiag uses [Alloc] {
@@ -2543,17 +3000,60 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
         iti = iti + 1
     }
 
+    let uniq = chk_unique_types(prog)
+    for sd in prog.structs {
+        for fi in 0..(if sd.is_unique || uniq.is_empty() { 0 } else { sd.field_len }) {
+            let f = prog.fields[usize.from_i64(sd.field_start + fi)]
+            if chk_holds(uniq, tc_ty(prog, f.ty).as_str()) {
+                return CheckDiag(
+                    msg: String.concat(["E_UNIQUE_IN_NON_UNIQUE: '", sd.name.as_str(), "' has the unique value '", f.name.as_str(), "', so it must be a 'unique struct' too"]),
+                    line: sd.decl_line,
+                    col: sd.decl_col,
+                    file: sd.file_name,
+                )
+            }
+        }
+    }
+    let mut generic_calls: Vec<i64> = Vec.new()
     fni = 0
     while fni < prog.fns.len() {
         let fdef = prog.fns[fni]
         if !fdef.is_closure {
-            let mut bdiag = chk_check_fn_body(prog, fdef, inout releases)
+            // What the compiler writes itself passes on places of unique values.
+            let own = if ast_str_eq(fdef.file_name.as_str(), ast_made_file()) { Vec.new() } else { uniq }
+            let mut bdiag = chk_check_fn_body(prog, fdef, own, inout releases, inout generic_calls)
             if bdiag.msg.len() > 0 {
                 bdiag.file = fdef.file_name
                 return bdiag
             }
         }
         fni = fni + 1
+    }
+    // A generic function that gets a unique value must treat every value of its type parameters like one.
+    let mut seen: Vec<bool> = Vec.with_capacity(prog.fns.len())
+    let mut gi: usize = 0
+    while gi < generic_calls.len() {
+        let at = usize.from_i64(generic_calls[gi])
+        gi = gi + 1
+        while seen.len() <= at {
+            seen.push(false)
+        }
+        if seen[at] {
+            continue
+        }
+        seen[at] = true
+        let fdef = prog.fns[at]
+        let mut all = uniq
+        for t in chk_collect_tparams(prog, fdef.tp_start, fdef.tp_len) {
+            all.push(t)
+        }
+        let mut none: Vec<ChkRelease> = Vec.new()
+        let mut bdiag = chk_check_fn_body(prog, fdef, all, inout none, inout generic_calls)
+        if bdiag.msg.len() > 0 {
+            bdiag.msg = String.concat([bdiag.msg.as_str(), " ('", fdef.name.as_str(), "' is called with a unique type)"])
+            bdiag.file = fdef.file_name
+            return bdiag
+        }
     }
 
     return CheckDiag(

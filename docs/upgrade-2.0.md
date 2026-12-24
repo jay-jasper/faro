@@ -66,6 +66,14 @@ fn main() {
 
 Functions, methods and fields without `pub` cannot be reached from another package (`E_PRIVATE`). Another package can read a `pub` field, but only the package that defines a struct can change it (`E_READONLY_FIELD`). Give the struct a method for the change.
 
+## `unique` values are followed everywhere
+
+The compiler used to lose sight of a `unique` value in a list, an `Option`, a field, a pattern or a closure. Now it reports every one that is consumed twice or never. Three things to change:
+
+- A parameter without `take` only looks at the value. Write `take` where the function consumes it; callers that pass a value to a plain parameter still have to consume it.
+- A struct with a `unique` field is a `unique struct`.
+- `for d in list { d.close() }` ends a list of unique values, and `match` an `Option`. Neither may just be forgotten.
+
 ## Types are checked before C
 
 1.0 let many wrong programs through to the C compiler. The errors now come from `faroc`, and `build`, `run`, `test`, `bench`, `emit-c` and `verify` refuse a program that `check` refuses. A common one is an operation on two integers of different types (`E_TYPE_MISMATCH`). Convert one of them, for example with `i64.from_u32(n)`.

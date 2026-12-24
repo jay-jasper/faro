@@ -38,7 +38,7 @@ Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@expo
 | `trivial` | scalars, `static str`, `Handle<T>`, `Signal<T>`, structs/enums of trivial fields | Copied. |
 | `shared` | `Shared<T>`, `String`, composites of trivial+shared | Copied by counting: both share the memory. |
 | `owned` | `Vec<T>`, `Map<K, V>`, `Store<T>`, composites containing them | `let b = a` keeps both usable. They share the memory until one of them changes; then that one gets its own. No `.clone()`. |
-| `unique` | `unique struct` | Never copied. **Must** be given away exactly once on every normal way out (`E_UNIQUE_NOT_CONSUMED`), and not used after that (`E_USE_AFTER_MOVE`). On `fail`/`?` its `discard(take self)` is called. |
+| `unique` | `unique struct` | Never copied. **Must** be given away exactly once on every normal way out (`E_UNIQUE_NOT_CONSUMED`), and not used after that (`E_USE_AFTER_MOVE`). On `fail`/`?` its `discard(take self)` is called. The same goes for a `Vec`, `Option`, enum or tuple with one inside: `for d in v { d.close() }`, `match o { Some(d) => d.close(), None => {} }`. |
 | `view` | `view struct`, `str`, `Slice<T>` | Looks at memory of someone else. Copied freely. |
 
 ## 4. Parameter Conventions, Exclusivity & Views

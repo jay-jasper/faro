@@ -100,7 +100,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - `let v = Vec.new()` and `let x = None`, whose type nothing gives, and constants such as `1 / 0` and `1 << 70` passed the checks and then failed in the C compiler.
-- A function could give away a `unique` value that it had only got as `inout`; the caller then used it again.
+- `unique` values could be consumed twice through a field, a list element, a closure, a pattern, an enum, a generic function or an `inout` parameter, and could vanish unnoticed in `make()` as a statement, `let _ =`, `Some(_)`, an assignment, or a list or `Option` that nobody emptied. The checker now follows them by their type through all of these, and `make test-unique` has a program for each. A parameter without `take` no longer counts as giving the value away, a struct with a unique field must be `unique` too (`E_UNIQUE_IN_NON_UNIQUE`), and `fail` and `?` also discard what came in as a `take` parameter.
+- On Linux, `faroc run --profile` could give one of two busy threads three times the samples of the other. Each thread has its own timer now.
 - Errors about what a dependency may use, and about a capability that `discard` needs, named the line after the one they meant, and the first kind no file.
 - `faroc doc` leaves out no comments. It skipped empty lines when it counted, so most functions had no text or that of another one.
 - `https_post` in `std/tls` gave the body to curl as an argument, which other users of the computer can see while it runs, and which ends at a zero byte. It goes through a pipe now (`Process.exec_input`, new).

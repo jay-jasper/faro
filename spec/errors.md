@@ -1101,9 +1101,35 @@ fn main() {
 }
 ```
 
+## E_UNIQUE_IN_NON_UNIQUE
+
+A struct with a `unique` value in a field is one itself, and has to say so: `unique struct`. `Shared`, `Map`, `Signal`, `Atomic`, `Mutex` and `SpinLock` hand out copies of what they hold, so no unique value can go there; `Vec`, `Store`, `Option` and tuples can have one.
+
+Wrong:
+
+```faro
+unique struct Door { id: i64 }
+
+struct House { door: Door }
+
+fn main() { }
+```
+
+Right:
+
+```faro
+unique struct Door { id: i64 }
+
+unique struct House { door: Door }
+
+fn main() { }
+```
+
 ## E_UNIQUE_NOT_CONSUMED
 
-A `unique` value stands for something that must be given back, such as a lock or a file. Every way out of the function passes it to someone with `take`.
+A `unique` value stands for something that must be given back, such as a lock or a file. Every way out of the function passes it to someone with `take`. That is true for a list, an `Option` or a tuple with such a value in it too: `for x in xs` and `match` take them apart.
+
+The error also comes where a unique value would vanish without a trace: `make()` as a statement, `let _ = make()`, `Some(_)` in a pattern, or `x = make()` while `x` still has one.
 
 Wrong:
 
@@ -1268,6 +1294,8 @@ fn main() { }
 ## E_USE_AFTER_MOVE
 
 `take` gave the `unique` value away, so it is no longer here.
+
+The error also comes where a value is not this function's to give: a parameter without `take`, an element of a list (`pop` and `take_at` take one out), or a variable from around a closure. A function may give away what it got as `inout`, or a field of it, if it puts a new value there before it ends.
 
 Wrong:
 
