@@ -475,6 +475,7 @@ fn nm_resolve(toks: Vec<Token>, pkg: str, table: NmTable, inout prog: Program) -
 pub fn parse_sources(files: Vec<SourceFile>, inout prog: Program) uses [Alloc] {
     let mut table = NmTable(defs: Map.new(), pkgs: Vec.new(), mods: Vec.new())
     let mut lexed: Vec<Vec<Token>> = Vec.new()
+    prog.sources = files
     for file in files {
         prog.cur_file = file.path
         let toks = parse_lex(file.src.as_str(), inout prog)

@@ -2136,7 +2136,12 @@ fn lsp_find_substr(hay: str, needle: str, start: usize) -> i64 {
     let limit = hay.len() - needle.len()
     let mut i = start
     while i <= limit {
-        if ast_str_eq(hay.slice(i, i + needle.len()), needle) {
+        // Bytes, since a slice cannot start inside a character.
+        let mut k: usize = 0
+        while k < needle.len() && hay.byte_at(i + k) == needle.byte_at(k) {
+            k = k + 1
+        }
+        if k == needle.len() {
             return i64.from_usize(i)
         }
         i = i + 1
@@ -2432,79 +2437,39 @@ fn lsp_build_missing_cap_edit(
     return false
 }
 
-fn lsp_push_fix(inout sb: StringBuilder, uri: str, text: str, title: str, from: usize, to: usize, new_text: str) uses [Alloc] {
-    let mut sl: i64 = 0
-    let mut sc: i64 = 0
-    let mut el: i64 = 0
-    let mut ec: i64 = 0
-    lsp_offset_to_pos(text, from, inout sl, inout sc)
-    lsp_offset_to_pos(text, to, inout el, inout ec)
-    sb.push_str(if sb.len() > 0 { ",{\"title\":" } else { "{\"title\":" })
-    lsp_push_json_str(inout sb, title)
-    sb.push_str(",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{\"changes\":{")
-    lsp_push_json_str(inout sb, uri)
-    sb.push_str(":[{\"range\":")
-    lsp_push_range_json(inout sb, sl, lsp_column(text, sl, sc, false), el, lsp_column(text, el, ec, false))
-    sb.push_str(",\"newText\":")
-    lsp_push_json_str(inout sb, new_text)
-    sb.push_str("}]}}}")
-}
-
 pub fn lsp_code_actions_json(uri: str, text: str, docs: Map<String, String>) -> String uses [Alloc, Fs, Process] {
     let mut prog = lsp_parse_package(uri, text, docs)
-    if prog.error_msg.len() > 0 {
-        return "[]".to_string()
+    let mut diags = [CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: prog.cur_file)]
+    if prog.error_msg.len() == 0 {
+        diags = check_program_all(inout prog)
     }
-    let diags = check_program_all(inout prog)
-    let mut fixes = StringBuilder.new()
+    let mut sb = StringBuilder.new()
     for d in diags {
         // An error in another file is not for this one.
         if d.file.len() > 0 && !uri.ends_with(d.file.as_str()) {
             continue
         }
-        let msg = d.msg.as_str()
-        if msg.starts_with("E_MISSING_CAP:") {
-            let cap = lsp_extract_missing_cap(msg)
-            let mut start_off: usize = 0
-            let mut end_off: usize = 0
-            let mut new_text = "".to_string()
-            if cap.len() > 0 && lsp_build_missing_cap_edit(text, d.line, cap.as_str(), inout start_off, inout end_off, inout new_text) {
-                lsp_push_fix(inout fixes, uri, text, String.concat(["Add '", cap.as_str(), "' to uses [...]"]).as_str(), start_off, end_off, new_text.as_str())
-            }
-            continue
-        }
-        // `... 'wrong'; did you mean 'right'?`
-        let hint = lsp_find_substr(msg, "'; did you mean '", 0)
-        if hint < 0 {
-            continue
-        }
-        let quote = usize.from_i64(hint)
-        let mut from = quote
-        while from > 0 && msg.byte_at(from - 1) != 0x27 {
-            from = from - 1
-        }
-        let wrong = msg.slice(from, quote)
-        let right = msg.slice(quote + 17, msg.len() - 2)
-        // The error about a field of a literal stands at the value, after the name.
-        let is_label = msg.starts_with("E_UNKNOWN_FIELD: struct ")
-        let mut col: i64 = -1
-        for t in lex_tokens(text) {
-            if t.line == d.line && t.kind == TokKind.Ident && ast_str_eq(t.text.as_str(), wrong) && (if is_label { t.col < d.col } else { t.col >= d.col && col < 0 }) {
-                col = t.col
-            }
-        }
-        if col >= 0 {
-            let at = lsp_offset(text, d.line, col)
-            lsp_push_fix(inout fixes, uri, text, String.concat(["Change '", wrong, "' to '", right, "'"]).as_str(), at, at + wrong.len(), right)
+        match diag_fix(text, d) {
+            Some(f) => {
+                sb.push_str(if sb.len() > 0 { ",{\"title\":" } else { "{\"title\":" })
+                lsp_push_json_str(inout sb, f.title.as_str())
+                sb.push_str(",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{\"changes\":{")
+                lsp_push_json_str(inout sb, uri)
+                sb.push_str(":[{\"range\":")
+                lsp_push_range_json(inout sb, f.line, lsp_column(text, f.line, f.col, false), f.end_line, lsp_column(text, f.end_line, f.end_col, false))
+                sb.push_str(",\"newText\":")
+                lsp_push_json_str(inout sb, f.text.as_str())
+                sb.push_str("}]}}}")
+            },
+            None => {},
         }
     }
     if diags.len() > 0 {
-        return String.concat(["[", fixes.finish().as_str(), "]"])
+        return String.concat(["[", sb.finish().as_str(), "]"])
     }
 
     let formatted = cli_format_faro_source(text)
     let line_count = lsp_count_lines(text)
-    let mut sb = StringBuilder.new()
     sb.push_str("[{\"title\":\"Format Document\",\"kind\":\"source.format\",\"edit\":{\"changes\":{")
     lsp_push_json_str(inout sb, uri)
     sb.push_str(":[{\"range\":")

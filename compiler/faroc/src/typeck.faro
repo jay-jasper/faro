@@ -1582,6 +1582,28 @@ fn tc_bound_method(prog: Program, cx: TcCx, ty: str, m: str) -> String uses [All
     return "".to_string()
 }
 
+// Counts the `{}` of a template that is written out, with a list of values that is.
+fn tc_check_fmt(prog: Program, inout cx: TcCx, expr_id: i64, e: ExprNode) uses [Alloc] {
+    let template = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])]
+    let list = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start + 1)])]
+    if template.kind != ExprKind.ExprStr || list.kind != ExprKind.ExprArray {
+        return
+    }
+    let text = template.str_val.as_str()
+    let mut places: i64 = 0
+    let mut i: usize = 0
+    while i + 1 < text.len() {
+        if text.byte_at(i) == 0x7B && text.byte_at(i + 1) == 0x7D {
+            places = places + 1
+            i = i + 1
+        }
+        i = i + 1
+    }
+    if places != list.arg_len {
+        tc_err(prog, inout cx, expr_id, String.concat(["E_ARG_MISMATCH: 'String.fmt' has ", places.to_string().as_str(), " places for values, and gets ", list.arg_len.to_string().as_str()]))
+    }
+}
+
 // A function of the library, by the name of its built-in type and its own, written where it is used.
 fn tc_library_fn(inout prog: Program, inout cx: TcCx, name: str) -> String uses [Alloc] {
     let mut src = ""
@@ -2833,7 +2855,11 @@ fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         ok = opaque || tc_is_int(t)
     }
     if !ok {
-        tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '", op, "' does not work on ", tc_show(t), ""))
+        if ast_str_eq(op, "+") && tc_is_text(t) {
+            tc_err(prog, inout cx, expr_id, "E_RUSTISM_STRING_ADD: write String.concat(a, b), or String.concat([a, b, c]) for more".to_string())
+        } else {
+            tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '", op, "' does not work on ", tc_show(t), ""))
+        }
     }
     if tc_name_first(inout prog, cx, expr_id, lt.as_str(), writes) {
         return tc_expr_ty(inout prog, inout cx, expr_id, expected)
@@ -3007,6 +3033,9 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         let own = tc_cat(rname, "__", m, "", "")
         let lib = if tc_lookup(cx.fns, own.as_str()) < 0 { tc_library_fn(inout prog, inout cx, tc_cat(rname, ":", m, "", "").as_str()) } else { "".to_string() }
         let direct = if lib.len() > 0 { lib } else { own }
+        if lib.len() > 0 && ast_str_eq(rname, "String") && ast_str_eq(m, "fmt") && e.arg_len == 2 {
+            tc_check_fmt(prog, inout cx, expr_id, e)
+        }
         let didx = tc_lookup(cx.fns, direct.as_str())
         // Capabilities, the prelude and the library are plain functions from here on.
         if didx >= 0 && !tc_eq(cx.fn_name, direct.as_str()) && (lib.len() > 0 || tc_eq(prog.fns[usize.from_i64(didx)].file_name, ast_made_file()) || prog.fns[usize.from_i64(didx)].tp_len > 0) {
@@ -3216,7 +3245,15 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         }
     }
     if !chk_has_str(cx.tparams, r) {
-        tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", r, " has no method '", m, tc_cat("'", tc_near_member(prog, r, m, false).as_str(), "", "", "").as_str()))
+        if ast_str_eq(m, "clone") {
+            tc_err(prog, inout cx, expr_id, "E_RUSTISM_CLONE: leave out '.clone()': a value is copied when it is assigned or passed on".to_string())
+        } else if ast_str_eq(m, "iter") || ast_str_eq(m, "iter_mut") || ast_str_eq(m, "into_iter") {
+            tc_err(prog, inout cx, expr_id, "E_RUSTISM_ITER: a list needs no iterator: 'for x in list', or 'for inout x in list' to change it".to_string())
+        } else if (ast_str_eq(m, "unwrap") || ast_str_eq(m, "expect")) && (ast_str_eq(head, "Option") || ast_str_eq(head, "Result")) {
+            tc_err(prog, inout cx, expr_id, "E_RUSTISM_UNWRAP: write 'match x { ... }', or 'x?' to pass an error of a Result on".to_string())
+        } else {
+            tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", r, " has no method '", m, tc_cat("'", tc_near_member(prog, r, m, false).as_str(), "", "", "").as_str()))
+        }
     }
     tc_visit_args(inout prog, inout cx, e)
     return "?".to_string()
@@ -3565,7 +3602,7 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
                 let mut k: i64 = 0
                 while k < e.arg_len {
                     let aid = prog.expr_ids[usize.from_i64(e.arg_start + k)]
-                    let err = el_static_value(inout prog, aid)
+                    let err = el_static_value(inout prog, aid, true)
                     if err.len() > 0 {
                         tc_err(prog, inout cx, aid, tc_cat("E_COMPTIME: a static Slice lists values that are known while compiling: ", err.as_str(), "", "", ""))
                     }
@@ -3721,6 +3758,10 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 let t = tc_default(tc_expr(inout prog, inout cx, s.expr, "?").as_str())
                 tc_literal(inout prog, inout cx, s.expr, t.as_str())
                 tc_no_cell(prog, inout cx, s.expr, t.as_str())
+                // `Vec<?>`; a lone `?` comes from an error that is reported already.
+                if t.len() > 1 && !tc_is_known(t.as_str()) && !s.name.as_str().starts_with("__") {
+                    tc_err(prog, inout cx, s.expr, tc_cat("E_CANNOT_INFER: nothing here says what '", s.name.as_str(), "' holds; write its type, as in 'let x: Vec<i64> = Vec.new()'", "", ""))
+                }
                 tc_push(inout cx, s.name.as_str(), t.as_str())
                 let k = if s.expr < 0 { ExprKind.ExprUnit } else { prog.exprs[usize.from_i64(s.expr)].kind }
                 let init = prog.exprs[usize.from_i64(s.expr)]

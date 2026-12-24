@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` shows the inputs that break a contract, and finds simple loop invariants that nobody wrote down.
 - `invariant` on `for i in a..=b`, `for x in list` and `for inout x in list`.
 - Every error of `faroc check` and `faro_check` has a `code` (`E_TYPE_MISMATCH`), which stays the same when its text changes. Errors of the parser have `E_SYNTAX`.
+- Rust written out of habit (`&x`, `Vec::new()`, `println!`, `.clone()`, `if let`, `a += 1`, lifetimes and 13 more) gets an error of its own, `E_RUSTISM_*`, that says what Faro has instead.
+- `faroc check` and `faro_check` say with an error which edit mends it (`verified_patches`), and whether the whole program is correct after it. Editors offer the same edits, now for syntax errors too.
+- `faroc explain <code>` and the MCP tool `faro_explain` explain an error with a wrong and a right example. [spec/errors.md](spec/errors.md) has all of them, and `make test-errors` compiles the examples.
+- `faroc help`, `faroc <command> --help`, and `faroc spec --ai`, which prints the language on a few pages for a model.
+- `String.fmt("{} {}", [a])` is an error while compiling, not while running.
 - `faroc audit` prints the audit view that the specification describes: types, signatures, comments, exact errors, capabilities, contracts and their proofs, `with` bindings and everything unsafe, without function bodies. `--json` gives the same facts to tools, and the MCP tool `faro_audit` takes a `path` as well as `code`. It used to print counts.
 - `faroc audit --baseline` reports changed methods, constants and statics that a contract uses, and compares what `old(...)` stands for.
 - `faroc build --release` (`-O3`, link-time optimization) and `--hardened` (stack protector, fortified libc calls, PIE); tail calls to the same function become loops, and constants are folded.
@@ -94,6 +99,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `let v = Vec.new()` and `let x = None`, whose type nothing gives, and constants such as `1 / 0` and `1 << 70` passed the checks and then failed in the C compiler.
+- A function could give away a `unique` value that it had only got as `inout`; the caller then used it again.
+- Errors about what a dependency may use, and about a capability that `discard` needs, named the line after the one they meant, and the first kind no file.
 - `faroc doc` leaves out no comments. It skipped empty lines when it counted, so most functions had no text or that of another one.
 - `https_post` in `std/tls` gave the body to curl as an argument, which other users of the computer can see while it runs, and which ends at a zero byte. It goes through a pipe now (`Process.exec_input`, new).
 - A struct without fields could not be made: `A()` passed the checks and then failed in the C compiler.

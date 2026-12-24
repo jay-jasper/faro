@@ -1,0 +1,289 @@
+// What people and models write out of habit from Rust, and what Faro has instead.
+//
+// The parser only gets here once it has failed, so nothing that is Faro is ever reported.
+
+// One replacement in a file. Lines and columns begin at 0; columns count bytes.
+pub struct DiagFix {
+    pub title: String,
+    pub line: i64,
+    pub col: i64,
+    pub end_line: i64,
+    pub end_col: i64,
+    pub text: String,
+}
+
+struct Rustism {
+    code: static str,
+    // What to write instead.
+    advice: static str,
+    // The first and last token of the Rust, and what to put there. No replacement if the last is before the first.
+    first: usize,
+    last: usize,
+    text: String,
+}
+
+fn ru_none(code: static str, advice: static str, at: usize) -> Option<Rustism> {
+    return Some(Rustism(code: code, advice: advice, first: at + 1, last: at, text: "".to_string()))
+}
+
+fn ru_fix(code: static str, advice: static str, first: usize, last: usize, text: str) -> Option<Rustism> uses [Alloc] {
+    return Some(Rustism(code: code, advice: advice, first: first, last: last, text: text.to_string()))
+}
+
+fn ru_kind(toks: Vec<Token>, i: usize) -> TokKind {
+    return if i < toks.len() { toks[i].kind } else { TokKind.Eof }
+}
+
+fn ru_is(toks: Vec<Token>, i: usize, word: str) -> bool {
+    return i < toks.len() && toks[i].kind == TokKind.Ident && ast_str_eq(toks[i].text.as_str(), word)
+}
+
+// Whether nothing stands between token `i` and the next, which is not longer than `len`.
+fn ru_touch(toks: Vec<Token>, i: usize, len: usize) -> bool {
+    return i + 1 < toks.len() && toks[i].line == toks[i + 1].line && toks[i].col + i64.from_usize(len) == toks[i + 1].col
+}
+
+// The Rust at token `e`, where the parser stopped.
+fn ru_at(toks: Vec<Token>, e: usize, msg: str) -> Option<Rustism> uses [Alloc] {
+    let k = ru_kind(toks, e)
+    let next = ru_kind(toks, e + 1)
+    let prev = if e > 0 { toks[e - 1].kind } else { TokKind.Eof }
+    if k == TokKind.Error {
+        if msg.contains("a character literal holds one character") && next == TokKind.Ident && ru_touch(toks, e, 1) {
+            let advice: static str = "Faro has no lifetimes; leave them out"
+            if prev == TokKind.Lt && ru_kind(toks, e + 2) == TokKind.Gt {
+                return ru_fix("E_RUSTISM_LIFETIME", advice, e - 1, e + 2, "")
+            }
+            let comma = ru_kind(toks, e + 2) == TokKind.Comma
+            return ru_fix("E_RUSTISM_LIFETIME", advice, e, if comma { e + 2 } else { e + 1 }, "")
+        }
+        if msg.ends_with("lex error: #") && next == TokKind.LBracket {
+            return ru_none("E_RUSTISM_ATTRIBUTE", "attributes are written '@name'; values can be compared and copied without 'derive'", e)
+        }
+        return None
+    }
+    if k == TokKind.Bang && prev == TokKind.Ident && ru_touch(toks, e - 1, toks[e - 1].text.len()) {
+        let plain = ru_is(toks, e - 1, "println") || ru_is(toks, e - 1, "panic") || ru_is(toks, e - 1, "assert")
+        if plain && next == TokKind.LParen {
+            return ru_fix("E_RUSTISM_MACRO", "Faro has no macros; this is a function. Text with values comes from String.fmt(\"{}\", [n.to_string()])", e, e, "")
+        }
+        if ru_is(toks, e - 1, "vec") && next == TokKind.LBracket {
+            return ru_fix("E_RUSTISM_MACRO", "Faro has no macros; write [a, b], or Vec.new() for an empty list", e - 1, e, "")
+        }
+        return ru_none("E_RUSTISM_MACRO", "Faro has no macros; write String.fmt(\"{}\", [n.to_string()]) for text with values, and assert(a == b)", e)
+    }
+    if k == TokKind.Colon && (next == TokKind.Colon || prev == TokKind.Colon) {
+        let first = if next == TokKind.Colon { e } else { e - 1 }
+        if ru_kind(toks, first + 2) == TokKind.Lt {
+            return ru_none("E_RUSTISM_TURBOFISH", "give the variable the type: let v: Vec<u8> = Vec.new()", e)
+        }
+        return ru_fix("E_RUSTISM_DOUBLE_COLON", "Faro has '.' where Rust has '::'", first, first + 1, ".")
+    }
+    if ru_is(toks, e, "async") && next == TokKind.KwFn {
+        return ru_none("E_RUSTISM_ASYNC_FN", "write 'fn f() uses [Async]', and call it with .await", e)
+    }
+    if k == TokKind.KwImpl || (e > 0 && ru_is(toks, e - 1, "dyn")) {
+        return if msg.contains("expected type name") || k != TokKind.KwImpl { ru_none("E_RUSTISM_DYN_IMPL_TRAIT", "write a generic parameter, fn f<T: Trait>(x: T), or an enum of the types it can be", e) } else { None }
+    }
+    if k == TokKind.Amp && !msg.contains("newline") {
+        // In `&mut x` and in `x: &mut T`.
+        if next == TokKind.KwMut {
+            let advice: static str = "write 'inout x', where the function takes it and where it is called"
+            if prev == TokKind.Colon && e >= 2 && toks[e - 2].kind == TokKind.Ident && msg.contains("expected type name") {
+                return ru_fix("E_RUSTISM_REF_BORROW", advice, e - 2, e + 1, String.concat(["inout ", toks[e - 2].text.as_str(), ":"]).as_str())
+            }
+            return ru_fix("E_RUSTISM_REF_BORROW", advice, e, e + 1, "inout")
+        }
+        return ru_fix("E_RUSTISM_REF_BORROW", "leave out '&': a parameter only borrows what it gets", e, e, "")
+    }
+    if k == TokKind.Star && msg.contains("expected expression") {
+        return ru_fix("E_RUSTISM_DEREF", "leave out '*': nothing has to be dereferenced", e, e, "")
+    }
+    if k == TokKind.Eq {
+        // `*a = 3` on a line of its own goes on with the line before: `... * a`.
+        let mut first = e
+        while first > 0 && toks[first - 1].line == toks[e].line && !(toks[first - 1].kind == TokKind.Semi) && !(toks[first - 1].kind == TokKind.LBrace) {
+            first = first - 1
+        }
+        if toks[first].kind == TokKind.Star {
+            return ru_fix("E_RUSTISM_DEREF", "leave out '*': nothing has to be dereferenced", first, first, "")
+        }
+        let op = if prev == TokKind.Plus { "+" } else if prev == TokKind.Minus { "-" } else if prev == TokKind.Star { "*" } else if prev == TokKind.Slash { "/" } else if prev == TokKind.Percent { "%" } else { "" }
+        if op.len() > 0 && ru_touch(toks, e - 1, 1) {
+            let advice: static str = "write 'a = a + 1'"
+            let after = ru_kind(toks, e + 2)
+            let is_short = after == TokKind.Semi || after == TokKind.RBrace || after == TokKind.Eof
+            if is_short && e >= 2 && first + 2 == e && toks[first].kind == TokKind.Ident {
+                return ru_fix("E_RUSTISM_COMPOUND_ASSIGN", advice, e - 1, e, String.concat(["= ", toks[first].text.as_str(), " ", op]).as_str())
+            }
+            return ru_none("E_RUSTISM_COMPOUND_ASSIGN", advice, e)
+        }
+        return None
+    }
+    if k == TokKind.LBrace && e > 0 && ru_is(toks, e - 1, "loop") {
+        return ru_fix("E_RUSTISM_LOOP", "write 'while true { ... }'", e - 1, e - 1, "while true")
+    }
+    if k == TokKind.KwLet && (prev == TokKind.KwIf || prev == TokKind.KwWhile) {
+        return ru_none("E_RUSTISM_IF_LET", "write 'match x { Some(v) => { ... }, None => {} }'", e)
+    }
+    if prev == TokKind.KwPub && k == TokKind.LParen && ru_is(toks, e + 1, "crate") {
+        return ru_fix("E_RUSTISM_PUB_CRATE", "leave it out: what is not 'pub' can be used in the whole package", e - 1, e + 2, "")
+    }
+    if k == TokKind.KwMut && msg.contains("expected parameter name") {
+        return ru_none("E_RUSTISM_MUT_PARAM", "write 'inout x' if the caller sees the change, or 'let mut y = x' in the body", e)
+    }
+    if ru_is(toks, e, "where") {
+        return ru_none("E_RUSTISM_WHERE", "write the trait at the parameter: fn f<T: Trait>(x: T)", e)
+    }
+    return None
+}
+
+// Where a token ends.
+fn ru_end(src_len: usize, t: Token) -> i64 {
+    return t.col + i64.from_usize(src_len)
+}
+
+fn ru_len(t: Token) -> usize {
+    let k = t.kind
+    if k == TokKind.Ident {
+        return t.text.len()
+    }
+    return if k == TokKind.KwMut { 3 } else if k == TokKind.KwPub { 3 } else { 1 }
+}
+
+fn ru_find(toks: Vec<Token>, line: i64, col: i64) -> i64 {
+    for i in 0..toks.len() {
+        if toks[i].line == line && toks[i].col == col && !toks[i].is_virtual_semi {
+            return i64.from_usize(i)
+        }
+    }
+    return -1
+}
+
+// Says what to write if the parser stopped at Rust.
+pub fn name_rustism(toks: Vec<Token>, inout prog: Program) uses [Alloc] {
+    let e = ru_find(toks, prog.error_line, prog.error_col)
+    if e < 0 {
+        return
+    }
+    match ru_at(toks, usize.from_i64(e), prog.error_msg.as_str()) {
+        Some(r) => {
+            prog.syntax_msg = prog.error_msg
+            prog.error_msg = String.concat(["line ", (prog.error_line + 1).to_string().as_str(), ":", (prog.error_col + 1).to_string().as_str(), ": ", r.code, ": ", r.advice])
+        },
+        None => {},
+    }
+}
+
+fn ru_title(old: str, new_text: str) -> String uses [Alloc] {
+    return if new_text.len() == 0 { String.concat(["Delete '", old, "'"]) } else { String.concat(["Change '", old, "' to '", new_text, "'"]) }
+}
+
+// The text between two places of one line.
+fn ru_slice(src: str, line: i64, from: i64, to: i64) -> String uses [Alloc] {
+    let at = lsp_offset(src, line, 0)
+    return src.slice(at + usize.from_i64(from), at + usize.from_i64(to)).to_string()
+}
+
+fn ru_edit(src: str, line: i64, from: i64, to: i64, text: str) -> Option<DiagFix> uses [Alloc] {
+    return Some(DiagFix(title: ru_title(ru_slice(src, line, from, to).as_str().trim(), text), line: line, col: from, end_line: line, end_col: to, text: text.to_string()))
+}
+
+// `.clone()` after the place of an error, which is where the value or its method stands.
+fn ru_drop_call(src: str, toks: Vec<Token>, d: CheckDiag, name: str) -> Option<DiagFix> uses [Alloc] {
+    for i in 1..toks.len() {
+        if toks[i].line == d.line && toks[i].col >= d.col && ru_is(toks, i, name) && toks[i - 1].kind == TokKind.Dot && ru_kind(toks, i + 1) == TokKind.LParen && ru_kind(toks, i + 2) == TokKind.RParen && toks[i - 1].line == toks[i + 2].line {
+            return ru_edit(src, d.line, toks[i - 1].col, toks[i + 2].col + 1, "")
+        }
+    }
+    return None
+}
+
+// What to change in `src` for an error in it, where that is clear.
+pub fn diag_fix(src: str, d: CheckDiag) -> Option<DiagFix> uses [Alloc] {
+    let msg = d.msg.as_str()
+    let toks = lex_tokens(src)
+    if msg.starts_with("line ") && msg.contains(": E_RUSTISM_") {
+        let e = ru_find(toks, d.line, d.col)
+        if e < 0 {
+            return None
+        }
+        let mut again = program_new()
+        parse_into_program(src, inout again)
+        return match ru_at(toks, usize.from_i64(e), again.syntax_msg.as_str()) {
+            Some(r) => {
+                if r.last < r.first || toks[r.first].line != toks[r.last].line {
+                    return None
+                }
+                let mut to = ru_end(ru_len(toks[r.last]), toks[r.last])
+                // `inout x` keeps the space, and what is deleted takes it along.
+                if r.text.is_empty() && r.last + 1 < toks.len() && toks[r.last + 1].line == toks[r.last].line && toks[r.last + 1].kind != TokKind.LBrace {
+                    to = toks[r.last + 1].col
+                }
+                ru_edit(src, toks[r.first].line, toks[r.first].col, to, r.text.as_str())
+            },
+            None => None,
+        }
+    }
+    if msg.starts_with("E_RUSTISM_CLONE:") {
+        return ru_drop_call(src, toks, d, "clone")
+    }
+    if msg.starts_with("E_RUSTISM_MOVE:") {
+        for t in toks {
+            if t.line == d.line && t.col >= d.col && t.kind == TokKind.Ident && ast_str_eq(t.text.as_str(), "move") {
+                return ru_edit(src, d.line, t.col, t.col + 5, "")
+            }
+        }
+        return None
+    }
+    if msg.starts_with("E_RUSTISM_ITER:") {
+        for name in ["iter", "iter_mut", "into_iter"] {
+            match ru_drop_call(src, toks, d, name) {
+                Some(f) => return Some(f),
+                None => {},
+            }
+        }
+        return None
+    }
+    if msg.starts_with("E_MISSING_CAP:") {
+        let cap = lsp_extract_missing_cap(msg)
+        let mut from: usize = 0
+        let mut to: usize = 0
+        let mut text = "".to_string()
+        if cap.len() == 0 || !lsp_build_missing_cap_edit(src, d.line, cap.as_str(), inout from, inout to, inout text) {
+            return None
+        }
+        let mut line: i64 = 0
+        let mut col: i64 = 0
+        let mut end_line: i64 = 0
+        let mut end_col: i64 = 0
+        lsp_offset_to_pos(src, from, inout line, inout col)
+        lsp_offset_to_pos(src, to, inout end_line, inout end_col)
+        return Some(DiagFix(title: String.concat(["Add '", cap.as_str(), "' to uses [...]"]), line: line, col: col, end_line: end_line, end_col: end_col, text: text))
+    }
+    // `... 'wrong'; did you mean 'right'?`
+    let hint = lsp_find_substr(msg, "'; did you mean '", 0)
+    if hint < 0 {
+        return None
+    }
+    let quote = usize.from_i64(hint)
+    let mut start = quote
+    while start > 0 && msg.byte_at(start - 1) != 0x27 {
+        start = start - 1
+    }
+    let wrong = msg.slice(start, quote)
+    // The error about a field of a literal stands at the value, after the name.
+    let is_label = msg.starts_with("E_UNKNOWN_FIELD: struct ")
+    let mut col: i64 = -1
+    for t in toks {
+        if t.line == d.line && t.kind == TokKind.Ident && ast_str_eq(t.text.as_str(), wrong) && (if is_label { t.col < d.col } else { t.col >= d.col && col < 0 }) {
+            col = t.col
+        }
+    }
+    return if col >= 0 { ru_edit(src, d.line, col, col + i64.from_usize(wrong.len()), msg.slice(quote + 17, msg.len() - 2)) } else { None }
+}
+
+// The text with a fix in it.
+pub fn apply_fix(src: str, f: DiagFix) -> String uses [Alloc] {
+    return String.concat([src.slice(0, lsp_offset(src, f.line, f.col)), f.text.as_str(), src.slice(lsp_offset(src, f.end_line, f.end_col), src.len())])
+}

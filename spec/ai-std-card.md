@@ -7,15 +7,14 @@ Built-in types, capabilities, and methods in Phase 0a (`spec/std/phase0a_prelude
 - `String` (shared): `String.new() -> String uses [Alloc], .len() -> usize, .is_empty() -> bool, .as_str() -> str, String.fmt(tmpl: static str, args: Slice<String>) -> String uses [Alloc], String.concat(parts: Slice<str>) -> String uses [Alloc]`
 
 ## Slices & Views
-- `Slice<T>`: `Slice.empty(), .len() -> usize, .is_empty() -> bool, .at(i: usize) -> Ref<T>, .slice(start: usize, end: usize) -> Slice<T>`
-- `MutSlice<T>`: `.len() -> usize, .is_empty() -> bool, .at(i: usize) -> Ref<T>, .at_mut(inout self, i: usize) -> MutRef<T>, .swap(inout self, i: usize, j: usize), .as_slice() -> Slice<T>`
+- `Slice<T>`: `Slice.empty(), .len() -> usize, .is_empty() -> bool, .slice(start: usize, end: usize) -> Slice<T>`, `s[i]`
 
 ## Containers (`owned`)
-- `Vec<T>`: `Vec.new() uses [Alloc], Vec.with_capacity(capacity) uses [Alloc], .len(), .is_empty(), .push(inout self, take v) uses [Alloc], .try_push(inout self, take v) -> () ! AllocErr uses [Alloc], .pop(inout self) -> Option<T>, .at(i) -> Ref<T>, .at_mut(inout self, i) -> MutRef<T>, .take_at(inout self, i) -> T, .swap(inout self, i, j), .clear(inout self), .as_slice() -> Slice<T>, .as_mut_slice(inout self) -> MutSlice<T>, .copy() -> Vec<T> uses [Alloc]`
-- `Map<K, V>`: `Map.new() uses [Alloc], .len(), .is_empty(), .contains(k) -> bool, .get(k) -> Option<Ref<V>>, .insert(inout self, take k, take v) -> Option<V> uses [Alloc], .remove(inout self, k) -> Option<V>, .copy() -> Map<K, V> uses [Alloc]`
+- `Vec<T>`: `Vec.new() uses [Alloc], Vec.with_capacity(capacity) uses [Alloc], .len(), .is_empty(), .push(inout self, take v) uses [Alloc], .pop(inout self) -> Option<T>, .at(i) -> Ref<T>, .at_mut(inout self, i) -> MutRef<T>, .take_at(inout self, i) -> T, .swap(inout self, i, j), .clear(inout self), .as_slice() -> Slice<T>`, `v[i]`, `v[i] = x`
+- `Map<K, V>`: `Map.new() uses [Alloc], .len(), .is_empty(), .contains(k) -> bool, .get(k) -> Option<Ref<V>>, .insert(inout self, take k, take v) -> Option<V> uses [Alloc], .remove(inout self, k) -> Option<V>`
 
 ## Shared & Graph Store
-- `Shared<T>`: `Shared.new(take v) uses [Alloc], Shared.try_new(take v) -> Shared<T> ! AllocErr uses [Alloc], .get() -> Ref<T>, Shared.update(take s, f: fn(inout T)) -> Shared<T> uses [Alloc]`
+- `Shared<T>`: `Shared.new(take v) uses [Alloc], .get() -> Ref<T>, Shared.update(take s, f: fn(inout T)) -> Shared<T> uses [Alloc]`
 - `Store<T>` (`Handle<T>`): `Store.new() uses [Alloc], .len(), .is_empty(), .insert(inout self, take v) -> Handle<T> uses [Alloc], .get(h) -> Option<Ref<T>>, .get_mut(inout self, h) -> Option<MutRef<T>>, .contains(h) -> bool, .remove(inout self, h) -> Option<T>, .handles() -> Vec<Handle<T>> uses [Alloc]`
 
 ## UI Capability & Views (`Signal<T>`)
@@ -29,4 +28,4 @@ Built-in types, capabilities, and methods in Phase 0a (`spec/std/phase0a_prelude
 - `Volatile<T>`: `.read() -> T uses [Hardware], .write(v) uses [Hardware]`
 
 ## Async
-- `task.scope<T>(fn(TaskScope) -> T uses [Async]) -> T uses [Async]`; `TaskScope`: `.spawn<T>(fn() -> T uses [Async]), .spawn_parallel<T>(fn() -> T)`
+- `task.scope<T>(fn(TaskScope) -> T uses [Async]) -> T uses [Async]`; `TaskScope`: `.spawn(fn() uses [Async]), .spawn_parallel(fn())`; tasks assign their results to variables around the scope

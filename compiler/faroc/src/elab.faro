@@ -674,7 +674,8 @@ fn el_is_plain(prog: Program, expr_id: i64) -> bool {
 }
 
 // Computes the parts of a value that goes into the program image. The message is empty when that worked.
-fn el_static_value(inout prog: Program, expr_id: i64) -> String uses [Alloc] {
+// `is_wide`: the value may be above the largest i64.
+fn el_static_value(inout prog: Program, expr_id: i64, is_wide: bool) -> String uses [Alloc] {
     if expr_id < 0 {
         return "".to_string()
     }
@@ -683,7 +684,7 @@ fn el_static_value(inout prog: Program, expr_id: i64) -> String uses [Alloc] {
     if e.kind == ExprKind.ExprArray || (e.kind == ExprKind.ExprCall && ast_str_eq(e.name.as_str(), "Some")) || is_new {
         let mut i: i64 = 0
         while i < e.arg_len {
-            let err = el_static_value(inout prog, prog.expr_ids[usize.from_i64(e.arg_start + i)])
+            let err = el_static_value(inout prog, prog.expr_ids[usize.from_i64(e.arg_start + i)], is_wide)
             if err.len() > 0 {
                 return err
             }
@@ -694,7 +695,7 @@ fn el_static_value(inout prog: Program, expr_id: i64) -> String uses [Alloc] {
     if e.kind == ExprKind.ExprStructLit {
         let mut i: i64 = 0
         while i < e.field_init_len {
-            let err = el_static_value(inout prog, prog.field_inits[usize.from_i64(e.field_init_start + i)].expr)
+            let err = el_static_value(inout prog, prog.field_inits[usize.from_i64(e.field_init_start + i)].expr, true)
             if err.len() > 0 {
                 return err
             }
@@ -706,14 +707,17 @@ fn el_static_value(inout prog: Program, expr_id: i64) -> String uses [Alloc] {
         return "".to_string()
     }
     let err = ct_fold(inout prog, expr_id)
-    return if el_is_plain(prog, expr_id) { "".to_string() } else { err }
+    // The C compiler computes floats, and integers above the largest i64.
+    let is_wrong = err.as_str().contains("division by zero") || err.as_str().contains("shift out of range") || (!is_wide && err.as_str().contains("fit in 64 bits"))
+    return if el_is_plain(prog, expr_id) && !is_wrong { "".to_string() } else { err }
 }
 
 fn el_constants(inout prog: Program, inout names: Vec<String>, inout texts: Vec<String>, inout errs: Vec<CheckDiag>) uses [Alloc] {
     let mut i: usize = 0
     while i < prog.statics.len() {
         let st = prog.statics[i]
-        let err = el_static_value(inout prog, st.init_expr)
+        let ty = st.ty.name.as_str()
+        let err = el_static_value(inout prog, st.init_expr, !(ast_str_eq(ty, "i64") || ast_str_eq(ty, "isize")))
         if err.len() > 0 {
             el_err(inout errs, tc_cat("E_COMPTIME: cannot compute '", st.name.as_str(), "': ", err.as_str(), ""), st.decl_line, st.file_name.as_str())
         }

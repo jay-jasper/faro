@@ -40,7 +40,7 @@ fn cli_require_ok(inout prog: Program, json_errors: bool) uses [Alloc, Io] {
         return
     }
     if json_errors {
-        println(mcp_diags_json(diags).as_str())
+        println(mcp_diags_json(prog, diags).as_str())
         Io.exit(1)
     }
     let mut sb = StringBuilder.new()
@@ -70,6 +70,109 @@ fn cli_print_error(msg: str) uses [Alloc, Io] {
     println(sb.finish().as_str())
 }
 
+struct CliHelp {
+    name: static str,
+    usage: static str,
+    about: static str,
+}
+
+fn cli_help() -> Vec<CliHelp> uses [Alloc] {
+    return [
+        CliHelp(name: "init", usage: "faroc init [--lib] <dir>", about: "Makes a new package: a program, or with --lib a library."),
+        CliHelp(name: "check", usage: "faroc check [--json] [--frozen] <file1.faro|pkg_dir ...>", about: "Looks for errors and prints them as JSON, with the changes that mend them."),
+        CliHelp(name: "run", usage: "faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--profile[=<stacks_path>]] [--frozen] <file_or_dir>", about: "Compiles a program and runs it."),
+        CliHelp(name: "test", usage: "faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --coverage shows the lines that no test ran."),
+        CliHelp(name: "bench", usage: "faroc bench [--rt <runtime_dir>] [-o <out_path>] <file_or_dir ...>", about: "Measures the functions marked @bench."),
+        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
+        CliHelp(name: "debug", usage: "faroc debug <file_or_dir> [arguments of the program ...]", about: "Starts lldb or gdb on a program."),
+        CliHelp(name: "fmt", usage: "faroc fmt [--check] <file1.faro|pkg_dir ...>", about: "Writes the code in the one style there is. --check only tells whether it is."),
+        CliHelp(name: "verify", usage: "faroc verify [--no-cache] [--translation-check] [--bitvec] <file_or_dir ...>", about: "Proves contracts with Z3."),
+        CliHelp(name: "audit", usage: "faroc audit [--json] [--show-private] [--verify] <file1.faro|pkg_dir ...>\n       faroc audit --baseline <old_file_or_dir> <file1.faro|pkg_dir ...>\n       faroc audit --sbom <pkg_dir>", about: "Prints what a reviewer needs to see: everything but the bodies."),
+        CliHelp(name: "doc", usage: "faroc doc [-o <out.md>] [--title <T>] <file_or_dir ...>", about: "Writes the documentation of a package as Markdown."),
+        CliHelp(name: "pkg", usage: "faroc pkg <lock|verify> [dir]\n       faroc pkg add <name>[@<version>]\n       faroc pkg update\n       faroc pkg search <text>\n       faroc pkg publish <registry_clone> [dir]\n       faroc pkg yank <registry_clone> <name> <version>", about: "Handles the packages that this one needs."),
+        CliHelp(name: "emit-c", usage: "faroc emit-c [--check-leaks] [--freestanding] [--debug] [--verify-elide] -o <out.c> <file1.faro|pkg_dir ...>", about: "Writes the program as one C11 file."),
+        CliHelp(name: "explain", usage: "faroc explain <error_code>", about: "Says what an error means, with an example."),
+        CliHelp(name: "spec", usage: "faroc spec --ai", about: "Prints the language on a few pages, for a model to read."),
+        CliHelp(name: "lsp", usage: "faroc lsp", about: "The language server for editors."),
+        CliHelp(name: "mcp", usage: "faroc mcp", about: "The server for AI tools (Model Context Protocol)."),
+    ]
+}
+
+// How to call a command.
+fn cli_usage(name: str) -> String uses [Alloc] {
+    for h in cli_help() {
+        if ast_str_eq(h.name, name) {
+            return String.concat("usage: ", h.usage)
+        }
+    }
+    return "".to_string()
+}
+
+// `faroc help`, or `faroc help build` and `faroc build --help`.
+fn cli_print_help(name: str) uses [Alloc, Io] {
+    let usage = cli_usage(name)
+    if usage.len() > 0 {
+        for h in cli_help() {
+            if ast_str_eq(h.name, name) {
+                println(String.concat([h.about, "\n\n", usage.as_str()]).as_str())
+            }
+        }
+        return
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("faroc ")
+    sb.push_str(FAROC_VERSION)
+    sb.push_str(", the compiler of the Faro language\n\n")
+    for h in cli_help() {
+        sb.push_str("  ")
+        sb.push_str(h.name)
+        for _ in h.name.len()..9 {
+            sb.push_str(" ")
+        }
+        sb.push_str(h.about)
+        sb.push_str("\n")
+    }
+    sb.push_str("\n`faroc help <command>` shows the options of one, and `faroc --version` the version.")
+    println(sb.finish().as_str())
+}
+
+fn cli_need_spec_file(name: str) -> String uses [Alloc, Env, Fs, Io] {
+    match cli_spec_file(name) {
+        Ok(text) => return text,
+        Err(_) => {
+            cli_eprint_err(String.concat(["cannot read ", cli_default_rt_dir().as_str(), "/../spec/", name]).as_str())
+            Io.exit(1)
+        },
+    }
+}
+
+fn cli_cmd_explain(args: Vec<String>) uses [Alloc, Env, Fs, Io] {
+    if args.len() != 3 {
+        cli_eprint_err(cli_usage("explain").as_str())
+        Io.exit(1)
+    }
+    let mut upper = StringBuilder.new()
+    for i in 0..args[2].len() {
+        let b = args[2].as_str().byte_at(i)
+        upper.push_byte(if b >= 0x61 && b <= 0x7A { b - 32 } else { b })
+    }
+    let code = upper.finish()
+    let text = cli_need_spec_file("errors.md")
+    let found = explain_code(text.as_str(), code.as_str())
+    if found.len() > 0 {
+        println(found.as_str().trim())
+        return
+    }
+    let mut near = tc_near(code.as_str())
+    for l in doc_lines(text.as_str()) {
+        if l.as_str().starts_with("## ") {
+            tc_near_add(inout near, l.as_str().slice(3, l.len()))
+        }
+    }
+    cli_eprint_err(String.concat(["there is no error '", code.as_str(), "'", tc_near_text(near).as_str()]).as_str())
+    Io.exit(1)
+}
+
 fn cli_eprint_err(msg: str) uses [Alloc, Io] {
     let mut sb = StringBuilder.new()
     sb.push_str("faroc: error: ")
@@ -80,6 +183,10 @@ fn cli_eprint_err(msg: str) uses [Alloc, Io] {
 }
 
 fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc, Fs, Io] {
+    return cli_parse_files_with(files, Vec.new(), json_errors)
+}
+
+fn cli_parse_files_with(files: Vec<String>, policies: Vec<DepCapPolicy>, json_errors: bool) -> Program uses [Alloc, Fs, Io] {
     let mut sources: Vec<SourceFile> = Vec.new()
     let mut dirs: Vec<String> = Vec.new()
     let mut names: Vec<String> = Vec.new()
@@ -98,10 +205,11 @@ fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc
         }
     }
     let mut prog = program_new()
+    prog.dep_policies = policies
     parse_sources(sources, inout prog)
     if prog.error_msg.len() > 0 {
         if json_errors {
-            println(mcp_diags_json([CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: prog.cur_file)]).as_str())
+            println(mcp_diags_json(prog, [CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: prog.cur_file)]).as_str())
         } else {
             let msg = prog.error_msg.as_str()
             let place = if msg.starts_with("line ") { msg.slice(5, msg.len()) } else { msg }
@@ -168,7 +276,7 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
     }
 
     if raw_files.len() == 0 {
-        cli_print_error("usage: faroc check [--json] [--frozen] <file1.faro|pkg_dir ...>")
+        cli_print_error(cli_usage("check").as_str())
         Io.exit(1)
     }
     if frozen_mode {
@@ -185,8 +293,7 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
         cli_print_error("no .faro input files found")
         Io.exit(1)
     }
-    let mut prog = cli_parse_files(files, true)
-    prog.dep_policies = policies
+    let mut prog = cli_parse_files_with(files, policies, true)
     cli_require_ok(inout prog, true)
     let s_count = i64.from_usize(prog.structs.len())
     let e_count = i64.from_usize(prog.enums.len())
@@ -248,7 +355,7 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Clock, Env, Fs, Io, Process
 
     if sbom {
         if has_baseline || raw_files.len() != 1 || !Fs.is_dir(raw_files[0].as_str()) {
-            cli_eprint_err("usage: faroc audit --sbom <pkg_dir>")
+            cli_eprint_err(cli_usage("audit").as_str())
             Io.exit(1)
         }
         let mut err_msg = "".to_string()
@@ -262,7 +369,7 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Clock, Env, Fs, Io, Process
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc audit [--json] [--show-private] [--verify] [--sbom | --baseline <old_file_or_dir>] <file1.faro|pkg_dir ...>")
+        cli_eprint_err(cli_usage("audit").as_str())
         Io.exit(1)
     }
 
@@ -362,7 +469,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock
     }
 
     if !has_out || raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc emit-c [--check-leaks] [--freestanding] [--debug] [--verify-elide] -o <out.c> <file1.faro|pkg_dir ...>")
+        cli_eprint_err(cli_usage("emit-c").as_str())
         Io.exit(1)
     }
 
@@ -558,10 +665,10 @@ fn cli_cc_run_all(jobs: Vec<CcJob>, flags: Vec<String>, inout out_err: String) -
     let mut c = none
     let mut d = none
     task.scope(|s| {
-        s.spawn_parallel(|| { b = cli_cc_run(jobs, flags, 1) })
-        s.spawn_parallel(|| { c = cli_cc_run(jobs, flags, 2) })
-        s.spawn_parallel(|| { d = cli_cc_run(jobs, flags, 3) })
-        a = cli_cc_run(jobs, flags, 0)
+            s.spawn_parallel(|| { b = cli_cc_run(jobs, flags, 1) })
+            s.spawn_parallel(|| { c = cli_cc_run(jobs, flags, 2) })
+            s.spawn_parallel(|| { d = cli_cc_run(jobs, flags, 3) })
+            a = cli_cc_run(jobs, flags, 0)
     })
     for fail in [a, b, c, d] {
         if fail.code != 0 {
@@ -731,30 +838,30 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Env, 
     let rt_obj = rto_sb.finish()
 
     cli_exec_checked(cli_cc().as_str(), [
-        "-std=c11".to_string(),
-        "-Wall".to_string(),
-        "-Wextra".to_string(),
-        "-Werror".to_string(),
-        "-O2".to_string(),
-        inc_flag,
-        "-c".to_string(),
-        c_path.to_string(),
-        "-o".to_string(),
-        obj_path,
-    ], "failed to execute cc")
+            "-std=c11".to_string(),
+            "-Wall".to_string(),
+            "-Wextra".to_string(),
+            "-Werror".to_string(),
+            "-O2".to_string(),
+            inc_flag,
+            "-c".to_string(),
+            c_path.to_string(),
+            "-o".to_string(),
+            obj_path,
+        ], "failed to execute cc")
 
     cli_exec_checked(cli_cc().as_str(), [
-        "-std=c11".to_string(),
-        "-Wall".to_string(),
-        "-Wextra".to_string(),
-        "-Werror".to_string(),
-        "-O2".to_string(),
-        inc_flag,
-        "-c".to_string(),
-        rt_c,
-        "-o".to_string(),
-        rt_obj,
-    ], "failed to execute cc")
+            "-std=c11".to_string(),
+            "-Wall".to_string(),
+            "-Wextra".to_string(),
+            "-Werror".to_string(),
+            "-O2".to_string(),
+            inc_flag,
+            "-c".to_string(),
+            rt_c,
+            "-o".to_string(),
+            rt_obj,
+        ], "failed to execute cc")
 
     match Fs.remove_file(out_path) {
         Ok(_) => {},
@@ -762,11 +869,11 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Env, 
     }
 
     cli_exec_checked("ar", [
-        "rcs".to_string(),
-        out_path.to_string(),
-        obj_path,
-        rt_obj,
-    ], "failed to execute ar")
+            "rcs".to_string(),
+            out_path.to_string(),
+            obj_path,
+            rt_obj,
+        ], "failed to execute ar")
 
     match Fs.remove_file(obj_path.as_str()) {
         Ok(_) => {},
@@ -776,64 +883,6 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Env, 
         Ok(_) => {},
         Err(_) => {},
     }
-}
-
-fn cli_join_path(dir: str, rel: str) -> String {
-    let mut sb = StringBuilder.new()
-    sb.push_str(dir)
-    if dir.len() > 0 && dir.byte_at(dir.len() - 1) != 0x2F {
-        sb.push_byte(0x2F)
-    }
-    sb.push_str(rel)
-    return sb.finish()
-}
-
-fn cli_default_rt_dir() -> String uses [Alloc, Env, Fs] {
-    if Fs.exists("runtime/faro_rt.h") {
-        return "runtime".to_string()
-    }
-    match Env.var("FARO_RUNTIME") {
-        Some(p) => {
-            if p.len() > 0 {
-                let hdr = cli_join_path(p.as_str(), "faro_rt.h")
-                if Fs.exists(hdr.as_str()) {
-                    return p
-                }
-            }
-        },
-        None => {},
-    }
-    // The runtime next to this executable matches it; an installed one may be older.
-    let exe = Env.args()[0]
-    let mut dir_len = exe.len()
-    while dir_len > 0 && exe.as_str().byte_at(dir_len - 1) != 0x2F {
-        dir_len = dir_len - 1
-    }
-    if dir_len > 0 {
-        let places: Vec<String> = ["../runtime", "../share/faro/runtime"]
-        for place in places {
-            let rt = tc_cat(exe.as_str().slice(0, dir_len), place.as_str(), "", "", "")
-            if Fs.exists(cli_join_path(rt.as_str(), "faro_rt.h").as_str()) {
-                return rt
-            }
-        }
-    }
-    match Env.var("HOME") {
-        Some(h) => {
-            if h.len() > 0 {
-                let rt = cli_join_path(h.as_str(), ".local/share/faro/runtime")
-                let hdr = cli_join_path(rt.as_str(), "faro_rt.h")
-                if Fs.exists(hdr.as_str()) {
-                    return rt
-                }
-            }
-        },
-        None => {},
-    }
-    if Fs.exists("/usr/local/share/faro/runtime/faro_rt.h") {
-        return "/usr/local/share/faro/runtime".to_string()
-    }
-    return "runtime".to_string()
 }
 
 // Functions a scalar-only backend left out: never drop one silently.
@@ -951,7 +1000,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     }
 
     if !has_out || raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>")
+        cli_eprint_err(cli_usage("build").as_str())
         Io.exit(1)
     }
 
@@ -1239,7 +1288,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>")
+        cli_eprint_err(cli_usage("test").as_str())
         Io.exit(1)
     }
 
@@ -1373,7 +1422,7 @@ fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc bench [--rt <runtime_dir>] [-o <out_path>] <file_or_dir ...>")
+        cli_eprint_err(cli_usage("bench").as_str())
         Io.exit(1)
     }
 
@@ -1514,14 +1563,14 @@ fn cli_cmd_init(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
             dir = a
             has_dir = true
         } else {
-            cli_eprint_err("usage: faroc init [--lib] <dir>")
+            cli_eprint_err(cli_usage("init").as_str())
             Io.exit(1)
         }
         i = i + 1
     }
 
     if !has_dir || dir.len() == 0 {
-        cli_eprint_err("usage: faroc init [--lib] <dir>")
+        cli_eprint_err(cli_usage("init").as_str())
         Io.exit(1)
     }
 
@@ -1602,7 +1651,7 @@ fn cli_cmd_init(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
 
 fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
     if start_idx >= args.len() || args[start_idx].as_str().starts_with("-") {
-        cli_eprint_err("usage: faroc debug <file_or_dir> [arguments of the program ...]")
+        cli_eprint_err(cli_usage("debug").as_str())
         Io.exit(1)
     }
     let rt_dir = cli_default_rt_dir()
@@ -1763,7 +1812,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--profile[=<stacks_path>]] [--frozen] <file_or_dir>")
+        cli_eprint_err(cli_usage("run").as_str())
         Io.exit(1)
     }
 
@@ -1848,7 +1897,7 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io, Process
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc fmt [--check] <file1.faro|pkg_dir ...>")
+        cli_eprint_err(cli_usage("fmt").as_str())
         Io.exit(1)
     }
 
@@ -1935,7 +1984,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc verify [--no-cache] [--translation-check] [--bitvec] <file_or_dir ...>")
+        cli_eprint_err(cli_usage("verify").as_str())
         Io.exit(1)
     }
 
@@ -1992,7 +2041,7 @@ fn cli_cmd_doc(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io, Process
     }
 
     if raw_files.len() == 0 {
-        cli_eprint_err("usage: faroc doc [-o <out.md>] [--title <T>] <file_or_dir ...>")
+        cli_eprint_err(cli_usage("doc").as_str())
         Io.exit(1)
     }
 
@@ -2114,7 +2163,7 @@ fn cli_pkg_registry(sub: str, args: Vec<String>, at: usize) -> bool uses [Alloc,
 
 fn cli_cmd_pkg(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Process, Io] {
     if start_idx >= args.len() {
-        cli_eprint_err("usage: faroc pkg <lock|verify> [dir]\n       faroc pkg add <name>[@<version>]\n       faroc pkg update\n       faroc pkg search <text>\n       faroc pkg publish <registry_clone> [dir]\n       faroc pkg yank <registry_clone> <name> <version>")
+        cli_eprint_err(cli_usage("pkg").as_str())
         Io.exit(1)
     }
     let sub = args[start_idx]
@@ -2137,7 +2186,7 @@ fn cli_cmd_pkg(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Process, Io
             dir = a
             has_dir = true
         } else {
-            cli_eprint_err("usage: faroc pkg <lock|verify> [dir]\n       faroc pkg add <name>[@<version>]\n       faroc pkg update\n       faroc pkg search <text>\n       faroc pkg publish <registry_clone> [dir]\n       faroc pkg yank <registry_clone> <name> <version>")
+            cli_eprint_err(cli_usage("pkg").as_str())
             Io.exit(1)
         }
         i = i + 1
@@ -2194,18 +2243,35 @@ fn cli_cmd_pkg(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Process, Io
         Io.exit(1)
     }
 
-    cli_eprint_err("usage: faroc pkg <lock|verify> [dir]\n       faroc pkg add <name>[@<version>]\n       faroc pkg update\n       faroc pkg search <text>\n       faroc pkg publish <registry_clone> [dir]\n       faroc pkg yank <registry_clone> <name> <version>")
+    cli_eprint_err(cli_usage("pkg").as_str())
     Io.exit(1)
 }
 
 pub fn main() uses [Alloc, Clock, Fs, Env, Process, Io] {
     let args = Env.args()
     if args.len() < 2 {
-        cli_print_error("usage: faroc <command|file1.faro> [args...]")
+        cli_print_help("")
         Io.exit(1)
     }
 
     let sub = args[1]
+    let is_help = ast_str_eq(sub.as_str(), "help") || ast_str_eq(sub.as_str(), "--help") || ast_str_eq(sub.as_str(), "-h")
+    if is_help || (args.len() == 3 && (ast_str_eq(args[2].as_str(), "--help") || ast_str_eq(args[2].as_str(), "-h"))) {
+        cli_print_help(if !is_help { sub.as_str() } else if args.len() > 2 { args[2].as_str() } else { "" })
+        return
+    }
+    if ast_str_eq(sub.as_str(), "explain") {
+        cli_cmd_explain(args)
+        return
+    }
+    if ast_str_eq(sub.as_str(), "spec") {
+        if args.len() != 3 || !ast_str_eq(args[2].as_str(), "--ai") {
+            cli_eprint_err(cli_usage("spec").as_str())
+            Io.exit(1)
+        }
+        Io.print(cli_need_spec_file("ai-primer.md").as_str())
+        return
+    }
     if ast_str_eq(sub.as_str(), "--version") || ast_str_eq(sub.as_str(), "-V") {
         println(String.concat(["faroc ", FAROC_VERSION]).as_str())
         return

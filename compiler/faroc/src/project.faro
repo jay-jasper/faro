@@ -619,13 +619,13 @@ fn proj_parse_manifest(src: str, inout pkg_name: String, inout pkg_version: Stri
                         // `x = "1.2"` is a version, and `x = "../x"` a path.
                         let is_version = reg_is_version(p.as_str())
                         deps.push(ProjDepSpec(
-                            name: dep_name.to_string(),
-                            version: if is_version { p } else { "".to_string() },
-                            is_git: false,
-                            path_or_url: if is_version { "".to_string() } else { p },
-                            rev: "".to_string(),
-                            has_allow_caps: false,
-                            allow_caps: empty_caps,
+                                name: dep_name.to_string(),
+                                version: if is_version { p } else { "".to_string() },
+                                is_git: false,
+                                path_or_url: if is_version { "".to_string() } else { p },
+                                rev: "".to_string(),
+                                has_allow_caps: false,
+                                allow_caps: empty_caps,
                         ))
                     }
                 },
@@ -707,23 +707,23 @@ fn proj_parse_manifest(src: str, inout pkg_name: String, inout pkg_version: Stri
                     rev_val = "HEAD".to_string()
                 }
                 deps.push(ProjDepSpec(
-                    name: dep_name.to_string(),
-                    version: "".to_string(),
-                    is_git: true,
-                    path_or_url: git_val,
-                    rev: rev_val,
-                    has_allow_caps: has_allow_caps,
-                    allow_caps: allow_caps,
+                        name: dep_name.to_string(),
+                        version: "".to_string(),
+                        is_git: true,
+                        path_or_url: git_val,
+                        rev: rev_val,
+                        has_allow_caps: has_allow_caps,
+                        allow_caps: allow_caps,
                 ))
             } else if has_path || version_val.len() > 0 {
                 deps.push(ProjDepSpec(
-                    name: dep_name.to_string(),
-                    version: if has_path { "".to_string() } else { version_val },
-                    is_git: false,
-                    path_or_url: path_val,
-                    rev: "".to_string(),
-                    has_allow_caps: has_allow_caps,
-                    allow_caps: allow_caps,
+                        name: dep_name.to_string(),
+                        version: if has_path { "".to_string() } else { version_val },
+                        is_git: false,
+                        path_or_url: path_val,
+                        rev: "".to_string(),
+                        has_allow_caps: has_allow_caps,
+                        allow_caps: allow_caps,
                 ))
             }
         }
@@ -893,9 +893,9 @@ fn proj_record_dep_policies(
     let mut i: usize = 0
     while i < files.len() {
         policies.push(DepCapPolicy(
-            file_path: files[i].as_str().to_string(),
-            dep_name: dep_name.to_string(),
-            allow_caps: allow_caps.as_str().to_string(),
+                file_path: files[i].as_str().to_string(),
+                dep_name: dep_name.to_string(),
+                allow_caps: allow_caps.as_str().to_string(),
         ))
         i = i + 1
     }
@@ -978,14 +978,14 @@ fn proj_expand_pkg_dir(
         let csum = proj_hash_package(norm.as_str(), inout fc, inout sha, inout err_msg)
         if err_msg.len() == 0 {
             pkgs.push(ProjLockedPkg(
-                name: pname,
-                source: source_label.to_string(),
-                files: fc,
-                checksum: csum,
-                sha256: sha,
-                version: "".to_string(),
-                dir: norm,
-                dep_dirs: Vec.new(),
+                    name: pname,
+                    source: source_label.to_string(),
+                    files: fc,
+                    checksum: csum,
+                    sha256: sha,
+                    version: "".to_string(),
+                    dir: norm,
+                    dep_dirs: Vec.new(),
             ))
         }
         return
@@ -1113,14 +1113,14 @@ fn proj_expand_pkg_dir(
     let csum = proj_hash_package(norm.as_str(), inout fc, inout sha, inout err_msg)
     if err_msg.len() == 0 {
         pkgs.push(ProjLockedPkg(
-            name: pkg_name,
-            source: source_label.to_string(),
-            files: fc,
-            checksum: csum,
-            sha256: sha,
-            version: pkg_version,
-            dir: norm,
-            dep_dirs: dep_dirs,
+                name: pkg_name,
+                source: source_label.to_string(),
+                files: fc,
+                checksum: csum,
+                sha256: sha,
+                version: pkg_version,
+                dir: norm,
+                dep_dirs: dep_dirs,
         ))
     }
 }
@@ -1464,14 +1464,14 @@ fn proj_parse_lockfile(src: str) -> Vec<ProjLockedPkg> uses [Alloc] {
         if ast_str_eq(line, "[[package]]") {
             if in_pkg {
                 pkgs.push(ProjLockedPkg(
-                    name: cur_name,
-                    source: cur_source,
-                    files: cur_files,
-                    checksum: cur_checksum,
-                    sha256: cur_sha256,
-                    version: "".to_string(),
-                    dir: "".to_string(),
-                    dep_dirs: Vec.new(),
+                        name: cur_name,
+                        source: cur_source,
+                        files: cur_files,
+                        checksum: cur_checksum,
+                        sha256: cur_sha256,
+                        version: "".to_string(),
+                        dir: "".to_string(),
+                        dep_dirs: Vec.new(),
                 ))
             }
             in_pkg = true
@@ -1525,14 +1525,14 @@ fn proj_parse_lockfile(src: str) -> Vec<ProjLockedPkg> uses [Alloc] {
 
     if in_pkg {
         pkgs.push(ProjLockedPkg(
-            name: cur_name,
-            source: cur_source,
-            files: cur_files,
-            checksum: cur_checksum,
-            sha256: cur_sha256,
-            version: "".to_string(),
-            dir: "".to_string(),
-            dep_dirs: Vec.new(),
+                name: cur_name,
+                source: cur_source,
+                files: cur_files,
+                checksum: cur_checksum,
+                sha256: cur_sha256,
+                version: "".to_string(),
+                dir: "".to_string(),
+                dep_dirs: Vec.new(),
         ))
     }
     return pkgs
@@ -1658,4 +1658,67 @@ pub fn proj_package_of(path: str, inout dirs: Vec<String>, inout names: Vec<Stri
 pub fn proj_source(path: str, src: String, inout dirs: Vec<String>, inout names: Vec<String>) -> SourceFile uses [Alloc, Fs] {
     let pkg = proj_package_of(path, inout dirs, inout names)
     return SourceFile(path: path.to_string(), pkg: pkg, src: src)
+}
+
+fn cli_join_path(dir: str, rel: str) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str(dir)
+    if dir.len() > 0 && dir.byte_at(dir.len() - 1) != 0x2F {
+        sb.push_byte(0x2F)
+    }
+    sb.push_str(rel)
+    return sb.finish()
+}
+
+fn cli_default_rt_dir() -> String uses [Alloc, Env, Fs] {
+    if Fs.exists("runtime/faro_rt.h") {
+        return "runtime".to_string()
+    }
+    match Env.var("FARO_RUNTIME") {
+        Some(p) => {
+            if p.len() > 0 {
+                let hdr = cli_join_path(p.as_str(), "faro_rt.h")
+                if Fs.exists(hdr.as_str()) {
+                    return p
+                }
+            }
+        },
+        None => {},
+    }
+    // The runtime next to this executable matches it; an installed one may be older.
+    let exe = Env.args()[0]
+    let mut dir_len = exe.len()
+    while dir_len > 0 && exe.as_str().byte_at(dir_len - 1) != 0x2F {
+        dir_len = dir_len - 1
+    }
+    if dir_len > 0 {
+        let places: Vec<String> = ["../runtime", "../share/faro/runtime"]
+        for place in places {
+            let rt = tc_cat(exe.as_str().slice(0, dir_len), place.as_str(), "", "", "")
+            if Fs.exists(cli_join_path(rt.as_str(), "faro_rt.h").as_str()) {
+                return rt
+            }
+        }
+    }
+    match Env.var("HOME") {
+        Some(h) => {
+            if h.len() > 0 {
+                let rt = cli_join_path(h.as_str(), ".local/share/faro/runtime")
+                let hdr = cli_join_path(rt.as_str(), "faro_rt.h")
+                if Fs.exists(hdr.as_str()) {
+                    return rt
+                }
+            }
+        },
+        None => {},
+    }
+    if Fs.exists("/usr/local/share/faro/runtime/faro_rt.h") {
+        return "/usr/local/share/faro/runtime".to_string()
+    }
+    return "runtime".to_string()
+}
+
+// A file of the directory `spec`, which lies beside the runtime.
+fn cli_spec_file(name: str) -> String ! IoErr uses [Alloc, Env, Fs] {
+    return Fs.read_to_string(cli_join_path(cli_default_rt_dir().as_str(), String.concat("../spec/", name).as_str()).as_str())?
 }

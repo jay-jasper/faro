@@ -27,6 +27,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/audit.faro \
+	compiler/faroc/src/rustisms.faro \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/lower.faro \
 	compiler/faroc/src/wasm.faro \
@@ -49,15 +50,16 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/audit.faro \
+	compiler/faroc/src/rustisms.faro \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/lower.faro \
 	compiler/faroc/src/wasm.faro \
 	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
+.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
 	@mkdir -p build
@@ -135,8 +137,14 @@ test-lsp: build/faroc
 test-watch: build/faroc
 	python3 tools/watch_test.py ./build/faroc
 
+test-errors: build/faroc
+	python3 tools/errors_test.py ./build/faroc
+	./build/faroc help | grep -q "^  explain "
+	./build/faroc build --help | grep -q "^usage: faroc build "
+	./build/faroc spec --ai | cmp - spec/ai-primer.md
+
 test-mcp: build/faroc
-	python3 -c 'import json, subprocess; msgs="\n".join([json.dumps(o) for o in [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"tools/list"},{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"faro_check","arguments":{"code":"pub fn ok(x: i64) -> i64 { return x + 1 }"}}},{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"faro_check","arguments":{"code":"fn dup() {}\nfn dup() {}\n"}}},{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"faro_audit","arguments":{"code":"struct Item { id: i64 }\npub fn save(it: Item) -> i64 uses [Alloc, Fs] contract { require it.id >= 0 ensure result >= 0 } { return it.id }\n"}}},{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"faro_doc","arguments":{"code":"pub fn greet(n: i64) -> i64 { return n }"}}},{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"faro_std_list","arguments":{}}},{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"faro_audit_diff","arguments":{"baseline_code":"@total\npub fn f(n: i64) -> i64 contract { require n >= 0 ensure result >= 0 } { return n }\n","code":"pub fn f(n: i64) -> i64 uses [Io] { return n }\n"}}}]]).encode("utf-8")+b"\n"; p=subprocess.run(["./build/faroc","mcp"],input=msgs,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out=p.stdout.decode("utf-8"); assert p.returncode==0, f"mcp exit {p.returncode}: {p.stderr.decode()}"; lines=[json.loads(l) for l in out.strip().splitlines()]; assert len(lines)==9, len(lines); assert "faroc-mcp" in out, out; assert "faro_verify" in out and "faro_audit_diff" in out, out; assert "E_DUPLICATE_DEF" in out, out; assert "contracted_fns" in out and "Fs" in out, out; assert "pub fn greet" in out, out; assert "std/kv" in out, out; assert "TOTAL_REMOVED" in out and "ENSURE_WEAKENED" in out and "CAPABILITY_EXPANDED" in out, out; frame=lambda o: (lambda b: f"Content-Length: {len(b)}\r\n\r\n".encode("ascii")+b)(json.dumps(o).encode("utf-8")); cl_in=frame({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+frame({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"faro_std_list","arguments":{}}}); p2=subprocess.run(["./build/faroc","mcp"],input=cl_in,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out2=p2.stdout.decode("utf-8"); assert p2.returncode==0, f"mcp cl exit {p2.returncode}: {p2.stderr.decode()}"; assert out2.startswith("Content-Length: ") and "faroc-mcp" in out2 and "std/kv" in out2, out2; print("faroc mcp smoke test ok")'
+	python3 -c 'import json, subprocess; msgs="\n".join([json.dumps(o) for o in [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"tools/list"},{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"faro_check","arguments":{"code":"pub fn ok(x: i64) -> i64 { return x + 1 }"}}},{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"faro_check","arguments":{"code":"fn dup() {}\nfn dup() {}\n"}}},{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"faro_audit","arguments":{"code":"struct Item { id: i64 }\npub fn save(it: Item) -> i64 uses [Alloc, Fs] contract { require it.id >= 0 ensure result >= 0 } { return it.id }\n"}}},{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"faro_doc","arguments":{"code":"pub fn greet(n: i64) -> i64 { return n }"}}},{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"faro_std_list","arguments":{}}},{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"faro_explain","arguments":{"error_code":"E_AWAIT"}}},{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"faro_audit_diff","arguments":{"baseline_code":"@total\npub fn f(n: i64) -> i64 contract { require n >= 0 ensure result >= 0 } { return n }\n","code":"pub fn f(n: i64) -> i64 uses [Io] { return n }\n"}}}]]).encode("utf-8")+b"\n"; p=subprocess.run(["./build/faroc","mcp"],input=msgs,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out=p.stdout.decode("utf-8"); assert p.returncode==0, f"mcp exit {p.returncode}: {p.stderr.decode()}"; lines=[json.loads(l) for l in out.strip().splitlines()]; assert len(lines)==10, len(lines); assert "nap().await" in out, out; assert "faroc-mcp" in out, out; assert "faro_verify" in out and "faro_audit_diff" in out, out; assert "E_DUPLICATE_DEF" in out, out; assert "contracted_fns" in out and "Fs" in out, out; assert "pub fn greet" in out, out; assert "std/kv" in out, out; assert "TOTAL_REMOVED" in out and "ENSURE_WEAKENED" in out and "CAPABILITY_EXPANDED" in out, out; frame=lambda o: (lambda b: f"Content-Length: {len(b)}\r\n\r\n".encode("ascii")+b)(json.dumps(o).encode("utf-8")); cl_in=frame({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+frame({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"faro_std_list","arguments":{}}}); p2=subprocess.run(["./build/faroc","mcp"],input=cl_in,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False); out2=p2.stdout.decode("utf-8"); assert p2.returncode==0, f"mcp cl exit {p2.returncode}: {p2.stderr.decode()}"; assert out2.startswith("Content-Length: ") and "faroc-mcp" in out2 and "std/kv" in out2, out2; print("faroc mcp smoke test ok")'
 
 test-examples: build/faroc
 	@mkdir -p build
@@ -560,9 +568,10 @@ fuzz-cover-compiler: build/fuzz/compiler
 install: build/faroc
 	install -d $(PREFIX)/bin $(PREFIX)/share/faro
 	install -m 755 build/faroc $(PREFIX)/bin/faroc
-	rm -rf $(PREFIX)/share/faro/runtime $(PREFIX)/share/faro/std
+	rm -rf $(PREFIX)/share/faro/runtime $(PREFIX)/share/faro/std $(PREFIX)/share/faro/spec
 	cp -R runtime $(PREFIX)/share/faro/runtime
 	cp -R std $(PREFIX)/share/faro/std
+	cp -R spec $(PREFIX)/share/faro/spec
 
 # What a release holds: the compiler and every std package.
 sbom: build/faroc
@@ -581,7 +590,7 @@ dist: build/faroc sbom test-version
 	@rm -rf build/faro-$(DIST_VERSION)-dist build/faro-$(DIST_VERSION)-dist.tar.gz
 	@mkdir -p build/faro-$(DIST_VERSION)-dist/bin build/faro-$(DIST_VERSION)-dist/bootstrap build/faro-$(DIST_VERSION)-dist/editors
 	cp build/faroc build/faro-$(DIST_VERSION)-dist/bin/faroc
-	cp -R runtime std examples docs LICENSE README.md CHANGELOG.md Makefile build/faro-$(DIST_VERSION)-dist/
+	cp -R runtime std spec examples docs LICENSE README.md CHANGELOG.md Makefile build/faro-$(DIST_VERSION)-dist/
 	cp bootstrap/faroc.c build/faro-$(DIST_VERSION)-dist/bootstrap/faroc.c
 	cp -R editors/vscode-faro build/faro-$(DIST_VERSION)-dist/editors/vscode-faro
 	tar -czf build/faro-$(DIST_VERSION)-dist.tar.gz -C build faro-$(DIST_VERSION)-dist

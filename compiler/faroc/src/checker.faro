@@ -576,7 +576,7 @@ fn chk_scan_expr_firewall(
                 if !chk_has_cap(pol.allow_caps.as_str(), "Ffi") {
                     return CheckDiag(
                         msg: chk_firewall_err(pol.dep_name.as_str(), "Ffi", pol.allow_caps.as_str()),
-                        line: line,
+                        line: line - 1,
                         col: 0,
                         file: "".to_string(),
                     )
@@ -604,7 +604,7 @@ fn chk_scan_expr_firewall(
                 if !chk_has_cap(pol.allow_caps.as_str(), recv.name.as_str()) {
                     return CheckDiag(
                         msg: chk_firewall_err(pol.dep_name.as_str(), recv.name.as_str(), pol.allow_caps.as_str()),
-                        line: line,
+                        line: line - 1,
                         col: 0,
                         file: "".to_string(),
                     )
@@ -842,15 +842,15 @@ pub fn check_dep_cap_firewall(prog: Program) -> CheckDiag uses [Alloc] {
                 // Contracts run too, so they get no more capabilities than the body.
                 let rdiag = chk_scan_expr_ids_firewall(prog, pol, local_vars, fdef.req_start, fdef.req_len, fdef.decl_line + 1)
                 if rdiag.msg.len() > 0 {
-                    return rdiag
+                    return CheckDiag(msg: rdiag.msg, line: rdiag.line, col: rdiag.col, file: fdef.file_name)
                 }
                 let ediag = chk_scan_expr_ids_firewall(prog, pol, local_vars, fdef.ens_start, fdef.ens_len, fdef.decl_line + 1)
                 if ediag.msg.len() > 0 {
-                    return ediag
+                    return CheckDiag(msg: ediag.msg, line: ediag.line, col: ediag.col, file: fdef.file_name)
                 }
                 let fdiag = chk_scan_stmt_range_firewall(prog, pol, inout local_vars, fdef.body_stmt_start, fdef.body_stmt_len)
                 if fdiag.msg.len() > 0 {
-                    return fdiag
+                    return CheckDiag(msg: fdiag.msg, line: fdiag.line, col: fdiag.col, file: fdef.file_name)
                 }
             }
             pi = pi + 1
@@ -1467,6 +1467,10 @@ fn chk_check_name(prog: Program, inout ctx: ChkCtx, name: str, role: i64, line: 
     if role == 2 && (chk_is_builtin_fn(name) || chk_is_known_named_type(prog, name)) {
         return
     }
+    if ast_str_eq(name, "move") {
+        chk_set_err(inout ctx, "E_RUSTISM_MOVE: leave out 'move': a closure has its own copy of what it uses".to_string(), line, 0)
+        return
+    }
     let mut sb = StringBuilder.new()
     sb.push_str("E_UNDEFINED_IDENT: undefined ")
     sb.push_str(if role == 2 { "function" } else { "name" })
@@ -1552,7 +1556,7 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
                     return
                 }
                 if move_ident && ctx.vars[ui].is_borrowed {
-                    chk_set_err(inout ctx, tc_cat("E_USE_AFTER_MOVE: '", e.name.as_str(), "' is only borrowed here; write 'take ", e.name.as_str(), "' to give it away"), cur_line, 0)
+                    chk_set_err(inout ctx, tc_cat("E_USE_AFTER_MOVE: '", e.name.as_str(), "' is only borrowed here; the function gives it away only if its parameter is 'take ", e.name.as_str(), "'"), cur_line, 0)
                     return
                 }
                 if move_ident && ctx.vars[ui].is_unique {
@@ -1663,7 +1667,7 @@ fn chk_check_expr_mode(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line:
                     }
                 } else {
                     let rv = ctx.vars[usize.from_i64(rv_idx)]
-                    if rv.is_unique {
+                    if rv.unique_type.len() > 0 {
                         let mut mname_sb = StringBuilder.new()
                         mname_sb.push_str(rv.unique_type.as_str())
                         mname_sb.push_str("__")
@@ -2103,6 +2107,9 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, inout releases: Vec<ChkRelease>
                 sb.push_str("E_MISSING_RETURN: function '")
                 sb.push_str(fdef.name.as_str())
                 sb.push_str("' with non-unit return type must return on all control-flow paths")
+                if fdef.body_stmt_len > 0 && prog.stmts[usize.from_i64(prog.stmt_ids[usize.from_i64(fdef.body_stmt_start + fdef.body_stmt_len - 1)])].kind == StmtKind.StmtExpr {
+                    sb.push_str("; the last value of a body is no result: write 'return'")
+                }
                 return CheckDiag(
                     msg: sb.finish(),
                     line: fdef.decl_line,
@@ -2143,8 +2150,13 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, inout releases: Vec<ChkRelease>
             p_unique = true
             p_utype = p.ty.name.as_str().to_string()
         }
+        // The caller still has what it lent out with `inout`, and uses it again.
+        let is_lent = p.is_inout && p.ty.kind == TypeKind.TyNamed && chk_is_unique_struct_name(prog, p.ty.name.as_str())
+        if is_lent {
+            p_utype = p.ty.name
+        }
         chk_push_var_full(inout ctx, p.name.as_str(), p.is_inout, p_unique, p_utype.as_str(), false)
-        if p_unique && !p.is_take && ast_str_eq(p.name.as_str(), "self") {
+        if is_lent || (p_unique && !p.is_take && ast_str_eq(p.name.as_str(), "self")) {
             ctx.vars[usize.from_i64(pi)].is_borrowed = true
         }
         pi = pi + 1
@@ -2160,7 +2172,8 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, inout releases: Vec<ChkRelease>
     }
     return CheckDiag(
         msg: ctx.err_msg,
-        line: ctx.err_line,
+        // Statements number lines from 1; declarations, editors and the JSON output from 0.
+        line: if ctx.err_line > 0 { ctx.err_line - 1 } else { 0 },
         col: ctx.err_col,
         file: "".to_string(),
     )
@@ -2555,21 +2568,6 @@ pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
     return check_program_diag(prog).msg
 }
 
-// Statements number lines from 1 and declarations from 0; editors and the JSON output start at 0.
-pub fn check_diag_line0(diag: CheckDiag) -> i64 {
-    let m = diag.msg.as_str()
-    let mut line = diag.line
-    if m.starts_with("E_NON_EXHAUSTIVE_MATCH:") || m.starts_with("E_UNDEFINED_IDENT:") || m.starts_with("E_IMMUTABLE_ASSIGN:") || m.starts_with("E_INOUT_ALIAS:") || m.starts_with("E_USE_AFTER_MOVE:") || m.starts_with("E_UNIQUE_NOT_CONSUMED:") || m.starts_with("E_UNSAFE_REQUIRED:") {
-        if line > 0 {
-            line = line - 1
-        }
-    }
-    if line < 0 {
-        line = 0
-    }
-    return line
-}
-
 // Everything wrong with the program. Type errors count only once names and moves are sound, but
 // types come first: checking them lowers the program to the forms every later step knows.
 pub fn check_program_all(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
@@ -2579,7 +2577,7 @@ pub fn check_program_all(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
     // An error in code that the compiler made follows from one in the program.
     if first.msg.len() > 0 && (type_errs.is_empty() || !ast_str_eq(first.file.as_str(), ast_made_file())) {
         let mut out: Vec<CheckDiag> = Vec.new()
-        out.push(CheckDiag(msg: first.msg, line: check_diag_line0(first), col: first.col, file: first.file))
+        out.push(first)
         return out
     }
     chk_apply_releases(inout prog, releases)

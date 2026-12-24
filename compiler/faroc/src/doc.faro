@@ -258,3 +258,23 @@ fn doc_push_package(prog: Program, root: str, deeper: str, texts: Map<String, Ve
         }
     }
 }
+
+// The section of an error code in spec/errors.md, without the marks around it, or empty.
+pub fn explain_code(errors_md: str, code: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let mut is_in = false
+    for l in doc_lines(errors_md) {
+        let line = l.as_str()
+        if line.starts_with("## ") {
+            is_in = ast_str_eq(line.slice(3, line.len()), code)
+            if is_in {
+                sb.push_str(code)
+                sb.push_str("\n")
+            }
+        } else if is_in && !line.starts_with("```") {
+            sb.push_str(line)
+            sb.push_str("\n")
+        }
+    }
+    return sb.finish()
+}

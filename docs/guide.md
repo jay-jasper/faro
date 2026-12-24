@@ -52,7 +52,8 @@ Common workflow commands:
 faroc run src/main.faro        # compile and run a file or package directory
 faroc test .                   # compile and run all @test functions (with leak checking)
 faroc fmt src/main.faro        # format in-place (--check to verify without modifying)
-faroc check .                  # types, capabilities, moves (JSON output, every type error)
+faroc check .                  # every error as JSON, with the edits that mend it
+faroc explain E_AWAIT          # what an error means, with a wrong and a right example
 faroc audit .                  # what a reviewer needs to see: everything but the bodies
 ```
 
@@ -470,6 +471,22 @@ pub fn try_debit(inout acc: Account, amount: u64) -> u64 ! LedgerErr
 - Every `unsafe` block, raw hardware access and `static mut`, with its line.
 
 `--show-private` lists private functions too, `--verify` asks Z3 about the contracts first, and `--json` prints the same facts for tools.
+
+### Errors and the edits that mend them (`faroc check`, `faroc explain`)
+
+`faroc check` prints JSON. `errors` has each error with its `code`, its place (`line` and `col` start at 0) and `verified_patches`:
+
+```json
+{"title": "Change '::' to '.'", "verified": true, "edits": [{"file": "a.faro", "start": 27, "end": 29, "replacement": "."}]}
+```
+
+- `start` and `end` are byte offsets in the file as it is now.
+- `verified` is true if the compiler made the edit, checked the whole program again and found nothing wrong. If something else is wrong too, `verified` is false and `blocked_by` names the first error that is left.
+- The first ten errors get patches. An error without an obvious edit has an empty list.
+
+`faroc explain E_UNIQUE_NOT_CONSUMED` prints the rule behind an error with a wrong and a right example. [spec/errors.md](../spec/errors.md) has all of them on one page. Rust written out of habit has codes of its own, `E_RUSTISM_*`, that say what to write instead.
+
+A model that writes Faro gets the language on a few pages from `faroc spec --ai`. `faroc mcp` offers the same as tools: `faro_check` returns the patches and `faro_explain` the explanations.
 
 ### Comparing contracts (`faroc audit --baseline`)
 

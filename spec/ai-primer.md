@@ -1,6 +1,8 @@
-# Faro Language Primer (`faro spec --ai`)
+# Faro Language Primer (`faroc spec --ai`)
 
 Faro is a memory-safe, zero-GC, zero-lifetime-annotation systems-to-application language. One canonical way to write every construct. No macros, no operator overloading, no `null`, no implicit conversions.
+
+`faroc check` prints errors as JSON with a `code`, and in `verified_patches` the edits that mend them. `faroc explain <code>` shows a wrong and a right example.
 
 ## 1. Reserved Keywords (41)
 
@@ -24,40 +26,35 @@ Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@expo
 - **No implicit numeric conversion**: call `u64.from_u32(x)`. Integer/string literals type-check by expected type.
 - **No string `+`**: use `String.fmt("x={}", [n.to_string()])` or `String.concat([a, b])`.
 - **Function types as return types**: parenthesize if returning a `fn` type: `-> (fn(u32) -> u32)`.
-- **Closed `pub` fields**: `pub` struct fields are read-only outside their defining module; cross-module mutation must go through methods.
-- **Explicit `pub` signatures**: `pub` items must declare full types, error sets, and `uses`. Private `fn`s declare param/return types and **omit** `uses` (inferred per module).
+- **Closed `pub` fields**: `pub` struct fields are read-only outside their package; other packages change them through methods. What has no `pub` can be used in the whole package.
+- **Explicit `pub` signatures**: `pub` items must declare full types, error sets, and `uses`. Private `fn`s declare param/return types and **omit** `uses` (inferred).
+- **Empty values need a type**: `let v: Vec<i64> = Vec.new()`, `let x: Option<i64> = None` (`E_CANNOT_INFER`).
+- **A body ends with `return`**: the last expression of a function is not its result (`E_MISSING_RETURN`). Closures and `match` arms give their last value.
 
 ## 3. Value Forms & Copy / Move Rules
 
 | Form | Types | Copy / Move Rule |
 | :--- | :--- | :--- |
-| `trivial` | scalars, `static str`, `Handle<T>`, `Signal<T>`, structs/enums of trivial fields | Implicit bitwise copy (always free). |
-| `shared` | `Shared<T>`, `String`, composites of trivial+shared | Implicit copy = RC +1. **Allowed only when `Alloc` is available.** Without `Alloc`, read-only borrow only. |
-| `owned` | `Vec<T>`, `Map<K, V>`, `Store<T>`, composites containing them | Never implicitly copied. Moved at last use; otherwise `E_USE_AFTER_MOVE`. Call `.copy()` explicitly (requires `Alloc`). |
-| `unique` | `unique struct` (and structs/generics containing one) | Never copied. Path-sensitive linear: **must** be consumed on normal exit (`E_UNIQUE_NOT_CONSUMED`), auto-`discard`ed on `fail`/`?`/cancel. |
-| `view` | `view struct`, `str`, `Slice<T>`, `MutSlice<T>`, `Ref<T>`, `MutRef<T>`, non-escaping closures | Second-class borrows. Read-only views copy freely; mutable views (`MutSlice`/`MutRef`) never copy. |
-
-**Implicit copy NEVER allocates and NEVER deep-copies.**
+| `trivial` | scalars, `static str`, `Handle<T>`, `Signal<T>`, structs/enums of trivial fields | Copied. |
+| `shared` | `Shared<T>`, `String`, composites of trivial+shared | Copied by counting: both share the memory. |
+| `owned` | `Vec<T>`, `Map<K, V>`, `Store<T>`, composites containing them | `let b = a` keeps both usable. They share the memory until one of them changes; then that one gets its own. No `.clone()`. |
+| `unique` | `unique struct` | Never copied. **Must** be given away exactly once on every normal way out (`E_UNIQUE_NOT_CONSUMED`), and not used after that (`E_USE_AFTER_MOVE`). On `fail`/`?` its `discard(take self)` is called. |
+| `view` | `view struct`, `str`, `Slice<T>` | Looks at memory of someone else. Copied freely. |
 
 ## 4. Parameter Conventions, Exclusivity & Views
 
 - `x: T` (default): read-only borrow, zero copy, freezes caller binding during call.
 - `inout x: T`: exclusive mutable borrow. **Caller MUST write `inout`** at the call site: `debit(inout acc, 100)`. Method receiver `inout self` requires a `let mut` receiver (no call-site keyword).
-- `take x: T`: moves ownership into callee. **Caller does NOT write `take`.**
+- `take x: T`: moves ownership into callee. **Caller does NOT write `take`.** Needed for `unique` values only.
 - **Exclusivity**: never pass the same root place as `inout` alongside another borrow of that root (`swap(inout v[i], inout v[j])` is rejected; use `v.swap(i, j)`).
-- **Indexing non-copy elements**: `let x = v[i]` fails for `owned`/`unique` elements; use `v.at(i)` (view), `v[i].copy()`, or `v.take_at(i)`.
-- **Built-in `for`**: `for x in xs` binds read-only views/copies; `for inout x in xs` binds exclusive mutable elements.
+- **Built-in `for`**: `for x in xs` binds each element; `for inout x in xs` changes the elements in place; `for i in 0..n`.
 
-### Second-Class Views (Zero Lifetime Annotations)
+### Views (Zero Lifetime Annotations)
 
-- Views **may** be locals, parameters, fields of a `view struct`, captured by non-escaping closures, or live across `.await`.
-- Views **may not** be stored in a non-`view` struct/enum (`E_VIEW_IN_NON_VIEW`), `Shared<T>`, `Vec<T>`, `Store<T>`, `static`, or escaping closures.
-- Exception: `static str` and `static Slice<T>` are `trivial` and storable anywhere (`static str` coerces to `str`).
-- **Content-Origin Derivation Rule** (when returning a view):
-  1. A returned view derives from all borrowed arguments (`x` and `inout x`).
-  2. If an argument is itself a `view` type, the returned view derives from that argument's **content origin**, NOT from the view variable itself (so a `view struct Lexer` can advance via `inout self` while callers keep previously yielded `Word` views!).
-  3. Returning a reference to a `view` parameter's own storage is forbidden (`E_VIEW_SELF_REF`).
-  4. Mutable views (`MutRef`/`MutSlice`) returned from `inout self` derive from `self` itself (at most one active mutable view).
+- Views **may** be locals, parameters, results, and fields of a `view struct`.
+- A non-`view` struct or a `static` cannot hold one (`E_VIEW_ESCAPE`): store a `String` or a `Vec<T>` there.
+- `static str` and `static Slice<T>` lie in the program itself and are storable anywhere (`static str` coerces to `str`).
+- A method with `inout self` may return a view of the text that the struct looks at, and callers keep it while they go on:
 
 ```faro
 pub view struct Lexer {
@@ -79,10 +76,10 @@ impl Lexer {
 
 ## 5. Shared Data, Graphs & UI State
 
-- `Shared<T>` requires `T` to be **deeply immutable** (no `unique`, `view`, `Atomic`, or locks) — reference cycles are impossible. Update via `Shared.update(s, |inout v| ...)` (in-place when RC == 1).
-- **Mutable graphs & cycles**: use `Store<T>` + `Handle<T>` (64-bit generational handle, `trivial`, `Sendable`). `store.get(h)` returns `Option<Ref<T>>`; `store.get_mut(h)` returns `Option<MutRef<T>>`.
-- **UI reactive state**: `Signal<T>` is `trivial` (non-`Sendable`), accessed via `Ui.read(sig)`, `Ui.try_read(sig)`, `Ui.set(sig, v)`, `Ui.update(sig, |v| ...)`.
-- **Escaping closures** (`take f: fn(...) uses [...]`) cannot capture borrows; captured `trivial`/`shared` values copy, `owned` values move at last use. Capabilities of a closure are resolved at its **call site**.
+- `Shared<T>`: `Shared.new(v)`, `s.get().field`, `Shared.update(s, |inout v| { ... })`, which gives the new value.
+- **Mutable graphs & cycles**: use `Store<T>` + `Handle<T>`, which is a number and copied freely. `store.get(h)` returns an `Option`; so does `store.get_mut(h)`, and a change to its value changes the store.
+- **UI reactive state**: `Signal<T>` is accessed via `Ui.read(sig)`, `Ui.try_read(sig)`, `Ui.set(sig, v)`, `Ui.update(sig, |v| ...)`.
+- **Closures** have their own copy of what they use, and need `Alloc` if they use anything. They cannot change variables around them; tasks can (section 7).
 
 ## 6. Capabilities (`cap` / `uses` / `with`)
 
@@ -100,7 +97,7 @@ impl Lexer {
 - `?` propagates only when callee's error set is a **subset** of caller's (no implicit conversion). Handle exhaustively with `match r { Ok(v) => ..., Err(E1.A) => ... }`.
 - **Traps/panics** (overflow, div-by-zero, OOB, contract violation, `assert`): unrecoverable abort (`@panic_handler` on bare metal).
 - **Contracts**: `contract { require ... ensure ... onfail ... }` before function body; `invariant ...` in `struct`; `invariant ... decreases ...` on `while`; `invariant` on `for i in a..b`. Contract expressions must be pure; `old(e)` requires implicitly copyable `e`.
-- **Async**: no `async` keyword; functions with `uses [Async]` must be called with immediate `.await` (futures are not first-class values) or spawned inside `task.scope(|s| { ... }).await`.
+- **Async**: no `async` keyword; functions with `uses [Async]` must be called with immediate `.await` (futures are not first-class values) or spawned inside `task.scope(|s| { s.spawn(|| { a = f().await }) }).await`. A task hands its result back by assigning to a variable around the scope. `s.spawn_parallel` uses another thread.
 
 ```faro
 pub enum ParseErr { Empty, BadDigit }
@@ -128,13 +125,15 @@ contract {
 | :--- | :--- |
 | `&x`, `&mut x` | `x` (default read borrow) / `inout x` (param AND call site) |
 | `'a`, `&'a T` | delete lifetimes; use `view struct` / `str` / `Slice<T>` |
-| `x.clone()` | `x.copy()` (only for `owned`, needs `Alloc`) |
+| `x.clone()` | `x` (copied when one of the two changes) |
 | `Result<T, E>`, `return Err(e)` | `T ! E`, `fail e` |
 | `Foo { a: 1 }` | `Foo(a: 1)` |
+| `x.unwrap()`, `if let Some(v) = x` | `match x { Some(v) => ..., None => ... }` |
+| `v.iter()`, `loop`, `a += 1` | `for x in v`, `while true`, `a = a + 1` |
 | `Type::method()`, `Enum::Var` | `Type.method()`, `Enum.Var` |
 | `Vec::<u8>::new()` | `let v: Vec<u8> = Vec.new()` |
-| `format!()`, `vec![]`, `println!()` | no macros: `String.fmt(...)`, `Vec.new()` |
-| `a + b` (strings) | `String.fmt("{}{}", [a, b])` or `String.concat([a, b])` |
+| `format!()`, `vec![]`, `println!()` | no macros: `String.fmt("{}", [n.to_string()])`, `[a, b]`, `println(s)` |
+| `a + b` (strings) | `String.concat(a, b)` or `String.concat([a, b, c])` |
 | `async fn f()` | `fn f() uses [Async]` + immediate `.await` |
 | `x as u64` | `u64.from_u32(x)` |
 | `impl Trait` / `dyn Trait` | generics `<T: Bound>` / `enum` or `cap` |

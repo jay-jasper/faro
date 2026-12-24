@@ -1258,7 +1258,7 @@ fn test_checker_immutable_assign_and_missing_cap() {
     let imm_diag = check_program_diag(imm_prog)
     assert(imm_diag.msg.as_str().contains("E_IMMUTABLE_ASSIGN"))
     assert(imm_diag.msg.as_str().contains("'x'"))
-    assert(imm_diag.line == 3)
+    assert(imm_diag.line == 2)
 
     let mut param_imm_prog = program_new()
     parse_into_program("fn bad_param(a: i64) -> i64 {\n    a = 9\n    return a\n}\n", inout param_imm_prog)
@@ -1266,7 +1266,7 @@ fn test_checker_immutable_assign_and_missing_cap() {
     let param_diag = check_program_diag(param_imm_prog)
     assert(param_diag.msg.as_str().contains("E_IMMUTABLE_ASSIGN"))
     assert(param_diag.msg.as_str().contains("'a'"))
-    assert(param_diag.line == 2)
+    assert(param_diag.line == 1)
 
     let mut ok_mut_prog = program_new()
     parse_into_program("fn good_mut(inout a: i64) -> i64 {\n    let mut x = a\n    x = x + 1\n    a = x\n    return a\n}\n", inout ok_mut_prog)
@@ -1303,7 +1303,7 @@ fn test_checker_match_exhaustiveness() {
     let opt_diag = check_program_diag(opt_bad)
     assert(opt_diag.msg.as_str().contains("E_NON_EXHAUSTIVE_MATCH"))
     assert(opt_diag.msg.as_str().contains("None"))
-    assert(opt_diag.line == 2)
+    assert(opt_diag.line == 1)
 
     let mut res_bad = program_new()
     parse_into_program("fn f(r: Result<i64, String>) -> i64 {\n    let v = match r {\n        Ok(x) => x,\n    }\n    return v\n}\n", inout res_bad)
@@ -1311,7 +1311,7 @@ fn test_checker_match_exhaustiveness() {
     let res_diag = check_program_diag(res_bad)
     assert(res_diag.msg.as_str().contains("E_NON_EXHAUSTIVE_MATCH"))
     assert(res_diag.msg.as_str().contains("Err"))
-    assert(res_diag.line == 2)
+    assert(res_diag.line == 1)
 
     let mut enum_bad = program_new()
     parse_into_program("enum Color { Red, Green, Blue }\nfn f(c: Color) -> i64 {\n    match c {\n        Color.Red => return 1,\n        Color.Green => return 2,\n    }\n    return 0\n}\n", inout enum_bad)
@@ -1319,7 +1319,7 @@ fn test_checker_match_exhaustiveness() {
     let enum_diag = check_program_diag(enum_bad)
     assert(enum_diag.msg.as_str().contains("E_NON_EXHAUSTIVE_MATCH"))
     assert(enum_diag.msg.as_str().contains("Blue"))
-    assert(enum_diag.line == 3)
+    assert(enum_diag.line == 2)
 
     let mut ok_matches = program_new()
     parse_into_program("enum Color { Red, Green, Blue }\nfn f(o: Option<i64>, r: Result<i64, String>, c: Color) -> i64 {\n    match o {\n        Some(v) => { let _ = v },\n        None => {},\n    }\n    match r {\n        Ok(x) => { let _ = x },\n        Err(_) => {},\n    }\n    match c {\n        Color.Red => return 1,\n        _ => return 0,\n    }\n}\n", inout ok_matches)
@@ -1357,8 +1357,7 @@ fn test_checker_undefined_ident_and_scopes() {
     let undef_diag = check_program_diag(undef_prog)
     assert(undef_diag.msg.as_str().contains("E_UNDEFINED_IDENT"))
     assert(undef_diag.msg.as_str().contains("'scoped'"))
-    assert(undef_diag.line == 6)
-    assert(check_diag_line0(undef_diag) == 5)
+    assert(undef_diag.line == 5)
 
     let mut match_bind_prog = program_new()
     parse_into_program("fn f(o: Option<i64>) -> i64 {\n    match o {\n        Some(v) => {\n            v = 10\n            return v\n        },\n        None => return 0,\n    }\n}\n", inout match_bind_prog)
@@ -1366,7 +1365,7 @@ fn test_checker_undefined_ident_and_scopes() {
     let mb_diag = check_program_diag(match_bind_prog)
     assert(mb_diag.msg.as_str().contains("E_IMMUTABLE_ASSIGN"))
     assert(mb_diag.msg.as_str().contains("'v'"))
-    assert(mb_diag.line == 4)
+    assert(mb_diag.line == 3)
 }
 
 @test
@@ -2079,6 +2078,13 @@ fn test_phase3a_contract_scope_and_firewall() {
         allow_caps: "Alloc".to_string(),
     ))
     assert(check_dep_cap_firewall(prog).msg.as_str().contains("forbidden capability 'Fs'"))
+
+    let mut inner = program_new()
+    inner.cur_file = "deps/evil/src/lib.faro".to_string()
+    parse_into_program("fn f(p: str) -> bool {\n    let a = 1\n    return Fs.exists(p)\n}\n", inout inner)
+    inner.dep_policies = prog.dep_policies
+    let d = check_dep_cap_firewall(inner)
+    assert(d.line == 2 && ast_str_eq(d.file.as_str(), "deps/evil/src/lib.faro"))
 }
 
 fn helper_replace(s: str, from: str, to: str) -> String uses [Alloc] {
@@ -2476,7 +2482,8 @@ fn test_type_errors_are_reported() {
         "E_TYPE_MISMATCH while 1 { }",
         "E_TYPE_MISMATCH let x = !i",
         "E_TYPE_MISMATCH let x = -u",
-        "E_TYPE_MISMATCH let x = s + s",
+        "E_RUSTISM_STRING_ADD let x = s + s",
+        "E_TYPE_MISMATCH let x = s - s",
         "E_TYPE_MISMATCH let x = p < p",
         "E_TYPE_MISMATCH let mut b = true; b = 1",
         "E_TYPE_MISMATCH let x: Vec<i64> = [\"a\"]",
@@ -3079,4 +3086,108 @@ fn test_codes_of_errors() {
     assert(ast_str_eq(diag_code("line 3:9: expected name, got 'E_x'").as_str(), "E_SYNTAX"))
     assert(ast_str_eq(diag_code("line 3").as_str(), "E_SYNTAX"))
     assert(ast_str_eq(diag_code("").as_str(), "E_SYNTAX"))
+}
+
+// The JSON about a program with an error.
+fn helper_check_json(src: str) -> String {
+    let mut prog = program_new()
+    parse_sources([SourceFile(path: "a.faro".to_string(), pkg: "".to_string(), src: src.to_string())], inout prog)
+    let diags = mcp_check(inout prog)
+    return if diags.is_empty() { "ok".to_string() } else { mcp_diags_json(prog, diags) }
+}
+
+@test
+fn test_rustisms_and_their_fixes() {
+    // The code, a program, and what the fix puts in; the rest has no fix, or one that is not enough.
+    let mended = [
+        ("DOUBLE_COLON", "fn main() uses [Alloc] { let v: Vec<u8> = Vec::new() }", "\"replacement\":\".\""),
+        ("REF_BORROW", "fn f(inout x: i64) { }\nfn main() { let mut a = 1\n f(&mut a) }", "\"replacement\":\"inout\""),
+        ("REF_BORROW", "fn f(x: &mut i64) { x = 2 }\nfn main() { }", "\"replacement\":\"inout x:\""),
+        ("REF_BORROW", "struct A { x: i64 }\nimpl A { fn f(&self) -> i64 { return self.x } }\nfn main() { }", "\"start\":34,\"end\":35,\"replacement\":\"\""),
+        ("DEREF", "fn f(inout x: i64) {\n    *x = 3\n}\nfn main() { }", "\"start\":25,\"end\":26,"),
+        ("MACRO", "fn main() { println!(\"a\") }", "Delete '!'"),
+        ("MACRO", "fn main() uses [Alloc] { let v = vec![1] }", "Delete 'vec!'"),
+        ("COMPOUND_ASSIGN", "fn main() { let mut n = 1\n n -= 2 }", "\"replacement\":\"= n -\""),
+        ("LOOP", "fn main() { loop { break } }", "\"replacement\":\"while true\""),
+        ("PUB_CRATE", "pub(crate) fn f() { }\nfn main() { }", "\"start\":0,\"end\":11,"),
+        ("CLONE", "fn main() uses [Alloc] { let a = [1]\n let b = a.clone() }", "Delete '.clone()'"),
+        ("ITER", "fn main() uses [Alloc] { let a = [1]\n for x in a.iter() { } }", "Delete '.iter()'"),
+        ("MOVE", "fn main() uses [Alloc] { let a = 1\n let f = move || a }", "Delete 'move'"),
+    ]
+    for (code, src, fix) in mended {
+        let json = helper_check_json(src)
+        if !json.as_str().contains(String.concat(["\"code\":\"E_RUSTISM_", code, "\""]).as_str()) || !json.as_str().contains("\"verified\":true") || !json.as_str().contains(fix) {
+            println(String.concat([src, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    let told = [
+        ("LIFETIME", "struct A<'a> { x: &'a str }\nfn main() { }"),
+        ("TURBOFISH", "fn main() uses [Alloc] { let v = Vec::<u8>::new() }"),
+        ("ASYNC_FN", "pub async fn f() { }\nfn main() { }"),
+        ("DYN_IMPL_TRAIT", "trait T { fn f(self) }\nfn g(x: impl T) { }\nfn main() { }"),
+        ("IF_LET", "fn f(o: Option<i64>) { if let Some(x) = o { } }\nfn main() { }"),
+        ("ATTRIBUTE", "#[derive(Debug)]\nstruct A { x: i64 }\nfn main() { }"),
+        ("MUT_PARAM", "fn f(mut x: i64) { }\nfn main() { }"),
+        ("WHERE", "trait T { fn f(self) }\nfn g<A>(x: A) where A: T { }\nfn main() { }"),
+        ("UNWRAP", "fn f(o: Option<i64>) -> i64 { return o.unwrap() }\nfn main() { }"),
+        ("STRING_ADD", "fn f(s: str) -> String uses [Alloc] { return s + \"a\" }\nfn main() { }"),
+        // `n = n - a + b` would be something else.
+        ("COMPOUND_ASSIGN", "fn main() { let mut n = 1\n n -= 2 + n }"),
+    ]
+    for (code, src) in told {
+        let json = helper_check_json(src)
+        if !json.as_str().contains(String.concat(["\"code\":\"E_RUSTISM_", code, "\""]).as_str()) || json.as_str().contains("\"verified\":true") {
+            println(String.concat([src, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    // The line of an error in a body, whatever its code.
+    let discard = helper_check_json("cap Wire { fn go(inout self) }\nunique struct U { n: i64 }\nimpl U { fn discard(take self) uses [Wire] { Wire.go() } }\nfn may() -> i64 ! str { return 1 }\nfn keep(take u: U) { }\npub fn f() -> i64 ! str {\n    let u = U(n: 1)\n    let a = may()?\n    keep(u)\n    return a\n}\nfn main() { }")
+    assert(discard.as_str().contains("may discard 'u'") && discard.as_str().contains("\"line\":7,"))
+    // Letters of more than one byte in the message.
+    assert(helper_check_json("fn main() {\n    let 名字 = 1\n}").as_str().contains("lex error: 名"))
+    // One fix of two that are needed.
+    let half = helper_check_json("fn main() {\n    let a = Vec::new()\n    let b: bool = 1\n}")
+    assert(half.as_str().contains("\"verified\":false,\"blocked_by\":\"E_CANNOT_INFER at a.faro:2:"))
+    // Faro that looks like it.
+    assert(ast_str_eq(helper_check_json("fn f(a: i64, b: i64) -> i64 { return a & b * -a }\nfn main() { let c = 'a'\n let mut x = 1\n x = x * 2 }").as_str(), "ok"))
+    let ca = lsp_code_actions_json("file:///ca3.faro", "fn main() uses [Alloc] {\n    let v: Vec<u8> = Vec::new()\n}\n", Map.new())
+    assert(ca.as_str().contains("\"title\":\"Change '::' to '.'\"") && ca.as_str().contains("{\"line\":1,\"character\":24}"))
+}
+
+@test
+fn test_errors_that_reached_the_c_compiler() {
+    let bad = [
+        ("E_CANNOT_INFER", "fn main() { let x = None }"),
+        ("E_CANNOT_INFER", "fn main() uses [Alloc] { let mut v = Vec.new()\n v.push(1) }"),
+        ("E_COMPTIME", "const N: i64 = 1 / 0\nfn main() { }"),
+        ("E_COMPTIME", "const N: i64 = 1 << 70\nfn main() { }"),
+        ("E_COMPTIME", "const N: i64 = 9223372036854775807 + 1\nfn main() { }"),
+        ("E_ARG_MISMATCH", "fn main() uses [Alloc] { let s = String.fmt(\"{} {}\", [\"a\".to_string()]) }"),
+        ("E_USE_AFTER_MOVE", "unique struct D { id: i64 }\nimpl D { fn discard(take self) { } }\nfn f(inout d: D) { let e = d\n e.discard() }\nfn main() { }"),
+        ("E_USE_AFTER_MOVE", "unique struct D { id: i64 }\nimpl D { fn discard(take self) { } }\nfn f(inout d: D) { d.discard() }\nfn main() { }"),
+        ("E_MISSING_RETURN: function 'f' with non-unit return type must return on all control-flow paths; the last value", "fn f() -> i64 { 1 }\nfn main() { }"),
+    ]
+    for (code, src) in bad {
+        let json = helper_check_json(src)
+        if !json.as_str().contains(String.concat(["\"error\":\"", code]).as_str()) {
+            println(String.concat([src, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    let good = [
+        "unique struct D { id: i64 }\nimpl D { fn discard(take self) { }\nfn peek(self) -> i64 { return self.id }\nfn step(inout self) { self.id = 2 } }\nfn f(inout d: D) -> i64 { d.step()\n return d.peek() }\nfn main() { }",
+        "const N: u64 = 9223372036854775807 + 1\nfn main() { }",
+        "const N: f64 = 1.0 / 0.0\nfn main() { }",
+        "fn main() uses [Alloc] { let s = String.fmt(\"{{}}\", [\"a\".to_string()]) }",
+        "fn main() uses [Alloc] { let v: Vec<i64> = Vec.new()\n let o: Option<str> = None }",
+    ]
+    for src in good {
+        let json = helper_check_json(src)
+        if !ast_str_eq(json.as_str(), "ok") {
+            println(String.concat([src, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
 }

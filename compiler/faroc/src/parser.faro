@@ -3712,6 +3712,8 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
         while !p.has_error && !p_at(p, TokKind.Semi) && !p_at(p, TokKind.Eof) {
             if p_at(p, TokKind.LBrace) {
                 p_skip_balanced(inout p, TokKind.LBrace, TokKind.RBrace)
+            } else if p_at(p, TokKind.Colon) {
+                p_fail(inout p, p_peek(p, 0), "expected '.' between the names")
             } else {
                 let _ = p_bump(inout p)
             }
@@ -3792,6 +3794,7 @@ pub fn parse_lex(src: str, inout prog: Program) -> Vec<Token> uses [Alloc] {
             sb.push_str(tok.text.as_str())
             let err_str = sb.finish()
             ast_set_error_at(inout prog, err_str.as_str(), tok.line, tok.col)
+            name_rustism(tokens, inout prog)
             return tokens
         }
         if tokens[i].kind == TokKind.Ident && prelude_has(tokens[i].text.as_str()) && ast_index_of(prog.mentions, tokens[i].text.as_str()) < 0 {
@@ -3819,6 +3822,7 @@ pub fn parse_tokens(tokens: Vec<Token>, inout prog: Program) uses [Alloc] {
     }
     if p.has_error {
         ast_set_error_at(inout prog, p.error_msg.as_str(), p.error_line, p.error_col)
+        name_rustism(tokens, inout prog)
     }
 }
 

@@ -353,6 +353,9 @@ pub struct Program {
     pub error_msg: String,
     pub error_line: i64,
     pub error_col: i64,
+    // What the parser said before `name_rustism` found better words.
+    pub syntax_msg: String,
+    pub sources: Vec<SourceFile>,
 }
 
 pub fn type_ref_unit() -> TypeRef uses [Alloc] {
@@ -448,6 +451,8 @@ pub fn program_new() -> Program uses [Alloc] {
         error_msg: "".to_string(),
         error_line: 0,
         error_col: 0,
+        syntax_msg: "".to_string(),
+        sources: Vec.new(),
     )
 }
 
