@@ -1,0 +1,9 @@
+@test
+fn test_methods_of_text() {
+    let s = "a,b,,c"
+    assert(s.split(",") == ["a", "b", "", "c"] && s.split(",").join("-") == "a-b--c" && "".split(",") == [""])
+    assert(s.find("b") == Some(2) && s.find("x").is_none() && "é!".find("!") == Some(2) && String.concat("x", "y").find("y") == Some(1))
+    assert("one\ntwo\r\n\nend".lines() == ["one", "two", "", "end"] && "a\n".lines() == ["a"] && "".lines().is_empty() && "\r\n".lines() == [""])
+    assert("aXbX".replace("X", "--") == "a--b--" && "ab".repeat(3) == "ababab" && "ab".repeat(0) == "")
+    assert("Aé1z".to_upper() == "Aé1Z" && "AÉ1z".to_lower() == "aÉ1z")
+}

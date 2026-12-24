@@ -2707,6 +2707,25 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
 }
 
 // Gives the first error of the declarations. If they have none, `errs` gets those of the bodies.
+// Whether a function has the name of a method that a built-in type already has.
+fn chk_is_built_in(prog: Program, name: str) -> bool uses [Alloc] {
+    let owner = ast_method_owner(prog, name)
+    if owner == 0 || name.starts_with("__") {
+        return false
+    }
+    let ty = name.slice(0, owner)
+    let m = name.slice(owner + 2, name.len())
+    if !tc_is_plain(ty) && !chk_is_container(ty) {
+        return false
+    }
+    let is_made = (tc_is_plain(ty) && m == "to_string") || (tc_is_int(ty) && p_wrapping_op(m).len() > 0) || (ty == "str" && m == "chars") || (ty == "Vec" && m == "slice")
+    return is_made || tc_builtin_sigs().contains(tc_cat(";", ty, ".", m, "=").as_str())
+}
+
+fn chk_is_container(name: str) -> bool {
+    return name == "Vec" || name == "Map" || name == "Slice" || name == "Option" || name == "Result"
+}
+
 fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs: Vec<CheckDiag>) -> CheckDiag uses [Alloc] {
     let fw_diag = check_dep_cap_firewall(prog)
     if fw_diag.msg.len() > 0 {
@@ -2874,13 +2893,21 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs:
         let fdef = prog.fns[fni]
         if chk_has_str(seen_fns, fdef.name.as_str()) {
             return CheckDiag(
-                msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate fn", fdef.name.as_str()),
+                msg: chk_err_msg("E_DUPLICATE_DEF", "duplicate fn", ast_method_shown(prog, fdef.name.as_str()).as_str()),
                 line: fdef.decl_line,
                 col: fdef.decl_col,
                 file: fdef.file_name,
             )
         }
         seen_fns.push(fdef.name)
+        if chk_is_built_in(prog, fdef.name.as_str()) {
+            return CheckDiag(
+                msg: chk_err_msg("E_DUPLICATE_DEF", "a built-in method has the name", ast_method_shown(prog, fdef.name.as_str()).as_str()),
+                line: fdef.decl_line,
+                col: fdef.decl_col,
+                file: fdef.file_name,
+            )
+        }
 
         if fdef.is_total && fdef.uses_caps.as_str().trim().len() > 0 {
             let mut sb = StringBuilder.new()
@@ -3034,7 +3061,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs:
                 file: irec.file_name,
             )
         }
-        if !chk_has_str(seen_types, irec.type_name.as_str()) && !tc_is_plain(irec.type_name.as_str()) {
+        if !chk_has_str(seen_types, irec.type_name.as_str()) && !tc_is_plain(irec.type_name.as_str()) && !chk_is_container(irec.type_name.as_str()) {
             return CheckDiag(
                 msg: chk_err_msg("E_UNKNOWN_TYPE", "unknown type", irec.type_name.as_str()),
                 line: irec.decl_line,

@@ -1,0 +1,53 @@
+// Methods of text. Positions count bytes. Upper and lower case are those of ASCII letters.
+
+impl str {
+    // Where `what` starts for the first time.
+    pub fn find(self, what: str) -> Option<usize> {
+        let at = str_index_of(self, what)
+        return if at < 0 { None } else { Some(usize.from_i64(at)) }
+    }
+
+    // The parts between the separators. An empty separator gives each character.
+    pub fn split(self, sep: str) -> Vec<String> uses [Alloc] {
+        return str_split(self, sep)
+    }
+
+    // The lines without their ends, "\n" or "\r\n". The end of the last line may be missing.
+    pub fn lines(self) -> Vec<String> uses [Alloc] {
+        let mut out: Vec<String> = Vec.new()
+        let mut start: usize = 0
+        for i in 0..self.len() {
+            if self.byte_at(i) == 0x0A {
+                let end = if i > start && self.byte_at(i - 1) == 0x0D { i - 1 } else { i }
+                out.push(self.slice(start, end).to_string())
+                start = i + 1
+            }
+        }
+        if start < self.len() {
+            out.push(self.slice(start, self.len()).to_string())
+        }
+        return out
+    }
+
+    pub fn replace(self, from: str, to: str) -> String uses [Alloc] {
+        return str_replace(self, from, to)
+    }
+
+    pub fn repeat(self, count: usize) -> String uses [Alloc] {
+        return str_repeat(self, i64.from_usize(count))
+    }
+
+    pub fn to_upper(self) -> String uses [Alloc] {
+        return str_to_upper_ascii(self)
+    }
+
+    pub fn to_lower(self) -> String uses [Alloc] {
+        return str_to_lower_ascii(self)
+    }
+}
+
+impl Vec<String> {
+    pub fn join(self, sep: str) -> String uses [Alloc] {
+        return str_join(self, sep)
+    }
+}

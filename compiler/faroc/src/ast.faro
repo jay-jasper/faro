@@ -925,16 +925,30 @@ pub fn ast_fn_type_human_name(prog: Program, sig_start: i64, sig_len: i64) -> St
     return sb.finish()
 }
 
+// How long the name of the type is that starts the name of a method, `Box__show`; 0 for other functions.
+pub fn ast_method_owner(prog: Program, name: str) -> usize uses [Alloc] {
+    for s in prog.structs {
+        if name.starts_with(String.concat(s.name.as_str(), "__").as_str()) { return s.name.len() }
+    }
+    for e in prog.enums {
+        if name.starts_with(String.concat(e.name.as_str(), "__").as_str()) { return e.name.len() }
+    }
+    let mut at: usize = 0
+    while at + 2 < name.len() && !(name.byte_at(at) == 0x5F && name.byte_at(at + 1) == 0x5F) {
+        at = at + 1
+    }
+    return if at > 0 && at + 2 < name.len() && p_type_kind_from_name(name.slice(0, at)) != TypeKind.TyNamed { at } else { 0 }
+}
+
+pub fn ast_method_shown(prog: Program, name: str) -> String uses [Alloc] {
+    let owner = ast_method_owner(prog, name)
+    return if owner == 0 { name.to_string() } else { String.concat([name.slice(0, owner), ".", name.slice(owner + 2, name.len())]) }
+}
+
 // `name(params) -> type` as the program has it; a method stands behind its type: `Deque<T>.get(self, i: usize)`.
 pub fn ast_fn_shown(prog: Program, f: FnDef) -> String uses [Alloc] {
     let name = f.name.as_str()
-    let mut owner: usize = 0
-    for s in prog.structs {
-        if name.starts_with(String.concat(s.name.as_str(), "__").as_str()) { owner = s.name.len() }
-    }
-    for e in prog.enums {
-        if name.starts_with(String.concat(e.name.as_str(), "__").as_str()) { owner = e.name.len() }
-    }
+    let owner = ast_method_owner(prog, name)
     let mut sb = StringBuilder.new()
     sb.push_str(if owner > 0 { name.slice(0, owner) } else { name })
     for i in 0..f.tp_len {

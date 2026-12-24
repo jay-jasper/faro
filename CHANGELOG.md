@@ -10,8 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - `for (k, v) in map`, `map.keys()` and `map.values()`. A `Map` keeps the order in which its keys came, on every backend; a `remove` puts the last entry in the place of the one that left. It also takes less memory.
-- Text has `<`, `<=`, `>` and `>=`, by its bytes. Numbers, `bool`, `char` and text can have methods and traits (`impl Show for i64`). An enum without values can be the key of a `Map`.
-- `std/collections` works with any type: `sort`, `sort_by` (stable), `vec_map`, `vec_filter`, `vec_fold`, `vec_find` and more, `Deque<T>` and `Set<K>`.
+- Text has `<`, `<=`, `>` and `>=`, by its bytes. Every built-in type can have methods and traits (`impl Show for i64`, `impl<T> Vec<T>`, `impl Vec<String>`). An enum without values can be the key of a `Map`.
+- `std/collections` works with any type: `Vec<T>` has the methods `map`, `filter`, `fold`, `find`, `sorted`, `sorted_by` (stable) and more, and there are `Deque<T>` and `Set<K>`. `std/text` gives text `split`, `lines`, `find`, `replace`, `repeat`, `to_upper` and `to_lower`, and `std/core` gives numbers `abs`, `min` and `max`.
 - `faroc verify` understands structs, enums, tuples, `Option`, `Result`, lists, text, integers of every width, `match`, `?`, `defer`, `old`, `forall`, `exists`, methods and `inout` parameters. It used to skip functions with any of them.
 - `faroc verify` shows the inputs that break a contract, and finds simple loop invariants that nobody wrote down.
 - `invariant` on `for i in a..=b`, `for x in list` and `for inout x in list`.
@@ -108,6 +108,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - `faroc verify` looks at a loop `invariant` in a function without a contract too. It passed over such functions without a word, also when the invariant was wrong.
+- The literals in an argument of a generic call take the type that the place of the call decides. `let xs: Vec<u8> = same(same([1, 2]))` gave `1 0`, and with `--emit=wasi` also `same([1, 2])`.
+- A method of `Box<i64>` could be called on a `Box<str>`, and the bounds of `impl<T: Show> Box<T>` were not checked.
+- The closure in `fold(xs, 0, |a, b| a + b)` knows that the `0` is an `i64`.
 - An operator or method that a generic function uses on its type parameter is looked up for each type that the function is called with. `max(p, q)` on structs passed `faroc check` and failed in the C compiler, as did `==` on them, which works now, and a struct as the key of a `Map`.
 - `run` and `test` leave no C file in the temporary directory when the C compiler fails.
 - The packages `compiler/faro_syntax`, `faro_check`, `faro_audit`, `faro_fmt`, `faro_pkg` and `faro_diag` are gone. They were the first versions of what `faroc` does.

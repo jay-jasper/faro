@@ -1,0 +1,41 @@
+// Methods of numbers.
+
+impl i64 {
+    // Traps for the smallest i64, whose positive value does not fit.
+    pub fn abs(self) -> i64 {
+        return if self < 0 { -self } else { self }
+    }
+
+    pub fn min(self, other: i64) -> i64 {
+        return if other < self { other } else { self }
+    }
+
+    pub fn max(self, other: i64) -> i64 {
+        return if other > self { other } else { self }
+    }
+}
+
+impl usize {
+    pub fn min(self, other: usize) -> usize {
+        return if other < self { other } else { self }
+    }
+
+    pub fn max(self, other: usize) -> usize {
+        return if other > self { other } else { self }
+    }
+}
+
+impl f64 {
+    pub fn abs(self) -> f64 {
+        return if self < 0.0 { -self } else if self == 0.0 { 0.0 } else { self }
+    }
+
+    // Of a number and what is not a number, the number.
+    pub fn min(self, other: f64) -> f64 {
+        return if other < self || self != self { other } else { self }
+    }
+
+    pub fn max(self, other: f64) -> f64 {
+        return if other > self || self != self { other } else { self }
+    }
+}

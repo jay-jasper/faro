@@ -523,14 +523,14 @@ fn test_checker_semantics() {
 @test
 fn test_project_expand_input_paths() {
     let lib_files = expand_no_error(["std/core".to_string()], false)
-    assert(lib_files.len() == 3)
+    assert(lib_files.len() == 4)
     assert(ast_str_eq(lib_files[0].as_str(), "std/core/src/ascii.faro"))
     assert(ast_str_eq(lib_files[1].as_str(), "std/core/src/math.faro"))
-    assert(ast_str_eq(lib_files[2].as_str(), "std/core/src/search.faro"))
+    assert(ast_str_eq(lib_files[3].as_str(), "std/core/src/search.faro"))
 
     let test_files = expand_no_error(["std/core".to_string()], true)
-    assert(test_files.len() == 4)
-    assert(ast_str_eq(test_files[3].as_str(), "std/core/tests/core_test.faro"))
+    assert(test_files.len() == 6)
+    assert(ast_str_eq(test_files[4].as_str(), "std/core/tests/core_test.faro"))
 
     let pkg_files = expand_no_error(["std/http".to_string()], false)
     assert(pkg_files.len() >= 2)
@@ -3219,6 +3219,12 @@ fn test_operators_of_generic_functions() {
         ("struct P { x: i64 }\nfn main() { let mut m: Map<P, i64> = Map.new()\n let _ = m.insert(P(x: 1), 1) }", "P cannot be the key of a Map"),
         ("struct P { x: i64 }\nfn put<K>(k: K) { let mut m: Map<K, i64> = Map.new()\n let _ = m.insert(k, 1) }\nfn main() { put(P(x: 1)) }", "'put' uses it as one"),
         ("fn main() { let b = [1] < [2] }", "'<' does not work on Vec<"),
+        ("impl Vec<String> { fn all(self) -> str { return self[0] } }\nfn main() { let s = [1].all() }", "'all' is a method of Vec<String>, not of Vec<int>"),
+        ("struct Box<T> { v: T }\nimpl Box<i64> { fn get(self) -> i64 { return self.v } }\nfn main() { let n = Box(v: \"a\").get() }", "'get' is a method of Box<i64>, not of Box<"),
+        ("impl<T> Vec<T> { fn len(self) -> usize { return 1 } }\nfn main() { }", "a built-in method has the name Vec.len"),
+        ("impl i64 { fn to_string(self) -> str { return \"\" } }\nfn main() { }", "a built-in method has the name i64.to_string"),
+        ("trait Show { fn show(self) -> i64 }\nstruct Box<T> { v: T }\nimpl<T: Show> Box<T> { fn all(self) -> i64 { return self.v.show() } }\nfn main() { let n = Box(v: true).all() }", "T is bool, which does not implement Show"),
+        ("impl<T> Vec<T> { fn a(self) { } }\nimpl Vec<i64> { fn a(self) { } }\nfn main() { }", "duplicate fn Vec.a"),
     ]
     for (code, want) in wrong {
         let json = helper_check_json(code)

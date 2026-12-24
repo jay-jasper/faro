@@ -1,0 +1,77 @@
+// Methods and traits for the containers that are built in, and what number a literal in a generic call is.
+struct P { x: i64 }
+trait Show { fn show(self) -> String }
+impl Show for i64 { fn show(self) -> String { return self.to_string() } }
+impl<T: Show> Show for Vec<T> { fn show(self) -> String {
+    let mut sb = StringBuilder.new()
+    for x in self { sb.push_str(x.show().as_str()); sb.push_str(";") }
+    return sb.finish()
+} }
+impl<T> Vec<T> {
+    pub fn last(self) -> Option<T> { return if self.len() == 0 { None } else { Some(self[self.len() - 1]) } }
+    pub fn map<U>(self, f: fn(T) -> U) -> Vec<U> uses [Alloc] {
+        let mut out: Vec<U> = []
+        for x in self { out.push(f(x)) }
+        return out
+    }
+    pub fn filter(self, f: fn(T) -> bool) -> Vec<T> uses [Alloc] {
+        let mut out: Vec<T> = []
+        for x in self { if f(x) { out.push(x) } }
+        return out
+    }
+    pub fn add_twice(inout self, x: T) uses [Alloc] { self.push(x); self.push(x) }
+}
+impl<T> Option<T> { pub fn or(self, other: T) -> T { return match self { Some(v) => v, None => other } } }
+impl<K, V> Map<K, V> { pub fn get_or(self, k: K, other: V) -> V { return self.get(k).or(other) } }
+impl<T, E> Result<T, E> { pub fn is_ok(self) -> bool { return match self { Ok(_) => true, Err(_) => false } } }
+impl<T> Slice<T> { pub fn first(self) -> Option<T> { return if self.len() == 0 { None } else { Some(self[0]) } } }
+fn say<T: Show>(x: T) -> String { return x.show() }
+fn half(n: i64) -> Result<i64, String> { return if n % 2 == 0 { Ok(n / 2) } else { Err("odd") } }
+
+struct Pair<T> { a: T, all: Vec<T> }
+impl<T: Show> Show for Pair<T> { fn show(self) -> String { return String.concat(self.a.show(), self.all.show()) } }
+impl Vec<String> { fn joined(self) -> String {
+    let mut sb = StringBuilder.new()
+    for s in self { sb.push_str(s) }
+    return sb.finish()
+} }
+
+@test
+fn containers_have_methods() {
+    let mut xs = [1, 2, 3]
+    xs.add_twice(9)
+    assert(xs.len() == 5 && xs.map(|x| x * 2).filter(|x| x > 2).last().or(0) == 18)
+    assert(xs.map(|x| x.to_string()).joined() == "12399" && [P(x: 4)].last().or(P(x: 0)).x == 4)
+    let mut m: Map<String, i64> = Map.new()
+    let _ = m.insert("a", 5)
+    assert(m.get_or("a", 0) == 5 && m.get_or("b", 7) == 7)
+    assert(half(4).is_ok() && !half(3).is_ok() && xs.as_slice().first().or(0) == 1)
+}
+
+@test
+fn containers_have_traits() {
+    assert(say([1, 2]) == "1;2;" && say([[1], [2, 3]]) == "1;;2;3;;" && say(Pair(a: 1, all: [2])) == "12;")
+}
+
+fn same<T>(x: T) -> T { return x }
+fn twice<T>(x: T) -> Vec<T> { return [x, x] }
+fn fold<T, A>(xs: Vec<T>, start: A, f: fn(A, T) -> A) -> A {
+    let mut acc = start
+    for x in xs { acc = f(acc, x) }
+    return acc
+}
+
+@test
+fn the_place_of_a_generic_call_decides_what_its_literals_are() {
+    let a: Vec<u8> = same([1, 2, 3])
+    let b: Vec<u8> = same(same([4, 5]))
+    let c: Vec<i32> = same(twice(6)).filter(|x| x > 5)
+    let d: Vec<f64> = same(twice(7))
+    let e: Vec<Vec<u8>> = same([[8], [9, 10]])
+    assert(a[1] == 2 && a[2] == 3 && b[1] == 5 && c[1] == 6 && d[1] == 7.0 && e[1][1] == 10)
+    let f: Pair<u8> = same(Pair(a: 1, all: [2, 3]))
+    let g: (i16, f32) = same((4, 5))
+    assert(f.all[1] == 3 && g == (4, 5.0))
+    let list: Vec<i32> = [1, 2]
+    assert(fold(list, 0, |s, x| s + i64.from_i32(x)) == 3 && fold([1.5, 2.5], 0.0, |s, x| s + x) == 4.0)
+}

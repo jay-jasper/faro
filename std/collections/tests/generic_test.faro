@@ -3,26 +3,26 @@ struct Job { name: String, cost: i64 }
 @test
 fn test_lists_of_any_type() {
     let jobs = [Job(name: "b", cost: 2), Job(name: "a", cost: 5), Job(name: "c", cost: 2), Job(name: "d", cost: 1)]
-    let by_cost = sort_by(jobs, |x, y| x.cost < y.cost)
-    assert(vec_map(by_cost, |j| j.name) == ["d", "b", "c", "a"])
-    assert(vec_map(sort_by(jobs, |x, y| y.name < x.name), |j| j.cost) == [1, 2, 2, 5])
+    let by_cost = jobs.sorted_by(|x, y| x.cost < y.cost)
+    assert(by_cost.map(|j| j.name) == ["d", "b", "c", "a"])
+    assert(jobs.sorted_by(|x, y| y.name < x.name).map(|j| j.cost) == [1, 2, 2, 5])
     assert(jobs[0].name == "b")
-    assert(vec_fold(jobs, "", |acc, j| String.concat(acc, j.name)) == "bacd")
-    assert(vec_filter([1, 2, 3, 4], |n| n % 2 == 0) == [2, 4])
-    assert(vec_any(jobs, |j| j.cost > 4) && !vec_all(jobs, |j| j.cost > 1))
-    assert(vec_find(jobs, |j| j.cost == 9).is_none())
-    match vec_find(jobs, |j| j.cost == 2) {
+    assert(jobs.fold("", |acc, j| String.concat(acc, j.name)) == "bacd")
+    assert([1, 2, 3, 4].filter(|n| n % 2 == 0) == [2, 4])
+    assert(jobs.any(|j| j.cost > 4) && !jobs.all(|j| j.cost > 1))
+    assert(jobs.find(|j| j.cost == 9).is_none())
+    match jobs.find(|j| j.cost == 2) {
         Some(j) => assert(j.name == "b"),
         None => assert(false),
     }
-    assert(vec_position(["x", "y"], |s| s == "y") == Some(1) && vec_contains([1.5, 2.5], 2.5) && !vec_contains(["x"], "y"))
-    assert(vec_contains(jobs, Job(name: "a", cost: 5)) && !vec_contains(jobs, Job(name: "a", cost: 6)))
-    assert(sort(["b", "ab", "", "é", "a"]) == ["", "a", "ab", "b", "é"] && sort([2.5, -1.0]) == [-1.0, 2.5])
-    let mut xs = vec_concat([1, 2], [3])
-    vec_reverse(inout xs)
-    vec_insert(inout xs, 1, 9)
-    vec_insert(inout xs, 4, 7)
-    assert(xs == [3, 9, 2, 1, 7])
+    assert(["x", "y"].position(|s| s == "y") == Some(1) && [1.5, 2.5].contains(2.5) && !["x"].contains("y"))
+    assert(jobs.contains(Job(name: "a", cost: 5)) && !jobs.contains(Job(name: "a", cost: 6)))
+    assert(["b", "ab", "", "é", "a"].sorted() == ["", "a", "ab", "b", "é"] && [2.5, -1.0].sorted() == [-1.0, 2.5])
+    let mut xs = [1, 2].concat([3])
+    xs.reverse()
+    xs.insert(1, 9)
+    xs.insert(4, 7)
+    assert(xs == [3, 9, 2, 1, 7] && xs.first() == Some(3) && xs.last() == Some(7) && xs.filter(|n| n > 9).last().is_none())
 }
 
 @test
@@ -31,7 +31,7 @@ fn test_sort_by_every_length() {
         let mut xs: Vec<i64> = []
         for i in 0..n { xs.push(i * 37 % 23 * 100 + i) }
         // Only the hundreds count, so the rest shows whether equal ones keep their order.
-        let ys = sort_by(xs, |a, b| a / 100 < b / 100)
+        let ys = xs.sorted_by(|a, b| a / 100 < b / 100)
         assert(ys == sort_i64(xs))
     }
 }

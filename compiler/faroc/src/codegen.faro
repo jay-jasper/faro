@@ -12181,31 +12181,58 @@ fn mono_call(inout ms: MonoState, name: str, ids: Vec<i64>) -> i64 {
     return p_make_expr_call(inout ms.dst, ExprKind.ExprCall, callee, name.to_string(), args)
 }
 
+fn mono_method_base(ms: MonoState, ty: TypeRef) -> str {
+    return match ty.kind {
+        TypeKind.TyVec => "Vec",
+        TypeKind.TyMap => "Map",
+        TypeKind.TySlice => "Slice",
+        TypeKind.TyOption => "Option",
+        TypeKind.TyResult => "Result",
+        TypeKind.TyString => "str",
+        TypeKind.TyNamed => {
+            let made = mono_find_str(ms.struct_names, ty.name.as_str())
+            if made >= 0 { ms.struct_bases[usize.from_i64(made)].as_str() } else { "" }
+        },
+        _ => ty.name.as_str(),
+    }
+}
+
 // A method of `T` where `T` is a built-in type or a generic one: the call of its function, or -1.
 fn mono_method_call(src: Program, inout ms: MonoState, cg: Cg, recv: i64, m: str, args: Vec<i64>) -> i64 {
-    let ty = cg_infer_expr_ty(ms.dst, cg, recv)
-    let made = if ty.kind == TypeKind.TyNamed { mono_find_str(ms.struct_names, ty.name.as_str()) } else { -1 }
-    if ty.kind == TypeKind.TyNamed && made < 0 {
-        return -1
-    }
-    let base = if made >= 0 { ms.struct_bases[usize.from_i64(made)] } else if ty.kind == TypeKind.TyString { "str".to_string() } else { ty.name }
-    let fidx = cg_find_fn_idx(src, tc_cat(base.as_str(), "__", m, "", "").as_str())
+    let base = mono_method_base(ms, cg_infer_expr_ty(ms.dst, cg, recv))
+    let fidx = if base.is_empty() { -1 } else { cg_find_fn_idx(src, tc_cat(base, "__", m, "", "").as_str()) }
     if fidx < 0 {
         return -1
     }
     let f = src.fns[usize.from_i64(fidx)]
+    let mut ids: Vec<i64> = [recv]
+    for id in args {
+        ids.push(id)
+    }
     let mut name = f.name
-    if made >= 0 && f.tp_len > 0 {
+    if f.tp_len > 0 {
+        let mut names: Vec<String> = Vec.new()
+        let mut is_bound: Vec<bool> = Vec.new()
         let mut tys: Vec<TypeRef> = Vec.new()
-        for i in 0..ms.struct_arg_lens[usize.from_i64(made)] {
-            tys.push(ms.args[usize.from_i64(ms.struct_arg_starts[usize.from_i64(made)] + i)])
+        for i in 0..f.tp_len {
+            names.push(src.type_params[usize.from_i64(f.tp_start + i)])
+            is_bound.push(false)
+            tys.push(type_ref_unit())
+        }
+        for i in 0..ids.len() {
+            if i64.from_usize(i) < f.param_len {
+                mono_unify_type(src, ms, src.params[usize.from_i64(f.param_start) + i].ty, cg_infer_expr_ty(ms.dst, cg, ids[i]), names, inout is_bound, inout tys)
+            }
+        }
+        for ok in is_bound {
+            if !ok {
+                return -1
+            }
         }
         name = mono_ensure_fn(src, inout ms, fidx, tys)
     }
-    let mut ids: Vec<i64> = Vec.new()
-    ids.push(if src.params[usize.from_i64(f.param_start)].is_inout { p_make_expr_inout(inout ms.dst, recv) } else { recv })
-    for id in args {
-        ids.push(id)
+    if src.params[usize.from_i64(f.param_start)].is_inout {
+        ids[0] = p_make_expr_inout(inout ms.dst, recv)
     }
     return mono_call(inout ms, name.as_str(), ids)
 }

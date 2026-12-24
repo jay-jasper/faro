@@ -1,0 +1,11 @@
+@test
+fn test_methods_of_numbers() {
+    let n: i64 = -7
+    assert(n.abs() == 7 && 7.abs() == 7 && n.min(3) == n && n.max(3) == 3)
+    let a: usize = 2
+    assert(a.min(5) == 2 && a.max(5) == 5)
+    let zero = 0.0
+    let nan = zero / zero
+    assert((-1.5).abs() == 1.5 && 1.5.min(-2.0) == -2.0 && 1.5.max(2.0) == 2.0)
+    assert((1.0 / (-zero).abs()) > 0.0 && nan.min(1.0) == 1.0 && 1.0.min(nan) == 1.0 && nan.max(1.0) == 1.0 && nan.abs() != nan.abs())
+}

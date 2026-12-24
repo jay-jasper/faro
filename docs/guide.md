@@ -81,7 +81,7 @@ The profile takes samples of CPU time, so waiting does not show, and very small 
 - **Bindings**: `let x = 10` (immutable, with its fields and elements), `let mut y = 20` (mutable). No implicit numeric conversions (`i64.from_usize(n)`).
 - **Integer overflow** traps for `+`, `-`, `*` and unary `-`, signed and unsigned, as do division by zero and shifts by at least the bit width. Where wrap-around is wanted, say so: `u32.wrapping_add(a, b)`, `wrapping_sub`, `wrapping_mul`.
 - **Built-in collections**: `Vec<T>`, `Map<K, V>`, `StringBuilder`, `Option<T>` (`Some(v)` / `None`), `Result<T, E>` (`Ok(v)` / `Err(e)`). `for x in list` and `for (k, v) in map` go over them; a map keeps the order in which its keys came.
-- **`std/collections`** adds `sort_by`, `vec_map`, `vec_filter`, `vec_fold` and more for lists of any type, `Deque<T>` and `Set<K>`.
+- **`std/collections`** adds methods to lists of any type (`xs.filter(|x| x > 1).map(|x| x * 2)`, `fold`, `find`, `sorted`, `sorted_by` and more), `Deque<T>` and `Set<K>`. **`std/text`** adds `split`, `lines`, `find`, `replace` and more to text, and **`std/core`** `abs`, `min` and `max` to numbers.
 
 ### Structs, Enums, and `impl` Methods
 All paths and enum variants use `.` (never `::`):
@@ -206,7 +206,8 @@ fn count<T>(t: Tree<T>) -> i64 {
 
 A generic function can use an operator on its type parameter. Each call is checked with the types that it
 has: `==` works on everything but functions and `unique` values, `<` on numbers, `char` and text (by its
-bytes). Traits can be implemented for built-in types too:
+bytes). Built-in types can have methods and traits too, also `impl<T> Vec<T>`, `impl Vec<String>` or
+`impl<K, V> Map<K, V>`. A name that a built-in method has, such as `len`, is taken:
 
 ```faro
 struct Point { x: i64, y: i64 }

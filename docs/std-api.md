@@ -206,65 +206,73 @@ In the order in which they came; after a `remove` the last one has the place of 
 
 - Effects: `uses [Alloc]`
 
-#### `pub fn vec_map<T, U>(xs: Vec<T>, f: fn(T) -> U) -> Vec<U>`
+#### `pub fn Vec<T>.first(self) -> Option<T>`
+
+- Effects: `pure`
+
+#### `pub fn Vec<T>.last(self) -> Option<T>`
+
+- Effects: `pure`
+
+#### `pub fn Vec<T, U>.map(self, f: fn(T) -> U) -> Vec<U>`
 
 - Effects: `uses [Alloc]`
 
-#### `pub fn vec_filter<T>(xs: Vec<T>, keep: fn(T) -> bool) -> Vec<T>`
+#### `pub fn Vec<T>.filter(self, keep: fn(T) -> bool) -> Vec<T>`
 
 - Effects: `uses [Alloc]`
 
-#### `pub fn vec_fold<T, A>(xs: Vec<T>, start: A, f: fn(A, T) -> A) -> A`
+#### `pub fn Vec<T, A>.fold(self, start: A, f: fn(A, T) -> A) -> A`
 
-f(f(f(start, xs[0]), xs[1]), ...)
-
-- Effects: `pure`
-
-#### `pub fn vec_any<T>(xs: Vec<T>, test: fn(T) -> bool) -> bool`
+f(f(f(start, self[0]), self[1]), ...)
 
 - Effects: `pure`
 
-#### `pub fn vec_all<T>(xs: Vec<T>, test: fn(T) -> bool) -> bool`
+#### `pub fn Vec<T>.any(self, test: fn(T) -> bool) -> bool`
 
 - Effects: `pure`
 
-#### `pub fn vec_find<T>(xs: Vec<T>, test: fn(T) -> bool) -> Option<T>`
+#### `pub fn Vec<T>.all(self, test: fn(T) -> bool) -> bool`
 
 - Effects: `pure`
 
-#### `pub fn vec_position<T>(xs: Vec<T>, test: fn(T) -> bool) -> Option<usize>`
+#### `pub fn Vec<T>.find(self, test: fn(T) -> bool) -> Option<T>`
+
+- Effects: `pure`
+
+#### `pub fn Vec<T>.position(self, test: fn(T) -> bool) -> Option<usize>`
 
 The index of the first value that passes the test.
 
 - Effects: `pure`
 
-#### `pub fn vec_contains<T>(xs: Vec<T>, wanted: T) -> bool`
+#### `pub fn Vec<T>.contains(self, wanted: T) -> bool`
 
 - Effects: `pure`
 
-#### `pub fn vec_concat<T>(a: Vec<T>, b: Vec<T>) -> Vec<T>`
+#### `pub fn Vec<T>.concat(self, b: Vec<T>) -> Vec<T>`
 
 - Effects: `uses [Alloc]`
 
-#### `pub fn vec_reverse<T>(inout xs: Vec<T>)`
+#### `pub fn Vec<T>.reverse(inout self)`
 
 - Effects: `uses [Alloc]`
 
-#### `pub fn vec_insert<T>(inout xs: Vec<T>, at: usize, x: T)`
+#### `pub fn Vec<T>.insert(inout self, at: usize, x: T)`
 
 Puts `x` before the value at `at`, or at the end if `at` is the length.
 
 - Effects: `uses [Alloc]`
 - Contract: `contract` (1 require, 0 ensure)
 
-#### `pub fn sort_by<T>(xs: Vec<T>, less: fn(T, T) -> bool) -> Vec<T>`
+#### `pub fn Vec<T>.sorted_by(self, less: fn(T, T) -> bool) -> Vec<T>`
 
 Sorted by `less`, which says whether its first argument comes before its second. What is equal keeps
 its order.
 
 - Effects: `uses [Alloc]`
 
-#### `pub fn sort<T>(xs: Vec<T>) -> Vec<T>`
+#### `pub fn Vec<T>.sorted(self) -> Vec<T>`
 
 Sorted by `<`, which numbers, `char` and text have.
 
@@ -438,6 +446,42 @@ Sorted by `<`, which numbers, `char` and text have.
 - Effects: `pure`
 
 #### `pub fn is_power_of_two_u64(x: u64) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn i64.abs(self) -> i64`
+
+Traps for the smallest i64, whose positive value does not fit.
+
+- Effects: `pure`
+
+#### `pub fn i64.min(self, other: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn i64.max(self, other: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn usize.min(self, other: usize) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn usize.max(self, other: usize) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn f64.abs(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.min(self, other: f64) -> f64`
+
+Of a number and what is not a number, the number.
+
+- Effects: `pure`
+
+#### `pub fn f64.max(self, other: f64) -> f64`
 
 - Effects: `pure`
 
@@ -1407,6 +1451,44 @@ Valid UTF-8 texts of up to 32 characters, starting with the empty one.
 - Effects: `uses [Alloc]`
 
 #### `pub fn json_stringify(doc: JsonDoc, idx: i64) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str.find(self, what: str) -> Option<usize>`
+
+Where `what` starts for the first time.
+
+- Effects: `pure`
+
+#### `pub fn str.split(self, sep: str) -> Vec<String>`
+
+The parts between the separators. An empty separator gives each character.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str.lines(self) -> Vec<String>`
+
+The lines without their ends, "\n" or "\r\n". The end of the last line may be missing.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str.replace(self, from: str, to: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str.repeat(self, count: usize) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str.to_upper(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str.to_lower(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Vec.join(self, sep: str) -> String`
 
 - Effects: `uses [Alloc]`
 
