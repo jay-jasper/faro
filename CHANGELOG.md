@@ -103,6 +103,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- A closure that changes a variable around it is an error (`E_CLOSURE_WRITE`). It changed its own copy, and the change was lost without a word.
+- `let` holds for fields, elements, `inout` arguments and methods that change their value (`E_IMMUTABLE_ASSIGN`). Only assignments to the whole variable were refused. `faroc check` offers the edit to `let mut`.
 - `let v = Vec.new()` and `let x = None`, whose type nothing gives, and constants such as `1 / 0` and `1 << 70` passed the checks and then failed in the C compiler.
 - `unique` values could be consumed twice through a field, a list element, a closure, a pattern, an enum, a generic function or an `inout` parameter, and could vanish unnoticed in `make()` as a statement, `let _ =`, `Some(_)`, an assignment, or a list or `Option` that nobody emptied. The checker now follows them by their type through all of these, and `make test-unique` has a program for each. A parameter without `take` no longer counts as giving the value away, a struct with a unique field must be `unique` too (`E_UNIQUE_IN_NON_UNIQUE`), and `fail` and `?` also discard what came in as a `take` parameter.
 - On Linux, `faroc run --profile` could give one of two busy threads three times the samples of the other. Each thread has its own timer now.

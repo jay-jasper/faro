@@ -3459,8 +3459,8 @@ fn cg_note_mutated(prog: Program, expr_id: i64, inout names: Vec<String>) {
     }
 }
 
-// Collects every name that may be written in a body. The checker lets `let` bindings be
-// mutated through fields and methods, so borrows rely on this scan and not on `mut`.
+// Collects every name that may be written in a body. Most `let mut` bindings
+// change only in places, so borrows rely on this scan and not on `mut`.
 // False when some user method shares a read method's name but takes `inout self`.
 fn cg_read_methods_are_pure(prog: Program) -> bool {
     let mut i: usize = 0

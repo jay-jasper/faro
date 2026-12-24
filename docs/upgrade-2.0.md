@@ -40,6 +40,37 @@ Private functions can leave `uses` out, and get it from their bodies. If a depen
 
 Three names are new in `uses`: `Global` for a static with an `Atomic`, `SpinLock` or `Mutex`, `RawMem` for `static mut` and raw pointers, and `Ffi` for calling C. The last two also need `unsafe { ... }`.
 
+## `let mut` for everything that changes
+
+In 1.0 `let` refused only `x = ...`. Now it also covers fields, elements, `inout` arguments and methods that change the value. The error is `E_IMMUTABLE_ASSIGN`.
+
+```faro
+fn main() uses [Alloc] {
+    let xs: Vec<i64> = []
+    xs.push(1)
+}
+```
+
+```text
+E_IMMUTABLE_ASSIGN
+```
+
+Write `let mut`, which editors offer as an edit:
+
+```faro
+fn main() {
+    let mut xs: Vec<i64> = []
+    xs.push(1)
+    println(xs.len().to_string().as_str())
+}
+```
+
+```text
+1
+```
+
+A closure that changes a variable around it gets `E_CLOSURE_WRITE`. In 1.0 such a change was lost. Give the new value back as the result of the closure.
+
 ## Numbers that do not fit
 
 `+`, `-`, `*` and unary `-` stop the program when the result does not fit its type, for signed and unsigned types, and so do a division by zero and a shift by too many bits. In 1.0 they wrapped, or did something undefined. Hashes and random numbers that need to wrap say so:

@@ -1057,6 +1057,68 @@ fn chk_lost_err() -> String uses [Alloc] {
     return "E_UNIQUE_NOT_CONSUMED: nothing keeps this unique value; give it a name and consume it, or pass it to a 'take' parameter".to_string()
 }
 
+// A change of `place` or of a part of it. Only `let mut` variables, `inout` parameters and
+// `static mut` change, and a closure has only a copy of what is around it.
+fn chk_check_write(prog: Program, inout ctx: ChkCtx, place: i64, line: i64) uses [Alloc] {
+    let mut at = place
+    while at >= 0 && !chk_has_err(ctx) {
+        let e = prog.exprs[usize.from_i64(at)]
+        if ",Atomic,Mutex,SpinLock,".contains(String.concat([",", tc_head(chk_ty(prog, at).as_str()), ","]).as_str()) {
+            // These are there to be changed by everybody.
+            return
+        }
+        if e.kind == ExprKind.ExprField || e.kind == ExprKind.ExprIndex || e.kind == ExprKind.ExprInoutArg {
+            at = e.left
+            continue
+        }
+        if e.kind == ExprKind.ExprIdent || e.kind == ExprKind.ExprEnumLit {
+            chk_check_write_to(prog, inout ctx, if e.kind == ExprKind.ExprIdent { e.name.as_str() } else { e.op.as_str() }, line)
+        }
+        return
+    }
+}
+
+fn chk_check_write_to(prog: Program, inout ctx: ChkCtx, name: str, line: i64) uses [Alloc] {
+    let v = chk_find_var(ctx, name)
+    let st = if v < 0 { chk_find_static_idx(prog, name) } else { -1 }
+    if v >= 0 && usize.from_i64(v) < ctx.fn_base {
+        chk_set_err(inout ctx, String.concat(["E_CLOSURE_WRITE: this closure has its own copy of '", name, "', so the change would be lost; give the new value back as the result, or change an 'inout' parameter"]), line, 0)
+    } else if v >= 0 && !ctx.vars[usize.from_i64(v)].is_mut && !name.starts_with("__with") {
+        // The value of a `with` binding changes through its capability.
+        chk_set_err(inout ctx, String.concat(["E_IMMUTABLE_ASSIGN: cannot change '", name, "', which is not 'let mut'"]), line, 0)
+    } else if st >= 0 && !prog.statics[usize.from_i64(st)].is_mut {
+        chk_set_err(inout ctx, String.concat(["E_IMMUTABLE_ASSIGN: cannot change the static '", name, "', which is not 'static mut'"]), line, 0)
+    }
+}
+
+// Whether a method call changes the value that it is called on.
+fn chk_method_writes(prog: Program, ctx: ChkCtx, e: ExprNode) -> bool uses [Alloc] {
+    let recv = prog.exprs[usize.from_i64(e.left)]
+    if recv.kind == ExprKind.ExprIdent && chk_find_var(ctx, recv.name.as_str()) < 0 && chk_find_static_idx(prog, recv.name.as_str()) < 0 {
+        return false
+    }
+    let head = tc_head(chk_ty(prog, e.left).as_str()).to_string()
+    let fidx = chk_find_fn_idx(prog, String.concat([head.as_str(), "__", e.name.as_str()]).as_str())
+    if fidx >= 0 {
+        let f = prog.fns[usize.from_i64(fidx)]
+        return f.param_len > 0 && prog.params[usize.from_i64(f.param_start)].is_inout
+    }
+    if chk_is_known_named_type(prog, head.as_str()) {
+        return ",Vec,Map,StringBuilder,".contains(String.concat([",", head.as_str(), ","]).as_str()) && cg_builtin_writes(e.name.as_str())
+    }
+    // A type parameter has the methods of its traits; two traits may differ in this.
+    let mut writes = false
+    for m in prog.trait_methods {
+        if ast_str_eq(m.name.as_str(), e.name.as_str()) {
+            if m.param_len == 0 || !prog.params[usize.from_i64(m.param_start)].is_inout {
+                return false
+            }
+            writes = true
+        }
+    }
+    return writes
+}
+
 fn chk_overwrite_err(name: str) -> String uses [Alloc] {
     return String.concat(["E_UNIQUE_NOT_CONSUMED: this assignment loses the unique value in '", name, "'; give that one away first"])
 }
@@ -2071,6 +2133,9 @@ fn chk_check_expr_in(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i
         if !left_ok {
             chk_check_expr_mode(prog, inout ctx, e.left, cur_line, e.kind == ExprKind.ExprTry)
         }
+        if e.kind == ExprKind.ExprInoutArg {
+            chk_check_write(prog, inout ctx, e.left, cur_line)
+        }
         if e.kind == ExprKind.ExprTry {
             // `?` may return right here.
             chk_release_at_exit(prog, inout ctx, false, expr_id, cur_line)
@@ -2130,6 +2195,9 @@ fn chk_check_expr_in(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i
             return
         }
         let sig = chk_call_sig(prog, inout ctx, e)
+        if e.left >= 0 && chk_method_writes(prog, ctx, e) {
+            chk_check_write(prog, inout ctx, e.left, cur_line)
+        }
         if !left_ok {
             chk_check_expr_mode(prog, inout ctx, e.left, cur_line, chk_has_self(prog, sig) && prog.params[usize.from_i64(sig.start)].is_take)
         }
@@ -2280,6 +2348,9 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
     if s.kind == StmtKind.StmtLet && ast_str_eq(s.field_name.as_str(), "inout") {
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, false)
         let root = chk_expr_root_ident(prog, s.expr)
+        if s.is_mut {
+            chk_check_write(prog, inout ctx, s.expr, s.line)
+        }
         let n = ctx.vars.len()
         chk_push_typed(prog, inout ctx, s.name.as_str(), s.is_mut, chk_ty(prog, s.expr).as_str(), ChkHold.Borrowed, 0)
         if s.is_mut && ctx.vars.len() > n {
@@ -2317,14 +2388,7 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         if vidx < 0 {
             let st_idx = chk_find_static_idx(prog, s.name.as_str())
             if st_idx >= 0 {
-                if !prog.statics[usize.from_i64(st_idx)].is_mut {
-                    let mut sb = StringBuilder.new()
-                    sb.push_str("E_IMMUTABLE_ASSIGN: cannot assign to immutable static '")
-                    sb.push_str(s.name.as_str())
-                    sb.push_str("'")
-                    chk_set_err(inout ctx, sb.finish(), s.line, 0)
-                    return
-                }
+                chk_check_write_to(prog, inout ctx, s.name.as_str(), s.line)
                 chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)
                 return
             }
@@ -2338,14 +2402,7 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         }
         let ui = usize.from_i64(vidx)
         chk_check_lent(inout ctx, vidx, s.name.as_str(), s.line)
-        if !ctx.vars[ui].is_mut {
-            let mut sb = StringBuilder.new()
-            sb.push_str("E_IMMUTABLE_ASSIGN: cannot assign to immutable binding '")
-            sb.push_str(s.name.as_str())
-            sb.push_str("'")
-            chk_set_err(inout ctx, sb.finish(), s.line, 0)
-            return
-        }
+        chk_check_write_to(prog, inout ctx, s.name.as_str(), s.line)
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)
         if ctx.vars[ui].is_unique && !ctx.vars[ui].is_consumed {
             chk_set_err(inout ctx, chk_overwrite_err(s.name.as_str()), s.line, 0)
@@ -2356,6 +2413,7 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         return
     }
     if s.kind == StmtKind.StmtFieldAssign {
+        chk_check_write(prog, inout ctx, s.idx_expr, s.line)
         if chk_holds(ctx.uniq, chk_ty(prog, s.expr).as_str()) {
             let base = prog.exprs[usize.from_i64(s.idx_expr)]
             let at = if base.kind == ExprKind.ExprIdent { chk_find_var(ctx, base.name.as_str()) } else { -1 }
@@ -2379,20 +2437,7 @@ fn chk_check_stmt(prog: Program, inout ctx: ChkCtx, sid: i64) uses [Alloc] {
         return
     }
     if s.kind == StmtKind.StmtIndexAssign {
-        if s.target_expr >= 0 {
-            let t = prog.exprs[usize.from_i64(s.target_expr)]
-            if t.kind == ExprKind.ExprIdent && chk_find_var(ctx, t.name.as_str()) < 0 {
-                let st_idx = chk_find_static_idx(prog, t.name.as_str())
-                if st_idx >= 0 && !prog.statics[usize.from_i64(st_idx)].is_mut {
-                    let mut sb = StringBuilder.new()
-                    sb.push_str("E_IMMUTABLE_ASSIGN: cannot assign to immutable static '")
-                    sb.push_str(t.name.as_str())
-                    sb.push_str("'")
-                    chk_set_err(inout ctx, sb.finish(), s.line, 0)
-                    return
-                }
-            }
-        }
+        chk_check_write(prog, inout ctx, s.target_expr, s.line)
         chk_check_expr_mode(prog, inout ctx, s.target_expr, s.line, false)
         chk_check_expr_mode(prog, inout ctx, s.idx_expr, s.line, false)
         chk_check_expr_mode(prog, inout ctx, s.expr, s.line, true)

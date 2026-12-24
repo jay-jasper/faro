@@ -242,8 +242,9 @@ fn f(take h: H) { h.d.close()
 say(h.all()) }
 fn main() { }'''),
     ("setafter", MOVED, '''unique struct H { d: D, n: i64 }
-fn f(take h: H) { h.d.close()
-h.d.id = 4 }
+fn f(take h: H) { let mut k = h
+k.d.close()
+k.d.id = 4 }
 fn main() { }'''),
     ("inoutafter", MOVED, '''unique struct H { d: D, n: i64 }
 fn g(inout d: D) { }
@@ -284,7 +285,7 @@ MAIN let f = stop
 let a = mk(1)
 f(a)
 f(a) }'''),
-    ("closureset", LOST, '''MAIN let mut a = mk(1)
+    ("closureset", "E_CLOSURE_WRITE", '''MAIN let mut a = mk(1)
 let f = || { a = mk(2) }
 f()
 a.close() }'''),

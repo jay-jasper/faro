@@ -245,6 +245,24 @@ pub fn diag_fix(src: str, d: CheckDiag) -> Option<DiagFix> uses [Alloc] {
         }
         return None
     }
+    if msg.starts_with("E_IMMUTABLE_ASSIGN: cannot change '") {
+        // The closest `let` before it in the same function.
+        let name = msg.slice(35, 35 + usize.from_i64(lsp_find_substr(msg.slice(35, msg.len()), "'", 0)))
+        let mut i = toks.len()
+        while i > 1 {
+            i = i - 1
+            if toks[i].line > d.line {
+                continue
+            }
+            if toks[i - 1].kind == TokKind.KwFn && toks[i].kind == TokKind.Ident {
+                return None
+            }
+            if toks[i - 1].kind == TokKind.KwLet && ru_is(toks, i, name) {
+                return ru_edit(src, toks[i].line, toks[i].col, toks[i].col + i64.from_usize(name.len()), String.concat(["mut ", name]).as_str())
+            }
+        }
+        return None
+    }
     if msg.starts_with("E_MISSING_CAP:") {
         let cap = lsp_extract_missing_cap(msg)
         let mut from: usize = 0

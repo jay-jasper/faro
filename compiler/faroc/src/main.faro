@@ -1527,7 +1527,7 @@ fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
     }
-    let prog = cli_parse_files(files, false)
+    let mut prog = cli_parse_files(files, false)
     cli_require_ok(inout prog, false)
     let c_src = emit_c11_bench_program(prog)
 
@@ -2088,7 +2088,7 @@ fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, 
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
     }
-    let prog = cli_parse_files(files, false)
+    let mut prog = cli_parse_files(files, false)
     cli_require_ok(inout prog, false)
     let code = verify_program_z3_bitvec_opts(prog, use_cache, translation_check, bitvec_mode)
     if code != 0 {

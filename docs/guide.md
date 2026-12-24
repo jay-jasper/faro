@@ -78,7 +78,7 @@ The profile takes samples of CPU time, so waiting does not show, and very small 
 
 ### Types & Mutability
 - **Primitives**: `i8`..`i64`, `isize`, `u8`..`u64`, `usize`, `f32`, `f64`, `bool`, `char`, `str` (borrowed slice), `String` (heap-owned RC string).
-- **Bindings**: `let x = 10` (immutable by default), `let mut y = 20` (mutable). No implicit numeric conversions (`i64.from_usize(n)`).
+- **Bindings**: `let x = 10` (immutable, with its fields and elements), `let mut y = 20` (mutable). No implicit numeric conversions (`i64.from_usize(n)`).
 - **Integer overflow** traps for `+`, `-`, `*` and unary `-`, signed and unsigned, as do division by zero and shifts by at least the bit width. Where wrap-around is wanted, say so: `u32.wrapping_add(a, b)`, `wrapping_sub`, `wrapping_mul`.
 - **Built-in collections**: `Vec<T>`, `Map<K, V>`, `StringBuilder`, `Option<T>` (`Some(v)` / `None`), `Result<T, E>` (`Ok(v)` / `Err(e)`).
 
@@ -180,6 +180,8 @@ fn test_generics_and_closures() {
     assert(doubled == 84)
 }
 ```
+
+A closure has its own copy of the variables around it and cannot change them (`E_CLOSURE_WRITE`): it gives new values back as its result. The closures of `task.scope` can change them.
 
 Enums take type parameters too:
 

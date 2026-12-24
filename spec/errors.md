@@ -139,6 +139,37 @@ fn main() {
 }
 ```
 
+## E_CLOSURE_WRITE
+
+A closure has its own copy of the variables around it, and starts with that copy each time it runs. A change to one would be lost. Give the new value back as the result, or take the variable as an `inout` parameter. The closures of `task.scope` can change variables around them.
+
+Wrong:
+
+```faro
+fn each(xs: Vec<i64>, f: fn(i64)) {
+    for x in xs { f(x) }
+}
+
+fn main() uses [Alloc] {
+    let mut sum = 0
+    each([1, 2], |x| { sum = sum + x })
+}
+```
+
+Right:
+
+```faro
+fn fold(xs: Vec<i64>, start: i64, f: fn(i64, i64) -> i64) -> i64 {
+    let mut total = start
+    for x in xs { total = f(total, x) }
+    return total
+}
+
+fn main() uses [Alloc] {
+    let sum = fold([1, 2], 0, |total, x| total + x)
+}
+```
+
 ## E_COMPTIME
 
 The value must be known while compiling, and this one is not, or computing it fails.
@@ -225,7 +256,7 @@ fn main() { }
 
 ## E_IMMUTABLE_ASSIGN
 
-Only `let mut` variables, `inout` parameters and `static mut` can change.
+Only `let mut` variables, `inout` parameters and `static mut` can change. That holds for their fields and elements too, for `inout` arguments, and for methods that change their value, such as `push`.
 
 Wrong:
 

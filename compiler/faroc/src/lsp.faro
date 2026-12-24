@@ -918,7 +918,7 @@ pub fn lsp_find_def_in_text(text: str, word: str, inout out_line: i64, inout out
 }
 
 fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
-    let prog = lsp_parse_package(uri, text, docs)
+    let mut prog = lsp_parse_package(uri, text, docs)
 
     let mut diags: Vec<CheckDiag> = Vec.new()
     if prog.error_msg.len() > 0 {

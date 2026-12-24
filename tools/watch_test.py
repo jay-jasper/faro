@@ -167,7 +167,7 @@ def test_debugger(name):
         return
     assert got == WANT, "\n".join(f"{k}: {got.get(k)}" for k in WANT if got.get(k) != WANT[k]) + p.stdout
     for at in (line, BUGGY.count("\n") - 1):
-        assert re.search(rf"at buggy\.faro:{at}\b", p.stdout), p.stdout
+        assert re.search(rf"at (\S*/)?buggy\.faro:{at}\b", p.stdout), p.stdout
 
 
 shutil.rmtree(WORK, ignore_errors=True)

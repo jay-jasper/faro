@@ -2353,15 +2353,8 @@ fn helper_borrow_root_written() -> String uses [Alloc] {
     return it.name
 }
 
-fn helper_borrow_immutable_root_written() -> String uses [Alloc] {
-    let b = helper_borrow_box()
-    let it = b.items[0]
-    b.items = Vec.new()
-    return it.name
-}
-
 fn helper_borrow_binding_written(b: BorrowBox) -> String uses [Alloc] {
-    let it = b.items[2]
+    let mut it = b.items[2]
     it.name = "changed".to_string()
     it.tags.push("x".to_string())
     assert(b.items[2].tags.len() == 1)
@@ -2387,7 +2380,6 @@ fn test_phase2b_borrowed_lets_stay_sound() {
     let b = helper_borrow_box()
     assert(ast_str_eq(helper_borrow_return(b).as_str(), "item-1"))
     assert(ast_str_eq(helper_borrow_root_written().as_str(), "item-0"))
-    assert(ast_str_eq(helper_borrow_immutable_root_written().as_str(), "item-0"))
     assert(ast_str_eq(helper_borrow_binding_written(b).as_str(), "changed"))
     assert(ast_str_eq(b.items[2].name.as_str(), "item-2"))
     assert(ast_str_eq(helper_borrow_shadow(b).as_str(), "item-2"))
@@ -3094,6 +3086,50 @@ fn helper_check_json(src: str) -> String {
     parse_sources([SourceFile(path: "a.faro".to_string(), pkg: "".to_string(), src: src.to_string())], inout prog)
     let diags = mcp_check(inout prog)
     return if diags.is_empty() { "ok".to_string() } else { mcp_diags_json(prog, diags) }
+}
+
+@test
+fn test_writes_need_a_mutable_place() {
+    let head = "struct P { x: i64, v: Vec<i64> }\nimpl P { fn up(inout self) { self.x = self.x + 1 }\n fn get(self) -> i64 { return self.x } }\nfn bump(inout n: i64) { n = n + 1 }\nfn run(f: fn(i64)) { f(1) }\ntrait Up { fn go(inout self)\n fn see(self) -> i64 }\nstruct Q { x: i64 }\nstatic S: Q = Q(x: 1)\n"
+    // Code after `head`, the error, and whether `let mut` mends it.
+    let wrong = [
+        ("fn main() uses [Alloc] { let v: Vec<i64> = []\n v.push(1) }", "E_IMMUTABLE_ASSIGN: cannot change 'v'", true),
+        ("fn main() uses [Alloc] { let v = [1]\n v[0] = 2 }", "E_IMMUTABLE_ASSIGN: cannot change 'v'", true),
+        ("fn main() uses [Alloc] { let p = P(x: 1, v: [])\n p.x = 2 }", "E_IMMUTABLE_ASSIGN: cannot change 'p'", true),
+        ("fn main() uses [Alloc] { let p = P(x: 1, v: [])\n p.v.push(2) }", "E_IMMUTABLE_ASSIGN: cannot change 'p'", true),
+        ("fn main() uses [Alloc] { let p = P(x: 1, v: [])\n p.up() }", "E_IMMUTABLE_ASSIGN: cannot change 'p'", true),
+        ("fn main() { let n = 1\n bump(inout n) }", "E_IMMUTABLE_ASSIGN: cannot change 'n'", true),
+        ("fn main() uses [Alloc] { let m: Map<i64, i64> = Map.new()\n let _ = m.insert(1, 1) }", "E_IMMUTABLE_ASSIGN: cannot change 'm'", true),
+        ("fn f(n: i64) { bump(inout n) }\nfn main() { }", "E_IMMUTABLE_ASSIGN: cannot change 'n'", false),
+        ("fn f<T: Up>(t: T) { t.go() }\nfn main() { }", "E_IMMUTABLE_ASSIGN: cannot change 't'", false),
+        ("fn main() uses [Global] { S = Q(x: 2) }", "E_IMMUTABLE_ASSIGN: cannot change the static 'S'", false),
+        ("fn main() uses [Alloc] { let mut n = 0\n run(|x| { n = x }) }", "E_CLOSURE_WRITE: this closure has its own copy of 'n'", false),
+        ("fn main() uses [Alloc] { let mut v: Vec<i64> = []\n run(|x| { v.push(x) }) }", "E_CLOSURE_WRITE: this closure has its own copy of 'v'", false),
+        ("fn main() uses [Alloc] { let mut n = 0\n run(|x| { bump(inout n) }) }", "E_CLOSURE_WRITE: this closure has its own copy of 'n'", false),
+    ]
+    for (code, want, mends) in wrong {
+        let src = String.concat([head, code])
+        let json = helper_check_json(src.as_str())
+        if !json.as_str().contains(want) || json.as_str().contains("\"verified\":true") != mends {
+            println(String.concat([code, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    let right = [
+        "fn f<T: Up>(t: T) -> i64 { return t.see() }\nfn main() { }",
+        "fn main() uses [Alloc] { let p = P(x: 1, v: [])\n let _ = p.get()\n let _ = p.v.len() }",
+        "fn main() uses [Alloc] { run(|x| { let mut n = x\n n = n + 1\n bump(inout n) }) }",
+        "fn main() uses [Alloc] { let mut n = 0\n task.scope(|s| { s.spawn_parallel(|| { n = 2 }) }) }",
+        "static A: Atomic<i64> = Atomic.new(0)\nstatic M: Mutex<i64> = Mutex.new(0)\nfn main() uses [Global] { A.store(1, Ordering.SeqCst)\n M.with(|inout n| { n = n + 1 }) }",
+    ]
+    for code in right {
+        let src = String.concat([head, code])
+        let json = helper_check_json(src.as_str())
+        if json.as_str() != "ok" {
+            println(String.concat([code, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
 }
 
 @test

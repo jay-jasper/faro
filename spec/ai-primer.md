@@ -79,7 +79,7 @@ impl Lexer {
 - `Shared<T>`: `Shared.new(v)`, `s.get().field`, `Shared.update(s, |inout v| { ... })`, which gives the new value.
 - **Mutable graphs & cycles**: use `Store<T>` + `Handle<T>`, which is a number and copied freely. `store.get(h)` returns an `Option`; so does `store.get_mut(h)`, and a change to its value changes the store.
 - **UI reactive state**: `Signal<T>` is accessed via `Ui.read(sig)`, `Ui.try_read(sig)`, `Ui.set(sig, v)`, `Ui.update(sig, |v| ...)`.
-- **Closures** have their own copy of what they use, and need `Alloc` if they use anything. They cannot change variables around them; tasks can (section 7).
+- **Closures** have their own copy of what they use, and need `Alloc` if they use anything. They cannot change variables around them (`E_CLOSURE_WRITE`); tasks can (section 7).
 
 ## 6. Capabilities (`cap` / `uses` / `with`)
 
