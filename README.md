@@ -111,3 +111,7 @@ python3 -B -m unittest tools/tests/test_ll1_check.py tools/tests/test_grammar_sm
 node --check editors/vscode-faro/extension.js
 node --check editors/tree-sitter-faro/grammar.js
 ```
+
+## License
+
+[MIT](LICENSE). The test vectors in `tools/crypto_vectors/wycheproof.txt` and the schemas in `tools/schema/` come from other projects, under the Apache License 2.0.

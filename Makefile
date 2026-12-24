@@ -572,7 +572,7 @@ dist: build/faroc sbom test-version
 	@rm -rf build/faro-$(DIST_VERSION)-dist build/faro-$(DIST_VERSION)-dist.tar.gz
 	@mkdir -p build/faro-$(DIST_VERSION)-dist/bin build/faro-$(DIST_VERSION)-dist/bootstrap build/faro-$(DIST_VERSION)-dist/editors
 	cp build/faroc build/faro-$(DIST_VERSION)-dist/bin/faroc
-	cp -R runtime std examples docs README.md CHANGELOG.md Makefile build/faro-$(DIST_VERSION)-dist/
+	cp -R runtime std examples docs LICENSE README.md CHANGELOG.md Makefile build/faro-$(DIST_VERSION)-dist/
 	cp bootstrap/faroc.c build/faro-$(DIST_VERSION)-dist/bootstrap/faroc.c
 	cp -R editors/vscode-faro build/faro-$(DIST_VERSION)-dist/editors/vscode-faro
 	tar -czf build/faro-$(DIST_VERSION)-dist.tar.gz -C build faro-$(DIST_VERSION)-dist

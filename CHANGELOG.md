@@ -70,6 +70,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc audit --sbom <pkg_dir>` prints a reproducible CycloneDX 1.5 SBOM with the source hash, capabilities and unsafe blocks of every package.
 - `make test-verify-sound` runs random functions to look for contracts that were proved but do not hold. `make test-obj-cache` checks the object cache.
 - `make test-fuzz-cover`: fuzzing that keeps the inputs which reach new code (17 targets for std, the HTTP server among them, and 3 for the compiler). `FUZZ_TIME=3600` runs it for hours, and `-m` makes a finding small. `make san-races` lets threads do random things to shared values under ThreadSanitizer and AddressSanitizer.
+- A licence: [MIT](LICENSE).
 - A [tutorial](docs/tutorial.md), and a site with it, the guide, the standard library and a playground (`make site`, `make site-serve`). The playground is the compiler itself as one WebAssembly module: programs compile and run in the page, and no server takes part. `make test-site` runs every program of the tutorial through it.
 - `--emit=wasi` compiles programs with `Vec`, `Map`, slices, arrays, `static str` and `to_string()` on `f64` and `f32`. `make test-wasi` compares random programs with what the C backend makes of them.
 - `faroc doc` shows the comment above a definition, one section for each package named, and neither private fields nor what a dependency defines.
