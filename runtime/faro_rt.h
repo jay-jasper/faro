@@ -76,6 +76,8 @@ void faro_secure_zero(void *ptr, size_t len);
 
 /* Deterministic runtime trap */
 FARO_COLD_NORETURN void faro_trap(const char *kind, const char *msg, const char *file, uint32_t offset);
+/* Called first, if there is one; `faroc test --verify` goes on after a trap with it. */
+extern void (*faro_trap_hook)(const char *kind, const char *msg, const char *file, uint32_t offset);
 
 /* Checked signed-to-unsigned integer conversions */
 static inline size_t faro_usize_from_i64(int64_t val) {

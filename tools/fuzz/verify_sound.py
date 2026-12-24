@@ -5,8 +5,10 @@ Generates functions with loops, invariants and guessed `ensure` clauses, about h
 wrong, and builds them three ways: without contracts, with them, and with the proved checks
 left out. A call that returns without contracts but traps with them breaks a contract, so
 the functions behind it must not all be proved. Leaving proved checks out must change nothing.
+The random inputs of `faroc test --verify` must not break a proved contract either.
 """
 import argparse
+import json
 import random
 import re
 import shutil
@@ -263,9 +265,17 @@ def main():
             bad += 1
             if bad <= 10:
                 print(f"UNSOUND {n}({', '.join(map(str, args))}): {why}")
+    # An overflow is not part of what is proved.
+    p = subprocess.run([a.faroc, "test", "--json", "--verify", "--rt", "runtime", str(work / "checked.faro")], capture_output=True, text=True, cwd=ROOT)
+    assert p.stdout, p.stderr
+    tried = json.loads(p.stdout)["verification"]
+    for f in tried:
+        if f.get("error", "").startswith("contract:") and f["fn_name"] in calls and all(status[m] == "PROVED" for m in behind(f["fn_name"], set())):
+            bad += 1
+            print(f"UNSOUND {f['fn_name']}: proved, but {f['error']} with {f['counterexample']}")
     count = {s: list(status.values()).count(s) for s in ("PROVED", "FAILED", "SKIPPED")}
     print(f"verify-sound: seed {a.seed}, {count['PROVED']} proved, {count['FAILED']} failed, {count['SKIPPED']} skipped; "
-          f"{len(cases)} calls, {broken} broke a contract, {bad} unsound")
+          f"{len(cases)} calls, {broken} broke a contract, {sum(f['cases_run'] for f in tried)} random inputs, {bad} unsound")
     if not set(calls) <= set(status) or count["PROVED"] == 0:
         sys.exit("verify-sound: the verifier did not judge every function")
     sys.exit(1 if bad else 0)

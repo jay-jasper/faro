@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Every error of `faroc check` and `faro_check` has a `code` (`E_TYPE_MISMATCH`), which stays the same when its text changes. Errors of the parser have `E_SYNTAX`.
 - Rust written out of habit (`&x`, `Vec::new()`, `println!`, `.clone()`, `if let`, `a += 1`, lifetimes and 13 more) gets an error of its own, `E_RUSTISM_*`, that says what Faro has instead.
 - `faroc check` and `faro_check` say with an error which edit mends it (`verified_patches`), and whether the whole program is correct after it. Editors offer the same edits, now for syntax errors too.
+- `faroc test --verify` runs each contract on random inputs, shows one that breaks it, and tells how many wrong versions of the function the contract and the tests catch, and which not. `faroc audit --verify` shows the result.
+- `faroc test --json` reports a failed test and errors of the compiler as JSON too.
 - `faroc explain <code>` and the MCP tool `faro_explain` explain an error with a wrong and a right example. [spec/errors.md](spec/errors.md) has all of them, and `make test-errors` compiles the examples.
 - `faroc help`, `faroc <command> --help`, and `faroc spec --ai`, which prints the language on a few pages for a model.
 - `String.fmt("{} {}", [a])` is an error while compiling, not while running.

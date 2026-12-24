@@ -61,6 +61,7 @@ To see what a program does:
 
 ```bash
 faroc debug src/main.faro               # lldb (or gdb) with breakpoints on Faro lines: b main.faro:12
+faroc test --verify .                   # contracts on random inputs, and what they would not notice
 faroc test --coverage .                 # which lines the tests did not run
 faroc test --coverage=lcov.info .       # the same, as LCOV for editors and CI
 faroc run --profile src/main.faro       # which functions use the processor
@@ -476,7 +477,26 @@ pub fn try_debit(inout acc: Account, amount: u64) -> u64 ! LedgerErr
 - Every `with`: which value stands in for a capability, and what that value uses itself.
 - Every `unsafe` block, raw hardware access and `static mut`, with its line.
 
-`--show-private` lists private functions too, `--verify` asks Z3 about the contracts first, and `--json` prints the same facts for tools.
+`--show-private` lists private functions too, `--verify` asks Z3 about the contracts and tries them out first, and `--json` prints the same facts for tools.
+
+### Trying contracts out (`faroc test --verify`)
+
+A contract is a claim. `faroc test --verify` runs the tests, and then every function with a contract on 100 random inputs that meet its `require`:
+
+```text
+contract largest ... FAILED
+  contract: ensure failed at src/lib.faro:12
+  with xs = [-1]
+contract RingBuf.new ... holds for 100 inputs; 9 of 10 wrong versions caught (90%)
+  nothing notices at src/ring.faro:26:23 that `0` becomes `1`
+```
+
+- It makes numbers, text, lists, maps, structs and enums. For a struct with an `invariant` or private fields it calls the functions of its `impl`, as a program would. A `Clock` shows any time, and a `cap` of the program gives any answer.
+- "Wrong versions" are the function with one change: `<` instead of `<=`, a number off by one, a condition turned round, an assignment left out. If neither the contract nor a test fails with it, the contract says too little there. Some changes make no difference to any caller, so 100% is not always possible.
+- The inputs are the same every time. 64-bit integers stay below 2^31; `faroc verify` proves the rest.
+- A function that uses `Io`, `Fs`, `Net` or `Process` does not run this way, and neither do wrong versions of it.
+
+`--json` adds `verification` with the same facts. `faroc audit --verify` shows them next to the proof.
 
 ### Errors and the edits that mend them (`faroc check`, `faroc explain`)
 

@@ -1,0 +1,1089 @@
+// `faroc test --verify`: does a contract hold on random inputs, and would it notice if the body were
+// wrong? The program gets both as Faro code: a function that makes an input and calls the one with the
+// contract, and at each place where something could be wrong a question whether it is now.
+// runtime/faro_verify.h asks for one change after the other.
+
+pub struct MutFn {
+    // As in the source, and as the compiler names it.
+    pub name: String,
+    pub key: String,
+    pub file: String,
+    pub line: i64,
+    // Why no input can be made for it, or empty.
+    pub skip: String,
+    pub first: i64,
+    pub count: i64,
+}
+
+pub struct MutSite {
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub what: String,
+}
+
+pub struct MutPlan {
+    pub prog: Program,
+    pub fns: Vec<MutFn>,
+    // The change `n` is sites[n - 1].
+    pub sites: Vec<MutSite>,
+    // The tables of the program, as C.
+    pub tables: String,
+}
+
+struct Mu {
+    raw: Program,
+    typed: Program,
+    cx: TcCx,
+    prog: Program,
+    sites: Vec<MutSite>,
+    // The types that need a function which makes one; `__v_g3` is for types[3].
+    types: Vec<String>,
+    made: StringBuilder,
+    helpers: Vec<String>,
+}
+
+const MU_EXTERNS: static str = "extern \"C\" fn faro_verify_on(change: i64) -> bool\nextern \"C\" fn faro_verify_step() -> bool\nextern \"C\" fn faro_verify_entered(at: i64) -> bool\nextern \"C\" fn faro_verify_go() -> bool\nextern \"C\" fn faro_verify_note(text: str) -> bool\nextern \"C\" fn faro_verify_pick(n: i64) -> i64\nextern \"C\" fn faro_verify_len(depth: i64) -> i64\nextern \"C\" fn faro_verify_int(bits: i64, is_signed: bool) -> i64\nextern \"C\" fn faro_verify_bool() -> bool\nextern \"C\" fn faro_verify_float() -> f64\nextern \"C\" fn faro_verify_text() -> str\nfn __v_on(k: i64) -> bool { return unsafe { faro_verify_on(k) } }\nfn __v_step() { let _ = unsafe { faro_verify_step() } }\nfn __v_in(k: i64) { let _ = unsafe { faro_verify_entered(k) } }\nfn __v_go() { let _ = unsafe { faro_verify_go() } }\nfn __v_say(s: str) { let _ = unsafe { faro_verify_note(s) } }\nfn __v_pick(n: i64) -> i64 { return unsafe { faro_verify_pick(n) } }\nfn __v_len(d: i64) -> i64 { return unsafe { faro_verify_len(d) } }\n"
+
+fn mu_num(n: i64) -> String uses [Alloc] {
+    return n.to_string()
+}
+
+fn mu_count(n: usize) -> String uses [Alloc] {
+    return n.to_string()
+}
+
+// ---- Changes
+
+fn mu_int_node(inout m: Mu, n: i64) -> i64 uses [Alloc] {
+    return p_make_expr_int(inout m.prog, n, u64.from_i64(n), mu_num(n))
+}
+
+fn mu_call(inout m: Mu, name: str, args: Vec<i64>) -> i64 uses [Alloc] {
+    let callee = tc_ident_node(inout m.prog, name)
+    let range = p_append_expr_ids(inout m.prog, args)
+    return p_make_expr_call(inout m.prog, ExprKind.ExprCall, callee, name.to_string(), range)
+}
+
+// Notes a change at `pos` and gives the question whether it is on.
+fn mu_site(inout m: Mu, file: str, pos: i64, what: String) -> i64 uses [Alloc] {
+    let n = mu_number(inout m, file, pos, what)
+    return mu_call(inout m, "__v_on", [n])
+}
+
+// Only its number, for a helper that asks when it has both values. The last one that was asked about
+// says where a trap in a helper comes from.
+fn mu_number(inout m: Mu, file: str, pos: i64, what: String) -> i64 uses [Alloc] {
+    m.sites.push(MutSite(file: file.to_string(), line: pos / 4096 + 1, col: pos % 4096 + 1, what: what))
+    m.prog.cur_pos = pos
+    return mu_int_node(inout m, i64.from_usize(m.sites.len()))
+}
+
+fn mu_becomes(a: str, b: str) -> String uses [Alloc] {
+    return String.concat(["`", a, "` becomes `", b, "`"])
+}
+
+// A function that does `op`, or `other` when the change is on. Both sides stay evaluated once.
+fn mu_helper(inout m: Mu, kind: str, ty: str, op: str, other: str, ret: str) -> String uses [Alloc] {
+    let name = String.concat(["__v_", kind, "_", ty])
+    if ast_index_of(m.helpers, name.as_str()) < 0 {
+        m.helpers.push(name)
+        m.made.push_str(String.concat(["fn ", name.as_str(), "(k: i64, a: ", ty, ", b: ", ty, ") -> ", ret, " { if __v_on(k) { return a ", other, " b }\nreturn a ", op, " b }\n"]).as_str())
+    }
+    return name
+}
+
+fn mu_other_op(op: str) -> str {
+    match op {
+        "+" => return "-",
+        "-" => return "+",
+        "*" => return "/",
+        "/" => return "*",
+        "%" => return "/",
+        "<" => return "<=",
+        "<=" => return "<",
+        ">" => return ">=",
+        ">=" => return ">",
+        "==" => return "!=",
+        "!=" => return "==",
+        _ => return "",
+    }
+}
+
+fn mu_op_name(op: str) -> str {
+    match op {
+        "+" => return "add",
+        "-" => return "sub",
+        "*" => return "mul",
+        "/" => return "div",
+        "%" => return "rem",
+        "<" => return "lt",
+        "<=" => return "le",
+        ">" => return "gt",
+        _ => return "ge",
+    }
+}
+
+// The expression, or its opposite when the change is on.
+fn mu_negate(inout m: Mu, id: i64, on: i64) uses [Alloc] {
+    let was = tc_copy(inout m.prog, id)
+    let node = p_make_expr_binary(inout m.prog, "!=", was, on)
+    tc_replace(inout m.prog, id, node)
+}
+
+fn mu_type_of(m: Mu, id: i64) -> String uses [Alloc] {
+    let i = usize.from_i64(id)
+    return if id >= 0 && i < m.typed.expr_ty.len() { m.typed.expr_ty[i] } else { "".to_string() }
+}
+
+fn mu_is_number(t: str) -> bool {
+    return (tc_is_int(t) && !ast_str_eq(t, "int")) || ast_str_eq(t, "f64") || ast_str_eq(t, "f32")
+}
+
+fn mu_change_expr(inout m: Mu, file: str, id: i64) uses [Alloc] {
+    let e = m.raw.exprs[usize.from_i64(id)]
+    let pos = m.raw.expr_pos[usize.from_i64(id)]
+    if e.kind == ExprKind.ExprBool {
+        let on = mu_site(inout m, file, pos, if e.bool_val { mu_becomes("true", "false") } else { mu_becomes("false", "true") })
+        mu_negate(inout m, id, on)
+        return
+    }
+    if e.kind == ExprKind.ExprInt {
+        let ty = mu_type_of(m, id)
+        if !tc_is_int(ty.as_str()) || ast_str_eq(ty.as_str(), "int") {
+            return
+        }
+        let name = String.concat("__v_lit_", ty.as_str())
+        if ast_index_of(m.helpers, name.as_str()) < 0 {
+            m.helpers.push(name)
+            m.made.push_str(String.concat(["fn ", name.as_str(), "(k: i64, a: ", ty.as_str(), ") -> ", ty.as_str(), " { if !__v_on(k) { return a }\nreturn if a == 0 { 1 } else { a - 1 } }\n"]).as_str())
+        }
+        let was = e.u64_val.to_string()
+        let on = mu_number(inout m, file, pos, mu_becomes(was.as_str(), if e.u64_val == 0 { "1".to_string() } else { (e.u64_val - 1).to_string() }.as_str()))
+        let lit = tc_copy(inout m.prog, id)
+        let call = mu_call(inout m, name.as_str(), [on, lit])
+        tc_replace(inout m.prog, id, call)
+        return
+    }
+    if e.kind == ExprKind.ExprUnary && ast_str_eq(e.op.as_str(), "!") {
+        let on = mu_site(inout m, file, pos, "`!` goes away".to_string())
+        mu_negate(inout m, id, on)
+        return
+    }
+    if e.kind != ExprKind.ExprBinary {
+        return
+    }
+    let op = e.op.as_str()
+    if ast_str_eq(op, "&&") || ast_str_eq(op, "||") {
+        // The other side alone decides. For the right side the same comes from its own changes.
+        let is_and = ast_str_eq(op, "&&")
+        let on = mu_site(inout m, file, pos, String.concat(["what stands before `", op, "` counts as ", if is_and { "true" } else { "false" }]))
+        let side = if is_and { on } else { p_make_expr_unary(inout m.prog, "!", on) }
+        let left = p_make_expr_binary(inout m.prog, if is_and { "||" } else { "&&" }, e.left, side)
+        m.prog.exprs[usize.from_i64(id)].left = left
+        return
+    }
+    let other = mu_other_op(op)
+    if ast_str_eq(op, "==") || ast_str_eq(op, "!=") {
+        let on = mu_site(inout m, file, pos, mu_becomes(op, other))
+        mu_negate(inout m, id, on)
+        return
+    }
+    let mut ty = mu_type_of(m, e.left)
+    if !mu_is_number(ty.as_str()) {
+        ty = mu_type_of(m, e.right)
+    }
+    let is_order = op.starts_with("<") || op.starts_with(">")
+    if other.len() == 0 || !mu_is_number(ty.as_str()) || (ast_str_eq(op, "%") && !tc_is_int(ty.as_str())) {
+        return
+    }
+    let name = mu_helper(inout m, mu_op_name(op), ty.as_str(), op, other, if is_order { "bool" } else { ty.as_str() })
+    let on = mu_number(inout m, file, pos, mu_becomes(op, other))
+    let call = mu_call(inout m, name.as_str(), [on, e.left, e.right])
+    tc_replace(inout m.prog, id, call)
+}
+
+// The branch is taken when it was not, unless the condition has a change that does the same.
+fn mu_change_cond(inout m: Mu, file: str, id: i64) uses [Alloc] {
+    if id < 0 {
+        return
+    }
+    let e = m.raw.exprs[usize.from_i64(id)]
+    let op = e.op.as_str()
+    if e.kind == ExprKind.ExprBool || (e.kind == ExprKind.ExprUnary && ast_str_eq(op, "!")) || (e.kind == ExprKind.ExprBinary && (ast_str_eq(op, "==") || ast_str_eq(op, "!="))) {
+        return
+    }
+    let on = mu_site(inout m, file, m.raw.expr_pos[usize.from_i64(id)], "the condition is turned round".to_string())
+    mu_negate(inout m, id, on)
+}
+
+fn mu_change_stmt(inout m: Mu, file: str, sid: i64) uses [Alloc] {
+    let s = m.raw.stmts[usize.from_i64(sid)]
+    let is_write = s.kind == StmtKind.StmtAssign || s.kind == StmtKind.StmtFieldAssign || s.kind == StmtKind.StmtIndexAssign
+    let mut what = "the assignment does not happen"
+    if !is_write {
+        if s.kind != StmtKind.StmtExpr || s.expr < 0 {
+            return
+        }
+        let e = m.raw.exprs[usize.from_i64(s.expr)]
+        if !(e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprMethod) || !ast_str_eq(mu_type_of(m, s.expr).as_str(), "()") || ast_str_eq(e.name.as_str(), "assert") {
+            return
+        }
+        what = "the call does not happen"
+    }
+    if s.expr < 0 {
+        return
+    }
+    let on = mu_site(inout m, file, (s.line - 1) * 4096 + m.raw.expr_pos[usize.from_i64(s.expr)] % 4096, what.to_string())
+    let off = p_make_expr_unary(inout m.prog, "!", on)
+    // It may have been changed inside by now.
+    let node = m.prog.stmts[usize.from_i64(sid)]
+    let was = ast_add_stmt(inout m.prog, node)
+    let then = p_append_stmt_ids(inout m.prog, [was])
+    let guard = p_make_stmt_simple(inout m.prog, StmtKind.StmtIf, off, s.line)
+    m.prog.stmts[usize.from_i64(guard)].then_start = then.start
+    m.prog.stmts[usize.from_i64(guard)].then_len = then.len
+    m.prog.stmts[usize.from_i64(sid)] = m.prog.stmts[usize.from_i64(guard)]
+}
+
+fn mu_change_fn(inout m: Mu, f: FnDef) uses [Alloc] {
+    let mut body = AvBody(exprs: Vec.new(), stmts: Vec.new())
+    let olds = mu_olds(m.raw, f)
+    av_walk_stmts(m.raw, m.cx.fns, f.body_stmt_start + olds, f.body_stmt_len - olds, inout body)
+    let file = f.file_name.as_str()
+    // A minus belongs to its number: `-128` has no 128 in an i8.
+    let mut signed: Map<String, bool> = Map.new()
+    for id in body.exprs {
+        let e = m.raw.exprs[usize.from_i64(id)]
+        if e.kind == ExprKind.ExprUnary && ast_str_eq(e.op.as_str(), "-") {
+            let _ = signed.insert(mu_num(e.left), true)
+        }
+    }
+    for id in body.exprs {
+        if !signed.contains(mu_num(id)) {
+            mu_change_expr(inout m, file, id)
+        }
+    }
+    for id in body.exprs {
+        if m.raw.exprs[usize.from_i64(id)].kind == ExprKind.ExprIf {
+            mu_change_cond(inout m, file, m.raw.exprs[usize.from_i64(id)].left)
+        }
+    }
+    for sid in body.stmts {
+        let s = m.raw.stmts[usize.from_i64(sid)]
+        if s.kind == StmtKind.StmtIf || s.kind == StmtKind.StmtWhile {
+            mu_change_cond(inout m, file, s.expr)
+        }
+        mu_change_stmt(inout m, file, sid)
+    }
+}
+
+// The number of `let`s before the body that keep what `old(...)` was.
+fn mu_olds(prog: Program, f: FnDef) -> i64 {
+    let mut n: i64 = 0
+    while n < f.body_stmt_len && prog.stmts[usize.from_i64(prog.stmt_ids[usize.from_i64(f.body_stmt_start + n)])].name.as_str().starts_with("__old") {
+        n = n + 1
+    }
+    return n
+}
+
+// Calls `name(at)`, or `name()`, before statement `skip` of a body.
+fn mu_call_first(inout m: Mu, start: i64, len: i64, skip: i64, name: str, at: i64) -> IdRange uses [Alloc] {
+    let mut args: Vec<i64> = Vec.new()
+    if at >= 0 {
+        args.push(mu_int_node(inout m, at))
+    }
+    let call = mu_call(inout m, name, args)
+    let mut ids: Vec<i64> = Vec.new()
+    for i in 0..len {
+        if i == skip {
+            ids.push(p_make_stmt_simple(inout m.prog, StmtKind.StmtExpr, call, 0))
+        }
+        ids.push(m.prog.stmt_ids[usize.from_i64(start + i)])
+    }
+    if skip >= len {
+        ids.push(p_make_stmt_simple(inout m.prog, StmtKind.StmtExpr, call, 0))
+    }
+    return p_append_stmt_ids(inout m.prog, ids)
+}
+
+// ---- Inputs
+
+fn mu_is_safe(caps: str) -> bool uses [Alloc] {
+    for c in tc_split(caps) {
+        if !ast_str_eq(c.as_str(), "Alloc") && !ast_str_eq(c.as_str(), "Clock") {
+            return false
+        }
+    }
+    return true
+}
+
+fn mu_struct(m: Mu, t: str) -> i64 uses [Alloc] {
+    return tc_lookup(m.cx.structs, tc_head(t))
+}
+
+fn mu_enum(m: Mu, t: str) -> i64 uses [Alloc] {
+    return tc_lookup(m.cx.enums, tc_head(t))
+}
+
+fn mu_is_tuple(t: str) -> bool {
+    return t.starts_with("Tuple") && t.len() > 6 && t.byte_at(5) >= 0x32 && t.byte_at(5) <= 0x39
+}
+
+fn mu_field_types(m: Mu, t: str) -> Vec<String> uses [Alloc] {
+    let s = m.typed.structs[usize.from_i64(mu_struct(m, t))]
+    let mut out: Vec<String> = Vec.new()
+    for i in 0..s.field_len {
+        out.push(tc_subst(tc_ty(m.typed, m.typed.fields[usize.from_i64(s.field_start + i)].ty).as_str(), chk_collect_tparams(m.typed, s.tp_start, s.tp_len), tc_args(t)))
+    }
+    return out
+}
+
+fn mu_payload_types(m: Mu, t: str, v: EnumVariantDef) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    for i in 0..v.field_len {
+        out.push(tc_payload_ty(m.typed, m.cx, t, v.field_start + i))
+    }
+    return out
+}
+
+// Whether a value of type `t` can hold another one of the type `name`.
+fn mu_names(t: str, name: str) -> bool uses [Alloc] {
+    return !ast_str_eq(tc_subst(t, [name.to_string()], [" ".to_string()]).as_str(), t)
+}
+
+// The variant that a value of a recursive enum ends with, or -1.
+fn mu_last_variant(m: Mu, t: str) -> i64 uses [Alloc] {
+    let ed = m.typed.enums[usize.from_i64(mu_enum(m, t))]
+    let mut best: i64 = -1
+    for i in 0..ed.var_len {
+        let v = m.typed.enum_variants[usize.from_i64(ed.var_start + i)]
+        let mut is_flat = true
+        for p in mu_payload_types(m, t, v) {
+            is_flat = is_flat && !mu_names(p.as_str(), ed.name.as_str())
+        }
+        if v.field_len == 0 {
+            return i
+        }
+        if is_flat && best < 0 {
+            best = i
+        }
+    }
+    return best
+}
+
+fn mu_param_types(m: Mu, f: FnDef, args: Vec<String>) -> Vec<String> uses [Alloc] {
+    let names = chk_collect_tparams(m.typed, f.tp_start, f.tp_len)
+    let mut out: Vec<String> = Vec.new()
+    for i in 0..f.param_len {
+        out.push(tc_subst(tc_ty(m.typed, m.typed.params[usize.from_i64(f.param_start + i)].ty).as_str(), names, args))
+    }
+    return out
+}
+
+// The functions of the type that make a value from others, or with `is_step` those that change one.
+fn mu_makers(m: Mu, t: str, is_step: bool, seen: Vec<String>) -> Vec<usize> uses [Alloc] {
+    let mut out: Vec<usize> = Vec.new()
+    let prefix = String.concat(tc_head(t), "__")
+    let args = tc_args(t)
+    for i in 0..m.raw.fns.len() {
+        let f = m.typed.fns[i]
+        if !f.name.as_str().starts_with(prefix.as_str()) || f.is_closure || ast_str_eq(f.file_name.as_str(), ast_made_file()) || f.tp_len != i64.from_usize(args.len()) || !mu_is_safe(f.uses_caps.as_str()) {
+            continue
+        }
+        let has_self = f.param_len > 0 && ast_str_eq(m.typed.params[usize.from_i64(f.param_start)].name.as_str(), "self")
+        if is_step {
+            if !has_self || !m.typed.params[usize.from_i64(f.param_start)].is_inout {
+                continue
+            }
+        } else {
+            let ret = tc_subst(tc_ty(m.typed, f.ret_ty).as_str(), chk_collect_tparams(m.typed, f.tp_start, f.tp_len), args)
+            let whole = ret.as_str()
+            let inner = if ast_str_eq(tc_head(whole), "Result") || ast_str_eq(tc_head(whole), "Option") { tc_arg0(whole) } else { ret }
+            if has_self || !ast_str_eq(inner.as_str(), t) {
+                continue
+            }
+        }
+        let mut fits = true
+        let mut k: usize = 0
+        for p in mu_param_types(m, f, args) {
+            fits = fits && ((is_step && k == 0) || mu_cannot(m, mu_held(p.as_str()).as_str(), seen).len() == 0)
+            k = k + 1
+        }
+        if fits {
+            out.push(i)
+        }
+    }
+    return out
+}
+
+// Fields that others may set can have any value; otherwise only the functions of the type know which.
+fn mu_is_open(m: Mu, t: str) -> bool uses [Alloc] {
+    let s = m.typed.structs[usize.from_i64(mu_struct(m, t))]
+    if tc_lookup(m.cx.fns, String.concat(s.name.as_str(), "__invariant").as_str()) >= 0 {
+        return false
+    }
+    for i in 0..s.field_len {
+        if !m.typed.fields[usize.from_i64(s.field_start + i)].is_pub {
+            return false
+        }
+    }
+    return true
+}
+
+// What to make for a parameter: a view needs something that it looks at.
+fn mu_held(t: str) -> String uses [Alloc] {
+    if ast_str_eq(tc_head(t), "Slice") {
+        return tc_build("Vec", tc_args(t))
+    }
+    return if ast_str_eq(t, "str") { "String".to_string() } else { t.to_string() }
+}
+
+// The part of `t` that no input can be made for, or an empty text.
+fn mu_cannot(m: Mu, t: str, seen: Vec<String>) -> String uses [Alloc] {
+    let none = "".to_string()
+    let head = tc_head(t)
+    if (tc_is_int(t) && !ast_str_eq(t, "int")) || ast_str_eq(t, "f64") || ast_str_eq(t, "bool") || ast_str_eq(t, "str") || ast_str_eq(t, "String") || ast_str_eq(t, "()") || ast_index_of(seen, t) >= 0 {
+        return none
+    }
+    let mut now = seen
+    now.push(t.to_string())
+    if ast_str_eq(head, "[") {
+        let args = tc_args(t)
+        let n = match args[1].as_str().parse_i64() { Some(k) => k, None => 1000 }
+        return if n > 64 { t.to_string() } else { mu_cannot(m, args[0].as_str(), now) }
+    }
+    if ast_str_eq(head, "Vec") || ast_str_eq(head, "Option") || ast_str_eq(head, "Result") || ast_str_eq(head, "Map") || ast_str_eq(head, "Shared") || mu_is_tuple(t) {
+        for a in tc_args(t) {
+            let why = mu_cannot(m, a.as_str(), now)
+            if why.len() > 0 {
+                return why
+            }
+        }
+        return none
+    }
+    let ei = mu_enum(m, t)
+    if ei >= 0 && !ast_str_eq(m.typed.enums[usize.from_i64(ei)].file_name.as_str(), ast_made_file()) {
+        let ed = m.typed.enums[usize.from_i64(ei)]
+        if mu_last_variant(m, t) < 0 {
+            return t.to_string()
+        }
+        for i in 0..ed.var_len {
+            for p in mu_payload_types(m, t, m.typed.enum_variants[usize.from_i64(ed.var_start + i)]) {
+                let why = mu_cannot(m, p.as_str(), now)
+                if why.len() > 0 {
+                    return why
+                }
+            }
+        }
+        return none
+    }
+    let si = mu_struct(m, t)
+    if si < 0 || m.typed.structs[usize.from_i64(si)].is_view || ast_str_eq(m.typed.structs[usize.from_i64(si)].file_name.as_str(), ast_made_file()) {
+        return t.to_string()
+    }
+    if !mu_is_open(m, t) && mu_makers(m, t, false, now).len() > 0 {
+        return none
+    }
+    for f in mu_field_types(m, t) {
+        let why = mu_cannot(m, f.as_str(), now)
+        if why.len() > 0 {
+            return why
+        }
+    }
+    return none
+}
+
+fn mu_maker(inout m: Mu, t: str) -> String uses [Alloc] {
+    let at = ast_index_of(m.types, t)
+    if at >= 0 {
+        return String.concat("__v_g", mu_num(at).as_str())
+    }
+    m.types.push(t.to_string())
+    return String.concat("__v_g", mu_count(m.types.len() - 1).as_str())
+}
+
+struct MuArgs {
+    before: String,
+    list: String,
+}
+
+// Makes the arguments of a call as `p0`, `p1` ..., from parameter `from` on.
+fn mu_args(inout m: Mu, f: FnDef, tys: Vec<String>, from: i64, prefix: str, depth: str, with_names: bool) -> MuArgs uses [Alloc] {
+    let mut before = StringBuilder.new()
+    let mut list = StringBuilder.new()
+    for i in from..f.param_len {
+        let p = m.typed.params[usize.from_i64(f.param_start + i)]
+        let t = tys[usize.from_i64(i)]
+        let held = mu_held(t.as_str())
+        let name = String.concat(prefix, mu_num(i).as_str())
+        let maker = mu_maker(inout m, held.as_str())
+        if i > from || with_names {
+            before.push_str(String.concat(["__v_say(\"", if i > from { ", " } else { "" }, if with_names { p.name.as_str() } else { "" }, if with_names { " = " } else { "" }, "\")\n"]).as_str())
+        }
+        before.push_str(String.concat(["let ", if p.is_inout { "mut " } else { "" }, name.as_str(), ": ", held.as_str(), " = ", maker.as_str(), "(", depth, ")\n"]).as_str())
+        if i > from {
+            list.push_str(", ")
+        }
+        list.push_str(String.concat([if p.is_inout { "inout " } else { "" }, name.as_str(), if ast_str_eq(t.as_str(), "str") { ".as_str()" } else if ast_str_eq(tc_head(t.as_str()), "Slice") { ".as_slice()" } else { "" }]).as_str())
+    }
+    return MuArgs(before: before.finish(), list: list.finish())
+}
+
+// `let p0 = ...` for each type, with commas between them in the note.
+fn mu_parts(inout m: Mu, tys: Vec<String>, names: Vec<String>, depth: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for i in 0..tys.len() {
+        let maker = mu_maker(inout m, tys[i].as_str())
+        if i > 0 || names.len() > 0 {
+            sb.push_str(String.concat(["__v_say(\"", if i > 0 { ", " } else { "" }, if names.len() > 0 { names[i].as_str() } else { "" }, if names.len() > 0 { ": " } else { "" }, "\")\n"]).as_str())
+        }
+        sb.push_str(String.concat(["let p", mu_count(i).as_str(), ": ", tys[i].as_str(), " = ", maker.as_str(), "(", depth, ")\n"]).as_str())
+    }
+    return sb.finish()
+}
+
+fn mu_part_list(n: usize, names: Vec<String>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for i in 0..n {
+        sb.push_str(String.concat([if i > 0 { ", " } else { "" }, if names.len() > 0 { names[i].as_str() } else { "" }, if names.len() > 0 { ": p" } else { "p" }, mu_count(i).as_str()]).as_str())
+    }
+    return sb.finish()
+}
+
+// Calls one of `makers`; `lead` starts the note of the call.
+fn mu_one_of(inout m: Mu, t: str, makers: Vec<usize>, is_step: bool) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    let args = tc_args(t)
+    sb.push_str(String.concat(["let k = __v_pick(", mu_count(makers.len()).as_str(), ")\n"]).as_str())
+    let mut k: i64 = 0
+    for i in makers {
+        let f = m.typed.fns[i]
+        let tys = mu_param_types(m, f, args)
+        let a = mu_args(inout m, f, tys, if is_step { 1 } else { 0 }, "a", "d - 1", false)
+        let head = tc_head(t)
+        let short = f.name.as_str().slice(head.len() + 2, f.name.len())
+        sb.push_str(String.concat(["if k == ", mu_num(k).as_str(), " {\n__v_say(\"", if is_step { "" } else { head }, ".", short, "(\")\n", a.before.as_str(), "__v_say(\")\")\n"]).as_str())
+        if is_step {
+            sb.push_str(String.concat(["let _ = ", f.name.as_str(), "(inout v", if a.list.len() > 0 { ", " } else { "" }, a.list.as_str(), ")\nreturn\n}\n"]).as_str())
+        } else {
+            let ret = tc_head(tc_ty(m.typed, f.ret_ty).as_str()).to_string()
+            let call = String.concat([f.name.as_str(), "(", a.list.as_str(), ")"])
+            if ast_str_eq(ret.as_str(), "Result") {
+                sb.push_str(String.concat(["match ", call.as_str(), " {\nOk(v) => return v,\nErr(_) => panic(\"no value\"),\n}\n}\n"]).as_str())
+            } else if ast_str_eq(ret.as_str(), "Option") {
+                sb.push_str(String.concat(["match ", call.as_str(), " {\nSome(v) => return v,\nNone => panic(\"no value\"),\n}\n}\n"]).as_str())
+            } else {
+                sb.push_str(String.concat(["return ", call.as_str(), "\n}\n"]).as_str())
+            }
+        }
+        k = k + 1
+    }
+    return sb.finish()
+}
+
+// The body of the function that makes a `t`, `d` levels deep at most.
+fn mu_make_body(inout m: Mu, t: str, own: str) -> String uses [Alloc] {
+    let head = tc_head(t)
+    let args = tc_args(t)
+    let none: Vec<String> = Vec.new()
+    if tc_is_int(t) {
+        let is_signed = t.starts_with("i")
+        let bits = if t.ends_with("size") { "64" } else { t.slice(1, t.len()) }
+        let call = String.concat(["unsafe { faro_verify_int(", bits, if is_signed { ", true) }" } else { ", false) }" }])
+        return if ast_str_eq(t, "i64") { String.concat("return ", call.as_str()) } else { String.concat(["let v = ", call.as_str(), "\nreturn ", t, ".from_i64(v)"]) }
+    }
+    if ast_str_eq(t, "bool") {
+        return "return unsafe { faro_verify_bool() }".to_string()
+    }
+    if ast_str_eq(t, "f64") {
+        return "return unsafe { faro_verify_float() }".to_string()
+    }
+    if ast_str_eq(t, "str") {
+        return "return unsafe { faro_verify_text() }".to_string()
+    }
+    if ast_str_eq(t, "String") {
+        return "return unsafe { faro_verify_text() }.to_string()".to_string()
+    }
+    if ast_str_eq(t, "()") {
+        return "__v_say(\"()\")".to_string()
+    }
+    if ast_str_eq(head, "[") {
+        let n = match args[1].as_str().parse_i64() { Some(k) => k, None => 0 }
+        let mut all: Vec<String> = Vec.new()
+        for _ in 0..n {
+            all.push(args[0])
+        }
+        let parts = mu_parts(inout m, all, none, "d")
+        return String.concat(["__v_say(\"[\")\n", parts.as_str(), "__v_say(\"]\")\nreturn [", mu_part_list(all.len(), none).as_str(), "]"])
+    }
+    if ast_str_eq(head, "Vec") {
+        let maker = mu_maker(inout m, args[0].as_str())
+        return String.concat(["let mut v: ", t, " = Vec.new()\nlet n = __v_len(d)\n__v_say(\"[\")\nfor i in 0..n {\nif i > 0 { __v_say(\", \") }\nv.push(", maker.as_str(), "(d - 1))\n}\n__v_say(\"]\")\nreturn v"])
+    }
+    if ast_str_eq(head, "Map") {
+        let k = mu_maker(inout m, args[0].as_str())
+        let v = mu_maker(inout m, args[1].as_str())
+        return String.concat(["let mut v: ", t, " = Map.new()\nlet n = __v_len(d)\n__v_say(\"{\")\nfor i in 0..n {\nif i > 0 { __v_say(\", \") }\nlet key = ", k.as_str(), "(d - 1)\n__v_say(\": \")\nlet _ = v.insert(key, ", v.as_str(), "(d - 1))\n}\n__v_say(\"}\")\nreturn v"])
+    }
+    if ast_str_eq(head, "Option") {
+        let maker = mu_maker(inout m, args[0].as_str())
+        return String.concat(["if d <= 0 || __v_pick(3) == 0 {\n__v_say(\"None\")\nreturn None\n}\n__v_say(\"Some(\")\nlet v = ", maker.as_str(), "(d - 1)\n__v_say(\")\")\nreturn Some(v)"])
+    }
+    if ast_str_eq(head, "Result") {
+        let ok = mu_maker(inout m, args[0].as_str())
+        let bad = mu_maker(inout m, args[1].as_str())
+        return String.concat(["if __v_pick(3) == 0 {\n__v_say(\"Err(\")\nlet e = ", bad.as_str(), "(d - 1)\n__v_say(\")\")\nreturn Err(e)\n}\n__v_say(\"Ok(\")\nlet v = ", ok.as_str(), "(d - 1)\n__v_say(\")\")\nreturn Ok(v)"])
+    }
+    if ast_str_eq(head, "Shared") {
+        let maker = mu_maker(inout m, args[0].as_str())
+        return String.concat(["return Shared.new(", maker.as_str(), "(d))"])
+    }
+    if mu_is_tuple(t) {
+        let parts = mu_parts(inout m, args, none, "d")
+        return String.concat(["__v_say(\"(\")\n", parts.as_str(), "__v_say(\")\")\nreturn (", mu_part_list(args.len(), none).as_str(), ")"])
+    }
+    let ei = mu_enum(m, t)
+    if ei >= 0 {
+        let ed = m.typed.enums[usize.from_i64(ei)]
+        let mut sb = StringBuilder.new()
+        sb.push_str(String.concat(["let k = if d <= 0 { ", mu_num(mu_last_variant(m, t)).as_str(), " } else { __v_pick(", mu_num(ed.var_len).as_str(), ") }\n"]).as_str())
+        for i in 0..ed.var_len {
+            let v = m.typed.enum_variants[usize.from_i64(ed.var_start + i)]
+            let tys = mu_payload_types(m, t, v)
+            let full = String.concat([ed.name.as_str(), ".", v.name.as_str()])
+            sb.push_str(String.concat(["if k == ", mu_num(i).as_str(), " {\n__v_say(\"", full.as_str(), if tys.len() > 0 { "(" } else { "" }, "\")\n"]).as_str())
+            if tys.len() == 0 {
+                sb.push_str(String.concat(["return ", full.as_str(), "\n}\n"]).as_str())
+            } else {
+                sb.push_str(mu_parts(inout m, tys, none, "d - 1").as_str())
+                sb.push_str(String.concat(["__v_say(\")\")\nreturn ", full.as_str(), "(", mu_part_list(tys.len(), none).as_str(), ")\n}\n"]).as_str())
+            }
+        }
+        sb.push_str("panic(\"no such variant\")")
+        return sb.finish()
+    }
+    let makers = if mu_is_open(m, t) { Vec.new() } else { mu_makers(m, t, false, [t.to_string()]) }
+    if makers.len() > 0 {
+        let steps = mu_makers(m, t, true, [t.to_string()])
+        let first = mu_one_of(inout m, t, makers, false)
+        m.made.push_str(String.concat(["fn ", own, "_new(d: i64) -> ", t, " uses [Alloc] {\n", first.as_str(), "panic(\"no such function\")\n}\n"]).as_str())
+        if steps.len() == 0 {
+            return String.concat(["return ", own, "_new(d)"])
+        }
+        let more = mu_one_of(inout m, t, steps, true)
+        m.made.push_str(String.concat(["fn ", own, "_step(inout v: ", t, ", d: i64) uses [Alloc] {\n", more.as_str(), "}\n"]).as_str())
+        return String.concat(["let mut v = ", own, "_new(d)\nlet n = __v_len(d)\nfor i in 0..n {\n", own, "_step(inout v, d)\n}\nreturn v"])
+    }
+    let s = m.typed.structs[usize.from_i64(mu_struct(m, t))]
+    let mut names: Vec<String> = Vec.new()
+    for i in 0..s.field_len {
+        names.push(m.typed.fields[usize.from_i64(s.field_start + i)].name)
+    }
+    let tys = mu_field_types(m, t)
+    let parts = mu_parts(inout m, tys, names, "d")
+    return String.concat(["__v_say(\"", head, "(\")\n", parts.as_str(), "__v_say(\")\")\nreturn ", head, "(", mu_part_list(tys.len(), names).as_str(), ")"])
+}
+
+// ---- What the function asks of its surroundings
+
+// Values for the capabilities of a function: a clock with any time, and for the program's own
+// capabilities something that gives any answer. Returns why there is none, or an empty text.
+fn mu_bind(inout m: Mu, f: FnDef, at: String, inout binds: String) -> String uses [Alloc] {
+    let mut list = StringBuilder.new()
+    for cap in tc_split(f.uses_caps.as_str()) {
+        if ast_str_eq(cap.as_str(), "Alloc") || ast_str_eq(cap.as_str(), "Clock") {
+            continue
+        }
+        let mut ti: i64 = -1
+        for i in 0..m.raw.traits.len() {
+            if m.raw.traits[i].is_cap && ast_str_eq(m.raw.traits[i].name.as_str(), cap.as_str()) {
+                ti = i64.from_usize(i)
+            }
+        }
+        if ti < 0 {
+            return String.concat("it uses ", cap.as_str())
+        }
+        let t = m.raw.traits[usize.from_i64(ti)]
+        let name = String.concat(["__v_", cap.as_str(), at.as_str()])
+        let mut sb = StringBuilder.new()
+        sb.push_str(String.concat(["struct ", name.as_str(), " { n: i64 }\nimpl ", cap.as_str(), " for ", name.as_str(), " {\n"]).as_str())
+        for i in 0..t.method_len {
+            let me = m.typed.trait_methods[usize.from_i64(t.method_start + i)]
+            let ret = tc_ty(m.typed, me.ret_ty)
+            let none: Vec<String> = Vec.new()
+            let why = mu_cannot(m, ret.as_str(), none)
+            if why.len() > 0 {
+                return String.concat([cap.as_str(), ".", me.name.as_str(), " returns ", why.as_str()])
+            }
+            sb.push_str(String.concat(["fn ", me.name.as_str(), "("]).as_str())
+            for k in 0..me.param_len {
+                let p = m.typed.params[usize.from_i64(me.param_start + k)]
+                sb.push_str(String.concat([if k > 0 { ", " } else { "" }, if p.is_inout { "inout " } else if p.is_take { "take " } else { "" }, p.name.as_str()]).as_str())
+                if !ast_str_eq(p.name.as_str(), "self") {
+                    sb.push_str(String.concat(": ", tc_ty(m.typed, p.ty).as_str()).as_str())
+                }
+            }
+            let maker = mu_maker(inout m, ret.as_str())
+            sb.push_str(String.concat([") -> ", ret.as_str(), if me.uses_caps.len() > 0 { " uses [" } else { "" }, me.uses_caps.as_str(), if me.uses_caps.len() > 0 { "]" } else { "" }, " {\n__v_say(\"; ", cap.as_str(), ".", me.name.as_str(), " gives \")\nreturn ", maker.as_str(), "(3)\n}\n"]).as_str())
+        }
+        sb.push_str("}\n")
+        m.made.push_str(sb.finish().as_str())
+        list.push_str(String.concat([", ", cap.as_str(), ": ", name.as_str(), "(n: 0)"]).as_str())
+    }
+    binds = list.finish()
+    return "".to_string()
+}
+
+// Writes the function that makes an input for `f` and calls it. Returns why there is none, or an empty text.
+fn mu_case(inout m: Mu, f: FnDef, n: usize, has_clock: bool) -> String uses [Alloc] {
+    let names = chk_collect_tparams(m.typed, f.tp_start, f.tp_len)
+    let mut args: Vec<String> = Vec.new()
+    for i in 0..names.len() {
+        let bound = m.typed.type_bounds[usize.from_i64(f.tp_start) + i]
+        for b in tc_split(bound.as_str()) {
+            for t in m.raw.traits {
+                if ast_str_eq(t.name.as_str(), b.as_str()) {
+                    return String.concat([names[i].as_str(), " can be any type with ", b.as_str()])
+                }
+            }
+        }
+        args.push("i64".to_string())
+    }
+    let tys = mu_param_types(m, f, args)
+    let none: Vec<String> = Vec.new()
+    for t in tys {
+        let why = mu_cannot(m, mu_held(t.as_str()).as_str(), none)
+        if why.len() > 0 {
+            return String.concat("no input can be made for ", tc_show(why.as_str()))
+        }
+    }
+    let mut binds = "".to_string()
+    let why = mu_bind(inout m, f, mu_count(n), inout binds)
+    if why.len() > 0 {
+        return why
+    }
+    let a = mu_args(inout m, f, tys, 0, "a", "3", true)
+    // It is there for the functions that make the input, too.
+    let asks = ast_index_of(tc_split(f.uses_caps.as_str()), "Clock") >= 0
+    let clock = if has_clock { String.concat([", Clock: __v_Clock(t: ", if asks { "__v_time()" } else { "0" }, ")"]) } else { "".to_string() }
+    let all = String.concat(clock, binds.as_str())
+    let has_with = all.len() > 0
+    let with_text = if has_with { String.concat(["with { ", all.as_str().slice(2, all.len()), " } {\n"]) } else { "".to_string() }
+    m.made.push_str(String.concat(["fn __v_case", mu_count(n).as_str(), "() {\n", with_text.as_str(), a.before.as_str(), "__v_go()\nlet _ = ", f.name.as_str(), "(", a.list.as_str(), ")\n", if has_with { "}\n" } else { "" }, "}\n"]).as_str())
+    return "".to_string()
+}
+
+// ---- The plan
+
+// The numbers and texts in a function, which often are the inputs that matter.
+fn mu_tables(m: Mu, f: FnDef, n: usize, inout sb: StringBuilder) -> String uses [Alloc] {
+    let mut body = AvBody(exprs: Vec.new(), stmts: Vec.new())
+    av_walk_stmts(m.raw, m.cx.fns, f.body_stmt_start, f.body_stmt_len, inout body)
+    for i in 0..f.req_len {
+        av_walk(m.raw, m.cx.fns, m.raw.expr_ids[usize.from_i64(f.req_start + i)], inout body)
+    }
+    for i in 0..f.ens_len {
+        av_walk(m.raw, m.cx.fns, m.raw.expr_ids[usize.from_i64(f.ens_start + i)], inout body)
+    }
+    let mut ints = StringBuilder.new()
+    let mut texts = StringBuilder.new()
+    let mut n_ints: i64 = 0
+    let mut n_texts: i64 = 0
+    for id in body.exprs {
+        let e = m.raw.exprs[usize.from_i64(id)]
+        if e.kind == ExprKind.ExprInt && e.u64_val < 4611686018427387904 {
+            ints.push_str(String.concat(e.u64_val.to_string(), "LL, ").as_str())
+            n_ints = n_ints + 1
+        } else if e.kind == ExprKind.ExprStr {
+            cg_emit_raw_c_str_lit(inout texts, e.str_val.as_str())
+            texts.push_str(", ")
+            n_texts = n_texts + 1
+        }
+    }
+    let at = mu_count(n)
+    sb.push_str(String.concat(["static const int64_t faro_vi", at.as_str(), "[] = { ", ints.finish().as_str(), "0 };\nstatic const char *const faro_vt", at.as_str(), "[] = { ", texts.finish().as_str(), "NULL };\n"]).as_str())
+    return String.concat(["faro_vi", at.as_str(), ", ", mu_num(n_ints).as_str(), ", faro_vt", at.as_str(), ", ", mu_num(n_texts).as_str()])
+}
+
+// Whether a changed function may run in this one: nothing outside of the program notices.
+fn mu_test_is_safe(m: Mu, f: FnDef) -> bool uses [Alloc] {
+    let mut body = AvBody(exprs: Vec.new(), stmts: Vec.new())
+    av_walk_stmts(m.typed, m.cx.fns, f.body_stmt_start, f.body_stmt_len, inout body)
+    for id in body.exprs {
+        let e = m.typed.exprs[usize.from_i64(id)]
+        let name = e.name.as_str()
+        if e.kind == ExprKind.ExprIdent && ast_index_of(["Io", "Fs", "Net", "Process", "Env", "Async", "Task", "task", "println", "print", "Hardware"], name) >= 0 {
+            return false
+        }
+        if e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprMethod {
+            let at = tc_lookup(m.cx.fns, name)
+            if tc_lookup(m.cx.externs, name) >= 0 || (at >= 0 && !mu_has_only_own(m, m.typed.fns[usize.from_i64(at)].uses_caps.as_str())) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn mu_has_only_own(m: Mu, caps: str) -> bool uses [Alloc] {
+    for c in tc_split(caps) {
+        let mut is_own = mu_is_safe(c.as_str()) || ast_str_eq(c.as_str(), "Rand") || ast_str_eq(c.as_str(), "Global")
+        for t in m.raw.traits {
+            is_own = is_own || (t.is_cap && ast_str_eq(t.name.as_str(), c.as_str()))
+        }
+        if !is_own {
+            return false
+        }
+    }
+    return true
+}
+
+// The functions that run while the compiler does. They stay as they are.
+fn mu_comptime(m: Mu) -> Vec<bool> uses [Alloc] {
+    let mut out: Vec<bool> = Vec.new()
+    for _ in m.raw.fns {
+        out.push(false)
+    }
+    let mut body = AvBody(exprs: Vec.new(), stmts: Vec.new())
+    for id in m.raw.comptimes {
+        av_walk(m.raw, m.cx.fns, id, inout body)
+    }
+    let mut i: usize = 0
+    while i < body.exprs.len() {
+        let at = tc_lookup(m.cx.fns, m.raw.exprs[usize.from_i64(body.exprs[i])].name.as_str())
+        if at >= 0 && usize.from_i64(at) < out.len() && !out[usize.from_i64(at)] {
+            out[usize.from_i64(at)] = true
+            let f = m.raw.fns[usize.from_i64(at)]
+            av_walk_stmts(m.raw, m.cx.fns, f.body_stmt_start, f.body_stmt_len, inout body)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// `raw` is the program as parsed, `typed` the same after the checks, `wanted` tells for each file
+// whether its contracts count.
+pub fn mutate_plan(raw: Program, typed: Program, wanted: Map<String, bool>) -> MutPlan uses [Alloc] {
+    let mut m = Mu(raw: raw, typed: typed, cx: tc_new(typed, tc_sig_map()), prog: raw, sites: Vec.new(), types: Vec.new(), made: StringBuilder.new(), helpers: Vec.new())
+    let is_comptime = mu_comptime(m)
+    let mut fns: Vec<MutFn> = Vec.new()
+    let mut has_clock = false
+    for f in typed.fns {
+        has_clock = has_clock || ast_index_of(tc_split(f.uses_caps.as_str()), "Clock") >= 0
+    }
+    m.made.push_str(MU_EXTERNS)
+    if has_clock {
+        let time = mu_maker(inout m, "u64")
+        m.made.push_str(String.concat(["struct __v_Clock { t: u64 }\nimpl Clock for __v_Clock { fn now(self) -> u64 { return self.t } }\nfn __v_time() -> u64 uses [Alloc] {\n__v_say(\"Clock.now() = \")\nlet t = ", time.as_str(), "(0)\n__v_say(\"; \")\nreturn t\n}\n"]).as_str())
+    }
+    let mut lits = StringBuilder.new()
+    let mut rows = StringBuilder.new()
+    for i in 0..raw.fns.len() {
+        let f = raw.fns[i]
+        let is_made = ast_str_eq(f.file_name.as_str(), ast_made_file())
+        if f.is_closure || is_made || is_comptime[i] || f.is_interrupt || f.is_panic_handler {
+            continue
+        }
+        let olds = mu_olds(raw, f)
+        let is_own = wanted.contains(f.file_name) && !f.is_test && !f.is_bench
+        if is_own && (f.req_len > 0 || f.ens_len > 0) && !ast_str_eq(f.name.as_str(), "main") {
+            let first = i64.from_usize(m.sites.len()) + 1
+            let caps = typed.fns[i]
+            let can_run = mu_has_only_own(m, caps.uses_caps.as_str())
+            let skip = mu_case(inout m, caps, fns.len(), has_clock)
+            if can_run {
+                mu_change_fn(inout m, f)
+            }
+            let n = fns.len()
+            let count = i64.from_usize(m.sites.len()) + 1 - first
+            let table = mu_tables(m, f, n, inout lits)
+            rows.push_str(String.concat(["    { ", if skip.len() > 0 { "NULL" } else { "faro_fn___v_case" }, if skip.len() > 0 { "".to_string() } else { mu_count(n) }.as_str(), ", ", mu_num(first).as_str(), ", ", mu_num(count).as_str(), if f.param_len > 0 || f.uses_caps.len() > 0 { ", true, " } else { ", false, " }, table.as_str(), " },\n"]).as_str())
+            fns.push(MutFn(name: cg_shown_fn(f), key: f.name, file: f.file_name, line: f.decl_line + 1, skip: skip, first: first, count: count))
+            let body = mu_call_first(inout m, f.body_stmt_start, f.body_stmt_len, olds, "__v_in", i64.from_usize(n))
+            m.prog.fns[i].body_stmt_start = body.start
+            m.prog.fns[i].body_stmt_len = body.len
+        }
+        let now = m.prog.fns[i]
+        let body = mu_call_first(inout m, now.body_stmt_start, now.body_stmt_len, olds, "__v_step", -1)
+        m.prog.fns[i].body_stmt_start = body.start
+        m.prog.fns[i].body_stmt_len = body.len
+        let mut all = AvBody(exprs: Vec.new(), stmts: Vec.new())
+        av_walk_stmts(raw, m.cx.fns, f.body_stmt_start, f.body_stmt_len, inout all)
+        for sid in all.stmts {
+            let s = m.prog.stmts[usize.from_i64(sid)]
+            if s.kind == StmtKind.StmtWhile {
+                let inner = mu_call_first(inout m, s.then_start, s.then_len, 0, "__v_step", -1)
+                m.prog.stmts[usize.from_i64(sid)].then_start = inner.start
+                m.prog.stmts[usize.from_i64(sid)].then_len = inner.len
+            }
+        }
+    }
+    let mut ti: usize = 0
+    while ti < m.types.len() {
+        let t = m.types[ti]
+        let own = String.concat("__v_g", mu_count(ti).as_str())
+        let body = mu_make_body(inout m, t.as_str(), own.as_str())
+        m.made.push_str(String.concat(["fn ", own.as_str(), "(d: i64) -> ", t.as_str(), " uses [Alloc] {\n", body.as_str(), "\n}\n"]).as_str())
+        ti = ti + 1
+    }
+    let mut tests = StringBuilder.new()
+    let mut n_tests: i64 = 0
+    for f in typed.fns {
+        if f.is_test && mu_test_is_safe(m, f) {
+            tests.push_str(String.concat(["    faro_fn_", f.name.as_str(), ",\n"]).as_str())
+            n_tests = n_tests + 1
+        }
+    }
+    let made = m.made.finish()
+    let mut out = m.prog
+    el_parse(inout out, made.as_str())
+    let tables = String.concat([lits.finish().as_str(), "static const FaroVerifyFn faro_verify_fns[] = {\n", rows.finish().as_str(), "    { 0 },\n};\nstatic FaroUnit (*const faro_verify_tests[])(void) = {\n", tests.finish().as_str(), "    NULL,\n};\nstatic const FaroVerifyJob faro_verify_job = { faro_verify_fns, ", mu_count(fns.len()).as_str(), ", faro_verify_tests, ", mu_num(n_tests).as_str(), " };\n"])
+    return MutPlan(prog: out, fns: fns, sites: m.sites, tables: tables)
+}
+
+// ---- What came out
+
+pub struct MutResult {
+    pub at: usize,
+    // 0 held, 1 failed, 2 no input met `require`, 3 not run
+    pub status: i64,
+    pub inputs: i64,
+    pub input: String,
+    pub trap: String,
+    pub by_contract: i64,
+    pub by_tests: i64,
+    // Numbers of the changes that nothing caught.
+    pub missed: Vec<i64>,
+}
+
+// Reads what the program wrote; see runtime/faro_verify.h. It is empty if the program did not get to its end.
+pub fn mutate_read(plan: MutPlan, text: str) -> Vec<MutResult> uses [Alloc] {
+    let mut out: Vec<MutResult> = Vec.new()
+    let mut from: usize = 0
+    let mut is_whole = false
+    while from < text.len() {
+        let end = tc_find_byte(text, 0x0A, from)
+        let mut parts: Vec<String> = Vec.new()
+        while from <= end {
+            let tab = tc_find_byte(text.slice(0, end), 0x09, from)
+            parts.push(text.slice(from, tab).to_string())
+            from = tab + 1
+        }
+        let word = parts[0].as_str()
+        let first = if parts.len() > 1 { mu_read_num(parts[1].as_str()) } else { 0 }
+        is_whole = ast_str_eq(word, "E")
+        let last = out.len()
+        if ast_str_eq(word, "F") || ast_str_eq(word, "X") || ast_str_eq(word, "N") {
+            let at = usize.from_i64(first)
+            let status = if ast_str_eq(word, "X") { 1 } else if ast_str_eq(word, "N") { 2 } else if plan.fns[at].skip.len() > 0 { 3 } else { 0 }
+            out.push(MutResult(at: at, status: status, inputs: mu_read_num(parts[2].as_str()), input: "".to_string(), trap: "".to_string(), by_contract: 0, by_tests: 0, missed: Vec.new()))
+        } else if ast_str_eq(word, "C") && last > 0 && parts.len() > 6 {
+            let site = mu_read_num(parts[6].as_str())
+            let place = if parts[4].len() == 0 && site > 0 { String.concat([plan.sites[usize.from_i64(site - 1)].file.as_str(), ":", mu_num(plan.sites[usize.from_i64(site - 1)].line).as_str()]) } else { String.concat([parts[4].as_str(), ":", parts[5].as_str()]) }
+            out[last - 1].input = parts[1]
+            out[last - 1].trap = String.concat([parts[2].as_str(), ": ", parts[3].as_str(), " at ", place.as_str()])
+        } else if ast_str_eq(word, "M") && last > 0 {
+            if ast_str_eq(parts[2].as_str(), "1") {
+                out[last - 1].by_contract = out[last - 1].by_contract + 1
+            } else if ast_str_eq(parts[2].as_str(), "2") {
+                out[last - 1].by_tests = out[last - 1].by_tests + 1
+            } else {
+                out[last - 1].missed.push(first)
+            }
+        }
+    }
+    // Where neither an input nor a test got, nothing was looked at.
+    for i in 0..out.len() {
+        if out[i].status > 1 && out[i].by_tests == 0 {
+            out[i].missed = Vec.new()
+        }
+    }
+    return if is_whole { out } else { Vec.new() }
+}
+
+fn mu_read_num(s: str) -> i64 {
+    return match s.parse_i64() { Some(n) => n, None => 0 }
+}
+
+pub fn mutate_changes(r: MutResult) -> i64 {
+    return r.by_contract + r.by_tests + i64.from_usize(r.missed.len())
+}
+
+// How many of the changes were caught, in percent, or -1 if there were none.
+pub fn mutate_rate(r: MutResult) -> i64 {
+    let all = mutate_changes(r)
+    return if all == 0 || r.status == 1 { -1 } else { (r.by_contract + r.by_tests) * 100 / all }
+}
+
+// One line about a function, for people.
+pub fn mutate_line(plan: MutPlan, r: MutResult) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    if r.status == 1 {
+        sb.push_str("FAILED")
+    } else if r.status == 2 {
+        sb.push_str("no input met `require`")
+    } else if r.status == 3 {
+        sb.push_str(String.concat("not run: ", plan.fns[r.at].skip.as_str()).as_str())
+    } else {
+        sb.push_str(String.concat(["holds for ", mu_num(r.inputs).as_str(), if r.inputs == 1 { " input" } else { " inputs" }]).as_str())
+    }
+    if mutate_rate(r) >= 0 {
+        sb.push_str(String.concat(["; ", mu_num(r.by_contract + r.by_tests).as_str(), " of ", mu_num(mutate_changes(r)).as_str(), " wrong versions caught (", mu_num(mutate_rate(r)).as_str(), "%)"]).as_str())
+        if r.by_tests > 0 {
+            sb.push_str(String.concat([", ", mu_num(r.by_tests).as_str(), " of them by tests alone"]).as_str())
+        }
+    }
+    return sb.finish()
+}
+
+pub fn mutate_text(plan: MutPlan, results: Vec<MutResult>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for r in results {
+        sb.push_str(String.concat(["contract ", plan.fns[r.at].name.as_str(), " ... ", mutate_line(plan, r).as_str(), "\n"]).as_str())
+        if r.status == 1 {
+            sb.push_str(String.concat(["  ", r.trap.as_str(), "\n  with ", r.input.as_str(), "\n"]).as_str())
+        }
+        for n in r.missed {
+            let s = plan.sites[usize.from_i64(n - 1)]
+            sb.push_str(String.concat(["  nothing notices at ", s.file.as_str(), ":", mu_num(s.line).as_str(), ":", mu_num(s.col).as_str(), " that ", s.what.as_str(), "\n"]).as_str())
+        }
+    }
+    return sb.finish()
+}
+
+pub fn mutate_json(plan: MutPlan, results: Vec<MutResult>) -> String uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    for r in results {
+        let f = plan.fns[r.at]
+        let mut sb = StringBuilder.new()
+        av_json_str(inout sb, "fn_name", f.name.as_str())
+        av_json_str(inout sb, "file", f.file.as_str())
+        av_json_raw(inout sb, "line", mu_num(f.line).as_str())
+        av_json_str(inout sb, "status", if r.status == 0 { "passed" } else if r.status == 1 { "failed" } else { "skipped" })
+        if r.status > 1 {
+            av_json_str(inout sb, "reason", if r.status == 2 { "no input met `require`" } else { f.skip.as_str() })
+        }
+        av_json_raw(inout sb, "cases_run", mu_num(r.inputs).as_str())
+        if r.status == 1 {
+            av_json_str(inout sb, "error", r.trap.as_str())
+            av_json_str(inout sb, "counterexample", r.input.as_str())
+        }
+        av_json_raw(inout sb, "kill_rate_pct", if mutate_rate(r) < 0 { "null".to_string() } else { mu_num(mutate_rate(r)) }.as_str())
+        av_json_raw(inout sb, "total_mutants", mu_num(mutate_changes(r)).as_str())
+        av_json_raw(inout sb, "killed_by_contract", mu_num(r.by_contract).as_str())
+        av_json_raw(inout sb, "killed_by_tests", mu_num(r.by_tests).as_str())
+        let mut missed: Vec<String> = Vec.new()
+        for n in r.missed {
+            let s = plan.sites[usize.from_i64(n - 1)]
+            let mut one = StringBuilder.new()
+            av_json_raw(inout one, "line", mu_num(s.line).as_str())
+            av_json_raw(inout one, "col", mu_num(s.col).as_str())
+            av_json_str(inout one, "change", s.what.as_str())
+            missed.push(av_object(one))
+        }
+        av_json_raw(inout sb, "survivors", av_list(missed).as_str())
+        out.push(av_object(sb))
+    }
+    return av_list(out)
+}

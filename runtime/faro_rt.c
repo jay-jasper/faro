@@ -221,7 +221,12 @@ static inline const FaroRcHeader *faro_rc_hdr_const(const void *payload) {
     return (const FaroRcHeader *)((const char *)payload - sizeof(FaroRcHeader));
 }
 
+void (*faro_trap_hook)(const char *kind, const char *msg, const char *file, uint32_t offset) = NULL;
+
 FARO_COLD_NORETURN void faro_trap(const char *kind, const char *msg, const char *file, uint32_t offset) {
+    if (faro_trap_hook != NULL) {
+        faro_trap_hook(kind ? kind : "unknown", msg ? msg : "", file ? file : "<unknown>", offset);
+    }
     fprintf(stderr, "faro trap [%s]: %s at %s:%u\n",
             kind ? kind : "unknown",
             msg ? msg : "",

@@ -13482,10 +13482,12 @@ fn cg_ends_part(name: str) -> bool {
 pub struct CgWatch {
     pub coverage: String,
     pub profile: String,
+    // The tables for runtime/faro_verify.h, which then takes the place of `main`.
+    pub verify: String,
 }
 
 fn cg_no_watch() -> CgWatch {
-    return CgWatch(coverage: "".to_string(), profile: "".to_string())
+    return CgWatch(coverage: "".to_string(), profile: "".to_string(), verify: "".to_string())
 }
 
 // `Point.norm` for `Point__norm`, and where a closure stands.
@@ -13682,8 +13684,15 @@ fn cg_emit_c11_impl(
         }
         sb.push_str("};\n")
     }
+    if watch.verify.len() > 0 {
+        sb.push_str("#include \"faro_verify.h\"\n")
+        sb.push_str(watch.verify.as_str())
+    }
     sb.push_str("int main(int argc, char **argv) {\n")
     sb.push_str("    faro_rt_set_args(argc, argv);\n")
+    if watch.verify.len() > 0 {
+        sb.push_str("    if (argc > 0) { return faro_verify_main(faro_verify_job); }\n")
+    }
     if watch.coverage.len() > 0 {
         sb.push_str("    faro_cov_start(")
         cg_emit_raw_c_str_lit(inout sb, watch.coverage.as_str())
@@ -13845,12 +13854,11 @@ fn cg_emit_c11_impl(
             let fdef = prog.fns[i]
             if fdef.is_test {
                 if filter_pat.len() == 0 || fdef.name.as_str().contains(filter_pat) {
-                    if !json_out {
-                        sb.push_str("    printf(\"test ")
-                        sb.push_str(fdef.name.as_str())
-                        sb.push_str(" ... \");\n")
-                        sb.push_str("    fflush(stdout);\n")
-                    }
+                    sb.push_str("    printf(\"test ")
+                    sb.push_str(fdef.name.as_str())
+                    // With `--json` faroc reads these lines and leaves them out.
+                    sb.push_str(if json_out { "\\n\");\n" } else { " ... \");\n" })
+                    sb.push_str("    fflush(stdout);\n")
                     sb.push_str("    (void)faro_fn_")
                     sb.push_str(fdef.name.as_str())
                     sb.push_str("();\n")

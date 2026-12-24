@@ -117,6 +117,7 @@ contract {
 ### AI Verification Integrity Rules (Rattle Guardrail)
 
 - Never weaken or delete `ensure`, `decreases`, or `@total`, never strengthen `require` to exclude valid callers, and never expand `uses [...]` to make `faroc verify` or tests pass.
+- `faroc test --verify` runs contracts on random inputs and lists wrong versions of the code that nothing notices; strengthen `ensure` there.
 - Verify contract preservation with `faroc audit --baseline <old> <new>` or MCP tool `faro_audit_diff`.
 
 ## 8. Rust "False Friends" Quick Table

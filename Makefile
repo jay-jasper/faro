@@ -27,6 +27,7 @@ COMPILER_SRCS := \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/audit.faro \
+	compiler/faroc/src/mutate.faro \
 	compiler/faroc/src/rustisms.faro \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/lower.faro \
@@ -50,6 +51,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/verify.faro \
 	compiler/faroc/src/doc.faro \
 	compiler/faroc/src/audit.faro \
+	compiler/faroc/src/mutate.faro \
 	compiler/faroc/src/rustisms.faro \
 	compiler/faroc/src/mcp.faro \
 	compiler/faroc/src/lower.faro \
@@ -57,11 +59,11 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
+.PHONY: test-contracts test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-contracts test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
 
-build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
+build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h runtime/faro_verify.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc
 
@@ -142,6 +144,9 @@ test-errors: build/faroc
 	./build/faroc help | grep -q "^  explain "
 	./build/faroc build --help | grep -q "^usage: faroc build "
 	./build/faroc spec --ai | cmp - spec/ai-primer.md
+
+test-contracts: build/faroc
+	python3 tools/contracts_test.py ./build/faroc
 
 test-unique: build/faroc
 	python3 tools/unique_test.py ./build/faroc
@@ -468,7 +473,7 @@ test-pkg: build/faroc
 	@printf '[package]\nname = "fw_app"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\nevil = { path = "../evil", allow_caps = ["Net"] }\n' > build/pkg_test/fw_app/faro.toml
 	./build/faroc check build/pkg_test/fw_app
 
-build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
+build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h runtime/faro_verify.h
 	@mkdir -p build
 	$(CC) $(SAN_CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc_san
 
