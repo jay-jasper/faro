@@ -660,59 +660,6 @@ fn lsp_parse_package(uri: str, text: str, docs: Map<String, String>) -> Program 
     return prog
 }
 
-fn lsp_format_type_ref(ty: TypeRef) -> String uses [Alloc] {
-    if ty.kind == TypeKind.TyFn {
-        if ty.elem_name.len() > 0 {
-            return ty.elem_name.as_str().to_string()
-        }
-        return ty.name.as_str().to_string()
-    }
-    if ty.kind == TypeKind.TyArray {
-        let mut sb = StringBuilder.new()
-        sb.push_str("[")
-        sb.push_str(ty.elem_name.as_str())
-        sb.push_str("; ")
-        sb.push_str(ty.array_len.to_string().as_str())
-        sb.push_str("]")
-        return sb.finish()
-    }
-    if ty.kind == TypeKind.TyNamed && ty.elem_name.len() > 0 {
-        let mut sb = StringBuilder.new()
-        sb.push_str(ty.name.as_str())
-        sb.push_str("<")
-        sb.push_str(ty.elem_name.as_str())
-        sb.push_str(">")
-        return sb.finish()
-    }
-    if ty.kind == TypeKind.TyVec || ty.kind == TypeKind.TySlice || ty.kind == TypeKind.TyOption {
-        let mut sb = StringBuilder.new()
-        sb.push_str(ty.name.as_str())
-        sb.push_str("<")
-        sb.push_str(ty.elem_name.as_str())
-        sb.push_str(">")
-        return sb.finish()
-    }
-    if ty.kind == TypeKind.TyResult {
-        let mut sb = StringBuilder.new()
-        sb.push_str("Result<")
-        sb.push_str(ty.elem_name.as_str())
-        sb.push_str(", ")
-        sb.push_str(ty.name.as_str())
-        sb.push_str(">")
-        return sb.finish()
-    }
-    if ty.kind == TypeKind.TyMap {
-        let mut sb = StringBuilder.new()
-        sb.push_str("Map<")
-        sb.push_str(ty.name.as_str())
-        sb.push_str(", ")
-        sb.push_str(ty.elem_name.as_str())
-        sb.push_str(">")
-        return sb.finish()
-    }
-    return ty.name.as_str().to_string()
-}
-
 pub fn lsp_find_hover_sig(prog: Program, word: str) -> String uses [Alloc] {
     let mut fi: usize = 0
     while fi < prog.fns.len() {
@@ -723,29 +670,7 @@ pub fn lsp_find_hover_sig(prog: Program, word: str) -> String uses [Alloc] {
                 sb.push_str("pub ")
             }
             sb.push_str("fn ")
-            sb.push_str(f.name.as_str())
-            sb.push_str("(")
-            let mut pi: i64 = 0
-            while pi < f.param_len {
-                if pi > 0 {
-                    sb.push_str(", ")
-                }
-                let p = prog.params[usize.from_i64(f.param_start + pi)]
-                if p.is_inout {
-                    sb.push_str("inout ")
-                }
-                sb.push_str(p.name.as_str())
-                sb.push_str(": ")
-                let pty = lsp_format_type_ref(p.ty)
-                sb.push_str(pty.as_str())
-                pi = pi + 1
-            }
-            sb.push_str(")")
-            if f.ret_ty.kind != TypeKind.TyUnit {
-                sb.push_str(" -> ")
-                let rty = lsp_format_type_ref(f.ret_ty)
-                sb.push_str(rty.as_str())
-            }
+            sb.push_str(ast_fn_shown(prog, f).as_str())
             if f.uses_caps.len() > 0 {
                 sb.push_str(" uses [")
                 sb.push_str(f.uses_caps.as_str())
@@ -773,7 +698,7 @@ pub fn lsp_find_hover_sig(prog: Program, word: str) -> String uses [Alloc] {
                     sb.push_str("    ")
                     sb.push_str(fd.name.as_str())
                     sb.push_str(": ")
-                    let fty = lsp_format_type_ref(fd.ty)
+                    let fty = ast_type_human_name(prog, fd.ty)
                     sb.push_str(fty.as_str())
                     sb.push_str(",\n")
                     fdi = fdi + 1
@@ -809,7 +734,7 @@ pub fn lsp_find_hover_sig(prog: Program, word: str) -> String uses [Alloc] {
                                 sb.push_str(", ")
                             }
                             let vfd = prog.fields[usize.from_i64(ev.field_start + vfi)]
-                            let vfty = lsp_format_type_ref(vfd.ty)
+                            let vfty = ast_type_human_name(prog, vfd.ty)
                             sb.push_str(vfty.as_str())
                             vfi = vfi + 1
                         }
@@ -1775,7 +1700,7 @@ fn lsp_push_builtins(inout sb: StringBuilder, inout seen: Vec<String>, inout cou
     while from < table.len() {
         let to = tc_find_byte(table, 0x3B, from)
         let eq = tc_find_byte(table, 0x3D, from)
-        if table.slice(from, eq).starts_with(prefix) {
+        if table.slice(from, eq).starts_with(prefix) && !table.slice(from + prefix.len(), eq).starts_with("__") {
             lsp_push_comp_item(inout sb, inout seen, inout count, table.slice(from + prefix.len(), eq), kind, lsp_builtin_text(table.slice(eq + 1, to), recv).as_str())
         }
         from = to + 1

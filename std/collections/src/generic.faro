@@ -1,0 +1,146 @@
+// A queue with two ends and a set, for values of any type.
+
+pub struct Deque<T> {
+    // A ring: the first value is at `head`, and `None` stands where there is none.
+    slots: Vec<Option<T>>,
+    head: usize,
+    count: usize,
+}
+
+impl<T> Deque<T> {
+    pub fn new() -> Deque<T> uses [Alloc] {
+        return Deque(slots: Vec.new(), head: 0, count: 0)
+    }
+
+    pub fn len(self) -> usize {
+        return self.count
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.count == 0
+    }
+
+    pub fn push_back(inout self, x: T) uses [Alloc] {
+        deque_make_room(inout self)
+        self.slots[(self.head + self.count) % self.slots.len()] = Some(x)
+        self.count = self.count + 1
+    }
+
+    pub fn push_front(inout self, x: T) uses [Alloc] {
+        deque_make_room(inout self)
+        self.head = (self.head + self.slots.len() - 1) % self.slots.len()
+        self.slots[self.head] = Some(x)
+        self.count = self.count + 1
+    }
+
+    pub fn pop_front(inout self) -> Option<T> uses [Alloc] {
+        if self.count == 0 {
+            return None
+        }
+        let x = self.slots[self.head]
+        self.slots[self.head] = None
+        self.head = (self.head + 1) % self.slots.len()
+        self.count = self.count - 1
+        return x
+    }
+
+    pub fn pop_back(inout self) -> Option<T> uses [Alloc] {
+        if self.count == 0 {
+            return None
+        }
+        let at = (self.head + self.count - 1) % self.slots.len()
+        let x = self.slots[at]
+        self.slots[at] = None
+        self.count = self.count - 1
+        return x
+    }
+
+    // The value `i` places behind the first.
+    pub fn get(self, i: usize) -> Option<T> {
+        return if i < self.count { self.slots[(self.head + i) % self.slots.len()] } else { None }
+    }
+
+    // All values, from the first to the last.
+    pub fn to_vec(self) -> Vec<T> uses [Alloc] {
+        let mut out: Vec<T> = Vec.with_capacity(self.count)
+        for i in 0..self.count {
+            match self.get(i) {
+                Some(x) => out.push(x),
+                None => {},
+            }
+        }
+        return out
+    }
+}
+
+fn deque_make_room<T>(inout d: Deque<T>) uses [Alloc] {
+    let old = d.slots.len()
+    if d.count < old {
+        return
+    }
+    let mut next: Vec<Option<T>> = Vec.with_capacity(old * 2 + 8)
+    for i in 0..old {
+        next.push(d.slots[(d.head + i) % old])
+    }
+    while next.len() < old * 2 + 8 {
+        next.push(None)
+    }
+    d.slots = next
+    d.head = 0
+}
+
+// Each value once. The keys of a `Map` can be in it: numbers, `bool`, `char` and text.
+pub struct Set<K> {
+    all: Map<K, bool>,
+}
+
+impl<K> Set<K> {
+    pub fn new() -> Set<K> uses [Alloc] {
+        return Set(all: Map.new())
+    }
+
+    pub fn len(self) -> usize {
+        return self.all.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.all.is_empty()
+    }
+
+    // Whether it was not in the set.
+    pub fn insert(inout self, x: K) -> bool uses [Alloc] {
+        return self.all.insert(x, true)
+    }
+
+    pub fn contains(self, x: K) -> bool {
+        return self.all.contains(x)
+    }
+
+    // Whether it was in the set.
+    pub fn remove(inout self, x: K) -> bool uses [Alloc] {
+        return self.all.remove(x)
+    }
+
+    // In the order in which they came; after a `remove` the last one has the place of the one that left.
+    pub fn to_vec(self) -> Vec<K> uses [Alloc] {
+        return self.all.keys()
+    }
+
+    pub fn union(self, other: Set<K>) -> Set<K> uses [Alloc] {
+        let mut out = self
+        for (x, _) in other.all {
+            let _ = out.insert(x)
+        }
+        return out
+    }
+
+    pub fn intersection(self, other: Set<K>) -> Set<K> uses [Alloc] {
+        let mut out: Set<K> = Set.new()
+        for (x, _) in self.all {
+            if other.contains(x) {
+                let _ = out.insert(x)
+            }
+        }
+        return out
+    }
+}

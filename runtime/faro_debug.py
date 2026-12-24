@@ -11,7 +11,6 @@ import json
 MAX_ITEMS = 20
 MAX_TEXT = 200
 MAX_DEPTH = 5
-OCCUPIED = 1  # FARO_MAP_OCCUPIED
 
 
 class Info:
@@ -66,12 +65,10 @@ def pairs(info, v, m, a, a_c, b, b_c, depth):
     sizes = v.size_of(a_c), v.size_of(b_c)
     if not all(sizes):
         return [f"{number(m, 'len')} entries"]
-    cap = number(m, "cap")
-    states = (v.read(number(m, "states"), cap) if cap else None) or b""
-    slots = [i for i, s in enumerate(states) if s == OCCUPIED]
+    n = number(m, "len")
     out = [": ".join(show(info, v.at(number(m, part) + i * size, c), ty, depth)
-                     for part, size, c, ty in (("keys", sizes[0], a_c, a), ("vals", sizes[1], b_c, b))) for i in slots[:MAX_ITEMS]]
-    return out + ([f"... {len(slots) - MAX_ITEMS} more"] if len(slots) > MAX_ITEMS else [])
+                     for part, size, c, ty in (("keys", sizes[0], a_c, a), ("vals", sizes[1], b_c, b))) for i in range(min(n, MAX_ITEMS))]
+    return out + ([f"... {n - MAX_ITEMS} more"] if n > MAX_ITEMS else [])
 
 
 def show(info, v, ty, depth=0):

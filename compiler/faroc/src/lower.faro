@@ -1653,6 +1653,22 @@ fn lw_map_method(inout prog: Program, inout cx: LwCx, e: ExprNode, args: Vec<i64
     let el = LwElem(ty: val.ty, kinds: val.kinds, stride: 8, inner: val.inner << 2)
     let entry = LwElem(ty: val.ty, kinds: val.kinds, stride: i64.from_usize(val.kinds.len()) * 8 + 16, inner: el.inner)
     let stride = lw_word(inout prog, entry.stride)
+    if ast_str_eq(m, "__key_at") || ast_str_eq(m, "__val_at") {
+        let map = lw_settled(inout prog, inout cx, e.left, t.as_str(), inout buf)
+        let n = lw_scalar(inout prog, inout cx, args[1])
+        if cx.why.len() > 0 {
+            return Vec.new()
+        }
+        let list = lw_call(inout prog, "__load64", lw_one(lw_plus(inout prog, map[0], 8)))
+        let far = p_make_expr_binary(inout prog, "*", p_make_expr_cast(inout prog, n, lw_kind_ty(TypeKind.TyU64)), stride)
+        let at = p_make_expr_binary(inout prog, "+", list, far)
+        if ast_str_eq(m, "__val_at") {
+            return lw_loaded(inout prog, inout cx, lw_plus(inout prog, at, 16), el, inout buf)
+        }
+        let mut of_key = lw_elem(prog, inout cx, tys[0].as_str())
+        of_key.stride = 8
+        return lw_loaded(inout prog, inout cx, at, of_key, inout buf)
+    }
     let mut key: Vec<i64> = Vec.new()
     if args.len() > 1 {
         let k = lw_settled(inout prog, inout cx, args[1], tys[0].as_str(), inout buf)

@@ -796,6 +796,8 @@ fn test_env_var_and_lsp_helpers() {
     assert(prog.error_msg.len() == 0)
     let sig = lsp_find_hover_sig(prog, "add_pt")
     assert(ast_str_eq(sig.as_str(), "pub fn add_pt(a: i64, b: Pt) -> i64"))
+    parse_into_program("struct Ring<T> { xs: Vec<T> }\nimpl<T> Ring<T> { pub fn put(inout self, x: Option<T>) -> Map<i64, T> { return Map.new() } }", inout prog)
+    assert(lsp_find_hover_sig(prog, "Ring__put") == "pub fn Ring<T>.put(inout self, x: Option<T>) -> Map<i64, T>")
     let ssig = lsp_find_hover_sig(prog, "Pt")
     assert(ssig.as_str().contains("struct Pt"))
     assert(ssig.as_str().contains("x: i64"))
@@ -3164,6 +3166,25 @@ fn test_arms_and_values_without_use() {
     for code in right {
         assert(helper_check_json(code) == "ok")
     }
+}
+
+@test
+fn test_loops_over_maps() {
+    let wrong = [
+        ("fn f(m: Map<i64, i64>) -> i64 { return m.__key_at(0) }", "E_UNKNOWN_METHOD: Map<i64, i64> has no method '__key_at'"),
+        ("fn f(m: Map<i64, i64>) { let k = m.key() }", "did you mean 'keys'"),
+        ("pub fn f(m: Map<i64, i64>) -> usize { return m.keys().len() }", "E_MISSING_CAP"),
+        ("fn f(m: Map<i64, str>) { for (k, v) in m { let n: i64 = v } }", "E_TYPE_MISMATCH"),
+        ("fn f() { for x in 3 { } }", "E_TYPE_MISMATCH: 'for' cannot go over an integer"),
+    ]
+    for (code, want) in wrong {
+        let json = helper_check_json(code)
+        if !json.as_str().contains(want) {
+            println(String.concat([code, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    assert(helper_check_json("pub fn f<K>(m: Map<K, i64>) -> i64 { let mut n = 0\n for (_, v) in m invariant n >= 0 { n = v }\n return n }") == "ok")
 }
 
 @test

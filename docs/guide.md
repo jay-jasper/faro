@@ -80,7 +80,8 @@ The profile takes samples of CPU time, so waiting does not show, and very small 
 - **Primitives**: `i8`..`i64`, `isize`, `u8`..`u64`, `usize`, `f32`, `f64`, `bool`, `char`, `str` (borrowed slice), `String` (heap-owned RC string).
 - **Bindings**: `let x = 10` (immutable, with its fields and elements), `let mut y = 20` (mutable). No implicit numeric conversions (`i64.from_usize(n)`).
 - **Integer overflow** traps for `+`, `-`, `*` and unary `-`, signed and unsigned, as do division by zero and shifts by at least the bit width. Where wrap-around is wanted, say so: `u32.wrapping_add(a, b)`, `wrapping_sub`, `wrapping_mul`.
-- **Built-in collections**: `Vec<T>`, `Map<K, V>`, `StringBuilder`, `Option<T>` (`Some(v)` / `None`), `Result<T, E>` (`Ok(v)` / `Err(e)`).
+- **Built-in collections**: `Vec<T>`, `Map<K, V>`, `StringBuilder`, `Option<T>` (`Some(v)` / `None`), `Result<T, E>` (`Ok(v)` / `Err(e)`). `for x in list` and `for (k, v) in map` go over them; a map keeps the order in which its keys came.
+- **`std/collections`** adds `sort_by`, `vec_map`, `vec_filter`, `vec_fold` and more for lists of any type, `Deque<T>` and `Set<K>`.
 
 ### Structs, Enums, and `impl` Methods
 All paths and enum variants use `.` (never `::`):

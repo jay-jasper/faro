@@ -1,0 +1,98 @@
+struct Point { x: i64, name: String }
+struct Named<T> { v: T }
+
+fn sum<K>(m: Map<K, i64>) -> i64 {
+    let mut n = 0
+    for (_, v) in m { n = n + v }
+    return n
+}
+
+fn first_over(m: Map<String, i64>, limit: i64) -> Option<String> {
+    for (k, v) in m {
+        if v <= limit { continue }
+        return Some(k)
+    }
+    return None
+}
+
+@test
+fn a_loop_goes_over_a_map_in_the_order_of_its_entries() {
+    let mut m: Map<String, i64> = Map.new()
+    for i in 0..6 { let _ = m.insert(String.concat("k", i.to_string()), i) }
+    // The last one takes the place of the one that leaves; a new value changes no place.
+    assert(m.remove("k1") && !m.insert("k3", 30) && m.insert("k1", 10))
+    assert(m.keys() == ["k0", "k5", "k2", "k3", "k4", "k1"])
+    assert(m.values() == [0, 5, 2, 30, 4, 10])
+    let mut seen: Vec<String> = []
+    for (k, v) in m { seen.push(String.concat(k, v.to_string())) }
+    assert(seen == ["k00", "k55", "k22", "k330", "k44", "k110"])
+    assert(sum(m) == 51 && first_over(m, 4) == Some("k5") && first_over(m, 99).is_none())
+    let none: Map<i64, bool> = Map.new()
+    for (_, _) in none { assert(false) }
+    assert(none.keys().is_empty() && none.values().is_empty())
+}
+
+@test
+fn the_body_of_a_loop_can_change_the_map() {
+    let mut m: Map<i64, Point> = Map.new()
+    for i in 0..20 { let _ = m.insert(i, Point(x: i, name: i.to_string())) }
+    let mut n = 0
+    for entry in m {
+        let (k, p) = entry
+        n = n + 1
+        if k % 2 == 0 { assert(m.remove(k)) } else { let _ = m.insert(k + 100, p) }
+    }
+    assert(n == 20 && m.len() == 20 && m.contains(119) && !m.contains(2))
+    for p in m.values() { assert(p.name == p.x.to_string()) }
+}
+
+@test
+fn a_large_map_keeps_what_a_list_keeps() {
+    let mut m: Map<i64, i64> = Map.new()
+    let mut keys: Vec<i64> = []
+    let mut vals: Vec<i64> = []
+    let mut r: i64 = 7
+    for step in 0..6000 {
+        r = (r * 1103515 + 12345) % 2147483648
+        let key = r / 64 % 700
+        let mut at: i64 = -1
+        for i in 0..keys.len() { if keys[i] == key { at = i64.from_usize(i) } }
+        if r / 4096 % 5 < 3 {
+            assert(m.insert(key, step) == (at < 0))
+            if at < 0 { keys.push(key); vals.push(step) } else { vals[usize.from_i64(at)] = step }
+        } else {
+            assert(m.remove(key) == (at >= 0))
+            if at >= 0 {
+                let i = usize.from_i64(at)
+                keys.swap(i, keys.len() - 1)
+                vals.swap(i, vals.len() - 1)
+                let _ = keys.pop()
+                let _ = vals.pop()
+            }
+        }
+        if step % 500 == 0 { assert(m.keys() == keys && m.values() == vals) }
+    }
+    assert(m.keys() == keys && m.values() == vals && keys.len() > 200)
+}
+
+fn text_of(o: Option<String>) -> String { return match o { Some(s) => s, None => "none" } }
+fn ok_of(r: Result<str, String>) -> str { return match r { Ok(s) => s, Err(e) => e } }
+fn name_of(b: Named<String>) -> String { return b.v }
+fn use_str(f: fn(i64) -> str) -> String uses [Alloc] { return String.concat(f(3), "!") }
+fn use_string(f: fn(String) -> i64) -> i64 { return f("four") }
+fn number(i: i64) -> String uses [Alloc] { return i.to_string() }
+fn length(s: str) -> i64 { return i64.from_usize(s.len()) }
+fn fold<T, A>(xs: Vec<T>, start: A, f: fn(A, T) -> A) -> A {
+    let mut acc = start
+    for x in xs { acc = f(acc, x) }
+    return acc
+}
+
+@test
+fn both_kinds_of_text_fit_each_other_inside_other_types() {
+    let word: Option<str> = Some("a")
+    let made: Result<String, str> = Ok(number(5))
+    assert(text_of(word) == "a" && ok_of(made) == "5" && name_of(Named(v: "n")) == "n")
+    assert(use_str(number) == "3!" && use_str(|i| i.to_string()) == "3!" && use_string(length) == 4)
+    assert(fold([1, 2, 3], "", |acc, i| String.concat(acc, i.to_string())) == "123")
+}

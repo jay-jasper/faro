@@ -52,7 +52,8 @@ fn names_text(m: Map<i64, String>) -> String uses [Alloc] {
             None => {},
         }
     }
-    return out
+    for (k, v) in m { out = String.concat([out.as_str(), " ", k.to_string().as_str(), ":", v.as_str()]) }
+    return String.concat([out.as_str(), " ", m.keys().len().to_string().as_str(), String.concat(m.values()).as_str()])
 }
 
 fn box_text(b: Box) -> String uses [Alloc] {
@@ -161,7 +162,7 @@ class Gen:
 
     def step(self):
         r = self.r
-        k = r.randint(0, 29)
+        k = r.randint(0, 30)
         if k <= 2:
             p, c = self.list_place()
             self.put(c, f"{p}.push({self.lit()})")
@@ -262,6 +263,9 @@ class Gen:
             self.lines.append(f"let {name} = |x: i64| at({a}, 0) + x")
             self.lines.append(f"{a} = [{self.lit()}, {name}(1)]")
             self.lines.append(f"println({name}(2).to_string().as_str())")
+        elif k == 29:
+            m, p = self.map_place(), r.choice(self.vars["list"])
+            self.lines.append(f"for (k, v) in {m} {{ if k % 2 == {r.randint(0, 1)} {{ let _ = {m}.remove(k) }} else {{ let _ = {m}.insert(k + {r.randint(0, 3)}, v); {p}.push(k) }} }}")
         else:
             bits = r.getrandbits(64) if r.random() < 0.5 else struct.unpack("<Q", struct.pack("<d", r.choice([1, -1]) * r.randint(0, 10**r.randint(1, 17)) / 10 ** r.randint(0, 9)))[0]
             v = struct.unpack("<d", struct.pack("<Q", bits))[0]

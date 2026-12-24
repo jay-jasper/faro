@@ -94,7 +94,7 @@ struct TcCx {
 // Built-in methods as `name=params|result`. `Type:name` has no receiver value, `Type.name` has one.
 // `$0` and `$1` are the type arguments of the receiver, `#` is any integer.
 fn tc_builtin_sigs() -> str {
-    return "Slice:empty=|Slice<?>;String:concat=?,..|String;str:concat=?,..|String;Vec:new=|Vec<?>;Vec:with_capacity=#|Vec<?>;StringBuilder:new=|StringBuilder;Map:new=|Map<?, ?>;AtomicI64:new=i64|AtomicI64;MutexI64:new=i64|MutexI64;ChanI64:new=|ChanI64;ChanStr:new=|ChanStr;Task:scope_begin=|TaskScope;Task:scope_end=TaskScope|();Task:spawn_parallel=TaskScope,?,?|();Task:spawn=TaskScope,?,?|();Env:args=|Vec<String>;Env:temp_dir=|String;Env:current_dir=|Result<String, IoErr>;Env:var=str|Option<String>;Fs:read_to_string=str|Result<String, IoErr>;Fs:read_dir=str|Result<Vec<String>, IoErr>;Fs:write=str,str|Result<(), IoErr>;Fs:append=str,str|Result<(), IoErr>;Fs:rename=str,str|Result<(), IoErr>;Fs:file_size=str|Result<i64, IoErr>;Fs:create_dir_all=str|Result<(), IoErr>;Fs:remove_file=str|Result<(), IoErr>;Fs:remove_dir=str|Result<(), IoErr>;Fs:exists=str|bool;Fs:is_dir=str|bool;Io:print=str|();Io:eprint=str|();Io:read_line=|Option<String>;Io:read_exact=i64|Option<String>;Io:exit=i32|!;Process:exec=str,Vec<String>|Result<ProcessOutput, IoErr>;Process:exec_input=str,Vec<String>,str|Result<ProcessOutput, IoErr>;Process:run=str,Vec<String>|Result<i32, IoErr>;Process:install_sigint_handler=|();Process:should_exit=|bool;Clock:now_unix_ms=|i64;Clock:monotonic_ns=|i64;Clock:sleep_ms=i64|();Rand:bytes=usize|Vec<u8>;Rand:u64=|u64;Net:tcp_listen=str,i32|Result<i32, IoErr>;Net:tcp_connect=str,i32|Result<i32, IoErr>;Net:tcp_local_port=i32|i32;Net:tcp_accept=i32|Result<i32, IoErr>;Net:tcp_read=i32,usize|Result<String, IoErr>;Net:tcp_write=i32,str|Result<i64, IoErr>;Net:tcp_close=i32|();Net:tcp_shutdown=i32,bool|();Net:tcp_set_timeout_ms=i32,i64|Result<(), IoErr>;Hardware:mmio_read_u8=usize|u8;Hardware:mmio_write_u8=usize,u8|();Hardware:mmio_read_u16=usize|u16;Hardware:mmio_write_u16=usize,u16|();Hardware:mmio_read_u32=usize|u32;Hardware:mmio_write_u32=usize,u32|();Hardware:mmio_read_u64=usize|u64;Hardware:mmio_write_u64=usize,u64|();Hardware:addr_of=?|usize;Hardware:atomic_load_u64=usize|u64;Hardware:atomic_store_u64=usize,u64|();Hardware:atomic_cas_u64=usize,u64,u64|bool;Hardware:atomic_fetch_add_u64=usize,u64|u64;Hardware:fence=|();Hardware:pause=|();Hardware:asm=str|();Vec.len=|usize;Vec.is_empty=|bool;Vec.as_slice=|Slice<$0>;Vec.copy=|Vec<$0>;Vec.push=$0|();Vec.pop=|Option<$0>;Vec.clear=|();Vec.swap=#,#|();Vec.take_at=#|$0;Vec.at=#|$0;Map.len=|usize;Map.is_empty=|bool;Map.contains=$0|bool;Map.insert=$0,$1|bool;Map.remove=$0|bool;Map.get=$0|Option<$1>;Map.clear=|();AtomicI64.load=|i64;AtomicI64.store=i64|();AtomicI64.fetch_add=i64|i64;AtomicI64.cas=i64,i64|bool;MutexI64.get=|i64;MutexI64.set=i64|();MutexI64.add=i64|i64;ChanI64.send=i64|bool;ChanI64.try_recv=|Option<i64>;ChanI64.recv=|Option<i64>;ChanI64.close=|();ChanI64.len=|usize;ChanStr.send=str|bool;ChanStr.try_recv=|Option<String>;ChanStr.recv=|Option<String>;ChanStr.close=|();ChanStr.len=|usize;Slice.len=|usize;Slice.is_empty=|bool;Option.is_some=|bool;Option.is_none=|bool;StringBuilder.len=|usize;StringBuilder.is_empty=|bool;StringBuilder.finish=|String;StringBuilder.push_str=str|();StringBuilder.push_byte=u8|();StringBuilder.push_bytes=Slice<u8>|();StringBuilder.clear=|();str.as_str=|str;str.to_string=|String;str.len=|usize;str.is_empty=|bool;str.trim=|str;str.byte_at=#|u8;str.slice=#,#|str;str.eq=str|bool;str.bytes=|Slice<u8>;Slice.slice=#,#|Slice<$0>;str.starts_with=str|bool;str.ends_with=str|bool;str.contains=str|bool"
+    return "Slice:empty=|Slice<?>;String:concat=?,..|String;str:concat=?,..|String;Vec:new=|Vec<?>;Vec:with_capacity=#|Vec<?>;StringBuilder:new=|StringBuilder;Map:new=|Map<?, ?>;AtomicI64:new=i64|AtomicI64;MutexI64:new=i64|MutexI64;ChanI64:new=|ChanI64;ChanStr:new=|ChanStr;Task:scope_begin=|TaskScope;Task:scope_end=TaskScope|();Task:spawn_parallel=TaskScope,?,?|();Task:spawn=TaskScope,?,?|();Env:args=|Vec<String>;Env:temp_dir=|String;Env:current_dir=|Result<String, IoErr>;Env:var=str|Option<String>;Fs:read_to_string=str|Result<String, IoErr>;Fs:read_dir=str|Result<Vec<String>, IoErr>;Fs:write=str,str|Result<(), IoErr>;Fs:append=str,str|Result<(), IoErr>;Fs:rename=str,str|Result<(), IoErr>;Fs:file_size=str|Result<i64, IoErr>;Fs:create_dir_all=str|Result<(), IoErr>;Fs:remove_file=str|Result<(), IoErr>;Fs:remove_dir=str|Result<(), IoErr>;Fs:exists=str|bool;Fs:is_dir=str|bool;Io:print=str|();Io:eprint=str|();Io:read_line=|Option<String>;Io:read_exact=i64|Option<String>;Io:exit=i32|!;Process:exec=str,Vec<String>|Result<ProcessOutput, IoErr>;Process:exec_input=str,Vec<String>,str|Result<ProcessOutput, IoErr>;Process:run=str,Vec<String>|Result<i32, IoErr>;Process:install_sigint_handler=|();Process:should_exit=|bool;Clock:now_unix_ms=|i64;Clock:monotonic_ns=|i64;Clock:sleep_ms=i64|();Rand:bytes=usize|Vec<u8>;Rand:u64=|u64;Net:tcp_listen=str,i32|Result<i32, IoErr>;Net:tcp_connect=str,i32|Result<i32, IoErr>;Net:tcp_local_port=i32|i32;Net:tcp_accept=i32|Result<i32, IoErr>;Net:tcp_read=i32,usize|Result<String, IoErr>;Net:tcp_write=i32,str|Result<i64, IoErr>;Net:tcp_close=i32|();Net:tcp_shutdown=i32,bool|();Net:tcp_set_timeout_ms=i32,i64|Result<(), IoErr>;Hardware:mmio_read_u8=usize|u8;Hardware:mmio_write_u8=usize,u8|();Hardware:mmio_read_u16=usize|u16;Hardware:mmio_write_u16=usize,u16|();Hardware:mmio_read_u32=usize|u32;Hardware:mmio_write_u32=usize,u32|();Hardware:mmio_read_u64=usize|u64;Hardware:mmio_write_u64=usize,u64|();Hardware:addr_of=?|usize;Hardware:atomic_load_u64=usize|u64;Hardware:atomic_store_u64=usize,u64|();Hardware:atomic_cas_u64=usize,u64,u64|bool;Hardware:atomic_fetch_add_u64=usize,u64|u64;Hardware:fence=|();Hardware:pause=|();Hardware:asm=str|();Vec.len=|usize;Vec.is_empty=|bool;Vec.as_slice=|Slice<$0>;Vec.copy=|Vec<$0>;Vec.push=$0|();Vec.pop=|Option<$0>;Vec.clear=|();Vec.swap=#,#|();Vec.take_at=#|$0;Vec.at=#|$0;Map.len=|usize;Map.is_empty=|bool;Map.contains=$0|bool;Map.insert=$0,$1|bool;Map.remove=$0|bool;Map.get=$0|Option<$1>;Map.clear=|();Map.keys=|Vec<$0>;Map.values=|Vec<$1>;Map.__key_at=usize|$0;Map.__val_at=usize|$1;AtomicI64.load=|i64;AtomicI64.store=i64|();AtomicI64.fetch_add=i64|i64;AtomicI64.cas=i64,i64|bool;MutexI64.get=|i64;MutexI64.set=i64|();MutexI64.add=i64|i64;ChanI64.send=i64|bool;ChanI64.try_recv=|Option<i64>;ChanI64.recv=|Option<i64>;ChanI64.close=|();ChanI64.len=|usize;ChanStr.send=str|bool;ChanStr.try_recv=|Option<String>;ChanStr.recv=|Option<String>;ChanStr.close=|();ChanStr.len=|usize;Slice.len=|usize;Slice.is_empty=|bool;Option.is_some=|bool;Option.is_none=|bool;StringBuilder.len=|usize;StringBuilder.is_empty=|bool;StringBuilder.finish=|String;StringBuilder.push_str=str|();StringBuilder.push_byte=u8|();StringBuilder.push_bytes=Slice<u8>|();StringBuilder.clear=|();str.as_str=|str;str.to_string=|String;str.len=|usize;str.is_empty=|bool;str.trim=|str;str.byte_at=#|u8;str.slice=#,#|str;str.eq=str|bool;str.bytes=|Slice<u8>;Slice.slice=#,#|Slice<$0>;str.starts_with=str|bool;str.ends_with=str|bool;str.contains=str|bool"
 }
 
 fn tc_find_byte(s: str, b: u8, from: usize) -> usize {
@@ -3246,6 +3246,19 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     if fidx >= 0 {
         return tc_call_fn(inout prog, inout cx, expr_id, fidx, m, r, expected)
     }
+    if ast_str_eq(head, "Map") && e.arg_len == 0 && (ast_str_eq(m, "keys") || ast_str_eq(m, "values")) {
+        let part = if ast_str_eq(m, "keys") { "key" } else { "val" }
+        let f = tc_map_fn(inout prog, inout cx, r, part, tc_cat(") -> Vec<", tc_args(r)[if ast_str_eq(m, "keys") { 0 } else { 1 }].as_str(), "> uses [Alloc] {\nlet mut out: Vec<", tc_args(r)[if ast_str_eq(m, "keys") { 0 } else { 1 }].as_str(), tc_cat("> = []\nfor i in 0..m.len() { out.push(m.__", part, "_at(i)) }\nreturn out\n}", "", "").as_str()).as_str())
+        let mut args: Vec<i64> = Vec.new()
+        args.push(e.left)
+        tc_need_cap(prog, inout cx, expr_id, "Alloc", m)
+        tc_replace_call(inout prog, expr_id, f.as_str(), args)
+        return tc_expr(inout prog, inout cx, expr_id, expected)
+    }
+    if ast_str_eq(head, "Map") && m.starts_with("__") && !ast_str_eq(cx.file.as_str(), ast_made_file()) {
+        tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", tc_show(r), " has no method '", m, "'"))
+        return "?".to_string()
+    }
     let promised = tc_bound_method(prog, cx, r, m)
     if promised.len() > 0 {
         tc_visit_args(inout prog, inout cx, e)
@@ -3340,6 +3353,53 @@ fn tc_order(inout prog: Program, inout cx: TcCx, at: i64, bad_a: str, bad_b: str
         tc_err(prog, inout cx, at, tc_cat("E_ARG_MISMATCH: ", what, " cannot have the order Ordering.", n, ""))
     }
     return if ast_str_eq(n, "Relaxed") { "RELAXED" } else if ast_str_eq(n, "Acquire") { "ACQUIRE" } else if ast_str_eq(n, "Release") { "RELEASE" } else if ast_str_eq(n, "AcqRel") { "ACQ_REL" } else { "SEQ_CST" }
+}
+
+// A function for the map type `ty`; `rest` is its text after the first parameter, `m`.
+fn tc_map_fn(inout prog: Program, inout cx: TcCx, ty: str, what: str, rest: str) -> String uses [Alloc] {
+    let head = tc_cat("fn @", tc_generics_of(cx, ty).as_str(), "(m: ", ty, rest)
+    return tc_make_fn(inout prog, inout cx, tc_cat("map:", what, head.as_str(), "", "").as_str(), head.as_str())
+}
+
+// `for x in m` becomes a loop over the numbers of the entries, where x is the key and the value.
+fn tc_loop_over_map(inout prog: Program, inout cx: TcCx, sid: i64, ty: str) uses [Alloc] {
+    let s = prog.stmts[usize.from_i64(sid)]
+    let args = tc_args(ty)
+    let pair = tc_map_fn(inout prog, inout cx, ty, "pair", tc_cat(", i: usize) -> (", args[0].as_str(), ", ", args[1].as_str(), ") { return (m.__key_at(i), m.__val_at(i)) }").as_str())
+    let map = p_numbered("__map", i64.from_usize(prog.stmts.len()))
+    let at = p_numbered("__at", i64.from_usize(prog.stmts.len()))
+    let mut outer: Vec<i64> = Vec.new()
+    outer.push(p_make_let(inout prog, map.as_str().to_string(), false, s.expr, s.line))
+    let mut parts: Vec<i64> = Vec.new()
+    parts.push(tc_ident_node(inout prog, map.as_str()))
+    parts.push(tc_ident_node(inout prog, at.as_str()))
+    let range = p_append_expr_ids(inout prog, parts)
+    let callee = tc_ident_node(inout prog, pair.as_str())
+    let call = p_make_expr_call(inout prog, ExprKind.ExprCall, callee, pair, range)
+    let mut inner: Vec<i64> = Vec.new()
+    inner.push(p_make_let(inout prog, s.name, false, call, s.line))
+    for i in 0..s.then_len {
+        inner.push(prog.stmt_ids[usize.from_i64(s.then_start + i)])
+    }
+    let body = p_append_stmt_ids(inout prog, inner)
+    let zero = p_make_expr_int(inout prog, 0, 0, "0".to_string())
+    let of = tc_ident_node(inout prog, map.as_str())
+    let none: Vec<i64> = Vec.new()
+    let len = p_make_expr_call(inout prog, ExprKind.ExprMethod, of, "len".to_string(), p_append_expr_ids(inout prog, none))
+    let each = p_make_stmt_simple(inout prog, StmtKind.StmtForRange, zero, s.line)
+    prog.stmts[usize.from_i64(each)].name = at
+    prog.stmts[usize.from_i64(each)].idx_expr = len
+    prog.stmts[usize.from_i64(each)].then_start = body.start
+    prog.stmts[usize.from_i64(each)].then_len = body.len
+    prog.stmts[usize.from_i64(each)].arm_start = s.arm_start
+    prog.stmts[usize.from_i64(each)].arm_len = s.arm_len
+    outer.push(each)
+    let whole = p_append_stmt_ids(inout prog, outer)
+    let yes = p_make_expr_bool(inout prog, true)
+    let block = p_make_stmt_simple(inout prog, StmtKind.StmtIf, yes, s.line)
+    prog.stmts[usize.from_i64(block)].then_start = whole.start
+    prog.stmts[usize.from_i64(block)].then_len = whole.len
+    prog.stmts[usize.from_i64(sid)] = prog.stmts[usize.from_i64(block)]
 }
 
 // Atomic operations work on the static itself, not on a copy of it.
@@ -3908,6 +3968,11 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             let base = tc_expr(inout prog, inout cx, s.expr, "?")
             let head = tc_head(base.as_str())
             let mut elem = "?".to_string()
+            if ast_str_eq(head, "Map") && tc_is_known(base.as_str()) {
+                tc_loop_over_map(inout prog, inout cx, sid, base.as_str())
+                tc_stmt(inout prog, inout cx, sid)
+                return
+            }
             if ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[") {
                 elem = tc_arg0(base.as_str())
             } else if !tc_eq(base, "?") {

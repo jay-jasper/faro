@@ -212,30 +212,7 @@ fn doc_push_package(prog: Program, root: str, deeper: str, texts: Map<String, Ve
             if fdef.is_pub && !fdef.is_test && !fdef.is_bench && doc_is_in(fdef.file_name.as_str(), root) {
                 sb.push_str(deeper)
                 sb.push_str("### `pub fn ")
-                sb.push_str(fdef.name.as_str())
-                doc_push_type_params(prog, fdef.tp_start, fdef.tp_len, inout sb)
-                sb.push_str("(")
-                let mut pi: i64 = 0
-                while pi < fdef.param_len {
-                    if pi > 0 {
-                        sb.push_str(", ")
-                    }
-                    let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-                    if p.is_inout {
-                        sb.push_str("inout ")
-                    }
-                    sb.push_str(p.name.as_str())
-                    sb.push_str(": ")
-                    let pty = ast_type_human_name(prog, p.ty)
-                    sb.push_str(pty.as_str())
-                    pi = pi + 1
-                }
-                sb.push_str(")")
-                if fdef.ret_ty.kind != TypeKind.TyUnit {
-                    sb.push_str(" -> ")
-                    let rty = ast_type_human_name(prog, fdef.ret_ty)
-                    sb.push_str(rty.as_str())
-                }
+                sb.push_str(ast_fn_shown(prog, fdef).as_str())
                 sb.push_str("`\n\n")
                 doc_push_comment(texts, fdef.file_name.as_str(), fdef.decl_line, inout sb)
                 if fdef.uses_caps.len() > 0 {

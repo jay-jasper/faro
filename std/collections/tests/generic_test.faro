@@ -1,0 +1,64 @@
+struct Job { name: String, cost: i64 }
+
+@test
+fn test_lists_of_any_type() {
+    let jobs = [Job(name: "b", cost: 2), Job(name: "a", cost: 5), Job(name: "c", cost: 2), Job(name: "d", cost: 1)]
+    let by_cost = sort_by(jobs, |x, y| x.cost < y.cost)
+    assert(vec_map(by_cost, |j| j.name) == ["d", "b", "c", "a"])
+    assert(vec_map(sort_by(jobs, |x, y| str_less(y.name, x.name)), |j| j.cost) == [1, 2, 2, 5])
+    assert(jobs[0].name == "b")
+    assert(vec_fold(jobs, "", |acc, j| String.concat(acc, j.name)) == "bacd")
+    assert(vec_filter([1, 2, 3, 4], |n| n % 2 == 0) == [2, 4])
+    assert(vec_any(jobs, |j| j.cost > 4) && !vec_all(jobs, |j| j.cost > 1))
+    assert(vec_find(jobs, |j| j.cost == 9).is_none())
+    match vec_find(jobs, |j| j.cost == 2) {
+        Some(j) => assert(j.name == "b"),
+        None => assert(false),
+    }
+    assert(vec_position(["x", "y"], |s| s == "y") == Some(1) && vec_contains([1.5, 2.5], 2.5) && !vec_contains(["x"], "y"))
+    let mut xs = vec_concat([1, 2], [3])
+    vec_reverse(inout xs)
+    vec_insert(inout xs, 1, 9)
+    vec_insert(inout xs, 4, 7)
+    assert(xs == [3, 9, 2, 1, 7])
+}
+
+@test
+fn test_sort_by_every_length() {
+    for n in 0..70 {
+        let mut xs: Vec<i64> = []
+        for i in 0..n { xs.push(i * 37 % 23 * 100 + i) }
+        // Only the hundreds count, so the rest shows whether equal ones keep their order.
+        let ys = sort_by(xs, |a, b| a / 100 < b / 100)
+        assert(ys == sort_i64(xs))
+    }
+}
+
+@test
+fn test_deque_of_any_type() {
+    let mut d: Deque<String> = Deque.new()
+    assert(d.is_empty() && d.pop_front().is_none() && d.pop_back().is_none())
+    for i in 0..30 {
+        d.push_back(i.to_string())
+        d.push_front((-i).to_string())
+        if i % 3 == 0 {
+            assert(d.pop_front() == Some((-i).to_string()))
+        }
+    }
+    assert(d.len() == 50 && d.get(0) == Some("-29") && d.get(49) == Some("29") && d.get(50).is_none())
+    let copy = d
+    assert(d.pop_back() == Some("29") && copy.len() == 50 && copy.to_vec()[49] == "29")
+    while !d.is_empty() { let _ = d.pop_front() }
+    assert(copy.to_vec().len() == 50)
+}
+
+@test
+fn test_set_of_any_type() {
+    let mut a: Set<String> = Set.new()
+    assert(a.insert("x") && a.insert("y") && !a.insert("x") && a.len() == 2)
+    let mut b: Set<String> = Set.new()
+    let _ = b.insert("y")
+    let _ = b.insert("z")
+    assert(a.union(b).to_vec() == ["x", "y", "z"] && a.intersection(b).to_vec() == ["y"])
+    assert(a.remove("x") && !a.remove("x") && !a.contains("x") && a.contains("y") && !a.is_empty())
+}

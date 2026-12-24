@@ -416,8 +416,8 @@ fn cg_res_builtin_tag(prog: Program, ty: TypeRef) -> String {
 fn cg_res_custom_tag(prog: Program, ty: TypeRef) -> String {
     let ok_ty = cg_result_ok_ty(prog, ty)
     let err_ty = cg_result_err_ty(prog, ty)
-    let ok_m = ast_type_mangle(prog, ok_ty)
-    let err_m = ast_type_mangle(prog, err_ty)
+    let ok_m = ast_type_c_tag(prog, ok_ty)
+    let err_m = ast_type_c_tag(prog, err_ty)
     let mut sb = StringBuilder.new()
     sb.push_str(ok_m.as_str())
     sb.push_str("__")
@@ -437,7 +437,7 @@ fn cg_opt_tag_of(prog: Program, inner: TypeRef) -> String {
         return "Unit".to_string()
     }
     if inner.kind == TypeKind.TyResult || inner.kind == TypeKind.TyVec || inner.kind == TypeKind.TyMap || inner.kind == TypeKind.TySlice || inner.kind == TypeKind.TyOption {
-        return ast_type_mangle(prog, inner)
+        return ast_type_c_tag(prog, inner)
     }
     if inner.kind == TypeKind.TyFn {
         return cg_c_type(prog, inner)
@@ -445,13 +445,13 @@ fn cg_opt_tag_of(prog: Program, inner: TypeRef) -> String {
     if inner.kind == TypeKind.TyArray {
         return cg_arr_tag(prog, inner)
     }
-    return inner.name.to_string()
+    return if inner.kind == TypeKind.TyString { "str".to_string() } else { inner.name }
 }
 
 // `[T; N]` is a C struct around the C array, so it can be copied, returned and stored like any value.
 fn cg_arr_tag(prog: Program, ty: TypeRef) -> String {
     let elem = cg_elem_ty_of(prog, ty)
-    let inner = if elem.kind == TypeKind.TyArray { cg_arr_tag(prog, elem) } else if elem.kind == TypeKind.TyString { "str".to_string() } else { ast_type_mangle(prog, elem) }
+    let inner = if elem.kind == TypeKind.TyArray { cg_arr_tag(prog, elem) } else { ast_type_c_tag(prog, elem) }
     return tc_cat("Arr_", ty.array_len.to_string().as_str(), "_", inner.as_str(), "")
 }
 
@@ -2210,6 +2210,12 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
         if rty.kind == TypeKind.TyMap {
             if ast_str_eq(mname, "len") {
                 return type_ref_simple(TypeKind.TyUsize, "usize")
+            }
+            if ast_str_eq(mname, "__key_at") {
+                return cg_map_key_ty(rty)
+            }
+            if ast_str_eq(mname, "__val_at") {
+                return cg_val_ty_of_map(prog, rty)
             }
             if ast_str_eq(mname, "is_empty") || ast_str_eq(mname, "contains") || ast_str_eq(mname, "insert") || ast_str_eq(mname, "remove") {
                 return type_ref_simple(TypeKind.TyBool, "bool")
@@ -6948,6 +6954,23 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             out.push_str(mtmp.as_str())
             out.push_str(");\n")
             return ExprRes(c_expr: btmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
+        }
+        if (ast_str_eq(mname, "__key_at") || ast_str_eq(mname, "__val_at")) && e.arg_len == 1 {
+            let is_key = ast_str_eq(mname, "__key_at")
+            let part_ty = if is_key { cg_map_key_ty(recv.ty) } else { cg_val_ty_of_map(prog, recv.ty) }
+            let part_c = cg_c_type(prog, part_ty)
+            let at = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start)], type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+            let mtmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(tc_cat("FaroMap ", mtmp.as_str(), " = ", recv.c_expr.as_str(), ";\n").as_str())
+            let place = tc_cat("(*(const ", part_c.as_str(), if is_key { " *)faro_map_key_at(" } else { " *)faro_map_val_at(" }, tc_cat(mtmp.as_str(), ", ", at.c_expr.as_str(), "", "").as_str(), "))")
+            let copy = cg_dup_expr_mode(prog, part_ty, place.as_str(), cg.freestanding)
+            let ptmp = cg_next_tmp(inout cg)
+            cg_push_indent(inout out, indent)
+            out.push_str(tc_cat(part_c.as_str(), " ", ptmp.as_str(), " = ", tc_cat(copy.as_str(), ";\n", "", "", "").as_str()).as_str())
+            cg_push_indent(inout out, indent)
+            out.push_str(tc_cat("faro_map_drop(", mtmp.as_str(), ");\n", "", "").as_str())
+            return ExprRes(c_expr: ptmp, ty: part_ty)
         }
         if ast_str_eq(mname, "get") && e.arg_len == 1 {
             let mtmp = cg_next_tmp(inout cg)
@@ -11742,6 +11765,20 @@ fn mono_mangled_name(prog: Program, base: str, args: Vec<TypeRef>) -> String {
     return sb.finish()
 }
 
+// The same for a struct or an enum, whose name is the one of a C type.
+fn mono_type_name(prog: Program, base: str, args: Vec<TypeRef>) -> String {
+    let mut sb = StringBuilder.new()
+    sb.push_str(base)
+    let mut i: usize = 0
+    while i < args.len() {
+        sb.push_str("__")
+        let m = ast_type_c_tag(prog, args[i])
+        sb.push_str(m.as_str())
+        i = i + 1
+    }
+    return sb.finish()
+}
+
 // The enum with its type parameters replaced, under the name `name`.
 fn mono_push_enum(src: Program, inout ms: MonoState, edef: EnumDef, name: str, tp_names: Vec<String>, tp_args: Vec<TypeRef>) {
     let mut vars: Vec<EnumVariantDef> = Vec.new()
@@ -11809,7 +11846,7 @@ fn mono_pat_enum(src: Program, arm: MatchArm, scrut_ty: TypeRef) -> String {
 }
 
 fn mono_ensure_struct(src: Program, inout ms: MonoState, base_name: str, sub_args: Vec<TypeRef>) -> String {
-    let mangled = mono_mangled_name(ms.dst, base_name, sub_args)
+    let mangled = mono_type_name(ms.dst, base_name, sub_args)
     if mono_find_str(ms.struct_names, mangled.as_str()) >= 0 {
         return mangled
     }
@@ -14263,7 +14300,7 @@ pub fn emit_c_abi_library_c(prog: Program, prefix: String) -> String uses [Alloc
                 }
                 let p = prog.params[usize.from_i64(fdef.param_start + pi)]
                 if cg_is_raw_ptr(prog, p.ty) {
-                    sb.push_str(tc_cat("(Faro_", mono_mangled_name(prog, p.ty.name.as_str(), mono_args_of(prog, p.ty)).as_str(), "){ (size_t)(uintptr_t)", "", "").as_str())
+                    sb.push_str(tc_cat("(Faro_", mono_type_name(prog, p.ty.name.as_str(), mono_args_of(prog, p.ty)).as_str(), "){ (size_t)(uintptr_t)", "", "").as_str())
                 }
                 cg_c_abi_param_safe(p.name.as_str(), inout sb)
                 if cg_is_raw_ptr(prog, p.ty) {

@@ -1,0 +1,140 @@
+// Functions on lists of any type. Those that take a list give a new one or an answer; `inout` changes it.
+
+pub fn vec_map<T, U>(xs: Vec<T>, f: fn(T) -> U) -> Vec<U> uses [Alloc] {
+    let mut out: Vec<U> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(f(x))
+    }
+    return out
+}
+
+pub fn vec_filter<T>(xs: Vec<T>, keep: fn(T) -> bool) -> Vec<T> uses [Alloc] {
+    let mut out: Vec<T> = Vec.new()
+    for x in xs {
+        if keep(x) {
+            out.push(x)
+        }
+    }
+    return out
+}
+
+// f(f(f(start, xs[0]), xs[1]), ...)
+pub fn vec_fold<T, A>(xs: Vec<T>, start: A, f: fn(A, T) -> A) -> A {
+    let mut acc = start
+    for x in xs {
+        acc = f(acc, x)
+    }
+    return acc
+}
+
+pub fn vec_any<T>(xs: Vec<T>, test: fn(T) -> bool) -> bool {
+    return vec_position(xs, test).is_some()
+}
+
+pub fn vec_all<T>(xs: Vec<T>, test: fn(T) -> bool) -> bool {
+    for x in xs {
+        if !test(x) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn vec_find<T>(xs: Vec<T>, test: fn(T) -> bool) -> Option<T> {
+    for x in xs {
+        if test(x) {
+            return Some(x)
+        }
+    }
+    return None
+}
+
+// The index of the first value that passes the test.
+pub fn vec_position<T>(xs: Vec<T>, test: fn(T) -> bool) -> Option<usize> {
+    for i in 0..xs.len() {
+        if test(xs[i]) {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+pub fn vec_contains<T>(xs: Vec<T>, wanted: T) -> bool {
+    for x in xs {
+        if x == wanted {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn vec_concat<T>(a: Vec<T>, b: Vec<T>) -> Vec<T> uses [Alloc] {
+    let mut out = a
+    for x in b {
+        out.push(x)
+    }
+    return out
+}
+
+pub fn vec_reverse<T>(inout xs: Vec<T>) uses [Alloc] {
+    let n = xs.len()
+    for i in 0..n / 2 {
+        xs.swap(i, n - 1 - i)
+    }
+}
+
+// Puts `x` before the value at `at`, or at the end if `at` is the length.
+pub fn vec_insert<T>(inout xs: Vec<T>, at: usize, x: T) uses [Alloc]
+contract {
+    require at <= xs.len()
+}
+{
+    xs.push(x)
+    let mut i = xs.len() - 1
+    while i > at {
+        xs.swap(i, i - 1)
+        i = i - 1
+    }
+}
+
+// Sorted by `less`, which says whether its first argument comes before its second. What is equal keeps
+// its order.
+pub fn sort_by<T>(xs: Vec<T>, less: fn(T, T) -> bool) -> Vec<T> uses [Alloc] {
+    let n = xs.len()
+    let mut from = xs
+    let mut width: usize = 1
+    while width < n {
+        let mut to: Vec<T> = Vec.with_capacity(n)
+        let mut start: usize = 0
+        while start < n {
+            let mid = if n - start > width { start + width } else { n }
+            let end = if n - mid > width { mid + width } else { n }
+            let mut a = start
+            let mut b = mid
+            while a < mid || b < end {
+                if b == end || (a < mid && !less(from[b], from[a])) {
+                    to.push(from[a])
+                    a = a + 1
+                } else {
+                    to.push(from[b])
+                    b = b + 1
+                }
+            }
+            start = end
+        }
+        from = to
+        width = if width > n / 2 { n } else { width * 2 }
+    }
+    return from
+}
+
+// Whether `a` comes before `b`, byte by byte. For `sort_by`.
+pub fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a.byte_at(i) != b.byte_at(i) {
+            return a.byte_at(i) < b.byte_at(i)
+        }
+    }
+    return a.len() < b.len()
+}

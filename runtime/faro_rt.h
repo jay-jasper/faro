@@ -300,7 +300,7 @@ static inline void faro_vec_add(FaroVec *v, const void *elem, size_t size) {
 FaroSlice faro_vec_as_slice(FaroVec v);
 FaroSlice faro_vec_as_mut_slice(FaroVec *v);
 
-/* Open-addressed hash map with linear probing, tombstones, RC, and FBIP/CoW mutation */
+/* Hash map with its entries in the order in which they came, RC, and FBIP/CoW mutation */
 typedef struct FaroMapInner FaroMapInner;
 
 typedef struct FaroMap {
@@ -316,6 +316,9 @@ size_t faro_map_len(FaroMap m);
 bool faro_map_contains(FaroMap m, const void *key);
 /* Returns a borrowed pointer to the value for key, or NULL if absent. */
 const void *faro_map_get(FaroMap m, const void *key);
+/* Borrowed pointers to the parts of entry `i`, which is less than the length. */
+const void *faro_map_key_at(FaroMap m, size_t i);
+const void *faro_map_val_at(FaroMap m, size_t i);
 /* Moves *key and *val into m (FBIP/CoW).
  * If key is new: inserts entry and returns true.
  * If key exists: drops old value and caller's duplicate *key, moves *val in, returns false.

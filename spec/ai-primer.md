@@ -47,7 +47,7 @@ Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@expo
 - `inout x: T`: exclusive mutable borrow. **Caller MUST write `inout`** at the call site: `debit(inout acc, 100)`. Method receiver `inout self` requires a `let mut` receiver (no call-site keyword).
 - `take x: T`: moves ownership into callee. **Caller does NOT write `take`.** Needed for `unique` values only.
 - **Exclusivity**: never pass the same root place as `inout` alongside another borrow of that root (`swap(inout v[i], inout v[j])` is rejected; use `v.swap(i, j)`).
-- **Built-in `for`**: `for x in xs` binds each element; `for inout x in xs` changes the elements in place; `for i in 0..n`.
+- **Built-in `for`**: `for x in xs` binds each element; `for (k, v) in map` each entry; `for inout x in xs` changes the elements in place; `for i in 0..n`.
 
 ### Views (Zero Lifetime Annotations)
 

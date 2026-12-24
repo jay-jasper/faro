@@ -265,15 +265,20 @@ fn main() uses [Alloc, Io] {
         Some(n) => println(n.to_string().as_str()),
         None => println("no sea"),
     }
+    for (word, n) in seen {
+        println(String.concat([word.as_str(), ": ", n.to_string().as_str()]).as_str())
+    }
 }
 ```
 
 ```text
 2
 2
+sea: 2
+light: 1
 ```
 
-`insert` answers whether the key is new. `let _ =` says that you do not need an answer.
+`insert` answers whether the key is new. `let _ =` says that you do not need an answer. A loop goes over the entries in the order in which their keys came. After a `remove`, the last entry has the place of the one that left. `seen.keys()` and `seen.values()` give lists.
 
 ## When something can fail
 

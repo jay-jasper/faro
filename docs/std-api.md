@@ -47,6 +47,12 @@
 - `head: usize`
 - `len: usize`
 
+#### `pub struct Deque<T>`
+
+#### `pub struct Set<K>`
+
+Each value once. The keys of a `Map` can be in it: numbers, `bool`, `char` and text.
+
 #### `pub struct OrderedEntry`
 
 - `key: String`
@@ -115,6 +121,152 @@
 - Effects: `pure`
 
 #### `pub fn vec_all_i64(xs: Vec<i64>, pred: fn(i64) -> bool) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn Deque<T>.new() -> Deque<T>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Deque<T>.len(self) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn Deque<T>.is_empty(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn Deque<T>.push_back(inout self, x: T)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Deque<T>.push_front(inout self, x: T)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Deque<T>.pop_front(inout self) -> Option<T>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Deque<T>.pop_back(inout self) -> Option<T>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Deque<T>.get(self, i: usize) -> Option<T>`
+
+The value `i` places behind the first.
+
+- Effects: `pure`
+
+#### `pub fn Deque<T>.to_vec(self) -> Vec<T>`
+
+All values, from the first to the last.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Set<K>.new() -> Set<K>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Set<K>.len(self) -> usize`
+
+- Effects: `pure`
+
+#### `pub fn Set<K>.is_empty(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn Set<K>.insert(inout self, x: K) -> bool`
+
+Whether it was not in the set.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Set<K>.contains(self, x: K) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn Set<K>.remove(inout self, x: K) -> bool`
+
+Whether it was in the set.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Set<K>.to_vec(self) -> Vec<K>`
+
+In the order in which they came; after a `remove` the last one has the place of the one that left.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Set<K>.union(self, other: Set<K>) -> Set<K>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Set<K>.intersection(self, other: Set<K>) -> Set<K>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn vec_map<T, U>(xs: Vec<T>, f: fn(T) -> U) -> Vec<U>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn vec_filter<T>(xs: Vec<T>, keep: fn(T) -> bool) -> Vec<T>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn vec_fold<T, A>(xs: Vec<T>, start: A, f: fn(A, T) -> A) -> A`
+
+f(f(f(start, xs[0]), xs[1]), ...)
+
+- Effects: `pure`
+
+#### `pub fn vec_any<T>(xs: Vec<T>, test: fn(T) -> bool) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn vec_all<T>(xs: Vec<T>, test: fn(T) -> bool) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn vec_find<T>(xs: Vec<T>, test: fn(T) -> bool) -> Option<T>`
+
+- Effects: `pure`
+
+#### `pub fn vec_position<T>(xs: Vec<T>, test: fn(T) -> bool) -> Option<usize>`
+
+The index of the first value that passes the test.
+
+- Effects: `pure`
+
+#### `pub fn vec_contains<T>(xs: Vec<T>, wanted: T) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn vec_concat<T>(a: Vec<T>, b: Vec<T>) -> Vec<T>`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn vec_reverse<T>(inout xs: Vec<T>)`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn vec_insert<T>(inout xs: Vec<T>, at: usize, x: T)`
+
+Puts `x` before the value at `at`, or at the end if `at` is the length.
+
+- Effects: `uses [Alloc]`
+- Contract: `contract` (1 require, 0 ensure)
+
+#### `pub fn sort_by<T>(xs: Vec<T>, less: fn(T, T) -> bool) -> Vec<T>`
+
+Sorted by `less`, which says whether its first argument comes before its second. What is equal keeps
+its order.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_less(a: str, b: str) -> bool`
+
+Whether `a` comes before `b`, byte by byte. For `sort_by`.
 
 - Effects: `pure`
 

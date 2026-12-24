@@ -608,7 +608,17 @@ pub fn ast_str_eq(a: str, b: str) -> bool {
     return true
 }
 
+// A name for the type as the program wrote it.
 pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
+    return ast_mangle(prog, ty, "String")
+}
+
+// A name for the C type. `str` and `String` stand for each other everywhere, so they are one there.
+pub fn ast_type_c_tag(prog: Program, ty: TypeRef) -> String uses [Alloc] {
+    return ast_mangle(prog, ty, "str")
+}
+
+fn ast_mangle(prog: Program, ty: TypeRef, text: str) -> String uses [Alloc] {
     match ty.kind {
         TypeKind.TyUnit => return "Unit".to_string(),
         TypeKind.TyI64 => return "i64".to_string(),
@@ -626,7 +636,7 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
         TypeKind.TyF32 => return "f32".to_string(),
         TypeKind.TyBool => return "bool".to_string(),
         TypeKind.TyStr => return "str".to_string(),
-        TypeKind.TyString => return "String".to_string(),
+        TypeKind.TyString => return text.to_string(),
         TypeKind.TyStringBuilder => return "StringBuilder".to_string(),
         TypeKind.TyAtomicI64 => return "AtomicI64".to_string(),
         TypeKind.TyMutexI64 => return "MutexI64".to_string(),
@@ -637,12 +647,12 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
             let mut sb = StringBuilder.new()
             sb.push_str("Vec_")
             if ty.sig_len >= 1 {
-                let inner = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                let inner = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)], text)
                 sb.push_str(inner.as_str())
             } else if ty.elem_kind == TypeKind.TyUnit {
                 sb.push_str("Unit")
             } else {
-                sb.push_str(ty.elem_name.as_str())
+                sb.push_str(if ast_str_eq(ty.elem_name.as_str(), "String") { text } else { ty.elem_name.as_str() })
             }
             return sb.finish()
         },
@@ -650,12 +660,12 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
             let mut sb = StringBuilder.new()
             sb.push_str("Slice_")
             if ty.sig_len >= 1 {
-                let inner = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                let inner = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)], text)
                 sb.push_str(inner.as_str())
             } else if ty.elem_kind == TypeKind.TyUnit {
                 sb.push_str("Unit")
             } else {
-                sb.push_str(ty.elem_name.as_str())
+                sb.push_str(if ast_str_eq(ty.elem_name.as_str(), "String") { text } else { ty.elem_name.as_str() })
             }
             return sb.finish()
         },
@@ -663,12 +673,12 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
             let mut sb = StringBuilder.new()
             sb.push_str("Option_")
             if ty.sig_len >= 1 {
-                let inner = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                let inner = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)], text)
                 sb.push_str(inner.as_str())
             } else if ty.elem_kind == TypeKind.TyUnit {
                 sb.push_str("Unit")
             } else {
-                sb.push_str(ty.elem_name.as_str())
+                sb.push_str(if ast_str_eq(ty.elem_name.as_str(), "String") { text } else { ty.elem_name.as_str() })
             }
             return sb.finish()
         },
@@ -676,8 +686,8 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
             let mut sb = StringBuilder.new()
             sb.push_str("Result_")
             if ty.sig_len >= 2 {
-                let ok_m = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
-                let err_m = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + 1)])
+                let ok_m = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)], text)
+                let err_m = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + 1)], text)
                 sb.push_str(ok_m.as_str())
                 sb.push_str("_")
                 sb.push_str(err_m.as_str())
@@ -685,7 +695,7 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
                 if ty.elem_kind == TypeKind.TyUnit {
                     sb.push_str("Unit")
                 } else {
-                    sb.push_str(ty.elem_name.as_str())
+                    sb.push_str(if ast_str_eq(ty.elem_name.as_str(), "String") { text } else { ty.elem_name.as_str() })
                 }
                 sb.push_str("_")
                 sb.push_str(ty.name.as_str())
@@ -696,15 +706,15 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
             let mut sb = StringBuilder.new()
             sb.push_str("Map_")
             if ty.sig_len >= 2 {
-                let k_m = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
-                let v_m = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + 1)])
+                let k_m = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)], text)
+                let v_m = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + 1)], text)
                 sb.push_str(k_m.as_str())
                 sb.push_str("_")
                 sb.push_str(v_m.as_str())
             } else {
-                sb.push_str(ty.name.as_str())
+                sb.push_str(if ast_str_eq(ty.name.as_str(), "String") { text } else { ty.name.as_str() })
                 sb.push_str("_")
-                sb.push_str(ty.elem_name.as_str())
+                sb.push_str(if ast_str_eq(ty.elem_name.as_str(), "String") { text } else { ty.elem_name.as_str() })
             }
             return sb.finish()
         },
@@ -717,10 +727,10 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
             sb.push_str(ty.array_len.to_string().as_str())
             sb.push_str("_")
             if ty.sig_len >= 1 {
-                let inner = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)])
+                let inner = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start)], text)
                 sb.push_str(inner.as_str())
             } else {
-                sb.push_str(ty.elem_name.as_str())
+                sb.push_str(if ast_str_eq(ty.elem_name.as_str(), "String") { text } else { ty.elem_name.as_str() })
             }
             return sb.finish()
         },
@@ -731,7 +741,7 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
                 let mut i: i64 = 0
                 while i < ty.sig_len {
                     sb.push_str("__")
-                    let am = ast_type_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + i)])
+                    let am = ast_mangle(prog, prog.type_refs[usize.from_i64(ty.sig_start + i)], text)
                     sb.push_str(am.as_str())
                     i = i + 1
                 }
@@ -741,7 +751,7 @@ pub fn ast_type_mangle(prog: Program, ty: TypeRef) -> String uses [Alloc] {
                 let mut sb = StringBuilder.new()
                 sb.push_str(ty.name.as_str())
                 sb.push_str("__")
-                sb.push_str(ty.elem_name.as_str())
+                sb.push_str(if ast_str_eq(ty.elem_name.as_str(), "String") { text } else { ty.elem_name.as_str() })
                 return sb.finish()
             }
             return ty.name.as_str().to_string()
@@ -759,12 +769,12 @@ pub fn ast_fn_type_sig_name(prog: Program, sig_start: i64, sig_len: i64) -> Stri
     let mut i: i64 = 1
     while i < sig_len {
         sb.push_str("_")
-        let pm = ast_type_mangle(prog, prog.type_refs[usize.from_i64(sig_start + i)])
+        let pm = ast_type_c_tag(prog, prog.type_refs[usize.from_i64(sig_start + i)])
         sb.push_str(pm.as_str())
         i = i + 1
     }
     sb.push_str("__")
-    let rm = ast_type_mangle(prog, prog.type_refs[usize.from_i64(sig_start)])
+    let rm = ast_type_c_tag(prog, prog.type_refs[usize.from_i64(sig_start)])
     sb.push_str(rm.as_str())
     return sb.finish()
 }
@@ -911,6 +921,49 @@ pub fn ast_fn_type_human_name(prog: Program, sig_start: i64, sig_len: i64) -> St
             let rs = ast_type_human_name(prog, ret)
             sb.push_str(rs.as_str())
         }
+    }
+    return sb.finish()
+}
+
+// `name(params) -> type` as the program has it; a method stands behind its type: `Deque<T>.get(self, i: usize)`.
+pub fn ast_fn_shown(prog: Program, f: FnDef) -> String uses [Alloc] {
+    let name = f.name.as_str()
+    let mut owner: usize = 0
+    for s in prog.structs {
+        if name.starts_with(String.concat(s.name.as_str(), "__").as_str()) { owner = s.name.len() }
+    }
+    for e in prog.enums {
+        if name.starts_with(String.concat(e.name.as_str(), "__").as_str()) { owner = e.name.len() }
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str(if owner > 0 { name.slice(0, owner) } else { name })
+    for i in 0..f.tp_len {
+        sb.push_str(if i == 0 { "<" } else { ", " })
+        sb.push_str(prog.type_params[usize.from_i64(f.tp_start + i)].as_str())
+        let bound = prog.type_bounds[usize.from_i64(f.tp_start + i)]
+        if bound.len() > 0 {
+            sb.push_str(String.concat(": ", bound.as_str()).as_str())
+        }
+    }
+    if f.tp_len > 0 {
+        sb.push_str(">")
+    }
+    if owner > 0 {
+        sb.push_str(String.concat(".", name.slice(owner + 2, name.len())).as_str())
+    }
+    sb.push_str("(")
+    for i in 0..f.param_len {
+        let p = prog.params[usize.from_i64(f.param_start + i)]
+        sb.push_str(if i > 0 { ", " } else { "" })
+        sb.push_str(if p.is_inout { "inout " } else { "" })
+        sb.push_str(p.name.as_str())
+        if owner == 0 || !ast_str_eq(p.name.as_str(), "self") {
+            sb.push_str(String.concat(": ", ast_type_human_name(prog, p.ty).as_str()).as_str())
+        }
+    }
+    sb.push_str(")")
+    if f.ret_ty.kind != TypeKind.TyUnit {
+        sb.push_str(String.concat(" -> ", ast_type_human_name(prog, f.ret_ty).as_str()).as_str())
     }
     return sb.finish()
 }

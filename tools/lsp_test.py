@@ -139,7 +139,7 @@ hover = session([("hover", *at(APP, "return p.x", "norm"), {}), ("hover", *at(AP
                  ("definition", *at(APP, "println", "origin"), {}), ("definition", *at(APP, "x = x + 1", "x"), {})])
 assert hover[0] == [], hover[0]
 texts = [h["contents"]["value"] for h in hover[1:5]]
-assert "pub fn Point__norm(self: Point) -> i64" in texts[0], texts[0]
+assert "pub fn Point.norm(self) -> i64" in texts[0], texts[0]
 assert "let first: str" in texts[1], texts[1]
 assert "Point.x: i64" in texts[2], texts[2]
 assert "str.len() -> usize" in texts[3], texts[3]

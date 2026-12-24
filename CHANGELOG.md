@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [docs/upgrade-2.0.md](docs/upgrade-2.0.md) shows what to change in a program for 1.0.
 
 ### Added
+- `for (k, v) in map`, `map.keys()` and `map.values()`. A `Map` keeps the order in which its keys came, on every backend; a `remove` puts the last entry in the place of the one that left. It also takes less memory.
+- `std/collections` works with any type: `sort_by` (stable), `vec_map`, `vec_filter`, `vec_fold`, `vec_find` and more, `Deque<T>` and `Set<K>`.
 - `faroc verify` understands structs, enums, tuples, `Option`, `Result`, lists, text, integers of every width, `match`, `?`, `defer`, `old`, `forall`, `exists`, methods and `inout` parameters. It used to skip functions with any of them.
 - `faroc verify` shows the inputs that break a contract, and finds simple loop invariants that nobody wrote down.
 - `invariant` on `for i in a..=b`, `for x in list` and `for inout x in list`.
@@ -104,6 +106,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `Option<str>` where `Option<String>` is wanted, and the same inside `Result`, function types and generic structs, passed `faroc check` and then failed in the C compiler.
 - The text of an `f64` or `f32` gives the same number back when it is read: `0.1 + 0.2` is `0.30000000000000004`, not `0.3`. Different numbers could have the same text, also in JSON.
 - A program whose calls go too deep stops with `faro trap [stack]`, in tasks too. It used to die without a word. Threads have 8 MiB of stack on macOS too, where they had 512 KiB.
 - An arm after `_` in a `match`, and two parameters with one name, are errors of `faroc` (`E_UNREACHABLE_ARM`, `E_DUPLICATE_DEF`) and not of the C compiler.

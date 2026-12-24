@@ -11,7 +11,7 @@ Built-in types, capabilities, and methods in Phase 0a (`spec/std/phase0a_prelude
 
 ## Containers (`owned`)
 - `Vec<T>`: `Vec.new() uses [Alloc], Vec.with_capacity(capacity) uses [Alloc], .len(), .is_empty(), .push(inout self, take v) uses [Alloc], .pop(inout self) -> Option<T>, .at(i) -> Ref<T>, .at_mut(inout self, i) -> MutRef<T>, .take_at(inout self, i) -> T, .swap(inout self, i, j), .clear(inout self), .as_slice() -> Slice<T>`, `v[i]`, `v[i] = x`
-- `Map<K, V>`: `Map.new() uses [Alloc], .len(), .is_empty(), .contains(k) -> bool, .get(k) -> Option<Ref<V>>, .insert(inout self, take k, take v) -> Option<V> uses [Alloc], .remove(inout self, k) -> Option<V>`
+- `Map<K, V>`: `Map.new() uses [Alloc], .len(), .is_empty(), .contains(k) -> bool, .get(k) -> Option<Ref<V>>, .insert(inout self, take k, take v) -> Option<V> uses [Alloc], .remove(inout self, k) -> Option<V>, .keys() -> Vec<K> uses [Alloc], .values() -> Vec<V> uses [Alloc]`, `for (k, v) in m`
 
 ## Shared & Graph Store
 - `Shared<T>`: `Shared.new(take v) uses [Alloc], .get() -> Ref<T>, Shared.update(take s, f: fn(inout T)) -> Shared<T> uses [Alloc]`
