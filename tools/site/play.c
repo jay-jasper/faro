@@ -1,6 +1,7 @@
 /* The compiler for the playground, as one WebAssembly module without a libc: the runtime, the C code of
  * tools/site/play.faro with the compiler, and the few library functions that these two call. Built by
- * tools/site/build.py. The browser brings `host_write`, `host_exit` and `host_number`. */
+ * tools/site/build.py. The browser brings `host_write`, `host_exit`, `host_number` and
+ * `host_read`. */
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -21,6 +22,8 @@ void host_write(int fd, const char *data, size_t len);
 _Noreturn void host_exit(int code);
 /* Writes `value` with `digits` digits like %g, and returns the length. */
 size_t host_number(char *out, double value, int digits);
+/* The number that a text says. */
+double host_read(const char *text, size_t len);
 
 int errno;
 
@@ -104,7 +107,7 @@ size_t strlen(const char *s) {
     return n;
 }
 
-/* Knows what the runtime uses: %s %c %d %u %lld %llu %zu %.<n>g. */
+/* Knows what the runtime uses: %s %c %d %u %lld %llu %zu %.<n>g %.*g. */
 static size_t format(char *out, size_t max, const char *f, va_list args) {
     size_t n = 0;
     for (; *f != 0; f++) {
@@ -116,7 +119,12 @@ static size_t format(char *out, size_t max, const char *f, va_list args) {
             f++;
             if (*f == '.') {
                 digits = 0;
-                for (f++; *f >= '0' && *f <= '9'; f++) { digits = digits * 10 + (*f - '0'); }
+                f++;
+                if (*f == '*') {
+                    digits = va_arg(args, int);
+                    f++;
+                }
+                for (; *f >= '0' && *f <= '9'; f++) { digits = digits * 10 + (*f - '0'); }
             }
             bool is_long = *f == 'l';
             while (*f == 'l') { f++; }
@@ -173,6 +181,8 @@ int atexit(void (*fn)(void)) { (void)fn; return 0; }
 char *getenv(const char *name) { (void)name; return NULL; }
 time_t time(time_t *t) { (void)t; return 0; }
 clock_t clock(void) { return 0; }
+double strtod(const char *s, char **end) { (void)end; return host_read(s, strlen(s)); }
+float strtof(const char *s, char **end) { return (float)strtod(s, end); }
 unsigned long long strtoull(const char *s, char **end, int base) { (void)base; *end = (char *)(uintptr_t)s; return 0; }
 /* There are no files and there is no input. */
 FILE *fopen(const char *path, const char *mode) { (void)path; (void)mode; errno = ENOENT; return NULL; }

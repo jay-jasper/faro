@@ -71,6 +71,10 @@ fn main() {
 
 A closure that changes a variable around it gets `E_CLOSURE_WRITE`. In 1.0 such a change was lost. Give the new value back as the result of the closure.
 
+## A `Result` that nobody looks at
+
+A call that gives a `Result` cannot stand alone any more (`E_UNUSED_VALUE`), since its error would be lost. Use `?` or `match`, or write `let _ = save()` if it does not matter.
+
 ## Numbers that do not fit
 
 `+`, `-`, `*` and unary `-` stop the program when the result does not fit its type, for signed and unsigned types, and so do a division by zero and a shift by too many bits. In 1.0 they wrapped, or did something undefined. Hashes and random numbers that need to wrap say so:

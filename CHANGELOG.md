@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc test --verify` runs each contract on random inputs, shows one that breaks it, and tells how many wrong versions of the function the contract and the tests catch, and which not. `faroc audit --verify` shows the result.
 - `faroc test --json` reports a failed test and errors of the compiler as JSON too.
 - `faroc explain <code>` and the MCP tool `faro_explain` explain an error with a wrong and a right example. [spec/errors.md](spec/errors.md) has all of them, and `make test-errors` compiles the examples.
+- `E_UNUSED_VALUE` for a `Result` that nobody looks at, and for statements without an effect like `x == 5`. `E_UNREACHABLE_ARM` for arms of a `match` that never run.
 - `faroc help`, `faroc <command> --help`, and `faroc spec --ai`, which prints the language on a few pages for a model.
 - `String.fmt("{} {}", [a])` is an error while compiling, not while running.
 - `faroc audit` prints the audit view that the specification describes: types, signatures, comments, exact errors, capabilities, contracts and their proofs, `with` bindings and everything unsafe, without function bodies. `--json` gives the same facts to tools, and the MCP tool `faro_audit` takes a `path` as well as `code`. It used to print counts.
@@ -103,6 +104,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- The text of an `f64` or `f32` gives the same number back when it is read: `0.1 + 0.2` is `0.30000000000000004`, not `0.3`. Different numbers could have the same text, also in JSON.
+- A program whose calls go too deep stops with `faro trap [stack]`, in tasks too. It used to die without a word. Threads have 8 MiB of stack on macOS too, where they had 512 KiB.
+- An arm after `_` in a `match`, and two parameters with one name, are errors of `faroc` (`E_UNREACHABLE_ARM`, `E_DUPLICATE_DEF`) and not of the C compiler.
+- `faroc check` lists the errors of every function together with all type errors. An error of the checker of moves and capabilities used to be the only one shown.
 - A closure that changes a variable around it is an error (`E_CLOSURE_WRITE`). It changed its own copy, and the change was lost without a word.
 - `let` holds for fields, elements, `inout` arguments and methods that change their value (`E_IMMUTABLE_ASSIGN`). Only assignments to the whole variable were refused. `faroc check` offers the edit to `let mut`.
 - `let v = Vec.new()` and `let x = None`, whose type nothing gives, and constants such as `1 / 0` and `1 << 70` passed the checks and then failed in the C compiler.

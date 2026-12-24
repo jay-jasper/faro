@@ -252,6 +252,13 @@ struct ChkCtx {
     look_to_own: i64,
     // Generic functions that got a unique value.
     generic_calls: Vec<i64>,
+    // Writes to what does not change: the rest of the body is checked all the same.
+    writes: Vec<ChkWrite>,
+}
+
+struct ChkWrite {
+    msg: String,
+    line: i64,
 }
 
 fn chk_has_err(ctx: ChkCtx) -> bool {
@@ -1081,14 +1088,25 @@ fn chk_check_write(prog: Program, inout ctx: ChkCtx, place: i64, line: i64) uses
 fn chk_check_write_to(prog: Program, inout ctx: ChkCtx, name: str, line: i64) uses [Alloc] {
     let v = chk_find_var(ctx, name)
     let st = if v < 0 { chk_find_static_idx(prog, name) } else { -1 }
+    let mut msg = "".to_string()
     if v >= 0 && usize.from_i64(v) < ctx.fn_base {
-        chk_set_err(inout ctx, String.concat(["E_CLOSURE_WRITE: this closure has its own copy of '", name, "', so the change would be lost; give the new value back as the result, or change an 'inout' parameter"]), line, 0)
+        msg = String.concat(["E_CLOSURE_WRITE: this closure has its own copy of '", name, "', so the change would be lost; give the new value back as the result, or change an 'inout' parameter"])
     } else if v >= 0 && !ctx.vars[usize.from_i64(v)].is_mut && !name.starts_with("__with") {
         // The value of a `with` binding changes through its capability.
-        chk_set_err(inout ctx, String.concat(["E_IMMUTABLE_ASSIGN: cannot change '", name, "', which is not 'let mut'"]), line, 0)
+        msg = String.concat(["E_IMMUTABLE_ASSIGN: cannot change '", name, "', which is not 'let mut'"])
     } else if st >= 0 && !prog.statics[usize.from_i64(st)].is_mut {
-        chk_set_err(inout ctx, String.concat(["E_IMMUTABLE_ASSIGN: cannot change the static '", name, "', which is not 'static mut'"]), line, 0)
+        msg = String.concat(["E_IMMUTABLE_ASSIGN: cannot change the static '", name, "', which is not 'static mut'"])
     }
+    if msg.is_empty() {
+        return
+    }
+    for w in ctx.writes {
+        // One change mends them all.
+        if ast_str_eq(w.msg.as_str(), msg.as_str()) {
+            return
+        }
+    }
+    ctx.writes.push(ChkWrite(msg: msg, line: line))
 }
 
 // Whether a method call changes the value that it is called on.
@@ -2602,7 +2620,7 @@ fn chk_check_stmt_range(prog: Program, inout ctx: ChkCtx, start: i64, len: i64) 
 
 // `uniq` has the types whose values can only be moved; for a generic function that gets one, its type
 // parameters too. The generic functions that this one gives such a value to go to `generic_calls`.
-fn chk_check_fn_body(prog: Program, fdef: FnDef, uniq: Vec<String>, inout releases: Vec<ChkRelease>, inout generic_calls: Vec<i64>) -> CheckDiag uses [Alloc] {
+fn chk_check_fn_body(prog: Program, fdef: FnDef, uniq: Vec<String>, inout releases: Vec<ChkRelease>, inout generic_calls: Vec<i64>, inout writes: Vec<CheckDiag>) -> CheckDiag uses [Alloc] {
     if !fdef.is_closure {
         let is_infer = fdef.ret_ty.kind == TypeKind.TyNamed && ast_str_eq(fdef.ret_ty.name.as_str(), "__infer__")
         let is_never = fdef.ret_ty.kind == TypeKind.TyNamed && ast_str_eq(fdef.ret_ty.name.as_str(), "Never")
@@ -2650,6 +2668,7 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, uniq: Vec<String>, inout releas
         looks: 0,
         look_to_own: 0,
         generic_calls: Vec.new(),
+        writes: Vec.new(),
     )
     let mut pi: i64 = 0
     while pi < fdef.param_len {
@@ -2670,6 +2689,9 @@ fn chk_check_fn_body(prog: Program, fdef: FnDef, uniq: Vec<String>, inout releas
     for g in ctx.generic_calls {
         generic_calls.push(g)
     }
+    for w in ctx.writes {
+        writes.push(CheckDiag(msg: w.msg, line: if w.line > 0 { w.line - 1 } else { 0 }, col: 0, file: fdef.file_name))
+    }
     return CheckDiag(
         msg: ctx.err_msg,
         // Statements number lines from 1; declarations, editors and the JSON output from 0.
@@ -2683,10 +2705,13 @@ pub fn check_program_diag(prog: Program) -> CheckDiag uses [Alloc] {
     let mut typed = prog
     let _ = check_types(inout typed)
     let mut releases: Vec<ChkRelease> = Vec.new()
-    return chk_check_program(typed, inout releases)
+    let mut errs: Vec<CheckDiag> = Vec.new()
+    let whole = chk_check_program(typed, inout releases, inout errs)
+    return if whole.msg.is_empty() && !errs.is_empty() { errs[0] } else { whole }
 }
 
-fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDiag uses [Alloc] {
+// Gives the first error of the declarations. If they have none, `errs` gets those of the bodies.
+fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs: Vec<CheckDiag>) -> CheckDiag uses [Alloc] {
     let fw_diag = check_dep_cap_firewall(prog)
     if fw_diag.msg.len() > 0 {
         return fw_diag
@@ -2878,7 +2903,12 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
         let mut pi: i64 = 0
         while pi < fdef.param_len {
             let p = prog.params[usize.from_i64(fdef.param_start + pi)]
-            let perr = chk_check_type_ref(prog, p.ty, f_tparams)
+            let mut perr = chk_check_type_ref(prog, p.ty, f_tparams)
+            for before in 0..pi {
+                if !ast_str_eq(p.name.as_str(), "_") && ast_str_eq(p.name.as_str(), prog.params[usize.from_i64(fdef.param_start + before)].name.as_str()) {
+                    perr = chk_err_msg("E_DUPLICATE_DEF", "duplicate parameter", p.name.as_str())
+                }
+            }
             if perr.len() > 0 {
                 return CheckDiag(
                     msg: perr,
@@ -3066,10 +3096,10 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
         if !fdef.is_closure {
             // What the compiler writes itself passes on places of unique values.
             let own = if ast_str_eq(fdef.file_name.as_str(), ast_made_file()) { Vec.new() } else { uniq }
-            let mut bdiag = chk_check_fn_body(prog, fdef, own, inout releases, inout generic_calls)
+            let mut bdiag = chk_check_fn_body(prog, fdef, own, inout releases, inout generic_calls, inout errs)
             if bdiag.msg.len() > 0 {
                 bdiag.file = fdef.file_name
-                return bdiag
+                errs.push(bdiag)
             }
         }
         fni = fni + 1
@@ -3077,7 +3107,7 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
     // A generic function that gets a unique value must treat every value of its type parameters like one.
     let mut seen: Vec<bool> = Vec.with_capacity(prog.fns.len())
     let mut gi: usize = 0
-    while gi < generic_calls.len() {
+    while gi < generic_calls.len() && errs.is_empty() {
         let at = usize.from_i64(generic_calls[gi])
         gi = gi + 1
         while seen.len() <= at {
@@ -3093,11 +3123,12 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>) -> CheckDia
             all.push(t)
         }
         let mut none: Vec<ChkRelease> = Vec.new()
-        let mut bdiag = chk_check_fn_body(prog, fdef, all, inout none, inout generic_calls)
+        let mut same: Vec<CheckDiag> = Vec.new()
+        let mut bdiag = chk_check_fn_body(prog, fdef, all, inout none, inout generic_calls, inout same)
         if bdiag.msg.len() > 0 {
             bdiag.msg = String.concat([bdiag.msg.as_str(), " ('", fdef.name.as_str(), "' is called with a unique type)"])
             bdiag.file = fdef.file_name
-            return bdiag
+            errs.push(bdiag)
         }
     }
 
@@ -3118,13 +3149,45 @@ pub fn check_program_semantics(prog: Program) -> String uses [Alloc] {
 pub fn check_program_all(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
     let type_errs = check_types(inout prog)
     let mut releases: Vec<ChkRelease> = Vec.new()
-    let first = chk_check_program(prog, inout releases)
+    let mut errs: Vec<CheckDiag> = Vec.new()
+    let whole = chk_check_program(prog, inout releases, inout errs)
+    if whole.msg.len() > 0 && !ast_str_eq(whole.file.as_str(), ast_made_file()) {
+        return [whole]
+    }
+    let mut out: Vec<CheckDiag> = Vec.new()
+    for e in errs {
+        if !ast_str_eq(e.file.as_str(), ast_made_file()) {
+            out.push(e)
+        }
+    }
+    let bodies = out
+    for t in type_errs {
+        // Both may complain about the same place.
+        let mut is_new = true
+        for b in bodies {
+            is_new = is_new && !(b.line == t.line && ast_str_eq(b.file.as_str(), t.file.as_str()))
+        }
+        if is_new {
+            out.push(t)
+        }
+    }
+    // In the order of the source, for each file.
+    for i in 1..out.len() {
+        let mut j = i
+        while j > 0 && out[j].line < out[j - 1].line && ast_str_eq(out[j].file.as_str(), out[j - 1].file.as_str()) {
+            out.swap(j, j - 1)
+            j = j - 1
+        }
+    }
     // An error in code that the compiler made follows from one in the program.
-    if first.msg.len() > 0 && (type_errs.is_empty() || !ast_str_eq(first.file.as_str(), ast_made_file())) {
-        let mut out: Vec<CheckDiag> = Vec.new()
-        out.push(first)
+    if out.is_empty() && whole.msg.len() > 0 {
+        out.push(whole)
+    } else if out.is_empty() && !errs.is_empty() {
+        out.push(errs[0])
+    }
+    if !out.is_empty() {
         return out
     }
     chk_apply_releases(inout prog, releases)
-    return type_errs
+    return out
 }

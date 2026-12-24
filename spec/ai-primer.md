@@ -95,7 +95,7 @@ impl Lexer {
 
 - **Error sets**: `-> T ! E1 | E2` (enums only). Return value with `return v`, error with `fail e`.
 - `?` propagates only when callee's error set is a **subset** of caller's (no implicit conversion). Handle exhaustively with `match r { Ok(v) => ..., Err(E1.A) => ... }`.
-- **Traps/panics** (overflow, div-by-zero, OOB, contract violation, `assert`): unrecoverable abort (`@panic_handler` on bare metal).
+- **Traps/panics** (overflow, div-by-zero, OOB, too deep recursion, contract violation, `assert`): unrecoverable abort (`@panic_handler` on bare metal).
 - **Contracts**: `contract { require ... ensure ... onfail ... }` before function body; `invariant ...` in `struct`; `invariant ... decreases ...` on `while`; `invariant` on `for i in a..b`. Contract expressions must be pure; `old(e)` requires implicitly copyable `e`.
 - **Async**: no `async` keyword; functions with `uses [Async]` must be called with immediate `.await` (futures are not first-class values) or spawned inside `task.scope(|s| { s.spawn(|| { a = f().await }) }).await`. A task hands its result back by assigning to a variable around the scope. `s.spawn_parallel` uses another thread.
 

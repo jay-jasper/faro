@@ -87,6 +87,8 @@ struct TcCx {
     file: String,
     line: i64,
     errs: Vec<CheckDiag>,
+    // The arms that `tc_lower_rows` found a value for.
+    arms: Vec<i64>,
 }
 
 // Built-in methods as `name=params|result`. `Type:name` has no receiver value, `Type.name` has one.
@@ -1062,6 +1064,7 @@ fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Ve
     }
     if col == rows[0].pats.len() {
         let arm = prog.match_arms[usize.from_i64(rows[0].arm)]
+        cx.arms.push(rows[0].arm)
         let mut ids = rows[0].lets
         let mut i: i64 = 0
         while !is_expr && i < arm.body_len {
@@ -1181,6 +1184,54 @@ fn tc_arm_with(inout prog: Program, arm: MatchArm, body: TcBody, is_expr: bool) 
 }
 
 // The lowered form of a match on `scrut`, or nothing to do when `ids` and `tail` come back empty.
+// Whether an expression may do more than to give a value.
+fn tc_does(k: ExprKind) -> bool {
+    return match k {
+        ExprKind.ExprInt => false,
+        ExprKind.ExprFloat => false,
+        ExprKind.ExprBool => false,
+        ExprKind.ExprStr => false,
+        ExprKind.ExprIdent => false,
+        ExprKind.ExprUnary => false,
+        ExprKind.ExprBinary => false,
+        ExprKind.ExprCast => false,
+        ExprKind.ExprField => false,
+        ExprKind.ExprIndex => false,
+        ExprKind.ExprStructLit => false,
+        ExprKind.ExprEnumLit => false,
+        ExprKind.ExprArray => false,
+        _ => true,
+    }
+}
+
+fn tc_takes_all(prog: Program, arm: MatchArm) -> bool {
+    if arm.pat_id < 0 {
+        return arm.pat_kind == 0
+    }
+    let k = prog.pats[usize.from_i64(arm.pat_id)].kind
+    return k == 0 || k == 8
+}
+
+fn tc_dead_arm(prog: Program, inout cx: TcCx, n: i64) uses [Alloc] {
+    tc_err(prog, inout cx, -1, tc_cat("E_UNREACHABLE_ARM: arm ", (n + 1).to_string().as_str(), " of this match never runs; the arms before it take all of its values", "", ""))
+}
+
+// An arm after one that takes everything, or after the same pattern. A last `_` that has nothing
+// left to take is no mistake.
+fn tc_dead_arms(prog: Program, inout cx: TcCx, arm_start: i64, arm_len: i64) uses [Alloc] {
+    for j in 1..arm_len {
+        let b = prog.match_arms[usize.from_i64(arm_start + j)]
+        for i in 0..j {
+            let a = prog.match_arms[usize.from_i64(arm_start + i)]
+            let same = a.pat_id < 0 && b.pat_id < 0 && a.pat_kind == b.pat_kind && a.pat_int == b.pat_int && ast_str_eq(a.pat_enum.as_str(), b.pat_enum.as_str()) && ast_str_eq(a.pat_variant.as_str(), b.pat_variant.as_str())
+            if same || tc_takes_all(prog, a) {
+                tc_dead_arm(prog, inout cx, j)
+                return
+            }
+        }
+    }
+}
+
 fn tc_lower_match(inout prog: Program, inout cx: TcCx, scrut_id: i64, scrut: str, arm_start: i64, arm_len: i64, is_expr: bool) -> TcBody uses [Alloc] {
     let mut deep = false
     let mut names_whole = false
@@ -1215,7 +1266,18 @@ fn tc_lower_match(inout prog: Program, inout cx: TcCx, scrut_id: i64, scrut: str
     if names_whole {
         before.push(p_make_let(inout prog, vals[0], false, scrut_id, line))
     }
+    let n_errs = cx.errs.len()
+    cx.arms = Vec.new()
     let rest = tc_lower_rows(inout prog, inout cx, vals, tys, rows, is_expr, line, if names_whole { -1 } else { scrut_id })
+    for n in 0..arm_len {
+        let mut runs = cx.errs.len() > n_errs || tc_takes_all(prog, prog.match_arms[usize.from_i64(arm_start + n)])
+        for a in cx.arms {
+            runs = runs || a == arm_start + n
+        }
+        if !runs {
+            tc_dead_arm(prog, inout cx, n)
+        }
+    }
     let mut ri: usize = 0
     while ri < rest.ids.len() {
         before.push(rest.ids[ri])
@@ -2301,6 +2363,12 @@ fn tc_fill_body(inout prog: Program, from: usize, by: i64) uses [Alloc] {
     while i < prog.exprs.len() {
         if prog.exprs[i].kind == ExprKind.ExprCall && ast_str_eq(prog.exprs[i].name.as_str(), "__task_body") {
             prog.exprs[i] = prog.exprs[usize.from_i64(by)]
+            for k in 0..prog.stmts.len() {
+                if prog.stmts[k].kind == StmtKind.StmtExpr && prog.stmts[k].expr == i64.from_usize(i) {
+                    // A task may give a value that nobody wants.
+                    prog.stmts[k].name = "task".to_string()
+                }
+            }
             return
         }
         i = i + 1
@@ -3654,6 +3722,7 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
             return both
         },
         ExprKind.ExprMatch => {
+            tc_dead_arms(prog, inout cx, e.arg_start, e.arg_len)
             let in_place = tc_match_in_place(inout prog, inout cx, e.left, e.arg_start, e.arg_len, true, cx.line)
             if in_place >= 0 {
                 tc_replace(inout prog, expr_id, in_place)
@@ -3869,6 +3938,7 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             cx.ret_seen = if cx.ret_seen.len() == 0 { have } else { tc_join(cx.ret_seen.as_str(), have.as_str()) }
         },
         StmtKind.StmtMatch => {
+            tc_dead_arms(prog, inout cx, s.arm_start, s.arm_len)
             let block = tc_match_in_place(inout prog, inout cx, s.expr, s.arm_start, s.arm_len, false, s.line)
             if block >= 0 {
                 let whole = p_make_stmt_simple(inout prog, StmtKind.StmtExpr, block, s.line)
@@ -3908,7 +3978,13 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             cx.in_unsafe = was_unsafe
         },
         StmtKind.StmtExpr => {
-            let _ = tc_expr(inout prog, inout cx, s.expr, "?")
+            let does = s.expr < 0 || s.name.len() > 0 || tc_does(prog.exprs[usize.from_i64(s.expr)].kind)
+            let t = tc_expr(inout prog, inout cx, s.expr, "?")
+            if !does {
+                tc_err(prog, inout cx, s.expr, "E_UNUSED_VALUE: nothing uses this value, and it has no effect".to_string())
+            } else if ast_str_eq(tc_head(t.as_str()), "Result") {
+                tc_err(prog, inout cx, s.expr, "E_UNUSED_VALUE: nobody sees whether this failed; use '?', match on it, or write 'let _ = ' before it".to_string())
+            }
         },
         StmtKind.StmtBreak => {},
         StmtKind.StmtContinue => {},
@@ -3964,6 +4040,7 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
         file: "".to_string(),
         line: 1,
         errs: Vec.new(),
+        arms: Vec.new(),
     )
     let mut i: usize = 0
     while i < prog.fns.len() {

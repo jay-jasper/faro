@@ -10,4 +10,5 @@ int atexit(void (*)(void));
 char *getenv(const char *);
 unsigned long long strtoull(const char *, char **, int);
 double strtod(const char *, char **);
+float strtof(const char *, char **);
 void qsort(void *, size_t, size_t, int (*)(const void *, const void *));

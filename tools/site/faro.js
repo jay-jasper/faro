@@ -37,6 +37,7 @@ export async function loadCompiler(module) {
             __stack_pointer: sp,
             host_write: (_, at, n) => { said += text.decode(new Uint8Array(memory.buffer, at, n)); },
             host_exit: (code) => { throw new Exit(code); },
+            host_read: (at, n) => Number(text.decode(new Uint8Array(memory.buffer, at, n))),
             host_number: (at, value, digits) => new TextEncoder().encodeInto(general(value, digits), new Uint8Array(memory.buffer, at, 40)).written,
         };
         for (let size = 1024; ; size *= 2) {

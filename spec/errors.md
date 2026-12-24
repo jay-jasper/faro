@@ -1298,6 +1298,38 @@ fn main() {
 }
 ```
 
+## E_UNREACHABLE_ARM
+
+An arm of a `match` never runs, because the arms before it take all of its values: it repeats a pattern, or stands after `_`. A last `_` may stand after arms that take everything already.
+
+Wrong:
+
+```faro
+fn name(n: i64) -> str {
+    return match n {
+        1 => "one",
+        _ => "many",
+        2 => "two",
+    }
+}
+
+fn main() { println(name(2)) }
+```
+
+Right:
+
+```faro
+fn name(n: i64) -> str {
+    return match n {
+        1 => "one",
+        2 => "two",
+        _ => "many",
+    }
+}
+
+fn main() { println(name(2)) }
+```
+
 ## E_UNSAFE_REQUIRED
 
 Raw memory, hardware registers and C functions can break what the compiler promises. The call stands in `unsafe { ... }`, which `faroc audit` lists.
@@ -1320,6 +1352,37 @@ fn poke(at: usize) uses [Hardware] {
 }
 
 fn main() { }
+```
+
+## E_UNUSED_VALUE
+
+A statement gives a value that nothing uses. If it is a `Result`, nobody sees whether the call failed: use `?`, `match`, or `let _ = ...` to say that it does not matter. Otherwise the statement does nothing, like `x == 5` for `x = 5`.
+
+Wrong:
+
+```faro
+fn save(n: i64) -> Result<(), str> {
+    return if n > 0 { Ok(()) } else { Err("nothing to save") }
+}
+
+fn main() {
+    save(0)
+}
+```
+
+Right:
+
+```faro
+fn save(n: i64) -> Result<(), str> {
+    return if n > 0 { Ok(()) } else { Err("nothing to save") }
+}
+
+fn main() {
+    match save(0) {
+        Ok(_) => println("saved"),
+        Err(why) => println(why),
+    }
+}
 ```
 
 ## E_USE_AFTER_MOVE

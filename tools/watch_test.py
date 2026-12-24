@@ -106,6 +106,20 @@ def run(*cmd, code=0, **kw):
     return p
 
 
+def test_full_stack():
+    head = "fn deep(n: i64) -> i64 {\n    if n == 0 { return 0 }\n    return 1 + deep(n - 1)\n}\n"
+    wait = "fn late(n: i64) -> i64 uses [Async, Clock] {\n    Clock.sleep_ms(1).await\n    return deep(n)\n}\n"
+    print_t = "println(t.to_string().as_str())"
+    for name, main in (
+        ("main", "let mut t = deep(100000)\nPRINT\nt = deep(100000000)\nPRINT"),
+        ("thread", "let mut t = 0\ntask.scope(|s| { s.spawn_parallel(|| { t = deep(20000) }) })\nPRINT\ntask.scope(|s| { s.spawn_parallel(|| { t = deep(100000000) }) })\nPRINT"),
+        ("task", "let mut t = 0\ntask.scope(|s| { s.spawn(|| { t = late(5000).await }) })\nPRINT\ntask.scope(|s| { s.spawn(|| { t = late(100000000).await }) })\nPRINT"),
+    ):
+        (WORK / f"full_{name}.faro").write_text(head + wait + "fn main() {\n" + main.replace("PRINT", print_t) + "\n}\n")
+        p = run(FAROC, "run", "--rt", ROOT / "runtime", f"full_{name}.faro", code=101)
+        assert p.stdout.count("\n") == 1 and "faro trap [stack]" in p.stderr, (name, p)
+
+
 def test_coverage():
     (WORK / "src").mkdir()
     (WORK / "tests").mkdir()
@@ -174,6 +188,7 @@ shutil.rmtree(WORK, ignore_errors=True)
 WORK.mkdir(parents=True)
 test_coverage()
 test_run_uses_the_terminal()
+test_full_stack()
 test_profile()
 debuggers = [d for d in ("lldb", "gdb") if shutil.which(d)]
 for d in debuggers:

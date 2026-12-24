@@ -3133,6 +3133,53 @@ fn test_writes_need_a_mutable_place() {
 }
 
 @test
+fn test_arms_and_values_without_use() {
+    let wrong = [
+        ("fn main() { match 5 { 1 => { }, _ => { }, 5 => { } } }", "E_UNREACHABLE_ARM: arm 3"),
+        ("fn main() { let n = match 5 { 5 => 1, 5 => 2, _ => 3 } }", "E_UNREACHABLE_ARM: arm 2"),
+        ("fn f(o: Option<i64>) -> i64 { return match o { x => 1, None => 2 } }", "E_UNREACHABLE_ARM: arm 2"),
+        ("fn f(o: Option<Option<i64>>) -> i64 { return match o { Some(Some(_)) => 1, Some(x) => 2, Some(None) => 3, None => 4 } }", "E_UNREACHABLE_ARM: arm 3"),
+        ("fn f(s: str) -> i64 { return match s { \"a\" => 1, \"a\" => 2, _ => 3 } }", "E_UNREACHABLE_ARM: arm 2"),
+        ("fn may() -> Result<i64, str> { return Ok(1) }\nfn f() { may() }", "E_UNUSED_VALUE: nobody sees"),
+        ("fn may() -> Result<i64, str> { return Ok(1) }\nfn f(b: bool) { if b { may() } }", "E_UNUSED_VALUE: nobody sees"),
+        ("fn f(n: i64) { n == 5 }", "E_UNUSED_VALUE: nothing uses"),
+        ("fn f(n: i64) { n }", "E_UNUSED_VALUE: nothing uses"),
+        ("fn f(a: i64, a: i64) { }", "E_DUPLICATE_DEF: duplicate parameter a"),
+    ]
+    for (code, want) in wrong {
+        let json = helper_check_json(code)
+        if !json.as_str().contains(want) {
+            println(String.concat([code, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    let right = [
+        "fn f(o: Option<i64>) -> i64 { return match o { Some(_) => 1, None => 2, _ => 3 } }",
+        "fn f(o: Option<Option<i64>>) -> i64 { return match o { Some(Some(_)) => 1, Some(None) => 2, None => 3, _ => 4 } }",
+        "fn f(o: Option<bool>) -> i64 { return match o { Some(true) => 1, Some(false) => 2, None => 3 } }",
+        "fn may() -> Result<i64, str> { return Ok(1) }\nfn f() { let _ = may() }",
+        "fn f(_: i64, _: i64) { }",
+        "fn f(k: i64) uses [Alloc, Async] { task.scope(|s| { s.spawn_parallel(|| 3 * k)\n s.spawn(|| k) }).await }",
+    ]
+    for code in right {
+        assert(helper_check_json(code) == "ok")
+    }
+}
+
+@test
+fn test_check_reports_every_function() {
+    let mut prog = program_new()
+    parse_into_program("fn a(v: Vec<i64>) uses [Alloc] { v.push(4) }\nfn b() uses [Alloc] {\n    let xs: Vec<i64> = []\n    xs.push(2)\n    xs.push(3)\n    let n = 1\n    n = 2\n    nope(3)\n}\nfn c() -> i64 { return true }\nfn d() { let y = zz }\nfn e() -> i64 { let q = 1 }\nfn main() { let s: str = 5 }", inout prog)
+    let want = [(0, "E_IMMUTABLE_ASSIGN: cannot change 'v'"), (3, "E_IMMUTABLE_ASSIGN: cannot change 'xs'"), (6, "E_IMMUTABLE_ASSIGN: cannot change 'n'"), (7, "E_UNDEFINED_IDENT"), (9, "E_RET_MISMATCH"), (10, "E_UNDEFINED_IDENT"), (11, "E_MISSING_RETURN"), (12, "E_TYPE_MISMATCH")]
+    let errs = check_program_all(inout prog)
+    assert(errs.len() == want.len())
+    for i in 0..want.len() {
+        let (line, code) = want[i]
+        assert(errs[i].line == line && errs[i].msg.as_str().starts_with(code))
+    }
+}
+
+@test
 fn test_rustisms_and_their_fixes() {
     // The code, a program, and what the fix puts in; the rest has no fix, or one that is not enough.
     let mended = [

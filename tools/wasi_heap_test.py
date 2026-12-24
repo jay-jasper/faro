@@ -268,6 +268,11 @@ class Gen:
             if v == v and abs(v) != float("inf"):
                 text = repr(v)
                 self.lines.append(f"println(({text if '.' in text or 'e' in text else text + '.0'}).to_string().as_str())")
+            v = struct.unpack("<f", struct.pack("<I", r.getrandbits(32)))[0]
+            if v == v and abs(v) != float("inf"):
+                name = self.fresh("small")
+                self.lines.append(f"let {name}: f32 = {v!r}")
+                self.lines.append(f"println({name}.to_string().as_str())")
 
     def show(self):
         out = []

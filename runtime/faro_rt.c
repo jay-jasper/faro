@@ -703,6 +703,10 @@ FaroStr faro_str_from_f32(float val) {
     }
     char buf[64];
     int n = snprintf(buf, sizeof(buf), "%.7g", (double)val);
+    /* More digits where these do not give the same number back. */
+    for (int p = 8; p <= 9 && n >= 0 && strtof(buf, NULL) != val; p += 1) {
+        n = snprintf(buf, sizeof(buf), "%.*g", p, (double)val);
+    }
     if (n < 0) {
         faro_trap("format", "failed to format f32", __FILE__, (uint32_t)__LINE__);
     }
@@ -718,6 +722,9 @@ FaroStr faro_str_from_f64(double val) {
     }
     char buf[64];
     int n = snprintf(buf, sizeof(buf), "%.15g", val);
+    for (int p = 16; p <= 17 && n >= 0 && strtod(buf, NULL) != val; p += 1) {
+        n = snprintf(buf, sizeof(buf), "%.*g", p, val);
+    }
     if (n < 0) {
         faro_trap("format", "failed to format f64", __FILE__, (uint32_t)__LINE__);
     }
@@ -2824,8 +2831,69 @@ static void faro_prof_watch(bool is_on) {
 }
 #endif
 
+#define FARO_ALT_STACK ((size_t)64u * 1024u)
+#define FARO_THREAD_STACK ((size_t)8u * 1024u * 1024u)
+
+/* The stack of this thread: where it began, and how far it may go. */
+static _Thread_local uintptr_t faro_stack_top;
+static _Thread_local size_t faro_stack_size;
+
+#if !defined(FARO_ASAN) && !defined(FARO_TSAN)
+static void faro_on_bad_memory(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    const uintptr_t at = (uintptr_t)info->si_addr;
+    bool is_stack = at < faro_stack_top && faro_stack_top - at <= faro_stack_size + FARO_ALT_STACK;
+#if FARO_FIBERS
+    if (faro_loop != NULL && faro_loop->cur != NULL && faro_loop->cur->map != NULL) {
+        const uintptr_t guard = (uintptr_t)faro_loop->cur->map;
+        is_stack = at >= guard && at - guard < (uintptr_t)sysconf(_SC_PAGESIZE);
+    }
+#endif
+    if (is_stack) {
+        static const char text[] = "faro trap [stack]: the stack is full; calls go too deep\n";
+        ssize_t wrote = write(2, text, sizeof(text) - 1u);
+        (void)wrote;
+        _exit(101);
+    }
+    /* Something else, from `unsafe` or from C: it happens again, now without this handler. */
+    (void)signal(sig, SIG_DFL);
+}
+#endif
+
+/* A full stack leaves no room for a handler, which therefore gets `alt`. NULL ends its use. */
+static void faro_watch_stack(void *alt, const void *top, size_t size) {
+    faro_stack_top = (uintptr_t)top;
+    faro_stack_size = size;
+#if !defined(FARO_ASAN) && !defined(FARO_TSAN)
+    stack_t st;
+    memset(&st, 0, sizeof(st));
+    st.ss_sp = alt;
+    st.ss_size = FARO_ALT_STACK;
+    st.ss_flags = alt == NULL ? SS_DISABLE : 0;
+    (void)sigaltstack(&st, NULL);
+#else
+    (void)alt;
+#endif
+}
+
+static void faro_watch_main_stack(const void *top, size_t size) {
+    static char alt[FARO_ALT_STACK];
+    faro_watch_stack(alt, top, size);
+#if !defined(FARO_ASAN) && !defined(FARO_TSAN)
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    act.sa_sigaction = faro_on_bad_memory;
+    act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    (void)sigemptyset(&act.sa_mask);
+    (void)sigaction(SIGSEGV, &act, NULL);
+    (void)sigaction(SIGBUS, &act, NULL);
+#endif
+}
+
 static void *faro_parallel_worker(void *raw) {
     FaroParallelArg *arg = (FaroParallelArg *)raw;
+    char alt[FARO_ALT_STACK];
+    faro_watch_stack(alt, alt + sizeof(alt), FARO_THREAD_STACK);
     /* The first use of thread-local memory may allocate, and the profile timer must not do that. */
     faro_prof_top = NULL;
     faro_prof_allow(true);
@@ -2840,6 +2908,7 @@ static void *faro_parallel_worker(void *raw) {
     }
     faro_loop_close();
     faro_prof_watch(false);
+    faro_watch_stack(NULL, NULL, 0u);
     atomic_store_explicit(&arg->is_done, true, memory_order_release);
     return NULL;
 }
@@ -2914,8 +2983,17 @@ void faro_task_scope_spawn_parallel(FaroTaskScope *scope, FaroTaskFn fn, void *e
     arg->env = env;
     atomic_init(&arg->is_done, false);
 
+    /* macOS gives a thread 512 KiB if nobody asks for more. */
+    pthread_attr_t attr;
+    const bool has_attr = pthread_attr_init(&attr) == 0;
+    if (has_attr) {
+        (void)pthread_attr_setstacksize(&attr, FARO_THREAD_STACK);
+    }
     faro_prof_allow(false);
-    int made = pthread_create(&arg->tid, NULL, faro_parallel_worker, arg);
+    int made = pthread_create(&arg->tid, has_attr ? &attr : NULL, faro_parallel_worker, arg);
+    if (has_attr) {
+        (void)pthread_attr_destroy(&attr);
+    }
     faro_prof_allow(true);
     if (made != 0) {
         faro_rt_free(arg);
@@ -3967,6 +4045,7 @@ void faro_rt_set_args(int argc, char **argv) {
         lim.rlim_cur = lim.rlim_max < want ? lim.rlim_max : want;
         (void)setrlimit(RLIMIT_STACK, &lim);
     }
+    faro_watch_main_stack(&lim, lim.rlim_cur < want ? (size_t)lim.rlim_cur : (size_t)want);
 #endif
 }
 
