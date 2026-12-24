@@ -2130,6 +2130,25 @@ fn test_verify_reports_inputs_and_found_invariants() {
     assert(helper_verify(up, false).as_str().contains("PROVED (Z3, @total)\n  found for the loop in line 7: invariant i <= n && i >= 0\n"))
 }
 
+@test
+fn test_verify_looks_at_invariants_without_a_contract() {
+    if !verify_z3_available() {
+        return
+    }
+    let up = "fn up(n: i64) -> i64 {\n    let mut i: i64 = 0\n    while i < n invariant i >= 0 { i = i + 1 }\n    return i\n}\nfn plain(n: i64) -> i64 { return up(n) }\n"
+    // The second time the proof comes from the cache.
+    for i in 0..2 {
+        assert(helper_verify(up, false).as_str().contains("verify up ... PROVED (Z3"))
+        assert(helper_verify(up, false).as_str().contains("verify result: 1 proved; 0 failed; 0 skipped"))
+    }
+    let late = helper_replace(up, "i >= 0", "i >= 1")
+    assert(helper_verify(late.as_str(), false).as_str().contains("verify up ... FAILED (loop invariant does not hold on entry, line 3)"))
+    let inner = "fn f(xs: Vec<i64>, on: bool) {\n    let mut s: i64 = 0\n    if on {\n        for x in xs invariant s == 0 { s = s + 1 }\n    }\n}\n"
+    assert(helper_verify(inner, false).as_str().contains("verify f ... FAILED (loop invariant is not preserved, line 4)"))
+    let inside = "fn f(n: i64) {\n    let run = |k: i64| {\n        for j in 0..k invariant j <= n { }\n    }\n    run(n)\n}\n"
+    assert(helper_verify(inside, false).as_str().contains("verify closure in line 2 ... "))
+}
+
 fn helper_audit(old_src: str, new_src: str) -> String uses [Alloc, Clock, Env, Fs, Process] {
     let mut a = program_new()
     parse_into_program(old_src, inout a)

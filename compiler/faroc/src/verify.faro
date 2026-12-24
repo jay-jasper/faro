@@ -3325,6 +3325,19 @@ fn vfy_mark_rest(prog: Program, proved: Vec<String>, first: usize) -> Vec<i64> u
     return out_marks
 }
 
+fn vfy_states_invariant(prog: Program, f: FnDef) -> bool uses [Alloc] {
+    let mut body = AvBody(exprs: Vec.new(), stmts: Vec.new())
+    // Without the names of the functions, a closure is not part of the body: it is judged by itself.
+    av_walk_stmts(prog, Map.new(), f.body_stmt_start, f.body_stmt_len, inout body)
+    for sid in body.stmts {
+        let s = prog.stmts[usize.from_i64(sid)]
+        if s.kind != StmtKind.StmtMatch && s.arm_len > 0 {
+            return true
+        }
+    }
+    return false
+}
+
 fn verify_run_z3_opts(
     prog: Program,
     use_cache: bool,
@@ -3349,10 +3362,11 @@ fn verify_run_z3_opts(
         let f = prog.fns[fi]
         let this = fi
         fi = fi + 1
-        if f.ens_len <= 0 && !f.is_total && !(bitvec_mode && f.req_len > 0) {
+        if f.ens_len <= 0 && !f.is_total && !(bitvec_mode && f.req_len > 0) && !vfy_states_invariant(prog, f) {
             continue
         }
-        let name = f.name.as_str()
+        let shown = if f.is_closure { tc_cat("closure in line ", (f.decl_line + 1).to_string().as_str(), "", "", "") } else { f.name }
+        let name = shown.as_str()
         let mut ctx = vfy_generate(prog, this, bitvec_mode, false, Vec.new(), Vec.new())
         let mut lost = ctx.unsupported || ctx.no_measure || (f.is_total && vfy_in_call_cycle(prog, this, ctx.called_fns, bitvec_mode))
         let mut found = "".to_string()
@@ -3381,7 +3395,7 @@ fn verify_run_z3_opts(
 
         let script = vfy_script_of(ctx)
         let facts = ctx.facts.finish()
-        let cpath = vfy_cache_of(name, script.as_str())
+        let cpath = vfy_cache_of(f.name.as_str(), script.as_str())
         let mut cached = false
         if use_cache && res.len() == 0 {
             res = vfy_read_cache(cpath.as_str())

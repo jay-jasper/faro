@@ -440,7 +440,7 @@ fn main() {
 
 ## 4. Tier 3 Z3 Contract Verification (`faroc verify`)
 
-`faroc verify` proves functions that carry a `contract { ... }` block or `@total`. It translates them to SMT-LIB and runs `z3`:
+`faroc verify` proves functions that carry a `contract { ... }` block, `@total` or a loop with an `invariant`. It translates them to SMT-LIB and runs `z3`:
 
 ```bash
 faroc verify std/core
