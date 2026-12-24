@@ -53,9 +53,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-vectors test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
+.PHONY: test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-vectors test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
+check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
 
 build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h
 	@mkdir -p build
@@ -148,6 +148,10 @@ test-examples: build/faroc
 	./build/faroc test --rt runtime -o build/test_gui_demo examples/gui_demo
 	./build/faroc build --rt runtime -o build/production_service examples/production_service
 	./build/production_service --help >/dev/null
+
+# Boots the bare-metal example, where QEMU and a cross compiler are.
+test-qemu: build/faroc
+	python3 tools/qemu_test.py
 
 test-verify-doc: build/faroc
 	@mkdir -p build
