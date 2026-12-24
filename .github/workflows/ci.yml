@@ -30,7 +30,7 @@ jobs:
         run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
       - name: Bootstrap faroc, verify 3-stage fixed point, and run all std + compiler tests
-        run: make check-all && make clean
+        run: make -k check-all && make clean
 
       - name: Programs are not slower than with the last release
         run: |

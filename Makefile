@@ -7,6 +7,8 @@ else
 SAN_ENV := UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 endif
 PREFIX ?= /usr/local
+# For the bare-metal example, which has ARM64 instructions in it.
+ARM64_CC ?= $(if $(filter arm64 aarch64,$(shell uname -m)),$(CC),clang --target=aarch64-none-elf)
 DIST_VERSION ?= 2.0.0
 
 COMPILER_SRCS := \
@@ -139,7 +141,7 @@ test-examples: build/faroc
 	./build/faroc check examples/verified_ai
 	./build/faroc check examples/verified_loops
 	./build/faroc emit-c --freestanding -o build/uart_demo.c examples/baremetal_qemu_arm64/uart_demo.faro
-	$(CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/uart_demo.c -o build/uart_demo.o
+	$(ARM64_CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/uart_demo.c -o build/uart_demo.o
 	./build/faroc test --rt runtime -o build/test_api_server examples/api_server
 	./build/faroc test --rt runtime -o build/test_csv_cli examples/csv_cli
 	./build/faroc test --rt runtime -o build/test_production_service examples/production_service
