@@ -2557,7 +2557,7 @@ fn p_parse_with(inout p: Parser, inout prog: Program, line: i64) -> i64 {
         }
         p_mark_pos(inout prog, at)
         let n = i64.from_usize(prog.stmts.len())
-        let name = p_numbered("__with", n)
+        let name = p_numbered(String.concat(["__with", cap.as_str(), "_"]).as_str(), n)
         let is_place = is_inout || prog.exprs[usize.from_i64(value)].kind == ExprKind.ExprIdent
         let bind = p_make_let(inout prog, name.as_str().to_string(), true, value, line)
         if is_place {

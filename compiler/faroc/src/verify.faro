@@ -709,13 +709,10 @@ fn vfy_arith(inout ctx: VfyCtx, op: str, l: str, r: str, k: TypeKind, eid: i64) 
     }
 
     let mut bv_op = "bvadd"
-    let mut bv_ovf = if signed { "bvsaddo" } else { "bvuaddo" }
     if op.byte_at(0) == 0x2D {
         bv_op = "bvsub"
-        bv_ovf = if signed { "bvssubo" } else { "bvusubo" }
     } else if op.byte_at(0) == 0x2A {
         bv_op = "bvmul"
-        bv_ovf = if signed { "bvsmulo" } else { "bvumulo" }
     }
     let mut t = vfy_wrap_binary(op.slice(0, 1), l, r)
     if ctx.bitvec {
@@ -726,7 +723,10 @@ fn vfy_arith(inout ctx: VfyCtx, op: str, l: str, r: str, k: TypeKind, eid: i64) 
     }
     let mut fits = vfy_range(ctx, t.as_str(), k)
     if ctx.bitvec && vfy_bits(k) == 64 {
-        fits = vfy_wrap_unary("not", vfy_wrap_binary(bv_ovf, l, r).as_str())
+        // The same as with twice the bits. Z3 has operators for this, under names that depend on its version.
+        let wide = if signed { "(_ sign_extend 64)" } else { "(_ zero_extend 64)" }
+        let exact = vfy_wrap_binary(bv_op, vfy_wrap_unary(wide, l).as_str(), vfy_wrap_unary(wide, r).as_str())
+        fits = vfy_wrap_binary("=", vfy_wrap_unary(wide, t.as_str()).as_str(), exact.as_str())
     }
     vfy_ob(inout ctx, 2, vfy_wrap_unary("not", fits.as_str()).as_str(), eid, -1)
     // The check stays in the program unless the obligation above is proved.
@@ -3437,7 +3437,7 @@ fn verify_run_z3_opts(
             vfy_append_line(inout rep_sb, "verify ", name, " ... FAILED (@total loop/recursion unproved)\n")
             failed = failed + 1
         } else {
-            vfy_append_line(inout rep_sb, "verify ", name, " ... SKIPPED (non-linear/loop)\n")
+            vfy_append_line(inout rep_sb, "verify ", name, if res.is_empty() && ctx.obs.len() > 0 { " ... SKIPPED (no answer from Z3)\n" } else { " ... SKIPPED (non-linear/loop)\n" })
             skipped = skipped + 1
         }
     }

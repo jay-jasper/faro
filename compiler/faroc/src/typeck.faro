@@ -92,7 +92,7 @@ struct TcCx {
 // Built-in methods as `name=params|result`. `Type:name` has no receiver value, `Type.name` has one.
 // `$0` and `$1` are the type arguments of the receiver, `#` is any integer.
 fn tc_builtin_sigs() -> str {
-    return "Slice:empty=|Slice<?>;String:concat=?,..|String;str:concat=?,..|String;Vec:new=|Vec<?>;Vec:with_capacity=#|Vec<?>;StringBuilder:new=|StringBuilder;Map:new=|Map<?, ?>;AtomicI64:new=i64|AtomicI64;MutexI64:new=i64|MutexI64;ChanI64:new=|ChanI64;ChanStr:new=|ChanStr;Task:scope_begin=|TaskScope;Task:scope_end=TaskScope|();Task:spawn_parallel=TaskScope,?,?|();Task:spawn=TaskScope,?,?|();Env:args=|Vec<String>;Env:temp_dir=|String;Env:current_dir=|Result<String, IoErr>;Env:var=str|Option<String>;Fs:read_to_string=str|Result<String, IoErr>;Fs:read_dir=str|Result<Vec<String>, IoErr>;Fs:write=str,str|Result<(), IoErr>;Fs:append=str,str|Result<(), IoErr>;Fs:rename=str,str|Result<(), IoErr>;Fs:file_size=str|Result<i64, IoErr>;Fs:create_dir_all=str|Result<(), IoErr>;Fs:remove_file=str|Result<(), IoErr>;Fs:remove_dir=str|Result<(), IoErr>;Fs:exists=str|bool;Fs:is_dir=str|bool;Io:print=str|();Io:eprint=str|();Io:read_line=|Option<String>;Io:read_exact=i64|Option<String>;Io:exit=i32|!;Process:exec=str,Vec<String>|Result<ProcessOutput, IoErr>;Process:run=str,Vec<String>|Result<i32, IoErr>;Process:install_sigint_handler=|();Process:should_exit=|bool;Clock:now_unix_ms=|i64;Clock:monotonic_ns=|i64;Clock:sleep_ms=i64|();Rand:bytes=usize|Vec<u8>;Rand:u64=|u64;Net:tcp_listen=str,i32|Result<i32, IoErr>;Net:tcp_connect=str,i32|Result<i32, IoErr>;Net:tcp_local_port=i32|i32;Net:tcp_accept=i32|Result<i32, IoErr>;Net:tcp_read=i32,usize|Result<String, IoErr>;Net:tcp_write=i32,str|Result<i64, IoErr>;Net:tcp_close=i32|();Net:tcp_shutdown=i32,bool|();Net:tcp_set_timeout_ms=i32,i64|Result<(), IoErr>;Hardware:mmio_read_u8=usize|u8;Hardware:mmio_write_u8=usize,u8|();Hardware:mmio_read_u16=usize|u16;Hardware:mmio_write_u16=usize,u16|();Hardware:mmio_read_u32=usize|u32;Hardware:mmio_write_u32=usize,u32|();Hardware:mmio_read_u64=usize|u64;Hardware:mmio_write_u64=usize,u64|();Hardware:addr_of=?|usize;Hardware:atomic_load_u64=usize|u64;Hardware:atomic_store_u64=usize,u64|();Hardware:atomic_cas_u64=usize,u64,u64|bool;Hardware:atomic_fetch_add_u64=usize,u64|u64;Hardware:fence=|();Hardware:pause=|();Hardware:asm=str|();Vec.len=|usize;Vec.is_empty=|bool;Vec.as_slice=|Slice<$0>;Vec.copy=|Vec<$0>;Vec.push=$0|();Vec.pop=|Option<$0>;Vec.clear=|();Vec.swap=#,#|();Vec.take_at=#|$0;Vec.at=#|$0;Map.len=|usize;Map.is_empty=|bool;Map.contains=$0|bool;Map.insert=$0,$1|bool;Map.remove=$0|bool;Map.get=$0|Option<$1>;Map.clear=|();AtomicI64.load=|i64;AtomicI64.store=i64|();AtomicI64.fetch_add=i64|i64;AtomicI64.cas=i64,i64|bool;MutexI64.get=|i64;MutexI64.set=i64|();MutexI64.add=i64|i64;ChanI64.send=i64|bool;ChanI64.try_recv=|Option<i64>;ChanI64.recv=|Option<i64>;ChanI64.close=|();ChanI64.len=|usize;ChanStr.send=str|bool;ChanStr.try_recv=|Option<String>;ChanStr.recv=|Option<String>;ChanStr.close=|();ChanStr.len=|usize;Slice.len=|usize;Slice.is_empty=|bool;Option.is_some=|bool;Option.is_none=|bool;StringBuilder.len=|usize;StringBuilder.is_empty=|bool;StringBuilder.finish=|String;StringBuilder.push_str=str|();StringBuilder.push_byte=u8|();StringBuilder.push_bytes=Slice<u8>|();StringBuilder.clear=|();str.as_str=|str;str.to_string=|String;str.len=|usize;str.is_empty=|bool;str.trim=|str;str.byte_at=#|u8;str.slice=#,#|str;str.eq=str|bool;str.bytes=|Slice<u8>;Slice.slice=#,#|Slice<$0>;str.starts_with=str|bool;str.ends_with=str|bool;str.contains=str|bool"
+    return "Slice:empty=|Slice<?>;String:concat=?,..|String;str:concat=?,..|String;Vec:new=|Vec<?>;Vec:with_capacity=#|Vec<?>;StringBuilder:new=|StringBuilder;Map:new=|Map<?, ?>;AtomicI64:new=i64|AtomicI64;MutexI64:new=i64|MutexI64;ChanI64:new=|ChanI64;ChanStr:new=|ChanStr;Task:scope_begin=|TaskScope;Task:scope_end=TaskScope|();Task:spawn_parallel=TaskScope,?,?|();Task:spawn=TaskScope,?,?|();Env:args=|Vec<String>;Env:temp_dir=|String;Env:current_dir=|Result<String, IoErr>;Env:var=str|Option<String>;Fs:read_to_string=str|Result<String, IoErr>;Fs:read_dir=str|Result<Vec<String>, IoErr>;Fs:write=str,str|Result<(), IoErr>;Fs:append=str,str|Result<(), IoErr>;Fs:rename=str,str|Result<(), IoErr>;Fs:file_size=str|Result<i64, IoErr>;Fs:create_dir_all=str|Result<(), IoErr>;Fs:remove_file=str|Result<(), IoErr>;Fs:remove_dir=str|Result<(), IoErr>;Fs:exists=str|bool;Fs:is_dir=str|bool;Io:print=str|();Io:eprint=str|();Io:read_line=|Option<String>;Io:read_exact=i64|Option<String>;Io:exit=i32|!;Process:exec=str,Vec<String>|Result<ProcessOutput, IoErr>;Process:exec_input=str,Vec<String>,str|Result<ProcessOutput, IoErr>;Process:run=str,Vec<String>|Result<i32, IoErr>;Process:install_sigint_handler=|();Process:should_exit=|bool;Clock:now_unix_ms=|i64;Clock:monotonic_ns=|i64;Clock:sleep_ms=i64|();Rand:bytes=usize|Vec<u8>;Rand:u64=|u64;Net:tcp_listen=str,i32|Result<i32, IoErr>;Net:tcp_connect=str,i32|Result<i32, IoErr>;Net:tcp_local_port=i32|i32;Net:tcp_accept=i32|Result<i32, IoErr>;Net:tcp_read=i32,usize|Result<String, IoErr>;Net:tcp_write=i32,str|Result<i64, IoErr>;Net:tcp_close=i32|();Net:tcp_shutdown=i32,bool|();Net:tcp_set_timeout_ms=i32,i64|Result<(), IoErr>;Hardware:mmio_read_u8=usize|u8;Hardware:mmio_write_u8=usize,u8|();Hardware:mmio_read_u16=usize|u16;Hardware:mmio_write_u16=usize,u16|();Hardware:mmio_read_u32=usize|u32;Hardware:mmio_write_u32=usize,u32|();Hardware:mmio_read_u64=usize|u64;Hardware:mmio_write_u64=usize,u64|();Hardware:addr_of=?|usize;Hardware:atomic_load_u64=usize|u64;Hardware:atomic_store_u64=usize,u64|();Hardware:atomic_cas_u64=usize,u64,u64|bool;Hardware:atomic_fetch_add_u64=usize,u64|u64;Hardware:fence=|();Hardware:pause=|();Hardware:asm=str|();Vec.len=|usize;Vec.is_empty=|bool;Vec.as_slice=|Slice<$0>;Vec.copy=|Vec<$0>;Vec.push=$0|();Vec.pop=|Option<$0>;Vec.clear=|();Vec.swap=#,#|();Vec.take_at=#|$0;Vec.at=#|$0;Map.len=|usize;Map.is_empty=|bool;Map.contains=$0|bool;Map.insert=$0,$1|bool;Map.remove=$0|bool;Map.get=$0|Option<$1>;Map.clear=|();AtomicI64.load=|i64;AtomicI64.store=i64|();AtomicI64.fetch_add=i64|i64;AtomicI64.cas=i64,i64|bool;MutexI64.get=|i64;MutexI64.set=i64|();MutexI64.add=i64|i64;ChanI64.send=i64|bool;ChanI64.try_recv=|Option<i64>;ChanI64.recv=|Option<i64>;ChanI64.close=|();ChanI64.len=|usize;ChanStr.send=str|bool;ChanStr.try_recv=|Option<String>;ChanStr.recv=|Option<String>;ChanStr.close=|();ChanStr.len=|usize;Slice.len=|usize;Slice.is_empty=|bool;Option.is_some=|bool;Option.is_none=|bool;StringBuilder.len=|usize;StringBuilder.is_empty=|bool;StringBuilder.finish=|String;StringBuilder.push_str=str|();StringBuilder.push_byte=u8|();StringBuilder.push_bytes=Slice<u8>|();StringBuilder.clear=|();str.as_str=|str;str.to_string=|String;str.len=|usize;str.is_empty=|bool;str.trim=|str;str.byte_at=#|u8;str.slice=#,#|str;str.eq=str|bool;str.bytes=|Slice<u8>;Slice.slice=#,#|Slice<$0>;str.starts_with=str|bool;str.ends_with=str|bool;str.contains=str|bool"
 }
 
 fn tc_find_byte(s: str, b: u8, from: usize) -> usize {
@@ -1612,7 +1612,7 @@ fn tc_library_fn(inout prog: Program, inout cx: TcCx, name: str) -> String uses 
 // Whether a built-in operation can take memory from the heap: it makes a text or a collection, or
 // puts something into one. An empty Vec or Map has no memory yet.
 // shortcut: writing to an element of a list that has a second owner copies the list, and that does
-// not ask for `Alloc`, nor does a closure for what it takes along.
+// not ask for `Alloc`; asking would hit every function that sorts or fills an `inout` list.
 fn tc_allocates(name: str, ret: str) -> bool {
     if ast_str_eq(name, "Vec.new") || ast_str_eq(name, "Map.new") || name.ends_with("recv") {
         return false
@@ -2048,7 +2048,8 @@ fn tc_add_need(prog: Program, inout cx: TcCx, expr_id: i64, cap: str, callee: i6
         return
     }
     let n = cx.errs.len()
-    tc_err(prog, inout cx, expr_id, tc_cat(tc_cat("E_MISSING_CAP: function '", cx.fn_name.as_str(), "' calls '", what, "'").as_str(), " without 'uses [", "", "", ""))
+    let does = if what.starts_with("a closure") { tc_cat("' has ", what, "", "", "") } else { tc_cat("' calls '", what, "'", "", "") }
+    tc_err(prog, inout cx, expr_id, tc_cat("E_MISSING_CAP: function '", cx.fn_name.as_str(), does.as_str(), " without 'uses [", ""))
     if cx.errs.len() == n {
         return
     }
@@ -2343,10 +2344,14 @@ fn tc_holds(prog: Program, cx: TcCx, t: str, heads: str, depth: i64) -> bool use
     return false
 }
 
+// Whether a task beside this one, on its thread or on another, may use a value of type `t`.
+fn tc_can_go(prog: Program, cx: TcCx, t: str, is_fiber: bool) -> bool uses [Alloc] {
+    return if is_fiber { !tc_holds(prog, cx, t, "unique", 0) } else { tc_sendable(prog, cx, t) }
+}
+
 // `Task.spawn_parallel(scope, worker, value)` hands over the variables that its arguments mention.
-// shortcut: a closure in a variable passes, since its type does not say what it holds; `task.scope`
-// has no such gap.
-fn tc_check_handoff(prog: Program, inout cx: TcCx, expr_id: i64) uses [Alloc] {
+// The type of a closure in a variable does not say what it holds, so it stays on its thread.
+fn tc_check_handoff(prog: Program, inout cx: TcCx, expr_id: i64, is_fiber: bool) uses [Alloc] {
     let mut inner: Vec<String> = Vec.new()
     let mut names: Vec<String> = Vec.new()
     let mut unused: Vec<TypeRef> = Vec.new()
@@ -2356,7 +2361,7 @@ fn tc_check_handoff(prog: Program, inout cx: TcCx, expr_id: i64) uses [Alloc] {
     }
     for n in names {
         let ty = tc_var_ty(cx, n.as_str())
-        if !ast_str_eq(tc_head(ty.as_str()), "fn") && !tc_sendable(prog, cx, ty.as_str()) {
+        if !tc_can_go(prog, cx, ty.as_str(), is_fiber) {
             tc_err(prog, inout cx, expr_id, tc_cat("E_NOT_SENDABLE: a parallel task cannot use '", n.as_str(), "' of type ", ty.as_str(), ""))
         }
     }
@@ -2452,8 +2457,7 @@ fn tc_thread(inout prog: Program, inout cx: TcCx, expr_id: i64, body: i64, is_re
             tc_err(prog, inout cx, expr_id, tc_cat("E_CANNOT_INFER: write the type of '", n, "', which a parallel task uses", "", ""))
             return "".to_string()
         }
-        // Tasks on one thread can share what threads cannot.
-        if if is_fiber { tc_holds(prog, cx, ty.as_str(), "unique", 0) } else { !tc_sendable(prog, cx, ty.as_str()) } {
+        if !tc_can_go(prog, cx, ty.as_str(), is_fiber) {
             tc_err(prog, inout cx, expr_id, tc_cat("E_NOT_SENDABLE: a task that runs beside others cannot use '", n, "' of type ", ty.as_str(), ""))
             return "".to_string()
         }
@@ -2618,6 +2622,13 @@ fn tc_is_known(t: str) -> bool {
 
 fn tc_closure(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, expected: str) -> String uses [Alloc] {
     let f = prog.fns[usize.from_i64(fidx)]
+    let mut inner: Vec<String> = Vec.new()
+    let mut held: Vec<String> = Vec.new()
+    let mut unused: Vec<TypeRef> = Vec.new()
+    cg_collect_free_expr(prog, expr_id, tc_as_vars(cx.vars), inout inner, inout held, inout unused)
+    if held.len() > 0 {
+        tc_need_cap(prog, inout cx, expr_id, "Alloc", tc_cat("a closure that takes '", held[0].as_str(), "' along,", "", "").as_str())
+    }
     let saved_len = cx.vars.len()
     let saved_ret = cx.ret_ty
     let saved_seen = cx.ret_seen
@@ -2927,8 +2938,10 @@ fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
         if sidx >= 0 {
             if e.arg_len > 0 || prog.structs[usize.from_i64(sidx)].field_len > 0 {
                 tc_err(prog, inout cx, expr_id, tc_cat("E_ARG_MISMATCH: name the fields of ", name, ", as in ", name, "(field: value)"))
+                return name.to_string()
             }
-            return name.to_string()
+            prog.exprs[usize.from_i64(expr_id)].kind = ExprKind.ExprStructLit
+            return tc_struct_lit(inout prog, inout cx, expr_id, expected)
         }
     }
     let mut callee = local
@@ -3040,8 +3053,9 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
                     }
                 }
                 let ret = tc_builtin_call(inout prog, inout cx, expr_id, shown.as_str(), sig.as_str(), none)
-                if ast_str_eq(shown.as_str(), "Task.spawn_parallel") || ast_str_eq(shown.as_str(), "Task.spawn") {
-                    tc_check_handoff(prog, inout cx, expr_id)
+                let is_fiber = ast_str_eq(shown.as_str(), "Task.spawn")
+                if is_fiber || ast_str_eq(shown.as_str(), "Task.spawn_parallel") {
+                    tc_check_handoff(prog, inout cx, expr_id, is_fiber)
                 }
                 return ret
             },

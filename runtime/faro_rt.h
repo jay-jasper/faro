@@ -521,7 +521,15 @@ bool faro_chan_str_recv(FaroChanStr c, FaroStr *out);
 void faro_chan_str_close(FaroChanStr c);
 size_t faro_chan_str_len(FaroChanStr c);
 
-/* Process capability */
+/* Process capability. With `input` the program reads that text; else it has the input of this one. */
+bool faro_process_exec_input(
+    FaroStr prog,
+    FaroSlice args,
+    const FaroStr *input,
+    int32_t *out_code,
+    FaroStr *out_stdout,
+    FaroStr *out_stderr,
+    int32_t *err_code);
 bool faro_process_exec(
     FaroStr prog,
     FaroSlice args,

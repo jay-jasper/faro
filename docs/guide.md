@@ -240,7 +240,7 @@ A `pub` function without `uses [...]` is **pure**: it cannot allocate, nor touch
 - `Net` — POSIX TCP networking (`Net.tcp_listen`, `Net.tcp_connect`, ...)
 - `Clock` — wall/monotonic clocks and sleep (`Clock.now_unix_ms`, `Clock.monotonic_ns`, `Clock.sleep_ms`)
 - `Rand` — OS CSPRNG (`Rand.bytes`, `Rand.u64`)
-- `Env` / `Process` — CLI args, environment variables, subprocess execution
+- `Env` / `Process` — CLI args, environment variables, subprocess execution (`Process.exec`; `Process.exec_input` gives the program a text to read)
 
 ### Capabilities of your own (`cap`, `with`)
 
@@ -279,8 +279,8 @@ fn main() {
 A `pub` function, or one with `uses`, has to name every capability that it or its callees need, built in or
 your own. A private function without `uses` gets them from its body, `main` and tests may use all of them, and
 `faroc audit` and the limits of a package on its dependencies count what a function gets this way as well.
-Two things take memory without asking for `Alloc`: writing to an element of a list that has a second owner,
-which copies the list, and a closure that takes values along.
+A closure that takes variables along keeps them in memory from the heap, so it asks for `Alloc`. One thing takes memory without
+asking: writing to an element of a list that has a second owner copies the list.
 
 ### Contracts (`contract { require / ensure }`)
 Attach preconditions and postconditions directly to function signatures (`result` refers to the return value):

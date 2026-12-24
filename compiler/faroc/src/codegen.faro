@@ -1981,7 +1981,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     return type_ref_unit()
                 }
                 if ast_str_eq(rname, "Process") {
-                    if ast_str_eq(mname, "exec") {
+                    if ast_str_eq(mname, "exec") || ast_str_eq(mname, "exec_input") {
                         return TypeRef(
                             kind: TypeKind.TyResult,
                             name: "IoErr".to_string(),
@@ -5743,20 +5743,18 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             }
         }
         if ast_str_eq(rname, "Process") {
-            if ast_str_eq(mname, "exec") && e.arg_len == 2 {
+            if (ast_str_eq(mname, "exec") && e.arg_len == 2) || (ast_str_eq(mname, "exec_input") && e.arg_len == 3) {
                 let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
                 let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
                 let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
                 let r1 = cg_gen_expr(prog, inout cg, a1, type_ref_unit(), inout out, indent)
+                let mut input = "faro_str_static(\"\", 0), false".to_string()
+                if e.arg_len == 3 {
+                    input = String.concat([cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + 2)], type_ref_simple(TypeKind.TyStr, "str"), inout out, indent).c_expr.as_str(), ", true"])
+                }
                 let tmp = cg_next_tmp(inout cg)
                 cg_push_indent(inout out, indent)
-                out.push_str("FaroRes_Proc ")
-                out.push_str(tmp.as_str())
-                out.push_str(" = faro_sh_process_exec(")
-                out.push_str(r0.c_expr.as_str())
-                out.push_str(", ")
-                out.push_str(r1.c_expr.as_str())
-                out.push_str(");\n")
+                out.push_str(String.concat(["FaroRes_Proc ", tmp.as_str(), " = faro_sh_process_exec(", r0.c_expr.as_str(), ", ", r1.c_expr.as_str(), ", ", input.as_str(), ");\n"]).as_str())
                 return ExprRes(
                     c_expr: tmp,
                     ty: TypeRef(
@@ -8822,11 +8820,11 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("    if (faro_net_tcp_write(fd, data, &r.ok, &r.err)) { r.is_ok = true; }\n")
     sb.push_str("    faro_str_drop(data);\n    return r;\n}\n\n")
 
-    sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_Proc faro_sh_process_exec(FaroStr prog, FaroVec args) {\n")
+    sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_Proc faro_sh_process_exec(FaroStr prog, FaroVec args, FaroStr input, bool has_input) {\n")
     sb.push_str("    FaroRes_Proc r;\n    r.is_ok = false;\n    r.ok.code = 0;\n    r.ok.stdout_str = faro_str_static(\"\", 0);\n    r.ok.stderr_str = faro_str_static(\"\", 0);\n    r.err = 0;\n")
     sb.push_str("    FaroSlice sl = faro_vec_as_slice(args);\n")
-    sb.push_str("    if (faro_process_exec(prog, sl, &r.ok.code, &r.ok.stdout_str, &r.ok.stderr_str, &r.err)) { r.is_ok = true; }\n")
-    sb.push_str("    faro_str_drop(prog);\n    faro_vec_drop(args);\n    return r;\n}\n\n")
+    sb.push_str("    r.is_ok = faro_process_exec_input(prog, sl, has_input ? &input : NULL, &r.ok.code, &r.ok.stdout_str, &r.ok.stderr_str, &r.err);\n")
+    sb.push_str("    faro_str_drop(prog);\n    faro_vec_drop(args);\n    faro_str_drop(input);\n    return r;\n}\n\n")
 
     sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_I32 faro_sh_process_run(FaroStr prog, FaroVec args) {\n")
     sb.push_str("    FaroRes_I32 r;\n    r.is_ok = false;\n    r.ok = 0;\n    r.err = 0;\n")

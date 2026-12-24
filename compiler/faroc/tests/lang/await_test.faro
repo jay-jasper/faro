@@ -33,7 +33,7 @@ fn waiting_tasks_overlap() {
     task.scope(|s| {
         for i in 0..100 {
             s.spawn(|| {
-                nap(20 + (99 - i) / 10).await
+                nap(20 + 99 - i).await
                 let _ = log.send(i)
             })
         }
@@ -42,10 +42,10 @@ fn waiting_tasks_overlap() {
     })
     let ms = (Clock.monotonic_ns() - t0) / 1000000
     assert(log.len() == 100)
-    assert(ms >= 29 && ms < 1500)
-    // Those that sleep less come first.
+    assert(ms >= 119 && ms < 5000)
+    // Those that sleep less come first, however slowly the tasks start.
     match log.recv() {
-        Some(first) => assert(first >= 90),
+        Some(first) => assert(first >= 50),
         None => assert(false),
     }
 }

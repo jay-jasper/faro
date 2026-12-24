@@ -18,7 +18,7 @@ LIB = """pub fn grade(n: i64) -> str {
     return "c"
 }
 
-pub fn never(n: i64) -> i64 {
+pub fn never(n: i64) -> i64 uses [Alloc] {
     let a = n + 1
     let f = |x: i64| x + a
 

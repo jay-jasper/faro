@@ -4808,9 +4808,47 @@ bool faro_process_run(FaroStr prog, FaroSlice args, int32_t *out_code, int32_t *
 #endif
 }
 
+#if FARO_HOST_POSIX
+/* Writes to a pipe. A program that no longer reads gives EPIPE, not a signal that ends this one. */
+static ssize_t faro_pipe_write(int fd, const char *data, size_t len) {
+#if defined(F_SETNOSIGPIPE)
+    (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+    return write(fd, data, len);
+#else
+    sigset_t pipe_set, before, pending;
+    (void)sigemptyset(&pipe_set);
+    (void)sigaddset(&pipe_set, SIGPIPE);
+    (void)sigemptyset(&pending);
+    (void)sigpending(&pending);
+    bool was_pending = sigismember(&pending, SIGPIPE) == 1;
+    (void)pthread_sigmask(SIG_BLOCK, &pipe_set, &before);
+    ssize_t n = write(fd, data, len);
+    int e = errno;
+    if (n < 0 && e == EPIPE && !was_pending) {
+        int sig = 0;
+        (void)sigwait(&pipe_set, &sig);
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &before, NULL);
+    errno = e;
+    return n;
+#endif
+}
+#endif
+
 bool faro_process_exec(
     FaroStr prog,
     FaroSlice args,
+    int32_t *out_code,
+    FaroStr *out_stdout,
+    FaroStr *out_stderr,
+    int32_t *err_code) {
+    return faro_process_exec_input(prog, args, NULL, out_code, out_stdout, out_stderr, err_code);
+}
+
+bool faro_process_exec_input(
+    FaroStr prog,
+    FaroSlice args,
+    const FaroStr *input,
     int32_t *out_code,
     FaroStr *out_stdout,
     FaroStr *out_stderr,
@@ -4824,12 +4862,14 @@ bool faro_process_exec(
         return false;
     }
 
+    int in_pipe[2] = { -1, -1 };
     int out_pipe[2] = { -1, -1 };
     int err_pipe[2] = { -1, -1 };
     int exec_pipe[2] = { -1, -1 };
-    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 || pipe(exec_pipe) != 0) {
+    if ((input != NULL && pipe(in_pipe) != 0) || pipe(out_pipe) != 0 || pipe(err_pipe) != 0 || pipe(exec_pipe) != 0) {
         int p_errno = errno;
         for (size_t j = 0u; j < 2u; j += 1u) {
+            if (in_pipe[j] >= 0) { close(in_pipe[j]); }
             if (out_pipe[j] >= 0) { close(out_pipe[j]); }
             if (err_pipe[j] >= 0) { close(err_pipe[j]); }
             if (exec_pipe[j] >= 0) { close(exec_pipe[j]); }
@@ -4842,6 +4882,9 @@ bool faro_process_exec(
     }
     /* A process that another thread starts must not keep these open. */
     for (size_t j = 0u; j < 2u; j += 1u) {
+        if (input != NULL) {
+            (void)fcntl(in_pipe[j], F_SETFD, FD_CLOEXEC);
+        }
         (void)fcntl(out_pipe[j], F_SETFD, FD_CLOEXEC);
         (void)fcntl(err_pipe[j], F_SETFD, FD_CLOEXEC);
         (void)fcntl(exec_pipe[j], F_SETFD, FD_CLOEXEC);
@@ -4850,6 +4893,7 @@ bool faro_process_exec(
     pid_t pid = fork();
     if (pid < 0) {
         int f_errno = errno;
+        if (input != NULL) { close(in_pipe[0]); close(in_pipe[1]); }
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
         close(exec_pipe[0]); close(exec_pipe[1]);
@@ -4864,6 +4908,11 @@ bool faro_process_exec(
         close(out_pipe[0]);
         close(err_pipe[0]);
         close(exec_pipe[0]);
+        if (input != NULL) {
+            (void)dup2(in_pipe[0], STDIN_FILENO);
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+        }
         (void)dup2(out_pipe[1], STDOUT_FILENO);
         (void)dup2(err_pipe[1], STDERR_FILENO);
         close(out_pipe[1]);
@@ -4876,6 +4925,7 @@ bool faro_process_exec(
         _exit(127);
     }
 
+    if (input != NULL) { close(in_pipe[0]); }
     close(out_pipe[1]);
     close(err_pipe[1]);
     close(exec_pipe[1]);
@@ -4909,12 +4959,29 @@ bool faro_process_exec(
     size_t err_cap = 0u;
     bool out_eof = false;
     bool err_eof = false;
+    size_t in_at = 0u;
+    size_t in_len = input != NULL ? faro_str_len(*input) : 0u;
+    if (input != NULL) {
+        (void)fcntl(in_pipe[1], F_SETFL, O_NONBLOCK);
+    }
 
     while (!out_eof || !err_eof) {
-        struct pollfd fds[2];
+        struct pollfd fds[3];
         nfds_t nfds = 0u;
+        int in_idx = -1;
         int out_idx = -1;
         int err_idx = -1;
+        if (in_pipe[1] >= 0 && in_at == in_len) {
+            close(in_pipe[1]);
+            in_pipe[1] = -1;
+        }
+        if (in_pipe[1] >= 0) {
+            in_idx = (int)nfds;
+            fds[nfds].fd = in_pipe[1];
+            fds[nfds].events = POLLOUT;
+            fds[nfds].revents = 0;
+            nfds += 1u;
+        }
         if (!out_eof) {
             out_idx = (int)nfds;
             fds[nfds].fd = out_pipe[0];
@@ -4936,12 +5003,23 @@ bool faro_process_exec(
             }
             break;
         }
+        if (in_idx >= 0 && fds[in_idx].revents != 0) {
+            ssize_t n = faro_pipe_write(in_pipe[1], input->data + in_at, in_len - in_at);
+            if (n >= 0) {
+                in_at += (size_t)n;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                in_at = in_len; /* It does not read any more. */
+            }
+        }
         if (out_idx >= 0 && (fds[out_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             faro_append_pipe_bytes(out_pipe[0], &out_buf, &out_len, &out_cap, &out_eof);
         }
         if (err_idx >= 0 && (fds[err_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             faro_append_pipe_bytes(err_pipe[0], &err_buf, &err_len, &err_cap, &err_eof);
         }
+    }
+    if (in_pipe[1] >= 0) {
+        close(in_pipe[1]);
     }
     close(out_pipe[0]);
     close(err_pipe[0]);
@@ -4978,6 +5056,7 @@ bool faro_process_exec(
 #else
     (void)prog;
     (void)args;
+    (void)input;
     (void)out_code;
     (void)out_stdout;
     (void)out_stderr;

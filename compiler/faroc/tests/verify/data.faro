@@ -228,7 +228,7 @@ pub fn after_call_bad(n: i64) -> i64 contract { ensure result == n } {
     return m
 }
 // A closure can change what it captured.
-pub fn through_closure_unknown(n: i64) -> i64 contract { ensure result == 0 } {
+pub fn through_closure_unknown(n: i64) -> i64 uses [Alloc] contract { ensure result == 0 } {
     let mut x = 0
     let mut set = |v: i64| { x = v }
     set(n)

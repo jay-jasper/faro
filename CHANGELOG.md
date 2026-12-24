@@ -78,7 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **Breaking:** what is not `pub` stays inside its package: functions, methods and fields (`E_PRIVATE`). Other packages can read a `pub` field but not change it (`E_READONLY_FIELD`).
-- **Breaking:** `uses` counts through calls for built-in capabilities too, and `println`, lists, texts and other memory from the heap count as well (`E_MISSING_CAP`). Before, a `pub` function could print, or write files through another function, without saying so, and a limit on a dependency (`allow_caps`) did not see that in its private functions. A private function without `uses` now gets built-in capabilities from its body, and does not have to write them.
+- **Breaking:** `uses` counts through calls for built-in capabilities too, and `println`, lists, texts, closures that take variables along and other memory from the heap count as well (`E_MISSING_CAP`). Before, a `pub` function could print, or write files through another function, without saying so, and a limit on a dependency (`allow_caps`) did not see that in its private functions. A private function without `uses` now gets built-in capabilities from its body, and does not have to write them.
 - **Breaking:** a `static mut` needs `unsafe { ... }` and `uses [RawMem]`; a static with an `Atomic`, `SpinLock` or `Mutex` needs `uses [Global]`. A static whose type needs the heap is an error (`E_STATIC_TYPE`), and so is a variable or parameter that holds an `Atomic`.
 - **Breaking:** integer `+`, `-`, `*`, unary `-`, division by zero and out-of-range shifts trap on every backend, for signed and unsigned types. Overflow used to wrap or was undefined in the generated C. Code that relies on wrap-around, such as hashes, needs `T.wrapping_*`.
 - **Breaking:** `faroc build`, `run`, `test`, `bench`, `emit-c` and `verify` refuse programs that `faroc check` rejects. They used to run only the dependency firewall.
@@ -92,6 +92,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `https_post` in `std/tls` gave the body to curl as an argument, which other users of the computer can see while it runs, and which ends at a zero byte. It goes through a pipe now (`Process.exec_input`, new).
+- A struct without fields could not be made: `A()` passed the checks and then failed in the C compiler.
+- `Task.spawn_parallel` took a closure from a variable without looking at what it holds, so two threads could share what must not be shared. That is `E_NOT_SENDABLE` now.
+- Leaving a `with` with an error gives up the `unique` values still owed. For one made before the `with`, a missing capability went unnoticed; for one made inside, a capability that the `with` binds was asked for again.
+- `faroc verify --bitvec` skipped functions with Z3 before 4.13, which has other names for the overflow checks.
+- Some errors named the internal type `__infer__` instead of the real mistake.
 - Programs of more than about 600 KB of generated C could fail to build with `internal linkage but is not defined` when they use closures.
 - `Map.clear()` did not compile.
 - A type written without its type arguments (`static F: Atomic = Atomic.new(false)`) could stop the compiler with a trap instead of an error.

@@ -2942,3 +2942,80 @@ fn test_too_few_type_arguments() {
         assert(check_program_all(inout other).len() > 0)
     }
 }
+
+@test
+fn test_process_input() {
+    let mut big = StringBuilder.new()
+    for i in 0..40000 {
+        big.push_str("line of the input ")
+        big.push_byte(if i % 7 == 0 { 0 } else { 10 })
+    }
+    let text = big.finish()
+    // More than a pipe holds, in both directions at once.
+    match Process.exec_input("cat", [], text.as_str()) {
+        Ok(out) => assert(out.code == 0 && out.stdout == text),
+        Err(_) => assert(false),
+    }
+    // A program that does not read its input ends as always.
+    match Process.exec_input("true", [], text.as_str()) {
+        Ok(out) => assert(out.code == 0),
+        Err(_) => assert(false),
+    }
+    match Process.exec_input("cat", [], "") {
+        Ok(out) => assert(out.code == 0 && out.stdout.is_empty()),
+        Err(_) => assert(false),
+    }
+    match Process.exec_input("no-such-program-here", [], "x") {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+}
+
+struct Empty { }
+
+struct HoldsEmpty { e: Empty, n: i64 }
+
+enum MaybeEmpty { Has(Empty), Not }
+
+fn empty_new() -> Empty {
+    return Empty()
+}
+
+@test
+fn test_struct_without_fields() {
+    let h = HoldsEmpty(e: Empty(), n: 3)
+    let v: Vec<Empty> = [Empty(), empty_new()]
+    assert(h.e == Empty() && h.n == 3 && v.len() == 2)
+    match MaybeEmpty.Has(Empty()) {
+        MaybeEmpty.Has(_) => {},
+        MaybeEmpty.Not => assert(false),
+    }
+}
+
+@test
+fn test_errors_of_closures() {
+    // The real error, not one about the closure's open types.
+    assert(helper_first_error("fn main() { let v: Vec<i64> = [1]\n let w = v.mapp(|x| x * 2) }").as_str().starts_with("E_UNKNOWN_METHOD"))
+    assert(helper_first_error("fn main() { let a = nothere()\n a.go(|c| c + 1) }").as_str().starts_with("E_UNDEFINED_IDENT"))
+    // A closure in a variable hides what it holds from the check of threads.
+    let hand = "fn main() { let g = Ui.signal(1)\n let f = |x: i64| { let _ = Ui.read(g) }\n let s = Task.scope_begin()\n Task.spawn_parallel(s, f, 1)\n Task.scope_end(s) }"
+    assert(helper_first_error(hand).as_str().starts_with("E_NOT_SENDABLE"))
+    // Tasks on one thread can share it.
+    assert(helper_first_error("fn go(f: fn(i64)) uses [Async] { task.scope(|s| { s.spawn(|| { f(1) }) }) }\nfn main() { let g = Ui.signal(1)\n go(|x| { let _ = Ui.read(g) }).await }").is_empty())
+    // What a closure takes along is memory from the heap.
+    let takes = "fn ap(f: fn(i64) -> i64) -> i64 { return f(1) }\npub fn g(k: i64) -> i64 USES { return ap(|x| x + k) }\nfn main() { }"
+    assert(helper_first_error(helper_replace(takes, "USES", "").as_str()).as_str().contains("uses [Alloc]"))
+    assert(helper_first_error(helper_replace(takes, "USES", "uses [Alloc]").as_str()).is_empty())
+    assert(helper_first_error("fn ap(f: fn(i64) -> i64) -> i64 { return f(1) }\npub fn g() -> i64 { return ap(|x| x + 1) }\nfn main() { }").is_empty())
+}
+
+@test
+fn test_release_on_error_inside_with() {
+    let head = "cap Log { fn put(inout self) }\ncap Wire { fn go(inout self) }\nstruct C { n: i64 }\nimpl Log for C { fn put(inout self) { self.n = 1 } }\nimpl Wire for C { fn go(inout self) { self.n = 2 } }\nunique struct U { n: i64 }\nimpl U { pub fn discard(take self) uses [Wire] { Wire.go() } }\nenum E { X }\nfn bad() -> i64 ! E { fail E.X }\nfn main() { }\n"
+    // Made before the `with`, which binds something else.
+    let outer = "pub fn g() -> U ! E { let mut c = C(n: 0)\n let u = U(n: 1)\n with { Log: inout c } { let v = bad()? }\n return u }\n"
+    assert(helper_first_error(String.concat(head, outer).as_str()).as_str().contains("without 'uses [Wire]'"))
+    // Made inside the `with` that binds what giving it up needs.
+    let inner = "pub fn g() -> i64 ! E { let mut c = C(n: 0)\n with { Wire: inout c } { let u = U(n: 1)\n let v = bad()?\n u.discard()\n return v } }\n"
+    assert(helper_first_error(String.concat(head, inner).as_str()).is_empty())
+}

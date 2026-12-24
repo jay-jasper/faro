@@ -106,6 +106,10 @@ fn chk_check_type_ref(prog: Program, ty: TypeRef, tparams: Vec<String>) -> Strin
         return "".to_string()
     }
     if ty.kind == TypeKind.TyNamed {
+        // A closure whose types stayed open; the type checker says so, or what is wrong before it.
+        if ast_str_eq(ty.name.as_str(), "__infer__") {
+            return "".to_string()
+        }
         if !chk_has_str(tparams, ty.name.as_str()) && !chk_is_known_named_type(prog, ty.name.as_str()) {
             return chk_err_msg("E_UNKNOWN_TYPE", "unknown type", ty.name.as_str())
         }
@@ -962,6 +966,17 @@ fn chk_check_unconsumed_from(inout ctx: ChkCtx, start_idx: usize, line: i64, col
     }
 }
 
+// Whether a `with` around this place gives the capability; the parser names its variables so.
+fn chk_is_bound(ctx: ChkCtx, cap: str) -> bool uses [Alloc] {
+    let name = String.concat(["__with", cap, "_"])
+    for v in ctx.vars {
+        if v.name.as_str().starts_with(name.as_str()) {
+            return true
+        }
+    }
+    return false
+}
+
 // Leaving with an error gives up what is still owed, the last one first, where its type has a
 // `discard(take self)`. A value that is only gone on some paths stays an error.
 fn chk_release_at_exit(prog: Program, inout ctx: ChkCtx, is_stmt: bool, id: i64, line: i64) uses [Alloc] {
@@ -969,12 +984,10 @@ fn chk_release_at_exit(prog: Program, inout ctx: ChkCtx, is_stmt: bool, id: i64,
         return
     }
     let mut names: Vec<String> = Vec.new()
-    let mut has_with = false
     let mut i = ctx.vars.len()
     while i > 0 {
         i = i - 1
         let v = ctx.vars[i]
-        has_with = has_with || v.name.as_str().starts_with("__with")
         if v.is_local && v.is_unique && !v.is_consumed {
             let fidx = chk_find_fn_idx(prog, tc_cat(v.unique_type.as_str(), "__discard", "", "", "").as_str())
             if fidx < 0 || v.is_moved || !prog.params[usize.from_i64(prog.fns[usize.from_i64(fidx)].param_start)].is_take || prog.fns[usize.from_i64(fidx)].param_len != 1 {
@@ -983,9 +996,8 @@ fn chk_release_at_exit(prog: Program, inout ctx: ChkCtx, is_stmt: bool, id: i64,
             }
             let caps = tc_split(prog.fns[usize.from_i64(fidx)].uses_caps.as_str())
             let mut c: usize = 0
-            // shortcut: inside `with` any capability counts as bound; an unbound one traps when used.
-            while c < caps.len() && !has_with && !ctx.skip_cap_check {
-                if el_cap_idx(prog, caps[c].as_str()) >= 0 && !chk_has_cap(ctx.uses_caps.as_str(), caps[c].as_str()) {
+            while c < caps.len() && !ctx.skip_cap_check {
+                if el_cap_idx(prog, caps[c].as_str()) >= 0 && !chk_has_cap(ctx.uses_caps.as_str(), caps[c].as_str()) && !chk_is_bound(ctx, caps[c].as_str()) {
                     chk_set_err(inout ctx, tc_cat(tc_cat("E_MISSING_CAP: function '", ctx.fn_name.as_str(), "' may discard '", v.name.as_str(), "'").as_str(), " without 'uses [", caps[c].as_str(), "]'", ""), line, 0)
                     return
                 }
