@@ -5,7 +5,7 @@
 // variants. A function takes its parameters part by part and returns every part of its result,
 // followed by the final parts of its `inout` parameters. Nothing here needs a heap, so types that
 // do (String, Vec, Map, closures) make a function fall out with a reason. Only a WASI program has
-// one: there text, lists and arrays are an address and a length, and a map is an address.
+// one: there text, lists and arrays are an address and a length, and maps and functions an address.
 //
 // Copies of a list or a map share one block until one of them changes. Before its first item a
 // block says whether a second value may use it: `lw_keep` sets that when a value that is already
@@ -26,10 +26,38 @@ struct LwJob {
     names: Vec<String>,
     tys: Vec<String>,
     key: String,
+    // The types of the parameters and the result of a closure, which its source need not name, and
+    // what it brings along from where it is made.
+    sig: Vec<String>,
+    caps: Vec<TcVar>,
+}
+
+// A function that is used as a value, and the functions that do so. The value is the address of
+// its number, counted in `LwCx.values`, and of what a closure brings along.
+struct LwFnValue {
+    key: String,
+    // The call that can reach it: `__call:` with the kinds of its parameters and results.
+    call: String,
+    is_closure: bool,
+    by: Vec<String>,
+}
+
+struct LwDefer {
+    start: i64,
+    len: i64,
+    n_vars: usize,
 }
 
 struct LwCx {
+    // The function at hand.
+    me: String,
     vars: Vec<LwVar>,
+    defers: Vec<LwDefer>,
+    // How many of them were there when each of the loops around began.
+    loops: Vec<usize>,
+    values: Vec<LwFnValue>,
+    // Closures that are already done.
+    made: Vec<FnDef>,
     next_id: i64,
     why: String,
     line: i64,
@@ -107,6 +135,10 @@ fn lw_add_kinds(prog: Program, inout cx: LwCx, t: str, depth: i64, inout out: Ve
             cx.marks.push(false)
         }
         cx.marks.push(true)
+        out.push(TypeKind.TyU64)
+        return
+    }
+    if cx.wasi && ast_str_eq(tc_head(t), "fn") {
         out.push(TypeKind.TyU64)
         return
     }
@@ -942,7 +974,7 @@ fn lw_instance(inout cx: LwCx, fidx: usize, base: str, names: Vec<String>, tys: 
             return key
         }
     }
-    cx.jobs.push(LwJob(fn_idx: fidx, names: names, tys: tys, key: key))
+    cx.jobs.push(LwJob(fn_idx: fidx, names: names, tys: tys, key: key, sig: Vec.new(), caps: Vec.new()))
     return key
 }
 
@@ -1067,7 +1099,22 @@ fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, ar
         return lw_one(call)
     }
 
-    // let (parts of the result, new values of the inout arguments) = f(...)
+    let mut fresh: Vec<String> = Vec.new()
+    let out = lw_results(inout prog, inout cx, call, ret_kinds, back_kinds, inout fresh, inout buf)
+    i = 0
+    while i < fresh.len() {
+        let val = lw_ident(inout prog, fresh[i], back_kinds[i])
+        lw_set(inout prog, cx, back[i], val, inout buf)
+        i = i + 1
+    }
+    for id in after {
+        buf.push(id)
+    }
+    return out
+}
+
+// let (parts of the result, new values of the inout arguments) = f(...)
+fn lw_results(inout prog: Program, inout cx: LwCx, call: i64, ret_kinds: Vec<TypeKind>, back_kinds: Vec<TypeKind>, inout fresh: Vec<String>, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
     let mut targets: Vec<i64> = Vec.new()
     let mut out: Vec<i64> = Vec.new()
     for k in ret_kinds {
@@ -1075,7 +1122,6 @@ fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, ar
         targets.push(lw_ident(inout prog, name, k))
         out.push(lw_ident(inout prog, name, k))
     }
-    let mut fresh: Vec<String> = Vec.new()
     for k in back_kinds {
         let name = lw_name(inout cx, "%c")
         targets.push(lw_ident(inout prog, name, k))
@@ -1090,16 +1136,206 @@ fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, ar
     prog.stmts[usize.from_i64(id)].arm_start = r.start
     prog.stmts[usize.from_i64(id)].arm_len = r.len
     buf.push(id)
-    i = 0
-    while i < fresh.len() {
-        let val = lw_ident(inout prog, fresh[i], back_kinds[i])
-        lw_set(inout prog, cx, back[i], val, inout buf)
-        i = i + 1
+    return out
+}
+
+fn lw_call_key(params: Vec<TypeKind>, results: Vec<TypeKind>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str("__call")
+    for k in params {
+        sb.push_str(":")
+        sb.push_str(lw_kind_name(k))
     }
-    for id in after {
-        buf.push(id)
+    sb.push_str(">")
+    for k in results {
+        sb.push_str(":")
+        sb.push_str(lw_kind_name(k))
+    }
+    return sb.finish()
+}
+
+struct LwKey {
+    params: Vec<TypeKind>,
+    results: Vec<TypeKind>,
+}
+
+fn lw_split_key(key: str) -> LwKey uses [Alloc] {
+    let mut out = LwKey(params: Vec.new(), results: Vec.new())
+    let mut in_results = false
+    let mut from: usize = 6
+    while from < key.len() {
+        let mut to = from + 1
+        while to < key.len() && key.byte_at(to) != 0x3A && key.byte_at(to) != 0x3E {
+            to = to + 1
+        }
+        in_results = in_results || key.byte_at(from) == 0x3E
+        if to > from + 1 && in_results {
+            out.results.push(lw_scalar_kind(key.slice(from + 1, to)))
+        } else if to > from + 1 {
+            out.params.push(lw_scalar_kind(key.slice(from + 1, to)))
+        }
+        from = to
     }
     return out
+}
+
+// What a closure keeps lies in whole words, each value after the one before.
+fn lw_cap_elem(prog: Program, inout cx: LwCx, t: str) -> LwElem uses [Alloc] {
+    let mut el = lw_elem(prog, inout cx, t)
+    el.stride = i64.from_usize(el.kinds.len()) * 8
+    return el
+}
+
+// A function or a closure as a value.
+fn lw_fn_value(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let f = prog.fns[fidx]
+    if f.tp_len > 0 && !f.is_closure {
+        lw_fail(inout cx, tc_cat("uses the generic function `", f.name.as_str(), "` as a value", "", "").as_str())
+        return Vec.new()
+    }
+    let mut caps: Vec<TcVar> = Vec.new()
+    if f.is_closure {
+        let mut around: Vec<TcVar> = Vec.new()
+        for v in cx.vars {
+            around.push(TcVar(name: v.name, ty: v.ty))
+        }
+        let mut inner: Vec<String> = Vec.new()
+        let mut held: Vec<String> = Vec.new()
+        let mut unused: Vec<TypeRef> = Vec.new()
+        cg_collect_free_expr(prog, expr_id, tc_as_vars(around), inout inner, inout held, inout unused)
+        for h in held {
+            caps.push(TcVar(name: h, ty: cx.vars[usize.from_i64(lw_find_var(cx, h.as_str()))].ty))
+        }
+    }
+    let sig = tc_args(lw_ty(prog, cx, expr_id).as_str())
+    if usize.from_i64(f.param_len) + 1 != sig.len() {
+        lw_fail(inout cx, "uses a function whose type this backend cannot tell")
+        return Vec.new()
+    }
+    let key = if f.is_closure { tc_build(f.name.as_str(), cx.tys) } else { f.name }
+    let mut num: usize = 0
+    while num < cx.values.len() && !ast_str_eq(cx.values[num].key.as_str(), key.as_str()) {
+        num = num + 1
+    }
+    if num == cx.values.len() {
+        let mut params: Vec<TypeKind> = Vec.new()
+        for i in 0..sig.len() - 1 {
+            if prog.params[usize.from_i64(f.param_start) + i].is_inout {
+                lw_fail(inout cx, "uses a function with an `inout` parameter as a value")
+                return Vec.new()
+            }
+            params = lw_two_kinds(params, lw_kinds(prog, inout cx, sig[i].as_str()))
+        }
+        let results = lw_kinds(prog, inout cx, sig[sig.len() - 1].as_str())
+        if f.is_closure && cx.why.len() == 0 {
+            let saved = cx
+            let low = lw_fn(inout prog, inout cx, LwJob(fn_idx: fidx, names: cx.names, tys: cx.tys, key: key, sig: sig, caps: caps))
+            let why = cx.why
+            let mut back = saved
+            back.jobs = cx.jobs
+            back.values = cx.values
+            back.made = cx.made
+            cx = back
+            if why.len() > 0 {
+                lw_fail(inout cx, if why.as_str().starts_with("uses a closure that ") { why.as_str() } else { tc_cat("uses a closure that ", why.as_str(), "", "", "").as_str() })
+                return Vec.new()
+            }
+            cx.made.push(low)
+            // Closures inside of it came first.
+            num = cx.values.len()
+        }
+        cx.values.push(LwFnValue(key: key, call: lw_call_key(params, results), is_closure: f.is_closure, by: Vec.new()))
+    }
+    cx.values[num].by.push(cx.me)
+
+    let mut size: i64 = 8
+    for c in caps {
+        size = size + lw_cap_elem(prog, inout cx, c.ty.as_str()).stride
+    }
+    let room = lw_int(inout prog, size, TypeKind.TyUsize)
+    let at = lw_named(inout prog, inout cx, "__alloc", lw_one(room), TypeKind.TyU64, inout buf)
+    let id = lw_word(inout prog, i64.from_usize(num))
+    lw_do(inout prog, cx, "__store64", lw_two(lw_one(at), lw_one(id)), inout buf)
+    size = 8
+    for c in caps {
+        let el = lw_cap_elem(prog, inout cx, c.ty.as_str())
+        let of = p_make_expr_ident(inout prog, c.name)
+        let vals = lw_kept(inout prog, inout cx, lw_typed(inout prog, of, c.ty.as_str()), c.ty.as_str(), inout buf)
+        let to = lw_plus(inout prog, at, size)
+        lw_store(inout prog, cx, to, el, vals, inout buf)
+        size = size + el.stride
+    }
+    return lw_one(at)
+}
+
+// Calls a value of the function type `t`.
+fn lw_call_value(inout prog: Program, inout cx: LwCx, callee: i64, t: str, args: Vec<i64>, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    let sig = tc_args(t)
+    let mut vals = lw_settled(inout prog, inout cx, callee, t, inout buf)
+    let mut params: Vec<TypeKind> = Vec.new()
+    let mut writes = false
+    for a in args {
+        writes = writes || lw_writes(prog, a)
+    }
+    let mut i: usize = 0
+    while i < args.len() && cx.why.len() == 0 {
+        let pt = sig[i].as_str()
+        vals = lw_two(vals, if writes { lw_kept(inout prog, inout cx, args[i], pt, inout buf) } else { lw_settled(inout prog, inout cx, args[i], pt, inout buf) })
+        params = lw_two_kinds(params, lw_kinds(prog, inout cx, pt))
+        i = i + 1
+    }
+    let results = lw_kinds(prog, inout cx, sig[sig.len() - 1].as_str())
+    let call = lw_call(inout prog, lw_call_key(params, results).as_str(), vals)
+    let mut fresh: Vec<String> = Vec.new()
+    return lw_results(inout prog, inout cx, call, results, Vec.new(), inout fresh, inout buf)
+}
+
+// The function behind the calls of function values with these kinds: it looks at the number of the
+// value and calls that function.
+fn lw_call_fn_of(inout prog: Program, inout cx: LwCx, name: str, params: Vec<TypeKind>, results: Vec<TypeKind>, wanted: Vec<String>, like: FnDef) -> FnDef uses [Alloc] {
+    cx.why = "".to_string()
+    cx.next_id = 0
+    cx.ret_kinds = results
+    cx.inout_parts = Vec.new()
+    let at = prog.params.len()
+    prog.params.push(ParamDef(name: "%f".to_string(), is_inout: false, is_take: false, ty: lw_kind_ty(TypeKind.TyU64)))
+    let value = lw_ident(inout prog, "%f".to_string(), TypeKind.TyU64)
+    let mut args: Vec<i64> = Vec.new()
+    for k in params {
+        let part = lw_name(inout cx, "%a")
+        prog.params.push(ParamDef(name: part, is_inout: false, is_take: false, ty: lw_kind_ty(k)))
+        args.push(lw_ident(inout prog, part, k))
+    }
+    let mut body: Vec<i64> = Vec.new()
+    let id = lw_named(inout prog, inout cx, "__load64", lw_one(value), TypeKind.TyU64, inout body)
+    for n in 0..cx.values.len() {
+        let v = cx.values[n]
+        if ast_str_eq(v.call.as_str(), name) && ast_index_of(wanted, v.key.as_str()) >= 0 {
+            let mut then: Vec<i64> = Vec.new()
+            let call = lw_call(inout prog, v.key.as_str(), if v.is_closure { lw_two(lw_one(value), args) } else { args })
+            let mut fresh: Vec<String> = Vec.new()
+            let out = lw_results(inout prog, inout cx, call, results, Vec.new(), inout fresh, inout then)
+            lw_return(inout prog, inout cx, out, inout then)
+            let num = lw_word(inout prog, i64.from_usize(n))
+            let is_it = p_make_expr_binary(inout prog, "==", id, num)
+            body.push(lw_if_stmt(inout prog, cx, is_it, then, lw_none()))
+        }
+    }
+    lw_trap(inout prog, cx, inout body)
+    let mut none: Vec<i64> = Vec.new()
+    for k in results {
+        none.push(lw_zero(inout prog, k))
+    }
+    lw_return(inout prog, inout cx, none, inout body)
+    let r = p_append_stmt_ids(inout prog, body)
+    let mut f = like
+    f.name = name.to_string()
+    f.param_start = i64.from_usize(at)
+    f.param_len = i64.from_usize(params.len()) + 1
+    f.body_stmt_start = r.start
+    f.body_stmt_len = r.len
+    f.ret_ty = lw_ret_ty(inout prog, results)
+    return f
 }
 
 fn lw_helper(inout prog: Program, inout cx: LwCx, name: str, args: Vec<i64>) -> i64 uses [Alloc] {
@@ -1709,6 +1945,18 @@ fn lw_method(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i
     if !is_type && lw_is_text(head) {
         return lw_str_method(inout prog, inout cx, e, inout buf)
     }
+    if cx.wasi && !is_type && lw_find_struct(prog, head) >= 0 {
+        let base = lw_ty(prog, cx, e.left)
+        let span = lw_field(prog, inout cx, base.as_str(), e.name.as_str())
+        if ast_str_eq(tc_head(span.ty.as_str()), "fn") {
+            let of = p_make_expr_field(inout prog, e.left, e.name)
+            let mut rest: Vec<i64> = Vec.new()
+            for a in 1..args.len() {
+                rest.push(args[a])
+            }
+            return lw_call_value(inout prog, inout cx, lw_typed(inout prog, of, span.ty.as_str()), span.ty.as_str(), rest, inout buf)
+        }
+    }
     lw_fail(inout cx, tc_cat("calls `", head, ".", e.name.as_str(), "`, which this backend cannot compile").as_str())
     return Vec.new()
 }
@@ -1768,7 +2016,13 @@ fn lw_call_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Ve
     if name.len() > 0 && sidx >= 0 && prog.structs[usize.from_i64(sidx)].field_len == 0 {
         return Vec.new()
     }
-    if name.len() > 0 && lw_find_var(cx, name) < 0 {
+    let local = lw_find_var(cx, name)
+    let ft = if name.len() > 0 && local >= 0 { cx.vars[usize.from_i64(local)].ty } else if e.left >= 0 { lw_ty(prog, cx, e.left) } else { "".to_string() }
+    if cx.wasi && ast_str_eq(tc_head(ft.as_str()), "fn") {
+        let callee = if name.len() > 0 { p_make_expr_ident(inout prog, e.name) } else { e.left }
+        return lw_call_value(inout prog, inout cx, lw_typed(inout prog, callee, ft.as_str()), ft.as_str(), args, inout buf)
+    }
+    if name.len() > 0 && local < 0 {
         lw_fail(inout cx, tc_cat("calls `", name, "`, which this backend cannot compile", "", "").as_str())
     } else {
         lw_fail(inout cx, "calls a function value")
@@ -1871,6 +2125,10 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
                     prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str()))
                     return lw_one(id)
                 }
+            }
+            let fidx = cg_find_fn_idx(prog, e.name.as_str())
+            if cx.wasi && fidx >= 0 {
+                return lw_fn_value(inout prog, inout cx, expr_id, usize.from_i64(fidx), inout buf)
             }
             lw_fail(inout cx, if e.name.as_str().starts_with("__closure_") { "uses a closure".to_string() } else { tc_cat("uses `", e.name.as_str(), "`, which is not a local", "", "") }.as_str())
             return Vec.new()
@@ -1978,18 +2236,22 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
                 return Vec.new()
             }
             let saved = cx.vars.len()
-            for id in lw_stmts(inout prog, inout cx, e.arg_start, e.arg_len) {
-                buf.push(id)
+            let keep = cx.defers.len()
+            for i in 0..e.arg_len {
+                lw_stmt(inout prog, inout cx, prog.stmt_ids[usize.from_i64(e.arg_start + i)], inout buf)
             }
-            let out = lw_expr(inout prog, inout cx, e.left, inout buf)
+            let mut out = lw_expr(inout prog, inout cx, e.left, inout buf)
+            if cx.defers.len() > keep && cx.why.len() == 0 {
+                let t = lw_ty(prog, cx, expr_id)
+                out = lw_settle(inout prog, inout cx, out, lw_kinds(prog, inout cx, t.as_str()), inout buf)
+                out = lw_keep(inout prog, inout cx, p_make_expr_unit(inout prog), t.as_str(), out, inout buf)
+                lw_run_defers(inout prog, inout cx, keep, inout buf)
+                lw_forget_defers(inout cx, keep)
+            }
             lw_pop_to(inout cx, saved)
             return out
         },
         ExprKind.ExprTry => {
-            if e.arg_len > 0 {
-                lw_fail(inout cx, "uses `defer`")
-                return Vec.new()
-            }
             let t = lw_ty(prog, cx, e.left)
             let r = lw_settled(inout prog, inout cx, e.left, t.as_str(), inout buf)
             if cx.why.len() > 0 || r.len() == 0 {
@@ -2000,8 +2262,9 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             payloads.push(lw_part(r, err.from, err.len))
             let ret = cx.ret_ty
             let tag = p_make_expr_bool(inout prog, false)
-            let mut leave: Vec<i64> = Vec.new()
+            let mut leave = lw_stmts(inout prog, inout cx, e.arg_start, e.arg_len)
             let vals = lw_enum_value(inout prog, inout cx, ret.as_str(), "Err", tag, payloads)
+            lw_run_defers(inout prog, inout cx, 0, inout leave)
             lw_return(inout prog, inout cx, vals, inout leave)
             let nothing: Vec<i64> = Vec.new()
             let failed = p_make_expr_unary(inout prog, "!", r[0])
@@ -2057,12 +2320,51 @@ fn lw_return(inout prog: Program, inout cx: LwCx, vals: Vec<i64>, inout buf: Vec
 
 fn lw_stmts(inout prog: Program, inout cx: LwCx, start: i64, len: i64) -> Vec<i64> uses [Alloc] {
     let mut buf: Vec<i64> = Vec.new()
+    let keep = cx.defers.len()
     let mut i: i64 = 0
     while i < len && cx.why.len() == 0 {
         lw_stmt(inout prog, inout cx, prog.stmt_ids[usize.from_i64(start + i)], inout buf)
         i = i + 1
     }
+    let last = if buf.len() > 0 { prog.stmts[usize.from_i64(buf[buf.len() - 1])].kind } else { StmtKind.StmtExpr }
+    if last != StmtKind.StmtReturn && last != StmtKind.StmtBreak && last != StmtKind.StmtContinue {
+        lw_run_defers(inout prog, inout cx, keep, inout buf)
+    }
+    lw_forget_defers(inout cx, keep)
     return buf
+}
+
+// Runs the `defer` blocks above `keep`, the last one first. Each sees only what was there before it.
+fn lw_run_defers(inout prog: Program, inout cx: LwCx, keep: usize, inout buf: Vec<i64>) uses [Alloc] {
+    let all = cx.defers
+    let vars = cx.vars
+    let line = cx.line
+    cx.defers = Vec.new()
+    let mut i = all.len()
+    while i > keep && cx.why.len() == 0 {
+        i = i - 1
+        lw_pop_to(inout cx, all[i].n_vars)
+        buf = lw_two(buf, lw_stmts(inout prog, inout cx, all[i].start, all[i].len))
+        cx.vars = vars
+    }
+    cx.defers = all
+    cx.line = line
+}
+
+fn lw_forget_defers(inout cx: LwCx, keep: usize) {
+    while cx.defers.len() > keep {
+        let _ = cx.defers.pop()
+    }
+}
+
+// The body of a loop.
+fn lw_loop(inout prog: Program, inout cx: LwCx, start: i64, len: i64) -> Vec<i64> uses [Alloc] {
+    let saved = cx.vars.len()
+    cx.loops.push(cx.defers.len())
+    let ids = lw_stmts(inout prog, inout cx, start, len)
+    let _ = cx.loops.pop()
+    lw_pop_to(inout cx, saved)
+    return ids
 }
 
 fn lw_scope(inout prog: Program, inout cx: LwCx, start: i64, len: i64) -> IdRange uses [Alloc] {
@@ -2146,7 +2448,8 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
         StmtKind.StmtWhile => {
             let cond = lw_scalar(inout prog, inout cx, s.expr)
             let inv = lw_clauses(inout prog, inout cx, s.arm_start, s.arm_len)
-            let body = lw_scope(inout prog, inout cx, s.then_start, s.then_len)
+            let inner = lw_loop(inout prog, inout cx, s.then_start, s.then_len)
+            let body = p_append_stmt_ids(inout prog, inner)
             let id = p_make_stmt_simple(inout prog, StmtKind.StmtWhile, cond, s.line)
             prog.stmts[usize.from_i64(id)].then_start = body.start
             prog.stmts[usize.from_i64(id)].then_len = body.len
@@ -2165,7 +2468,8 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
             parts.push(part)
             cx.vars.push(LwVar(name: s.name, ty: t, parts: parts, alias: -1, owned: false))
             let inv = lw_clauses(inout prog, inout cx, s.arm_start, s.arm_len)
-            let body = lw_scope(inout prog, inout cx, s.then_start, s.then_len)
+            let inner = lw_loop(inout prog, inout cx, s.then_start, s.then_len)
+            let body = p_append_stmt_ids(inout prog, inner)
             lw_pop_to(inout cx, saved)
             let id = p_make_stmt_simple(inout prog, StmtKind.StmtForRange, from, s.line)
             prog.stmts[usize.from_i64(id)].name = part
@@ -2182,9 +2486,13 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
         StmtKind.StmtReturn => {
             let mut vals = lw_expr(inout prog, inout cx, s.expr, inout buf)
             let v = if s.expr >= 0 && prog.exprs[usize.from_i64(s.expr)].kind == ExprKind.ExprIdent { lw_find_var(cx, prog.exprs[usize.from_i64(s.expr)].name.as_str()) } else { -1 }
-            if v < 0 || !cx.vars[usize.from_i64(v)].owned {
-                let t = cx.ret_ty
+            let t = cx.ret_ty
+            if v < 0 || !cx.vars[usize.from_i64(v)].owned || cx.defers.len() > 0 {
                 vals = lw_keep(inout prog, inout cx, s.expr, t.as_str(), vals, inout buf)
+            }
+            if cx.defers.len() > 0 {
+                vals = lw_settle(inout prog, inout cx, vals, lw_kinds(prog, inout cx, t.as_str()), inout buf)
+                lw_run_defers(inout prog, inout cx, 0, inout buf)
             }
             lw_return(inout prog, inout cx, vals, inout buf)
         },
@@ -2208,9 +2516,15 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
                 }
             }
         },
-        StmtKind.StmtBreak => buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtBreak, -1, s.line)),
-        StmtKind.StmtContinue => buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtContinue, -1, s.line)),
-        StmtKind.StmtDefer => lw_fail(inout cx, "uses `defer`"),
+        StmtKind.StmtBreak => {
+            lw_run_defers(inout prog, inout cx, if cx.loops.len() > 0 { cx.loops[cx.loops.len() - 1] } else { 0 }, inout buf)
+            buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtBreak, -1, s.line))
+        },
+        StmtKind.StmtContinue => {
+            lw_run_defers(inout prog, inout cx, if cx.loops.len() > 0 { cx.loops[cx.loops.len() - 1] } else { 0 }, inout buf)
+            buf.push(p_make_stmt_simple(inout prog, StmtKind.StmtContinue, -1, s.line))
+        },
+        StmtKind.StmtDefer => cx.defers.push(LwDefer(start: s.then_start, len: s.then_len, n_vars: cx.vars.len())),
         StmtKind.StmtForEach => {
             let t = lw_ty(prog, cx, s.expr)
             if !cx.wasi || !lw_is_list(t.as_str()) {
@@ -2234,7 +2548,7 @@ fn lw_stmt(inout prog: Program, inout cx: LwCx, sid: i64, inout buf: Vec<i64>) u
             // The element is still in the list too.
             let vals = lw_keep(inout prog, inout cx, p_make_expr_unit(inout prog), el.ty.as_str(), raw, inout body)
             lw_bind(inout prog, inout cx, s.name.as_str(), el.ty.as_str(), vals, inout body)
-            body = lw_two(body, lw_stmts(inout prog, inout cx, s.then_start, s.then_len))
+            body = lw_two(body, lw_loop(inout prog, inout cx, s.then_start, s.then_len))
             lw_pop_to(inout cx, saved)
             let inner = p_append_stmt_ids(inout prog, body)
             let zero = lw_int(inout prog, 0, TypeKind.TyUsize)
@@ -2287,22 +2601,39 @@ fn lw_ret_ty(inout prog: Program, kinds: Vec<TypeKind>) -> TypeRef uses [Alloc] 
 
 fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] {
     let f = prog.fns[job.fn_idx]
+    cx.me = job.key
     cx.vars = Vec.new()
+    cx.defers = Vec.new()
+    cx.loops = Vec.new()
     cx.why = "".to_string()
     cx.next_id = 0
     cx.line = f.decl_line
     cx.names = job.names
     cx.tys = job.tys
-    cx.ret_ty = tc_subst(tc_ty(prog, f.ret_ty).as_str(), job.names, job.tys)
+    cx.ret_ty = if f.is_closure { job.sig[job.sig.len() - 1] } else { tc_subst(tc_ty(prog, f.ret_ty).as_str(), job.names, job.tys) }
     cx.ret_kinds = lw_kinds(prog, inout cx, cx.ret_ty.as_str())
     cx.inout_parts = Vec.new()
     let n_result = cx.ret_kinds.len()
 
     let mut params: Vec<ParamDef> = Vec.new()
+    let mut bring: Vec<i64> = Vec.new()
+    if f.is_closure {
+        let env = lw_name(inout cx, "%env")
+        params.push(ParamDef(name: env, is_inout: false, is_take: false, ty: lw_kind_ty(TypeKind.TyU64)))
+        let mut off: i64 = 8
+        for c in job.caps {
+            let el = lw_cap_elem(prog, inout cx, c.ty.as_str())
+            let from = lw_ident(inout prog, env, TypeKind.TyU64)
+            let at = lw_plus(inout prog, from, off)
+            let vals = lw_load(inout prog, at, el)
+            lw_bind(inout prog, inout cx, c.name.as_str(), c.ty.as_str(), vals, inout bring)
+            off = off + el.stride
+        }
+    }
     let mut i: i64 = 0
     while i < f.param_len {
         let p = prog.params[usize.from_i64(f.param_start + i)]
-        let t = lw_decl_ty(prog, cx, p.ty)
+        let t = if f.is_closure { job.sig[usize.from_i64(i)] } else { lw_decl_ty(prog, cx, p.ty) }
         let mut parts: Vec<String> = Vec.new()
         for k in lw_kinds(prog, inout cx, t.as_str()) {
             let part = lw_name(inout cx, p.name.as_str())
@@ -2320,6 +2651,7 @@ fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] 
     let mut low = f
     low.name = job.key
     low.tp_len = 0
+    low.is_closure = false
     if cx.why.len() > 0 {
         return low
     }
@@ -2331,7 +2663,7 @@ fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] 
         i = i + 1
     }
     let params_end = cx.vars.len()
-    let mut body = lw_stmts(inout prog, inout cx, f.body_stmt_start, f.body_stmt_len)
+    let mut body = lw_two(bring, lw_stmts(inout prog, inout cx, f.body_stmt_start, f.body_stmt_len))
     // A contract sees the parameters, `result` and what `old` kept, but no other local.
     let mut seen: Vec<LwVar> = Vec.new()
     let mut vi: usize = 0
@@ -2456,7 +2788,12 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
     let mut prog = checked
     let none: Vec<String> = Vec.new()
     let mut cx = LwCx(
+        me: "".to_string(),
         vars: Vec.new(),
+        defers: Vec.new(),
+        loops: Vec.new(),
+        values: Vec.new(),
+        made: Vec.new(),
         next_id: 0,
         why: "".to_string(),
         line: 0,
@@ -2474,8 +2811,8 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
     while fi < prog.fns.len() {
         let f = prog.fns[fi]
         if !f.is_test && !f.is_bench && !f.is_closure && f.tp_len == 0 {
-            cx.jobs.push(LwJob(fn_idx: fi, names: none, tys: none, key: f.name))
-        } else if f.tp_len > 0 {
+            cx.jobs.push(LwJob(fn_idx: fi, names: none, tys: none, key: f.name, sig: Vec.new(), caps: Vec.new()))
+        } else if f.tp_len > 0 && !f.is_closure {
             backend_note_skipped(f, "is generic; only its uses are compiled", inout skipped)
         }
         fi = fi + 1
@@ -2486,10 +2823,16 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
         let low = lw_fn(inout prog, inout cx, job)
         if cx.why.len() == 0 {
             fns.push(low)
-        } else if job.tys.len() == 0 {
-            backend_note_skipped(prog.fns[job.fn_idx], cx.why.as_str(), inout skipped)
+        } else {
+            let mut f = prog.fns[job.fn_idx]
+            f.name = job.key
+            f.is_pub = f.is_pub && job.tys.len() == 0
+            backend_note_skipped(f, cx.why.as_str(), inout skipped)
         }
         ji = ji + 1
+    }
+    for f in cx.made {
+        fns.push(f)
     }
     let first = prog.fns.len()
     parse_into_program(lw_helpers(), inout prog)
@@ -2516,10 +2859,25 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
         i = i + 1
     }
     prog.fns = fns
+    let mut calls: Vec<String> = Vec.new()
+    let mut used: Vec<String> = Vec.new()
     while work.len() > 0 {
         let at = work[work.len() - 1]
         let _ = work.pop()
-        for name in lw_callees(prog, at) {
+        let mut reached = lw_callees(prog, at)
+        for v in cx.values {
+            if ast_index_of(v.by, fns[at].name.as_str()) >= 0 {
+                reached.push(v.key)
+                used.push(v.key)
+            }
+        }
+        for name in reached {
+            if name.as_str().starts_with("__call:") || name.as_str().starts_with("__call>") {
+                if ast_index_of(calls, name.as_str()) < 0 {
+                    calls.push(name)
+                }
+                continue
+            }
             let to = tc_lookup(by_name, name.as_str())
             if to >= 0 && !wanted[usize.from_i64(to)] {
                 wanted[usize.from_i64(to)] = true
@@ -2534,6 +2892,10 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
             kept.push(fns[i])
         }
         i = i + 1
+    }
+    for name in calls {
+        let kinds = lw_split_key(name.as_str())
+        kept.push(lw_call_fn_of(inout prog, inout cx, name.as_str(), kinds.params, kinds.results, used, fns[fns.len() - 1]))
     }
     prog.fns = kept
     return prog

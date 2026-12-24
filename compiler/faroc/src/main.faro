@@ -1768,7 +1768,7 @@ fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin.as_str(), true).await
 
     let mut lldb: Vec<String> = ["-o".to_string(), String.concat(["command script import \"", cli_join_path(rt_dir.as_str(), "faro_lldb.py").as_str(), "\""]), "--".to_string(), bin]
-    let mut gdb: Vec<String> = ["--args".to_string(), bin]
+    let mut gdb: Vec<String> = ["-q".to_string(), "-x".to_string(), cli_join_path(rt_dir.as_str(), "faro_gdb.py"), "--args".to_string(), bin]
     for i in start_idx + 1..args.len() {
         lldb.push(args[i])
         gdb.push(args[i])
@@ -1777,7 +1777,6 @@ fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
         Ok(code) => Io.exit(code),
         Err(_) => {},
     }
-    // shortcut: gdb shows the names and types of C; give it a script like the one for lldb when asked for.
     match Process.run("gdb", gdb) {
         Ok(code) => Io.exit(code),
         Err(_) => {

@@ -1,0 +1,171 @@
+// Closures, functions as values and `defer`. `make test-wasi` compares this program with its C build.
+struct Rule { name: String, test: fn(i64) -> bool }
+
+struct Button {
+    label: String,
+    on_click: fn(inout Counter),
+}
+
+struct Counter { n: i64, log: Vec<String> }
+
+enum Step { Skip, Apply(fn(i64, i64) -> i64), Both(fn(i64, i64) -> i64, i64) }
+
+fn say(s: str) uses [Alloc, Io] {
+    println(s)
+}
+
+fn twice(n: i64) -> i64 {
+    return n * 2
+}
+
+fn map_all<T, U>(xs: Vec<T>, f: fn(T) -> U) -> Vec<U> uses [Alloc] {
+    let mut out: Vec<U> = Vec.new()
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+fn show(xs: Vec<i64>) -> String uses [Alloc] {
+    let texts = map_all(xs, |x: i64| x.to_string())
+    let mut out = StringBuilder.new()
+    for t in texts {
+        out.push_str(t.as_str())
+        out.push_str(" ")
+    }
+    return out.finish()
+}
+
+fn adder(by: i64) -> fn(i64) -> i64 uses [Alloc] {
+    return |n: i64| n + by
+}
+
+fn pair_up<T>(x: T, y: T, pick: bool) -> fn(bool) -> T uses [Alloc] {
+    return |other: bool| if other == pick { x } else { y }
+}
+
+fn both(f: fn(i64) -> i64, g: fn(i64) -> i64) -> fn(i64) -> i64 uses [Alloc] {
+    return |n: i64| g(f(n))
+}
+
+fn first_of(rules: Vec<Rule>, n: i64) -> Option<String> {
+    for r in rules {
+        if r.test(n) { return Some(r.name) }
+    }
+    return None
+}
+
+fn run_step(s: Step, a: i64, b: i64) -> i64 {
+    match s {
+        Step.Skip => return a,
+        Step.Apply(f) => return f(a, b),
+        Step.Both(f, times) => {
+            let mut v = a
+            for i in 0..times { v = f(v, b) }
+            return v
+        }
+    }
+}
+
+fn checked(n: i64) -> Result<i64, String> uses [Alloc] {
+    if n < 0 { return Err("below zero".to_string()) }
+    return Ok(n)
+}
+
+fn work(n: i64, inout log: Vec<String>) -> Result<i64, String> uses [Alloc, Io]
+contract { ensure log.len() > 0 } {
+    let name = "outer".to_string()
+    defer log.push(name)
+    defer { say("cleaned") }
+    for i in 0..5 {
+        defer say(String.concat(["turn ", i.to_string().as_str()]).as_str())
+        if i == n { continue }
+        let name = "inner".to_string()
+        if i > n {
+            defer say(name.as_str())
+            break
+        }
+        log.push(i.to_string())
+    }
+    let v = checked(n)?
+    return checked(v - 1)
+}
+
+fn taken(inout xs: Vec<i64>) -> Vec<i64> uses [Alloc] {
+    defer { xs[0] = 100; xs.push(5) }
+    return xs
+}
+
+fn down(n: i64) -> i64 uses [Alloc, Io] {
+    defer say(n.to_string().as_str())
+    if n == 0 { return 7 }
+    return down(n - 1)
+}
+
+pub fn main() uses [Alloc, Io] {
+    println(show(map_all([1, 2, 3], twice)).as_str())
+    println(show(map_all([1, 2, 3], adder(10))).as_str())
+    println(both(adder(1), both(twice, adder(-3)))(5).to_string().as_str())
+
+    // A closure keeps what a variable was, and changes only its own copy.
+    let mut seen: Vec<i64> = [1, 2]
+    let total = |more: i64| {
+        let mut mine = seen
+        mine.push(more)
+        let mut sum: i64 = 0
+        for x in mine { sum = sum + x }
+        return sum + i64.from_usize(mine.len()) * 1000
+    }
+    seen.push(50)
+    seen[0] = 9
+    println(total(3).to_string().as_str())
+    println(total(4).to_string().as_str())
+    println(show(seen).as_str())
+
+    let words = pair_up("left".to_string(), "right".to_string(), true)
+    println(words(true).as_str())
+    println(words(false).as_str())
+    println(pair_up(1.5, 2.5, false)(true).to_string().as_str())
+
+    let limit: i64 = 10
+    let rules = [
+        Rule(name: "big".to_string(), test: |n: i64| n > limit),
+        Rule(name: "even".to_string(), test: |n: i64| n % 2 == 0),
+    ]
+    for n in [12, 4, 5] {
+        match first_of(rules, n) {
+            Some(name) => println(name.as_str()),
+            None => println("none"),
+        }
+    }
+
+    for s in [Step.Skip, Step.Apply(|a: i64, b: i64| a - b), Step.Both(|a: i64, b: i64| a * b, 3)] {
+        println(run_step(s, 7, 2).to_string().as_str())
+    }
+
+    let mut c = Counter(n: 0, log: Vec.new())
+    let buttons = [
+        Button(label: "+".to_string(), on_click: |inout s: Counter| { s.n = s.n + 1; s.log.push("plus".to_string()) }),
+        Button(label: "x".to_string(), on_click: |inout s: Counter| { s.n = s.n * 10 }),
+    ]
+    for b in buttons {
+        b.on_click(inout c)
+        b.on_click(inout c)
+        println(String.concat([b.label.as_str(), c.n.to_string().as_str(), " ", c.log.len().to_string().as_str()]).as_str())
+    }
+
+    let table: Vec<fn(f64) -> f64> = [|x: f64| x * 0.5, |x: f64| x + 1.25]
+    println(table[1](table[0](3.0)).to_string().as_str())
+
+    for n in [2, 0, -1] {
+        let mut log: Vec<String> = Vec.new()
+        match work(n, inout log) {
+            Ok(v) => println(v.to_string().as_str()),
+            Err(e) => println(e.as_str()),
+        }
+        println(String.concat(log).as_str())
+    }
+    let mut xs: Vec<i64> = [1, 2]
+    let ys = taken(inout xs)
+    println(show(xs).as_str())
+    println(show(ys).as_str())
+    println(down(3).to_string().as_str())
+}

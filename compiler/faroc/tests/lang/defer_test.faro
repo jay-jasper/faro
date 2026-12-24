@@ -1,0 +1,66 @@
+// `defer` runs when its scope ends, sees the variables of its own place, and comes before `ensure`.
+fn hidden(n: i64, inout log: Vec<i64>) -> i64 uses [Alloc] {
+    let x: i64 = 1
+    defer log.push(x)
+    if n > 0 {
+        let x: i64 = 2
+        return x
+    }
+    let x: i64 = 3
+    return x
+}
+
+fn down(n: i64, log: AtomicI64) -> i64 {
+    defer { let _ = log.store(log.load() * 10 + n) }
+    if n == 0 { return 7 }
+    return down(n - 1, log)
+}
+
+fn settled(inout a: i64) -> i64
+contract {
+    ensure result == 5
+    ensure a == 1
+} {
+    let mut r: i64 = 5
+    defer { a = 1; r = 8 }
+    return r
+}
+
+fn odd(n: i64) -> Result<i64, String> uses [Alloc] {
+    if n % 2 == 0 { return Err("even".to_string()) }
+    return Ok(n)
+}
+
+fn tried(n: i64, inout log: Vec<i64>) -> Result<i64, String> uses [Alloc]
+contract { ensure log.len() == old(log.len()) + 1 } {
+    let mark = n
+    defer log.push(mark)
+    let mark = odd(n)?
+    return Ok(mark + 1)
+}
+
+@test
+fn test_defer_means_the_variables_of_its_place() {
+    let mut log: Vec<i64> = Vec.new()
+    assert(hidden(1, inout log) == 2)
+    assert(hidden(0, inout log) == 3)
+    assert(log[0] == 1 && log[1] == 1)
+}
+
+@test
+fn test_defer_waits_for_a_call_in_the_return() {
+    let log = AtomicI64.new(0)
+    assert(down(3, log) == 7)
+    assert(log.load() == 123)
+}
+
+@test
+fn test_ensure_sees_what_defer_did() {
+    let mut a: i64 = 0
+    assert(settled(inout a) == 5)
+    assert(a == 1)
+    let mut log: Vec<i64> = Vec.new()
+    assert(tried(3, inout log) == Ok(4))
+    assert(tried(4, inout log) == Err("even".to_string()))
+    assert(log[0] == 3 && log[1] == 4)
+}

@@ -251,6 +251,12 @@ struct VfyLoop {
     key: i64,
 }
 
+// A `defer` and how many variables it sees: a later one of the same name is another one.
+struct VfyDefer {
+    stmt: i64,
+    env_len: usize,
+}
+
 struct VfyCtx {
     prog: Program,
     // The function being proved, and the one whose body is running.
@@ -258,7 +264,7 @@ struct VfyCtx {
     cur_fn_idx: usize,
     // The functions that run in the place of their calls right now.
     stack: Vec<String>,
-    defers: Vec<i64>,
+    defers: Vec<VfyDefer>,
     texts: Vec<String>,
     want_ty: String,
     // The parameters as they came in.
@@ -1914,7 +1920,7 @@ fn vfy_stmt(inout ctx: VfyCtx, stmt_id: i64) uses [Alloc] {
         return
     }
     if s.kind == StmtKind.StmtDefer {
-        ctx.defers.push(stmt_id)
+        ctx.defers.push(VfyDefer(stmt: stmt_id, env_len: ctx.env.len()))
         return
     }
     if s.kind == StmtKind.StmtIf {

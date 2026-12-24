@@ -68,7 +68,7 @@ faroc run --profile src/main.faro       # which functions use the processor
 faroc run --profile=stacks.txt src/main.faro   # the stacks, for flamegraph.pl or speedscope
 ```
 
-In lldb, `locals` shows the variables of the function with their Faro names, types and values, and `locals name` shows one. For a program that you build yourself, use `faroc build --debug -o build/app .` and load the command with `command script import <runtime>/faro_lldb.py`; in VS Code the CodeLLDB extension takes that line in `initCommands`.
+In lldb and gdb, `locals` shows the variables of the function with their Faro names, types and values, and `locals name` shows one. For a program that you build yourself, use `faroc build --debug -o build/app .` and load the command with `command script import <runtime>/faro_lldb.py` or, in gdb, `source <runtime>/faro_gdb.py`; in VS Code the CodeLLDB extension takes that line in `initCommands`.
 
 The profile takes samples of CPU time, so waiting does not show, and very small functions look a little slower than they are. A program that a signal ends writes neither file.
 
@@ -724,7 +724,7 @@ faroc build --emit=arm64-obj -o app.o app.faro    # Mach-O for Apple silicon; `x
 faroc build --emit=x64-elf -o app.o app.faro      # ELF for Linux on x86-64; `arm64-elf` for ARM64
 ```
 
-They compile functions on numbers, `bool`, `char`, `str`, structs, enums, tuples, `Option` and `Result`, with generics, methods, `match`, `?`, `inout` and contracts. Checks trap as they do through C. In a library what needs the heap (`String`, `Vec`, `Map`, closures) or `defer` is left out, and `faroc` says which public function was left out and why.
+They compile functions on numbers, `bool`, `char`, `str`, structs, enums, tuples, `Option` and `Result`, with generics, methods, `match`, `?`, `defer`, `inout` and contracts. Checks trap as they do through C. In a library what needs the heap (`String`, `Vec`, `Map`, closures) is left out, and `faroc` says which public function was left out and why.
 
 Only `pub` functions are exported. Each number is passed on its own: a struct is its fields in order, a `str` is an address and a length, an enum is the number of its variant followed by the values of all variants, and `Option` and `Result` begin with a `bool`. A function with several results returns them as WebAssembly's multiple values, and in `x0`, `x1`, … and `d0`, `d1`, … on ARM64, where the ninth and later ones go on the stack above the arguments. On x86-64 they are in `rax`, `rdx`, `rsi`, `rdi`, `r8`, `r9` and `xmm0` to `xmm7`. An `inout` parameter is passed in and returned after the result.
 
@@ -739,7 +739,7 @@ new Uint8Array(exports.memory.buffer).set(bytes, exports.__heap_base.value);
 exports.count(BigInt(exports.__heap_base.value), BigInt(bytes.length), 97);
 ```
 
-A WASI program also has `println`, `Io.print`, `Io.eprint`, `Io.exit`, `panic` with its message, and values on the heap: `String`, `StringBuilder`, `Vec`, `Map` and slices, which behave as they do through C. Closures, `defer`, files and the network are missing, and memory is not given back before the program ends. When `main` needs something that is missing, `faroc` says what and writes nothing. [examples/wasi_text/](../examples/wasi_text/) runs one with Node.js.
+A WASI program also has `println`, `Io.print`, `Io.eprint`, `Io.exit`, `panic` with its message, and values on the heap: `String`, `StringBuilder`, `Vec`, `Map`, slices and closures, which behave as they do through C. Files and the network are missing, and memory is not given back before the program ends. When `main` needs something that is missing, `faroc` says what and writes nothing. [examples/wasi_text/](../examples/wasi_text/) runs one with Node.js.
 
 The modules use the bulk memory and SIMD instructions, which every current engine has.
 

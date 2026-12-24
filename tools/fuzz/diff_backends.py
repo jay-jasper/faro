@@ -296,9 +296,33 @@ pub fn t_many(a: i64, b: u8, c: i32, d: u32, e: u64, f: bool, g: i64, h: u8, i: 
     if f { return t_many(l, h, c, d, e, false, g, b, i, j, !k, a, u, v, o, p, q, r, s, t, m, n, w) / 2.0 }
     return f64.from_i64(x) + f64.from_f32(y) + v * 4.0 + n
 }
+fn left(n: i64, inout log: i64) -> Result<i64, str> contract { ensure log % 10 == 1 } {
+    let mark: i64 = 1
+    defer log = log * 10 + mark
+    for i in 0..4 {
+        defer { log = log * 10 + 2 }
+        if i == n { continue }
+        let mark: i64 = 3
+        if i > n {
+            defer log = log * 10 + mark
+            break
+        }
+    }
+    let h = half(n)?
+    let mark: i64 = 4
+    log = log + mark
+    return Ok(h)
+}
+pub fn t_defer(n: i64) -> i64 {
+    let mut log: i64 = 5
+    return match left(n, inout log) {
+        Ok(v) => log * 100 + v,
+        Err(_) => -log,
+    }
+}
 pub fn t_shift(a: i64, n: u8) -> i64 { return (a << n) ^ (a >> n) }
 """
-SMALL = ["t_area", "t_quarter", "t_sixth", "t_generic", "t_text", "t_cut", "t_inout", "t_order", "t_leave", "t_literals", "t_line", "t_tuple", "t_contract"]
+SMALL = ["t_defer", "t_area", "t_quarter", "t_sixth", "t_generic", "t_text", "t_cut", "t_inout", "t_order", "t_leave", "t_literals", "t_line", "t_tuple", "t_contract"]
 FIXED += "".join(f"pub fn to_{t}_{f}(a: {f}) -> {t} {{ return {t}.from_{f}(a) }}\npub fn as_{f}_{t}(a: {t}) -> {f} {{ return {f}.from_{t}(a) }}\n"
                  for t in INTS for f in FLOATS)
 
@@ -507,11 +531,23 @@ class Gen:
         muts = list(muts)
         pad = "    " * ind
         for _ in range(r.randint(1, 3)):
+            if muts and r.random() < 0.08:
+                name, ty = r.choice(muts)
+                out.append(f"{pad}defer {{ {name} = {self.expr(ty, env, 1)} }}")
+                continue
             k = r.random()
             if k < 0.35:
                 ty = r.choice(self.all_types())
                 self.n += 1
                 name = f"v{self.n}"
+                if ind > 1 and env and r.random() < 0.15:
+                    # Hides an outer variable, which a `defer` further out still means.
+                    name = r.choice(env)[0]
+                    init = self.expr(ty, env, 3)
+                    env = [e for e in env if e[0] != name] + [(name, ty)]
+                    muts = [e for e in muts if e[0] != name] + [(name, ty)]
+                    out.append(f"{pad}let mut {name}: {ty} = {init}")
+                    continue
                 mut = r.random() < 0.6
                 out.append(f"{pad}let {'mut ' if mut else ''}{name}: {ty} = {self.expr(ty, env, 3)}")
                 env.append((name, ty))

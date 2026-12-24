@@ -89,6 +89,21 @@ fn grown(b: Box) -> Box {
     return out
 }
 
+fn each(xs: Vec<i64>, f: fn(i64) -> i64) -> Vec<i64> uses [Alloc] {
+    let mut out: Vec<i64> = Vec.new()
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+fn using(b: Box, f: fn(Box, Vec<i64>) -> Box) -> Box {
+    return f(b, b.xs)
+}
+
+fn later(inout xs: Vec<i64>, v: i64) -> Vec<i64> {
+    defer { xs.push(v); xs[0] = v }
+    return xs
+}
+
 fn at(xs: Vec<i64>, i: usize) -> i64 {
     return if i < xs.len() { xs[i] } else { -5 }
 }
@@ -146,7 +161,7 @@ class Gen:
 
     def step(self):
         r = self.r
-        k = r.randint(0, 25)
+        k = r.randint(0, 29)
         if k <= 2:
             p, c = self.list_place()
             self.put(c, f"{p}.push({self.lit()})")
@@ -232,6 +247,21 @@ class Gen:
         elif k == 24:
             r.choice(self.vars["list"])
             self.lines.append(f"{r.choice(self.vars['list'] )}.clear()" if r.random() < 0.3 else f"{self.map_place()}.clear()" if r.random() < 0.3 else "println(\"-\")")
+        elif k == 25:
+            a, b = r.choice(self.vars["list"]), r.choice(self.vars["list"])
+            self.lines.append(f"{a} = each({b}, |x: i64| {{ let mut ys = {a}; ys.push(x); return at(ys, 1) + i64.from_usize(ys.len()) + {self.lit()} }})")
+        elif k == 26:
+            b, m = r.choice(self.vars["box"]), self.map_place()
+            self.lines.append(f"{b} = using({b}, |c: Box, ys: Vec<i64>| {{ let mut d = c; d.xs.push(at(ys, 0)); d.names = {m}; let _ = d.names.insert({r.randint(0, 11)}, \"c\".to_string()); return d }})")
+        elif k == 27:
+            a, b = r.sample(self.vars["list"], 2)
+            self.lines.append(f"{a} = later(inout {b}, {self.lit()})")
+        elif k == 28:
+            a = r.choice(self.vars["list"])
+            name = self.fresh("held")
+            self.lines.append(f"let {name} = |x: i64| at({a}, 0) + x")
+            self.lines.append(f"{a} = [{self.lit()}, {name}(1)]")
+            self.lines.append(f"println({name}(2).to_string().as_str())")
         else:
             bits = r.getrandbits(64) if r.random() < 0.5 else struct.unpack("<Q", struct.pack("<d", r.choice([1, -1]) * r.randint(0, 10**r.randint(1, 17)) / 10 ** r.randint(0, 9)))[0]
             v = struct.unpack("<d", struct.pack("<Q", bits))[0]

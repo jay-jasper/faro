@@ -11,6 +11,8 @@ struct DeferEntry {
     stmt_start: i64,
     stmt_len: i64,
     scope_depth: i64,
+    // The variables that it sees: a later one of the same name is another one.
+    n_vars: usize,
 }
 
 struct Cg {
@@ -1135,37 +1137,49 @@ fn cg_pop_defers_to(inout cg: Cg, target_len: usize) {
     cg.defers = dummy
 }
 
+// Runs the `defer` blocks of the scope at depth `d`, the last one first.
+fn cg_emit_defers(prog: Program, inout cg: Cg, d: i64, inout out: StringBuilder, indent: i64) {
+    let saved_defers = cg.defers
+    let mut di = saved_defers.len()
+    while di > 0 && saved_defers[di - 1].scope_depth >= d {
+        di = di - 1
+        let de = saved_defers[di]
+        if de.scope_depth > d {
+            continue
+        }
+        let saved_vars = cg.vars
+        cg.defers = Vec.new()
+        cg_pop_vars_to(inout cg, de.n_vars)
+        cg.scope_depth = cg.scope_depth + 1
+        if !cg_gen_stmt_range(prog, inout cg, de.stmt_start, de.stmt_len, inout out, indent) {
+            cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
+        }
+        cg.scope_depth = cg.scope_depth - 1
+        cg.vars = saved_vars
+        cg.defers = saved_defers
+    }
+}
+
+// Before a `return`: `defer` can still change what the caller gets back, so `ensure` comes after it.
+fn cg_emit_leave(prog: Program, inout cg: Cg, has_ret: bool, ret_tmp: str, ret_ty: TypeRef, inout out: StringBuilder, indent: i64) {
+    let saved_defers = cg.defers
+    if saved_defers.len() > 0 {
+        let mut d = cg.scope_depth
+        while d >= 0 {
+            cg_emit_defers(prog, inout cg, d, inout out, indent)
+            d = d - 1
+        }
+        cg.defers = Vec.new()
+    }
+    cg_emit_ensure_checks(prog, inout cg, has_ret, ret_tmp, ret_ty, inout out, indent)
+    cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent)
+    cg.defers = saved_defers
+}
+
 fn cg_emit_cleanup_to_depth(prog: Program, inout cg: Cg, min_depth: i64, inout out: StringBuilder, indent: i64) {
     let mut d = cg.scope_depth
     while d >= min_depth {
-        let saved_defers = cg.defers
-        let mut matching: Vec<DeferEntry> = Vec.new()
-        let mut di = i64.from_usize(saved_defers.len()) - 1
-        while di >= 0 {
-            let de = saved_defers[usize.from_i64(di)]
-            if de.scope_depth == d {
-                matching.push(de)
-            } else if de.scope_depth < d {
-                break
-            }
-            di = di - 1
-        }
-        let mut mi: usize = 0
-        while mi < matching.len() {
-            let de = matching[mi]
-            cg.defers = Vec.new()
-            let inner_saved_vars = cg.vars.len()
-            cg.scope_depth = cg.scope_depth + 1
-            let d_term = cg_gen_stmt_range(prog, inout cg, de.stmt_start, de.stmt_len, inout out, indent)
-            if !d_term {
-                cg_emit_cleanup_to_depth(prog, inout cg, cg.scope_depth, inout out, indent)
-            }
-            cg.scope_depth = cg.scope_depth - 1
-            cg_pop_vars_to(inout cg, inner_saved_vars)
-            cg.defers = saved_defers
-            mi = mi + 1
-        }
-
+        cg_emit_defers(prog, inout cg, d, inout out, indent)
         let mut vi = i64.from_usize(cg.vars.len()) - 1
         while vi >= 0 {
             let entry = cg.vars[usize.from_i64(vi)]
@@ -3105,8 +3119,7 @@ fn cg_gen_try_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: TypeRe
     out.push_str(err_id.to_string().as_str())
     out.push_str(";\n")
     let fn_ret = cg.ret_ty
-    cg_emit_ensure_checks(prog, inout cg, true, ret_tmp.as_str(), fn_ret, inout out, indent + 4)
-    cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent + 4)
+    cg_emit_leave(prog, inout cg, true, ret_tmp.as_str(), fn_ret, inout out, indent + 4)
 
     cg_push_indent(inout out, indent + 4)
     out.push_str("return ")
@@ -7707,7 +7720,7 @@ fn cg_debug_type(prog: Program, ty: TypeRef, inout seen: Map<String, bool>, inou
     cg_debug_type(prog, b, inout seen, inout out)
 }
 
-// `faro_debug_info`: the names and types of the source, for `runtime/faro_lldb.py`.
+// `faro_debug_info`: the names and types of the source, for `runtime/faro_lldb.py` and `faro_gdb.py`.
 fn cg_emit_debug_info(prog: Program, vars: Vec<String>, inout seen: Map<String, bool>, inout sb: StringBuilder) {
     let mut rows = vars
     for s in prog.structs {
@@ -8411,7 +8424,8 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
     if s.kind == StmtKind.StmtReturn {
         if s.expr >= 0 && cg.cur_fn_idx >= 0 {
             let cur_fn = prog.fns[usize.from_i64(cg.cur_fn_idx)]
-            if cg_fn_is_tco_eligible(prog, cur_fn) {
+            // What is deferred has to wait for the call.
+            if cg.defers.len() == 0 && cg_fn_is_tco_eligible(prog, cur_fn) {
                 let ret_e = prog.exprs[usize.from_i64(s.expr)]
                 if ret_e.kind == ExprKind.ExprCall && ret_e.left >= 0 && ret_e.arg_len == cur_fn.param_len {
                     let callee_e = prog.exprs[usize.from_i64(ret_e.left)]
@@ -8466,15 +8480,13 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             out.push_str(" = ")
             out.push_str(r.c_expr.as_str())
             out.push_str(";\n")
-            cg_emit_ensure_checks(prog, inout cg, true, rtmp.as_str(), r.ty, inout out, indent)
-            cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent)
+            cg_emit_leave(prog, inout cg, true, rtmp.as_str(), r.ty, inout out, indent)
             cg_push_indent(inout out, indent)
             out.push_str("return ")
             out.push_str(rtmp.as_str())
             out.push_str(";\n")
         } else {
-            cg_emit_ensure_checks(prog, inout cg, false, "", type_ref_unit(), inout out, indent)
-            cg_emit_cleanup_to_depth(prog, inout cg, 0, inout out, indent)
+            cg_emit_leave(prog, inout cg, false, "", type_ref_unit(), inout out, indent)
             cg_push_indent(inout out, indent)
             out.push_str("return ((FaroUnit){0});\n")
         }
@@ -8500,6 +8512,7 @@ fn cg_gen_stmt(prog: Program, inout cg: Cg, stmt_id: i64, inout out: StringBuild
             stmt_start: s.then_start,
             stmt_len: s.then_len,
             scope_depth: cg.scope_depth,
+            n_vars: cg.vars.len(),
         ))
         return false
     }
@@ -10685,8 +10698,7 @@ fn cg_emit_fn_body(prog: Program, inout cg: Cg, fdef: FnDef, inout sb: StringBui
 
     if !terminated {
         if fdef.ret_ty.kind == TypeKind.TyUnit {
-            cg_emit_ensure_checks(prog, inout cg, false, "", type_ref_unit(), inout body_sb, 4)
-            cg_emit_cleanup_to_depth(prog, inout cg, 0, inout body_sb, 4)
+            cg_emit_leave(prog, inout cg, false, "", type_ref_unit(), inout body_sb, 4)
             body_sb.push_str("    return ((FaroUnit){0});\n")
         } else {
             body_sb.push_str("    faro_trap(\"unreachable\", \"reached end of non-void function\", ")

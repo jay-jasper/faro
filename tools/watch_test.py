@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Coverage, profile and debugger, each on a small program. The debugger part needs lldb."""
+"""Coverage, profile and debugger, each on a small program. The debugger part needs lldb or gdb."""
+import re
 import shutil
 import subprocess
 import sys
@@ -150,19 +151,23 @@ def test_profile():
     assert min(here, there) > 0.4 * max(here, there) > 4, stacks
 
 
-def test_debugger():
+def test_debugger(name):
     (WORK / "buggy.faro").write_text(BUGGY)
     line = BUGGY.split("\n").index("        total = total + i64.from_usize(w.len())") + 1
     run(FAROC, "build", "--rt", ROOT / "runtime", "--debug", "-o", "buggy", "buggy.faro")
-    steps = [f"command script import {ROOT}/runtime/faro_lldb.py", f"b buggy.faro:{line}", "run", "locals", "locals words", "bt", "kill"]
-    p = run("lldb", "-b", *(x for s in steps for x in ("-o", s)), "./buggy")
+    is_gdb = name == "gdb"
+    load = f"source {ROOT}/runtime/faro_gdb.py" if is_gdb else f"command script import {ROOT}/runtime/faro_lldb.py"
+    steps = [load, f"b buggy.faro:{line}", "run", "locals", "locals words", "bt", "kill"]
+    flags = ["-q", "-batch"] if is_gdb else ["-b"]
+    p = run(name, *flags, *(x for s in steps for x in ("-ex" if is_gdb else "-o", s)), "./buggy")
     got = dict(r.split(": ", 1) for r in p.stdout.split("\n") if ": " in r and " = " in r and r.split(": ")[0] in WANT)
-    if "Process" not in p.stdout or "stop reason = breakpoint" not in p.stdout:
-        assert "breakpoint" in p.stdout, p
-        print("watch: lldb may not run programs here; debugger not tested\n" + p.stderr)
+    if not re.search(r"^Breakpoint 1(\.\d+)?, " if is_gdb else "stop reason = breakpoint", p.stdout, re.M):
+        assert "breakpoint" in p.stdout.lower(), p
+        print(f"watch: {name} may not run programs here; debugger not tested\n" + p.stderr)
         return
     assert got == WANT, "\n".join(f"{k}: {got.get(k)}" for k in WANT if got.get(k) != WANT[k]) + p.stdout
-    assert f"at buggy.faro:{line}:" in p.stdout and f"at buggy.faro:{BUGGY.count(chr(10)) - 1}:" in p.stdout, p.stdout
+    for at in (line, BUGGY.count("\n") - 1):
+        assert re.search(rf"at buggy\.faro:{at}\b", p.stdout), p.stdout
 
 
 shutil.rmtree(WORK, ignore_errors=True)
@@ -170,8 +175,8 @@ WORK.mkdir(parents=True)
 test_coverage()
 test_run_uses_the_terminal()
 test_profile()
-if shutil.which("lldb"):
-    test_debugger()
-else:
-    print("watch: no lldb; debugger not tested")
+debuggers = [d for d in ("lldb", "gdb") if shutil.which(d)]
+for d in debuggers:
+    test_debugger(d)
+print(f"watch: debuggers tested: {', '.join(debuggers) or 'none'}")
 print("watch: ok")

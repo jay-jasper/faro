@@ -81,6 +81,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `make test-fuzz-cover`: fuzzing that keeps the inputs which reach new code (17 targets for std, the HTTP server among them, and 3 for the compiler). `FUZZ_TIME=3600` runs it for hours, and `-m` makes a finding small. `make san-races` lets threads do random things to shared values under ThreadSanitizer and AddressSanitizer.
 - A licence: [MIT](LICENSE).
 - A [tutorial](docs/tutorial.md), and a site with it, the guide, the standard library and a playground (`make site`, `make site-serve`). The playground is the compiler itself as one WebAssembly module: programs compile and run in the page, and no server takes part. `make test-site` runs every program of the tutorial through it.
+- `--emit=wasi`, and with it the playground, compiles closures and functions as values. `defer` works in every backend.
+- `locals` in gdb, as in lldb (`runtime/faro_gdb.py`). `faroc debug` loads it.
 - `--emit=wasi` compiles programs with `Vec`, `Map`, slices, arrays, `static str` and `to_string()` on `f64` and `f32`. `make test-wasi` compares random programs with what the C backend makes of them.
 - `faroc doc` shows the comment above a definition, one section for each package named, and neither private fields nor what a dependency defines.
 - `E_ENDLESS_TYPE` for a struct or enum that contains itself without a `Vec` between. The C compiler used to find these.
@@ -115,6 +117,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Programs of more than about 600 KB of generated C could fail to build with `internal linkage but is not defined` when they use closures.
 - `Map.clear()` did not compile.
 - A type written without its type arguments (`static F: Atomic = Atomic.new(false)`) could stop the compiler with a trap instead of an error.
+- A `defer` block used the wrong variable when a later one had the same name: in `let x = 1; defer print(x); if c { let x = 2; return }` it printed 2. `faroc verify` made the same mistake, and so could prove a contract that does not hold.
+- `ensure` was checked before the `defer` blocks of a function ran, so a contract about what they change could trap although `faroc verify` had proved it. It is checked after them now.
+- `defer` in a function that ends with a call of itself ran before that call.
 - `faroc build --emit=wasi` says why `main` cannot be compiled. It used to say that `main` is needed.
 - The runtime compiles for `wasm32` again.
 - Found by fuzzing with coverage:

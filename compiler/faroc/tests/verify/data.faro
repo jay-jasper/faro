@@ -276,4 +276,23 @@ pub fn add_to_bad(inout xs: Vec<i64>, v: i64) -> () ! Full uses [Alloc] contract
     xs.push(v)
     if xs.len() >= 8 { fail Full.Full }
 }
+// A `defer` runs before the caller sees the state, and means the variables of its own place.
+pub fn deferred(inout a: i64, n: i64) -> i64 contract { ensure a == 1 && (n <= 0 || result == 2) } {
+    let x: i64 = 1
+    defer { a = x }
+    if n > 0 {
+        let x: i64 = 2
+        return x
+    }
+    return 0
+}
+pub fn deferred_bad(inout a: i64, n: i64) contract { ensure n <= 0 || a == 2 } {
+    let x: i64 = 1
+    defer { a = x }
+    if n > 0 {
+        let x: i64 = 2
+        a = x
+        return
+    }
+}
 fn main() {}

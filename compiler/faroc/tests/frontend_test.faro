@@ -2845,8 +2845,8 @@ fn test_native_containers() {
 fn test_wasi_needs_a_main_that_compiles() {
     let ok = helper_native("pub fn main() uses [Io] { println(\"hi\") }\n", "wasi")
     assert(ok.as_str().contains("wasi_snapshot_preview1") && ok.as_str().contains("_start"))
-    let bad = helper_native("pub fn main() { let k = 2\nlet f = |x: i64| x * k\nassert(f(2) == 4) }\n", "wasi")
-    assert(bad.as_str().contains("`main` uses a closure") && !bad.as_str().contains("is needed"))
+    let bad = helper_native("pub fn main() uses [Alloc, Fs] { let k = \"a\"\nlet f = |x: i64| Fs.exists(k)\nassert(f(2)) }\n", "wasi")
+    assert(bad.as_str().contains("`main` uses a closure that calls `Fs.exists`") && !bad.as_str().contains("is needed"))
     assert(helper_native("pub fn f() { }\n", "wasi").as_str().contains("`main` is needed"))
 }
 

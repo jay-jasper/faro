@@ -778,8 +778,14 @@ fn vfy_run_defers(inout ctx: VfyCtx, keep: usize) uses [Alloc] {
     let mut i = all.len()
     while i > keep && ctx.live {
         i = i - 1
-        let s = ctx.prog.stmts[usize.from_i64(all[i])]
+        let s = ctx.prog.stmts[usize.from_i64(all[i].stmt)]
+        let mut env = ctx.env
+        vfy_cut_env(inout ctx, all[i].env_len)
         vfy_stmts(inout ctx, s.then_start, s.then_len)
+        for j in 0..ctx.env.len() {
+            env[j] = ctx.env[j]
+        }
+        ctx.env = env
     }
     ctx.defers = all
 }

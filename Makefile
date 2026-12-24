@@ -305,6 +305,10 @@ test-wasi: build/faroc
 		test "$$c" = 7; test "$$w" = 7; \
 		cmp build/wasi_text.c.out build/wasi_text.w.out; cmp build/wasi_text.c.err build/wasi_text.w.err; \
 		echo "wasi ok: same output as the C build"
+	./build/faroc build --check-leaks -o build/wasi_calls tools/wasi_calls.faro
+	./build/faroc build --emit=wasi -o build/wasi_calls.wasm tools/wasi_calls.faro
+	./build/wasi_calls > build/wasi_calls.c.out
+	node --no-warnings examples/wasi_text/run.mjs build/wasi_calls.wasm | cmp - build/wasi_calls.c.out
 	python3 tools/wasi_heap_test.py 1 120 ./build/faroc
 
 # The documentation and the playground, in build/site/.
