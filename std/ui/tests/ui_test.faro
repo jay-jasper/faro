@@ -4,6 +4,7 @@ struct FakeControl {
     parent: i64,
     words: String,
     spoken: String,
+    items: String,
     nums: Map<String, i64>,
     x: i64,
     y: i64,
@@ -15,23 +16,33 @@ struct Fake {
     controls: Map<i64, FakeControl>,
     calls: i64,
     measured: i64,
+    bar: String,
 }
 
 fn fake_new() -> Fake uses [Alloc] {
-    return Fake(controls: Map.new(), calls: 0, measured: 0)
+    return Fake(controls: Map.new(), calls: 0, measured: 0, bar: "")
 }
 
 impl Backend for Fake {
     pub fn create(inout self, id: i64, control: Control, parent: i64) uses [Alloc] {
         assert(!self.controls.contains(id) && (parent == 0 || self.controls[parent].control == Control.Scroll))
         self.calls = self.calls + 1
-        self.controls[id] = FakeControl(control: control, parent: parent, words: "", spoken: "", nums: Map.new(), x: 0, y: 0, w: 0, h: 0)
+        self.controls[id] = FakeControl(control: control, parent: parent, words: "", spoken: "", items: "", nums: Map.new(), x: 0, y: 0, w: 0, h: 0)
     }
 
     pub fn set_text(inout self, id: i64, prop: Prop, text: str) uses [Alloc] {
         self.calls = self.calls + 1
         let c = self.controls[id]
-        self.controls[id] = if prop == Prop.Label { FakeControl(..c, spoken: text.to_string()) } else { FakeControl(..c, words: text.to_string()) }
+        self.controls[id] = if prop == Prop.Label {
+            FakeControl(..c, spoken: text.to_string())
+        } else if prop == Prop.Items {
+            // Like some systems: the first one is chosen now.
+            let mut nums = c.nums
+            let _ = nums.remove("Value")
+            FakeControl(..c, items: text.to_string(), nums: nums)
+        } else {
+            FakeControl(..c, words: text.to_string())
+        }
     }
 
     pub fn set_num(inout self, id: i64, prop: Prop, value: i64) uses [Alloc] {
@@ -72,6 +83,11 @@ impl Backend for Fake {
         }
         assert(self.controls.remove(id))
     }
+
+    pub fn menus(inout self, lines: str) uses [Alloc] {
+        self.calls = self.calls + 1
+        self.bar = lines.to_string()
+    }
 }
 
 // What is on the screen, one line for each control, without the numbers of the controls.
@@ -90,10 +106,10 @@ fn seen_in(n: UiNode, parent: i64, fake: Fake, inout out: Vec<String>) uses [All
         let c = fake.controls[n.id]
         assert(c.parent == parent)
         let mut nums: Vec<String> = Vec.new()
-        for prop in ["Prop.Checked", "Prop.Content", "Prop.Enabled", "Prop.Style", "Prop.Tone"] {
+        for prop in ["Checked", "Content", "Enabled", "Style", "Tone", "Value", "Low", "High"] {
             nums.push(f"{c.nums.get(prop)}")
         }
-        out.push(f"{c.control} '{c.words}' '{c.spoken}' {nums} {c.x},{c.y} {c.w}x{c.h}")
+        out.push(f"{c.control} '{c.words}' '{c.spoken}' '{c.items}' {nums} {c.x},{c.y} {c.w}x{c.h}")
     }
     for k in n.kids {
         seen_in(k, if n.id > 0 { n.id } else { parent }, fake, inout out)
@@ -116,14 +132,25 @@ impl Dice {
 
 fn some_view(inout d: Dice, depth: i64) -> View uses [Alloc] {
     let word = "abcdefghijklmnopqrstuvwxyz".slice(0, usize.from_i64(d.roll(26)))
-    let kind = d.roll(if depth > 0 { 9 } else { 4 })
+    let kind = d.roll(if depth > 0 { 14 } else { 9 })
     let mut v = match kind {
         0 => text(word),
         1 => button(word, || nothing()),
         2 => text_field(word, |_| nothing()),
         3 => checkbox(word, d.roll(2) == 0, |_| nothing()),
-        4 => scroll(some_view(inout d, depth - 1)),
-        5 => spacer(),
+        4 => text_area(word, |_| nothing()),
+        5 => {
+            let mut options: Vec<String> = Vec.new()
+            for i in 0..d.roll(4) {
+                options.push(f"{word}{i}")
+            }
+            select(options, d.roll(5) - 1, |_| nothing())
+        },
+        6 => slider(d.roll(20), d.roll(5), d.roll(20), |_| nothing()),
+        7 => progress(d.roll(9), d.roll(9)),
+        8 => image(word, word),
+        9 => scroll(some_view(inout d, depth - 1)),
+        10 => spacer(),
         _ => {
             let mut kids: Vec<View> = Vec.new()
             let start = d.roll(5)
@@ -132,9 +159,9 @@ fn some_view(inout d: Dice, depth: i64) -> View uses [Alloc] {
                 // Keys that turn up again in another order.
                 kids.push(if d.roll(3) == 0 { kid } else { kid.key((start + i * 3) % 7) })
             }
-            if kind == 6 {
+            if kind == 11 {
                 row(kids)
-            } else if kind == 7 {
+            } else if kind == 12 {
                 column(kids)
             } else {
                 stack(kids)
@@ -310,6 +337,41 @@ fn test_events() {
     Ui.dispose(draft)
     Ui.dispose(sent)
     Ui.dispose(done)
+}
+
+@test
+fn test_values_and_menus() {
+    let at = Ui.signal(1)
+    let ran = Ui.signal("")
+    let page = || column([
+            select(["a", "b", "c"], Ui.read(at), |i| Ui.set(at, i)),
+            slider(Ui.read(at), 0, 9, |i| Ui.set(at, i)),
+    ]).menus([
+            menu("File", [menu_item("New\ttab", || Ui.set(ran, "new")).shortcut("n"), menu_line()]),
+            menu("Edit", [menu_item("Cut", || Ui.set(ran, "cut")).enabled(Ui.read(at) == 2)]),
+    ])
+    let mut system = fake_new()
+    let mut s = Screen.new(200, 200)
+    s.show(page(), inout system)
+    assert(system.bar == "File\n\tNew tab\tn\t1\n\t\t\t0\nEdit\n\tCut\t\t0")
+    assert(system.controls[1].nums["Value"] == 1 && system.controls[2].nums["High"] == 9)
+    // A slider that did not get to another number is no news.
+    assert(!s.event(2, UiEvent.Picked(1)) && s.event(1, UiEvent.Picked(2)))
+    let calls = system.calls
+    s.show(page(), inout system)
+    // The slider and the menus; the person changed the other one.
+    assert(system.calls == calls + 2 && system.controls[2].nums["Value"] == 2 && system.bar.ends_with("Cut\t\t1"))
+    assert(s.event(0, UiEvent.Chosen(0)) && Ui.read(ran) == "new")
+    assert(!s.event(0, UiEvent.Chosen(1)) && !s.event(0, UiEvent.Chosen(3)))
+    assert(s.event(0, UiEvent.Chosen(2)) && Ui.read(ran) == "cut")
+    Ui.dispose(at)
+    Ui.dispose(ran)
+
+    let shown = column([text_area("a<b\nc", |_| nothing()), select(["x", "y"], 1, |_| nothing()).key("s"), slider(3, 0, 5, |_| nothing()), progress(1, 2), progress(1, 0), image("p.png", "a \"p\"")])
+    let html = ui_render_html(shown)
+    assert(html.contains("<textarea name=\"\" aria-label=\"\">\na&lt;b\nc</textarea>") && html.contains("<select name=\"s\" aria-label=\"\"><option value=\"0\">x</option><option value=\"1\" selected>y</option></select>"))
+    assert(html.contains("type=\"range\" min=\"0\" max=\"5\" value=\"3\">") && html.contains("max=\"1000\" value=\"500\"></progress>") && html.contains("<img src=\"p.png\" alt=\"a &quot;p&quot;\">"))
+    assert(ui_render_ansi(shown) == "| a<b\n| c\n[y v]\n0 <3> 5\n[#####     ] 50%\n[...]\n(a \"p\")")
 }
 
 @test

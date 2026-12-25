@@ -1422,7 +1422,7 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
                 if p_eat(inout p, TokKind.Colon) {
                     pty = p_parse_type_ref(inout p, inout prog)
                 }
-                pdefs.push(ParamDef(name: pname, is_inout: false, is_take: false, ty: pty))
+                pdefs.push(ParamDef(name: p_param_name(pname, pdefs.len()), is_inout: false, is_take: false, ty: pty))
                 if !p_eat(inout p, TokKind.Comma) {
                     break
                 }
@@ -3651,7 +3651,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
             pty = p_parse_type_ref(inout p, inout prog)
         }
         p_hide(inout p, pname)
-        ast_push_param(inout prog, ParamDef(name: pname, is_inout: is_inout, is_take: is_take, ty: pty))
+        ast_push_param(inout prog, ParamDef(name: p_param_name(pname, usize.from_i64(pcount)), is_inout: is_inout, is_take: is_take, ty: pty))
         pcount = pcount + 1
         if !p_eat(inout p, TokKind.Comma) {
             break
@@ -3933,6 +3933,11 @@ fn p_parse_static_def(inout p: Parser, inout prog: Program, is_pub: bool, attrs:
         decl_line: name_tok.line,
         decl_col: name_tok.col,
     ))
+}
+
+// Several parameters can be `_`; the C code needs a name for each.
+fn p_param_name(name: str, at: usize) -> String {
+    return if name == "_" && at > 0 { f"__{at}" } else { name.to_string() }
 }
 
 fn p_parse_extern_fn_sig(inout p: Parser, inout prog: Program) {

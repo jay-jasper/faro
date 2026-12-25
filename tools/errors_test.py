@@ -1,4 +1,4 @@
-"""Every error code of the compiler has a section in spec/errors.md, and its examples do what it says."""
+"""Every error and warning of the compiler has a section in spec/errors.md, and its examples do what it says."""
 import json
 import re
 import subprocess
@@ -13,16 +13,23 @@ FAROC = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "build/faroc").resolve
 # A string that begins with a code, but not where the compiler only compares with one.
 said = set()
 for f in (ROOT / "compiler/faroc/src").glob("*.faro"):
-    said |= set(re.findall(r'(?<!starts_with\()"(E_[A-Z][A-Z0-9_]+)(?=[":])', f.read_text()))
+    said |= set(re.findall(r'(?<!starts_with\()"([EW]_[A-Z][A-Z0-9_]+)(?=[":])', f.read_text()))
 text = (ROOT / "spec/errors.md").read_text()
-sections = dict(re.findall(r"^## (E_\w+)\n(.*?)(?=^## |\Z)", text, re.M | re.S))
+sections = dict(re.findall(r"^## ([EW]_\w+)\n(.*?)(?=^## |\Z)", text, re.M | re.S))
 assert said == set(sections), f"not explained: {sorted(said - set(sections))}, not in the compiler: {sorted(set(sections) - said)}"
 
 
 def codes(source, where):
-    where.write_text(source)
+    if where.name.startswith("W_"):
+        # So far all warnings are about std/ui.
+        where = where.with_suffix("")
+        (where / "src").mkdir(parents=True)
+        (where / "faro.toml").write_text(f'[package]\nname = "shown"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\nstd_ui = {{ path = "{ROOT}/std/ui" }}\n')
+        (where / "src/main.faro").write_text(source)
+    else:
+        where.write_text(source)
     out = json.loads(subprocess.run([str(FAROC), "check", str(where)], capture_output=True, text=True, timeout=60).stdout)
-    return [e["code"] for e in out.get("errors", [])]
+    return [e["code"] for e in out.get("errors", []) + out.get("warnings", [])]
 
 
 def wrong(item):

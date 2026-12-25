@@ -7,9 +7,15 @@ pub enum Control {
     Field,
     Checkbox,
     Scroll,
+    Area,
+    Select,
+    Slider,
+    Progress,
+    Image,
 }
 
 pub enum Prop {
+    // The words, or the file of an image.
     Text,
     Label,
     Enabled,
@@ -18,6 +24,12 @@ pub enum Prop {
     Tone,
     // The height of what is inside of a `Scroll`.
     Content,
+    // The options of a `Select`, one in each line.
+    Items,
+    // Which option, where a `Slider` is, or the thousandths of a `Progress`; -1 for none.
+    Value,
+    Low,
+    High,
 }
 
 pub enum UiEvent {
@@ -25,6 +37,10 @@ pub enum UiEvent {
     TextChanged(String),
     Toggled(bool),
     Submitted,
+    // The number of the option, or where the slider is.
+    Picked(i64),
+    // The number of the menu item, counted through all menus. It has the control 0.
+    Chosen(i64),
 }
 
 pub struct UiSize {
@@ -42,6 +58,9 @@ pub trait Backend {
     fn measure(inout self, id: i64, max_width: i64) -> UiSize uses [Alloc, Ui]
     fn place(inout self, id: i64, x: i64, y: i64, w: i64, h: i64) uses [Alloc, Ui]
     fn remove(inout self, id: i64) uses [Alloc, Ui]
+    // The menus of the window. A line is the title of a menu, or an item of the last one: it starts with
+    // a tab, and has the title, the shortcut and `1` if it is enabled, with tabs between them.
+    fn menus(inout self, lines: str) uses [Alloc, Ui]
 }
 
 struct UiFrame {
@@ -71,11 +90,12 @@ pub struct Screen {
     width: i64,
     height: i64,
     is_right_to_left: bool,
+    menu_lines: String,
 }
 
 impl Screen {
     pub fn new(width: i64, height: i64) -> Screen {
-        return Screen(root: None, last_id: 0, width: width, height: height, is_right_to_left: false)
+        return Screen(root: None, last_id: 0, width: width, height: height, is_right_to_left: false, menu_lines: "")
     }
 
     // For languages that are written from right to left: turns every row around.
@@ -94,6 +114,11 @@ impl Screen {
             None => ui_mount(wanted, 0, inout last, inout system),
         }
         self.last_id = last
+        let lines = ui_menu_lines(wanted.bar)
+        if lines != self.menu_lines {
+            system.menus(lines)
+            self.menu_lines = lines
+        }
         let _ = ui_measure(inout root, self.width, inout system)
         ui_place(inout root, UiFrame(x: 0, y: 0, w: self.width, h: self.height), self.is_right_to_left, inout system)
         self.root = Some(root)
@@ -118,6 +143,10 @@ impl Screen {
 
     // Runs what the program wants to happen. False if the control is gone, or nothing waits for this.
     pub fn event(inout self, id: i64, event: UiEvent) -> bool uses [Alloc, Ui] {
+        match event {
+            UiEvent.Chosen(n) => return self.choose(n),
+            _ => {},
+        }
         let was = self.root
         self.root = None
         let mut hit: Option<View> = None
@@ -140,6 +169,10 @@ impl Screen {
             (ViewKind.Button(_, f), UiEvent.Pressed) => f(),
             (ViewKind.Field(_, f), UiEvent.TextChanged(s)) => f(s),
             (ViewKind.Checkbox(_, _, f), UiEvent.Toggled(on)) => f(on),
+            (ViewKind.Area(_, f), UiEvent.TextChanged(s)) => f(s),
+            // A slider also tells of moves that are too small to count.
+            (ViewKind.Select(_, was, f), UiEvent.Picked(n)) if n != was => f(n),
+            (ViewKind.Slider(was, _, _, f), UiEvent.Picked(n)) if n != was => f(n),
             (ViewKind.Field(_, _), UiEvent.Submitted) => {
                 match v.submit {
                     Some(f) => f(),
@@ -149,6 +182,26 @@ impl Screen {
             _ => return false,
         }
         return true
+    }
+
+    fn choose(self, number: i64) -> bool uses [Alloc, Ui] {
+        let mut n = number
+        match self.root {
+            Some(root) => {
+                for m in root.shows.bar {
+                    for item in m.items {
+                        if n == 0 && item.is_on {
+                            let f = item.run
+                            f()
+                            return true
+                        }
+                        n = n - 1
+                    }
+                }
+            },
+            None => {},
+        }
+        return false
     }
 
     // Takes everything off the screen.
@@ -170,6 +223,11 @@ fn ui_control(v: View) -> Option<Control> {
         ViewKind.Field(_, _) => Some(Control.Field),
         ViewKind.Checkbox(_, _, _) => Some(Control.Checkbox),
         ViewKind.Scroll => Some(Control.Scroll),
+        ViewKind.Area(_, _) => Some(Control.Area),
+        ViewKind.Select(_, _, _) => Some(Control.Select),
+        ViewKind.Slider(_, _, _, _) => Some(Control.Slider),
+        ViewKind.Progress(_) => Some(Control.Progress),
+        ViewKind.Image(_) => Some(Control.Image),
         _ => None,
     }
 }
@@ -180,7 +238,63 @@ fn ui_words(v: View) -> String uses [Alloc] {
         ViewKind.Button(s, _) => s,
         ViewKind.Field(s, _) => s,
         ViewKind.Checkbox(s, _, _) => s,
+        ViewKind.Area(s, _) => s,
+        ViewKind.Image(path) => path,
         _ => "",
+    }
+}
+
+// One line, without the signs that `Backend` puts between things.
+fn ui_one_line(s: str) -> String uses [Alloc] {
+    return s.replace("\n", " ").replace("\t", " ")
+}
+
+fn ui_options(v: View) -> String uses [Alloc] {
+    let mut lines: Vec<String> = Vec.new()
+    match v.kind {
+        ViewKind.Select(options, _, _) => {
+            for o in options {
+                lines.push(ui_one_line(o))
+            }
+        },
+        _ => {},
+    }
+    return lines.join("\n")
+}
+
+fn ui_menu_lines(bar: Vec<Menu>) -> String uses [Alloc] {
+    let mut lines: Vec<String> = Vec.new()
+    for m in bar {
+        lines.push(ui_one_line(m.title))
+        for item in m.items {
+            lines.push(f"\t{ui_one_line(item.title)}\t{ui_one_line(item.keys)}\t{if item.is_on { 1 } else { 0 }}")
+        }
+    }
+    return lines.join("\n")
+}
+
+fn ui_value(v: View) -> i64 {
+    return match v.kind {
+        ViewKind.Select(_, chosen, _) => chosen,
+        ViewKind.Slider(value, _, _, _) => value,
+        ViewKind.Progress(part) => part,
+        _ => 0,
+    }
+}
+
+fn ui_range(v: View) -> (i64, i64) {
+    return match v.kind {
+        ViewKind.Slider(_, low, high, _) => (low, high),
+        _ => (0, 0),
+    }
+}
+
+// Whether a person writes in it, so that its size does not depend on the words.
+fn ui_is_edited(v: View) -> bool {
+    return match v.kind {
+        ViewKind.Field(_, _) => true,
+        ViewKind.Area(_, _) => true,
+        _ => false,
     }
 }
 
@@ -215,7 +329,23 @@ fn ui_sync<B: Backend>(id: i64, was: View, now: View, inout system: B) -> bool u
     let words = ui_words(now)
     if ui_words(was) != words {
         system.set_text(id, Prop.Text, words)
-        resized = ui_control(now) != Some(Control.Field)
+        resized = !ui_is_edited(now)
+    }
+    let options = ui_options(now)
+    let other_options = ui_options(was) != options
+    if other_options {
+        system.set_text(id, Prop.Items, options)
+        resized = true
+    }
+    let (low, high) = ui_range(now)
+    let other_range = ui_range(was) != (low, high)
+    if other_range {
+        system.set_num(id, Prop.Low, low)
+        system.set_num(id, Prop.High, high)
+    }
+    // The control forgets its value with its options.
+    if other_options || other_range || ui_value(was) != ui_value(now) {
+        system.set_num(id, Prop.Value, ui_value(now))
     }
     if was.spoken != now.spoken {
         system.set_text(id, Prop.Label, now.spoken)
@@ -375,7 +505,7 @@ fn ui_is_text(n: UiNode) -> bool {
 // Whether a child of a column takes the whole width.
 fn ui_is_wide(n: UiNode) -> bool {
     return match ui_control(n.shows) {
-        Some(c) => c == Control.Field || c == Control.Scroll,
+        Some(c) => c == Control.Scroll || c == Control.Slider || c == Control.Progress || ui_is_edited(n.shows),
         None => true,
     }
 }
@@ -551,7 +681,10 @@ fn ui_find(inout n: UiNode, id: i64, event: UiEvent) -> Option<View> uses [Alloc
         let v = n.shows
         match (v.kind, event) {
             (ViewKind.Field(_, f), UiEvent.TextChanged(s)) => { n.shows = View(..v, kind: ViewKind.Field(s, f)) },
+            (ViewKind.Area(_, f), UiEvent.TextChanged(s)) => { n.shows = View(..v, kind: ViewKind.Area(s, f)) },
             (ViewKind.Checkbox(t, _, f), UiEvent.Toggled(on)) => { n.shows = View(..v, kind: ViewKind.Checkbox(t, on, f)) },
+            (ViewKind.Select(all, _, f), UiEvent.Picked(i)) => { n.shows = View(..v, kind: ViewKind.Select(all, i, f)) },
+            (ViewKind.Slider(_, low, high, f), UiEvent.Picked(i)) => { n.shows = View(..v, kind: ViewKind.Slider(i, low, high, f)) },
             _ => {},
         }
         return Some(v)

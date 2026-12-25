@@ -1,0 +1,54 @@
+// Every control of std/ui in one window, to look at and to test.
+
+struct Form {
+    notes: Signal<String>,
+    color: Signal<i64>,
+    volume: Signal<i64>,
+    log: Signal<String>,
+}
+
+fn form_new() -> Form uses [Alloc, Ui] {
+    return Form(notes: Ui.signal("one\ntwo"), color: Ui.signal(-1), volume: Ui.signal(3), log: Ui.signal(""))
+}
+
+fn form_free(f: Form) uses [Ui] {
+    Ui.dispose(f.notes)
+    Ui.dispose(f.color)
+    Ui.dispose(f.volume)
+    Ui.dispose(f.log)
+}
+
+fn form_view(f: Form, picture: str) -> View uses [Alloc, Ui] {
+    let volume = Ui.read(f.volume)
+    // The options are others when it is loud.
+    let colors = if volume > 7 { ["Red"] } else { ["Red", "Green", "Red"] }
+    return column([
+            text_area(Ui.read(f.notes), |s| Ui.set(f.notes, s)).label("Notes").grow(1),
+            select(colors, Ui.read(f.color), |i| Ui.set(f.color, i)).label("Color"),
+            slider(volume, -5, 10, |n| Ui.set(f.volume, n)).label("Volume"),
+            progress(volume + 5, 15).label("Part"),
+            progress(0, 0).label("Busy"),
+            image(picture, "A picture").max_width(64),
+            text(Ui.read(f.log)),
+    ]).gap(10).padding(16).menus([
+            menu("File", [
+                    menu_item("Open…", || ui_open_file("Which one?", |path| Ui.set(f.log, path))).shortcut("o"),
+                    menu_item("Save as…", || ui_save_file("Where to?", "notes.txt", |path| Ui.set(f.log, path))).shortcut("S"),
+                    menu_line(),
+                    menu_item("Clear", || ui_confirm("Clear the notes?", "They are gone then.", "Clear", "Keep", || Ui.set(f.notes, ""))).enabled(Ui.read(f.notes) != ""),
+            ]),
+            menu("Text", [
+                    menu_item("Copy notes", || ui_copy(Ui.read(f.notes))),
+                    menu_item("Paste as log", || ui_paste(|s| Ui.set(f.log, s))),
+                    menu_item("About", || ui_alert("Controls", "All of them.")),
+            ]),
+    ])
+}
+
+fn main() uses [Alloc, Env, Ui] {
+    let f = form_new()
+    let args = Env.args()
+    let picture = if args.len() > 1 { args[1] } else { "" }
+    ui_run(App(title: "Controls", width: 360, height: 420), || form_view(f, picture))
+    form_free(f)
+}

@@ -1969,6 +1969,57 @@ fn tc_is_method_of(prog: Program, f: FnDef, recv: str, names: Vec<String>, inout
     return tc_fits(tc_subst(own.as_str(), names, filled).as_str(), recv)
 }
 
+// Keeps the warnings in the order of the source. The checker can look at the same code more than once.
+fn tc_warn(inout prog: Program, d: CheckDiag) {
+    let mut all: Vec<CheckDiag> = Vec.new()
+    let mut is_in = false
+    for w in prog.warnings {
+        let is_same = w.file == d.file && w.line == d.line && w.col == d.col
+        if !is_in && w.file == d.file && (is_same || w.line * 4096 + w.col > d.line * 4096 + d.col) {
+            all.push(d)
+            is_in = true
+        }
+        if !is_same {
+            all.push(w)
+        }
+    }
+    if !is_in {
+        all.push(d)
+    }
+    prog.warnings = all
+}
+
+// Warns of a control in `column`, `row`, `stack` or `scroll` of std/ui that a screen reader has no name for.
+// One that is not there directly can get its label later, so it does not count.
+fn tc_want_labels(inout prog: Program, cx: TcCx, f: FnDef, arg_start: i64) uses [Alloc] {
+    if !",row,column,stack,scroll,".contains(f",{f.name},") || !f.file_name.ends_with("ui/src/view.faro") {
+        return
+    }
+    let first = prog.expr_ids[usize.from_i64(arg_start)]
+    let list = prog.exprs[usize.from_i64(first)]
+    let is_list = list.kind == ExprKind.ExprArray
+    for i in 0..if is_list { list.arg_len } else { 1 } {
+        let mut id = if is_list { prog.expr_ids[usize.from_i64(list.arg_start + i)] } else { first }
+        // Back to where the control is made.
+        while id >= 0 {
+            let e = prog.exprs[usize.from_i64(id)]
+            let is_step = e.kind == ExprKind.ExprMethod || e.name.starts_with("View__")
+            if e.name == "label" || e.name == "View__label" || (!is_step && e.kind != ExprKind.ExprCall) {
+                break
+            }
+            if !is_step {
+                if ",text_field,text_area,select,slider,".contains(f",{e.name},") {
+                    let pos = prog.expr_pos[usize.from_i64(id)]
+                    let msg = f"W_NO_LABEL: a screen reader has no name for this '{e.name}'; add '.label(\"...\")'"
+                    tc_warn(inout prog, CheckDiag(msg: msg, line: pos / 4096, col: pos % 4096, file: cx.file))
+                }
+                break
+            }
+            id = if e.kind == ExprKind.ExprMethod { e.left } else { prog.expr_ids[usize.from_i64(e.arg_start)] }
+        }
+    }
+}
+
 // A call of function `fidx`. `recv` is the type of the receiver of a method, else empty.
 fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, shown: str, recv: str, expected: str) -> String uses [Alloc] {
     let f = prog.fns[usize.from_i64(fidx)]
@@ -2047,6 +2098,9 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
             tys[k] = if tys[k].len() == 0 || bare { from_place[k] } else { tc_join(tys[k].as_str(), from_place[k].as_str()) }
         }
         k = k + 1
+    }
+    if e.arg_len > 0 && recv == "" {
+        tc_want_labels(inout prog, cx, f, prog.exprs[usize.from_i64(expr_id)].arg_start)
     }
     if names.len() > 0 {
         if recv.len() > 0 {

@@ -971,6 +971,10 @@ fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses 
     sb.push_str(",\"diagnostics\":[")
     let mut any = false
     let mut i: usize = 0
+    let n_errors = diags.len()
+    for w in prog.warnings {
+        diags.push(w)
+    }
     while i < diags.len() {
         let d = diags[i]
         // Another file of the package reports its own errors when it is open.
@@ -983,7 +987,8 @@ fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses 
             let col = if d.col < 0 { 0 } else { lsp_column(text, line, d.col, false) }
             sb.push_str("{\"range\":")
             lsp_push_range_json(inout sb, line, col, line, col + 1)
-            sb.push_str(",\"severity\":1,\"source\":\"faroc\",\"message\":")
+            sb.push_str(if i < n_errors { ",\"severity\":1" } else { ",\"severity\":2" })
+            sb.push_str(",\"source\":\"faroc\",\"message\":")
             lsp_push_json_str(inout sb, d.msg.as_str())
             sb.push_str("}")
         }

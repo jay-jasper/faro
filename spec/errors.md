@@ -2,7 +2,7 @@
 
 `faroc explain <code>` prints one of these sections. `make test-errors` compiles every example: the first one of a section has the error, and the second one has none.
 
-Codes that begin with `E_RUSTISM_` are for what one writes out of habit from Rust.
+Codes that begin with `E_RUSTISM_` are for what one writes out of habit from Rust. Codes that begin with `W_` are warnings: the program is correct and runs. `faroc check` lists them in `warnings`, and editors show them.
 
 ## E_AMBIGUOUS_NAME
 
@@ -1514,6 +1514,30 @@ Right:
 ```faro
 view struct Word { text: str }
 view struct Page { first: Word }
+
+fn main() { }
+```
+
+## W_NO_LABEL
+
+A text field, a text area, a slider or a list of options of `std/ui` stands in a window without a name. A person who sees the window may guess what it is for; a screen reader has nothing to say.
+
+Wrong:
+
+```faro
+fn page() -> View uses [Alloc] {
+    return column([text("Your name"), text_field("", |_| {})])
+}
+
+fn main() { }
+```
+
+Right:
+
+```faro
+fn page() -> View uses [Alloc] {
+    return column([text("Your name"), text_field("", |_| {}).label("Your name")])
+}
 
 fn main() { }
 ```

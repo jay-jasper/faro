@@ -179,7 +179,8 @@ test-ui: build/faroc
 	fi; \
 	$(CC) -std=c11 -Wall -Wextra -Werror -Wpedantic -O1 -Iruntime tools/ui/window_test.c runtime/faro_rt.c -pthread $$flags -o build/ui_window_test; \
 	$$run ./build/ui_window_test; \
-	$$run ./build/faroc test --rt runtime -o build/test_todo examples/todo
+	$$run ./build/faroc test --rt runtime -o build/test_todo examples/todo; \
+	$$run ./build/faroc test --rt runtime -o build/test_controls tools/ui/controls
 
 # Boots the bare-metal example, where QEMU and a cross compiler are.
 test-qemu: build/faroc

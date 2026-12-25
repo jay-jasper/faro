@@ -308,6 +308,7 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
     sb.push_str(f_count.to_string().as_str())
     sb.push_str(",\"traits\":")
     sb.push_str(t_count.to_string().as_str())
+    sb.push_str(mcp_warnings_json(prog))
     sb.push_str("}\n")
     let out = sb.finish()
     Io.print(out.as_str())

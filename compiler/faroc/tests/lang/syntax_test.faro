@@ -52,3 +52,13 @@ fn spec_syntax() uses [Alloc] {
     let a: Option<P> = Some(P(x: 1, s: "q".to_string()))
     assert(a == Some(P(x: 1, s: "q".to_string())) && a != None)
 }
+
+fn second(_: String, x: i64, _: i64, _: String) -> i64 {
+    return x
+}
+
+@test
+fn test_several_parameters_without_a_name() {
+    let f: fn(i64, String, i64) -> i64 = |_, _, n| n + 1
+    assert(second("a", 2, 3, "b") == 2 && f(1, "x", 5) == 6)
+}

@@ -360,6 +360,8 @@ pub struct Program {
     pub expr_pos: Vec<i64>,
     // What the type checker found for each expression; empty where it did not look.
     pub expr_ty: Vec<String>,
+    // What the type checker finds odd, but not wrong.
+    pub warnings: Vec<CheckDiag>,
     // The fields marked `is_boxed` are lists by now.
     pub did_box: bool,
     pub cur_pos: i64,
@@ -463,6 +465,7 @@ pub fn program_new() -> Program uses [Alloc] {
         exprs: Vec.new(),
         expr_pos: Vec.new(),
         expr_ty: Vec.new(),
+        warnings: Vec.new(),
         did_box: false,
         cur_pos: 0,
         expr_ids: Vec.new(),

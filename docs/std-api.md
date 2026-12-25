@@ -1985,6 +1985,12 @@ A window that nobody sees, for tests: its controls are real ones.
 
 #### `pub struct View`
 
+#### `pub struct Menu`
+
+A menu of the window, and what is in it.
+
+#### `pub struct MenuItem`
+
 ### Enums
 
 #### `pub enum Control`
@@ -1994,6 +2000,11 @@ A window that nobody sees, for tests: its controls are real ones.
 - `Field`
 - `Checkbox`
 - `Scroll`
+- `Area`
+- `Select`
+- `Slider`
+- `Progress`
+- `Image`
 
 #### `pub enum Prop`
 
@@ -2004,6 +2015,10 @@ A window that nobody sees, for tests: its controls are real ones.
 - `Style`
 - `Tone`
 - `Content`
+- `Items`
+- `Value`
+- `Low`
+- `High`
 
 #### `pub enum UiEvent`
 
@@ -2011,6 +2026,8 @@ A window that nobody sees, for tests: its controls are real ones.
 - `TextChanged(String)`
 - `Toggled(bool)`
 - `Submitted`
+- `Picked(i64)`
+- `Chosen(i64)`
 
 #### `pub enum TextStyle`
 
@@ -2046,6 +2063,43 @@ after everything that happens.
 
 - Effects: `uses [Alloc, Ui]`
 
+#### `pub fn ui_alert(title: str, detail: str)`
+
+Tells a person something in a window of its own.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_confirm(title: str, detail: str, yes: str, no: str, on_yes: fn())`
+
+Asks before something happens. `yes` and `no` are the words on the buttons.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_open_file(title: str, on_path: fn(String))`
+
+Lets a person choose a file. Nothing runs if they choose none.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_save_file(title: str, name: str, on_path: fn(String))`
+
+Lets a person choose where to write a file; `name` is what they start with. The system asks before
+they choose one that exists.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_copy(text: str)`
+
+Puts text on the clipboard.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_paste(on_text: fn(String))`
+
+Gets the text on the clipboard, or "" if there is none.
+
+- Effects: `uses [Alloc, Ui]`
+
 #### `pub fn ui_test(app: App, make: fn() -> View) -> UiTester`
 
 - Effects: `uses [Alloc, Ui]`
@@ -2065,6 +2119,30 @@ Puts other text in a field.
 #### `pub fn UiTester.submit(self, name: str)`
 
 Presses Enter in a field.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.pick(self, name: str, value: i64)`
+
+Chooses the option or moves the slider.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.choose(self, title: str)`
+
+Chooses the first menu item with this title.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.asked(self) -> String`
+
+The title of the last question that has no answer yet, or "".
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.answer(self, is_yes: bool, path: str)`
+
+Answers it. `path` is the file, for `ui_open_file` and `ui_save_file`.
 
 - Effects: `uses [Alloc, Ui]`
 
@@ -2089,6 +2167,18 @@ What the control shows.
 - Effects: `uses [Alloc, Ui]`
 
 #### `pub fn UiTester.is_checked(self, name: str) -> bool`
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.value(self, name: str) -> i64`
+
+Which option is chosen, or where the slider is.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.size(self, name: str, max_width: i64) -> UiSize`
+
+The size that shows all of it, if it can be no wider than `max_width`.
 
 - Effects: `uses [Alloc, Ui]`
 
@@ -2149,6 +2239,29 @@ Takes everything off the screen.
 
 - Effects: `uses [Alloc, Ui]`
 
+#### `pub fn menu(title: str, items: Vec<MenuItem>) -> Menu`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn menu_item(title: str, on_choose: fn()) -> MenuItem`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn menu_line() -> MenuItem`
+
+- Effects: `pure`
+
+#### `pub fn MenuItem.shortcut(self, letter: str) -> MenuItem`
+
+The letter that chooses it together with Command on macOS and with Control elsewhere. A capital
+letter also needs Shift.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn MenuItem.enabled(self, is_on: bool) -> MenuItem`
+
+- Effects: `uses [Alloc]`
+
 #### `pub fn row(children: Vec<View>) -> View`
 
 Children next to each other, in the middle of the height.
@@ -2194,6 +2307,48 @@ One line of text to edit. It shows `value` again when `on_change` does not keep 
 - Effects: `uses [Alloc]`
 
 #### `pub fn checkbox(title: str, is_checked: bool, on_change: fn(bool)) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn text_area(value: str, on_change: fn(String)) -> View`
+
+Several lines of text to edit.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn select(options: Vec<String>, chosen: i64, on_change: fn(i64)) -> View`
+
+One of `options`, by its number from 0; -1 if none is chosen.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn slider(value: i64, low: i64, high: i64, on_change: fn(i64)) -> View`
+
+A number from `low` to `high`.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn progress(done: i64, total: i64) -> View`
+
+How much of the work is done. With a `total` of 0 nobody knows.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn image(path: str, description: str) -> View`
+
+The picture in the file `path`. `description` says what it shows, for people who do not see it.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn image_decorative(path: str) -> View`
+
+A picture that says nothing; a screen reader skips it.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.menus(self, bar: Vec<Menu>) -> View`
+
+The menus of the window. Only those of the outermost view count.
 
 - Effects: `uses [Alloc]`
 

@@ -17,6 +17,11 @@ impl Backend for Native {
             Control.Field => 2,
             Control.Checkbox => 3,
             Control.Scroll => 4,
+            Control.Area => 5,
+            Control.Select => 6,
+            Control.Slider => 7,
+            Control.Progress => 8,
+            Control.Image => 9,
         }
         __ui_create(id, kind, parent)
     }
@@ -40,6 +45,10 @@ impl Backend for Native {
     fn remove(inout self, id: i64) uses [Alloc, Ui] {
         __ui_remove(id)
     }
+
+    fn menus(inout self, lines: str) uses [Alloc, Ui] {
+        __ui_menus(lines)
+    }
 }
 
 fn ui_prop_num(p: Prop) -> i64 {
@@ -51,6 +60,10 @@ fn ui_prop_num(p: Prop) -> i64 {
         Prop.Style => 4,
         Prop.Tone => 5,
         Prop.Content => 6,
+        Prop.Items => 7,
+        Prop.Value => 8,
+        Prop.Low => 9,
+        Prop.High => 10,
     }
 }
 
@@ -117,17 +130,24 @@ fn ui_catch_up(make: fn() -> View, screen: Signal<Option<Screen>>, news: Signal<
         }
         Ui.set(news, [])
         for n in all {
-            match n.event {
-                0 => { let _ = s.event(n.id, UiEvent.Pressed) },
-                1 => { let _ = s.event(n.id, UiEvent.TextChanged(n.text)) },
-                2 => { let _ = s.event(n.id, UiEvent.Toggled(n.num != 0)) },
-                3 => { let _ = s.event(n.id, UiEvent.Submitted) },
-                _ => {
+            let is_new = match n.event {
+                0 => s.event(n.id, UiEvent.Pressed),
+                1 => s.event(n.id, UiEvent.TextChanged(n.text)),
+                2 => s.event(n.id, UiEvent.Toggled(n.num != 0)),
+                3 => s.event(n.id, UiEvent.Submitted),
+                4 => {
                     let size = ui_unpack(n.num)
                     s.resize(size.w, size.h, inout system)
+                    false
                 },
+                5 => s.event(n.id, UiEvent.Picked(n.num)),
+                6 => s.event(0, UiEvent.Chosen(n.num)),
+                // Somebody else changed the state, such as the answer to a question.
+                _ => true,
             }
-            s.show(make(), inout system)
+            if is_new {
+                s.show(make(), inout system)
+            }
         }
     }
     Ui.set(screen, Some(s))
@@ -155,6 +175,56 @@ pub fn ui_run(app: App, make: fn() -> View) uses [Alloc, Ui] {
     ui_shut(w)
 }
 
+// ---------------------------------------------------------------- questions and the clipboard
+
+// What runs when the system has an answer.
+fn ui_when(f: fn(bool, String)) -> fn(i64, i64, String, i64) uses [Alloc] {
+    return |_, _, text, is_yes| f(is_yes != 0, text)
+}
+
+// Tells a person something in a window of its own.
+pub fn ui_alert(title: str, detail: str) uses [Alloc, Ui] {
+    __ui_ask(0, title, detail, "OK", "", ui_when(|_, _| {}))
+}
+
+// Asks before something happens. `yes` and `no` are the words on the buttons.
+pub fn ui_confirm(title: str, detail: str, yes: str, no: str, on_yes: fn()) uses [Alloc, Ui] {
+    __ui_ask(1, title, detail, yes, no, ui_when(|is_yes, _| {
+                if is_yes {
+                    on_yes()
+                }
+    }))
+}
+
+// Lets a person choose a file. Nothing runs if they choose none.
+pub fn ui_open_file(title: str, on_path: fn(String)) uses [Alloc, Ui] {
+    __ui_ask(2, title, "", "", "", ui_when(|is_yes, path| {
+                if is_yes {
+                    on_path(path)
+                }
+    }))
+}
+
+// Lets a person choose where to write a file; `name` is what they start with. The system asks before
+// they choose one that exists.
+pub fn ui_save_file(title: str, name: str, on_path: fn(String)) uses [Alloc, Ui] {
+    __ui_ask(3, title, name, "", "", ui_when(|is_yes, path| {
+                if is_yes {
+                    on_path(path)
+                }
+    }))
+}
+
+// Puts text on the clipboard.
+pub fn ui_copy(text: str) uses [Alloc, Ui] {
+    __ui_copy(text)
+}
+
+// Gets the text on the clipboard, or "" if there is none.
+pub fn ui_paste(on_text: fn(String)) uses [Alloc, Ui] {
+    __ui_paste(ui_when(|_, text| on_text(text)))
+}
+
 // A window that nobody sees, for tests: its controls are real ones.
 pub struct UiTester {
     window: UiWindow,
@@ -180,6 +250,47 @@ impl UiTester {
         __ui_poke(self.find(name), 3, "", 0)
     }
 
+    // Chooses the option or moves the slider.
+    pub fn pick(self, name: str, value: i64) uses [Alloc, Ui] {
+        __ui_poke(self.find(name), 5, "", value)
+    }
+
+    // Chooses the first menu item with this title.
+    pub fn choose(self, title: str) uses [Alloc, Ui] {
+        let mut n: i64 = 0
+        match Ui.read(self.window.screen) {
+            Some(s) => {
+                match s.root {
+                    Some(root) => {
+                        for m in root.shows.bar {
+                            for item in m.items {
+                                if item.title == title {
+                                    __ui_poke(0, 6, "", n)
+                                    return
+                                }
+                                n = n + 1
+                            }
+                        }
+                    },
+                    None => {},
+                }
+            },
+            None => {},
+        }
+        panic(f"no menu has the item '{title}'")
+    }
+
+    // The title of the last question that has no answer yet, or "".
+    pub fn asked(self) -> String uses [Alloc, Ui] {
+        return __ui_text_of(0, 0)
+    }
+
+    // Answers it. `path` is the file, for `ui_open_file` and `ui_save_file`.
+    pub fn answer(self, is_yes: bool, path: str) uses [Alloc, Ui] {
+        assert(self.asked() != "")
+        __ui_poke(0, 8, path, if is_yes { 1 } else { 0 })
+    }
+
     pub fn resize(self, width: i64, height: i64) uses [Alloc, Ui] {
         __ui_poke(0, 4, "", ui_pack(width, height))
     }
@@ -200,6 +311,16 @@ impl UiTester {
 
     pub fn is_checked(self, name: str) -> bool uses [Alloc, Ui] {
         return __ui_num_of(self.find(name), 3) != 0
+    }
+
+    // Which option is chosen, or where the slider is.
+    pub fn value(self, name: str) -> i64 uses [Alloc, Ui] {
+        return __ui_num_of(self.find(name), 8)
+    }
+
+    // The size that shows all of it, if it can be no wider than `max_width`.
+    pub fn size(self, name: str, max_width: i64) -> UiSize uses [Alloc, Ui] {
+        return ui_unpack(__ui_measure(self.find(name), max_width))
     }
 
     // How many controls the system has for this window.

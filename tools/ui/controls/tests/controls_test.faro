@@ -1,0 +1,87 @@
+fn form_open(f: Form, picture: str) -> UiTester uses [Alloc, Ui] {
+    let path = picture.to_string()
+    return ui_test(App(title: "Controls", width: 360, height: 420), || form_view(f, path))
+}
+
+@test
+fn test_values_and_options() {
+    let f = form_new()
+    let t = form_open(f, "")
+    assert(t.text("Notes") == "one\ntwo" && t.value("Color") == -1 && t.text("Color") == "")
+    assert(t.value("Volume") == 3 && t.value("Part") == 533 && t.value("Busy") == -1)
+    t.type_text("Notes", "三\n四")
+    assert(Ui.read(f.notes) == "三\n四" && t.text("Notes") == "三\n四")
+    // Two options have the same words and are still two.
+    t.pick("Color", 2)
+    assert(Ui.read(f.color) == 2 && t.value("Color") == 2 && t.text("Color") == "Red")
+    t.pick("Color", 1)
+    assert(t.text("Color") == "Green")
+    t.pick("Volume", -5)
+    assert(Ui.read(f.volume) == -5 && t.value("Part") == 0)
+    // Fewer options, and the chosen one is gone.
+    t.pick("Volume", 10)
+    assert(t.value("Volume") == 10 && t.value("Part") == 1000 && t.value("Color") == -1)
+    t.pick("Volume", 0)
+    assert(t.text("Color") == "Green")
+    t.close()
+    form_free(f)
+}
+
+@test
+fn test_menus_questions_and_clipboard() {
+    let f = form_new()
+    let t = form_open(f, "")
+    t.choose("Open…")
+    assert(t.asked() == "Which one?")
+    t.answer(false, "")
+    assert(t.asked() == "" && Ui.read(f.log) == "")
+    t.choose("Open…")
+    t.answer(true, "/tmp/a.txt")
+    assert(t.has("/tmp/a.txt"))
+    t.choose("Save as…")
+    t.answer(true, "/tmp/b.txt")
+    assert(t.has("/tmp/b.txt"))
+    t.choose("Copy notes")
+    t.choose("Paste as log")
+    assert(t.has("one\ntwo"))
+    t.choose("Clear")
+    t.answer(false, "")
+    assert(Ui.read(f.notes) != "")
+    t.choose("Clear")
+    t.answer(true, "")
+    assert(Ui.read(f.notes) == "" && t.text("Notes") == "")
+    // Nothing is left to clear, so the item is off.
+    t.choose("Clear")
+    assert(t.asked() == "")
+    t.choose("About")
+    assert(t.asked() == "Controls")
+    // Closes with a question that nobody answers.
+    t.close()
+    form_free(f)
+}
+
+@test
+fn test_picture() {
+    // Gray, 4 by 2, as BMP: 14 bytes of file header, 40 of picture header, and the pixels.
+    let mut b = StringBuilder.new()
+    for n in [0x4D42, 78, 0, 0, 0, 54, 0, 40, 0, 4, 0, 2, 0, 1, 24, 0, 0, 24, 0, 2835, 0, 2835, 0, 0, 0, 0, 0] {
+        b.push_byte(u8.from_i64(n % 256))
+        b.push_byte(u8.from_i64(n / 256))
+    }
+    for _ in 0..24 {
+        b.push_byte(0x40)
+    }
+    let path = f"{Env.temp_dir()}/faro_ui_picture_{Clock.monotonic_ns()}.bmp"
+    match Fs.write(path, b.finish()) {
+        Ok(_) => {},
+        Err(_) => panic("no picture"),
+    }
+    let f = form_new()
+    let t = form_open(f, path)
+    assert(t.has("A picture"))
+    let size = t.size("A picture", 100)
+    assert(size.w == 4 && size.h == 2 && t.size("A picture", 2).h == 1)
+    t.close()
+    form_free(f)
+    let _ = Fs.remove_file(path)
+}

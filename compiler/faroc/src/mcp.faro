@@ -118,7 +118,7 @@ pub fn diag_code(msg: str) -> String uses [Alloc] {
     while end < msg.len() && ((msg.byte_at(end) >= 0x41 && msg.byte_at(end) <= 0x5A) || (msg.byte_at(end) >= 0x30 && msg.byte_at(end) <= 0x39) || msg.byte_at(end) == 0x5F) {
         end = end + 1
     }
-    if end > at + 2 && msg.slice(at, end).starts_with("E_") {
+    if end > at + 2 && (msg.slice(at, end).starts_with("E_") || msg.slice(at, end).starts_with("W_")) {
         return msg.slice(at, end).to_string()
     }
     return "E_SYNTAX".to_string()
@@ -207,6 +207,20 @@ pub fn mcp_diags_json(prog: Program, diags: Vec<CheckDiag>) -> String uses [Allo
     return sb.finish()
 }
 
+// The part of the answer about what is odd, but not wrong; empty if nothing is.
+pub fn mcp_warnings_json(prog: Program) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for (i, w) in prog.warnings.enumerate() {
+        sb.push_str(if i == 0 { ",\"warnings\":[{" } else { ",{" })
+        mcp_push_diag(inout sb, w)
+        sb.push_str("}")
+    }
+    if !prog.warnings.is_empty() {
+        sb.push_str("]")
+    }
+    return sb.finish()
+}
+
 // The errors of a parsed program, which it leaves checked.
 fn mcp_check(inout prog: Program) -> Vec<CheckDiag> uses [Alloc] {
     if prog.error_msg.len() > 0 {
@@ -228,6 +242,7 @@ fn mcp_tool_check(id_str: str, code: str) -> String uses [Alloc] {
     sb.push_str(prog.enums.len().to_string().as_str())
     sb.push_str(",\"fns\":")
     sb.push_str(prog.fns.len().to_string().as_str())
+    sb.push_str(mcp_warnings_json(prog))
     sb.push_str("}")
     return mcp_wrap_tool_text(id_str, sb.finish().as_str(), false)
 }

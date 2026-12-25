@@ -49,32 +49,34 @@ static bool shows(int64_t id, const char *want) {
 
 #ifdef __APPLE__
 
+static id editor(int64_t id_) {
+    return editor_of(control_of(id_), faro_ui_slot(&table, id_)->kind);
+}
+
 static bool composing(int64_t id_) {
-    return is_composing(control_of(id_));
+    return is_composing(editor(id_));
 }
 
 /* What an input method does with the letters that are not finished yet. */
 static void mark(int64_t id_, const char *text) {
-    id editor = msg(control_of(id_), "currentEditor");
     Range at = {strlen(text), 0};
     Range all = {0x7FFFFFFFFFFFFFFF, 0};
-    CALL(void, id, Range, Range)(editor, sel_registerName("setMarkedText:selectedRange:replacementRange:"), c_ns(text), at, all);
+    CALL(void, id, Range, Range)(editor(id_), sel_registerName("setMarkedText:selectedRange:replacementRange:"), c_ns(text), at, all);
 }
 
 static void finish(int64_t id_, const char *text) {
-    id editor = msg(control_of(id_), "currentEditor");
     Range all = {0x7FFFFFFFFFFFFFFF, 0};
-    CALL(void, id, Range)(editor, sel_registerName("insertText:replacementRange:"), c_ns(text), all);
+    CALL(void, id, Range)(editor(id_), sel_registerName("insertText:replacementRange:"), c_ns(text), all);
 }
 
 static bool focus(int64_t id_) {
-    id v = control_of(id_);
-    CALL(BOOL, id)(window, sel_registerName("makeFirstResponder:"), v);
-    return msg(v, "currentEditor") != NULL;
+    bool is_area = faro_ui_slot(&table, id_)->kind == FARO_UI_AREA;
+    bool ok = CALL(BOOL, id)(window, sel_registerName("makeFirstResponder:"), is_area ? editor(id_) : control_of(id_));
+    return ok && editor(id_) != NULL;
 }
 
 static void press_enter(int64_t id_) {
-    CALL(void, SEL)(msg(control_of(id_), "currentEditor"), sel_registerName("doCommandBySelector:"), sel_registerName("insertNewline:"));
+    CALL(void, SEL)(editor(id_), sel_registerName("doCommandBySelector:"), sel_registerName("insertNewline:"));
 }
 
 enum { N = 10000 };
@@ -119,26 +121,39 @@ static bool composing(int64_t id) {
     return composing_of(control_of(id))->is_composing;
 }
 
+static bool is_area(int64_t id) {
+    return faro_ui_slot(&table, id)->kind == FARO_UI_AREA;
+}
+
+static gpointer editor(int64_t id) {
+    GtkWidget *v = control_of(id);
+    return is_area(id) ? g_object_get_data(G_OBJECT(v), "faro-inside") : (gpointer)gtk_editable_get_delegate(GTK_EDITABLE(v));
+}
+
 /* There is no input method in a test, so its signals come from here. */
 static void mark(int64_t id, const char *text) {
-    g_signal_emit_by_name(gtk_editable_get_delegate(GTK_EDITABLE(control_of(id))), "preedit-changed", text);
+    g_signal_emit_by_name(editor(id), "preedit-changed", text);
 }
 
 static void finish(int64_t id, const char *text) {
     mark(id, "");
-    GtkEditable *field = GTK_EDITABLE(control_of(id));
-    int at = gtk_editable_get_position(field);
-    gtk_editable_insert_text(field, text, -1, &at);
+    if (is_area(id)) {
+        gtk_text_buffer_insert_at_cursor(buffer_of(control_of(id)), text, -1);
+    } else {
+        GtkEditable *field = GTK_EDITABLE(control_of(id));
+        int at = gtk_editable_get_position(field);
+        gtk_editable_insert_text(field, text, -1, &at);
+    }
     while (g_main_context_iteration(NULL, FALSE)) {
     }
 }
 
 static bool focus(int64_t id) {
-    return gtk_widget_grab_focus(control_of(id));
+    return gtk_widget_grab_focus(is_area(id) ? GTK_WIDGET(editor(id)) : control_of(id));
 }
 
 static void press_enter(int64_t id) {
-    g_signal_emit_by_name(gtk_editable_get_delegate(GTK_EDITABLE(control_of(id))), "activate");
+    g_signal_emit_by_name(editor(id), "activate");
 }
 
 enum { N = 10000 };
@@ -175,8 +190,10 @@ static void quit_soon(void) {
 
 #endif
 
-static void test_composing(void) {
-    faro_ui_create(1, FARO_UI_FIELD, 0);
+static void test_composing(int64_t kind) {
+    n_text = 0;
+    n_submitted = 0;
+    faro_ui_create(1, kind, 0);
     faro_ui_create(2, FARO_UI_FIELD, 0);
     faro_ui_place(1, 10, 10, 200, 24);
     faro_ui_place(2, 10, 50, 200, 24);
@@ -193,17 +210,25 @@ static void test_composing(void) {
     mark(1, "a");
     faro_ui_set_text(1, FARO_UI_P_TEXT, c("other"));
 #ifdef __APPLE__
-    /* This system keeps the letters when the field loses the keyboard. */
-    check(focus(2) && !composing(1) && n_text == 2 && !shows(1, "other"), "leaving the field finishes the word");
-#else
-    finish(1, "");
-    check(!composing(1) && n_text == 2 && strcmp(last, "你好吗") == 0, "letters that are given up leave the old text");
+    if (kind == FARO_UI_FIELD) {
+        /* This system keeps the letters when the field loses the keyboard. */
+        check(focus(2) && !composing(1) && n_text == 2 && !shows(1, "other"), "leaving the field finishes the word");
+    } else
 #endif
+    {
+        finish(1, "");
+        check(!composing(1) && n_text == 2 && strcmp(last, "你好吗") == 0, "letters that are given up leave the old text");
+    }
     check(focus(2), "another field gets the keyboard");
     press_enter(2);
     check(n_submitted == 1, "Enter in a field is an event");
     faro_ui_remove(1);
     faro_ui_remove(2);
+}
+
+static void write_words(int64_t id_, int64_t kind, const char *words) {
+    bool has_words = kind != FARO_UI_SCROLL && kind != FARO_UI_SLIDER && kind != FARO_UI_PROGRESS;
+    faro_ui_set_text(id_, kind == FARO_UI_SELECT ? FARO_UI_P_ITEMS : has_words ? FARO_UI_P_TEXT : FARO_UI_P_LABEL, c(words));
 }
 
 static void test_many(void) {
@@ -212,10 +237,10 @@ static void test_many(void) {
         void *pool = objc_autoreleasePoolPush();
 #endif
         int64_t id_ = i + 100;
-        int kind = i % 5;
+        int kind = i % FARO_UI_N_CONTROLS;
         faro_ui_create(id_, kind, 0);
         watch(id_, i);
-        faro_ui_set_text(id_, kind == FARO_UI_SCROLL ? FARO_UI_P_LABEL : FARO_UI_P_TEXT, c("text"));
+        write_words(id_, kind, "text");
         faro_ui_set_num(id_, FARO_UI_P_TONE, i % 4);
         faro_ui_set_num(id_, FARO_UI_P_STYLE, i % 4);
         (void)faro_ui_measure(id_, 100);
@@ -230,17 +255,19 @@ static void test_many(void) {
 
 /* A window with one of each, so that everything is drawn once. */
 static void test_show(void) {
-    for (int kind = 0; kind < 5; kind++) {
+    for (int kind = 0; kind < FARO_UI_N_CONTROLS; kind++) {
         faro_ui_create(20000 + kind, kind, 0);
-        if (kind != FARO_UI_SCROLL) {
-            faro_ui_set_text(20000 + kind, FARO_UI_P_TEXT, c("Text 文字"));
-        }
+        write_words(20000 + kind, kind, "Text 文字");
         faro_ui_place(20000 + kind, 10, 10 + kind * 34, 200, 26);
+        if (kind == FARO_UI_PROGRESS) {
+            faro_ui_set_num(20000 + kind, FARO_UI_P_VALUE, -1);
+        }
     }
     faro_ui_create(20010, FARO_UI_TEXT, 20000 + FARO_UI_SCROLL);
     faro_ui_set_text(20010, FARO_UI_P_TEXT, c("inside"));
     faro_ui_set_num(20000 + FARO_UI_SCROLL, FARO_UI_P_CONTENT, 500);
     faro_ui_place(20010, 0, 0, 100, 500);
+    faro_ui_menus(c("File\n\tOpen\to\t1\n\t\t\t0\n\tClose\tW\t0\nView\n\tLarger\t+\t1"));
     quit_soon();
     faro_ui_loop();
     check(was_visible, "a window shows, and the program goes on after it closes");
@@ -248,7 +275,8 @@ static void test_show(void) {
 
 int main(void) {
     faro_ui_open(c("Test"), 300, 200, heard, NULL);
-    test_composing();
+    test_composing(FARO_UI_FIELD);
+    test_composing(FARO_UI_AREA);
     test_many();
     if (getenv("FARO_UI_SHOW") != NULL) {
         test_show();

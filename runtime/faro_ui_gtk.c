@@ -11,7 +11,14 @@ static FaroUiHandler on_event;
 static void *event_env;
 static GtkWidget *window;
 static GtkWidget *content;
+static GtkWidget *menu_bar;
 static GMainLoop *loop;
+/* The action of each menu item, in order. */
+static GSimpleActionGroup *actions;
+static GtkEventController *keys;
+static FaroUiAsk *waiting;
+/* The clipboard of a window that nobody sees. */
+static char *own_board;
 /* The last size that the program knows. */
 static int64_t size_told;
 /* Whether the program itself changes a control, which is no event. */
@@ -116,9 +123,16 @@ static void toggled(GtkCheckButton *box, gpointer id) {
     }
 }
 
-static FaroStr field_text(GtkWidget *field) {
-    const char *text = gtk_editable_get_text(GTK_EDITABLE(field));
-    return faro_str_from_bytes(text, strlen(text));
+static void picked(GtkWidget *v, gpointer id) {
+    (void)v;
+    if (!is_writing) {
+        tell(id_of(id), FARO_UI_E_PICKED, faro_str_static("", 0), faro_ui_num_of(id_of(id), FARO_UI_P_VALUE));
+    }
+}
+
+static void picked_option(GtkWidget *v, GParamSpec *what, gpointer id) {
+    (void)what;
+    picked(v, id);
 }
 
 /* What an input method does with a field: nobody may disturb it while it puts letters together. */
@@ -132,22 +146,25 @@ static Composing *composing_of(GtkWidget *field) {
     return g_object_get_data(G_OBJECT(field), "faro-composing");
 }
 
-static void changed(GtkEditable *field, gpointer id) {
-    if (!is_writing) {
-        composing_of(GTK_WIDGET(field))->is_behind = false;
-        tell(id_of(id), FARO_UI_E_TEXT, field_text(GTK_WIDGET(field)), 0);
+/* `it` is the field, or what is in an area. */
+static void changed(gpointer it, gpointer id) {
+    (void)it;
+    FaroUiSlot *slot = faro_ui_slot(&table, id_of(id));
+    if (!is_writing && slot != NULL) {
+        composing_of(slot->control)->is_behind = false;
+        tell(id_of(id), FARO_UI_E_TEXT, faro_ui_text_of(id_of(id), FARO_UI_P_TEXT), 0);
     }
 }
 
 static gboolean catch_up(gpointer id) {
     FaroUiSlot *slot = faro_ui_slot(&table, id_of(id));
-    if (slot != NULL && slot->kind == FARO_UI_FIELD && composing_of(slot->control)->is_behind) {
-        changed(GTK_EDITABLE(slot->control), id);
+    if (slot != NULL && composing_of(slot->control)->is_behind) {
+        changed(NULL, id);
     }
     return G_SOURCE_REMOVE;
 }
 
-static void composes(GtkText *inside, const char *letters, gpointer id) {
+static void composes(GtkWidget *inside, const char *letters, gpointer id) {
     (void)inside;
     FaroUiSlot *slot = faro_ui_slot(&table, id_of(id));
     if (slot == NULL) {
@@ -198,7 +215,13 @@ void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler ha
     g_free(name);
     gtk_window_set_default_size(GTK_WINDOW(window), (int)width, (int)height);
     content = new_box();
-    gtk_window_set_child(GTK_WINDOW(window), content);
+    gtk_widget_set_vexpand(content, TRUE);
+    GtkWidget *all = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    menu_bar = gtk_popover_menu_bar_new_from_model(NULL);
+    gtk_widget_set_visible(menu_bar, FALSE);
+    gtk_box_append(GTK_BOX(all), menu_bar);
+    gtk_box_append(GTK_BOX(all), content);
+    gtk_window_set_child(GTK_WINDOW(window), all);
     g_signal_connect(window, "close-request", G_CALLBACK(window_closes), NULL);
     size_told = pack((int)width, (int)height);
     on_event = handler;
@@ -219,12 +242,210 @@ void faro_ui_close(void) {
     gtk_window_destroy(GTK_WINDOW(window));
     window = NULL;
     content = NULL;
+    menu_bar = NULL;
+    keys = NULL;
+    g_clear_object(&actions);
+    g_clear_pointer(&own_board, g_free);
+    faro_ui_ask_free(waiting);
+    waiting = NULL;
     faro_ui_table_free(&table);
     while (g_main_context_iteration(NULL, FALSE)) {
     }
 }
 
+static void chosen(GSimpleAction *action, GVariant *none, gpointer number) {
+    (void)action;
+    (void)none;
+    tell(0, FARO_UI_E_CHOSEN, faro_str_static("", 0), GPOINTER_TO_INT(number));
+}
+
+void faro_ui_menus(FaroStr lines) {
+    GMenu *bar = g_menu_new();
+    GMenu *menu = NULL;
+    GMenu *section = NULL;
+    g_clear_object(&actions);
+    actions = g_simple_action_group_new();
+    if (keys != NULL) {
+        gtk_widget_remove_controller(window, keys);
+    }
+    keys = GTK_EVENT_CONTROLLER(gtk_shortcut_controller_new());
+    gtk_shortcut_controller_set_scope(GTK_SHORTCUT_CONTROLLER(keys), GTK_SHORTCUT_SCOPE_GLOBAL);
+    int n = 0;
+    FaroStr rest = faro_str_static(lines.data, lines.len);
+    while (rest.len > 0) {
+        FaroStr line = faro_ui_cut(&rest, '\n');
+        bool is_menu = line.len == 0 || line.data[0] != '\t';
+        char *title = NULL;
+        if (is_menu) {
+            title = to_c(line);
+            menu = g_menu_new();
+            g_menu_append_submenu(bar, title, G_MENU_MODEL(menu));
+            g_object_unref(menu);
+        } else {
+            (void)faro_ui_cut(&line, '\t');
+            title = to_c(faro_ui_cut(&line, '\t'));
+        }
+        if (is_menu || title[0] == 0) {
+            section = g_menu_new();
+            g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+            g_object_unref(section);
+        }
+        if (!is_menu) {
+            char *letter = to_c(faro_ui_cut(&line, '\t'));
+            char *name = g_strdup_printf("item%d", n);
+            char *whole = g_strdup_printf("faro.%s", name);
+            GSimpleAction *action = g_simple_action_new(name, NULL);
+            g_simple_action_set_enabled(action, line.len > 0 && line.data[0] == '1');
+            g_signal_connect(action, "activate", G_CALLBACK(chosen), GINT_TO_POINTER(n));
+            g_action_map_add_action(G_ACTION_MAP(actions), G_ACTION(action));
+            g_object_unref(action);
+            if (title[0] != 0) {
+                GMenuItem *item = g_menu_item_new(title, whole);
+                gunichar key = g_utf8_get_char(letter);
+                if (key != 0) {
+                    GdkModifierType with = GDK_CONTROL_MASK | (g_unichar_isupper(key) ? GDK_SHIFT_MASK : 0);
+                    guint value = gdk_unicode_to_keyval(g_unichar_tolower(key));
+                    char *shown = gtk_accelerator_name(value, with);
+                    g_menu_item_set_attribute(item, "accel", "s", shown);
+                    g_free(shown);
+                    gtk_shortcut_controller_add_shortcut(GTK_SHORTCUT_CONTROLLER(keys), gtk_shortcut_new(gtk_keyval_trigger_new(value, with), gtk_named_action_new(whole)));
+                }
+                g_menu_append_item(section, item);
+                g_object_unref(item);
+            }
+            g_free(whole);
+            g_free(name);
+            g_free(letter);
+            n++;
+        }
+        g_free(title);
+    }
+    gtk_widget_insert_action_group(window, "faro", G_ACTION_GROUP(actions));
+    gtk_widget_add_controller(window, keys);
+    gtk_popover_menu_bar_set_menu_model(GTK_POPOVER_MENU_BAR(menu_bar), G_MENU_MODEL(bar));
+    gtk_widget_set_visible(menu_bar, menu != NULL);
+    g_object_unref(bar);
+}
+
+/* ---- Questions and the clipboard. */
+
+static void answer(FaroUiAsk *a, bool is_yes, FaroStr path) {
+    faro_ui_answer(a, is_yes, path);
+    tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
+}
+
+static void answered(GObject *dialog, int response, gpointer data) {
+    FaroStr path = faro_str_static("", 0);
+    if (GTK_IS_FILE_CHOOSER(dialog) && response == GTK_RESPONSE_ACCEPT) {
+        GFile *file = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dialog));
+        char *s = file == NULL ? NULL : g_file_get_path(file);
+        if (s == NULL) {
+            /* Something that is not on this computer. */
+            response = GTK_RESPONSE_CANCEL;
+        } else {
+            path = faro_str_from_bytes(s, strlen(s));
+        }
+        g_free(s);
+        g_clear_object(&file);
+    }
+    if (GTK_IS_WINDOW(dialog)) {
+        gtk_window_destroy(GTK_WINDOW(dialog));
+    } else {
+        g_object_unref(dialog);
+    }
+    answer(data, response == GTK_RESPONSE_ACCEPT, path);
+}
+
+void faro_ui_ask(int64_t kind, FaroStr title, FaroStr detail, FaroStr yes, FaroStr no, FaroUiHandler handler, void *env) {
+    FaroUiAsk *a = faro_ui_ask_new(kind, title, detail, yes, no, handler, env);
+    if (loop == NULL) {
+        faro_ui_ask_free(waiting);
+        waiting = a;
+        return;
+    }
+    char *title_c = to_c(title);
+    char *detail_c = to_c(detail);
+    char *yes_c = to_c(yes);
+    char *no_c = to_c(no);
+    /* shortcut: a question that is open when the window closes keeps its few bytes until the program ends. */
+    if (kind == FARO_UI_OPEN || kind == FARO_UI_SAVE) {
+        GtkFileChooserNative *files = gtk_file_chooser_native_new(
+            title_c, GTK_WINDOW(window), kind == FARO_UI_OPEN ? GTK_FILE_CHOOSER_ACTION_OPEN : GTK_FILE_CHOOSER_ACTION_SAVE, NULL, NULL);
+        gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(files), TRUE);
+        if (kind == FARO_UI_SAVE) {
+            gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(files), detail_c);
+        }
+        g_signal_connect(files, "response", G_CALLBACK(answered), a);
+        gtk_native_dialog_show(GTK_NATIVE_DIALOG(files));
+    } else {
+        GtkWidget *box = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_OTHER, GTK_BUTTONS_NONE, "%s", title_c);
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(box), "%s", detail_c);
+        if (kind == FARO_UI_CONFIRM) {
+            gtk_dialog_add_button(GTK_DIALOG(box), no_c, GTK_RESPONSE_CANCEL);
+        }
+        gtk_dialog_add_button(GTK_DIALOG(box), yes_c, GTK_RESPONSE_ACCEPT);
+        gtk_dialog_set_default_response(GTK_DIALOG(box), GTK_RESPONSE_ACCEPT);
+        g_signal_connect(box, "response", G_CALLBACK(answered), a);
+        gtk_window_present(GTK_WINDOW(box));
+    }
+    g_free(title_c);
+    g_free(detail_c);
+    g_free(yes_c);
+    g_free(no_c);
+}
+
+void faro_ui_copy(FaroStr text) {
+    char *s = to_c(text);
+    if (loop != NULL) {
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(window), s);
+        g_free(s);
+    } else {
+        g_free(own_board);
+        own_board = s;
+    }
+}
+
+static void pasted(GObject *board, GAsyncResult *result, gpointer data) {
+    char *s = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(board), result, NULL);
+    answer(data, true, s == NULL ? faro_str_static("", 0) : faro_str_from_bytes(s, strlen(s)));
+    g_free(s);
+}
+
+void faro_ui_paste(FaroUiHandler handler, void *env) {
+    FaroStr none = faro_str_static("", 0);
+    FaroUiAsk *a = faro_ui_ask_new(FARO_UI_ALERT, none, none, none, none, handler, env);
+    if (loop != NULL) {
+        gdk_clipboard_read_text_async(gtk_widget_get_clipboard(window), NULL, pasted, a);
+    } else {
+        answer(a, true, own_board == NULL ? none : faro_str_from_bytes(own_board, strlen(own_board)));
+    }
+}
+
 /* ---- The controls. */
+
+/* A progress bar that knows no number moves to and fro. */
+static gboolean pulse(GtkWidget *bar, GdkFrameClock *clock, gpointer data) {
+    (void)clock;
+    (void)data;
+    gtk_progress_bar_pulse(GTK_PROGRESS_BAR(bar));
+    return G_SOURCE_CONTINUE;
+}
+
+static void set_progress(GtkWidget *bar, int64_t part) {
+    guint ticks = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(bar), "faro-ticks"));
+    if (ticks != 0) {
+        gtk_widget_remove_tick_callback(bar, ticks);
+    }
+    ticks = part < 0 ? gtk_widget_add_tick_callback(bar, pulse, NULL, NULL) : 0;
+    g_object_set_data(G_OBJECT(bar), "faro-ticks", GUINT_TO_POINTER(ticks));
+    if (part >= 0) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(bar), (double)part / 1000);
+    }
+}
+
+static GtkTextBuffer *buffer_of(GtkWidget *area) {
+    return gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_object_get_data(G_OBJECT(area), "faro-inside")));
+}
 
 void faro_ui_create(int64_t id, int64_t kind, int64_t parent) {
     gpointer data = (gpointer)(intptr_t)id;
@@ -246,6 +467,28 @@ void faro_ui_create(int64_t id, int64_t kind, int64_t parent) {
         g_signal_connect(v, "changed", G_CALLBACK(changed), data);
         g_signal_connect(v, "activate", G_CALLBACK(submitted), data);
         g_signal_connect(gtk_editable_get_delegate(GTK_EDITABLE(v)), "preedit-changed", G_CALLBACK(composes), data);
+    } else if (kind == FARO_UI_AREA) {
+        GtkWidget *inside = gtk_text_view_new();
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(inside), GTK_WRAP_WORD_CHAR);
+        v = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_has_frame(GTK_SCROLLED_WINDOW(v), TRUE);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(v), inside);
+        g_object_set_data(G_OBJECT(v), "faro-inside", inside);
+        g_object_set_data_full(G_OBJECT(v), "faro-composing", g_new0(Composing, 1), g_free);
+        g_signal_connect(gtk_text_view_get_buffer(GTK_TEXT_VIEW(inside)), "changed", G_CALLBACK(changed), data);
+        g_signal_connect(inside, "preedit-changed", G_CALLBACK(composes), data);
+    } else if (kind == FARO_UI_SELECT) {
+        v = gtk_drop_down_new(NULL, NULL);
+        g_signal_connect(v, "notify::selected", G_CALLBACK(picked_option), data);
+    } else if (kind == FARO_UI_SLIDER) {
+        v = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL, gtk_adjustment_new(0, 0, 0, 1, 10, 0));
+        gtk_scale_set_digits(GTK_SCALE(v), 0);
+        g_signal_connect(v, "value-changed", G_CALLBACK(picked), data);
+    } else if (kind == FARO_UI_PROGRESS) {
+        v = gtk_progress_bar_new();
+    } else if (kind == FARO_UI_IMAGE) {
+        v = gtk_picture_new();
+        gtk_picture_set_can_shrink(GTK_PICTURE(v), TRUE);
     } else {
         GtkWidget *inside = new_box();
         v = gtk_scrolled_window_new();
@@ -269,21 +512,41 @@ void faro_ui_set_text(int64_t id, int64_t prop, FaroStr text) {
     int64_t kind = faro_ui_slot(&table, id)->kind;
     char *s = to_c(text);
     if (prop == FARO_UI_P_LABEL) {
-        gtk_accessible_update_property(GTK_ACCESSIBLE(v), GTK_ACCESSIBLE_PROPERTY_LABEL, s, -1);
+        GtkWidget *named = kind == FARO_UI_AREA ? g_object_get_data(G_OBJECT(v), "faro-inside") : v;
+        gtk_accessible_update_property(GTK_ACCESSIBLE(named), GTK_ACCESSIBLE_PROPERTY_LABEL, s, -1);
+        if (kind == FARO_UI_IMAGE) {
+            gtk_picture_set_alternative_text(GTK_PICTURE(v), s);
+        }
         g_object_set_data_full(G_OBJECT(v), "faro-label", g_strdup(s), g_free);
+    } else if (prop == FARO_UI_P_ITEMS) {
+        GtkStringList *all = gtk_string_list_new(NULL);
+        FaroStr rest = faro_str_static(text.data, text.len);
+        while (rest.len > 0) {
+            gtk_string_list_take(all, to_c(faro_ui_cut(&rest, '\n')));
+        }
+        is_writing = true;
+        gtk_drop_down_set_model(GTK_DROP_DOWN(v), G_LIST_MODEL(all));
+        is_writing = false;
+        g_object_unref(all);
+    } else if (kind == FARO_UI_IMAGE) {
+        gtk_picture_set_filename(GTK_PICTURE(v), s);
     } else if (kind == FARO_UI_TEXT) {
         gtk_label_set_text(GTK_LABEL(v), s);
     } else if (kind == FARO_UI_BUTTON) {
         gtk_button_set_label(GTK_BUTTON(v), s);
     } else if (kind == FARO_UI_CHECKBOX) {
         gtk_check_button_set_label(GTK_CHECK_BUTTON(v), s);
-    } else if (kind == FARO_UI_FIELD) {
+    } else if (kind == FARO_UI_FIELD || kind == FARO_UI_AREA) {
         Composing *c = composing_of(v);
         c->is_behind = c->is_composing;
         if (!c->is_composing) {
             is_writing = true;
-            gtk_editable_set_text(GTK_EDITABLE(v), s);
-            gtk_editable_set_position(GTK_EDITABLE(v), -1);
+            if (kind == FARO_UI_AREA) {
+                gtk_text_buffer_set_text(buffer_of(v), s, -1);
+            } else {
+                gtk_editable_set_text(GTK_EDITABLE(v), s);
+                gtk_editable_set_position(GTK_EDITABLE(v), -1);
+            }
             is_writing = false;
         }
     }
@@ -332,6 +595,25 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
         is_writing = true;
         gtk_check_button_set_active(GTK_CHECK_BUTTON(v), value != 0);
         is_writing = false;
+    } else if (prop == FARO_UI_P_VALUE) {
+        is_writing = true;
+        if (kind == FARO_UI_SELECT) {
+            gtk_drop_down_set_selected(GTK_DROP_DOWN(v), value < 0 ? GTK_INVALID_LIST_POSITION : (guint)value);
+        } else if (kind == FARO_UI_SLIDER) {
+            gtk_range_set_value(GTK_RANGE(v), (double)value);
+        } else {
+            set_progress(v, value);
+        }
+        is_writing = false;
+    } else if (prop == FARO_UI_P_LOW || prop == FARO_UI_P_HIGH) {
+        GtkAdjustment *range = gtk_range_get_adjustment(GTK_RANGE(v));
+        is_writing = true;
+        if (prop == FARO_UI_P_LOW) {
+            gtk_adjustment_set_lower(range, (double)value);
+        } else {
+            gtk_adjustment_set_upper(range, (double)value);
+        }
+        is_writing = false;
     } else if (prop == FARO_UI_P_STYLE) {
         set_style(v, kind, value);
     } else if (prop == FARO_UI_P_TONE) {
@@ -341,12 +623,26 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
 
 int64_t faro_ui_measure(int64_t id, int64_t max_width) {
     GtkWidget *v = control_of(id);
+    int64_t kind = faro_ui_slot(&table, id)->kind;
+    if (kind == FARO_UI_AREA) {
+        /* An area has no size of its own; this one shows about four lines. */
+        return pack(200, 88);
+    }
+    if (kind == FARO_UI_IMAGE) {
+        GdkPaintable *image = gtk_picture_get_paintable(GTK_PICTURE(v));
+        int64_t w = image == NULL ? 0 : gdk_paintable_get_intrinsic_width(image);
+        int64_t h = image == NULL ? 0 : gdk_paintable_get_intrinsic_height(image);
+        return w > max_width ? pack((int)max_width, (int)(h * max_width / w)) : pack((int)w, (int)h);
+    }
     int min = 0;
     int width = 0;
     int height = 0;
     gtk_widget_measure(v, GTK_ORIENTATION_HORIZONTAL, -1, &min, &width, NULL, NULL);
-    if (width > max_width && faro_ui_slot(&table, id)->kind == FARO_UI_TEXT) {
+    if (width > max_width && kind == FARO_UI_TEXT) {
         width = MAX((int)max_width, min);
+    }
+    if (kind == FARO_UI_SLIDER) {
+        width = MAX(width, 100);
     }
     gtk_widget_measure(v, GTK_ORIENTATION_VERTICAL, width, NULL, &height, NULL, NULL);
     return pack(width, height);
@@ -376,12 +672,37 @@ void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {
         tell(0, FARO_UI_E_RESIZED, faro_str_static("", 0), num);
         return;
     }
+    if (event == FARO_UI_E_ANSWER) {
+        FaroUiAsk *a = waiting;
+        waiting = NULL;
+        if (a != NULL) {
+            answer(a, num != 0, faro_str_dup(text));
+        }
+        return;
+    }
+    if (event == FARO_UI_E_CHOSEN) {
+        char *name = g_strdup_printf("item%d", (int)num);
+        g_action_group_activate_action(G_ACTION_GROUP(actions), name, NULL);
+        g_free(name);
+        return;
+    }
     GtkWidget *v = control_of(id);
     if (!gtk_widget_get_sensitive(v)) {
         return;
     }
     int64_t kind = faro_ui_slot(&table, id)->kind;
-    if (event == FARO_UI_E_TEXT) {
+    if (event == FARO_UI_E_PICKED && kind == FARO_UI_SELECT) {
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(v), (guint)num);
+    } else if (event == FARO_UI_E_PICKED) {
+        gtk_range_set_value(GTK_RANGE(v), (double)num);
+    } else if (event == FARO_UI_E_TEXT && kind == FARO_UI_AREA) {
+        char *s = to_c(text);
+        is_writing = s[0] != 0;
+        gtk_text_buffer_set_text(buffer_of(v), "", 0);
+        is_writing = false;
+        gtk_text_buffer_insert_at_cursor(buffer_of(v), s, -1);
+        g_free(s);
+    } else if (event == FARO_UI_E_TEXT) {
         char *s = to_c(text);
         int at = 0;
         /* One change, like typing over what is selected. */
@@ -401,6 +722,9 @@ void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {
 }
 
 FaroStr faro_ui_text_of(int64_t id, int64_t prop) {
+    if (id == 0) {
+        return waiting == NULL ? faro_str_static("", 0) : faro_str_dup(waiting->title);
+    }
     GtkWidget *v = control_of(id);
     int64_t kind = faro_ui_slot(&table, id)->kind;
     const char *s = NULL;
@@ -414,6 +738,17 @@ FaroStr faro_ui_text_of(int64_t id, int64_t prop) {
         s = gtk_check_button_get_label(GTK_CHECK_BUTTON(v));
     } else if (kind == FARO_UI_FIELD) {
         s = gtk_editable_get_text(GTK_EDITABLE(v));
+    } else if (kind == FARO_UI_SELECT) {
+        GtkStringObject *one = gtk_drop_down_get_selected_item(GTK_DROP_DOWN(v));
+        s = one == NULL ? NULL : gtk_string_object_get_string(one);
+    } else if (kind == FARO_UI_AREA) {
+        GtkTextIter start;
+        GtkTextIter end;
+        gtk_text_buffer_get_bounds(buffer_of(v), &start, &end);
+        char *all = gtk_text_buffer_get_text(buffer_of(v), &start, &end, FALSE);
+        FaroStr out = faro_str_from_bytes(all, strlen(all));
+        g_free(all);
+        return out;
     }
     return s == NULL ? faro_str_static("", 0) : faro_str_from_bytes(s, strlen(s));
 }
@@ -422,6 +757,18 @@ int64_t faro_ui_num_of(int64_t id, int64_t prop) {
     GtkWidget *v = control_of(id);
     if (prop == FARO_UI_P_ENABLED) {
         return gtk_widget_get_sensitive(v);
+    }
+    int64_t kind = faro_ui_slot(&table, id)->kind;
+    if (prop == FARO_UI_P_VALUE && kind == FARO_UI_SELECT) {
+        guint at = gtk_drop_down_get_selected(GTK_DROP_DOWN(v));
+        return at == GTK_INVALID_LIST_POSITION ? -1 : (int64_t)at;
+    }
+    if (prop == FARO_UI_P_VALUE && kind == FARO_UI_SLIDER) {
+        double value = gtk_range_get_value(GTK_RANGE(v));
+        return (int64_t)(value < 0 ? value - 0.5 : value + 0.5);
+    }
+    if (prop == FARO_UI_P_VALUE) {
+        return g_object_get_data(G_OBJECT(v), "faro-ticks") != NULL ? -1 : (int64_t)(gtk_progress_bar_get_fraction(GTK_PROGRESS_BAR(v)) * 1000 + 0.5);
     }
     if (prop == FARO_UI_P_CHECKED) {
         return gtk_check_button_get_active(GTK_CHECK_BUTTON(v));

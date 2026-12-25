@@ -879,8 +879,44 @@ t.close()
 
 On Linux a test needs a screen; without one, run it with `xvfb-run -a`.
 `press`, `type_text`, `submit`, `text`, `is_enabled` and `is_checked` find a control by its text, its label or its key.
-[examples/todo](../examples/todo) is a whole program. While an input method puts letters together, the program hears
+`pick`, `value`, `choose`, `asked` and `answer` do the same for the controls, menus and questions below.
+[examples/todo](../examples/todo) is a whole program, and [tools/ui/controls](../tools/ui/controls) has every control in
+one window. While an input method puts letters together, the program hears
 nothing and cannot change the field; the finished word is one change.
+
+The other controls work like a field: they show a value of the state, and tell a closure the new one.
+
+```text
+column([
+    text_area(Ui.read(notes), |s| Ui.set(notes, s)).label("Notes").grow(1),
+    select(["Red", "Green"], Ui.read(color), |i| Ui.set(color, i)).label("Color"),
+    slider(Ui.read(volume), 0, 10, |n| Ui.set(volume, n)).label("Volume"),
+    progress(done, total),
+    image("cover.png", "The cover of the book"),
+])
+```
+
+`select` counts from 0, and -1 is nothing. `progress(0, 0)` moves for as long as nobody knows how much there is. `.label` is
+what a screen reader says; `faroc check` and editors warn about a control in a list of views without one (`W_NO_LABEL`).
+A picture without a meaning is `image_decorative(path)`.
+
+The outermost view can have menus. On macOS they stand at the top of the screen, on Linux in the window. The shortcut is
+Command with the letter on macOS and Control on Linux; a capital letter adds Shift.
+
+```text
+.menus([
+    menu("File", [
+        menu_item("Open…", || ui_open_file("Which file?", |path| Ui.set(name, path))).shortcut("o"),
+        menu_line(),
+        menu_item("Clear", || ui_confirm("Clear the notes?", "They are gone then.", "Clear", "Keep", || Ui.set(notes, ""))),
+    ]),
+])
+```
+
+`ui_alert`, `ui_confirm`, `ui_open_file` and `ui_save_file` ask in a window of the system. They come back at once, and the
+closure runs when the person has answered, or never if they say no. `ui_save_file` gives only the path; the program writes
+the file. `ui_copy(text)` and `ui_paste(|text| ...)` use the clipboard. In `ui_test`, no question shows and the clipboard of the
+person stays as it is.
 
 ### HTTP servers
 

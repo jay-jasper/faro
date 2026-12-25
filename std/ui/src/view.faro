@@ -33,6 +33,14 @@ enum ViewKind {
     Button(String, fn()),
     Field(String, fn(String)),
     Checkbox(String, bool, fn(bool)),
+    Area(String, fn(String)),
+    // The options, and the number of the chosen one.
+    Select(Vec<String>, i64, fn(i64)),
+    // The value, the lowest and the highest.
+    Slider(i64, i64, i64, fn(i64)),
+    // In thousandths, or -1 when nobody knows.
+    Progress(i64),
+    Image(String),
 }
 
 pub struct View {
@@ -51,6 +59,45 @@ pub struct View {
     text_tone: Tone,
     spoken: String,
     submit: Option<fn()>,
+    bar: Vec<Menu>,
+}
+
+// A menu of the window, and what is in it.
+pub struct Menu {
+    title: String,
+    items: Vec<MenuItem>,
+}
+
+pub struct MenuItem {
+    // Empty for a line between others.
+    title: String,
+    keys: String,
+    is_on: bool,
+    run: fn(),
+}
+
+pub fn menu(title: str, items: Vec<MenuItem>) -> Menu uses [Alloc] {
+    return Menu(title: title.to_string(), items: items)
+}
+
+pub fn menu_item(title: str, on_choose: fn()) -> MenuItem uses [Alloc] {
+    return MenuItem(title: title.to_string(), keys: "", is_on: true, run: on_choose)
+}
+
+pub fn menu_line() -> MenuItem {
+    return MenuItem(title: "", keys: "", is_on: false, run: || {})
+}
+
+impl MenuItem {
+    // The letter that chooses it together with Command on macOS and with Control elsewhere. A capital
+    // letter also needs Shift.
+    pub fn shortcut(self, letter: str) -> MenuItem uses [Alloc] {
+        return MenuItem(..self, keys: letter.to_string())
+    }
+
+    pub fn enabled(self, is_on: bool) -> MenuItem uses [Alloc] {
+        return MenuItem(..self, is_on: is_on)
+    }
 }
 
 fn ui_node(kind: ViewKind, children: Vec<View>) -> View uses [Alloc] {
@@ -70,6 +117,7 @@ fn ui_node(kind: ViewKind, children: Vec<View>) -> View uses [Alloc] {
         text_tone: Tone.Normal,
         spoken: "",
         submit: None,
+        bar: [],
     )
 }
 
@@ -115,7 +163,45 @@ pub fn checkbox(title: str, is_checked: bool, on_change: fn(bool)) -> View uses 
     return ui_node(ViewKind.Checkbox(title.to_string(), is_checked, on_change), [])
 }
 
+// Several lines of text to edit.
+pub fn text_area(value: str, on_change: fn(String)) -> View uses [Alloc] {
+    return ui_node(ViewKind.Area(value.to_string(), on_change), [])
+}
+
+// One of `options`, by its number from 0; -1 if none is chosen.
+pub fn select(options: Vec<String>, chosen: i64, on_change: fn(i64)) -> View uses [Alloc] {
+    let is_there = chosen >= 0 && chosen < i64.from_usize(options.len())
+    return ui_node(ViewKind.Select(options, if is_there { chosen } else { -1 }, on_change), [])
+}
+
+// A number from `low` to `high`.
+pub fn slider(value: i64, low: i64, high: i64, on_change: fn(i64)) -> View uses [Alloc] {
+    let top = ui_max(low, high)
+    return ui_node(ViewKind.Slider(ui_min(ui_max(value, low), top), low, top, on_change), [])
+}
+
+// How much of the work is done. With a `total` of 0 nobody knows.
+pub fn progress(done: i64, total: i64) -> View uses [Alloc] {
+    let part = if total > 0 { i64.from_f64(f64.from_i64(ui_min(ui_max(done, 0), total)) / f64.from_i64(total) * 1000.0) } else { -1 }
+    return ui_node(ViewKind.Progress(part), [])
+}
+
+// The picture in the file `path`. `description` says what it shows, for people who do not see it.
+pub fn image(path: str, description: str) -> View uses [Alloc] {
+    return image_decorative(path).label(description)
+}
+
+// A picture that says nothing; a screen reader skips it.
+pub fn image_decorative(path: str) -> View uses [Alloc] {
+    return ui_node(ViewKind.Image(path.to_string()), [])
+}
+
 impl View {
+    // The menus of the window. Only those of the outermost view count.
+    pub fn menus(self, bar: Vec<Menu>) -> View uses [Alloc] {
+        return View(..self, bar: bar)
+    }
+
     // Says which child of a list this is, so that it keeps its focus and text when the list changes.
     // Children of one parent need different keys.
     pub fn key<K>(self, k: K) -> View uses [Alloc] {

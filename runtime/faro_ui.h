@@ -7,9 +7,46 @@
 #include "faro_rt.h"
 
 /* The order is that of the enums in std/ui/src/screen.faro and native.faro. */
-enum { FARO_UI_TEXT, FARO_UI_BUTTON, FARO_UI_FIELD, FARO_UI_CHECKBOX, FARO_UI_SCROLL };
-enum { FARO_UI_P_TEXT, FARO_UI_P_LABEL, FARO_UI_P_ENABLED, FARO_UI_P_CHECKED, FARO_UI_P_STYLE, FARO_UI_P_TONE, FARO_UI_P_CONTENT };
-enum { FARO_UI_E_PRESSED, FARO_UI_E_TEXT, FARO_UI_E_TOGGLED, FARO_UI_E_SUBMITTED, FARO_UI_E_RESIZED };
+enum {
+    FARO_UI_TEXT,
+    FARO_UI_BUTTON,
+    FARO_UI_FIELD,
+    FARO_UI_CHECKBOX,
+    FARO_UI_SCROLL,
+    FARO_UI_AREA,
+    FARO_UI_SELECT,
+    FARO_UI_SLIDER,
+    FARO_UI_PROGRESS,
+    FARO_UI_IMAGE,
+    FARO_UI_N_CONTROLS
+};
+enum {
+    FARO_UI_P_TEXT,
+    FARO_UI_P_LABEL,
+    FARO_UI_P_ENABLED,
+    FARO_UI_P_CHECKED,
+    FARO_UI_P_STYLE,
+    FARO_UI_P_TONE,
+    FARO_UI_P_CONTENT,
+    FARO_UI_P_ITEMS,
+    FARO_UI_P_VALUE,
+    FARO_UI_P_LOW,
+    FARO_UI_P_HIGH
+};
+enum {
+    FARO_UI_E_PRESSED,
+    FARO_UI_E_TEXT,
+    FARO_UI_E_TOGGLED,
+    FARO_UI_E_SUBMITTED,
+    FARO_UI_E_RESIZED,
+    FARO_UI_E_PICKED,
+    FARO_UI_E_CHOSEN,
+    /* The state can be another one, so show it again. */
+    FARO_UI_E_AGAIN,
+    /* Only for faro_ui_poke. */
+    FARO_UI_E_ANSWER
+};
+enum { FARO_UI_ALERT, FARO_UI_CONFIRM, FARO_UI_OPEN, FARO_UI_SAVE };
 
 /* Hears of everything that happens; takes over `text`. A size is `width << 32 | height`. */
 typedef FaroUnit (*FaroUiHandler)(void *env, int64_t id, int64_t event, FaroStr text, int64_t num);
@@ -30,6 +67,14 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value);
 int64_t faro_ui_measure(int64_t id, int64_t max_width);
 void faro_ui_place(int64_t id, int64_t x, int64_t y, int64_t w, int64_t h);
 void faro_ui_remove(int64_t id);
+/* See `menus` in std/ui/src/screen.faro. */
+void faro_ui_menus(FaroStr lines);
+/* Asks a person, and hands `handler` the file and whether they said yes, later. For a file to save,
+ * `detail` is its first name. While the window does not show, the question waits for faro_ui_poke. */
+void faro_ui_ask(int64_t kind, FaroStr title, FaroStr detail, FaroStr yes, FaroStr no, FaroUiHandler handler, void *env);
+/* While the window does not show, the clipboard is one of this program only. */
+void faro_ui_copy(FaroStr text);
+void faro_ui_paste(FaroUiHandler handler, void *env);
 /* For tests: does what a person would do, and says what the control shows. */
 void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num);
 FaroStr faro_ui_text_of(int64_t id, int64_t prop);
@@ -105,6 +150,55 @@ static inline void faro_ui_table_free(FaroUiTable *t) {
     t->live = 0;
 }
 
+/* ---- Questions that wait for an answer. */
+typedef struct {
+    int64_t kind;
+    FaroStr title;
+    FaroStr detail;
+    FaroStr yes;
+    FaroStr no;
+    FaroUiHandler handler;
+    void *env;
+} FaroUiAsk;
+
+static inline FaroUiAsk *faro_ui_ask_new(int64_t kind, FaroStr title, FaroStr detail, FaroStr yes, FaroStr no, FaroUiHandler handler, void *env) {
+    FaroUiAsk *a = malloc(sizeof(FaroUiAsk));
+    if (a == NULL) {
+        faro_trap("alloc", "out of memory", __FILE__, (uint32_t)__LINE__);
+    }
+    faro_rc_inc(env);
+    *a = (FaroUiAsk){kind, faro_str_dup(title), faro_str_dup(detail), faro_str_dup(yes), faro_str_dup(no), handler, env};
+    return a;
+}
+
+static inline void faro_ui_ask_free(FaroUiAsk *a) {
+    if (a != NULL) {
+        faro_str_drop(a->title);
+        faro_str_drop(a->detail);
+        faro_str_drop(a->yes);
+        faro_str_drop(a->no);
+        faro_rc_dec(a->env);
+        free(a);
+    }
+}
+
+/* The next part of `*rest` up to `end`, which goes. */
+static inline FaroStr faro_ui_cut(FaroStr *rest, char end) {
+    const char *at = rest->len == 0 ? NULL : memchr(rest->data, end, rest->len);
+    size_t n = at == NULL ? rest->len : (size_t)(at - rest->data);
+    FaroStr part = faro_str_static(rest->data, n);
+    size_t used = at == NULL ? n : n + 1;
+    rest->data += used;
+    rest->len -= used;
+    return part;
+}
+
+/* Takes over `text`. */
+static inline void faro_ui_answer(FaroUiAsk *a, bool is_yes, FaroStr text) {
+    (void)a->handler(a->env, 0, 0, text, is_yes);
+    faro_ui_ask_free(a);
+}
+
 #else /* A program that uses std/ui, but opens no window. */
 
 static inline _Noreturn void faro_ui_none(void) {
@@ -157,6 +251,29 @@ static inline void faro_ui_place(int64_t id, int64_t x, int64_t y, int64_t w, in
 }
 static inline void faro_ui_remove(int64_t id) {
     (void)id;
+    faro_ui_none();
+}
+static inline void faro_ui_menus(FaroStr lines) {
+    (void)lines;
+    faro_ui_none();
+}
+static inline void faro_ui_ask(int64_t kind, FaroStr title, FaroStr detail, FaroStr yes, FaroStr no, FaroUiHandler handler, void *env) {
+    (void)kind;
+    (void)title;
+    (void)detail;
+    (void)yes;
+    (void)no;
+    (void)handler;
+    (void)env;
+    faro_ui_none();
+}
+static inline void faro_ui_copy(FaroStr text) {
+    (void)text;
+    faro_ui_none();
+}
+static inline void faro_ui_paste(FaroUiHandler handler, void *env) {
+    (void)handler;
+    (void)env;
     faro_ui_none();
 }
 static inline void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {

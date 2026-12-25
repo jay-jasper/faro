@@ -25,6 +25,14 @@ fn ui_push_box(inout out: StringBuilder, v: View, name: str) uses [Alloc] {
     out.push_str("</div>")
 }
 
+fn ui_push_named(inout out: StringBuilder, tag: str, key: str, v: View) uses [Alloc] {
+    out.push_str(f"<{tag} name=\"")
+    ui_push_escaped(inout out, key)
+    out.push_str("\" aria-label=\"")
+    ui_push_escaped(inout out, v.spoken)
+    out.push_str("\"")
+}
+
 fn ui_push_html(inout out: StringBuilder, v: View) uses [Alloc] {
     let off = if v.is_on { "" } else { " disabled" }
     let key = match v.id_key {
@@ -82,6 +90,38 @@ fn ui_push_html(inout out: StringBuilder, v: View) uses [Alloc] {
             ui_push_escaped(inout out, title)
             out.push_str("</label>")
         },
+        ViewKind.Area(value, _) => {
+            ui_push_named(inout out, "textarea", key, v)
+            // The first line break after the tag does not count.
+            out.push_str(f"{off}>\n")
+            ui_push_escaped(inout out, value)
+            out.push_str("</textarea>")
+        },
+        ViewKind.Select(options, chosen, _) => {
+            ui_push_named(inout out, "select", key, v)
+            out.push_str(f"{off}>")
+            for (i, o) in options.enumerate() {
+                out.push_str(f"<option value=\"{i}\"{if i64.from_usize(i) == chosen { " selected" } else { "" }}>")
+                ui_push_escaped(inout out, o)
+                out.push_str("</option>")
+            }
+            out.push_str("</select>")
+        },
+        ViewKind.Slider(value, low, high, _) => {
+            ui_push_named(inout out, "input", key, v)
+            out.push_str(f" type=\"range\" min=\"{low}\" max=\"{high}\" value=\"{value}\"{off}>")
+        },
+        ViewKind.Progress(part) => {
+            ui_push_named(inout out, "progress", key, v)
+            out.push_str(if part < 0 { "></progress>" } else { f" max=\"1000\" value=\"{part}\"></progress>" })
+        },
+        ViewKind.Image(path) => {
+            out.push_str("<img src=\"")
+            ui_push_escaped(inout out, path)
+            out.push_str("\" alt=\"")
+            ui_push_escaped(inout out, v.spoken)
+            out.push_str("\">")
+        },
     }
 }
 
@@ -131,6 +171,15 @@ fn ui_lines(v: View) -> Vec<String> uses [Alloc] {
         ViewKind.Button(title, _) => out.push(f"\x1b[1;32m[ {title} ]\x1b[0m"),
         ViewKind.Field(value, _) => out.push(f"[{value}_]"),
         ViewKind.Checkbox(title, on, _) => out.push(f"[{if on { "x" } else { " " }}] {title}"),
+        ViewKind.Area(value, _) => {
+            for line in value.split("\n") {
+                out.push(f"| {line}")
+            }
+        },
+        ViewKind.Select(options, chosen, _) => out.push(f"[{if chosen < 0 { "" } else { options[usize.from_i64(chosen)] }} v]"),
+        ViewKind.Slider(value, low, high, _) => out.push(f"{low} <{value}> {high}"),
+        ViewKind.Progress(part) => out.push(if part < 0 { "[...]" } else { f"[{"#".repeat(usize.from_i64(part / 100))}{" ".repeat(usize.from_i64(10 - part / 100))}] {part / 10}%" }),
+        ViewKind.Image(_) => out.push(f"({v.spoken})"),
         ViewKind.Row => {
             let mut width: i64 = 0
             for c in v.children {
