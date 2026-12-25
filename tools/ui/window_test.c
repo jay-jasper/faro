@@ -51,6 +51,13 @@ static FaroUnit sleeps(void *env, int64_t id, int64_t event, FaroStr text, int64
     return (FaroUnit){0};
 }
 
+/* The first picture of a window can take longer than the task sleeps. A task that never goes on fails after 20 s. */
+static bool can_quit(void) {
+    static int n_looks;
+    n_looks++;
+    return n_slept >= 2 || n_looks == 40;
+}
+
 static void check(bool ok, const char *what) {
     printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) {
@@ -125,14 +132,17 @@ static int count_alive(void) {
 }
 
 static void quit_now(CFRunLoopTimerRef timer, void *info) {
-    (void)timer;
     (void)info;
+    if (!can_quit()) {
+        return;
+    }
+    CFRunLoopTimerInvalidate(timer);
     was_visible = msg_is(window, "isVisible");
     msg_id(msg(cls("NSApplication"), "sharedApplication"), "terminate:", NULL);
 }
 
 static void quit_soon(void) {
-    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.5, 0, 0, 0, quit_now, NULL);
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.5, 0.5, 0, 0, quit_now, NULL);
     CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
     CFRelease(timer);
 }
@@ -201,6 +211,9 @@ static int count_alive(void) {
 
 static gboolean quit_now(gpointer data) {
     (void)data;
+    if (!can_quit()) {
+        return G_SOURCE_CONTINUE;
+    }
     was_visible = gtk_widget_get_mapped(window);
     gtk_window_close(GTK_WINDOW(window));
     return G_SOURCE_REMOVE;
@@ -294,6 +307,7 @@ static void test_show(void) {
     quit_soon();
     faro_ui_loop();
     check(was_visible, "a window shows, and the program goes on after it closes");
+    printf("     the task slept %d times, and the program was told %d times\n", n_slept, n_again);
     check(n_slept == 2, "a task goes on while the system waits for events");
     check(n_again == 2, "and nothing runs without a reason");
 }
