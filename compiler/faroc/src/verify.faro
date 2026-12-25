@@ -1960,7 +1960,9 @@ fn vfy_stmt(inout ctx: VfyCtx, stmt_id: i64) uses [Alloc] {
             let _ = vfy_eval(inout ctx, s.expr, TypeKind.TyUnit)
         }
         vfy_leave(inout ctx, v)
-        ctx.writes = ctx.writes + 1
+        if s.field_name != "fail" {
+            ctx.writes = ctx.writes + 1
+        }
         return
     }
     if s.kind == StmtKind.StmtBreak {

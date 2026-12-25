@@ -127,6 +127,10 @@ fn read_port(path: str) -> Result<i64, IoErr> uses [Alloc, Fs] {
 A function that can fail may also be written with `!`. `return v` gives the value, `fail e` the error,
 and `|` joins several error types. `?` passes on an error whose set is part of that of the caller.
 
+In a function that returns an `Option`, `x?` on another `Option` gives its value or returns `None`.
+`std/core` has `map`, `and_then` and `unwrap_or` for both types, `filter` and `ok_or` for an `Option`, and `is_ok`,
+`is_err`, `map_err` and `ok` for a `Result`: `port.ok_or(IoErr.InvalidInput)?`.
+
 ```faro
 enum DbErr { NotFound, Timeout }
 enum ApiErr { NoUser }

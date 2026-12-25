@@ -1,0 +1,124 @@
+// `?` on an Option, and values that leave from inside of an expression.
+
+struct Inner {
+    name: Option<String>,
+}
+
+struct Outer {
+    inner: Option<Inner>,
+}
+
+unique struct Lease {
+    id: i64,
+}
+
+static mut RELEASED: i64 = 0
+
+impl Lease {
+    fn close(take self) -> i64 {
+        return self.id
+    }
+
+    fn discard(take self) uses [RawMem] {
+        unsafe {
+            RELEASED = RELEASED * 10 + self.id
+        }
+    }
+}
+
+fn half(n: i64) -> Option<i64> {
+    return if n % 2 == 0 { Some(n / 2) } else { None }
+}
+
+fn eighth(n: i64) -> Option<i64> {
+    return half(half(half(n)?)?)
+}
+
+fn name_of(o: Option<Outer>, inout left: i64) -> Option<String> {
+    defer left = left + 1
+    let name = o?.inner?.name?
+    return Some(f"{name}!")
+}
+
+fn all_of<T>(xs: Vec<Option<T>>) -> Option<Vec<T>> {
+    let mut out: Vec<T> = Vec.new()
+    for x in xs {
+        out.push(x?)
+    }
+    return Some(out)
+}
+
+fn with_lease(o: Option<i64>) -> Option<i64> uses [RawMem] {
+    let lease = Lease(id: 4)
+    let n = o?
+    return Some(n + lease.close())
+}
+
+fn chosen(o: Option<i64>, text: Option<String>) -> Option<String> {
+    return match o? {
+        1 => text,
+        2 => Some(f"{o?}{text?}"),
+        _ => None,
+    }
+}
+
+@test
+fn question_mark_on_an_option() {
+    assert(eighth(24) == Some(3) && eighth(12) == None)
+    let mut left: i64 = 0
+    let whole = Outer(inner: Some(Inner(name: Some("a"))))
+    assert(name_of(Some(whole), inout left) == Some("a!") && name_of(None, inout left) == None)
+    assert(name_of(Some(Outer(inner: None)), inout left) == None && left == 3)
+    assert(all_of([Some("a"), Some("b")]) == Some(["a", "b"]) && all_of([Some(1), None]) == None)
+    assert(chosen(Some(2), Some("b")) == Some("2b") && chosen(Some(2), None) == None && chosen(None, None) == None)
+}
+
+@test
+fn question_mark_discards_unique_values() uses [RawMem] {
+    assert(with_lease(Some(1)) == Some(5) && unsafe { RELEASED } == 0)
+    assert(with_lease(None) == None && unsafe { RELEASED } == 4)
+}
+
+fn first_word(s: Option<String>) -> i64 {
+    let n = 1 + match s {
+        Some(t) => i64.from_usize(t.len()),
+        None => return 0,
+    }
+    return n
+}
+
+fn call<U>(f: fn(i64) -> U) -> U {
+    return f(1)
+}
+
+fn chain<T, U>(r: Result<T, String>, f: fn(T) -> Result<U, String>) -> Result<U, String> {
+    return match r {
+        Ok(x) => f(x),
+        Err(e) => Err(e),
+    }
+}
+
+@test
+fn closures_that_leave_early() {
+    assert(first_word(Some("abc")) == 4 && first_word(None) == 0)
+    let next = |o: Option<i64>| {
+        let n = o?
+        return Some(n + 1)
+    }
+    assert(next(Some(1)) == Some(2) && next(None) == None)
+    let small: u8 = call(|n| 2)
+    let maybe: Option<u8> = call(|n| {
+            if n > 5 {
+                return None
+            }
+            return Some(2)
+    })
+    assert(small == 2 && maybe == Some(2))
+    let r = chain(Ok(3), |n: i64| {
+            if n > 5 {
+                return Err("big".to_string())
+            }
+            return Ok("small")
+    })
+    assert(r == Ok("small"))
+}

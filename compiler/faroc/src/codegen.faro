@@ -1647,6 +1647,9 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
         }
         return type_ref_unit()
     }
+    if (e.kind == ExprKind.ExprIf || e.kind == ExprKind.ExprMatch) && e.cast_ty.kind != TypeKind.TyUnit {
+        return e.cast_ty
+    }
     if e.kind == ExprKind.ExprIf {
         let t_ty = cg_infer_expr_ty(prog, cg, e.right)
         if t_ty.kind != TypeKind.TyUnit && !(t_ty.kind == TypeKind.TyOption && t_ty.elem_kind == TypeKind.TyUnit) && !(t_ty.kind == TypeKind.TyResult && t_ty.elem_kind == TypeKind.TyUnit && t_ty.elem_name.len() == 0) {
@@ -12759,7 +12762,7 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
             arg_len: 0,
             field_init_start: 0,
             field_init_len: 0,
-            cast_ty: type_ref_unit(),
+            cast_ty: mono_subst_type_ref(src, inout ms, e.cast_ty, tp_names, tp_args),
         ))
     }
     if e.kind == ExprKind.ExprMatch {
@@ -12835,7 +12838,7 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
             arg_len: i64.from_usize(arms.len()),
             field_init_start: 0,
             field_init_len: 0,
-            cast_ty: type_ref_unit(),
+            cast_ty: mono_subst_type_ref(src, inout ms, e.cast_ty, tp_names, tp_args),
         ))
     }
     return ast_add_expr(inout ms.dst, e)

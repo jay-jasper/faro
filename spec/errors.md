@@ -192,7 +192,7 @@ fn main() { }
 
 ## E_CONTRACT_IMPURE
 
-Contracts are checked and may be left out, so they must not change anything: no capabilities, and no methods that change their receiver.
+Contracts are checked and may be left out, so they must not change anything: no capabilities, and no methods that change their receiver. They cannot leave the function with `?` either.
 
 Wrong:
 
@@ -953,7 +953,7 @@ fn main() uses [Alloc] {
 
 ## E_RUSTISM_UNWRAP
 
-`match` says what happens if there is no value. `?` passes the error of a `Result` on.
+`match` says what happens if there is no value. `?` passes the error of a `Result`, or `None`, on. `std/core` has `unwrap_or(other)`.
 
 Wrong:
 

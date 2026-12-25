@@ -1,0 +1,88 @@
+// Methods of values that may be missing and of calls that may fail.
+
+impl<T> Option<T> {
+    pub fn map<U>(self, f: fn(T) -> U) -> Option<U> {
+        return match self {
+            Some(x) => Some(f(x)),
+            None => None,
+        }
+    }
+
+    pub fn and_then<U>(self, f: fn(T) -> Option<U>) -> Option<U> {
+        return match self {
+            Some(x) => f(x),
+            None => None,
+        }
+    }
+
+    pub fn filter(self, keep: fn(T) -> bool) -> Option<T> {
+        return match self {
+            Some(x) => if keep(x) { Some(x) } else { None },
+            None => None,
+        }
+    }
+
+    // `o.ok_or(MyErr.Missing)?` leaves a function that returns a Result.
+    pub fn ok_or<E>(self, err: E) -> Result<T, E> {
+        return match self {
+            Some(x) => Ok(x),
+            None => Err(err),
+        }
+    }
+
+    pub fn unwrap_or(self, other: T) -> T {
+        return match self {
+            Some(x) => x,
+            None => other,
+        }
+    }
+}
+
+impl<T, E> Result<T, E> {
+    pub fn is_ok(self) -> bool {
+        return match self {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn is_err(self) -> bool {
+        return !self.is_ok()
+    }
+
+    pub fn map<U>(self, f: fn(T) -> U) -> Result<U, E> {
+        return match self {
+            Ok(x) => Ok(f(x)),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn map_err<F>(self, f: fn(E) -> F) -> Result<T, F> {
+        return match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(f(e)),
+        }
+    }
+
+    pub fn and_then<U>(self, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+        return match self {
+            Ok(x) => f(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn unwrap_or(self, other: T) -> T {
+        return match self {
+            Ok(x) => x,
+            Err(_) => other,
+        }
+    }
+
+    // Drops the error.
+    pub fn ok(self) -> Option<T> {
+        return match self {
+            Ok(x) => Some(x),
+            Err(_) => None,
+        }
+    }
+}

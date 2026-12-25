@@ -647,6 +647,58 @@ Natural logarithm.
 
 - Effects: `pure`
 
+#### `pub fn Option<T, U>.map(self, f: fn(T) -> U) -> Option<U>`
+
+- Effects: `pure`
+
+#### `pub fn Option<T, U>.and_then(self, f: fn(T) -> Option<U>) -> Option<U>`
+
+- Effects: `pure`
+
+#### `pub fn Option<T>.filter(self, keep: fn(T) -> bool) -> Option<T>`
+
+- Effects: `pure`
+
+#### `pub fn Option<T, E>.ok_or(self, err: E) -> Result<T, E>`
+
+`o.ok_or(MyErr.Missing)?` leaves a function that returns a Result.
+
+- Effects: `pure`
+
+#### `pub fn Option<T>.unwrap_or(self, other: T) -> T`
+
+- Effects: `pure`
+
+#### `pub fn Result<T, E>.is_ok(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn Result<T, E>.is_err(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn Result<T, E, U>.map(self, f: fn(T) -> U) -> Result<U, E>`
+
+- Effects: `pure`
+
+#### `pub fn Result<T, E, F>.map_err(self, f: fn(E) -> F) -> Result<T, F>`
+
+- Effects: `pure`
+
+#### `pub fn Result<T, E, U>.and_then(self, f: fn(T) -> Result<U, E>) -> Result<U, E>`
+
+- Effects: `pure`
+
+#### `pub fn Result<T, E>.unwrap_or(self, other: T) -> T`
+
+- Effects: `pure`
+
+#### `pub fn Result<T, E>.ok(self) -> Option<T>`
+
+Drops the error.
+
+- Effects: `pure`
+
 #### `pub fn is_sorted_i64(xs: Slice<i64>) -> bool`
 
 - Effects: `pure`

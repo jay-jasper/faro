@@ -77,6 +77,8 @@ struct TcCx {
     tparams: Vec<String>,
     ret_ty: String,
     ret_seen: String,
+    // One of them has a type like Option<?>.
+    ret_open: bool,
     in_contract: bool,
     // Functions written for this program, by what they do.
     made: Map<String, String>,
@@ -663,6 +665,39 @@ fn tc_widen_result(inout prog: Program, inout cx: TcCx, expr_id: i64, want: str,
     let src = tc_cat("fn @<T>(r: Result<T, ", have, ">) -> Result<T, ", want, tc_cat("> { match r { Ok(v) => return Ok(v), Err(e) => return Err(", body.as_str(), ") } }", "", "").as_str())
     let name = tc_make_fn(inout prog, inout cx, tc_cat("result:", have, ">", want, "").as_str(), src.as_str())
     tc_wrap_call(inout prog, expr_id, name.as_str())
+}
+
+// `x?` on an Option<some>: `match x { Some(__v) => __v, None => return None }`, where the return cleans up
+// like `fail`.
+fn tc_try_option(inout prog: Program, inout cx: TcCx, expr_id: i64, opt: str) -> String uses [Alloc] {
+    prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+    let none: Vec<i64> = Vec.new()
+    let mut subs: Vec<i64> = Vec.new()
+    subs.push(p_add_pat(inout prog, 8, "", "__v", 0, none))
+    let has = p_add_pat(inout prog, 6, "", "", 0, subs)
+    let has_not = p_add_pat(inout prog, 7, "", "", 0, none)
+    let gone = tc_ident_node(inout prog, "None")
+    let leave = p_make_stmt_simple(inout prog, StmtKind.StmtReturn, gone, cx.line)
+    prog.stmts[usize.from_i64(leave)].field_name = "fail".to_string()
+    let mut ids: Vec<i64> = Vec.new()
+    ids.push(leave)
+    let body = p_append_stmt_ids(inout prog, ids)
+    let value = tc_ident_node(inout prog, "__v")
+    let out = p_make_expr_node(inout prog, ExprKind.ExprBlock, -1, -1, body.start, body.len)
+    let mut arms: Vec<MatchArm> = Vec.new()
+    arms.push(p_finish_match_arm(ast_arm_of_pat(inout prog, has), 0, 0, value))
+    arms.push(p_finish_match_arm(ast_arm_of_pat(inout prog, has_not), 0, 0, out))
+    let range = p_append_match_arms(inout prog, arms)
+    let left = prog.exprs[usize.from_i64(expr_id)].left
+    let whole = p_make_expr_node(inout prog, ExprKind.ExprMatch, left, -1, range.start, range.len)
+    tc_replace(inout prog, expr_id, whole)
+    // `left` has its type already; another look would take twice the time for each `?` of a chain.
+    let saved = cx.vars.len()
+    tc_pattern(prog, inout cx, left, opt, arms[0])
+    let t = tc_expr(inout prog, inout cx, value, "?")
+    tc_pop_to(inout cx, saved)
+    let _ = tc_expr(inout prog, inout cx, out, "?")
+    return t
 }
 
 // Whether `==` works on every value of type `t`.
@@ -1449,7 +1484,14 @@ fn tc_call_args(inout prog: Program, inout cx: TcCx, expr_id: i64, name: str, pa
                 tys[k] = if k < wanted.len() && wanted[k].len() > 0 && tc_is_known(wanted[k]) && tc_fits(wanted[k], tys[k]) { wanted[k] } else { tc_default(tys[k]) }
             }
         }
-        let hint = tc_subst(declared.as_str(), names, tys)
+        let mut guess = tys
+        for k in 0..tys.len() {
+            // The place of the call says which number the result of a closure is: `let x: u8 = f(|n| 2)`.
+            if declared.starts_with("fn(") && tys[k].len() == 0 && k < wanted.len() && tc_is_known(wanted[k]) && tc_head(wanted[k]) != "Result" {
+                guess[k] = wanted[k]
+            }
+        }
+        let hint = tc_subst(declared.as_str(), names, guess)
         let have = tc_expr(inout prog, inout cx, aid, hint.as_str())
         tc_unify(declared.as_str(), have.as_str(), names, inout tys)
         let want = tc_subst(declared.as_str(), names, tys)
@@ -1616,6 +1658,11 @@ fn tc_call_fn(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, show
     k = 0
     let mut known = names.len() > 0
     while k < tys.len() {
+        let is_open = tys[k].len() == 0 || tys[k].as_str().contains("?")
+        if is_open && cx.errs.is_empty() && !tc_mentions(ret.as_str(), names[k].as_str()) {
+            // Neither the arguments nor the place of the call can say it.
+            tc_err(prog, inout cx, expr_id, tc_cat("E_CANNOT_INFER: nothing here says what ", names[k].as_str(), " of '", shown, "' is; write the type of an argument"))
+        }
         known = known && tys[k].len() > 0 && tc_is_known(tys[k].as_str())
         tc_check_bound(prog, inout cx, expr_id, prog.type_bounds[usize.from_i64(f.tp_start) + k].as_str(), names[k].as_str(), tys[k].as_str())
         k = k + 1
@@ -3025,6 +3072,7 @@ fn tc_closure(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, expe
     let saved_len = cx.vars.len()
     let saved_ret = cx.ret_ty
     let saved_seen = cx.ret_seen
+    let saved_open = cx.ret_open
     let hints = if ast_str_eq(tc_head(expected), "fn") { tc_args(expected) } else { tc_empty_strs(0) }
     let mut i: i64 = 0
     while i < f.param_len {
@@ -3048,18 +3096,33 @@ fn tc_closure(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, expe
         cx.ret_ty = ea[ea.len() - 1]
     }
     cx.ret_seen = "".to_string()
+    cx.ret_open = false
+    let errs = cx.errs.len()
     tc_stmts(inout prog, inout cx, f.body_stmt_start, f.body_stmt_len)
     let mut ret = cx.ret_ty
     if tc_eq(ret, "?") {
         ret = if cx.ret_seen.len() > 0 { tc_default(cx.ret_seen.as_str()) } else { "()".to_string() }
+    } else if ret.as_str().contains("?") && cx.ret_seen.len() > 0 {
+        // The place of the closure knows a part of it, as in `fn(T) -> Result<?, E>`.
+        ret = tc_default(tc_join(ret.as_str(), cx.ret_seen.as_str()).as_str())
     }
-    if tc_eq(tc_ty(prog, f.ret_ty), "?") && tc_is_known(ret.as_str()) && tc_default(ret.as_str()) == ret && (cx.ret_seen.len() == 0 || tc_default(cx.ret_seen.as_str()) == cx.ret_seen) {
+    if tc_eq(tc_ty(prog, f.ret_ty), "?") && tc_is_known(ret.as_str()) && tc_default(ret.as_str()) == ret && (cx.ret_seen.len() == 0 || tc_is_known(cx.ret_ty.as_str()) || tc_default(cx.ret_seen.as_str()) == cx.ret_seen) {
         let known_ret = parse_type_text(ret.as_str(), inout prog)
         prog.fns[usize.from_i64(fidx)].ret_ty = known_ret
+    }
+    if cx.ret_open && cx.ret_ty.as_str().contains("?") && tc_is_known(ret.as_str()) && cx.errs.len() == errs {
+        if tc_eq(tc_ty(prog, f.ret_ty), "?") && !tc_mentions(cx.ret_seen.as_str(), "int") && !tc_mentions(cx.ret_seen.as_str(), "float") {
+            let whole_ret = parse_type_text(ret.as_str(), inout prog)
+            prog.fns[usize.from_i64(fidx)].ret_ty = whole_ret
+        }
+        // A `return None` before another `return` had no type yet.
+        cx.ret_ty = ret
+        tc_stmts(inout prog, inout cx, f.body_stmt_start, f.body_stmt_len)
     }
     tc_pop_to(inout cx, saved_len)
     cx.ret_ty = saved_ret
     cx.ret_seen = saved_seen
+    cx.ret_open = saved_open
     let mut args = tc_args(tc_fn_ty(prog, f.param_start, f.param_len, type_ref_unit()).as_str())
     let last = args.len() - 1
     args[last] = ret
@@ -3648,6 +3711,9 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         tc_replace_call(inout prog, expr_id, lib.as_str(), args)
         return tc_ty(prog, prog.fns[usize.from_i64(tc_lookup(cx.fns, lib.as_str()))].ret_ty)
     }
+    if r == "Option<?>" && (m == "is_some" || m == "is_none") && cx.errs.is_empty() {
+        tc_err(prog, inout cx, expr_id, tc_cat("E_CANNOT_INFER: nothing here says what this Option holds; '", m, "' needs a value with a type", "", ""))
+    }
     match cx.sigs.get(tc_cat(builtin, ".", m, "", "").as_str()) {
         Some(sig) => {
             if cx.in_contract && !cg_is_read_method(m) && sig.as_str().ends_with("|()") {
@@ -3701,7 +3767,7 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         } else if ast_str_eq(m, "iter") || ast_str_eq(m, "iter_mut") || ast_str_eq(m, "into_iter") {
             tc_err(prog, inout cx, expr_id, "E_RUSTISM_ITER: a list needs no iterator: 'for x in list', or 'for inout x in list' to change it".to_string())
         } else if (ast_str_eq(m, "unwrap") || ast_str_eq(m, "expect")) && (ast_str_eq(head, "Option") || ast_str_eq(head, "Result")) {
-            tc_err(prog, inout cx, expr_id, "E_RUSTISM_UNWRAP: write 'match x { ... }', or 'x?' to pass an error of a Result on".to_string())
+            tc_err(prog, inout cx, expr_id, "E_RUSTISM_UNWRAP: write 'match x { ... }', or 'x?' to pass an error or None on".to_string())
         } else {
             tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", r, " has no method '", m, tc_cat("'", tc_near_member(prog, r, m, false).as_str(), "", "", "").as_str()))
         }
@@ -3938,7 +4004,7 @@ fn tc_expr(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
     let whole = if tc_is_known(t.as_str()) || !tc_fits(expected, t.as_str()) { t } else { tc_join(expected, t.as_str()) }
     tc_note(inout prog, expr_id, whole.as_str())
     let e = prog.exprs[usize.from_i64(expr_id)]
-    if (e.kind == ExprKind.ExprArray || (e.kind == ExprKind.ExprCall && ast_str_eq(e.name.as_str(), "Some"))) && tc_is_known(whole.as_str()) {
+    if (e.kind == ExprKind.ExprArray || e.kind == ExprKind.ExprMatch || e.kind == ExprKind.ExprIf || (e.kind == ExprKind.ExprCall && ast_str_eq(e.name.as_str(), "Some"))) && tc_is_known(whole.as_str()) && whole != "()" {
         // The backends see less through these when nothing around them names the type.
         let known = parse_type_text(tc_default(whole.as_str()).as_str(), inout prog)
         prog.exprs[usize.from_i64(expr_id)].cast_ty = known
@@ -4005,6 +4071,9 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
             return to
         },
         ExprKind.ExprTry => {
+            if cx.in_contract {
+                tc_err(prog, inout cx, expr_id, "E_CONTRACT_IMPURE: a contract cannot leave its function with '?'; use 'match'".to_string())
+            }
             let t = tc_expr(inout prog, inout cx, e.left, "?")
             if tc_eq(t, "?") {
                 return t
@@ -4022,7 +4091,14 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
                 }
                 return args[0]
             }
-            tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '?' needs a Result, found ", tc_show(t.as_str()), "", "", ""))
+            if ast_str_eq(tc_head(t.as_str()), "Option") {
+                if tc_eq(ret, "?") || ast_str_eq(tc_head(ret.as_str()), "Option") {
+                    return tc_try_option(inout prog, inout cx, expr_id, t.as_str())
+                }
+                tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '?' passes on None, but this function returns ", ret.as_str(), "; say with 'match' what happens without a value", "", ""))
+                return args[0]
+            }
+            tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '?' needs a Result or an Option, found ", tc_show(t.as_str()), "", "", ""))
             return "?".to_string()
         },
         ExprKind.ExprField => {
@@ -4382,6 +4458,7 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 have = want
             }
             tc_need(inout prog, inout cx, s.expr, want.as_str(), have.as_str(), "E_RET_MISMATCH", "'return'")
+            cx.ret_open = cx.ret_open || have.contains("?")
             cx.ret_seen = if cx.ret_seen.len() == 0 { have } else { tc_join(cx.ret_seen.as_str(), have.as_str()) }
         },
         StmtKind.StmtMatch => {
@@ -4468,6 +4545,7 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
         tparams: Vec.new(),
         ret_ty: "()".to_string(),
         ret_seen: "".to_string(),
+        ret_open: false,
         in_contract: false,
         made: Map.new(),
         fn_name: "".to_string(),

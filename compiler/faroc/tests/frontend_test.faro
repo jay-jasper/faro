@@ -523,14 +523,15 @@ fn test_checker_semantics() {
 @test
 fn test_project_expand_input_paths() {
     let lib_files = expand_no_error(["std/core".to_string()], false)
-    assert(lib_files.len() == 4)
-    assert(ast_str_eq(lib_files[0].as_str(), "std/core/src/ascii.faro"))
-    assert(ast_str_eq(lib_files[1].as_str(), "std/core/src/math.faro"))
-    assert(ast_str_eq(lib_files[3].as_str(), "std/core/src/search.faro"))
+    // Sorted, and the tests come after the sources.
+    let n = lib_files.len()
+    assert(n > 1 && lib_files[0] == "std/core/src/ascii.faro" && lib_files[1] == "std/core/src/math.faro")
+    for i in 0..n {
+        assert(lib_files[i].as_str().starts_with("std/core/src/"))
+    }
 
     let test_files = expand_no_error(["std/core".to_string()], true)
-    assert(test_files.len() == 6)
-    assert(ast_str_eq(test_files[4].as_str(), "std/core/tests/core_test.faro"))
+    assert(test_files.len() > n && test_files[n - 1] == lib_files[n - 1] && test_files[n] == "std/core/tests/core_test.faro")
 
     let pkg_files = expand_no_error(["std/http".to_string()], false)
     assert(pkg_files.len() >= 2)
@@ -2136,6 +2137,9 @@ fn test_verify_looks_at_invariants_without_a_contract() {
     if !verify_z3_available() {
         return
     }
+    let tries = "fn half(n: i64) -> Option<i64> contract { ensure match result { Some(v) => v * 2 == n, None => n % 2 != 0 } } {\n    return if n % 2 == 0 { Some(n / 2) } else { None }\n}\nfn twice(n: i64) -> Option<i64> contract { ensure match result { Some(v) => v * 4 == n, None => true } } {\n    return half(half(n)?)\n}\n"
+    assert(helper_verify(tries, false).as_str().contains("verify result: 2 proved; 0 failed; 0 skipped"))
+    assert(helper_verify(helper_replace(tries, "None => true", "None => false").as_str(), false).as_str().contains("verify twice ... FAILED (counterexample)"))
     let up = "fn up(n: i64) -> i64 {\n    let mut i: i64 = 0\n    while i < n invariant i >= 0 { i = i + 1 }\n    return i\n}\nfn plain(n: i64) -> i64 { return up(n) }\n"
     // The second time the proof comes from the cache.
     for i in 0..2 {
@@ -3226,6 +3230,11 @@ fn test_operators_of_generic_functions() {
         ("struct P { x: i64 }\nfn put<K>(k: K) { let mut m: Map<K, i64> = Map.new()\n let _ = m.insert(k, 1) }\nfn main() { put(P(x: 1)) }", "'put' uses it as one"),
         ("fn main() { let b = [1] < [2] }", "'<' does not work on Vec<"),
         ("fn main() {\n    println(f\"ab {1 +}\")\n}", "line 2:22: expected expression"),
+        ("fn f(o: Option<i64>) -> Result<i64, String> { return Ok(o?) }\nfn main() { }", "'?' passes on None, but this function returns Result<i64, String>"),
+        ("fn main() { let x = 3? }", "'?' needs a Result or an Option"),
+        ("fn f(o: Option<i64>) -> Option<i64> contract { ensure result? > 1 } { return o }\nfn main() { }", "a contract cannot leave its function with '?'"),
+        ("impl<T, E> Result<T, E> { fn good(self) -> bool { return true } }\nfn main() { let b = Err(1).good() }", "nothing here says what T of 'good' is"),
+        ("impl<T> Option<T> { fn then<U>(self, f: fn(T) -> Option<U>) -> Option<U> { return None } }\nfn main() { let b = Some(1).then(|n| None).is_none() }", "nothing here says what this Option holds"),
         ("fn main() { println(f\"ab {}\") }", "empty '{}' in format string"),
         ("fn main() { println(f\"ab }\") }", "unmatched '}' in format string"),
         ("fn main() { println(f\"ab {1\") }", "unterminated '{' in format string"),
