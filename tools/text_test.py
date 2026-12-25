@@ -108,7 +108,7 @@ def main():
 
         # Verify `faroc fmt --check` preserves multiline/raw/f-string indentation cleanly
         fmt_file = os.path.join(tmp, "fmt_test.faro")
-        with open(fmt_file, "w", encoding="utf-8") as f:
+        with open(fmt_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(FMT_SAMPLE)
         rf = subprocess.run([FAROC, "fmt", "--check", fmt_file], capture_output=True, text=True)
         if rf.returncode != 0:

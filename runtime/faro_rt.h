@@ -396,6 +396,15 @@ bool faro_fs_write(FaroStr path, FaroStr content, int32_t *err_code);
 bool faro_fs_append(FaroStr path, FaroStr content, int32_t *err_code);
 bool faro_fs_rename(FaroStr src, FaroStr dst, int32_t *err_code);
 bool faro_fs_file_size(FaroStr path, int64_t *out_size, int32_t *err_code);
+/* When its content last changed, in milliseconds since 1970. */
+bool faro_fs_modified_ms(FaroStr path, int64_t *out_ms, int32_t *err_code);
+/* Who may do what, as in `chmod`. Windows knows only whether anybody may write. */
+bool faro_fs_mode(FaroStr path, int64_t *out_mode, int32_t *err_code);
+bool faro_fs_set_mode(FaroStr path, int64_t mode, int32_t *err_code);
+/* Like write, but fails if there is something already. Only the user may read the file. */
+bool faro_fs_create_new(FaroStr path, FaroStr content, int32_t *err_code);
+/* At most `most` bytes that begin at the byte `from`; fewer only at the end of the file. */
+bool faro_fs_read_at(FaroStr path, int64_t from, size_t most, FaroStr *out, int32_t *err_code);
 bool faro_fs_exists(FaroStr path);
 bool faro_fs_is_dir(FaroStr path);
 bool faro_fs_read_dir(FaroStr path, FaroVec *out_names, int32_t *err_code);
@@ -406,6 +415,8 @@ bool faro_fs_remove_dir(FaroStr path, int32_t *err_code);
 /* Clock capability */
 int64_t faro_clock_now_unix_ms(void);
 int64_t faro_clock_monotonic_ns(void);
+/* How far the clocks here are ahead of UTC at that time, in seconds. */
+int64_t faro_clock_utc_offset_s(int64_t unix_ms);
 void faro_clock_sleep_ms(int64_t ms);
 
 /* Rand capability (CSPRNG) */

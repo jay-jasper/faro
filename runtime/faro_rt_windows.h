@@ -116,7 +116,15 @@ static int faro_win_rename(const char *from, const char *to) {
 struct faro_win_stat {
     int64_t st_size;
     int st_mode;
+    struct timespec st_mtim;
 };
+
+/* Windows counts steps of 100 ns since 1601. */
+#define FARO_WIN_1970 116444736000000000LL
+
+static int64_t faro_win_steps(FILETIME t) {
+    return (int64_t)(((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime);
+}
 
 static int faro_win_stat(const char *path, struct faro_win_stat *st) {
     wchar_t *w = faro_win_wide(path);
@@ -132,8 +140,47 @@ static int faro_win_stat(const char *path, struct faro_win_stat *st) {
         return -1;
     }
     st->st_size = (int64_t)(((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow);
-    st->st_mode = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u ? _S_IFDIR : _S_IFREG;
+    /* Everybody may read, and write if the file is not marked. */
+    st->st_mode = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u ? _S_IFDIR | 0777 : _S_IFREG | 0666;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0u) {
+        st->st_mode &= ~0222;
+    }
+    int64_t steps = faro_win_steps(info.ftLastWriteTime) - FARO_WIN_1970;
+    st->st_mtim.tv_sec = steps / 10000000;
+    st->st_mtim.tv_nsec = (long)(steps % 10000000) * 100;
     return 0;
+}
+
+static int faro_win_chmod(const char *path, int mode) {
+    wchar_t *w = faro_win_wide(path);
+    int rc = w == NULL ? -1 : _wchmod(w, (mode & 0222) != 0 ? _S_IREAD | _S_IWRITE : _S_IREAD);
+    int err = errno;
+    free(w);
+    errno = err;
+    return rc;
+}
+
+/* Moves the place in the file too, which nobody here goes on from. */
+static ssize_t faro_win_pread(int fd, void *data, size_t len, int64_t from) {
+    if (_lseeki64(fd, from, SEEK_SET) < 0) {
+        return -1;
+    }
+    return _read(fd, data, len > 0x40000000u ? 0x40000000u : (unsigned)len);
+}
+
+static int64_t faro_win_utc_offset_s(int64_t unix_ms) {
+    FILETIME utc;
+    FILETIME here;
+    SYSTEMTIME a;
+    SYSTEMTIME b;
+    int64_t steps = unix_ms * 10000 + FARO_WIN_1970;
+    utc.dwLowDateTime = (DWORD)((uint64_t)steps & 0xFFFFFFFFu);
+    utc.dwHighDateTime = (DWORD)((uint64_t)steps >> 32);
+    if (!FileTimeToSystemTime(&utc, &a) || !SystemTimeToTzSpecificLocalTimeEx(NULL, &a, &b) || !SystemTimeToFileTime(&b, &here)) {
+        return 0;
+    }
+    /* A SYSTEMTIME has no more than milliseconds. */
+    return (faro_win_steps(here) / 10000 - steps / 10000) / 1000;
 }
 
 static int faro_win_mkdir(const char *path) {
@@ -247,6 +294,8 @@ static void faro_win_closedir(FaroWinDir *d) {
 #define stat faro_win_stat
 #define mkdir(PATH, MODE) faro_win_mkdir(PATH)
 #define unlink faro_win_unlink
+#define chmod faro_win_chmod
+#define pread faro_win_pread
 #define rmdir faro_win_rmdir
 #define getcwd faro_win_getcwd
 #define DIR FaroWinDir

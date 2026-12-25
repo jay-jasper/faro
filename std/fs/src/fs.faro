@@ -107,6 +107,55 @@ pub fn fs_write_text(path: str, content: str) -> Result<(), IoErr> uses [Fs] {
     return Fs.write(path, content)
 }
 
+pub fn fs_append_text(path: str, content: str) -> Result<(), IoErr> uses [Fs] {
+    return Fs.append(path, content)
+}
+
+// Writes a file that must not be there yet. Only the user may read it.
+pub fn fs_create_new(path: str, content: str) -> Result<(), IoErr> uses [Fs] {
+    return Fs.create_new(path, content)
+}
+
+// At most `most` bytes from the byte `from` on; fewer only at the end of the file. A part can begin
+// or end inside a character.
+pub fn fs_read_part(path: str, from: i64, most: usize) -> Result<String, IoErr> uses [Alloc, Fs] {
+    return Fs.read_at(path, from, most)
+}
+
+// Moves a file or a directory. A file that has the name `dst` already is replaced.
+pub fn fs_rename(src: str, dst: str) -> Result<(), IoErr> uses [Fs] {
+    return Fs.rename(src, dst)
+}
+
+pub fn fs_size(path: str) -> Result<i64, IoErr> uses [Fs] {
+    return Fs.file_size(path)
+}
+
+// When the content last changed, in milliseconds since 1970.
+pub fn fs_modified_ms(path: str) -> Result<i64, IoErr> uses [Fs] {
+    return Fs.modified_ms(path)
+}
+
+// Who may do what, as the number of `chmod`: 420 is 644 in octal. Windows knows only whether the
+// file may be written.
+pub fn fs_mode(path: str) -> Result<i64, IoErr> uses [Fs] {
+    return Fs.mode(path)
+}
+
+pub fn fs_set_mode(path: str, mode: i64) -> Result<(), IoErr> uses [Fs] {
+    return Fs.set_mode(path, mode)
+}
+
+// Makes a new file with a name nobody can guess, and gives its path. The caller removes it.
+pub fn fs_create_temp(prefix: str, content: str) -> Result<String, IoErr> uses [Alloc, Env, Fs, Rand] {
+    let name = String.concat([prefix, Rand.u64().to_string().as_str()])
+    let path = fs_join_path(Env.temp_dir().as_str(), name.as_str())
+    match Fs.create_new(path.as_str(), content) {
+        Ok(_) => return Ok(path),
+        Err(e) => return Err(e),
+    }
+}
+
 pub fn fs_ensure_dir(path: str) -> Result<(), IoErr> uses [Fs] {
     return Fs.create_dir_all(path)
 }

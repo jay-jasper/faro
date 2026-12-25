@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc` and its programs run on Windows, built with MinGW-w64; `faroc build --target=windows` makes them on other systems. `ui_run` opens windows there, with the controls of Windows.
 - `path_is_abs` and the other functions of `std/path` know drives such as `C:/`. `path_safe_join` refuses backslashes and drives, which lead out of a directory on Windows.
 - A `scroll` or `list` in `std/ui` leaves room for its bar on systems where that does not lie above the inside. A `Backend` says how much in `measure`.
+- `std/fs` reads a file in parts, appends, renames, makes temporary files, and tells and sets the size, the time of the last change and the mode (`Fs.read_at`, `Fs.create_new`, `Fs.modified_ms`, `Fs.mode`, `Fs.set_mode`).
+- `std/time` reads ISO 8601, knows the local time zone, and adds days and months.
+- A full cache of compiled parts loses only its oldest ones.
 - Fixed: the language server got lost in directories with spaces and other special characters in their names.
 - Fixed: two builds at the same time could stop with "failed to write .faro-cache/obj".
 - Programs with `std/ui` run on iOS with the controls of the system.

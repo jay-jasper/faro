@@ -47,3 +47,61 @@ fn test_clock_live_monotonicity() {
     assert(t1 >= t0)
     assert(elapsed_ms(t0, t1) >= 1)
 }
+
+fn time_test_same(text: str, want: str) {
+    match parse_iso8601(text) {
+        Some(ms) => assert(format_unix_ms_iso8601(ms).as_str().eq(want)),
+        None => assert(false),
+    }
+}
+
+@test
+fn test_parse_iso8601() {
+    time_test_same("2024-02-29", "2024-02-29T00:00:00Z")
+    time_test_same("2024-02-29T12:34:56Z", "2024-02-29T12:34:56Z")
+    time_test_same("2024-02-29 12:34", "2024-02-29T12:34:00Z")
+    time_test_same("2024-02-29T00:30:00+01:00", "2024-02-28T23:30:00Z")
+    time_test_same("2024-12-31t23:30:00-0530", "2025-01-01T05:00:00Z")
+    time_test_same("2024-02-29T12:00:00+09", "2024-02-29T03:00:00Z")
+    time_test_same("2016-12-31T23:59:60Z", "2017-01-01T00:00:00Z")
+    time_test_same("0001-01-01T00:00:00Z", "0001-01-01T00:00:00Z")
+    match parse_iso8601("1969-12-31T23:59:59.5009Z") {
+        Some(ms) => assert(ms == -500),
+        None => assert(false),
+    }
+    for bad in ["", "2024", "2024-2-1", "2023-02-29", "2024-13-01", "2024-00-10", "2024-01-01T", "2024-01-01T24:00", "2024-01-01T1:00", "2024-01-01T10:60", "2024-01-01T10:00:61", "2024-01-01T10:00:00.", "2024-01-01T10:00:00.5x", "2024-01-01T10:00+1", "2024-01-01T10:00+01:", "2024-01-01T10:00Zz", "2024-01-01x"] {
+        assert(parse_iso8601(bad).is_none())
+    }
+}
+
+@test
+fn test_calendar() {
+    // Every day of 800 years, there and back.
+    let mut ms: i64 = -12622780800000
+    let mut weekday = day_of_week(ms)
+    for _ in 0..292194 {
+        assert(utc_to_unix_ms(unix_ms_to_utc(ms)) == ms)
+        assert(day_of_week(ms) == weekday)
+        weekday = weekday % 7 + 1
+        ms = add_days(ms, 1)
+    }
+    assert(day_of_week(0) == 4 && day_of_week(-1) == 3)
+    let end = utc_to_unix_ms(UtcDateTime(year: 2024, month: 1, day: 31, hour: 8, minute: 0, second: 0, millis: 0))
+    assert(format_unix_ms_iso8601(add_months(end, 1)).as_str().eq("2024-02-29T08:00:00Z"))
+    assert(format_unix_ms_iso8601(add_months(end, 13)).as_str().eq("2025-02-28T08:00:00Z"))
+    assert(format_unix_ms_iso8601(add_months(end, -2)).as_str().eq("2023-11-30T08:00:00Z"))
+}
+
+@test
+fn test_zones() {
+    assert(format_unix_ms_offset(0, 3600).as_str().eq("1970-01-01T01:00:00+01:00"))
+    assert(format_unix_ms_offset(0, -12600).as_str().eq("1969-12-31T20:30:00-03:30"))
+    let now = now_unix_ms()
+    let offset = utc_offset_s(now)
+    assert(offset > -90000 && offset < 90000)
+    assert(local_to_unix_ms(unix_ms_to_local(now)) == now)
+    match parse_iso8601(format_unix_ms_local(now).as_str()) {
+        Some(ms) => assert(ms == now / 1000 * 1000),
+        None => assert(false),
+    }
+}

@@ -729,23 +729,36 @@ fn cli_part_jobs(c_path: str, header: str, cc_version: str, flags: Vec<String>, 
     }
 }
 
-// Empties the object cache once it holds more than `limit` files.
-// shortcut: all go at once, since Fs has no file times; keep the newest ones when it does.
-fn cli_trim_objs(limit: usize) uses [Alloc, Fs] {
+// Once the object cache holds more than `limit` files, keeps the newest three quarters of them.
+fn cli_trim_objs(limit: usize) uses [Alloc, Clock, Fs] {
     match Fs.read_dir(".faro-cache/obj") {
         Ok(names) => {
-            // Another faroc may be writing some of these now; many of them are left from runs that died.
-            let mut n_tmp: usize = 0
+            if names.len() <= limit {
+                return ()
+            }
+            let hour_ago = Clock.now_unix_ms() - 3600000
+            let mut dated: Vec<String> = Vec.new()
             for name in names {
-                if name.as_str().ends_with(".tmp") {
-                    n_tmp = n_tmp + 1
+                let path = cli_join_path(".faro-cache/obj", name.as_str())
+                match Fs.modified_ms(path.as_str()) {
+                    Ok(ms) => {
+                        // Another faroc may be writing a young one; an old one is left from a run that died.
+                        if !name.as_str().ends_with(".tmp") {
+                            // The times have the same number of digits, so their order is that of texts.
+                            dated.push(String.concat([ms.to_string().as_str(), " ", path.as_str()]))
+                        } else if ms < hour_ago {
+                            let _ = Fs.remove_file(path.as_str())
+                        }
+                    },
+                    Err(_) => {},
                 }
             }
-            for name in names {
-                let is_tmp = name.as_str().ends_with(".tmp")
-                if (is_tmp && n_tmp > 200) || (!is_tmp && names.len() - n_tmp > limit) {
-                    let _ = Fs.remove_file(cli_join_path(".faro-cache/obj", name.as_str()).as_str())
-                }
+            if dated.len() <= limit {
+                return ()
+            }
+            proj_sort_strings(inout dated)
+            for i in 0..dated.len() - limit / 4 * 3 {
+                let _ = Fs.remove_file(reg_fields(dated[i].as_str())[1].as_str())
             }
         },
         Err(_) => {},

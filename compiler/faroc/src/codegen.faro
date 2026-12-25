@@ -1437,6 +1437,15 @@ fn cg_ui_result(name: str) -> str {
 }
 
 // Stands near the start of the C code of a program with a window.
+// The functions of `Fs` that take two texts and give nothing but an error.
+fn cg_fs_takes_two(name: str) -> bool {
+    return ast_str_eq(name, "write") || ast_str_eq(name, "append") || ast_str_eq(name, "rename") || ast_str_eq(name, "create_new")
+}
+
+fn cg_fs_gives_i64(name: str) -> bool {
+    return ast_str_eq(name, "file_size") || ast_str_eq(name, "modified_ms") || ast_str_eq(name, "mode")
+}
+
 const CG_UI_HEADER: static str = "#include \"faro_ui.h\"\n"
 pub const CG_HAS_WINDOW: static str = "#define FARO_UI 1\n"
 
@@ -1987,7 +1996,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     }
                 }
                 if ast_str_eq(rname, "Fs") {
-                    if ast_str_eq(mname, "read_to_string") {
+                    if ast_str_eq(mname, "read_to_string") || ast_str_eq(mname, "read_at") {
                         return TypeRef(
                             kind: TypeKind.TyResult,
                             name: "IoErr".to_string(),
@@ -2009,7 +2018,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                             array_len: 0,
                         )
                     }
-                    if ast_str_eq(mname, "file_size") {
+                    if cg_fs_gives_i64(mname) {
                         return TypeRef(
                             kind: TypeKind.TyResult,
                             name: "IoErr".to_string(),
@@ -2020,7 +2029,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                             array_len: 0,
                         )
                     }
-                    if ast_str_eq(mname, "write") || ast_str_eq(mname, "append") || ast_str_eq(mname, "rename") || ast_str_eq(mname, "create_dir_all") || ast_str_eq(mname, "remove_file") || ast_str_eq(mname, "remove_dir") {
+                    if ast_str_eq(mname, "set_mode") || cg_fs_takes_two(mname) || ast_str_eq(mname, "create_dir_all") || ast_str_eq(mname, "remove_file") || ast_str_eq(mname, "remove_dir") {
                         return TypeRef(
                             kind: TypeKind.TyResult,
                             name: "IoErr".to_string(),
@@ -2072,7 +2081,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     }
                 }
                 if ast_str_eq(rname, "Clock") {
-                    if ast_str_eq(mname, "now_unix_ms") || ast_str_eq(mname, "monotonic_ns") {
+                    if ast_str_eq(mname, "now_unix_ms") || ast_str_eq(mname, "monotonic_ns") || ast_str_eq(mname, "utc_offset_s") {
                         return type_ref_simple(TypeKind.TyI64, "i64")
                     }
                     if ast_str_eq(mname, "sleep_ms") {
@@ -5602,15 +5611,21 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             }
         }
         if ast_str_eq(rname, "Fs") {
-            if ast_str_eq(mname, "read_to_string") && e.arg_len == 1 {
+            let is_part = ast_str_eq(mname, "read_at") && e.arg_len == 3
+            if is_part || (ast_str_eq(mname, "read_to_string") && e.arg_len == 1) {
                 let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
-                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+                let mut args = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent).c_expr
+                if is_part {
+                    let from = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + 1)], type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+                    let most = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + 2)], type_ref_simple(TypeKind.TyUsize, "usize"), inout out, indent)
+                    args = String.concat([args.as_str(), ", (int64_t)(", from.c_expr.as_str(), "), (size_t)(", most.c_expr.as_str(), ")"])
+                }
                 let tmp = cg_next_tmp(inout cg)
                 cg_push_indent(inout out, indent)
                 out.push_str("FaroRes_Str ")
                 out.push_str(tmp.as_str())
-                out.push_str(" = faro_sh_fs_read(")
-                out.push_str(r0.c_expr.as_str())
+                out.push_str(if is_part { " = faro_sh_fs_read_at(" } else { " = faro_sh_fs_read(" })
+                out.push_str(args.as_str())
                 out.push_str(");\n")
                 return ExprRes(
                     c_expr: tmp,
@@ -5648,11 +5663,12 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     ),
                 )
             }
-            if (ast_str_eq(mname, "write") || ast_str_eq(mname, "append") || ast_str_eq(mname, "rename")) && e.arg_len == 2 {
+            if (cg_fs_takes_two(mname) || ast_str_eq(mname, "set_mode")) && e.arg_len == 2 {
                 let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
                 let a1 = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
                 let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
-                let r1 = cg_gen_expr(prog, inout cg, a1, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
+                let second = if ast_str_eq(mname, "set_mode") { type_ref_simple(TypeKind.TyI64, "i64") } else { type_ref_simple(TypeKind.TyStr, "str") }
+                let r1 = cg_gen_expr(prog, inout cg, a1, second, inout out, indent)
                 let tmp = cg_next_tmp(inout cg)
                 cg_push_indent(inout out, indent)
                 out.push_str("FaroRes_Unit ")
@@ -5677,14 +5693,16 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                     ),
                 )
             }
-            if ast_str_eq(mname, "file_size") && e.arg_len == 1 {
+            if cg_fs_gives_i64(mname) && e.arg_len == 1 {
                 let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
                 let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyStr, "str"), inout out, indent)
                 let tmp = cg_next_tmp(inout cg)
                 cg_push_indent(inout out, indent)
                 out.push_str("FaroRes_I64 ")
                 out.push_str(tmp.as_str())
-                out.push_str(" = faro_sh_fs_file_size(")
+                out.push_str(" = faro_sh_fs_")
+                out.push_str(mname)
+                out.push_str("(")
                 out.push_str(r0.c_expr.as_str())
                 out.push_str(");\n")
                 return ExprRes(
@@ -5882,6 +5900,14 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(" = faro_clock_")
                 out.push_str(mname)
                 out.push_str("();\n")
+                return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyI64, "i64"))
+            }
+            if ast_str_eq(mname, "utc_offset_s") && e.arg_len == 1 {
+                let a0 = prog.expr_ids[usize.from_i64(e.arg_start)]
+                let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_simple(TypeKind.TyI64, "i64"), inout out, indent)
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str(String.concat(["int64_t ", tmp.as_str(), " = faro_clock_utc_offset_s((int64_t)(", r0.c_expr.as_str(), "));\n"]).as_str())
                 return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyI64, "i64"))
             }
             if ast_str_eq(mname, "sleep_ms") && e.arg_len == 1 {
@@ -8888,10 +8914,27 @@ fn cg_emit_prelude(inout sb: StringBuilder, freestanding: bool, has_panic_handle
     sb.push_str("    if (faro_fs_rename(src, dst, &r.err)) { r.is_ok = true; }\n")
     sb.push_str("    faro_str_drop(src);\n    faro_str_drop(dst);\n    return r;\n}\n\n")
 
-    sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_I64 faro_sh_fs_file_size(FaroStr path) {\n")
-    sb.push_str("    FaroRes_I64 r;\n    r.is_ok = false;\n    r.ok = 0;\n    r.err = 0;\n")
-    sb.push_str("    if (faro_fs_file_size(path, &r.ok, &r.err)) { r.is_ok = true; }\n")
+    for name in ["file_size", "modified_ms", "mode"] {
+        sb.push_str(String.concat(["FARO_MAYBE_UNUSED static inline FaroRes_I64 faro_sh_fs_", name.as_str(), "(FaroStr path) {\n"]).as_str())
+        sb.push_str("    FaroRes_I64 r;\n    r.is_ok = false;\n    r.ok = 0;\n    r.err = 0;\n")
+        sb.push_str(String.concat(["    if (faro_fs_", name.as_str(), "(path, &r.ok, &r.err)) { r.is_ok = true; }\n"]).as_str())
+        sb.push_str("    faro_str_drop(path);\n    return r;\n}\n\n")
+    }
+
+    sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_Str faro_sh_fs_read_at(FaroStr path, int64_t from, size_t most) {\n")
+    sb.push_str("    FaroRes_Str r;\n    r.is_ok = false;\n    r.ok = faro_str_static(\"\", 0);\n    r.err = 0;\n")
+    sb.push_str("    if (faro_fs_read_at(path, from, most, &r.ok, &r.err)) { r.is_ok = true; }\n")
     sb.push_str("    faro_str_drop(path);\n    return r;\n}\n\n")
+
+    sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_Unit faro_sh_fs_set_mode(FaroStr path, int64_t mode) {\n")
+    sb.push_str("    FaroRes_Unit r;\n    r.is_ok = false;\n    r.ok._unused = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_fs_set_mode(path, mode, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(path);\n    return r;\n}\n\n")
+
+    sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_Unit faro_sh_fs_create_new(FaroStr path, FaroStr content) {\n")
+    sb.push_str("    FaroRes_Unit r;\n    r.is_ok = false;\n    r.ok._unused = 0;\n    r.err = 0;\n")
+    sb.push_str("    if (faro_fs_create_new(path, content, &r.err)) { r.is_ok = true; }\n")
+    sb.push_str("    faro_str_drop(path);\n    faro_str_drop(content);\n    return r;\n}\n\n")
 
     sb.push_str("FARO_MAYBE_UNUSED static inline FaroRes_Unit faro_sh_fs_create_dir_all(FaroStr path) {\n")
     sb.push_str("    FaroRes_Unit r;\n    r.is_ok = false;\n    r.ok._unused = 0;\n    r.err = 0;\n")
@@ -13994,7 +14037,9 @@ fn cg_emit_c11_impl(
     sb.push_str("    (void)faro_sh_fs_write;\n")
     sb.push_str("    (void)faro_sh_fs_append;\n")
     sb.push_str("    (void)faro_sh_fs_rename;\n")
-    sb.push_str("    (void)faro_sh_fs_file_size;\n")
+    for name in ["file_size", "modified_ms", "mode", "read_at", "set_mode", "create_new"] {
+        sb.push_str(String.concat(["    (void)faro_sh_fs_", name.as_str(), ";\n"]).as_str())
+    }
     sb.push_str("    (void)faro_sh_fs_create_dir_all;\n")
     sb.push_str("    (void)faro_sh_fs_remove_file;\n")
     sb.push_str("    (void)faro_sh_fs_remove_dir;\n")

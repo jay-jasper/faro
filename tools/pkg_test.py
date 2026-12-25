@@ -25,6 +25,14 @@ def git(repo, *args):
     return run("git", "-C", repo, *args)
 
 
+def empty_cache(path):
+    """Git makes files that are read-only, which Windows does not remove."""
+    if path.exists():
+        for p in path.rglob("*"):
+            p.chmod(0o755 if p.is_dir() else 0o644)
+        shutil.rmtree(path)
+
+
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
@@ -65,7 +73,7 @@ def fn(name, value):
     return f"pub fn {name}() -> i64 {{\n    return {value}\n}}\n"
 
 
-shutil.rmtree(WORK, ignore_errors=True)
+empty_cache(WORK)
 (WORK / "registry").mkdir(parents=True)
 git(WORK / "registry", "init", "--quiet")
 git(WORK / "registry", "commit", "--quiet", "--allow-empty", "-m", "start")
@@ -123,7 +131,7 @@ assert "run `faroc check`" in editor_says() and not cache.exists()
 for command in ("audit", "verify", "doc", "fmt"):
     assert "git clone failed" in run(FAROC, command, ".", cwd=WORK / "app", code=1), command
 (WORK / "registry.away").rename(WORK / "registry")
-shutil.rmtree(cache, ignore_errors=True)
+empty_cache(cache)
 (WORK / "cache.away").rename(cache)
 
 # A changed file in the cache does not match the registry.
@@ -136,10 +144,10 @@ index = WORK / "registry" / "index" / "low"
 text = index.read_text()
 index.write_text(text.replace(text.split("\n")[1].split()[2], "0" * 64))
 git(WORK / "registry", "commit", "--quiet", "-am", "bad hash")
-shutil.rmtree(WORK / "app" / ".faro_cache")
+empty_cache(WORK / "app" / ".faro_cache")
 assert "expected sha256 0000" in run_app(code=1)
 git(WORK / "registry", "revert", "--no-edit", "HEAD")
-shutil.rmtree(WORK / "app" / ".faro_cache")
+empty_cache(WORK / "app" / ".faro_cache")
 
 # Two versions that do not fit each other.
 app('low = "2.0"\nmid = "0.3"\n')

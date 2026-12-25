@@ -444,9 +444,9 @@ A `pub` function without `uses [...]` is **pure**: it cannot allocate, nor touch
 
 - `Alloc` — heap allocations (`String`, `Vec`, `Map`, `Shared`)
 - `Io` — stdout/stderr/stdin/exit (`println`, `Io.print`, `Io.eprint`, `Io.exit`)
-- `Fs` — filesystem (`Fs.read_to_string`, `Fs.write`, `Fs.exists`, ...)
+- `Fs` — filesystem (`Fs.read_to_string`, `Fs.read_at`, `Fs.write`, `Fs.exists`, `Fs.modified_ms`, ...)
 - `Net` — POSIX TCP networking (`Net.tcp_listen`, `Net.tcp_connect`, ...)
-- `Clock` — wall/monotonic clocks and sleep (`Clock.now_unix_ms`, `Clock.monotonic_ns`, `Clock.sleep_ms`)
+- `Clock` — wall/monotonic clocks, the local time zone and sleep (`Clock.now_unix_ms`, `Clock.monotonic_ns`, `Clock.utc_offset_s`, `Clock.sleep_ms`)
 - `Rand` — OS CSPRNG (`Rand.bytes`, `Rand.u64`)
 - `Env` / `Process` — CLI args, environment variables, subprocess execution (`Process.exec`; `Process.exec_input` gives the program a text to read)
 

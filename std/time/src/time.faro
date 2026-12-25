@@ -122,7 +122,15 @@ pub fn unix_ms_to_utc(unix_ms: i64) -> UtcDateTime {
 }
 
 pub fn format_unix_ms_iso8601(unix_ms: i64) -> String uses [Alloc] {
-    let dt = unix_ms_to_utc(unix_ms)
+    return format_unix_ms_offset(unix_ms, 0)
+}
+
+// The time as clocks show it that are `offset_s` seconds ahead of UTC, such as
+// `2024-02-29T13:34:56+01:00`.
+pub fn format_unix_ms_offset(unix_ms: i64, offset_s: i64) -> String uses [Alloc] {
+    // ISO 8601 has no seconds in an offset.
+    let offset = offset_s - offset_s % 60
+    let dt = unix_ms_to_utc(unix_ms + offset * 1000)
     let mut sb = StringBuilder.new()
     if dt.year < 0 {
         sb.push_byte(0x2D)
@@ -140,6 +148,164 @@ pub fn format_unix_ms_iso8601(unix_ms: i64) -> String uses [Alloc] {
     time_push_padded_digits(inout sb, dt.minute, 2)
     sb.push_byte(0x3A)
     time_push_padded_digits(inout sb, dt.second, 2)
-    sb.push_byte(0x5A)
+    if offset == 0 {
+        sb.push_byte(0x5A)
+        return sb.finish()
+    }
+    let ahead = if offset < 0 { -offset } else { offset }
+    sb.push_byte(if offset < 0 { 0x2D } else { 0x2B })
+    time_push_padded_digits(inout sb, ahead / 3600, 2)
+    sb.push_byte(0x3A)
+    time_push_padded_digits(inout sb, ahead % 3600 / 60, 2)
     return sb.finish()
+}
+
+// How far the clocks here are ahead of UTC at that time.
+pub fn utc_offset_s(unix_ms: i64) -> i64 uses [Clock] {
+    return Clock.utc_offset_s(unix_ms)
+}
+
+pub fn format_unix_ms_local(unix_ms: i64) -> String uses [Alloc, Clock] {
+    return format_unix_ms_offset(unix_ms, Clock.utc_offset_s(unix_ms))
+}
+
+// What clocks and calendars here show at that time.
+pub fn unix_ms_to_local(unix_ms: i64) -> UtcDateTime uses [Clock] {
+    return unix_ms_to_utc(unix_ms + Clock.utc_offset_s(unix_ms) * 1000)
+}
+
+pub fn utc_to_unix_ms(dt: UtcDateTime) -> i64 {
+    // Years that begin in March have the leap day at their end.
+    let y = if dt.month <= 2 { dt.year - 1 } else { dt.year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if dt.month > 2 { dt.month - 3 } else { dt.month + 9 }
+    let doy = (153 * mp + 2) / 5 + dt.day - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    return (((days * 24 + dt.hour) * 60 + dt.minute) * 60 + dt.second) * 1000 + dt.millis
+}
+
+// The time at which clocks here show `dt`. Where they are put back, one of the two times.
+pub fn local_to_unix_ms(dt: UtcDateTime) -> i64 uses [Clock] {
+    let shown = utc_to_unix_ms(dt)
+    let near = shown - Clock.utc_offset_s(shown) * 1000
+    return shown - Clock.utc_offset_s(near) * 1000
+}
+
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    }
+    return if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+// 1 is Monday and 7 is Sunday, in UTC.
+pub fn day_of_week(unix_ms: i64) -> i64 {
+    let day = (unix_ms - time_floor_mod(unix_ms, 86400000)) / 86400000
+    return time_floor_mod(day + 3, 7) + 1
+}
+
+pub fn add_days(unix_ms: i64, days: i64) -> i64 {
+    return unix_ms + days * 86400000
+}
+
+// The same day and time of another month, in UTC; the last day where the month is too short.
+pub fn add_months(unix_ms: i64, months: i64) -> i64 {
+    let mut dt = unix_ms_to_utc(unix_ms)
+    let all = dt.year * 12 + dt.month - 1 + months
+    dt.month = time_floor_mod(all, 12) + 1
+    dt.year = (all - time_floor_mod(all, 12)) / 12
+    let last = days_in_month(dt.year, dt.month)
+    dt.day = if dt.day > last { last } else { dt.day }
+    return utc_to_unix_ms(dt)
+}
+
+fn time_floor_mod(a: i64, b: i64) -> i64 {
+    let rest = a % b
+    return if rest < 0 { rest + b } else { rest }
+}
+
+// Goes past `n` digits and gives their value, or -1 if they are not there.
+fn time_read_digits(text: str, inout at: usize, n: usize) -> i64 {
+    if text.len() - at < n {
+        return -1
+    }
+    let mut value: i64 = 0
+    for i in at..at + n {
+        let b = text.byte_at(i)
+        if b < 0x30 || b > 0x39 {
+            return -1
+        }
+        value = value * 10 + i64.from_u8(b) - 48
+    }
+    at = at + n
+    return value
+}
+
+fn time_skip(text: str, inout at: usize, a: u8, b: u8) -> bool {
+    if at == text.len() || (text.byte_at(at) != a && text.byte_at(at) != b) {
+        return false
+    }
+    at = at + 1
+    return true
+}
+
+// Milliseconds since 1970 of a date such as `2024-02-29`, or of a time such as
+// `2024-02-29T13:34:56.789+01:00`. Seconds may be missing. Without a zone it is in UTC.
+pub fn parse_iso8601(text: str) -> Option<i64> {
+    let mut at: usize = 0
+    let year = time_read_digits(text, inout at, 4)
+    let is_first = time_skip(text, inout at, 0x2D, 0x2D)
+    let month = time_read_digits(text, inout at, 2)
+    let is_second = time_skip(text, inout at, 0x2D, 0x2D)
+    let day = time_read_digits(text, inout at, 2)
+    if year < 0 || !is_first || !is_second || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        return None
+    }
+    let mut dt = UtcDateTime(year: year, month: month, day: day, hour: 0, minute: 0, second: 0, millis: 0)
+    if at == text.len() {
+        return Some(utc_to_unix_ms(dt))
+    }
+    if !time_skip(text, inout at, 0x54, 0x74) && !time_skip(text, inout at, 0x20, 0x20) {
+        return None
+    }
+    dt.hour = time_read_digits(text, inout at, 2)
+    let is_third = time_skip(text, inout at, 0x3A, 0x3A)
+    dt.minute = time_read_digits(text, inout at, 2)
+    if time_skip(text, inout at, 0x3A, 0x3A) {
+        dt.second = time_read_digits(text, inout at, 2)
+        if time_skip(text, inout at, 0x2E, 0x2C) {
+            let from = at
+            let mut scale: i64 = 100
+            let mut digit = time_read_digits(text, inout at, 1)
+            while digit >= 0 {
+                dt.millis = dt.millis + digit * scale
+                scale = scale / 10
+                digit = time_read_digits(text, inout at, 1)
+            }
+            if at == from {
+                return None
+            }
+        }
+    }
+    // A leap second has the number 60.
+    if !is_third || dt.hour < 0 || dt.hour > 23 || dt.minute < 0 || dt.minute > 59 || dt.second < 0 || dt.second > 60 {
+        return None
+    }
+    let mut offset: i64 = 0
+    if !time_skip(text, inout at, 0x5A, 0x7A) && at < text.len() {
+        let is_behind = text.byte_at(at) == 0x2D
+        if !time_skip(text, inout at, 0x2B, 0x2D) {
+            return None
+        }
+        let hours = time_read_digits(text, inout at, 2)
+        let has_colon = time_skip(text, inout at, 0x3A, 0x3A)
+        let minutes = if at == text.len() && !has_colon { 0 } else { time_read_digits(text, inout at, 2) }
+        if hours < 0 || hours > 23 || minutes < 0 || minutes > 59 {
+            return None
+        }
+        offset = (hours * 60 + minutes) * 60000
+        offset = if is_behind { -offset } else { offset }
+    }
+    return if at == text.len() { Some(utc_to_unix_ms(dt) - offset) } else { None }
 }

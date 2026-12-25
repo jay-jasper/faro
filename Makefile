@@ -446,8 +446,10 @@ test-obj-cache: build/faroc
 		../faroc build --release --rt ../../runtime -o m m.faro; test "$$(n)" = 4; \
 		sed -i.bak 's/sum_down(5)/sum_down(4)/' m.faro; \
 		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 5; test "$$(./m)" = "10 42 30"; \
-		for i in $$(seq 1 400); do touch .faro-cache/obj/old$$i.o; done; touch .faro-cache/obj/other.tmp; \
-		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 2; test -e .faro-cache/obj/other.tmp; test "$$(./m)" = "10 42 30"; \
+		for i in $$(seq 1 400); do touch -t 202001010000 .faro-cache/obj/old$$i.o; done; \
+		touch .faro-cache/obj/other.tmp; touch -t 202001010000 .faro-cache/obj/dead.tmp; \
+		../faroc build --rt ../../runtime -o m m.faro; test "$$(n)" = 300; test "$$(ls .faro-cache/obj/*.o | grep -vc old)" = 5; \
+		test -e .faro-cache/obj/other.tmp; test ! -e .faro-cache/obj/dead.tmp; test "$$(./m)" = "10 42 30"; \
 		echo "obj cache: ok"
 	python3 tools/build_parts_test.py ./build/faroc
 

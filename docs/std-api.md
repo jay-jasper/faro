@@ -924,6 +924,56 @@ Random bytes, for keys and nonces.
 
 - Effects: `uses [Fs]`
 
+#### `pub fn fs_append_text(path: str, content: str) -> Result<(), IoErr>`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_create_new(path: str, content: str) -> Result<(), IoErr>`
+
+Writes a file that must not be there yet. Only the user may read it.
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_read_part(path: str, from: i64, most: usize) -> Result<String, IoErr>`
+
+At most `most` bytes from the byte `from` on; fewer only at the end of the file. A part can begin
+or end inside a character.
+
+- Effects: `uses [Alloc, Fs]`
+
+#### `pub fn fs_rename(src: str, dst: str) -> Result<(), IoErr>`
+
+Moves a file or a directory. A file that has the name `dst` already is replaced.
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_size(path: str) -> Result<i64, IoErr>`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_modified_ms(path: str) -> Result<i64, IoErr>`
+
+When the content last changed, in milliseconds since 1970.
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_mode(path: str) -> Result<i64, IoErr>`
+
+Who may do what, as the number of `chmod`: 420 is 644 in octal. Windows knows only whether the
+file may be written.
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_set_mode(path: str, mode: i64) -> Result<(), IoErr>`
+
+- Effects: `uses [Fs]`
+
+#### `pub fn fs_create_temp(prefix: str, content: str) -> Result<String, IoErr>`
+
+Makes a new file with a name nobody can guess, and gives its path. The caller removes it.
+
+- Effects: `uses [Alloc, Env, Fs, Rand]`
+
 #### `pub fn fs_ensure_dir(path: str) -> Result<(), IoErr>`
 
 - Effects: `uses [Fs]`
@@ -1878,6 +1928,66 @@ Full Unicode 17.0.0 lowercase conversion (including SpecialCasing such as "İ" -
 #### `pub fn format_unix_ms_iso8601(unix_ms: i64) -> String`
 
 - Effects: `uses [Alloc]`
+
+#### `pub fn format_unix_ms_offset(unix_ms: i64, offset_s: i64) -> String`
+
+The time as clocks show it that are `offset_s` seconds ahead of UTC, such as
+`2024-02-29T13:34:56+01:00`.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn utc_offset_s(unix_ms: i64) -> i64`
+
+How far the clocks here are ahead of UTC at that time.
+
+- Effects: `uses [Clock]`
+
+#### `pub fn format_unix_ms_local(unix_ms: i64) -> String`
+
+- Effects: `uses [Alloc, Clock]`
+
+#### `pub fn unix_ms_to_local(unix_ms: i64) -> UtcDateTime`
+
+What clocks and calendars here show at that time.
+
+- Effects: `uses [Clock]`
+
+#### `pub fn utc_to_unix_ms(dt: UtcDateTime) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn local_to_unix_ms(dt: UtcDateTime) -> i64`
+
+The time at which clocks here show `dt`. Where they are put back, one of the two times.
+
+- Effects: `uses [Clock]`
+
+#### `pub fn days_in_month(year: i64, month: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn day_of_week(unix_ms: i64) -> i64`
+
+1 is Monday and 7 is Sunday, in UTC.
+
+- Effects: `pure`
+
+#### `pub fn add_days(unix_ms: i64, days: i64) -> i64`
+
+- Effects: `pure`
+
+#### `pub fn add_months(unix_ms: i64, months: i64) -> i64`
+
+The same day and time of another month, in UTC; the last day where the month is too short.
+
+- Effects: `pure`
+
+#### `pub fn parse_iso8601(text: str) -> Option<i64>`
+
+Milliseconds since 1970 of a date such as `2024-02-29`, or of a time such as
+`2024-02-29T13:34:56.789+01:00`. Seconds may be missing. Without a zone it is in UTC.
+
+- Effects: `pure`
 
 ## std/tls
 

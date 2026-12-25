@@ -3919,7 +3919,9 @@ static char *faro_str_to_cstr(FaroStr s, char *stack_buf, size_t stack_cap, bool
         faro_trap("overflow", "C string length overflow", __FILE__, (uint32_t)__LINE__);
     }
     char *buf = (char *)faro_rt_malloc(s.len + 1u);
-    memcpy(buf, s.data, s.len);
+    if (s.len > 0u) {
+        memcpy(buf, s.data, s.len);
+    }
     buf[s.len] = '\0';
     *out_is_heap = true;
     return buf;
@@ -4242,42 +4244,190 @@ bool faro_fs_rename(FaroStr src, FaroStr dst, int32_t *err_code) {
 #endif
 }
 
-bool faro_fs_file_size(FaroStr path, int64_t *out_size, int32_t *err_code) {
 #if FARO_HOST_POSIX
-    char stack_buf[512];
-    bool is_heap = false;
-    char *cpath = faro_str_to_cstr(path, stack_buf, sizeof(stack_buf), &is_heap);
-    if (cpath == NULL) {
-        if (err_code != NULL) {
-            *err_code = 3; /* InvalidInput */
-        }
+static bool faro_fs_fail(int err, int32_t *err_code) {
+    if (err_code != NULL) {
+        *err_code = err == 0 ? 3 /* InvalidInput */ : faro_errno_to_io_err(err);
+    }
+    return false;
+}
+
+/* False if the path cannot be one. */
+static bool faro_fs_path(FaroStr path, char **out, int32_t *err_code) {
+    bool is_heap = true;
+    *out = faro_str_to_cstr(path, NULL, 0u, &is_heap);
+    return *out != NULL || faro_fs_fail(0, err_code);
+}
+
+static bool faro_fs_stat(FaroStr path, struct stat *st, int32_t *err_code) {
+    char *cpath = NULL;
+    if (!faro_fs_path(path, &cpath, err_code)) {
         return false;
     }
+    int err = stat(cpath, st) == 0 ? 0 : errno;
+    faro_rt_free(cpath);
+    return err == 0 || faro_fs_fail(err, err_code);
+}
+
+bool faro_fs_file_size(FaroStr path, int64_t *out_size, int32_t *err_code) {
     struct stat st;
-    int rc = stat(cpath, &st);
-    int saved_errno = errno;
-    if (is_heap) {
-        faro_rt_free(cpath);
-    }
-    if (rc != 0) {
-        if (err_code != NULL) {
-            *err_code = faro_errno_to_io_err(saved_errno);
-        }
+    if (!faro_fs_stat(path, &st, err_code)) {
         return false;
     }
-    if (out_size != NULL) {
-        *out_size = (int64_t)st.st_size;
-    }
+    *out_size = (int64_t)st.st_size;
     return true;
+}
+
+bool faro_fs_modified_ms(FaroStr path, int64_t *out_ms, int32_t *err_code) {
+    struct stat st;
+    if (!faro_fs_stat(path, &st, err_code)) {
+        return false;
+    }
+#if defined(__APPLE__)
+    struct timespec at = st.st_mtimespec;
 #else
-    (void)path;
-    (void)out_size;
+    struct timespec at = st.st_mtim;
+#endif
+    *out_ms = (int64_t)at.tv_sec * 1000 + (int64_t)(at.tv_nsec / 1000000L);
+    return true;
+}
+
+bool faro_fs_mode(FaroStr path, int64_t *out_mode, int32_t *err_code) {
+    struct stat st;
+    if (!faro_fs_stat(path, &st, err_code)) {
+        return false;
+    }
+    *out_mode = (int64_t)(st.st_mode & 07777);
+    return true;
+}
+
+bool faro_fs_set_mode(FaroStr path, int64_t mode, int32_t *err_code) {
+    char *cpath = NULL;
+    if (mode < 0 || mode > 07777) {
+        return faro_fs_fail(0, err_code);
+    }
+    if (!faro_fs_path(path, &cpath, err_code)) {
+        return false;
+    }
+    int err = chmod(cpath, (mode_t)mode) == 0 ? 0 : errno;
+    faro_rt_free(cpath);
+    return err == 0 || faro_fs_fail(err, err_code);
+}
+
+bool faro_fs_create_new(FaroStr path, FaroStr content, int32_t *err_code) {
+    char *cpath = NULL;
+    if (!faro_fs_path(path, &cpath, err_code)) {
+        return false;
+    }
+    int fd = open(cpath, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int err = fd < 0 ? errno : 0;
+    size_t done = 0u;
+    while (err == 0 && done < content.len) {
+        ssize_t n = write(fd, content.data + done, content.len - done);
+        if (n > 0) {
+            done += (size_t)n;
+        } else if (n == 0 || errno != EINTR) {
+            err = n == 0 ? EIO : errno;
+        }
+    }
+    if (fd >= 0) {
+        int closed = close(fd);
+        err = err == 0 && closed != 0 ? errno : err;
+        if (err != 0) {
+            /* A half of it would look like the whole. */
+            (void)unlink(cpath);
+        }
+    }
+    faro_rt_free(cpath);
+    return err == 0 || faro_fs_fail(err, err_code);
+}
+
+bool faro_fs_read_at(FaroStr path, int64_t from, size_t most, FaroStr *out, int32_t *err_code) {
+    char *cpath = NULL;
+    if (from < 0) {
+        return faro_fs_fail(0, err_code);
+    }
+    if (!faro_fs_path(path, &cpath, err_code)) {
+        return false;
+    }
+    int fd = open(cpath, O_RDONLY, 0);
+    int err = fd < 0 ? errno : 0;
+    faro_rt_free(cpath);
+    size_t cap = 0u;
+    size_t len = 0u;
+    char *buf = NULL;
+    bool is_end = false;
+    while (err == 0 && !is_end && len < most) {
+        if (len == cap) {
+            /* `most` can be far more than there is. */
+            size_t more = cap == 0u ? 65536u : cap;
+            cap = more < most - cap ? cap + more : most;
+            buf = (char *)faro_rt_realloc(buf, cap);
+        }
+        ssize_t n = pread(fd, buf + len, cap - len, (off_t)(from + (int64_t)len));
+        if (n > 0) {
+            len += (size_t)n;
+        } else if (n == 0) {
+            is_end = true;
+        } else if (errno != EINTR) {
+            err = errno;
+        }
+    }
+    if (fd >= 0) {
+        (void)close(fd);
+    }
+    if (err == 0) {
+        *out = faro_str_from_bytes(buf, len);
+    }
+    faro_rt_free(buf);
+    return err == 0 || faro_fs_fail(err, err_code);
+}
+#else
+static bool faro_fs_none(int32_t *err_code) {
     if (err_code != NULL) {
         *err_code = 4; /* Other */
     }
     return false;
-#endif
 }
+
+bool faro_fs_file_size(FaroStr path, int64_t *out_size, int32_t *err_code) {
+    (void)path;
+    (void)out_size;
+    return faro_fs_none(err_code);
+}
+
+bool faro_fs_modified_ms(FaroStr path, int64_t *out_ms, int32_t *err_code) {
+    (void)path;
+    (void)out_ms;
+    return faro_fs_none(err_code);
+}
+
+bool faro_fs_mode(FaroStr path, int64_t *out_mode, int32_t *err_code) {
+    (void)path;
+    (void)out_mode;
+    return faro_fs_none(err_code);
+}
+
+bool faro_fs_set_mode(FaroStr path, int64_t mode, int32_t *err_code) {
+    (void)path;
+    (void)mode;
+    return faro_fs_none(err_code);
+}
+
+bool faro_fs_create_new(FaroStr path, FaroStr content, int32_t *err_code) {
+    (void)path;
+    (void)content;
+    return faro_fs_none(err_code);
+}
+
+bool faro_fs_read_at(FaroStr path, int64_t from, size_t most, FaroStr *out, int32_t *err_code) {
+    (void)path;
+    (void)from;
+    (void)most;
+    (void)out;
+    return faro_fs_none(err_code);
+}
+#endif
 
 bool faro_fs_exists(FaroStr path) {
 #if FARO_HOST_POSIX
@@ -5326,6 +5476,20 @@ int64_t faro_clock_now_unix_ms(void) {
     }
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 #else
+    return 0;
+#endif
+}
+
+int64_t faro_clock_utc_offset_s(int64_t unix_ms) {
+#if defined(_WIN32)
+    return faro_win_utc_offset_s(unix_ms);
+#elif FARO_HOST_POSIX
+    struct tm here;
+    time_t at = (time_t)(unix_ms / 1000 - (unix_ms % 1000 < 0 ? 1 : 0));
+    tzset();
+    return localtime_r(&at, &here) == NULL ? 0 : (int64_t)here.tm_gmtoff;
+#else
+    (void)unix_ms;
     return 0;
 #endif
 }

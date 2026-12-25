@@ -171,3 +171,65 @@ fn test_fs_tree_lines_copy_list_and_walk() {
     }
     assert(!fs_exists(root_dir.as_str()))
 }
+
+@test
+fn test_fs_parts_times_and_modes() {
+    let before = Clock.now_unix_ms()
+    match fs_create_temp("faro_std_fs_", "0123456789") {
+        Ok(path) => {
+            assert(fs_create_new(path.as_str(), "other") == Err(IoErr.AlreadyExists))
+            assert(fs_append_text(path.as_str(), "ab") == Ok(()))
+            assert(fs_size(path.as_str()) == Ok(12))
+            assert(fs_read_part(path.as_str(), 3, 4) == Ok("3456".to_string()))
+            assert(fs_read_part(path.as_str(), 10, 100) == Ok("ab".to_string()))
+            assert(fs_read_part(path.as_str(), 12, 100) == Ok("".to_string()))
+            assert(fs_read_part(path.as_str(), 0, 0) == Ok("".to_string()))
+            assert(fs_read_part(path.as_str(), -1, 1) == Err(IoErr.InvalidInput))
+            match fs_modified_ms(path.as_str()) {
+                // Some file systems have only every other second.
+                Ok(ms) => assert(ms > before - 3000 && ms < before + 60000),
+                Err(_) => assert(false),
+            }
+            // 292 is 444 in octal.
+            assert(fs_set_mode(path.as_str(), 292) == Ok(()))
+            assert(fs_mode(path.as_str()) == Ok(292))
+            assert(fs_set_mode(path.as_str(), 5000) == Err(IoErr.InvalidInput))
+            let moved = String.concat(path.as_str(), ".moved")
+            assert(fs_rename(path.as_str(), moved.as_str()) == Ok(()))
+            assert(!fs_exists(path.as_str()))
+            assert(fs_size(path.as_str()) == Err(IoErr.NotFound))
+            assert(fs_modified_ms(path.as_str()) == Err(IoErr.NotFound))
+            assert(fs_remove_file(moved.as_str()) == Ok(()))
+        },
+        Err(_) => assert(false),
+    }
+}
+
+@test
+fn test_fs_reads_a_large_file_in_parts() {
+    let mut sb = StringBuilder.new()
+    for i in 0..50000 {
+        sb.push_str(i.to_string().as_str())
+        sb.push_byte(0x0A)
+    }
+    let all = sb.finish()
+    match fs_create_temp("faro_std_fs_", all.as_str()) {
+        Ok(path) => {
+            let mut got = StringBuilder.new()
+            let mut is_end = false
+            while !is_end {
+                match fs_read_part(path.as_str(), i64.from_usize(got.len()), 70001) {
+                    Ok(part) => {
+                        got.push_str(part.as_str())
+                        is_end = part.len() < 70001
+                    },
+                    Err(_) => assert(false),
+                }
+            }
+            assert(got.finish().as_str().eq(all.as_str()))
+            assert(fs_read_part(path.as_str(), 0, 10000000) == Ok(all))
+            assert(fs_remove_file(path.as_str()) == Ok(()))
+        },
+        Err(_) => assert(false),
+    }
+}
