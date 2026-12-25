@@ -68,7 +68,12 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
-      - run: python -m pip install --quiet z3-solver && z3 --version && gcc --version | head -1
+      # The package has z3.exe in it, but not where PATH looks.
+      - run: |
+          python -m pip install --quiet z3-solver
+          z3=$(find "$(python -c 'import sys; print(sys.prefix)')" -name z3.exe | head -1)
+          "$z3" --version
+          cygpath -w "$(dirname "$z3")" >> "$GITHUB_PATH"
       # The parts that need POSIX tools or a window are missing here.
       - run: mingw32-make -k bootstrap verify-fixed-point test-compiler test-lang test-c-abi test-lsp test-mcp test-errors test-contracts test-http
       - run: |
