@@ -1,0 +1,23 @@
+// NS16550 UART of QEMU's `virt` machine.
+static UART_BASE: usize = 0x10000000
+static UART_STATUS: usize = 0x05
+static TX_EMPTY: u8 = 0x20
+
+fn uart_write_byte(b: u8) uses [Hardware] {
+    while (unsafe { Hardware.mmio_read_u8(UART_BASE + UART_STATUS) } & TX_EMPTY) == 0 {
+        Hardware.pause()
+    }
+    unsafe { Hardware.mmio_write_u8(UART_BASE, b) }
+}
+
+fn uart_print(s: str) uses [Hardware] {
+    for i in 0..s.len() {
+        uart_write_byte(s.byte_at(i))
+    }
+}
+
+fn halt() uses [Hardware] {
+    while true {
+        unsafe { Hardware.asm("wfi") }
+    }
+}

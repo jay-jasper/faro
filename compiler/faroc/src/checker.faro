@@ -2316,7 +2316,7 @@ fn chk_check_expr_in(prog: Program, inout ctx: ChkCtx, expr_id: i64, cur_line: i
                 let rv_idx = chk_find_var(ctx, recv.name.as_str())
                 if rv_idx < 0 {
                     if ast_str_eq(recv.name.as_str(), "Hardware") && !ctx.in_unsafe {
-                        if e.name.as_str().starts_with("mmio_") || ast_str_eq(e.name.as_str(), "asm") {
+                        if e.name.as_str().starts_with("mmio_") || e.name.as_str().ends_with("_reg") || ast_str_eq(e.name.as_str(), "asm") {
                             chk_set_err(inout ctx, "E_UNSAFE_REQUIRED: privileged hardware/FFI call requires an unsafe { ... } block".to_string(), cur_line, 0)
                             return
                         }

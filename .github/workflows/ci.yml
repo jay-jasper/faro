@@ -27,9 +27,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Checks whose tool is missing skip themselves.
+      # Checks whose tool is missing skip themselves. QEMU for RISC-V has a package of its own from Ubuntu 25.04 on.
       - name: Install Z3, gdb, QEMU and GTK
-        run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3 gdb qemu-system-arm gcc-aarch64-linux-gnu libgtk-4-dev xvfb; fi && z3 --version
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3 gdb qemu-system-arm gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu libgtk-4-dev xvfb && { sudo apt-get install -y qemu-system-riscv || sudo apt-get install -y qemu-system-misc; }; fi && z3 --version
 
       - name: Verify C11 runtime (strict ISO C11)
         run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null

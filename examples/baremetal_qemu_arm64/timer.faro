@@ -1,0 +1,46 @@
+// The timer of the processor, through the interrupt controller (GICv2) of QEMU's `virt` machine.
+static GICD_BASE: usize = 0x08000000
+static GICC_BASE: usize = 0x08010000
+static TIMER_IRQ: u32 = 30
+
+static mut TICKS: u64 = 0
+static mut INTERVAL: u64 = 0
+
+// boot.S calls this, with interrupts off.
+@interrupt
+fn on_interrupt() uses [Hardware] {
+    let id = unsafe { Hardware.mmio_read_u32(GICC_BASE + 0x0C) }
+    if id == TIMER_IRQ {
+        unsafe { Hardware.write_reg("cntp_tval_el0", Hardware.atomic_load_u64(Hardware.addr_of(INTERVAL))) }
+        let _ = Hardware.atomic_fetch_add_u64(Hardware.addr_of(TICKS), 1)
+    }
+    // From 1020 on there was no interrupt.
+    if id < 1020 {
+        unsafe { Hardware.mmio_write_u32(GICC_BASE + 0x10, id) }
+    }
+}
+
+fn timer_start(per_second: u64) uses [Hardware] {
+    let interval = unsafe { Hardware.read_reg("cntfrq_el0") } / per_second
+    Hardware.atomic_store_u64(Hardware.addr_of(INTERVAL), interval)
+    unsafe {
+        Hardware.mmio_write_u32(GICD_BASE + 0x100, 1 << TIMER_IRQ)
+        Hardware.mmio_write_u32(GICC_BASE + 0x04, 0xFF)
+        Hardware.mmio_write_u32(GICD_BASE, 1)
+        Hardware.mmio_write_u32(GICC_BASE, 1)
+        Hardware.write_reg("cntp_tval_el0", interval)
+        Hardware.write_reg("cntp_ctl_el0", 1)
+        Hardware.asm("msr daifclr, #2")
+    }
+}
+
+fn timer_stop() uses [Hardware] {
+    unsafe {
+        Hardware.asm("msr daifset, #2")
+        Hardware.write_reg("cntp_ctl_el0", 0)
+    }
+}
+
+fn ticks() -> u64 uses [Hardware] {
+    return Hardware.atomic_load_u64(Hardware.addr_of(TICKS))
+}

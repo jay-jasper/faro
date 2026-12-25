@@ -1121,7 +1121,9 @@ faroc emit-c --freestanding -o build/std_core_fs.c std/core
 cc -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/std_core_fs.c -o build/std_core_fs.o
 ```
 
-See [examples/baremetal_qemu_arm64/](../examples/baremetal_qemu_arm64/) for AArch64 kernels that write to a UART.
+See [examples/baremetal_qemu_arm64/](../examples/baremetal_qemu_arm64/) for AArch64 kernels that write to a UART, and [examples/baremetal_qemu_riscv64/](../examples/baremetal_qemu_riscv64/) for RISC-V 64.
+
+`Hardware.mmio_read_u32(addr)` and its siblings reach the devices, and `Hardware.read_reg("cntfrq_el0")`, `Hardware.write_reg("mie", v)` and `Hardware.asm("wfi")` the processor (ARM64 and RISC-V). They need `unsafe`, and the names are literals. A function with `@interrupt` is a plain function for C: the vector code of the board saves the registers and calls it, as `boot.S` does in both examples. What it shares with the rest of the program lies in a `static mut`, through `Hardware.atomic_load_u64(Hardware.addr_of(TICKS))` and the like.
 
 `--heap=64K` gives such a program a heap: a block of that size (`65536`, `64K`, `2M`) that is part of the program. `String`, `Vec`, `Map`, closures and `to_string()` work there as elsewhere, with reference counts. The program needs a `@panic_handler`, which every trap calls, also the one of a full heap (`out of memory`). It is compiled together with `runtime/bare/faro_bare.c`, which needs no C library:
 

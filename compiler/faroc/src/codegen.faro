@@ -2166,7 +2166,7 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     if ast_str_eq(mname, "mmio_read_u32") {
                         return type_ref_simple(TypeKind.TyU32, "u32")
                     }
-                    if ast_str_eq(mname, "mmio_read_u64") || ast_str_eq(mname, "atomic_load_u64") || ast_str_eq(mname, "atomic_fetch_add_u64") {
+                    if ast_str_eq(mname, "mmio_read_u64") || ast_str_eq(mname, "read_reg") || ast_str_eq(mname, "atomic_load_u64") || ast_str_eq(mname, "atomic_fetch_add_u64") {
                         return type_ref_simple(TypeKind.TyU64, "u64")
                     }
                     if ast_str_eq(mname, "addr_of") {
@@ -6240,6 +6240,24 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             if ast_str_eq(mname, "pause") && e.arg_len == 0 {
                 cg_push_indent(inout out, indent)
                 out.push_str("faro_hw_pause();\n")
+                return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+            }
+            if ast_str_eq(mname, "read_reg") && e.arg_len == 1 {
+                let tmp = cg_next_tmp(inout cg)
+                cg_push_indent(inout out, indent)
+                out.push_str(tc_cat("uint64_t ", tmp.as_str(), " = 0u;\n", "", "").as_str())
+                cg_push_indent(inout out, indent)
+                out.push_str(tc_cat("faro_read_reg(", tmp.as_str(), ", ", "", "").as_str())
+                cg_emit_raw_c_str_lit(inout out, prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])].str_val.as_str())
+                out.push_str(");\n")
+                return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyU64, "u64"))
+            }
+            if ast_str_eq(mname, "write_reg") && e.arg_len == 2 {
+                let r1 = cg_gen_expr(prog, inout cg, prog.expr_ids[usize.from_i64(e.arg_start + 1)], type_ref_simple(TypeKind.TyU64, "u64"), inout out, indent)
+                cg_push_indent(inout out, indent)
+                out.push_str("faro_write_reg(")
+                cg_emit_raw_c_str_lit(inout out, prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start)])].str_val.as_str())
+                out.push_str(tc_cat(", ", r1.c_expr.as_str(), ");\n", "", "").as_str())
                 return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
             }
             if ast_str_eq(mname, "asm") && e.arg_len == 1 {

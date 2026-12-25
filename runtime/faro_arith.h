@@ -65,6 +65,27 @@
         return (T)(a % b);                                                                           \
     }
 
+/* `Hardware.read_reg` and `Hardware.write_reg`. NAME is a literal. */
+#if defined(__aarch64__) || defined(__riscv)
+#if defined(__riscv)
+#define FARO_REG_READ "csrr %0, "
+#define FARO_REG_WRITE(NAME) "csrw " NAME ", %0"
+#else
+#define FARO_REG_READ "mrs %0, "
+#define FARO_REG_WRITE(NAME) "msr " NAME ", %0\n\tisb"
+#endif
+#define faro_read_reg(OUT, NAME)                                                                     \
+    do {                                                                                             \
+        uintptr_t faro_reg;                                                                          \
+        __asm__ volatile(FARO_REG_READ NAME : "=r"(faro_reg) : : "memory");                          \
+        (OUT) = faro_reg;                                                                            \
+    } while (0)
+#define faro_write_reg(NAME, V) __asm__ volatile(FARO_REG_WRITE(NAME) : : "r"((uintptr_t)(V)) : "memory")
+#else
+#define faro_read_reg(OUT, NAME) faro_trap("hardware", "registers have names on ARM64 and RISC-V only: " NAME, __FILE__, (uint32_t)__LINE__)
+#define faro_write_reg(NAME, V) ((void)(V), faro_trap("hardware", "registers have names on ARM64 and RISC-V only: " NAME, __FILE__, (uint32_t)__LINE__))
+#endif
+
 static inline uint64_t faro_f64_to_bits(double x) {
     union { double d; uint64_t u; } v;
     v.d = x;

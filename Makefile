@@ -172,6 +172,8 @@ test-examples: build/faroc
 	./build/faroc check examples/verified_loops
 	./build/faroc emit-c --freestanding -o build/uart_demo.c examples/baremetal_qemu_arm64/uart.faro examples/baremetal_qemu_arm64/uart_demo.faro
 	$(ARM64_CC) -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/uart_demo.c -o build/uart_demo.o
+	./build/faroc check examples/baremetal_qemu_arm64/uart.faro examples/baremetal_qemu_arm64/timer.faro examples/baremetal_qemu_arm64/timer_demo.faro
+	./build/faroc check examples/baremetal_qemu_riscv64/uart.faro examples/baremetal_qemu_riscv64/timer.faro examples/baremetal_qemu_arm64/timer_demo.faro
 	./build/faroc test --rt runtime -o build/test_api_server examples/api_server
 	./build/faroc test --rt runtime -o build/test_csv_cli examples/csv_cli
 	./build/faroc test --rt runtime -o build/test_production_service examples/production_service

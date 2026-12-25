@@ -15,7 +15,9 @@ import { readFileSync } from "node:fs";
 import { WASI } from "node:wasi";
 const [file, dirs, ...args] = process.argv.slice(1);
 const wasi = new WASI({ version: "preview1", args: [file, ...args], env: process.env, preopens: JSON.parse(dirs) });
-const { instance } = await WebAssembly.instantiate(readFileSync(file), wasi.getImportObject());
+const host = wasi.getImportObject();
+if (process.env.FARO_EARLY) host.wasi_snapshot_preview1.poll_oneoff = () => 0;
+const { instance } = await WebAssembly.instantiate(readFileSync(file), host);
 process.exitCode = wasi.start(instance);
 """
 SMALL = """
@@ -66,6 +68,16 @@ with tempfile.TemporaryDirectory() as tmp:
     for i, (dirs, path, want) in enumerate(places):
         code, out, err = run(host(build(tmp, f"place{i}", SMALL % (path, path), "--emit=wasi"), dirs), f"{tmp}/p{i}")
         assert code == 0 and out.decode().strip() == want, (dirs, path, out, err)
+
+    # Hosts wake a program a little too early now and then, and this one does not wait at all.
+    slept = build(tmp, "slept", """fn main() uses [Clock, Io] {
+    let start = Clock.monotonic_ns()
+    Clock.sleep_ms(30)
+    println((Clock.monotonic_ns() - start >= 30000000).to_string().as_str())
+}
+""", "--emit=wasi")
+    done = subprocess.run(host(slept, "{}"), env={**os.environ, "FARO_EARLY": "1"}, capture_output=True)
+    assert done.returncode == 0 and done.stdout == b"true\n", done
 
     (Path(tmp) / "no.faro").write_text('fn main() uses [Process] {\n    let _ = Process.run("ls", [])\n}\n')
     no = subprocess.run([faroc, "build", "--emit=wasi", "-o", f"{tmp}/no.wasm", f"{tmp}/no.faro"], capture_output=True, text=True)

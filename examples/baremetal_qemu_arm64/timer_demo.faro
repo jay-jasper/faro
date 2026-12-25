@@ -1,0 +1,38 @@
+// A timer interrupts the program while it uses its heap, and then wakes it up.
+
+@panic_handler
+fn on_panic(info: PanicInfo) uses [Hardware] {
+    timer_stop()
+    uart_print("panic: ")
+    uart_print(info.message)
+    uart_print("\n")
+    halt()
+}
+
+@export("kernel_main")
+pub fn kernel_main() uses [Alloc, Hardware] {
+    timer_start(1000)
+    while ticks() < 100 {
+        let mut texts: Vec<String> = Vec.new()
+        for i in 0..50 {
+            texts.push(f"text {i}")
+        }
+        let mut bytes: usize = 0
+        for t in texts {
+            bytes = bytes + t.len()
+        }
+        assert(bytes == 340)
+    }
+    uart_print("100 interrupts during the work\n")
+    while ticks() < 200 {
+        unsafe { Hardware.asm("wfi") }
+    }
+    uart_print("100 more while waiting\n")
+    timer_stop()
+    let last = ticks()
+    for _ in 0..10000000 {
+        Hardware.pause()
+    }
+    uart_print(if ticks() == last { "the timer stopped\n" } else { "the timer goes on\n" })
+    halt()
+}

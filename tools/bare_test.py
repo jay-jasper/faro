@@ -107,6 +107,8 @@ REFUSED = [
     (HANDLER + '@export("f")\npub fn f() uses [Alloc, Io] { println("x") }\n', "--heap=64K", "`f` uses Io, which needs an operating system"),
     (HANDLER + '@export("f")\npub fn f(s: String) { }\n', "--heap=64K", "`f` has a C name, so it can only take"),
     (HANDLER + "@interrupt\nfn f() uses [Alloc] { let _ = 1.to_string() }\n", "--heap=64K", "`f` uses Alloc, but an interrupt"),
+    (HANDLER + 'fn f(name: str) uses [Hardware] { unsafe { Hardware.asm(name) } }\n', "--heap=64K", "its text must be a literal"),
+    (HANDLER + 'fn f() -> u64 uses [Hardware] { return Hardware.read_reg("mie") }\n', "--heap=64K", "E_UNSAFE_REQUIRED"),
     (HANDLER, "--heap=12", "from 1024 on"),
     (HANDLER, "--heap=64Q", "from 1024 on"),
 ]

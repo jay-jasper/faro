@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `--emit=wasi` compiles programs that use files, directories, arguments, the environment, clocks, random numbers and standard input. A program sees the directories that its host opened for it.
 - WASI programs give memory back: a program that takes memory again and again no longer grows. They collect what nothing refers to when twice as much is in use as after the last time.
 - Bare-metal programs can have a heap: `faroc emit-c --freestanding --heap=64K` and `runtime/bare/faro_bare.c` bring `String`, `Vec`, `Map` and closures to them. When the heap is full, the `@panic_handler` is called. `examples/baremetal_qemu_arm64` has a kernel that uses it.
+- `Hardware.read_reg` and `Hardware.write_reg` reach the registers of ARM64 and RISC-V processors. Kernels with timer interrupts run on both (`examples/baremetal_qemu_riscv64`). `Hardware.asm` with a text that is no literal is an error; it used to do nothing.
 - `--verify-elide` asks the solver far less, keeps its answers for the next build, and now drops checks in large functions too. Invariants that `faroc verify` found by itself are kept as well.
 - A `faro.toml` more than six directories above a file is found.
 - Fixed: `path_safe_join("/srv", "a/../C:/x")` led to the drive `C:`, and `path_normalize("a/../C:/x")` turned a relative path into an absolute one.
@@ -155,6 +156,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A closure with a body in `{ }` that does not return a value on every way is an error (`E_MISSING_RETURN`); it stopped the program when it ran.
 - `std/toml` took `["a.b"]` for `[a.b]`, and lost an empty name at the start of a path. A name that is empty or has a dot in it is now in quotes in `TomlEntry.section` and for `toml_get_*`: `a."b.c"`.
 - WASI programs can keep structs of more than 60 words in a list or map.
+- `Clock.sleep_ms` in WASI programs never ends early, also when the host wakes the program too soon.
 - `str.slice` in WASI programs and native objects stops only inside a character, as through C. It also stopped at a byte that no character has.
 - Several parameters of a function or closure can be `_`; that was broken C.
 - A method of an `impl` with other parameters or another result than its trait is an error (`E_TRAIT_SIGNATURE`). Nothing noticed before.
