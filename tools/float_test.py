@@ -145,7 +145,7 @@ def main():
             f.write(
                 '[package]\nname = "float_test"\nversion = "0.1.0"\n\n'
                 '[dependencies]\nstd_core = { path = "'
-                + os.path.abspath("std/core")
+                + os.path.abspath("std/core").replace("\\", "/")
                 + '" }\n'
             )
         with open(os.path.join(pkg_dir, "src", "main.faro"), "w", encoding="utf-8") as f:

@@ -61,7 +61,7 @@ def main():
             f.write(
                 '[package]\nname = "text_test"\nversion = "0.1.0"\n\n'
                 '[dependencies]\nstd_text = { path = "'
-                + os.path.abspath("std/text")
+                + os.path.abspath("std/text").replace("\\", "/")
                 + '" }\n'
             )
         with open(os.path.join(pkg_dir, "src", "main.faro"), "w", encoding="utf-8") as f:

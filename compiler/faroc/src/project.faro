@@ -850,6 +850,24 @@ fn proj_collect_rel_faro_files(dir: str, prefix: str, inout out: Vec<String>) us
     }
 }
 
+// Git may write the lines of a file with CR LF, and the package is still the same.
+fn proj_lf(text: String) -> String uses [Alloc] {
+    let mut has_cr = false
+    for b in text.bytes() {
+        has_cr = has_cr || b == 0x0D
+    }
+    if !has_cr {
+        return text
+    }
+    let mut sb = StringBuilder.new()
+    for i in 0..text.len() {
+        if text.byte_at(i) != 0x0D || i + 1 == text.len() || text.byte_at(i + 1) != 0x0A {
+            sb.push_byte(text.byte_at(i))
+        }
+    }
+    return sb.finish()
+}
+
 fn proj_hash_package(norm: str, inout file_count: usize, inout sha256_out: String, inout err_msg: String) -> String uses [Alloc, Fs] {
     let mut rels: Vec<String> = Vec.new()
     let mpath = proj_join(norm, "faro.toml")
@@ -879,7 +897,8 @@ fn proj_hash_package(norm: str, inout file_count: usize, inout sha256_out: Strin
         tree_sb.push_str(rel.as_str())
         tree_sb.push_byte(0x00)
         match Fs.read_to_string(full.as_str()) {
-            Ok(content) => {
+            Ok(raw) => {
+                let content = proj_lf(raw)
                 h = proj_fnv1a_str(h, content.as_str())
                 tree_sb.push_str(content.as_str())
             },

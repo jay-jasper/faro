@@ -141,7 +141,8 @@ pub fn reg_checkout(url: str, rev: str, dest: str, what: str, inout err_msg: Str
     let tmp = String.concat(dest, ".tmp")
     reg_remove_tree(tmp.as_str())
     let mut out = "".to_string()
-    if !reg_git(["clone".to_string(), "--quiet".to_string(), "--".to_string(), url.to_string(), tmp], inout out) {
+    // Everybody gets the same bytes, also where git would write CR LF.
+    if !reg_git(["clone".to_string(), "--quiet".to_string(), "-c".to_string(), "core.autocrlf=false".to_string(), "--".to_string(), url.to_string(), tmp], inout out) {
         err_msg = String.concat(["git clone failed for dependency '", what, "': ", out.as_str()])
         return
     }
@@ -191,7 +192,7 @@ pub fn reg_parse_index(text: str) -> Vec<RegEntry> uses [Alloc] {
     let mut from: usize = 0
     while from < text.len() {
         let to = tc_find_byte(text, 0x0A, from)
-        let f = reg_fields(text.slice(from, to))
+        let f = reg_fields(text.slice(from, to).trim())
         if f.len() >= 5 && reg_is_version(f[0].as_str()) {
             out.push(RegEntry(version: f[0], rev: f[1], sha256: f[2], dir: f[3], url: f[4], is_yanked: f.len() > 5 && ast_str_eq(f[5].as_str(), "yanked")))
         }

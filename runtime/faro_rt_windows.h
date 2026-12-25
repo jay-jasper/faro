@@ -153,6 +153,15 @@ static int faro_win_mkdir(const char *path) {
 static int faro_win_unlink(const char *path) {
     wchar_t *w = faro_win_wide(path);
     int rc = w == NULL ? -1 : _wunlink(w);
+    if (rc != 0 && w != NULL && errno == EACCES) {
+        /* Elsewhere a file that nobody may write can go; git makes many of them. */
+        DWORD attributes = GetFileAttributesW(w);
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0u && SetFileAttributesW(w, FILE_ATTRIBUTE_NORMAL)) {
+            rc = _wunlink(w);
+        } else {
+            errno = EACCES;
+        }
+    }
     int err = errno;
     free(w);
     errno = err;

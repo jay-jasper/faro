@@ -192,7 +192,7 @@ test_run_uses_the_terminal()
 test_full_stack()
 if os.name != "nt":
     test_profile()
-debuggers = [d for d in ("lldb", "gdb") if shutil.which(d)]
+debuggers = [d for d in ("lldb", "gdb") if shutil.which(d) and subprocess.run([d, "--version"], capture_output=True).returncode == 0]
 for d in debuggers:
     test_debugger(d)
 print(f"watch: debuggers tested: {', '.join(debuggers) or 'none'}")

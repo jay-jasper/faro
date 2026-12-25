@@ -10,7 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FAROC = Path(sys.argv[1]).resolve()
 WORK = ROOT / "build" / "registry"
-ENV = {**os.environ, "GIT_AUTHOR_NAME": "faro", "GIT_AUTHOR_EMAIL": "faro@local", "GIT_COMMITTER_NAME": "faro", "GIT_COMMITTER_EMAIL": "faro@local"}
+# As git comes on Windows: files in a working directory end their lines with CR LF.
+CRLF = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf", "GIT_CONFIG_VALUE_0": "true"}
+ENV = {**os.environ, **CRLF, "GIT_AUTHOR_NAME": "faro", "GIT_AUTHOR_EMAIL": "faro@local", "GIT_COMMITTER_NAME": "faro", "GIT_COMMITTER_EMAIL": "faro@local"}
 
 
 def run(*cmd, cwd=WORK, code=0):
@@ -39,6 +41,10 @@ def package(name, version, code, deps="", sub="."):
     write(repo / sub / "src" / "lib.faro", code)
     git(repo, "add", ".")
     git(repo, "commit", "--quiet", "-m", version)
+    code_file = repo / sub / "src" / "lib.faro"
+    code_file.unlink()
+    git(repo, "checkout", "--quiet", "--", ".")
+    assert b"\r\n" in code_file.read_bytes()
 
 
 def publish(name, sub=".", code=0):

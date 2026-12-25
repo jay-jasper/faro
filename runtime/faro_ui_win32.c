@@ -203,9 +203,11 @@ static wchar_t *wide(FaroStr s, Way way) {
 static FaroStr narrow(wchar_t *s, Way way) {
     int n = 0;
     for (int i = 0; s[i] != 0; i++) {
-        if ((way == LINES && s[i] == L'\r') || (way == KEYS && s[i] == L'&' && s[i + 1] == L'&')) {
+        if (way == LINES && s[i] == L'\r') {
             continue;
         }
+        /* Two stand for one. */
+        i += way == KEYS && s[i] == L'&' && s[i + 1] == L'&';
         s[n++] = s[i];
     }
     int len = n == 0 ? 0 : WideCharToMultiByte(CP_UTF8, 0, s, n, NULL, 0, NULL, NULL);
@@ -923,9 +925,13 @@ void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler ha
 static void leave_console(void) {
     DWORD users[2];
     if (GetConsoleProcessList(users, 2) == 1) {
-        /* Nobody else uses it, so it came with the program. */
-        (void)freopen("NUL", "w", stdout);
-        (void)freopen("NUL", "w", stderr);
+        /* Nobody else uses it, so it came with the program. What goes to a file still does. */
+        if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_CHAR) {
+            (void)freopen("NUL", "w", stdout);
+        }
+        if (GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_CHAR) {
+            (void)freopen("NUL", "w", stderr);
+        }
         (void)FreeConsole();
     }
 }
