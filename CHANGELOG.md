@@ -24,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A `scroll` or `list` in `std/ui` leaves room for its bar on systems where that does not lie above the inside. A `Backend` says how much in `measure`.
 - `std/fs` reads a file in parts, appends, renames, makes temporary files, and tells and sets the size, the time of the last change and the mode (`Fs.read_at`, `Fs.create_new`, `Fs.modified_ms`, `Fs.mode`, `Fs.set_mode`).
 - `std/time` reads ISO 8601, knows the local time zone, and adds days and months.
+- `std/regex` gives the groups of a match (`regex_captures`), replaces with them (`regex_replace_all`, `$1`) and splits (`regex_split`), all in linear time. `(?:...)` is a group that is not noted.
+- The HTTP/2 server packs its headers with the Huffman code and a table of earlier ones.
 - A full cache of compiled parts loses only its oldest ones.
 - Fixed: the language server got lost in directories with spaces and other special characters in their names.
 - Fixed: two builds at the same time could stop with "failed to write .faro-cache/obj".

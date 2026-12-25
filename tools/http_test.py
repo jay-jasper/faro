@@ -129,7 +129,17 @@ class H2(Client):
 
 
 def status(block):
-    return {0x88: 200, 0x89: 204, 0x8D: 404, 0x8E: 500}.get(block[0]) or int(block[2:5])
+    return {0x88: 200, 0x89: 204, 0x8D: 404, 0x8E: 500}.get(block[0]) or huffman_number(block[2:2 + block[1] % 128])
+
+
+def huffman_number(code):
+    """Digits in the Huffman code of RFC 7541: 0 to 2 have five bits, the others six."""
+    bits, text = "".join(f"{b:08b}" for b in code), ""
+    while len(bits) > 4 and bits[:5] != "11111":
+        n = 5 if int(bits[:5], 2) < 3 else 6
+        text += str(int(bits[:n], 2) - (0 if n == 5 else 22))
+        bits = bits[n:]
+    return int(text)
 
 
 def http1(port):
@@ -237,6 +247,14 @@ def http2(port):
     assert status(c.until(HEADERS, 1)[3]) == 200 and c.body(1) == b"hello\n"
     c.send(frame(PING, 0, 0, b"12345678"))
     assert c.until(PING)[1:] == (1, 0, b"12345678")
+    # The second answer names the fields of the first. A client that wants no table gets none.
+    c.send(frame(HEADERS, END_STREAM | END_HEADERS, 101, hello))
+    again = c.until(HEADERS, 101)[3]
+    d = H2(port, [(1, 4096), (1, 0)])
+    d.send(frame(HEADERS, END_STREAM | END_HEADERS, 1, hello) + frame(HEADERS, END_STREAM | END_HEADERS, 3, hello))
+    one, two = d.until(HEADERS, 1)[3], d.until(HEADERS, 3)[3]
+    assert one == b"\x20" + two and len(again) < len(two), (again, one, two)
+    c = H2(port)
     # Frames of a kind nobody knows, a priority, padding, and a block in three parts.
     c.send(frame(77, 255, 0, b"abc") + frame(PRIORITY, 0, 3, bytes(5)))
     c.send(frame(HEADERS, END_STREAM | PADDED, 3, b"\3" + hello[:5] + bytes(3)))

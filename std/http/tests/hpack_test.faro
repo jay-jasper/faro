@@ -73,7 +73,8 @@ fn test_hpack_refuses_broken_blocks() {
         HttpHeader(name: "x-long".to_string(), value: long.finish()),
     ]
     let mut is_cut = false
-    match hpack_decode(inout d, hpack_encode(fields).as_str(), 10000, inout is_cut) {
+    let mut e = hpack_encoder_new()
+    match hpack_decode(inout d, hpack_encode(inout e, fields).as_str(), 10000, inout is_cut) {
         Some(back) => {
             assert(back.len() == 3 && back[0].value.as_str().eq("200") && back[1].value.as_str().eq("201"))
             assert(back[2].name.as_str().eq("x-long") && back[2].value.len() == 1000)
@@ -81,4 +82,85 @@ fn test_hpack_refuses_broken_blocks() {
         None => assert(false),
     }
     assert(!is_cut)
+}
+
+fn hex(bytes: str) -> String uses [Alloc] {
+    let digits = "0123456789abcdef"
+    let mut out = StringBuilder.new()
+    for b in bytes.bytes() {
+        out.push_byte(digits.byte_at(usize.from_u8(b / 16)))
+        out.push_byte(digits.byte_at(usize.from_u8(b % 16)))
+    }
+    return out.finish()
+}
+
+// What the encoder makes of "name=value;name=value".
+fn pack(inout e: HpackEncoder, text: str) -> String uses [Alloc] {
+    let mut fields: Vec<HttpHeader> = []
+    let mut from: usize = 0
+    let mut mid: usize = 0
+    for i in 0..text.len() + 1 {
+        if i == text.len() || text.byte_at(i) == 0x3B {
+            fields.push(HttpHeader(name: text.slice(from, mid).to_string(), value: text.slice(mid + 1, i).to_string()))
+            from = i + 1
+            mid = from
+        } else if text.byte_at(i) == 0x3D && mid == from {
+            mid = i
+        }
+    }
+    return hpack_encode(inout e, fields)
+}
+
+// RFC 7541, appendix C.4 and C.6: the same bytes as there.
+@test
+fn test_hpack_encodes_as_in_the_rfc() {
+    let mut e = hpack_encoder_new()
+    let first = ":method=GET;:scheme=http;:path=/;:authority=www.example.com"
+    assert(hex(pack(inout e, first).as_str()).as_str().eq("828684418cf1e3c2e5f23a6ba0ab90f4ff"))
+    let second = String.concat(first, ";cache-control=no-cache")
+    assert(hex(pack(inout e, second.as_str()).as_str()).as_str().eq("828684be5886a8eb10649cbf"))
+    let third = ":method=GET;:scheme=https;:path=/index.html;:authority=www.example.com;custom-key=custom-value"
+    assert(hex(pack(inout e, third).as_str()).as_str().eq("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"))
+
+    e = hpack_encoder_new()
+    hpack_set_limit(inout e, 256)
+    let rest = "cache-control=private;date=Mon, 21 Oct 2013 20:13:21 GMT;location=https://www.example.com"
+    assert(hex(pack(inout e, String.concat(":status=302;", rest).as_str()).as_str()).as_str().eq("3fe101488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3"))
+    assert(hex(pack(inout e, String.concat(":status=307;", rest).as_str()).as_str()).as_str().eq("4883640effc1c0bf"))
+}
+
+// Both sides stay in step while fields come, go and get pushed out, and the limit changes.
+@test
+fn test_hpack_sides_stay_in_step() {
+    let mut e = hpack_encoder_new()
+    let mut d = hpack_decoder_new()
+    let mut state: u64 = 7
+    for round in 0..2000 {
+        let mut fields: Vec<HttpHeader> = []
+        for _ in 0..round % 7 + 1 {
+            state = state * 48271 % 2147483647
+            let name = String.concat("x-", (state % 40).to_string().as_str())
+            let mut value = StringBuilder.new()
+            for i in 0..state % 97 {
+                value.push_byte(u8.from_u64((state * (i + 3) + i * i) % 256))
+            }
+            fields.push(HttpHeader(name: if state % 11 == 0 { "set-cookie".to_string() } else { name }, value: value.finish()))
+        }
+        if round % 50 == 49 {
+            hpack_set_limit(inout e, i64.from_u64(state % 5000))
+            hpack_set_limit(inout e, i64.from_u64(state * 7 % 5000))
+        }
+        let mut is_cut = false
+        match hpack_decode(inout d, hpack_encode(inout e, fields).as_str(), 1000000, inout is_cut) {
+            Some(back) => {
+                assert(back.len() == fields.len())
+                for i in 0..fields.len() {
+                    assert(back[i].name.as_str().eq(fields[i].name.as_str()))
+                    assert(back[i].value.as_str().eq(fields[i].value.as_str()))
+                }
+            },
+            None => assert(false),
+        }
+        assert(d.table.size == e.table.size && d.table.fields.len() == e.table.fields.len())
+    }
 }

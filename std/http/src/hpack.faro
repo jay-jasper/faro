@@ -39,18 +39,48 @@ static HPACK_LENGTHS: static Slice<u8> = [
     30,
 ]
 
-// What a decoder of one connection remembers.
-pub struct HpackDecoder {
+// The fields that both sides of a connection remember.
+struct HpackTable {
     // The newest field is the last.
     fields: Vec<HttpHeader>,
     // By the count of RFC 7541, 4.1: 32 for each field.
     size: usize,
     limit: usize,
+}
+
+pub struct HpackDecoder {
+    table: HpackTable,
     // For codes of each length: the first code, how many there are, and where their bytes start.
     first: Vec<i64>,
     count: Vec<i64>,
     start: Vec<i64>,
     bytes: Vec<i64>,
+}
+
+pub struct HpackEncoder {
+    table: HpackTable,
+    // The code of each byte.
+    codes: Vec<u64>,
+    // The smallest limit since the last block, or -1 if it did not change. The other side has to hear of it.
+    lowest: i64,
+}
+
+fn hpack_table_new() -> HpackTable uses [Alloc] {
+    return HpackTable(fields: [], size: 0, limit: 4096)
+}
+
+fn hpack_encoder_new() -> HpackEncoder uses [Alloc] {
+    let d = hpack_decoder_new()
+    let mut codes: Vec<u64> = []
+    for _ in 0..257 {
+        codes.push(0)
+    }
+    for len in 0..31 {
+        for i in 0..d.count[len] {
+            codes[usize.from_i64(d.bytes[usize.from_i64(d.start[len] + i)])] = u64.from_i64(d.first[len] + i)
+        }
+    }
+    return HpackEncoder(table: hpack_table_new(), codes: codes, lowest: -1)
 }
 
 fn hpack_decoder_new() -> HpackDecoder uses [Alloc] {
@@ -71,7 +101,7 @@ fn hpack_decoder_new() -> HpackDecoder uses [Alloc] {
         }
         count.push(i64.from_usize(bytes.len()) - start[len])
     }
-    return HpackDecoder(fields: [], size: 0, limit: 4096, first: first, count: count, start: start, bytes: bytes)
+    return HpackDecoder(table: hpack_table_new(), first: first, count: count, start: start, bytes: bytes)
 }
 
 // Text in the Huffman code, or none if it is not valid.
@@ -152,7 +182,7 @@ fn hpack_text(d: HpackDecoder, src: str, inout pos: usize) -> Option<String> use
     return if is_huffman { hpack_huffman(d, raw.as_str()) } else { Some(raw) }
 }
 
-fn hpack_field(d: HpackDecoder, index: i64) -> Option<HttpHeader> uses [Alloc] {
+fn hpack_field(t: HpackTable, index: i64) -> Option<HttpHeader> uses [Alloc] {
     if index < 1 {
         return None
     }
@@ -162,21 +192,30 @@ fn hpack_field(d: HpackDecoder, index: i64) -> Option<HttpHeader> uses [Alloc] {
         return Some(HttpHeader(name: name.to_string(), value: value.to_string()))
     }
     let back = usize.from_i64(index - n)
-    return if back > d.fields.len() { None } else { Some(d.fields[d.fields.len() - back]) }
+    return if back > t.fields.len() { None } else { Some(t.fields[t.fields.len() - back]) }
 }
 
-fn hpack_shrink(inout d: HpackDecoder, room: usize) uses [Alloc] {
+fn hpack_shrink(inout t: HpackTable, room: usize) uses [Alloc] {
     let mut n: usize = 0
-    while d.size + room > d.limit && n < d.fields.len() {
-        d.size = d.size - d.fields[n].name.len() - d.fields[n].value.len() - 32
+    while t.size + room > t.limit && n < t.fields.len() {
+        t.size = t.size - t.fields[n].name.len() - t.fields[n].value.len() - 32
         n = n + 1
     }
     if n > 0 {
         let mut rest: Vec<HttpHeader> = []
-        for i in n..d.fields.len() {
-            rest.push(d.fields[i])
+        for i in n..t.fields.len() {
+            rest.push(t.fields[i])
         }
-        d.fields = rest
+        t.fields = rest
+    }
+}
+
+fn hpack_remember(inout t: HpackTable, field: HttpHeader) uses [Alloc] {
+    let size = field.name.len() + field.value.len() + 32
+    hpack_shrink(inout t, size)
+    if size <= t.limit {
+        t.fields.push(field)
+        t.size = t.size + size
     }
 }
 
@@ -194,15 +233,15 @@ fn hpack_decode(inout d: HpackDecoder, src: str, max: usize, inout is_cut: bool)
             if size < 0 || size > 4096 || total > 0 {
                 return None
             }
-            d.limit = usize.from_i64(size)
-            hpack_shrink(inout d, 0)
+            d.table.limit = usize.from_i64(size)
+            hpack_shrink(inout d.table, 0)
             continue
         }
         let index = hpack_number(src, inout pos, if b >= 0x80 { 7 } else if b >= 0x40 { 6 } else { 4 })
         let mut name = "".to_string()
         let mut value = "".to_string()
         if index != 0 || b >= 0x80 {
-            match hpack_field(d, index) {
+            match hpack_field(d.table, index) {
                 Some(f) => {
                     name = f.name
                     value = f.value
@@ -224,11 +263,7 @@ fn hpack_decode(inout d: HpackDecoder, src: str, max: usize, inout is_cut: bool)
         let field = HttpHeader(name: name, value: value)
         let size = name.len() + value.len() + 32
         if b >= 0x40 && b < 0x80 {
-            hpack_shrink(inout d, size)
-            if size <= d.limit {
-                d.fields.push(field)
-                d.size = d.size + size
-            }
+            hpack_remember(inout d.table, field)
         }
         total = total + size
         if total > max {
@@ -258,35 +293,98 @@ fn hpack_put_number(inout out: StringBuilder, first: i64, bits: i64, value: i64)
     out.push_byte(u8.from_i64(rest))
 }
 
-// Writes the fields without a table of its own, so that nothing has to stay in step between streams.
-// shortcut: no Huffman code and no dynamic table; repeated headers cost their full length each time.
-fn hpack_encode(fields: Vec<HttpHeader>) -> String uses [Alloc] {
+fn hpack_put_text(e: HpackEncoder, inout out: StringBuilder, text: str) uses [Alloc] {
+    let mut bits: usize = 0
+    for b in text.bytes() {
+        bits = bits + usize.from_u8(HPACK_LENGTHS[usize.from_u8(b)])
+    }
+    let short = (bits + 7) / 8
+    if short > text.len() || text.is_empty() {
+        hpack_put_number(inout out, 0, 7, i64.from_usize(text.len()))
+        out.push_str(text)
+        return
+    }
+    hpack_put_number(inout out, 0x80, 7, i64.from_usize(short))
+    // Bits that do not fill a byte yet.
+    let mut rest: u64 = 0
+    let mut n: u64 = 0
+    for b in text.bytes() {
+        let len = u64.from_u8(HPACK_LENGTHS[usize.from_u8(b)])
+        rest = (rest << len) | e.codes[usize.from_u8(b)]
+        n = n + len
+        while n >= 8 {
+            n = n - 8
+            out.push_byte(u8.from_u64(rest >> n))
+            rest = rest & ((1 << n) - 1)
+        }
+    }
+    if n > 0 {
+        // Filled up with ones, the start of the end mark.
+        out.push_byte(u8.from_u64((rest << (8 - n)) | ((1 << (8 - n)) - 1)))
+    }
+}
+
+// The other side remembers no more than that from now on.
+fn hpack_set_limit(inout e: HpackEncoder, limit: i64) uses [Alloc] {
+    // More is allowed, but costs time and memory for each connection.
+    let new = if limit > 4096 { 4096 } else { limit }
+    if e.lowest < 0 && new == i64.from_usize(e.table.limit) {
+        return
+    }
+    e.table.limit = usize.from_i64(new)
+    e.lowest = if e.lowest < 0 || new < e.lowest { new } else { e.lowest }
+    hpack_shrink(inout e.table, 0)
+}
+
+// One header block. The other side has to get the blocks in the order in which they are made.
+fn hpack_encode(inout e: HpackEncoder, fields: Vec<HttpHeader>) -> String uses [Alloc] {
     let mut out = StringBuilder.new()
+    if e.lowest >= 0 {
+        let limit = i64.from_usize(e.table.limit)
+        if e.lowest < limit {
+            hpack_put_number(inout out, 0x20, 5, e.lowest)
+        }
+        hpack_put_number(inout out, 0x20, 5, limit)
+        e.lowest = -1
+    }
     for f in fields {
+        let name = f.name.as_str()
         let mut name_at: i64 = 0
         let mut both_at: i64 = 0
         for i in 0..HPACK_FIELDS.len() {
-            let (name, value) = HPACK_FIELDS[i]
-            if name.eq(f.name.as_str()) {
-                if name_at == 0 {
-                    name_at = i64.from_usize(i) + 1
-                }
-                if value.eq(f.value.as_str()) {
-                    both_at = i64.from_usize(i) + 1
-                }
+            let (known, value) = HPACK_FIELDS[i]
+            if known.eq(name) {
+                name_at = if name_at == 0 { i64.from_usize(i) + 1 } else { name_at }
+                both_at = if value.eq(f.value.as_str()) { i64.from_usize(i) + 1 } else { both_at }
+            }
+        }
+        for i in 0..e.table.fields.len() {
+            if both_at == 0 && e.table.fields[i].name.as_str().eq(name) {
+                let at = i64.from_usize(HPACK_FIELDS.len() + e.table.fields.len() - i)
+                name_at = if name_at == 0 { at } else { name_at }
+                both_at = if e.table.fields[i].value.as_str().eq(f.value.as_str()) { at } else { 0 }
             }
         }
         if both_at > 0 {
             hpack_put_number(inout out, 0x80, 7, both_at)
             continue
         }
-        hpack_put_number(inout out, 0, 4, name_at)
-        if name_at == 0 {
-            hpack_put_number(inout out, 0, 7, i64.from_usize(f.name.len()))
-            out.push_str(f.name.as_str())
+        // A secret stays out of the table: whoever can add fields of their own could guess it from the
+        // sizes (RFC 7541, 7.1). A value that hardly comes again only pushes others out.
+        let is_secret = name.eq("set-cookie") || name.eq("authorization") || name.eq("cookie")
+        let is_once = name.eq("content-length") || name.eq("etag") || (name.len() + f.value.len() + 32) * 2 > e.table.limit
+        if is_secret || is_once {
+            hpack_put_number(inout out, if is_secret { 0x10 } else { 0 }, 4, name_at)
+        } else {
+            hpack_put_number(inout out, 0x40, 6, name_at)
         }
-        hpack_put_number(inout out, 0, 7, i64.from_usize(f.value.len()))
-        out.push_str(f.value.as_str())
+        if name_at == 0 {
+            hpack_put_text(e, inout out, name)
+        }
+        hpack_put_text(e, inout out, f.value.as_str())
+        if !is_secret && !is_once {
+            hpack_remember(inout e.table, f)
+        }
     }
     return out.finish()
 }

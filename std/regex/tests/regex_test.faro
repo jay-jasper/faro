@@ -124,3 +124,71 @@ fn test_regex_redos_linear_time() {
     assert(elapsed_ms_total < 500)
     assert(t1 >= t0)
 }
+
+// The groups as "0-3 1-2 -", with "-" for one that took no part.
+fn regex_test_groups(pattern: str, text: str) -> String uses [Alloc] {
+    let mut parts = StringBuilder.new()
+    for m in regex_captures(pattern, text) {
+        if parts.len() > 0 {
+            parts.push_byte(0x20)
+        }
+        parts.push_str(if m.matched { String.concat([m.start.to_string().as_str(), "-", m.end.to_string().as_str()]) } else { "-".to_string() }.as_str())
+    }
+    return parts.finish()
+}
+
+@test
+fn test_regex_groups() {
+    let m = regex_captures("(\\w+)@(\\w+)\\.com", "write to ann@example.com today")
+    assert(m.len() == 3)
+    assert(m[0].text.as_str().eq("ann@example.com") && m[0].start == 9)
+    assert(m[1].text.as_str().eq("ann") && m[2].text.as_str().eq("example"))
+    for c in [
+        ("a", "b", ""), ("a", "ba", "1-2"), ("(a)|(b)", "b", "0-1 - 0-1"), ("(a*)(a*)", "aaa", "0-3 0-3 3-3"),
+        ("(a+)(a+)", "aaa", "0-3 0-2 2-3"), ("(a?)(ab)?", "ab", "0-2 0-0 0-2"), ("(ab|a)(bc)?", "abc", "0-3 0-1 1-3"),
+        ("((a)|b)+", "ab", "0-2 1-2 0-1"), ("(?:a|b)+(c)", "abc", "0-3 2-3"), ("(a*)*", "aa", "0-2 0-2"),
+        ("()", "", "0-0 0-0"), ("(a*)+$", "baa", "1-3 1-3"), ("^(.*):(.*)$", "a:b:c", "0-5 0-3 4-5"),
+        ("(((x)))", "zx", "1-2 1-2 1-2 1-2"), ("(a", "a", ""),
+    ] {
+        let (pattern, text, want) = c
+        assert(regex_test_groups(pattern, text).as_str().eq(want))
+    }
+    assert(regex_is_valid("(?:a)") && !regex_is_valid("(?a)") && !regex_is_valid("(a"))
+}
+
+@test
+fn test_regex_replace_and_split() {
+    for c in [
+        ("\\d+", "a1b22c", "#", "a#b#c"), ("(\\w+) (\\w+)", "hello world", "$2 $1", "world hello"),
+        ("(\\d)", "5", "${1}0 $10 $$1 $x $", "50  $1 $x $"), ("a*", "bab", "-", "-b--b-"), ("", "你好", "|", "|你|好|"),
+        ("好", "你好!", "们", "你们!"), ("x", "abc", "y", "abc"), ("(a", "(a", "y", "(a"), ("(a)|b", "ab", "[$1]", "[a][]"),
+    ] {
+        let (pattern, text, with, want) = c
+        assert(regex_replace_all(pattern, text, with).as_str().eq(want))
+    }
+    for c in [
+        (",\\s*", "a, b,c,", "a|b|c|"), (",", "", ""), (",", "abc", "abc"), ("", "你好", "你|好"), ("(,)", ",a", "|a"),
+    ] {
+        let (pattern, text, want) = c
+        let mut joined = StringBuilder.new()
+        for part in regex_split(pattern, text) {
+            joined.push_str(part.as_str())
+            joined.push_byte(0x7C)
+        }
+        assert(joined.finish().as_str().eq(String.concat(want, "|").as_str()))
+    }
+}
+
+// Twice the text takes about twice the time, also with groups.
+@test
+fn test_regex_groups_take_linear_time() {
+    let mut text = StringBuilder.new()
+    for _ in 0..20000 {
+        text.push_byte(0x61)
+    }
+    let all = text.finish()
+    let begin = Clock.monotonic_ns()
+    assert(regex_captures("^(a+)+(a?)*(a*)*$", all.as_str()).len() == 4)
+    assert(regex_captures("^(a+)+b$", all.as_str()).is_empty())
+    assert(Clock.monotonic_ns() - begin < 2000000000)
+}

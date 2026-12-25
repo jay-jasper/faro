@@ -1,3 +1,6 @@
+// shortcut: `.` and `[...]` match one byte, so half of a letter such as `é`; make states for whole
+// characters when patterns are for other texts than ASCII.
+
 pub struct RegexMatch {
     pub matched: bool,
     pub start: i64,
@@ -14,6 +17,8 @@ enum NfaOp {
     Class,
     AnchorStart,
     AnchorEnd,
+    // Notes the place in the text as the start or end of a group.
+    Save(i64),
 }
 
 struct CharClass {
@@ -36,6 +41,8 @@ struct Nfa {
     start: i64,
     states: Vec<NfaState>,
     classes: Vec<CharClass>,
+    // How many groups there are, with the whole match.
+    groups: usize,
 }
 
 struct Frag {
@@ -48,6 +55,7 @@ struct RegexParser {
     ok: bool,
     states: Vec<NfaState>,
     classes: Vec<CharClass>,
+    groups: usize,
 }
 
 fn cc_empty() -> CharClass {
@@ -305,7 +313,14 @@ fn parse_atom(pat: str, inout p: RegexParser) -> Frag {
     let b = pat.byte_at(p.pos)
     if b == 0x28 {
         p.pos = p.pos + 1
-        let inner = parse_expr(pat, inout p)
+        let is_group = !(p.pos + 1 < n && pat.byte_at(p.pos) == 0x3F && pat.byte_at(p.pos + 1) == 0x3A)
+        let slot = i64.from_usize(p.groups) * 2
+        if is_group {
+            p.groups = p.groups + 1
+        } else {
+            p.pos = p.pos + 2
+        }
+        let mut inner = parse_expr(pat, inout p)
         if !p.ok {
             return inner
         }
@@ -314,6 +329,11 @@ fn parse_atom(pat: str, inout p: RegexParser) -> Frag {
             return nfa_frag_empty(inout p)
         }
         p.pos = p.pos + 1
+        if is_group {
+            let from = nfa_frag_single(inout p, NfaOp.Save(slot), 0, -1)
+            let to = nfa_frag_single(inout p, NfaOp.Save(slot + 1), 0, -1)
+            inner = nfa_frag_concat(inout p, nfa_frag_concat(inout p, from, inner), to)
+        }
         return inner
     }
     if b == 0x5B {
@@ -451,6 +471,7 @@ fn compile_nfa(pattern: str) -> Nfa uses [Alloc] {
         ok: true,
         states: Vec.new(),
         classes: Vec.new(),
+        groups: 1,
     )
     let root = parse_expr(pattern, inout p)
     if !p.ok || p.pos != pattern.len() {
@@ -459,6 +480,7 @@ fn compile_nfa(pattern: str) -> Nfa uses [Alloc] {
             start: -1,
             states: p.states,
             classes: p.classes,
+            groups: p.groups,
         )
     }
     let match_id = nfa_add_state(inout p, NfaOp.Match, 0, -1, -1, -1)
@@ -468,6 +490,7 @@ fn compile_nfa(pattern: str) -> Nfa uses [Alloc] {
         start: root.start,
         states: p.states,
         classes: p.classes,
+        groups: p.groups,
     )
 }
 
@@ -491,6 +514,7 @@ fn nfa_push_state(
             NfaOp.Jump => stack.push(sid),
             NfaOp.AnchorStart => stack.push(sid),
             NfaOp.AnchorEnd => stack.push(sid),
+            NfaOp.Save(_) => stack.push(sid),
             _ => {},
         }
         return
@@ -502,6 +526,7 @@ fn nfa_push_state(
         NfaOp.Jump => stack.push(sid),
         NfaOp.AnchorStart => stack.push(sid),
         NfaOp.AnchorEnd => stack.push(sid),
+        NfaOp.Save(_) => stack.push(sid),
         _ => list.push(sid),
     }
 }
@@ -543,7 +568,7 @@ fn nfa_add_epsilon(
                     nfa_push_state(nfa, usize.from_i64(st.out2), cstart, gen_id, inout list, inout gen, inout starts, inout stack)
                 }
             },
-            NfaOp.Jump => {
+            NfaOp.Jump | NfaOp.Save(_) => {
                 if st.out1 >= 0 {
                     nfa_push_state(nfa, usize.from_i64(st.out1), cstart, gen_id, inout list, inout gen, inout starts, inout stack)
                 }
@@ -727,6 +752,239 @@ fn nfa_find_from(nfa: Nfa, text: str, search_from: usize, stop_on_first: bool) -
     return MatchSpan(matched: true, start: best_start, end: best_end)
 }
 
+// The threads of a search that notes groups, the preferred one first. Each has a row in `caps`.
+struct CapList {
+    sids: Vec<usize>,
+    caps: Vec<i64>,
+}
+
+// Adds what can be reached from `entry` without reading a byte. `row` is where the thread has been.
+fn nfa_add_caps(nfa: Nfa, entry: usize, pos: usize, text_len: usize, gen_id: i64, inout gen: Vec<i64>, inout row: Vec<i64>, inout list: CapList) {
+    // A state to go to, or a place of `row` to set back once the states after it are done.
+    let mut todo: Vec<(i64, i64)> = [(i64.from_usize(entry), -1)]
+    while true {
+        match todo.pop() {
+            Some(next) => {
+                let (at, old_slot) = next
+                if old_slot >= 0 {
+                    row[usize.from_i64(old_slot)] = at
+                    continue
+                }
+                let sid = usize.from_i64(at)
+                if at < 0 || gen[sid] == gen_id {
+                    continue
+                }
+                gen[sid] = gen_id
+                let st = nfa.states[sid]
+                match st.op {
+                    NfaOp.Split => {
+                        todo.push((st.out2, -1))
+                        todo.push((st.out1, -1))
+                    },
+                    NfaOp.Jump => todo.push((st.out1, -1)),
+                    NfaOp.Save(slot) => {
+                        todo.push((row[usize.from_i64(slot)], slot))
+                        todo.push((st.out1, -1))
+                        row[usize.from_i64(slot)] = i64.from_usize(pos)
+                    },
+                    NfaOp.AnchorStart => {
+                        if pos == 0 {
+                            todo.push((st.out1, -1))
+                        }
+                    },
+                    NfaOp.AnchorEnd => {
+                        if pos == text_len {
+                            todo.push((st.out1, -1))
+                        }
+                    },
+                    _ => {
+                        list.sids.push(sid)
+                        for v in row {
+                            list.caps.push(v)
+                        }
+                    },
+                }
+            },
+            None => return,
+        }
+    }
+}
+
+// Where the groups are in a match that is known to go from `span.start` to `span.end`: a start and an
+// end for each, or -1. Of several ways to match, the one that takes the left side of each `|` and as
+// much as it can for each repetition.
+fn nfa_groups(nfa: Nfa, text: str, span: MatchSpan) -> Vec<i64> uses [Alloc] {
+    let width = nfa.groups * 2
+    let mut row: Vec<i64> = []
+    for _ in 0..width {
+        row.push(-1)
+    }
+    let mut gen: Vec<i64> = []
+    for _ in 0..nfa.states.len() {
+        gen.push(-1)
+    }
+    let end = usize.from_i64(span.end)
+    let mut pos = usize.from_i64(span.start)
+    let mut now = CapList(sids: [], caps: [])
+    nfa_add_caps(nfa, usize.from_i64(nfa.start), pos, text.len(), i64.from_usize(pos), inout gen, inout row, inout now)
+    while pos < end {
+        let b = text.byte_at(pos)
+        pos = pos + 1
+        let mut next = CapList(sids: [], caps: [])
+        for i in 0..now.sids.len() {
+            let st = nfa.states[now.sids[i]]
+            let is_ok = match st.op {
+                NfaOp.Literal => b == st.lit,
+                NfaOp.Any => b != 0x0A,
+                NfaOp.Class => cc_contains(nfa.classes[usize.from_i64(st.class_idx)], b),
+                _ => false,
+            }
+            if is_ok {
+                for k in 0..width {
+                    row[k] = now.caps[i * width + k]
+                }
+                nfa_add_caps(nfa, usize.from_i64(st.out1), pos, text.len(), i64.from_usize(pos), inout gen, inout row, inout next)
+            }
+        }
+        now = next
+    }
+    for i in 0..now.sids.len() {
+        match nfa.states[now.sids[i]].op {
+            NfaOp.Match => {
+                for k in 0..width {
+                    row[k] = now.caps[i * width + k]
+                }
+                row[0] = span.start
+                row[1] = span.end
+                return row
+            },
+            _ => {},
+        }
+    }
+    // Not reached: the search found this match.
+    return []
+}
+
+// All matches from left to right, which do not overlap.
+fn nfa_spans(nfa: Nfa, text: str) -> Vec<MatchSpan> uses [Alloc] {
+    let mut out: Vec<MatchSpan> = []
+    let mut pos: usize = 0
+    while pos <= text.len() {
+        let span = nfa_find_from(nfa, text, pos, false)
+        if !span.matched {
+            break
+        }
+        out.push(span)
+        pos = usize.from_i64(span.end)
+        if span.end == span.start {
+            // Past the next character, not into it.
+            pos = pos + 1
+            while pos < text.len() && text.byte_at(pos) & 0xC0 == 0x80 {
+                pos = pos + 1
+            }
+        }
+    }
+    return out
+}
+
+// False if the other functions would find nothing with this pattern because it has a mistake.
+pub fn regex_is_valid(pattern: str) -> bool uses [Alloc] {
+    return compile_nfa(pattern).ok
+}
+
+// The first match, and after it what each group `(...)` of the pattern matched last. A group that took no
+// part has `matched: false`; a round of a repetition that takes nothing does not count. Empty if nothing
+// matches. `(?:...)` is no group.
+pub fn regex_captures(pattern: str, text: str) -> Vec<RegexMatch> uses [Alloc] {
+    let nfa = compile_nfa(pattern)
+    let mut out: Vec<RegexMatch> = []
+    let span = nfa_find_from(nfa, text, 0, false)
+    if !span.matched {
+        return out
+    }
+    let at = nfa_groups(nfa, text, span)
+    for i in 0..nfa.groups {
+        // The end is missing if a repetition began the group again and gave up.
+        let (from, to): (i64, i64) = (at[i * 2], at[i * 2 + 1])
+        if from < 0 || to < from {
+            out.push(RegexMatch(matched: false, start: -1, end: -1, text: "".to_string()))
+        } else {
+            out.push(RegexMatch(matched: true, start: from, end: to, text: regex_byte_slice(text, usize.from_i64(from), usize.from_i64(to))))
+        }
+    }
+    return out
+}
+
+// The text with `with` in the place of each match. In `with`, `$1` is what the first group matched, `$0`
+// the whole match, `${1}` the same before a digit, and `$$` a dollar sign.
+pub fn regex_replace_all(pattern: str, text: str, with: str) -> String uses [Alloc] {
+    let nfa = compile_nfa(pattern)
+    let mut out = StringBuilder.new()
+    let mut done: usize = 0
+    let has_groups = with.contains("$")
+    for span in nfa_spans(nfa, text) {
+        out.push_bytes(text.bytes()[done..usize.from_i64(span.start)])
+        done = usize.from_i64(span.end)
+        if has_groups {
+            regex_fill(with, text, nfa_groups(nfa, text, span), inout out)
+        } else {
+            out.push_str(with)
+        }
+    }
+    out.push_bytes(text.bytes()[done..text.len()])
+    return out.finish()
+}
+
+fn regex_fill(with: str, text: str, at: Vec<i64>, inout out: StringBuilder) uses [Alloc] {
+    let mut i: usize = 0
+    while i < with.len() {
+        let b = with.byte_at(i)
+        i = i + 1
+        if b != 0x24 || i == with.len() {
+            out.push_byte(b)
+            continue
+        }
+        if with.byte_at(i) == 0x24 {
+            out.push_byte(b)
+            i = i + 1
+            continue
+        }
+        let has_brace = with.byte_at(i) == 0x7B
+        let from = if has_brace { i + 1 } else { i }
+        let mut end = from
+        let mut group: usize = 0
+        while end < with.len() && with.byte_at(end) >= 0x30 && with.byte_at(end) <= 0x39 && group < 100000 {
+            group = group * 10 + usize.from_u8(with.byte_at(end) - 0x30)
+            end = end + 1
+        }
+        if end == from || (has_brace && (end == with.len() || with.byte_at(end) != 0x7D)) {
+            // Not a group, so it stands for itself.
+            out.push_byte(b)
+            continue
+        }
+        i = if has_brace { end + 1 } else { end }
+        if group * 2 < at.len() && at[group * 2] >= 0 && at[group * 2 + 1] >= at[group * 2] {
+            out.push_bytes(text.bytes()[usize.from_i64(at[group * 2])..usize.from_i64(at[group * 2 + 1])])
+        }
+    }
+}
+
+// What lies between the matches. An empty match at the start or the end divides nothing.
+pub fn regex_split(pattern: str, text: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = []
+    let mut done: usize = 0
+    for span in nfa_spans(compile_nfa(pattern), text) {
+        let from = usize.from_i64(span.start)
+        let to = usize.from_i64(span.end)
+        if from < to || (from > 0 && to < text.len()) {
+            out.push(regex_byte_slice(text, done, from))
+            done = to
+        }
+    }
+    out.push(regex_byte_slice(text, done, text.len()))
+    return out
+}
+
 pub fn regex_is_match(pattern: str, text: str) -> bool uses [Alloc] {
     let nfa = compile_nfa(pattern)
     if !nfa.ok {
@@ -765,21 +1023,8 @@ pub fn regex_find_all(pattern: str, text: str) -> Vec<String> uses [Alloc] {
     if !nfa.ok {
         return out
     }
-    let n = text.len()
-    let mut pos: usize = 0
-    while pos <= n {
-        let span = nfa_find_from(nfa, text, pos, false)
-        if !span.matched {
-            break
-        }
-        let ustart = usize.from_i64(span.start)
-        let uend = usize.from_i64(span.end)
-        out.push(regex_byte_slice(text, ustart, uend))
-        if uend > ustart {
-            pos = uend
-        } else {
-            pos = uend + 1
-        }
+    for span in nfa_spans(nfa, text) {
+        out.push(regex_byte_slice(text, usize.from_i64(span.start), usize.from_i64(span.end)))
     }
     return out
 }

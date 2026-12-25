@@ -1012,7 +1012,7 @@ Makes a new file with a name nobody can guess, and gives its path. The caller re
 
 #### `pub struct HpackDecoder`
 
-What a decoder of one connection remembers.
+#### `pub struct HpackEncoder`
 
 #### `pub struct RouteMatch`
 
@@ -1459,6 +1459,33 @@ Windows, so both are refused everywhere.
 - `text: String`
 
 ### Functions
+
+#### `pub fn regex_is_valid(pattern: str) -> bool`
+
+False if the other functions would find nothing with this pattern because it has a mistake.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn regex_captures(pattern: str, text: str) -> Vec<RegexMatch>`
+
+The first match, and after it what each group `(...)` of the pattern matched last. A group that took no
+part has `matched: false`; a round of a repetition that takes nothing does not count. Empty if nothing
+matches. `(?:...)` is no group.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn regex_replace_all(pattern: str, text: str, with: str) -> String`
+
+The text with `with` in the place of each match. In `with`, `$1` is what the first group matched, `$0`
+the whole match, `${1}` the same before a digit, and `$$` a dollar sign.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn regex_split(pattern: str, text: str) -> Vec<String>`
+
+What lies between the matches. An empty match at the start or the end divides nothing.
+
+- Effects: `uses [Alloc]`
 
 #### `pub fn regex_is_match(pattern: str, text: str) -> bool`
 
