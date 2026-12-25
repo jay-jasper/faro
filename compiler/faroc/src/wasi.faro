@@ -1,0 +1,466 @@
+// What a WASI program has in place of the operating system: files, arguments, clocks and random
+// numbers, on the functions of `wasi_snapshot_preview1`. This text is compiled with the program, and
+// `Fs.write(..)` calls its `Fs__write`. Only here the checker lets a function use the raw operations
+// of `wasm_raw_op`, and these three: `__alloc` gives zeroed memory, `__text` makes a text of bytes in
+// memory, and `__text_at` is the address of a text.
+
+const WASI_FILE: static str = "the library for WASI"
+
+pub fn wasi_source() -> SourceFile uses [Alloc] {
+    return SourceFile(path: WASI_FILE.to_string(), pkg: "".to_string(), src: wasi_lib().to_string())
+}
+
+// `u64,u8|i32` for a raw operation, or "".
+fn wasi_raw_sig(name: str) -> String uses [Alloc] {
+    match name {
+        "__alloc" => return "usize|u64".to_string(),
+        "__text" => return "u64,usize|String".to_string(),
+        "__text_at" => return "str|u64".to_string(),
+        _ => {},
+    }
+    let raw = wasm_raw_op(name)
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < raw.len() && raw.byte_at(i) != 0x3A {
+        sb.push_str(if i > 0 { "," } else { "" })
+        sb.push_str(wasi_raw_ty(raw.byte_at(i)))
+        i = i + 1
+    }
+    if raw.len() > 0 {
+        sb.push_str("|")
+        sb.push_str(wasi_raw_ty(raw.byte_at(raw.len() - 1)))
+    }
+    return sb.finish()
+}
+
+fn wasi_raw_ty(code: u8) -> str {
+    let k = wasm_raw_kind(code)
+    return if k == TypeKind.TyUnit { "()" } else { lw_kind_name(k) }
+}
+
+// The addresses 64 to 175 are for answers of the host. 32 to 55 are for standard input: where the
+// bytes are that were read ahead, how many of them are used, and how many there are.
+fn wasi_lib() -> static str {
+    return """
+struct WasiPlace { fd: i32, path: String }
+
+fn __io_err(code: i32) -> IoErr {
+    if code == 44 { return IoErr.NotFound }
+    if code == 2 || code == 63 || code == 76 { return IoErr.PermissionDenied }
+    if code == 20 { return IoErr.AlreadyExists }
+    if code == 28 { return IoErr.InvalidInput }
+    return IoErr.Other
+}
+
+fn __is_ok<T>(r: Result<T, IoErr>) -> bool {
+    return match r { Ok(_) => true, Err(_) => false }
+}
+
+fn __done(code: i32) -> Result<(), IoErr> {
+    if code != 0 { return Err(__io_err(code)) }
+    return Ok(())
+}
+
+fn __low32(at: u64) -> u64 {
+    return __load64(at) & 4294967295
+}
+
+fn __skip_slashes(path: str, from: usize) -> str {
+    let mut i = from
+    while i < path.len() && path.byte_at(i) == 47 { i = i + 1 }
+    return path.slice(i, path.len())
+}
+
+fn __skip_dots(path: str) -> str {
+    let mut rest = path
+    while rest.starts_with("./") { rest = __skip_slashes(rest, 1) }
+    return rest
+}
+
+// How well the directory `name` fits `path`: 0 if it does not, and more for a longer name.
+fn __fit(name: str, path: str) -> usize {
+    if name.eq("/") { return if path.starts_with("/") { 2 } else { 1 } }
+    if name.eq(".") || name.len() == 0 { return if path.starts_with("/") { 0 } else { 2 } }
+    if path.eq(name) || (path.starts_with(name) && path.byte_at(name.len()) == 47) { return name.len() + 2 }
+    return 0
+}
+
+// The name of a directory that the host opened for the program, or None behind the last one.
+fn __opened(fd: i32) -> Option<String> uses [Alloc] {
+    if __fd_prestat_get(fd, 64) != 0 { return None }
+    let n = usize.from_u64(__low32(68))
+    let at = __alloc(n + 16) + 16
+    if __fd_prestat_dir_name(fd, at, u64.from_usize(n)) != 0 { return None }
+    let all = __text(at, n)
+    let mut name = __skip_dots(all.as_str())
+    while name.len() > 1 && name.ends_with("/") { name = name.slice(0, name.len() - 1) }
+    return Some(name.to_string())
+}
+
+// A program sees no more files than those below the directories that the host opened for it.
+fn __place(given: str) -> Result<WasiPlace, IoErr> uses [Alloc] {
+    for b in given.bytes() {
+        if b == 0 { return Err(IoErr.InvalidInput) }
+    }
+    if given.len() == 0 { return Err(IoErr.NotFound) }
+    let path = __skip_dots(given)
+    let mut best: usize = 0
+    let mut out = WasiPlace(fd: 0, path: ".".to_string())
+    let mut fd: i32 = 3
+    while true {
+        match __opened(fd) {
+            Some(dir) => {
+                let name = dir.as_str()
+                let fit = __fit(name, path)
+                if fit > best {
+                    best = fit
+                    let rest = __skip_slashes(path, if fit > 2 { name.len() } else { 0 })
+                    out = WasiPlace(fd: fd, path: if rest.len() == 0 { ".".to_string() } else { rest.to_string() })
+                }
+            },
+            None => break,
+        }
+        fd = fd + 1
+    }
+    if best == 0 { return Err(IoErr.NotFound) }
+    return Ok(out)
+}
+
+fn __path_len(p: WasiPlace) -> u64 {
+    return u64.from_usize(p.path.len())
+}
+
+// `how`: 1 creates the file, 2 wants a directory, 4 refuses a file that is there, and 8 empties it.
+// `rights`: 2 reads, 64 writes, 16384 lists, and 2097152 asks for the size.
+fn __open(path: str, how: i32, rights: u64, flags: i32) -> Result<i32, IoErr> uses [Alloc] {
+    let p = __place(path)?
+    // A link in the place of a new file is a file that is there.
+    let code = __path_open(p.fd, if how == 5 { 0 } else { 1 }, __text_at(p.path.as_str()), __path_len(p), how, rights, 0, flags, 64)
+    if code != 0 { return Err(__io_err(code)) }
+    return Ok(i32.from_u64(__low32(64)))
+}
+
+fn __close(fd: i32) {
+    let _ = __fd_close(fd)
+}
+
+fn __stat(path: str) -> Result<(), IoErr> uses [Alloc] {
+    let p = __place(path)?
+    return __done(__path_filestat_get(p.fd, 1, __text_at(p.path.as_str()), __path_len(p), 64))
+}
+
+// Reads at most `most` bytes, from where the file is or from place `from`.
+fn __read_all(fd: i32, from: Option<i64>, most: usize) -> Result<String, IoErr> uses [Alloc] {
+    let mut out = StringBuilder.new()
+    let mut room: usize = 65536
+    if __fd_filestat_get(fd, 64) == 0 && __load64(96) < 65535 { room = usize.from_u64(__load64(96)) + 1 }
+    let at = __alloc(room + 16) + 16
+    while out.len() < most {
+        let want = if most - out.len() < room { most - out.len() } else { room }
+        __store64(16, at | (u64.from_usize(want) << 32))
+        let mut code: i32 = 0
+        match from {
+            Some(start) => { code = __fd_pread(fd, 16, 1, u64.from_i64(start + i64.from_usize(out.len())), 24) },
+            None => { code = __fd_read(fd, 16, 1, 24) },
+        }
+        if code != 0 { return Err(__io_err(code)) }
+        let got = usize.from_u64(__low32(24))
+        if got == 0 { break }
+        out.push_str(__text(at, got).as_str())
+    }
+    return Ok(out.finish())
+}
+
+fn __write_all(fd: i32, s: str) -> i32 {
+    let mut at = __text_at(s)
+    let mut left = u64.from_usize(s.len())
+    while left > 0 {
+        __store64(16, at | (left << 32))
+        let code = __fd_write(fd, 16, 1, 24)
+        if code != 0 { return code }
+        let done = __low32(24)
+        if done == 0 { return 29 }
+        at = at + done
+        left = left - done
+    }
+    return 0
+}
+
+fn __put(path: str, content: str, how: i32, flags: i32) -> Result<(), IoErr> uses [Alloc] {
+    let fd = __open(path, how, 64, flags)?
+    let code = __write_all(fd, content)
+    __close(fd)
+    if code != 0 && how == 5 {
+        let _ = Fs__remove_file(path)
+    }
+    return __done(code)
+}
+
+fn Fs__read_to_string(path: str) -> Result<String, IoErr> uses [Alloc] {
+    let fd = __open(path, 0, 2097154, 0)?
+    let out = __read_all(fd, None, 4294967295)
+    __close(fd)
+    return out
+}
+
+fn Fs__read_at(path: str, from: i64, most: usize) -> Result<String, IoErr> uses [Alloc] {
+    if from < 0 { return Err(IoErr.InvalidInput) }
+    let fd = __open(path, 0, 2097158, 0)?
+    let out = __read_all(fd, Some(from), most)
+    __close(fd)
+    return out
+}
+
+fn Fs__write(path: str, content: str) -> Result<(), IoErr> uses [Alloc] { return __put(path, content, 9, 0) }
+fn Fs__append(path: str, content: str) -> Result<(), IoErr> uses [Alloc] { return __put(path, content, 1, 1) }
+fn Fs__create_new(path: str, content: str) -> Result<(), IoErr> uses [Alloc] { return __put(path, content, 5, 0) }
+
+fn Fs__exists(path: str) -> bool uses [Alloc] { return __is_ok(__stat(path)) }
+fn Fs__is_dir(path: str) -> bool uses [Alloc] { return __is_ok(__stat(path)) && __load8(80) == 3 }
+
+fn Fs__file_size(path: str) -> Result<i64, IoErr> uses [Alloc] {
+    __stat(path)?
+    return Ok(i64.from_u64(__load64(96)))
+}
+
+fn Fs__modified_ms(path: str) -> Result<i64, IoErr> uses [Alloc] {
+    __stat(path)?
+    return Ok(i64.from_u64(__load64(112) / 1000000))
+}
+
+// Files have no modes here.
+fn Fs__mode(path: str) -> Result<i64, IoErr> uses [Alloc] {
+    __stat(path)?
+    return Err(IoErr.Other)
+}
+
+fn Fs__set_mode(path: str, mode: i64) -> Result<(), IoErr> uses [Alloc] {
+    if mode < 0 || mode > 4095 { return Err(IoErr.InvalidInput) }
+    __stat(path)?
+    return Err(IoErr.Other)
+}
+
+fn Fs__remove_file(path: str) -> Result<(), IoErr> uses [Alloc] {
+    let p = __place(path)?
+    return __done(__path_unlink_file(p.fd, __text_at(p.path.as_str()), __path_len(p)))
+}
+
+fn Fs__remove_dir(path: str) -> Result<(), IoErr> uses [Alloc] {
+    let p = __place(path)?
+    return __done(__path_remove_directory(p.fd, __text_at(p.path.as_str()), __path_len(p)))
+}
+
+fn Fs__rename(from: str, to: str) -> Result<(), IoErr> uses [Alloc] {
+    let a = __place(from)?
+    let b = __place(to)?
+    return __done(__path_rename(a.fd, __text_at(a.path.as_str()), __path_len(a), b.fd, __text_at(b.path.as_str()), __path_len(b)))
+}
+
+fn __make_dir(path: str) -> Result<(), IoErr> uses [Alloc] {
+    if Fs__is_dir(path) { return Ok(()) }
+    let p = __place(path)?
+    return __done(__path_create_directory(p.fd, __text_at(p.path.as_str()), __path_len(p)))
+}
+
+fn Fs__create_dir_all(path: str) -> Result<(), IoErr> uses [Alloc] {
+    if path.len() == 0 { return Err(IoErr.InvalidInput) }
+    for i in 1..path.len() {
+        if path.byte_at(i) == 47 && path.byte_at(i - 1) != 47 {
+            // What lies above the directories of the host cannot be seen, and need not be made.
+            let above = path.slice(0, i)
+            if __is_ok(__place(above)) { __make_dir(above)? }
+        }
+    }
+    return __make_dir(path)
+}
+
+fn __before(a: str, b: str) -> bool {
+    let mut i: usize = 0
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) { return a.byte_at(i) < b.byte_at(i) }
+        i = i + 1
+    }
+    return a.len() < b.len()
+}
+
+fn __in_order(names: Vec<String>) -> Vec<String> uses [Alloc] {
+    let n = names.len()
+    if n < 2 { return names }
+    let mut a: Vec<String> = Vec.new()
+    let mut b: Vec<String> = Vec.new()
+    for i in 0..n {
+        if i < n / 2 { a.push(names[i]) } else { b.push(names[i]) }
+    }
+    a = __in_order(a)
+    b = __in_order(b)
+    let mut out: Vec<String> = Vec.new()
+    let mut i: usize = 0
+    let mut j: usize = 0
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && !__before(b[j].as_str(), a[i].as_str())) {
+            out.push(a[i])
+            i = i + 1
+        } else {
+            out.push(b[j])
+            j = j + 1
+        }
+    }
+    return out
+}
+
+fn Fs__read_dir(path: str) -> Result<Vec<String>, IoErr> uses [Alloc] {
+    let fd = __open(path, 2, 16384, 0)?
+    let mut names: Vec<String> = Vec.new()
+    let mut room: u64 = 4096
+    let mut at = __alloc(usize.from_u64(room))
+    let mut next: u64 = 0
+    while true {
+        let code = __fd_readdir(fd, at, room, next, 24)
+        if code != 0 {
+            __close(fd)
+            return Err(__io_err(code))
+        }
+        let got = __low32(24)
+        let mut i: u64 = 0
+        let mut n_whole: usize = 0
+        // An entry is where the next one is, two words, the length and the kind; and then the name.
+        while i + 24 <= got && i + 24 + __low32(at + i + 16) <= got {
+            let len = __low32(at + i + 16)
+            let name = __text(at + i + 24, usize.from_u64(len)).as_str().to_string()
+            next = __load64(at + i)
+            if !name.as_str().eq(".") && !name.as_str().eq("..") {
+                let mut own = StringBuilder.new()
+                own.push_str(name.as_str())
+                names.push(own.finish())
+            }
+            i = i + 24 + len
+            n_whole = n_whole + 1
+        }
+        if got < room { break }
+        if n_whole == 0 {
+            room = room * 2
+            at = __alloc(usize.from_u64(room))
+        }
+    }
+    __close(fd)
+    return Ok(__in_order(names))
+}
+
+// The texts that the host gives, each with a zero behind it.
+fn __host_texts(is_args: bool) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    if (if is_args { __args_sizes_get(64, 72) } else { __environ_sizes_get(64, 72) }) != 0 { return out }
+    let n = __low32(64)
+    let list = __alloc(usize.from_u64(n * 4 + 8))
+    let bytes = __alloc(usize.from_u64(__low32(72) + 8))
+    if (if is_args { __args_get(list, bytes) } else { __environ_get(list, bytes) }) != 0 { return out }
+    for i in 0..n {
+        let at = __low32(list + i * 4)
+        let mut len: usize = 0
+        while __load8(at + u64.from_usize(len)) != 0 { len = len + 1 }
+        let mut own = StringBuilder.new()
+        own.push_str(__text(at, len).as_str())
+        out.push(own.finish())
+    }
+    return out
+}
+
+fn Env__args() -> Vec<String> uses [Alloc] { return __host_texts(true) }
+
+fn Env__var(name: str) -> Option<String> uses [Alloc] {
+    if name.len() == 0 { return None }
+    for item in __host_texts(false) {
+        let s = item.as_str()
+        if s.len() > name.len() && s.starts_with(name) && s.byte_at(name.len()) == 61 {
+            return Some(s.slice(name.len() + 1, s.len()).to_string())
+        }
+    }
+    return None
+}
+
+fn Env__temp_dir() -> String uses [Alloc] {
+    match Env__var("TMPDIR") {
+        Some(dir) => { if dir.len() > 0 { return dir } },
+        None => {},
+    }
+    return "/tmp".to_string()
+}
+
+// There is none, but paths that start with one of these two are found.
+fn Env__current_dir() -> Result<String, IoErr> uses [Alloc] {
+    return Ok(if __is_ok(__place("/")) { "/".to_string() } else { ".".to_string() })
+}
+
+fn __time(clock: i32) -> i64 {
+    assert(__clock_time_get(clock, 1000, 64) == 0)
+    return i64.from_u64(__load64(64))
+}
+
+fn Clock__now_unix_ms() -> i64 { return __time(0) / 1000000 }
+fn Clock__monotonic_ns() -> i64 { return __time(1) }
+// The host does not tell the time zone.
+fn Clock__utc_offset_s(at: i64) -> i64 { return at - at }
+
+fn Clock__sleep_ms(ms: i64) {
+    if ms <= 0 { return }
+    __fill(64, 0, 112)
+    __store64(80, 1)
+    __store64(88, if ms > 9000000000000 { 9000000000000000000 } else { u64.from_i64(ms) * 1000000 })
+    assert(__poll_oneoff(64, 128, 1, 24) == 0)
+}
+
+fn Rand__u64() -> u64 {
+    assert(__random_get(64, 8) == 0)
+    return __load64(64)
+}
+
+fn Rand__bytes(n: usize) -> Vec<u8> uses [Alloc] {
+    let mut out: Vec<u8> = Vec.new()
+    let at = __alloc(n + 8)
+    assert(__random_get(at, u64.from_usize(n)) == 0)
+    for i in 0..n { out.push(__load8(at + u64.from_usize(i))) }
+    return out
+}
+
+// Makes sure that there is a byte of standard input to take; false at its end.
+fn __more_input() -> bool uses [Alloc] {
+    if __load64(40) < __load64(48) { return true }
+    if __load64(32) == 0 { __store64(32, __alloc(4096)) }
+    __store64(16, __load64(32) | (4096 << 32))
+    if __fd_read(0, 16, 1, 24) != 0 { return false }
+    __store64(40, 0)
+    __store64(48, __low32(24))
+    return __load64(48) > 0
+}
+
+fn __input_byte() -> u8 {
+    let i = __load64(40)
+    __store64(40, i + 1)
+    return __load8(__load64(32) + i)
+}
+
+fn Io__read_line() -> Option<String> uses [Alloc] {
+    if !__more_input() { return None }
+    let mut out = StringBuilder.new()
+    while __more_input() {
+        let b = __input_byte()
+        if b == 10 { break }
+        out.push_byte(b)
+    }
+    let line = out.finish()
+    let n = line.len()
+    if n > 0 && line.as_str().byte_at(n - 1) == 13 { return Some(line.as_str().slice(0, n - 1).to_string()) }
+    return Some(line)
+}
+
+fn Io__read_exact(n: i64) -> Option<String> uses [Alloc] {
+    if n < 0 { return None }
+    let mut out = StringBuilder.new()
+    while i64.from_usize(out.len()) < n {
+        if !__more_input() { return None }
+        out.push_byte(__input_byte())
+    }
+    return Some(out.finish())
+}
+"""
+}

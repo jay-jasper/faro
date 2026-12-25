@@ -2046,6 +2046,26 @@ fn lw_call_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Ve
         lw_trap(inout prog, cx, inout buf)
         return Vec.new()
     }
+    let raw = if cx.wasi && name.starts_with("__") { wasi_raw_sig(name) } else { "".to_string() }
+    if raw.len() > 0 && ast_str_eq(name, "__text_at") {
+        return lw_one(lw_settled(inout prog, inout cx, args[0], "str", inout buf)[0])
+    }
+    if raw.len() > 0 {
+        let mut vals: Vec<i64> = Vec.new()
+        for a in args {
+            let v = lw_settled(inout prog, inout cx, a, lw_ty(prog, cx, a).as_str(), inout buf)
+            vals.push(if v.len() == 1 { v[0] } else { p_make_expr_unit(inout prog) })
+        }
+        if ast_str_eq(name, "__text") {
+            return vals
+        }
+        if raw.as_str().ends_with("|()") {
+            lw_do(inout prog, cx, name, vals, inout buf)
+            return Vec.new()
+        }
+        let ret = raw.as_str().slice(tc_find_byte(raw.as_str(), 0x7C, 0) + 1, raw.len())
+        return lw_one(lw_named(inout prog, inout cx, name, vals, cg_type_kind_from_name(ret), inout buf))
+    }
     if cx.wasi && ast_str_eq(name, "__cell_set") {
         // All copies of a signal have the address of the same element, so this skips making a copy first.
         let list_ty = lw_ty(prog, cx, args[0])
@@ -2807,7 +2827,7 @@ fn lw_fn(inout prog: Program, inout cx: LwCx, job: LwJob) -> FnDef uses [Alloc] 
 
 // What `str` needs, on scalars already. `__load8` and `__diff16` are the backends' own.
 fn lw_helpers() -> str {
-    return "fn __str_same(a: u64, b: u64, n: usize) -> bool {\nlet all: u64 = u64.from_usize(n)\nlet mut i: u64 = 0\nif all >= 16 {\nwhile i + 16 <= all {\nif __diff16(a + i, b + i) { return false }\ni = i + 16\n}\nreturn !__diff16(a + (all - 16), b + (all - 16))\n}\nwhile i < all {\nif __load8(a + i) != __load8(b + i) { return false }\ni = i + 1\n}\nreturn true\n}\nfn __str_eq(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an == bn && __str_same(a, b, an)\n}\nfn __str_at(a: u64, n: usize, i: usize) -> u8 {\nassert(i < n)\nreturn __load8(a + u64.from_usize(i))\n}\nfn __str_starts_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a, b, bn)\n}\nfn __str_ends_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a + u64.from_usize(an - bn), b, bn)\n}\nfn __str_contains(a: u64, an: usize, b: u64, bn: usize) -> bool {\nif an < bn { return false }\nfor i in 0..=an - bn {\nif __str_same(a + u64.from_usize(i), b, bn) { return true }\n}\nreturn false\n}\nfn __str_whole(a: u64, n: usize, i: usize) -> bool {\nreturn i >= n || (__load8(a + u64.from_usize(i)) & 192) != 128\n}\nfn __str_cut(a: u64, n: usize, from: usize, to: usize) {\nassert(from <= to && to <= n && __str_whole(a, n, from) && __str_whole(a, n, to))\n}\nfn __str_space(b: u8) -> bool {\nreturn b == 32 || (b >= 9 && b <= 13)\n}\nfn __str_trim_start(a: u64, n: usize) -> usize {\nlet mut i: usize = 0\nwhile i < n && __str_space(__load8(a + u64.from_usize(i))) { i = i + 1 }\nreturn i\n}\nfn __str_trim_end(a: u64, n: usize) -> usize {\nlet from = __str_trim_start(a, n)\nlet mut i: usize = n\nwhile i > from && __str_space(__load8(a + u64.from_usize(i - 1))) { i = i - 1 }\nreturn i\n}\n"
+    return "fn __str_same(a: u64, b: u64, n: usize) -> bool {\nlet all: u64 = u64.from_usize(n)\nlet mut i: u64 = 0\nif all >= 16 {\nwhile i + 16 <= all {\nif __diff16(a + i, b + i) { return false }\ni = i + 16\n}\nreturn !__diff16(a + (all - 16), b + (all - 16))\n}\nwhile i < all {\nif __load8(a + i) != __load8(b + i) { return false }\ni = i + 1\n}\nreturn true\n}\nfn __str_eq(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an == bn && __str_same(a, b, an)\n}\nfn __str_at(a: u64, n: usize, i: usize) -> u8 {\nassert(i < n)\nreturn __load8(a + u64.from_usize(i))\n}\nfn __str_starts_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a, b, bn)\n}\nfn __str_ends_with(a: u64, an: usize, b: u64, bn: usize) -> bool {\nreturn an >= bn && __str_same(a + u64.from_usize(an - bn), b, bn)\n}\nfn __str_contains(a: u64, an: usize, b: u64, bn: usize) -> bool {\nif an < bn { return false }\nfor i in 0..=an - bn {\nif __str_same(a + u64.from_usize(i), b, bn) { return true }\n}\nreturn false\n}\nfn __str_whole(a: u64, n: usize, i: usize) -> bool {\nif i >= n || (__load8(a + u64.from_usize(i)) & 192) != 128 { return true }\nlet mut k: usize = 1\nwhile k <= 3 && k <= i {\nlet b = __load8(a + u64.from_usize(i - k))\nif (b & 192) != 128 { return !((b >= 240 && k < 4) || (b >= 224 && k < 3) || (b >= 192 && k < 2)) }\nk = k + 1\n}\nreturn true\n}\nfn __str_cut(a: u64, n: usize, from: usize, to: usize) {\nassert(from <= to && to <= n && __str_whole(a, n, from) && __str_whole(a, n, to))\n}\nfn __str_space(b: u8) -> bool {\nreturn b == 32 || (b >= 9 && b <= 13)\n}\nfn __str_trim_start(a: u64, n: usize) -> usize {\nlet mut i: usize = 0\nwhile i < n && __str_space(__load8(a + u64.from_usize(i))) { i = i + 1 }\nreturn i\n}\nfn __str_trim_end(a: u64, n: usize) -> usize {\nlet from = __str_trim_start(a, n)\nlet mut i: usize = n\nwhile i > from && __str_space(__load8(a + u64.from_usize(i - 1))) { i = i - 1 }\nreturn i\n}\n"
 }
 
 // Lists, maps and numbers with a fraction in a WASI program. Before the first item of a list are
@@ -2820,7 +2840,7 @@ fn lw_heap_helpers() -> str {
 }
 
 // Text and the console of a WASI program. Address 8 holds where free memory starts, 16 to 27 are
-// for `fd_write`. A text that can grow has its length and its room before its first byte, so that
+// for `fd_write`, and those up to WASM_DATA_AT for the library in wasi.faro. A text that can grow has its length and its room before its first byte, so that
 // of two copies only the first to grow does so in place.
 // shortcut: memory is never given back; needs reference counts once programs run for long.
 fn lw_wasi_helpers() -> str {
@@ -2899,6 +2919,9 @@ fn lw_entry(prog: Program) -> str {
 // For a WASI program only what `main` reaches is kept, otherwise what any public function does.
 fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Program uses [Alloc] {
     let mut prog = checked
+    if wasi {
+        parse_into_program("enum IoErr { NotFound, PermissionDenied, AlreadyExists, InvalidInput, Other }", inout prog)
+    }
     let none: Vec<String> = Vec.new()
     let mut cx = LwCx(
         me: "".to_string(),

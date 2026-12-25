@@ -2091,6 +2091,10 @@ fn chk_check_name(prog: Program, inout ctx: ChkCtx, name: str, role: i64, line: 
     if role == 2 && (name == "__range" || chk_is_builtin_fn(name) || chk_is_known_named_type(prog, name)) {
         return
     }
+    let fidx = if role == 2 && name.starts_with("__") { chk_find_fn_idx(prog, ctx.fn_name.as_str()) } else { -1 }
+    if fidx >= 0 && prog.fns[usize.from_i64(fidx)].file_name == WASI_FILE && wasi_raw_sig(name).len() > 0 {
+        return
+    }
     if ast_str_eq(name, "move") {
         chk_set_err(inout ctx, "E_RUSTISM_MOVE: leave out 'move': a closure has its own copy of what it uses".to_string(), line, 0)
         return

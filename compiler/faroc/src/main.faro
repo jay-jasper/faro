@@ -183,10 +183,10 @@ fn cli_eprint_err(msg: str) uses [Alloc, Io] {
 }
 
 fn cli_parse_files(files: Vec<String>, json_errors: bool) -> Program uses [Alloc, Fs, Io] {
-    return cli_parse_files_with(files, Vec.new(), json_errors)
+    return cli_parse_files_with(files, Vec.new(), false, json_errors)
 }
 
-fn cli_parse_files_with(files: Vec<String>, policies: Vec<DepCapPolicy>, json_errors: bool) -> Program uses [Alloc, Fs, Io] {
+fn cli_parse_files_with(files: Vec<String>, policies: Vec<DepCapPolicy>, is_wasi: bool, json_errors: bool) -> Program uses [Alloc, Fs, Io] {
     let mut sources: Vec<SourceFile> = Vec.new()
     let mut dirs: Vec<String> = Vec.new()
     let mut names: Vec<String> = Vec.new()
@@ -203,6 +203,9 @@ fn cli_parse_files_with(files: Vec<String>, policies: Vec<DepCapPolicy>, json_er
                 Io.exit(1)
             },
         }
+    }
+    if is_wasi {
+        sources.push(wasi_source())
     }
     let mut prog = program_new()
     prog.dep_policies = policies
@@ -293,7 +296,7 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
         cli_print_error("no .faro input files found")
         Io.exit(1)
     }
-    let mut prog = cli_parse_files_with(files, policies, true)
+    let mut prog = cli_parse_files_with(files, policies, false, true)
     cli_require_ok(inout prog, true)
     let s_count = i64.from_usize(prog.structs.len())
     let e_count = i64.from_usize(prog.enums.len())
@@ -1225,7 +1228,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
         cli_eprint_err("no .faro input files found")
         Io.exit(1)
     }
-    let mut prog = cli_parse_files(files, false)
+    let mut prog = cli_parse_files_with(files, Vec.new(), emit_wasi, false)
     prog.dep_policies = policies
     cli_require_ok(inout prog, false)
     cli_refuse_spawns(prog, target)

@@ -27,5 +27,18 @@ for (const file of files) {
         console.log(`${file}: this program\n${program}\nprinted\n${got}\ninstead of\n${want}`);
     }
 }
+// What the page has of a system: clocks and random numbers, and neither files nor input.
+const got = await result(`fn main() uses [Clock, Rand, Fs, Env, Io] {
+    let start = Clock.monotonic_ns()
+    Clock.sleep_ms(5)
+    println(f"{Clock.monotonic_ns() - start >= 5000000} {Clock.now_unix_ms() > 1700000000000} {Rand.u64() != Rand.u64()}".as_str())
+    println(f"{Fs.write("a", "b")} {Env.args()} {Io.read_line()}".as_str())
+}
+`);
+checked++;
+if (got !== "true true true\nErr(NotFound) [] None\n") {
+    wrong++;
+    console.log(`the program that asks for the system printed\n${got}`);
+}
 console.log(`playground: ${checked} programs, ${wrong} wrong`);
 process.exit(wrong || !checked ? 1 : 0);

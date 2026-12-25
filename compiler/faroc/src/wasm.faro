@@ -18,12 +18,13 @@ struct WasmCtx {
     // The bodies are for native.faro, which has instructions of its own.
     native: bool,
     // Imported functions come before those of the program.
-    n_imports: i64,
+    // What the program calls of its host, before its own functions.
+    imports: Vec<String>,
     unsupported: String,
 }
 
 // No text lies at address 0, and a WASI program has words of its own below 32.
-const WASM_DATA_AT: i64 = 32
+const WASM_DATA_AT: i64 = 512
 
 // The bytes of all string literals, each kept once.
 struct BackendData {
@@ -485,7 +486,7 @@ fn wasm_pop_locals_to(inout ctx: WasmCtx, saved_len: usize) uses [Alloc] {
 
 // What the helpers in lower.faro do to memory: the arguments, the instructions in hexadecimal and
 // the result. `a` is an address, `v` the 16 bytes at one, `w` a u64, `b` a byte, `i` an i32, `t` a bool,
-// `d` an f64, `s` an f32 and `-` nothing.
+// `d` an f64, `s` an f32 and `-` nothing. `@` is a call of the host.
 fn wasm_raw_op(name: str) -> static str {
     if !name.starts_with("__") {
         return ""
@@ -505,8 +506,29 @@ fn wasm_raw_op(name: str) -> static str {
         "__heap_base" => return ":2300AD:w",
         "__pages" => return ":3F00AD:w",
         "__grow" => return "a:4000417F47:t",
-        "__fd_write" => return "iaia:1000:i",
-        "__proc_exit" => return "i:1001:-",
+        "__fd_write" => return "iaia:@:i",
+        "__proc_exit" => return "i:@:-",
+        // The address of an answer and of a text are `a`, and so is a length.
+        "__args_get" => return "aa:@:i",
+        "__args_sizes_get" => return "aa:@:i",
+        "__clock_time_get" => return "iwa:@:i",
+        "__environ_get" => return "aa:@:i",
+        "__environ_sizes_get" => return "aa:@:i",
+        "__fd_close" => return "i:@:i",
+        "__fd_filestat_get" => return "ia:@:i",
+        "__fd_pread" => return "iaiwa:@:i",
+        "__fd_prestat_dir_name" => return "iaa:@:i",
+        "__fd_prestat_get" => return "ia:@:i",
+        "__fd_read" => return "iaia:@:i",
+        "__fd_readdir" => return "iaawa:@:i",
+        "__path_create_directory" => return "iaa:@:i",
+        "__path_filestat_get" => return "iiaaa:@:i",
+        "__path_open" => return "iiaaiwwia:@:i",
+        "__path_remove_directory" => return "iaa:@:i",
+        "__path_rename" => return "iaaiaa:@:i",
+        "__path_unlink_file" => return "iaa:@:i",
+        "__poll_oneoff" => return "aaia:@:i",
+        "__random_get" => return "aa:@:i",
         _ => return "",
     }
 }
@@ -547,6 +569,11 @@ fn wasm_emit_raw(prog: Program, inout ctx: WasmCtx, e: ExprNode, raw: str, inout
         let is_diff = raw.byte_at(0) == 0x76
         out.push_byte(if is_diff { NATIVE_DIFF16 } else { NATIVE_LOAD8 })
         return if is_diff { TypeKind.TyBool } else { TypeKind.TyU8 }
+    }
+    if raw.byte_at(i) == 0x40 {
+        out.push_byte(0x10) // call
+        wasm_push_u32(inout out, u32.from_i64(ast_index_of(ctx.imports, e.name.as_str())))
+        i = i + 1
     }
     while raw.byte_at(i) != 0x3A {
         out.push_byte(u8.from_i64(nat_digit(raw, i64.from_usize(i)) * 16 + nat_digit(raw, i64.from_usize(i) + 1)))
@@ -1231,7 +1258,7 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
                 ai = ai + 1
             }
             out.push_byte(0x10)
-            wasm_push_u32(inout out, u32.from_i64(ctx.n_imports + wi))
+            wasm_push_u32(inout out, u32.from_i64(i64.from_usize(ctx.imports.len()) + wi))
             return fdef.ret_ty.kind
         }
         let mut sb = StringBuilder.new()
@@ -1738,7 +1765,7 @@ struct WasmBodies {
     data: BackendData,
 }
 
-fn wasm_compile(prog: Program, native: bool, n_imports: i64, banned: Vec<String>, inout skipped: Vec<String>) -> WasmBodies uses [Alloc] {
+fn wasm_compile(prog: Program, native: bool, imports: Vec<String>, banned: Vec<String>, inout skipped: Vec<String>) -> WasmBodies uses [Alloc] {
     let mut fn_prog_idxs: Vec<usize> = Vec.new()
     let mut fi: usize = 0
     while fi < prog.fns.len() {
@@ -1771,7 +1798,7 @@ fn wasm_compile(prog: Program, native: bool, n_imports: i64, banned: Vec<String>
         ens_len: 0,
         data: backend_no_data(),
         native: native,
-        n_imports: n_imports,
+        imports: imports,
         unsupported: "".to_string(),
     )
 
@@ -1812,10 +1839,24 @@ pub fn emit_wasi_binary(checked: Program, inout skipped: Vec<String>) -> String 
     return wasm_module(checked, true, inout skipped)
 }
 
+// The functions of the host that the program calls.
+fn wasm_imports(prog: Program) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    for i in 0..prog.fns.len() {
+        for name in lw_callees(prog, i) {
+            if wasm_raw_op(name.as_str()).contains(":@:") && ast_index_of(out, name.as_str()) < 0 {
+                out.push(name)
+            }
+        }
+    }
+    return out
+}
+
 fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> String uses [Alloc] {
     let prog = low_program(checked, wasi, inout skipped)
-    let n_imports: usize = if wasi { 2 } else { 0 }
-    let ctx = wasm_compile(prog, false, i64.from_usize(n_imports), Vec.new(), inout skipped)
+    let imports = wasm_imports(prog)
+    let n_imports = imports.len()
+    let ctx = wasm_compile(prog, false, imports, Vec.new(), inout skipped)
     let mut import_sb = StringBuilder.new()
     if wasi {
         let mut entry: i64 = -1
@@ -1835,14 +1876,13 @@ fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Stri
         }
         // Everything that `main` reaches is there, so nothing else matters.
         skipped = Vec.new()
-        import_sb.push_byte(0x02)
-        let mut i: usize = 0
-        while i < 2 {
+        wasm_push_u32(inout import_sb, u32.from_usize(n_imports))
+        for i in 0..n_imports {
+            let name = imports[i].as_str()
             wasm_push_name(inout import_sb, "wasi_snapshot_preview1")
-            wasm_push_name(inout import_sb, if i == 0 { "fd_write" } else { "proc_exit" })
+            wasm_push_name(inout import_sb, name.slice(2, name.len()))
             import_sb.push_byte(0x00)
             wasm_push_u32(inout import_sb, u32.from_usize(ctx.fns.len() + i))
-            i = i + 1
         }
     }
 
@@ -1870,10 +1910,18 @@ fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Stri
         }
     }
 
-    if wasi {
-        // fd_write(fd, texts, how many, where to say how much) -> error, and proc_exit(code)
-        for b in [0x60, 0x04, 0x7F, 0x7F, 0x7F, 0x7F, 0x01, 0x7F, 0x60, 0x01, 0x7F, 0x00] {
-            type_sb.push_byte(u8.from_i64(b))
+    for name in imports {
+        let raw = wasm_raw_op(name.as_str())
+        let n_params = tc_find_byte(raw, 0x3A, 0)
+        type_sb.push_byte(0x60)
+        wasm_push_u32(inout type_sb, u32.from_usize(n_params))
+        for i in 0..n_params {
+            type_sb.push_byte(if raw.byte_at(i) == 0x77 { 0x7E } else { 0x7F })
+        }
+        let has_result = !raw.ends_with("-")
+        type_sb.push_byte(if has_result { 1 } else { 0 })
+        if has_result {
+            type_sb.push_byte(0x7F)
         }
     }
 
@@ -1968,7 +2016,7 @@ fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Stri
     mod_sb.push_byte(0x00)
 
     wasm_push_section(inout mod_sb, 1, type_sec.as_str())
-    if wasi {
+    if n_imports > 0 {
         wasm_push_section(inout mod_sb, 2, import_sb.finish().as_str())
     }
     wasm_push_section(inout mod_sb, 3, func_sec.as_str())

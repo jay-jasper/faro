@@ -1851,7 +1851,7 @@ pub fn emit_native_obj(checked: Program, kind: str, inout skipped: Vec<String>) 
     let mut settled = false
     while !settled {
         notes = Vec.new()
-        let out = wasm_compile(prog, true, 0, banned, inout notes)
+        let out = wasm_compile(prog, true, Vec.new(), banned, inout notes)
         n.code = Vec.new()
         n.calls = Vec.new()
         n.texts = Vec.new()

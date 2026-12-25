@@ -1,0 +1,81 @@
+// What a program asks of the system, for `wasi_files_test.py`: the same answers through C and WASI.
+fn show(r: Result<(), IoErr>) -> String uses [Alloc] {
+    return match r {
+        Ok(_) => "ok".to_string(),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn say(name: str, r: Result<(), IoErr>) uses [Alloc, Io] {
+    println(f"{name}: {show(r)}".as_str())
+}
+
+fn files() -> Result<(), IoErr> uses [Alloc, Fs, Io] {
+    let one = "work/a/one.txt"
+    say("make directories", Fs.create_dir_all("work/a/b//c/"))
+    say("make them again", Fs.create_dir_all("./work/a"))
+    say("write", Fs.write(one, "a longer text than the next"))
+    say("write over it", Fs.write(one, "hello\nyou\n"))
+    say("append", Fs.append(one, "more"))
+    say("append to nothing", Fs.append("work/a/new.txt", "more"))
+    say("create what is there", Fs.create_new(one, "x"))
+    say("create", Fs.create_new("work/a/two.txt", "x"))
+    say("directory over a file", Fs.create_dir_all("work/a/two.txt"))
+    say("write into no directory", Fs.write("work/none/x", "x"))
+    say("no name", Fs.write("", "x"))
+    say("a zero in the name", Fs.write("a\0b", "x"))
+    println(Fs.read_to_string(one)?.as_str())
+    println(Fs.read_at("./work/a/one.txt", 3, 5)?.as_str())
+    println(f"{Fs.read_at("work//a/one.txt", 100, 5)?.len()} {Fs.read_at(one, 0, 0)?.len()} {Fs.read_at(one, -1, 5)}".as_str())
+    println(f"{Fs.read_to_string("work/none")} {Fs.read_dir("work/none")} {Fs.file_size("work/none")}".as_str())
+    println(f"{Fs.exists("work")} {Fs.exists("nope")} {Fs.is_dir("work/a")} {Fs.is_dir(one)} {Fs.file_size(one)?}".as_str())
+    let mut big = StringBuilder.new()
+    for i in 0..60000 {
+        big.push_str(i.to_string().as_str())
+    }
+    let all = big.finish()
+    Fs.write("work/big", all.as_str())?
+    println(f"{Fs.read_to_string("work/big")? == all} {Fs.read_at("work/big", 1000, 200000)?.len()}".as_str())
+    for i in 0..300 {
+        Fs.write(f"work/a/b/a file with a long name {i}".as_str(), "")?
+    }
+    println(Fs.read_dir("work/a/b")?.to_string().as_str())
+    println(Fs.read_dir("work/a")?.to_string().as_str())
+    say("rename", Fs.rename("work/a/two.txt", "work/three.txt"))
+    say("remove what is gone", Fs.remove_file("work/a/two.txt"))
+    println(f"{match Fs.remove_dir("work/a") { Ok(_) => "removed", Err(_) => "not empty" }}".as_str())
+    for name in Fs.read_dir("work/a/b")? {
+        let path = f"work/a/b/{name}"
+        if !Fs.is_dir(path.as_str()) {
+            Fs.remove_file(path.as_str())?
+        }
+    }
+    say("remove", Fs.remove_dir("work/a/b/c"))
+    println(Fs.read_dir("work/a/b")?.to_string().as_str())
+    return Ok(())
+}
+
+fn main() -> Result<(), IoErr> uses [Alloc, Fs, Env, Io, Clock, Rand] {
+    files()?
+    let args = Env.args()
+    for i in 1..args.len() {
+        println(args[i].as_str())
+    }
+    println(f"{Env.var("FARO_TEST")} {Env.var("FARO_TES")} {Env.var("")} {Env.temp_dir().len() > 0}".as_str())
+    let start = Clock.monotonic_ns()
+    Clock.sleep_ms(30)
+    Clock.sleep_ms(-1)
+    println(f"{Clock.monotonic_ns() - start >= 30000000} {Clock.now_unix_ms() > 1700000000000}".as_str())
+    println(f"{Rand.u64() != Rand.u64()} {Rand.bytes(70000).len()} {Rand.bytes(16) != Rand.bytes(16)}".as_str())
+    println(f"{Io.read_exact(0)} {Io.read_exact(-1)} {Io.read_exact(3)}".as_str())
+    let mut is_end = false
+    while !is_end {
+        match Io.read_line() {
+            Some(line) => println(f"[{line}] {line.len()}".as_str()),
+            None => { is_end = true },
+        }
+    }
+    println(Io.read_exact(1).to_string().as_str())
+    Fs.read_to_string("gone")?
+    return Ok(())
+}

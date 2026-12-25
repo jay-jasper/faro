@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """wasi_pkg_test.py <faroc> <package>...: runs the @test functions of packages compiled for WASI."""
 
+import os
 import re
 import subprocess
 import sys
@@ -26,7 +27,11 @@ def run(faroc: str, package: Path) -> int:
         built = subprocess.run([faroc, "build", "--emit=wasi", "-o", f"{tmp}/out.wasm", tmp], capture_output=True, text=True)
         assert built.returncode == 0, built.stderr
         ran = subprocess.run(
-            ["node", "--no-warnings", str(ROOT / "examples/wasi_text/run.mjs"), f"{tmp}/out.wasm"], capture_output=True, text=True
+            ["node", "--no-warnings", str(ROOT / "examples/wasi_text/run.mjs"), f"{tmp}/out.wasm"],
+            capture_output=True,
+            text=True,
+            cwd=tmp,
+            env={**os.environ, "TMPDIR": "."},
         )
     assert ran.returncode == 0 and ran.stdout.split() == tests, ran.stdout + ran.stderr
     return len(tests)

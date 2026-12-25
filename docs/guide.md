@@ -1094,7 +1094,7 @@ new Uint8Array(exports.memory.buffer).set(bytes, exports.__heap_base.value);
 exports.count(BigInt(exports.__heap_base.value), BigInt(bytes.length), 97);
 ```
 
-A WASI program also has `println`, `Io.print`, `Io.eprint`, `Io.exit`, `panic` with its message, and values on the heap: `String`, `StringBuilder`, `Vec`, `Map`, slices and closures, which behave as they do through C. Files and the network are missing, and memory is not given back before the program ends. When `main` needs something that is missing, `faroc` says what and writes nothing. [examples/wasi_text/](../examples/wasi_text/) runs one with Node.js.
+A WASI program also has `println`, `Io.print`, `Io.eprint`, `Io.exit`, `panic` with its message, and values on the heap: `String`, `StringBuilder`, `Vec`, `Map`, slices and closures, which behave as they do through C. So do `Fs`, `Env`, `Clock`, `Rand` and `Io.read_line`, on the functions of `wasi_snapshot_preview1`. A program finds only files in the directories that its host opened for it, under the names that the host gave them; anything else is `NotFound`. WASI has no modes of files (`Fs.mode` and `Fs.set_mode` are `Err(IoErr.Other)`) and no time zone (`Clock.utc_offset_s` is 0). Other programs, threads and the network are missing, and memory is not given back before the program ends. When `main` needs something that is missing, `faroc` says what and writes nothing. [examples/wasi_text/](../examples/wasi_text/) runs one with Node.js.
 
 The modules use the bulk memory and SIMD instructions, which every current engine has.
 

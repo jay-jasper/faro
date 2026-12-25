@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The HTTP/2 server packs its headers with the Huffman code and a table of earlier ones.
 - The language server helps with the arguments of a call, finds symbols in all packages, and tells editors what each name is, for its color. A rename works for the methods of a trait and for names that two packages define.
 - Native ARM64 and x86-64 code keeps floats in float registers: loops over them run about three times as fast.
+- `--emit=wasi` compiles programs that use files, directories, arguments, the environment, clocks, random numbers and standard input. A program sees the directories that its host opened for it.
 - `--verify-elide` asks the solver far less, keeps its answers for the next build, and now drops checks in large functions too. Invariants that `faroc verify` found by itself are kept as well.
 - A `faro.toml` more than six directories above a file is found.
 - Fixed: `path_safe_join("/srv", "a/../C:/x")` led to the drive `C:`, and `path_normalize("a/../C:/x")` turned a relative path into an absolute one.
@@ -152,6 +153,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A closure with a body in `{ }` that does not return a value on every way is an error (`E_MISSING_RETURN`); it stopped the program when it ran.
 - `std/toml` took `["a.b"]` for `[a.b]`, and lost an empty name at the start of a path. A name that is empty or has a dot in it is now in quotes in `TomlEntry.section` and for `toml_get_*`: `a."b.c"`.
 - WASI programs can keep structs of more than 60 words in a list or map.
+- `str.slice` in WASI programs and native objects stops only inside a character, as through C. It also stopped at a byte that no character has.
 - Several parameters of a function or closure can be `_`; that was broken C.
 - A method of an `impl` with other parameters or another result than its trait is an error (`E_TRAIT_SIGNATURE`). Nothing noticed before.
 - `faroc verify` called values a counterexample that cannot occur, when a contract compared lists or used a function with a loop. It knows what `==` of lists means now, and skips the other case.

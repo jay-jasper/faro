@@ -3905,6 +3905,17 @@ fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
             tc_visit_args(inout prog, inout cx, e)
             return cg_ui_result(name)
         }
+        let raw = if ast_str_eq(cx.file.as_str(), WASI_FILE) { wasi_raw_sig(name) } else { "".to_string() }
+        if raw.len() > 0 {
+            let cut = tc_find_byte(raw.as_str(), 0x7C, 0)
+            let want = tc_split(raw.as_str().slice(0, cut))
+            if tc_check_count(prog, inout cx, expr_id, name, i64.from_usize(want.len()), e.arg_len) {
+                for i in 0..want.len() {
+                    tc_want(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start) + i], want[i].as_str(), "E_ARG_MISMATCH", name)
+                }
+            }
+            return raw.as_str().slice(cut + 1, raw.len()).to_string()
+        }
         if ast_str_eq(name, "__cell_set") {
             let cell = tc_expr(inout prog, inout cx, first, "?")
             if e.arg_len > 1 {

@@ -2,7 +2,11 @@
 // `run` answers with a WASI module, or with why there is none; `c` and `format` with a text.
 pub fn play(what: str, src: str) -> String uses [Alloc] {
     let mut prog = program_new()
-    parse_into_program(src, inout prog)
+    let mut sources = [SourceFile(path: "".to_string(), pkg: "".to_string(), src: src.to_string())]
+    if what.eq("run") {
+        sources.push(wasi_source())
+    }
+    parse_sources(sources, inout prog)
     if prog.error_msg.len() > 0 {
         return play_errors([CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: "".to_string())])
     }

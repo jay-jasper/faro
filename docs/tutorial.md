@@ -399,7 +399,7 @@ seven
 
 ## Go on from here
 
-The playground runs one file, without files, network or closures. The rest needs Faro on your computer. In a copy of the repository:
+The playground runs one file, without a disk or the network. The rest needs Faro on your computer. In a copy of the repository:
 
 ```bash
 make install PREFIX="$HOME/.local"

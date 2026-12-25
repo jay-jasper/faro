@@ -121,8 +121,27 @@ export async function runProgram(bytes, write) {
             return 0;
         },
         proc_exit(code) { throw new Exit(code); },
+        clock_time_get(clock, _, at) {
+            view().setBigUint64(at, BigInt(Math.round((clock === 0 ? Date.now() : performance.now()) * 1e6)), true);
+            return 0;
+        },
+        random_get(at, len) {
+            for (let i = 0; i < len; i += 65536) {
+                crypto.getRandomValues(new Uint8Array(memory.buffer, at + i, Math.min(len - i, 65536)));
+            }
+            return 0;
+        },
+        // `Clock.sleep_ms` asks for one time. This runs in a worker, which nothing else waits for.
+        poll_oneoff(asked, _, count, done) {
+            const end = performance.now() + Number(view().getBigUint64(asked + 24, true)) / 1e6;
+            while (performance.now() < end);
+            view().setUint32(done, count, true);
+            return 0;
+        },
     };
-    const { instance } = await WebAssembly.instantiate(limitMemory(bytes), { wasi_snapshot_preview1: wasi });
+    // Here are no files, no arguments and no input: the rest answers 8, "no such descriptor".
+    const host = new Proxy(wasi, { get: (has, name) => has[name] ?? (() => 8) });
+    const { instance } = await WebAssembly.instantiate(limitMemory(bytes), { wasi_snapshot_preview1: host });
     memory = instance.exports.memory;
     try {
         instance.exports._start();
