@@ -1,0 +1,24 @@
+// PL011 UART of QEMU's `virt` machine.
+static UART_BASE: usize = 0x09000000
+static UART_DATA: usize = 0x00
+static UART_FLAGS: usize = 0x18
+static TX_FIFO_FULL: u32 = 0x20
+
+fn uart_write_byte(b: u8) uses [Hardware] {
+    while (unsafe { Hardware.mmio_read_u32(UART_BASE + UART_FLAGS) } & TX_FIFO_FULL) != 0 {
+        Hardware.pause()
+    }
+    unsafe { Hardware.mmio_write_u32(UART_BASE + UART_DATA, u32.from_u8(b)) }
+}
+
+fn uart_print(s: str) uses [Hardware] {
+    for i in 0..s.len() {
+        uart_write_byte(s.byte_at(i))
+    }
+}
+
+fn halt() uses [Hardware] {
+    while true {
+        unsafe { Hardware.asm("wfe") }
+    }
+}

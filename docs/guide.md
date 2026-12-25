@@ -1121,7 +1121,17 @@ faroc emit-c --freestanding -o build/std_core_fs.c std/core
 cc -std=c11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -Iruntime -c build/std_core_fs.c -o build/std_core_fs.o
 ```
 
-See [examples/baremetal_qemu_arm64/](../examples/baremetal_qemu_arm64/) for an AArch64 PL011 UART kernel (`Mmio<T>`, `Volatile<u32>`, `@panic_handler`, `@export("kernel_main")`).
+See [examples/baremetal_qemu_arm64/](../examples/baremetal_qemu_arm64/) for AArch64 kernels that write to a UART.
+
+`--heap=64K` gives such a program a heap: a block of that size (`65536`, `64K`, `2M`) that is part of the program. `String`, `Vec`, `Map`, closures and `to_string()` work there as elsewhere, with reference counts. The program needs a `@panic_handler`, which every trap calls, also the one of a full heap (`out of memory`). It is compiled together with `runtime/bare/faro_bare.c`, which needs no C library:
+
+```bash
+faroc emit-c --freestanding --heap=64K -o build/app.c app.faro
+aarch64-linux-gnu-gcc -std=c11 -ffreestanding -nostdlib -O2 -mstrict-align -mno-outline-atomics \
+    -Iruntime/bare -Iruntime -T linker.ld boot.S build/app.c runtime/bare/faro_bare.c -lgcc -o app.elf
+```
+
+Functions with `@export("name")` or `@interrupt` get a C name, and take and return numbers, `bool`, `char` and raw pointers. They cannot use `Fs`, `Net`, `Io`, `Clock` or another capability that needs an operating system. The boot code has to clear `.bss` and to allow floating-point instructions first. The heap is for one processor, and a function with `@interrupt` cannot use `Alloc`.
 
 ---
 

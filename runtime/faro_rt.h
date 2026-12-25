@@ -216,7 +216,13 @@ typedef struct FaroVecInner {
 } FaroVecInner;
 
 /* Bindings made by `with` belong to the thread that made them. */
+#ifdef FARO_BARE
+/* faro_bare.c: there is one thread. */
+#define FARO_THREAD_LOCAL
+_Noreturn void faro_user_panic_handler(FaroPanicInfo info);
+#else
 #define FARO_THREAD_LOCAL _Thread_local
+#endif
 
 typedef struct FaroVec {
     FaroVecInner *inner;
@@ -527,7 +533,7 @@ typedef struct FaroProfFrame {
     struct FaroProfFrame *prev;
     uint32_t id;
 } FaroProfFrame;
-extern _Thread_local FaroProfFrame *volatile faro_prof_top;
+extern FARO_THREAD_LOCAL FaroProfFrame *volatile faro_prof_top;
 static inline void faro_prof_pop(FaroProfFrame *f) {
     faro_prof_top = f->prev;
 }

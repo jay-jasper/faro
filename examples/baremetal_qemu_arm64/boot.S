@@ -6,6 +6,12 @@ _start:
     ldr x0, =__stack_top
     mov sp, x0
 
+    /* Allow floating-point and vector instructions */
+    mrs x0, cpacr_el1
+    orr x0, x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
+
     /* Zero-initialize .bss */
     ldr x1, =__bss_start
     ldr x2, =__bss_end

@@ -1,0 +1,56 @@
+// Strings, lists and maps in a block of memory that the program brings with it.
+
+@panic_handler
+fn on_panic(info: PanicInfo) uses [Hardware] {
+    uart_print("panic: ")
+    uart_print(info.message)
+    uart_print("\n")
+    halt()
+}
+
+fn count_words(text: str) -> Map<String, i64> uses [Alloc] {
+    let mut counts: Map<String, i64> = Map.new()
+    let mut start: usize = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text.byte_at(i) != 0x20 {
+            continue
+        }
+        let word = text.slice(start, i)
+        match counts.get(word) {
+            Some(n) => { let _ = counts.insert(word.to_string(), n + 1) },
+            None => { let _ = counts.insert(word.to_string(), 1) },
+        }
+        start = i + 1
+    }
+    return counts
+}
+
+// Each round needs memory and gives it back.
+fn churn(rounds: i64) -> usize uses [Alloc] {
+    let mut most: usize = 0
+    for i in 0..rounds {
+        let mut lines: Vec<String> = Vec.new()
+        for j in 0..100 {
+            lines.push(f"line {j} of round {i}")
+        }
+        most = lines.len()
+    }
+    return most
+}
+
+@export("kernel_main")
+pub fn kernel_main() uses [Alloc, Hardware] {
+    let counts = count_words("the fox and the dog and the cat")
+    for word in ["the", "and", "cat"] {
+        match counts.get(word) {
+            Some(n) => { uart_print(f"{word}: {n}\n") },
+            None => {},
+        }
+    }
+    uart_print(f"half: {1.0 / 2.0}, lines: {churn(1000)}\n")
+    // This has no end, so the heap runs full.
+    let mut kept: Vec<String> = Vec.new()
+    while true {
+        kept.push(f"kept text {kept.len()}")
+    }
+}

@@ -47,7 +47,7 @@ def playground(out, faroc, is_needed):
     made = ROOT / "build" / "play"
     made.mkdir(parents=True, exist_ok=True)
     run(faroc, "emit-c", "-o", made / "play.c", *[p for p in sorted((ROOT / "compiler/faroc/src").glob("*.faro")) if p.name != "main.faro"], HERE / "play.faro")
-    run(cc, "--target=wasm32", "-std=c11", "-Os", "-mbulk-memory", "-Wall", "-Wextra", "-Werror", f"-I{HERE / 'libc'}", "-Iruntime",
+    run(cc, "--target=wasm32", "-std=c11", "-Os", "-mbulk-memory", "-Wall", "-Wextra", "-Werror", "-Iruntime/bare", "-Iruntime",
         f'-DPLAY_GEN="{made / "play.c"}"', "-c", HERE / "play.c", "-o", made / "play.o")
     run(sys.executable, HERE / "wasm_link.py", made / "play.o", out / "play.wasm", "play_room", "play_text")
 

@@ -9,21 +9,6 @@ class Exit extends Error {
     }
 }
 
-// Like %.<digits>g of C.
-function general(value, digits) {
-    if (Number.isNaN(value)) return "nan";
-    if (!Number.isFinite(value)) return value < 0 ? "-inf" : "inf";
-    if (value === 0) return Object.is(value, -0) ? "-0" : "0";
-    const exp = Number(value.toExponential(digits - 1).split("e")[1]);
-    if (exp < -4 || exp >= digits) {
-        const [m, e] = value.toExponential(digits - 1).split("e");
-        const short = m.includes(".") ? m.replace(/\.?0+$/, "") : m;
-        return `${short}e${e[0]}${e.slice(1).padStart(2, "0")}`;
-    }
-    const s = value.toFixed(digits - 1 - exp);
-    return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
-}
-
 // Starts the compiler: a function that takes what to do ("run", "c" or "format") and the program.
 export async function loadCompiler(module) {
     let memory, table, sp, call, said;
@@ -37,8 +22,6 @@ export async function loadCompiler(module) {
             __stack_pointer: sp,
             host_write: (_, at, n) => { said += text.decode(new Uint8Array(memory.buffer, at, n)); },
             host_exit: (code) => { throw new Exit(code); },
-            host_read: (at, n) => Number(text.decode(new Uint8Array(memory.buffer, at, n))),
-            host_number: (at, value, digits) => new TextEncoder().encodeInto(general(value, digits), new Uint8Array(memory.buffer, at, 40)).written,
         };
         for (let size = 1024; ; size *= 2) {
             table = new WebAssembly.Table({ element: "anyfunc", initial: size });

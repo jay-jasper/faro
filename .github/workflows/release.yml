@@ -38,8 +38,17 @@ jobs:
 
       # Without Z3 the checks of the verifier skip themselves.
       - name: Install Z3
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.target != 'macos-x64'
         run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3; fi && z3 --version
+
+      # Homebrew has no ready Z3 for Macs with Intel, and would take most of an hour to compile it.
+      - name: Install Z3 on a Mac with Intel
+        if: matrix.target == 'macos-x64'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/z3"
+          "$RUNNER_TEMP/z3/bin/pip" install --quiet z3-solver
+          "$RUNNER_TEMP/z3/bin/z3" --version
+          echo "$RUNNER_TEMP/z3/bin" >> "$GITHUB_PATH"
 
       # The package has z3.exe in it, but not where PATH looks.
       - name: Install Z3 on Windows

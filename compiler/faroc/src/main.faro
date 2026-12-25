@@ -90,7 +90,7 @@ fn cli_help() -> Vec<CliHelp> uses [Alloc] {
         CliHelp(name: "audit", usage: "faroc audit [--json] [--show-private] [--verify] <file1.faro|pkg_dir ...>\n       faroc audit --baseline <old_file_or_dir> <file1.faro|pkg_dir ...>\n       faroc audit --sbom <pkg_dir>", about: "Prints what a reviewer needs to see: everything but the bodies."),
         CliHelp(name: "doc", usage: "faroc doc [-o <out.md>] [--title <T>] <file_or_dir ...>", about: "Writes the documentation of a package as Markdown."),
         CliHelp(name: "pkg", usage: "faroc pkg <lock|verify> [dir]\n       faroc pkg add <name>[@<version>]\n       faroc pkg update\n       faroc pkg search <text>\n       faroc pkg publish <registry_clone> [dir]\n       faroc pkg yank <registry_clone> <name> <version>", about: "Handles the packages that this one needs."),
-        CliHelp(name: "emit-c", usage: "faroc emit-c [--check-leaks] [--freestanding] [--debug] [--verify-elide] -o <out.c> <file1.faro|pkg_dir ...>", about: "Writes the program as one C11 file."),
+        CliHelp(name: "emit-c", usage: "faroc emit-c [--check-leaks] [--freestanding [--heap=<bytes>]] [--debug] [--verify-elide] -o <out.c> <file1.faro|pkg_dir ...>", about: "Writes the program as one C11 file."),
         CliHelp(name: "explain", usage: "faroc explain <error_code>", about: "Says what an error means, with an example."),
         CliHelp(name: "spec", usage: "faroc spec --ai", about: "Prints the language on a few pages, for a model to read."),
         CliHelp(name: "lsp", usage: "faroc lsp", about: "The language server for editors."),
@@ -441,9 +441,19 @@ fn cli_write_file(path: str, content: str) uses [Alloc, Fs, Io] {
     }
 }
 
+// 4096, 64K or 2M. 0 for anything else.
+fn cli_bytes(text: str) -> usize {
+    let unit: u64 = if text.ends_with("K") { 1024 } else if text.ends_with("M") { 1048576 } else { 1 }
+    match (if unit > 1 { text.slice(0, text.len() - 1) } else { text }).parse_u64() {
+        Some(n) => return if n <= 0xFFFFFFFF { usize.from_u64(n * unit) } else { 0 },
+        None => return 0,
+    }
+}
+
 fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io, Rand] {
     let mut check_leaks = false
     let mut freestanding = false
+    let mut heap: usize = 0
     let mut debug_lines = false
     let mut verify_elide = false
     let mut out_path = "".to_string()
@@ -457,6 +467,12 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock
             check_leaks = true
         } else if ast_str_eq(a.as_str(), "--freestanding") {
             freestanding = true
+        } else if a.as_str().starts_with("--heap=") {
+            heap = cli_bytes(a.as_str().slice(7, a.len()))
+            if heap < 1024 {
+                cli_eprint_err("--heap takes a number of bytes from 1024 on, such as 65536, 64K or 2M")
+                Io.exit(1)
+            }
         } else if ast_str_eq(a.as_str(), "--debug") {
             debug_lines = true
         } else if ast_str_eq(a.as_str(), "--verify-elide") {
@@ -482,7 +498,7 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock
         i = i + 1
     }
 
-    if !has_out || raw_files.len() == 0 {
+    if !has_out || raw_files.len() == 0 || (heap > 0 && !freestanding) {
         cli_eprint_err(cli_usage("emit-c").as_str())
         Io.exit(1)
     }
@@ -499,7 +515,14 @@ fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock
         elide_fns = verify_mark_proved(inout prog, verify_elide).await
     }
     let mut c_src = "".to_string()
-    if freestanding {
+    if heap > 0 {
+        let problem = cg_bare_problem(prog)
+        if problem.len() > 0 {
+            cli_eprint_err(problem.as_str())
+            Io.exit(1)
+        }
+        c_src = emit_c11_bare(prog, elide_fns, heap)
+    } else if freestanding {
         c_src = emit_c11_freestanding_opts(prog, elide_fns)
     } else {
         c_src = emit_c11_program_opts(prog, check_leaks, debug_lines, elide_fns)
@@ -1517,7 +1540,7 @@ fn cli_run_contracts(raw: Program, prog: Program, roots: Vec<String>, rt_dir: st
         cli_eprint_err(String.concat("cannot check the contracts: ", errs[0].msg.as_str()).as_str())
         Io.exit(1)
     }
-    let c_src = emit_c11_watched(plan.prog, false, true, false, "", false, CgWatch(coverage: "".to_string(), profile: "".to_string(), verify: plan.tables))
+    let c_src = emit_c11_watched(plan.prog, false, true, false, "", false, CgWatch(coverage: "".to_string(), profile: "".to_string(), verify: plan.tables, heap: 0))
     let run = cli_run_c(c_src.as_str(), rt_dir, cli_temp_base("contracts").as_str(), false, target).await
     let results = mutate_read(plan, run.out.as_str())
     if results.is_empty() {
@@ -1663,7 +1686,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     cli_require_ok(inout prog, json_out)
     cli_refuse_spawns(prog, target)
     let cov_path = if coverage { cli_temp_base("coverage") } else { "".to_string() }
-    let c_src = emit_c11_watched(prog, check_leaks, true, false, filter_pat.as_str(), json_out, CgWatch(coverage: cov_path, profile: "".to_string(), verify: "".to_string()))
+    let c_src = emit_c11_watched(prog, check_leaks, true, false, filter_pat.as_str(), json_out, CgWatch(coverage: cov_path, profile: "".to_string(), verify: "".to_string(), heap: 0))
 
     let mut base = "".to_string()
     if !has_out {
@@ -2169,7 +2192,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
     prog.dep_policies = policies
     cli_require_ok(inout prog, false)
     let prof_path = if profile { cli_temp_base("profile") } else { "".to_string() }
-    let c_src = emit_c11_watched(prog, check_leaks, false, debug_lines, "", false, CgWatch(coverage: "".to_string(), profile: prof_path, verify: "".to_string()))
+    let c_src = emit_c11_watched(prog, check_leaks, false, debug_lines, "", false, CgWatch(coverage: "".to_string(), profile: prof_path, verify: "".to_string(), heap: 0))
 
     let tmp_base = cli_temp_base("run")
     let tmp_c = f"{tmp_base}.c"

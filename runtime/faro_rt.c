@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(__wasm__) && (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
+#if !defined(__wasm__) && !defined(FARO_BARE) && (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
 #define FARO_HOST_POSIX 1
 #define FARO_REACTOR_KQUEUE 1
 #include <arpa/inet.h>
@@ -46,7 +46,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#elif !defined(__wasm__) && defined(__linux__)
+#elif !defined(__wasm__) && !defined(FARO_BARE) && defined(__linux__)
 #define FARO_HOST_POSIX 1
 #define FARO_REACTOR_EPOLL 1
 #include <arpa/inet.h>
@@ -70,7 +70,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#elif defined(_WIN32)
+#elif defined(_WIN32) && !defined(FARO_BARE)
 #define FARO_HOST_POSIX 1
 #include "faro_rt_windows.h"
 #else
@@ -227,6 +227,14 @@ static inline const FaroRcHeader *faro_rc_hdr_const(const void *payload) {
 void (*faro_trap_hook)(const char *kind, const char *msg, const char *file, uint32_t offset) = NULL;
 
 FARO_COLD_NORETURN void faro_trap(const char *kind, const char *msg, const char *file, uint32_t offset) {
+#if defined(FARO_BARE)
+    (void)kind;
+    faro_user_panic_handler((FaroPanicInfo){
+        .message = { .data = msg, .len = strlen(msg), .is_heap = false },
+        .file = { .data = file, .len = strlen(file), .is_heap = false },
+        .line = offset,
+    });
+#else
     if (faro_trap_hook != NULL) {
         faro_trap_hook(kind ? kind : "unknown", msg ? msg : "", file ? file : "<unknown>", offset);
     }
@@ -242,6 +250,7 @@ FARO_COLD_NORETURN void faro_trap(const char *kind, const char *msg, const char 
     }
     fflush(stderr);
     exit(101);
+#endif
 }
 
 /* Freed blocks of up to FARO_BLOCK_MAX bytes wait here, by size, for the next object of the same
@@ -1723,7 +1732,7 @@ typedef struct FaroWaiter {
     struct FaroWaiter *next;
 } FaroWaiter;
 
-static _Thread_local FaroLoop *faro_loop = NULL;
+static FARO_THREAD_LOCAL FaroLoop *faro_loop = NULL;
 
 /*
  * Saves what a called function has to keep, and the stack, in *from; goes on with `to`.
@@ -2515,7 +2524,7 @@ static void faro_prof_allow(bool is_on) {
 static bool faro_prof_is_on;
 /* A timer of the whole process looks at whichever thread the kernel picks, so each thread has its
  * own. By system call, because older C libraries keep timer_create in a library of its own. */
-static _Thread_local int faro_prof_timer = -1;
+static FARO_THREAD_LOCAL int faro_prof_timer = -1;
 
 static void faro_prof_watch(bool is_on) {
     if (!is_on && faro_prof_timer >= 0) {
@@ -2549,8 +2558,8 @@ static void faro_prof_watch(bool is_on) {
 
 #if !defined(_WIN32)
 /* The stack of this thread: where it began, and how far it may go. */
-static _Thread_local uintptr_t faro_stack_top;
-static _Thread_local size_t faro_stack_size;
+static FARO_THREAD_LOCAL uintptr_t faro_stack_top;
+static FARO_THREAD_LOCAL size_t faro_stack_size;
 
 #if !defined(FARO_ASAN) && !defined(FARO_TSAN)
 static void faro_on_bad_memory(int sig, siginfo_t *info, void *context) {
@@ -5316,7 +5325,7 @@ void faro_cov_start(const char *out, const _Atomic uint64_t *hits, const FaroCov
 /* Profile: each function keeps a frame while it runs, and a timer looks at the frames of the thread
  * that uses the processor, once in a millisecond. A sample is its length and the functions, the
  * innermost first. */
-_Thread_local FaroProfFrame *volatile faro_prof_top = NULL;
+FARO_THREAD_LOCAL FaroProfFrame *volatile faro_prof_top = NULL;
 
 #if FARO_HOST_POSIX && !defined(_WIN32)
 #define FARO_PROF_CAP ((size_t)1u << 24)

@@ -57,7 +57,7 @@ make clean              # removes build/
 ./build/faroc audit --sbom <pkg_dir>
 ./build/faroc verify <file_or_dir ...>
 ./build/faroc doc [-o <out.md>] [--title <T>] <file_or_dir ...>
-./build/faroc emit-c [--check-leaks | --freestanding | --debug | --verify-elide] -o <out.c> <files...>
+./build/faroc emit-c [--check-leaks | --freestanding [--heap=<bytes>] | --debug | --verify-elide] -o <out.c> <files...>
 ./build/faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--check-leaks] [--debug] [--verify-elide] [--rt runtime] [--header <out.h>] [--prefix <name>] -o <out> <files...>
 ./build/faroc test [--rt runtime] [--filter <substr>] [--json] [--verify] [-o <out_bin>] <files_or_dirs...>
 ./build/faroc bench [--rt runtime] [-o <out_bin>] <files_or_dirs...>
@@ -84,7 +84,7 @@ make clean              # removes build/
 | Directory | Responsibility |
 | --- | --- |
 | `bootstrap/` | Frozen pure-ISO-C11 self-hosted seed (`bootstrap/faroc.c`) & bootstrap guide ([bootstrap/README.md](bootstrap/README.md)) |
-| `runtime/` | Zero-dependency ISO C11 hosted Perceus/FBIP runtime (`faro_rt.{h,c}`) & zero-libc freestanding header (`faro_rt_freestanding.h`) |
+| `runtime/` | Zero-dependency ISO C11 hosted Perceus/FBIP runtime (`faro_rt.{h,c}`) & zero-libc freestanding header (`faro_rt_freestanding.h`), and the runtime for bare metal with a heap (`bare/`) |
 | `compiler/` | 100%-Faro self-hosted compiler & tools (`faroc` with `init`/`run`/`fmt`/`check`/`audit`/`verify`/`doc`/`emit-c`/`build`/`test`/`bench`/`lsp`/`mcp`) |
 | `std/` | Modular 100%-Faro standard library across 23 packages (`std/core`, `std/collections`, `std/text`, `std/path`, `std/cli`, `std/testing`, `std/crypto`, `std/time`, `std/log`, `std/fs`, `std/net`, `std/sync`, `std/http`, `std/csv`, `std/regex`, `std/toml`, `std/uuid`, `std/jwt`, `std/kv`, `std/compress`, `std/db`, `std/tls`, `std/ui`; see [std/README.md](std/README.md) & [docs/std-api.md](docs/std-api.md)) |
 | `scripts/` | Zero-Rust POSIX installer (`scripts/install.sh`) |
