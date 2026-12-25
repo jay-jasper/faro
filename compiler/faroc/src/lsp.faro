@@ -324,7 +324,34 @@ fn lsp_uri_to_path(uri: str) -> String uses [Alloc] {
         sb.push_byte(b)
         i = i + 1
     }
+    let path = sb.finish()
+    // file:///C:/x on Windows
+    return if path.len() > 3 && path.byte_at(2) == 0x3A && path.byte_at(3) == 0x2F { path.slice(1, path.len()).to_string() } else { path }
+}
+
+fn lsp_path_to_uri(path: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_str(if path.starts_with("/") { "file://" } else { "file:///" })
+    for i in 0..path.len() {
+        let b = path.byte_at(i)
+        let is_plain = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+        if is_plain || b < 0x80 && "/-._~:".contains(path.slice(i, i + 1)) {
+            sb.push_byte(b)
+        } else {
+            sb.push_byte(0x25)
+            for d in [b / 16, b % 16] {
+                sb.push_byte(if d < 10 { 0x30 + d } else { 0x37 + d })
+            }
+        }
+    }
     return sb.finish()
+}
+
+// The document that a message names. Editors write the same path in different ways.
+fn lsp_uri_of(body: str) -> String uses [Alloc] {
+    let uri = lsp_extract_str(body, "uri")
+    let path = lsp_uri_to_path(uri)
+    return if path.is_empty() { uri } else { lsp_path_to_uri(path) }
 }
 
 fn lsp_parent_dir(path: str) -> String uses [Alloc] {
@@ -758,7 +785,7 @@ fn lsp_parse_package(uri: str, text: str, docs: Map<String, String>) -> Program 
             sources.push(proj_source(fp.as_str(), text.to_string(), inout dirs, inout names))
             has_current = true
         } else {
-            match lsp_read(String.concat("file://", fp.as_str()).as_str(), fp.as_str(), docs) {
+            match lsp_read(lsp_path_to_uri(fp), fp.as_str(), docs) {
                 Some(src) => { sources.push(proj_source(fp.as_str(), src, inout dirs, inout names)) },
                 None => {},
             }
@@ -978,7 +1005,7 @@ fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses 
     while i < diags.len() {
         let d = diags[i]
         // Another file of the package reports its own errors when it is open.
-        if d.file.len() == 0 || uri.ends_with(d.file.as_str()) {
+        if d.file.len() == 0 || lsp_uri_to_path(uri).ends_with(d.file) {
             if any {
                 sb.push_str(",")
             }
@@ -1000,7 +1027,7 @@ fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses 
 }
 
 fn lsp_handle_formatting(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Io] {
-    let uri = lsp_extract_str(body, "uri")
+    let uri = lsp_uri_of(body)
     if uri.len() > 0 {
         match docs.get(uri) {
             Some(text) => {
@@ -1139,7 +1166,7 @@ pub fn lsp_inlay_hints_json(text: str) -> String uses [Alloc] {
 }
 
 fn lsp_handle_inlay_hint(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Io] {
-    let uri = lsp_extract_str(body, "uri")
+    let uri = lsp_uri_of(body)
     let mut result_json = "[]".to_string()
     if uri.len() > 0 {
         match docs.get(uri.as_str()) {
@@ -1232,7 +1259,7 @@ fn lsp_column(text: str, line: i64, col: i64, to_bytes: bool) -> i64 {
 }
 
 fn lsp_ask(body: str, docs: Map<String, String>) -> LspAsk uses [Alloc] {
-    let uri = lsp_extract_str(body, "uri")
+    let uri = lsp_uri_of(body)
     let line = lsp_extract_int(body, "line")
     let character = lsp_extract_int(body, "character")
     let mut ask = LspAsk(ok: false, uri: uri, path: lsp_uri_to_path(uri.as_str()), text: "".to_string(), line: line, character: character, word: "".to_string())
@@ -1263,7 +1290,7 @@ fn lsp_files(ask: LspAsk, docs: Map<String, String>) -> Vec<LspFile> uses [Alloc
         if ast_str_eq(path.as_str(), ask.path.as_str()) {
             continue
         }
-        let uri = String.concat("file://", path.as_str())
+        let uri = lsp_path_to_uri(path)
         match lsp_read(uri.as_str(), path.as_str(), docs) {
             Some(text) => { out.push(LspFile(uri: uri, path: path, text: text, toks: lex_tokens(text.as_str()))) },
             None => {},
@@ -2295,7 +2322,7 @@ pub fn lsp_document_symbols_json(text: str) -> String uses [Alloc] {
 }
 
 fn lsp_handle_document_symbol(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Io] {
-    let uri = lsp_extract_str(body, "uri")
+    let uri = lsp_uri_of(body)
     let mut result_json = "[]".to_string()
     if uri.len() > 0 {
         match docs.get(uri.as_str()) {
@@ -2513,7 +2540,7 @@ pub fn lsp_code_actions_json(uri: str, text: str, docs: Map<String, String>) -> 
     let mut sb = StringBuilder.new()
     for d in diags {
         // An error in another file is not for this one.
-        if d.file.len() > 0 && !uri.ends_with(d.file.as_str()) {
+        if d.file.len() > 0 && !lsp_uri_to_path(uri).ends_with(d.file) {
             continue
         }
         match diag_fix(text, d) {
@@ -2548,7 +2575,7 @@ pub fn lsp_code_actions_json(uri: str, text: str, docs: Map<String, String>) -> 
 }
 
 fn lsp_handle_code_action(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
-    let uri = lsp_extract_str(body, "uri")
+    let uri = lsp_uri_of(body)
     let mut result_json = "[]".to_string()
     if uri.len() > 0 {
         match docs.get(uri.as_str()) {
@@ -2631,14 +2658,14 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
         } else if ast_str_eq(method.as_str(), "initialized") {
             let _ = 0
         } else if ast_str_eq(method.as_str(), "textDocument/didOpen") || ast_str_eq(method.as_str(), "textDocument/didChange") {
-            let uri = lsp_extract_str(body.as_str(), "uri")
+            let uri = lsp_uri_of(body.as_str())
             let text = lsp_extract_str(body.as_str(), "text")
             if uri.len() > 0 {
                 let _ = docs.insert(uri.as_str().to_string(), text.as_str().to_string())
                 lsp_publish_diagnostics(uri.as_str(), text.as_str(), docs)
             }
         } else if ast_str_eq(method.as_str(), "textDocument/didClose") {
-            let uri = lsp_extract_str(body.as_str(), "uri")
+            let uri = lsp_uri_of(body.as_str())
             if uri.len() > 0 {
                 let _ = docs.remove(uri.as_str())
             }

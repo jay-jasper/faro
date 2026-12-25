@@ -1,6 +1,19 @@
+// How much of a path is its root: `/`, or a drive of Windows such as `C:/`.
+fn path_root_len(p: str) -> usize {
+    if p.len() > 0 && p.byte_at(0) == 0x2F {
+        return 1
+    }
+    if p.len() > 2 && p.byte_at(1) == 0x3A && p.byte_at(2) == 0x2F {
+        let drive = p.byte_at(0) | 0x20
+        return if drive >= 0x61 && drive <= 0x7A { 3 } else { 0 }
+    }
+    return 0
+}
+
 fn path_trim_trailing_slashes(p: str) -> str {
+    let root = path_root_len(p)
     let mut end = p.len()
-    while end > 1 && p.byte_at(end - 1) == 0x2F {
+    while end > 1 && end > root && p.byte_at(end - 1) == 0x2F {
         end = end - 1
     }
     return p.slice(0, end)
@@ -33,7 +46,7 @@ fn path_ext_dot_idx(name: str) -> i64 {
 }
 
 pub fn path_is_abs(p: str) -> bool {
-    return p.len() > 0 && p.byte_at(0) == 0x2F
+    return path_root_len(p) > 0
 }
 
 pub fn path_join(a: str, b: str) -> String uses [Alloc] {
@@ -54,9 +67,10 @@ pub fn path_join(a: str, b: str) -> String uses [Alloc] {
 
 pub fn path_normalize(p: str) -> String uses [Alloc] {
     let n = p.len()
-    let is_abs = path_is_abs(p)
+    let root = path_root_len(p)
+    let is_abs = root > 0
     let mut segs: Vec<String> = Vec.new()
-    let mut i: usize = 0
+    let mut i = root
     while i < n {
         while i < n && p.byte_at(i) == 0x2F {
             i = i + 1
@@ -89,9 +103,7 @@ pub fn path_normalize(p: str) -> String uses [Alloc] {
     }
 
     let mut sb = StringBuilder.new()
-    if is_abs {
-        sb.push_byte(0x2F)
-    }
+    sb.push_str(p.slice(0, root))
     let mut k: usize = 0
     while k < segs.len() {
         if k > 0 {
@@ -106,15 +118,16 @@ pub fn path_normalize(p: str) -> String uses [Alloc] {
 pub fn path_parent(p: str) -> String uses [Alloc] {
     let trimmed = path_trim_trailing_slashes(p)
     let n = trimmed.len()
-    if n == 0 || (n == 1 && trimmed.byte_at(0) == 0x2F) {
+    let root = path_root_len(trimmed)
+    if n == root {
         return "".to_string()
     }
     let slash = path_last_slash(trimmed)
     if slash < 0 {
         return "".to_string()
     }
-    if slash == 0 {
-        return "/".to_string()
+    if usize.from_i64(slash) < root {
+        return trimmed.slice(0, root).to_string()
     }
     let prefix = path_trim_trailing_slashes(trimmed.slice(0, usize.from_i64(slash)))
     return prefix.to_string()
@@ -123,7 +136,8 @@ pub fn path_parent(p: str) -> String uses [Alloc] {
 pub fn path_file_name(p: str) -> String uses [Alloc] {
     let trimmed = path_trim_trailing_slashes(p)
     let n = trimmed.len()
-    if n == 0 || (n == 1 && trimmed.byte_at(0) == 0x2F) {
+    let root = path_root_len(trimmed)
+    if n == root {
         return "".to_string()
     }
     let slash = path_last_slash(trimmed)
@@ -198,11 +212,13 @@ fn path_has_nul(s: str) -> bool {
     return false
 }
 
+// `None` if `user_rel` would lead out of `base_dir`, on any system: a drive or a backslash does so on
+// Windows, so both are refused everywhere.
 pub fn path_safe_join(base_dir: str, user_rel: str) -> Option<String> uses [Alloc] {
     if path_has_nul(base_dir) || path_has_nul(user_rel) {
         return None
     }
-    if path_is_abs(user_rel) {
+    if path_is_abs(user_rel) || user_rel.contains("\\") || (user_rel.len() > 1 && user_rel.byte_at(1) == 0x3A) {
         return None
     }
     let mut segs: Vec<String> = Vec.new()

@@ -1058,6 +1058,16 @@ An app sets `TMPDIR` to its cache directory before it uses `Env.temp_dir()`. Pho
 
 See [examples/android_app/](../examples/android_app/) for a whole app.
 
+### Windows (`--target=windows`)
+
+`faroc` runs on 64-bit Windows 10 and newer with MinGW-w64, whose `gcc` must be in `PATH`. In a shell of Git or MSYS2, `mingw32-make bootstrap` builds it. On other systems with MinGW-w64, `--target=windows` makes programs for Windows:
+
+```sh
+faroc build --target=windows -o app.exe examples/csv_cli
+```
+
+The programs need nothing but Windows. Texts are UTF-8 there too, and paths from `Env.current_dir()` and `Env.temp_dir()` have `/` between their parts, which Windows takes. `Process.exec` starts no `.bat` and `.cmd` files, because their arguments cannot be quoted safely. `--profile` does not work there, and `std/ui` opens no windows yet.
+
 ### WebAssembly and native objects (`--emit=wasm`, `wasi`, `arm64-obj`, `x64-obj`, `arm64-elf`, `x64-elf`)
 
 These write machine code themselves, without a C compiler:

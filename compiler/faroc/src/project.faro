@@ -33,11 +33,20 @@ fn proj_contains_str(xs: Vec<String>, target: str) -> bool {
     return false
 }
 
+// How much of a path is its root: `/`, or a drive of Windows such as `C:/`.
+fn proj_root_len(path: str) -> usize {
+    if path.starts_with("/") {
+        return 1
+    }
+    return if path.len() > 2 && path.byte_at(1) == 0x3A && path.byte_at(2) == 0x2F { 3 } else { 0 }
+}
+
 fn proj_normalize_path(path: str) -> String {
     let n = path.len()
-    let is_abs = n > 0 && path.byte_at(0) == 0x2F
+    let root = proj_root_len(path)
+    let is_abs = root > 0
     let mut segs: Vec<String> = Vec.new()
-    let mut i: usize = 0
+    let mut i = root
     while i < n {
         while i < n && path.byte_at(i) == 0x2F {
             i = i + 1
@@ -67,7 +76,7 @@ fn proj_normalize_path(path: str) -> String {
 
     let mut sb = StringBuilder.new()
     if is_abs {
-        sb.push_byte(0x2F)
+        sb.push_str(path.slice(0, root))
     } else if segs.is_empty() {
         let _ = sb.finish()
         return ".".to_string()
@@ -84,7 +93,7 @@ fn proj_normalize_path(path: str) -> String {
 }
 
 fn proj_join(base_dir: str, rel: str) -> String {
-    if rel.len() > 0 && rel.byte_at(0) == 0x2F {
+    if proj_root_len(rel) > 0 {
         return proj_normalize_path(rel)
     }
     if ast_str_eq(base_dir, ".") {
@@ -1644,7 +1653,7 @@ pub fn proj_package_of(path: str, inout dirs: Vec<String>, inout names: Vec<Stri
             }
             break
         }
-        if ast_str_eq(here.as_str(), "/") {
+        if here.len() == proj_root_len(here) {
             break
         }
         here = proj_join(here.as_str(), "..")
@@ -1668,6 +1677,10 @@ fn cli_join_path(dir: str, rel: str) -> String {
     }
     sb.push_str(rel)
     return sb.finish()
+}
+
+pub fn proj_on_windows() -> bool uses [Alloc, Env] {
+    return match Env.var("OS") { Some(name) => name == "Windows_NT", None => false }
 }
 
 fn cli_default_rt_dir() -> String uses [Alloc, Env, Fs] {
@@ -1700,7 +1713,7 @@ fn cli_default_rt_dir() -> String uses [Alloc, Env, Fs] {
             }
         }
     }
-    match Env.var("HOME") {
+    match Env.var(if proj_on_windows() { "USERPROFILE" } else { "HOME" }) {
         Some(h) => {
             if h.len() > 0 {
                 let rt = cli_join_path(h.as_str(), ".local/share/faro/runtime")

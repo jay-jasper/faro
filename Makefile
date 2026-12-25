@@ -63,9 +63,15 @@ COMPILER_TEST_SRCS := \
 
 check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-contracts test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-ui
 
-build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/faro_arith.h runtime/faro_verify.h
+# MinGW-w64; faroc links the same for the programs that it builds.
+ifeq ($(OS),Windows_NT)
+CC := gcc
+LDLIBS := -static -Wl,--stack,67108864 -lws2_32 -lbcrypt -lshell32
+endif
+
+build/faroc: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt_windows.h runtime/faro_rt.h runtime/faro_arith.h runtime/faro_verify.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc
+	$(CC) $(CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread $(LDLIBS) -o build/faroc
 
 bootstrap: build/faroc
 
@@ -118,7 +124,7 @@ test-lang: build/faroc
 test-c-abi: build/faroc
 	@mkdir -p build
 	./build/faroc build --emit=lib --rt runtime --prefix faro_core --header build/faro_core_api.h -o build/libfaro_core.a std/core
-	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild examples/c_abi_embed/host.c build/libfaro_core.a -pthread -o build/c_abi_host
+	$(CC) -std=c11 -Wall -Wextra -Werror -Ibuild examples/c_abi_embed/host.c build/libfaro_core.a -pthread $(LDLIBS) -o build/c_abi_host
 	./build/c_abi_host
 
 test-os-primitives: build/faroc

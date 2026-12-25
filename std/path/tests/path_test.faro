@@ -34,6 +34,24 @@ fn test_path_normalize() {
 }
 
 @test
+fn test_path_with_a_drive() {
+    assert(path_is_abs("C:/"))
+    assert(path_is_abs("d:/x"))
+    assert(!path_is_abs("C:"))
+    assert(!path_is_abs("C:x"))
+    assert(!path_is_abs("1:/x"))
+    assert(path_join("a", "C:/b").as_str().eq("C:/b"))
+    assert(path_join("C:/", "b").as_str().eq("C:/b"))
+    assert(path_normalize("C:/a/../../b//c/").as_str().eq("C:/b/c"))
+    assert(path_normalize("C:/").as_str().eq("C:/"))
+    assert(path_parent("C:/a/b").as_str().eq("C:/a"))
+    assert(path_parent("C:/a").as_str().eq("C:/"))
+    assert(path_parent("C:/").as_str().eq(""))
+    assert(path_file_name("C:/a/").as_str().eq("a"))
+    assert(path_file_name("C:/").as_str().eq(""))
+}
+
+@test
 fn test_path_parent_and_file_name() {
     assert(path_parent("/a/b/c").as_str().eq("/a/b"))
     assert(path_parent("/a/b/c/").as_str().eq("/a/b"))
@@ -104,6 +122,9 @@ fn test_path_safe_join() {
     match path_safe_join("/srv/www", "a/../../b") {
         Some(_) => assert(false),
         None => {},
+    }
+    for bad in ["..\\x", "a\\..\\..\\x", "C:/x", "C:x", "C:"] {
+        assert(path_safe_join("/srv/www", bad).is_none())
     }
 
     let mut nul_sb = StringBuilder.new()

@@ -81,9 +81,9 @@ fn cli_help() -> Vec<CliHelp> uses [Alloc] {
         CliHelp(name: "init", usage: "faroc init [--lib] <dir>", about: "Makes a new package: a program, or with --lib a library."),
         CliHelp(name: "check", usage: "faroc check [--json] [--frozen] <file1.faro|pkg_dir ...>", about: "Looks for errors and prints them as JSON, with the changes that mend them."),
         CliHelp(name: "run", usage: "faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--profile[=<stacks_path>]] [--frozen] <file_or_dir>", about: "Compiles a program and runs it."),
-        CliHelp(name: "test", usage: "faroc test [--target=ios-sim|android|android-x64] [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--verify] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --verify also runs the contracts on random inputs and tells which wrong versions of the code nothing would notice. --coverage shows the lines that no test ran. --target runs them in the simulator of iOS that is started, or on the Android phone or emulator that adb finds."),
+        CliHelp(name: "test", usage: "faroc test [--target=ios-sim|android|android-x64|windows] [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--verify] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --verify also runs the contracts on random inputs and tells which wrong versions of the code nothing would notice. --coverage shows the lines that no test ran. --target runs them in the simulator of iOS that is started, or on the Android phone or emulator that adb finds."),
         CliHelp(name: "bench", usage: "faroc bench [--rt <runtime_dir>] [-o <out_path>] <file_or_dir ...>", about: "Measures the functions marked @bench."),
-        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--target=ios|ios-sim|android|android-x64] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
+        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--target=ios|ios-sim|android|android-x64|windows] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
         CliHelp(name: "debug", usage: "faroc debug <file_or_dir> [arguments of the program ...]", about: "Starts lldb or gdb on a program."),
         CliHelp(name: "fmt", usage: "faroc fmt [--check] <file1.faro|pkg_dir ...>", about: "Writes the code in the one style there is. --check only tells whether it is."),
         CliHelp(name: "verify", usage: "faroc verify [--no-cache] [--translation-check] [--bitvec] <file_or_dir ...>", about: "Proves contracts with Z3."),
@@ -580,7 +580,7 @@ fn cli_cc_flags(
     return cc_args
 }
 
-// The C compiler: `CC` from the environment, or `cc`.
+// The C compiler: `CC` from the environment, or `cc`, which MinGW calls `gcc`.
 fn cli_cc() -> String uses [Alloc, Env] {
     match Env.var("CC") {
         Some(cc) => {
@@ -590,7 +590,7 @@ fn cli_cc() -> String uses [Alloc, Env] {
         },
         None => {},
     }
-    return "cc".to_string()
+    return if proj_on_windows() { "gcc" } else { "cc" }
 }
 
 fn cli_cc_version(cc: str) -> String uses [Alloc, Process] {
@@ -663,7 +663,13 @@ fn cli_cc_run(cc: str, jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> Cc
         }
         match Fs.rename(tmp.as_str(), job.obj.as_str()) {
             Ok(_) => {},
-            Err(_) => { fail = CcFail(code: 1, err: "failed to write .faro-cache/obj\n".to_string()) },
+            Err(_) => {
+                // Windows replaces no file that somebody reads, such as the one of a build that was faster.
+                let _ = Fs.remove_file(tmp)
+                if !Fs.exists(job.obj) {
+                    fail = CcFail(code: 1, err: "failed to write .faro-cache/obj\n".to_string())
+                }
+            },
         }
     }
     return fail
@@ -825,14 +831,23 @@ fn cli_words(text: str) -> Vec<String> uses [Alloc] {
     return words
 }
 
-// What `--target` names: this computer (empty), a phone or its simulator.
+// What `--target` names: this computer (empty), Windows, a phone or its simulator.
 fn cli_read_target(arg: str) -> String uses [Alloc, Io] {
     let target = cli_opt_value(arg)
-    if ast_index_of(["ios", "ios-sim", "android", "android-x64"], target) < 0 {
-        cli_eprint_err(f"unknown target '{target}'; there are 'ios', 'ios-sim', 'android' and 'android-x64'")
+    if ast_index_of(["ios", "ios-sim", "android", "android-x64", "windows"], target) < 0 {
+        cli_eprint_err(f"unknown target '{target}'; there are 'ios', 'ios-sim', 'android', 'android-x64' and 'windows'")
         Io.exit(1)
     }
     return target
+}
+
+fn cli_is_windows(target: str) -> bool uses [Alloc, Env] {
+    return target == "windows" || (target.is_empty() && proj_on_windows())
+}
+
+// Windows starts only files with this name.
+fn cli_exe(path: str, target: str) -> String uses [Alloc, Env] {
+    return if cli_is_windows(target) && !path.ends_with(".exe") { f"{path}.exe" } else { path }
 }
 
 // Where the C compiler of the Android NDK is.
@@ -857,6 +872,12 @@ fn cli_ndk_bin() -> String uses [Alloc, Env, Fs, Io] {
 
 // The runtime is the one for macOS on iOS, and the one for Linux on Android.
 fn cli_target_tools(target: str) -> CcMore uses [Alloc, Env, Fs, Io, Process] {
+    if cli_is_windows(target) {
+        // Programs run without the libraries of MinGW, and deep recursion needs more than 2 MiB.
+        let libs = ["-static", "-Wl,--stack,67108864", "-lws2_32", "-lbcrypt", "-lshell32"]
+        let tools = if proj_on_windows() { "" } else { "x86_64-w64-mingw32-" }
+        return CcMore(cc: if tools.is_empty() { cli_cc() } else { f"{tools}gcc" }, ar: f"{tools}ar", files: [], flags: [], libs: libs)
+    }
     if target.len() == 0 {
         return CcMore(cc: cli_cc(), ar: "ar", files: [], flags: [], libs: [])
     }
@@ -891,7 +912,7 @@ fn cli_refuse_spawns(prog: Program, target: str) uses [Alloc, Io] {
 }
 
 // Adds what a program with a window needs.
-fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, Io, Process] {
+fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, Env, Io, Process] {
     if target.starts_with("ios") {
         more.files.push(cli_join_path(rt_dir, "faro_ui_ios.c"))
         for lib in ["UIKit", "UniformTypeIdentifiers", "CoreGraphics", "Foundation"] {
@@ -901,8 +922,8 @@ fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, I
         more.libs.push("-lobjc")
         return
     }
-    if target.len() > 0 {
-        cli_eprint_err("'ui_run' and 'ui_test' do not work on Android yet; 'ui_render_html' and 'ui_render_ansi' do")
+    if target.len() > 0 || proj_on_windows() {
+        cli_eprint_err(f"'ui_run' and 'ui_test' do not work on {if cli_is_windows(target) { "Windows" } else { "Android" }} yet; 'ui_render_html' and 'ui_render_ansi' do")
         Io.exit(1)
     }
     let system = match Process.exec("uname", ["-s"]) {
@@ -959,6 +980,7 @@ fn cli_compile_c11_opts(
     let rt_c = cli_join_path(rt_dir, "faro_rt.c")
     let mut hdr_sb = StringBuilder.new()
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_rt.h").as_str()).as_str())
+    hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_rt_windows.h")))
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_arith.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_verify.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui.h").as_str()).as_str())
@@ -1231,7 +1253,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
             let hdr_src = emit_c_abi_header(prog, prefix)
             cli_write_file(header_path.as_str(), hdr_src.as_str())
         }
-        cli_compile_c11_opts(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), debug_lines, release_mode, hardened_mode, target).await
+        cli_compile_c11_opts(out_c.as_str(), rt_dir.as_str(), cli_exe(out_bin, target), debug_lines, release_mode, hardened_mode, target).await
     }
 }
 
@@ -1402,8 +1424,12 @@ struct CliRun {
 // How to start a program that is built: here, in the simulator of iOS that is started, or on the
 // Android phone that adb finds.
 fn cli_run_args(bin_path: str, target: str) -> Vec<String> uses [Alloc, Env, Fs, Io, Process] {
-    if target.len() == 0 {
+    if target.len() == 0 || (target == "windows" && proj_on_windows()) {
         return [bin_path.to_string()]
+    }
+    if target == "windows" {
+        cli_eprint_err("tests for Windows run only there; 'faroc test --emit-c' writes their C code")
+        Io.exit(1)
     }
     if target.starts_with("ios") {
         return ["xcrun", "simctl", "spawn", "booted", if bin_path.starts_with("/") { bin_path.to_string() } else { f"./{bin_path}" }]
@@ -1422,8 +1448,9 @@ fn cli_run_args(bin_path: str, target: str) -> Vec<String> uses [Alloc, Env, Fs,
 }
 
 // Compiles `c_src` to `bin_path` and runs it, and removes both unless `keep`.
-fn cli_run_c(c_src: str, rt_dir: str, bin_path: str, keep: bool, target: str) -> CliRun uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
-    let out_c = String.concat(bin_path, ".c")
+fn cli_run_c(c_src: str, rt_dir: str, base: str, keep: bool, target: str) -> CliRun uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
+    let out_c = String.concat(base, ".c")
+    let bin_path = cli_exe(base, target)
     cli_write_file(out_c.as_str(), c_src)
     cli_compile_c11(out_c.as_str(), rt_dir, bin_path, false, target).await
     let mut run = CliRun(has_run: false, code: 1, out: "".to_string(), err: "".to_string())
@@ -1729,6 +1756,7 @@ fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     c_sb.push_str(bin_path.as_str())
     c_sb.push_str(".c")
     let out_c = c_sb.finish()
+    bin_path = cli_exe(bin_path, "")
 
     cli_write_file(out_c.as_str(), c_src.as_str())
     cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str(), false, "").await
@@ -1946,8 +1974,9 @@ fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     prog.dep_policies = policies
     cli_require_ok(inout prog, false)
     let _ = Fs.create_dir_all(".faro-cache/debug")
-    let bin = String.concat(".faro-cache/debug/", proj_sha256_hex(args[start_idx].as_str()).as_str().slice(0, 16))
-    let out_c = String.concat(bin.as_str(), ".c")
+    let base = String.concat(".faro-cache/debug/", proj_sha256_hex(args[start_idx].as_str()).as_str().slice(0, 16))
+    let out_c = String.concat(base, ".c")
+    let bin = cli_exe(base, "")
     cli_write_file(out_c.as_str(), emit_c11_program_debug(prog, false, true).as_str())
     cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin.as_str(), true, "").await
 
@@ -2094,6 +2123,10 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
         cli_eprint_err(cli_usage("run").as_str())
         Io.exit(1)
     }
+    if profile && proj_on_windows() {
+        cli_eprint_err("'--profile' does not work on Windows")
+        Io.exit(1)
+    }
 
     if frozen_mode {
         cli_verify_frozen_inputs(raw_files, false)
@@ -2115,8 +2148,9 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
     let prof_path = if profile { cli_temp_base("profile") } else { "".to_string() }
     let c_src = emit_c11_watched(prog, check_leaks, false, debug_lines, "", false, CgWatch(coverage: "".to_string(), profile: prof_path, verify: "".to_string()))
 
-    let tmp_bin = cli_temp_base("run")
-    let tmp_c = tc_cat(tmp_bin.as_str(), ".c", "", "", "")
+    let tmp_base = cli_temp_base("run")
+    let tmp_c = f"{tmp_base}.c"
+    let tmp_bin = cli_exe(tmp_base, "")
 
     cli_write_file(tmp_c.as_str(), c_src.as_str())
     cli_compile_c11(tmp_c.as_str(), rt_dir.as_str(), tmp_bin.as_str(), debug_lines, "").await
@@ -2520,8 +2554,26 @@ fn cli_cmd_pkg(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Process, Io
     Io.exit(1)
 }
 
+// The arguments of this program. All paths in it have `/`, which Windows takes too.
+fn cli_args() -> Vec<String> uses [Alloc, Env] {
+    let mut args = Env.args()
+    if !proj_on_windows() {
+        return args
+    }
+    // What follows the file of `debug` is for the program.
+    let end = if args.len() > 3 && args[1] == "debug" { 3 } else { args.len() }
+    for i in 0..end {
+        let mut sb = StringBuilder.new()
+        for b in args[i].bytes() {
+            sb.push_byte(if b == 0x5C { 0x2F } else { b })
+        }
+        args[i] = sb.finish()
+    }
+    return args
+}
+
 pub fn main() uses [Alloc, Clock, Fs, Env, Process, Io] {
-    let args = Env.args()
+    let args = cli_args()
     if args.len() < 2 {
         cli_print_help("")
         Io.exit(1)

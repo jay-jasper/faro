@@ -9,7 +9,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FAROC = Path(sys.argv[1]).resolve()
-WORK = ROOT / "build" / "lsp"
+# Editors write the space as %20.
+WORK = ROOT / "build" / "lsp test"
 
 SHAPES = """pub struct Point { pub x: i64, pub y: i64 }
 
@@ -60,8 +61,8 @@ def setup():
         (WORK / name / "src" / ("lib.faro" if name == "shapes" else "main.faro")).write_text(src)
 
 
-APP_URI = f"file://{WORK}/app/src/main.faro"
-SHAPES_URI = f"file://{WORK}/shapes/src/lib.faro"
+APP_URI = (WORK / "app/src/main.faro").as_uri()
+SHAPES_URI = (WORK / "shapes/src/lib.faro").as_uri()
 
 
 def session(requests, text=APP, uri=APP_URI):

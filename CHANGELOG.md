@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - More for `std/ui`: `text_area`, `select`, `slider`, `progress` and `image`; menus with shortcuts; `ui_alert`, `ui_confirm`, `ui_open_file` and `ui_save_file`; `ui_copy` and `ui_paste`.
 - `ui_spawn` runs a task beside the window, for the network and for times; the tasks end with the window. `list` scrolls through any number of rows and makes only those that show.
 - `faroc build --target=ios` and `--target=ios-sim` make programs and libraries for the iPhone and its simulator, and `faroc test --target=ios-sim` runs tests there. Starting other programs is an error for them. `examples/ios_app` is an app around a Faro library.
+- `faroc` and its programs run on Windows, built with MinGW-w64; `faroc build --target=windows` makes them on other systems.
+- `path_is_abs` and the other functions of `std/path` know drives such as `C:/`. `path_safe_join` refuses backslashes and drives, which lead out of a directory on Windows.
+- Fixed: the language server got lost in directories with spaces and other special characters in their names.
 - Fixed: two builds at the same time could stop with "failed to write .faro-cache/obj".
 - Programs with `std/ui` run on iOS with the controls of the system.
 - `--target=android` and `--target=android-x64` do the same for Android with its NDK. `examples/android_app` is an app without Java.
