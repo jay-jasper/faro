@@ -24,7 +24,7 @@ def codes(source, where):
         # So far all warnings are about std/ui.
         where = where.with_suffix("")
         (where / "src").mkdir(parents=True)
-        (where / "faro.toml").write_text(f'[package]\nname = "shown"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\nstd_ui = {{ path = "{ROOT}/std/ui" }}\n')
+        (where / "faro.toml").write_text(f'[package]\nname = "shown"\nversion = "0.1.0"\nkind = "bin"\n\n[dependencies]\nstd_ui = {{ path = "{ROOT.as_posix()}/std/ui" }}\n')
         (where / "src/main.faro").write_text(source)
     else:
         where.write_text(source)

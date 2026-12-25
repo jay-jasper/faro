@@ -74,8 +74,9 @@ jobs:
           z3=$(find "$(python -c 'import sys; print(sys.prefix)')" -name z3.exe | head -1)
           "$z3" --version
           cygpath -w "$(dirname "$z3")" >> "$GITHUB_PATH"
-      # The parts that need POSIX tools or a window are missing here.
-      - run: mingw32-make -k bootstrap verify-fixed-point test-compiler test-lang test-c-abi test-lsp test-mcp test-errors test-contracts test-http
+      - run: mingw32-make -k bootstrap verify-fixed-point test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-contracts test-http test-vectors test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
+        env:
+          PYTHONUTF8: 1
       - run: |
           failed=
           for toml in std/*/faro.toml; do

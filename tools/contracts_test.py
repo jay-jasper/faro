@@ -93,7 +93,7 @@ def test(*args, tests=TESTS, mark="m", code=0):
     (tmp / "tests").mkdir(exist_ok=True)
     (tmp / "faro.toml").write_text('[package]\nname = "contracts"\nversion = "0.1.0"\n')
     (tmp / "src/lib.faro").write_text(SRC.replace("MARK", mark))
-    (tmp / "tests/t.faro").write_text(tests.replace("WIPED", str(tmp / "wiped")))
+    (tmp / "tests/t.faro").write_text(tests.replace("WIPED", (tmp / "wiped").as_posix()))
     p = subprocess.run([str(FAROC), *args, str(tmp)], capture_output=True, text=True, timeout=300)
     assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
     return p.stdout

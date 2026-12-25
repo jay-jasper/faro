@@ -25,7 +25,7 @@ class Client:
     def fill(self):
         try:
             more = self.sock.recv(65536)
-        except ConnectionResetError:
+        except ConnectionError:
             more = b""
         self.data += more
         return more
@@ -222,7 +222,7 @@ def slow(port):
             drip.send(bytes([byte]))
             time.sleep(0.02)
         raise AssertionError("a head that comes byte by byte was not cut off")
-    except (BrokenPipeError, ConnectionResetError):
+    except ConnectionError:
         pass
     assert idle.rest() == b""
     assert half.answer()[0] == 408
@@ -378,7 +378,7 @@ def http2(port):
             while kind != GOAWAY:
                 kind, _, _, data = c.next()
             assert data[4:8] == struct.pack(">I", 11)
-        except (BrokenPipeError, ConnectionResetError, EOFError, TimeoutError):
+        except (ConnectionError, EOFError, TimeoutError):
             pass
         c = H2(port)
         c.send(one)
