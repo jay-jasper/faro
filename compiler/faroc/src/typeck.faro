@@ -4068,6 +4068,10 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         match cx.sigs.get(tc_cat(rname, ":", m, "", "").as_str()) {
             Some(sig) => {
                 if chk_is_cap_namespace(rname) {
+                    if ast_str_eq(rname, "Process") && ast_index_of(["exec", "exec_input", "run"], m) >= 0 {
+                        let pos = prog.expr_pos[usize.from_i64(expr_id)]
+                        prog.spawns.push(CheckDiag(msg: shown, line: pos / 4096, col: pos % 4096, file: cx.file))
+                    }
                     tc_check_pure(prog, inout cx, expr_id, shown.as_str(), rname)
                     tc_need_cap(prog, inout cx, expr_id, rname, tc_cat(rname, ".*", "", "", "").as_str())
                 }

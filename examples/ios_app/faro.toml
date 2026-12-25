@@ -1,0 +1,5 @@
+[package]
+name = "ios_app"
+version = "0.1.0"
+kind = "lib"
+contracts = "pub"

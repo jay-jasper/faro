@@ -362,6 +362,8 @@ pub struct Program {
     pub expr_ty: Vec<String>,
     // What the type checker finds odd, but not wrong.
     pub warnings: Vec<CheckDiag>,
+    // Where the program starts others, which some systems do not allow; `msg` is what it calls.
+    pub spawns: Vec<CheckDiag>,
     // The fields marked `is_boxed` are lists by now.
     pub did_box: bool,
     pub cur_pos: i64,
@@ -466,6 +468,7 @@ pub fn program_new() -> Program uses [Alloc] {
         expr_pos: Vec.new(),
         expr_ty: Vec.new(),
         warnings: Vec.new(),
+        spawns: Vec.new(),
         did_box: false,
         cur_pos: 0,
         expr_ids: Vec.new(),

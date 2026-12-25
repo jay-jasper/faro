@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `ui_run` opens a window with the controls of the system, on macOS and (with GTK 4) on Linux: text, buttons, text fields, checkboxes and scrolling, with input methods, menus for copy and paste, and labels for screen readers. `ui_test` uses the same controls in a test without showing them. Other programs are not linked with the window system. `examples/todo` is a program with a window.
 - More for `std/ui`: `text_area`, `select`, `slider`, `progress` and `image`; menus with shortcuts; `ui_alert`, `ui_confirm`, `ui_open_file` and `ui_save_file`; `ui_copy` and `ui_paste`.
 - `ui_spawn` runs a task beside the window, for the network and for times; the tasks end with the window. `list` scrolls through any number of rows and makes only those that show.
+- `faroc build --target=ios` and `--target=ios-sim` make programs and libraries for the iPhone and its simulator, and `faroc test --target=ios-sim` runs tests there. Starting other programs is an error for them. `examples/ios_app` is an app around a Faro library.
 - Warnings: `faroc check` lists them in `warnings` and still says `ok`, and editors show them. The first one is `W_NO_LABEL`, for a control that a screen reader has no name for.
 - `Signal` and `Ui` work in WASI programs.
 - `for x in it` works for every type with `next(inout self) -> Option<T>`. After `in`, a list or a range in parentheses can have `.enumerate()`, `.rev()`, `.step(n)` and `.zip(other)`; none of them makes a new list.

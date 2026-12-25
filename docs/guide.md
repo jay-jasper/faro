@@ -1028,6 +1028,21 @@ cc -std=c11 -Wall -Wextra -Werror -Ibuild examples/c_abi_embed/host.c build/libf
 
 See [examples/c_abi_embed/](../examples/c_abi_embed/) for the complete host example.
 
+The functions of a library take and return numbers, `bool`, `char` and raw pointers; the header leaves others out.
+
+### iOS (`--target=ios`, `--target=ios-sim`)
+
+On a Mac with Xcode, `--target=ios` builds for an iPhone or iPad with iOS 15 or newer, and `--target=ios-sim` for the simulator. A library goes into a project of Xcode with its header:
+
+```bash
+faroc build --target=ios --emit=lib --prefix primes --header build/primes_api.h -o build/libprimes.a examples/ios_app
+faroc test --target=ios-sim std/text      # in the simulator that is started
+```
+
+`Process.exec`, `Process.exec_input` and `Process.run` are errors there, since iOS lets no program start another; `std/tls` needs them. `std/ui` opens no windows on iOS yet.
+
+See [examples/ios_app/](../examples/ios_app/) for a whole app.
+
 ### WebAssembly and native objects (`--emit=wasm`, `wasi`, `arm64-obj`, `x64-obj`, `arm64-elf`, `x64-elf`)
 
 These write machine code themselves, without a C compiler:

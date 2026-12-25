@@ -1,0 +1,28 @@
+/// The first prime above `n`.
+pub fn next_prime(n: i64) -> i64
+contract {
+    require n < 1000000000
+    ensure result > n
+} {
+    let mut at = n + 1
+    while !is_prime(at) {
+        at = at + 1
+    }
+    return at
+}
+
+fn is_prime(n: i64) -> bool {
+    let mut d = 2
+    while d * d <= n {
+        if n % d == 0 {
+            return false
+        }
+        d = d + 1
+    }
+    return n > 1
+}
+
+@test
+fn test_next_prime() {
+    assert(next_prime(-5) == 2 && next_prime(2) == 3 && next_prime(89) == 97)
+}

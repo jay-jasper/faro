@@ -81,9 +81,9 @@ fn cli_help() -> Vec<CliHelp> uses [Alloc] {
         CliHelp(name: "init", usage: "faroc init [--lib] <dir>", about: "Makes a new package: a program, or with --lib a library."),
         CliHelp(name: "check", usage: "faroc check [--json] [--frozen] <file1.faro|pkg_dir ...>", about: "Looks for errors and prints them as JSON, with the changes that mend them."),
         CliHelp(name: "run", usage: "faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--profile[=<stacks_path>]] [--frozen] <file_or_dir>", about: "Compiles a program and runs it."),
-        CliHelp(name: "test", usage: "faroc test [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--verify] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --verify also runs the contracts on random inputs and tells which wrong versions of the code nothing would notice. --coverage shows the lines that no test ran."),
+        CliHelp(name: "test", usage: "faroc test [--target=ios-sim] [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--verify] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --verify also runs the contracts on random inputs and tells which wrong versions of the code nothing would notice. --coverage shows the lines that no test ran. --target=ios-sim runs in the simulator of Xcode that is started."),
         CliHelp(name: "bench", usage: "faroc bench [--rt <runtime_dir>] [-o <out_path>] <file_or_dir ...>", about: "Measures the functions marked @bench."),
-        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
+        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--target=ios|ios-sim] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
         CliHelp(name: "debug", usage: "faroc debug <file_or_dir> [arguments of the program ...]", about: "Starts lldb or gdb on a program."),
         CliHelp(name: "fmt", usage: "faroc fmt [--check] <file1.faro|pkg_dir ...>", about: "Writes the code in the one style there is. --check only tells whether it is."),
         CliHelp(name: "verify", usage: "faroc verify [--no-cache] [--translation-check] [--bitvec] <file_or_dir ...>", about: "Proves contracts with Z3."),
@@ -410,7 +410,7 @@ fn cli_cmd_audit(raw_args: Vec<String>) uses [Alloc, Async, Clock, Env, Fs, Io, 
         let whole = cli_parse_files(cli_expand(raw_files, true), as_json)
         let mut checked = whole
         cli_require_ok(inout checked, as_json)
-        let contracts = cli_run_contracts(whole, checked, raw_files, cli_default_rt_dir().as_str()).await
+        let contracts = cli_run_contracts(whole, checked, raw_files, cli_default_rt_dir().as_str(), "").await
         for r in contracts.results {
             let _ = tests.insert(contracts.plan.fns[r.at].key, mutate_line(contracts.plan, r))
         }
@@ -822,7 +822,49 @@ fn cli_words(text: str) -> Vec<String> uses [Alloc] {
     return words
 }
 
-fn cli_ui_parts(rt_dir: str) -> CcMore uses [Alloc, Env, Io, Process] {
+// What `--target` names: this computer (empty), an iPhone or its simulator.
+fn cli_read_target(arg: str) -> String uses [Alloc, Io] {
+    let target = cli_opt_value(arg)
+    if target != "ios" && target != "ios-sim" {
+        cli_eprint_err(f"unknown target '{target}'; there are 'ios' and 'ios-sim'")
+        Io.exit(1)
+    }
+    return target
+}
+
+// The flags of the C compiler for a target, where the runtime is the one for macOS.
+fn cli_target_flags(target: str) -> Vec<String> uses [Alloc, Io, Process] {
+    if target.len() == 0 {
+        return []
+    }
+    let sdk = if target == "ios" { "iphoneos" } else { "iphonesimulator" }
+    let root = match Process.exec("xcrun", ["--sdk", sdk, "--show-sdk-path"]) {
+        Ok(out) => if out.code == 0 { out.stdout.trim().to_string() } else { "" },
+        Err(_) => "",
+    }
+    if root.is_empty() {
+        cli_eprint_err(f"--target={target} needs a Mac with Xcode and its iOS part (xcodebuild -downloadPlatform iOS)")
+        Io.exit(1)
+    }
+    return ["-target", if target == "ios" { "arm64-apple-ios15.0" } else { "arm64-apple-ios15.0-simulator" }, "-isysroot", root]
+}
+
+// The systems of phones let no program start another.
+fn cli_refuse_spawns(prog: Program, target: str) uses [Alloc, Io] {
+    if target.len() == 0 || prog.spawns.is_empty() {
+        return
+    }
+    for s in prog.spawns {
+        Io.eprint(f"faroc: error: {s.file}:{s.line + 1}:{s.col + 1}: '{s.msg}' does not work on iOS, where no program starts another\n")
+    }
+    Io.exit(1)
+}
+
+fn cli_ui_parts(rt_dir: str, target: str) -> CcMore uses [Alloc, Env, Io, Process] {
+    if target.len() > 0 {
+        cli_eprint_err("'ui_run' and 'ui_test' do not work on iOS yet; 'ui_render_html' and 'ui_render_ansi' do")
+        Io.exit(1)
+    }
     let system = match Process.exec("uname", ["-s"]) {
         Ok(out) => out.stdout.trim().to_string(),
         Err(_) => "this system",
@@ -865,6 +907,7 @@ fn cli_compile_c11_opts(
     debug_lines: bool,
     release_mode: bool,
     hardened_mode: bool,
+    target: str,
 ) uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
@@ -881,7 +924,10 @@ fn cli_compile_c11_opts(
     let mut more = CcMore(files: [], flags: [], libs: [])
     let start = proj_read_or_empty(out_c)
     if start.slice(0, if start.len() < 4000 { start.len() } else { 4000 }).contains(CG_HAS_WINDOW) {
-        more = cli_ui_parts(rt_dir)
+        more = cli_ui_parts(rt_dir, target)
+    }
+    for flag in cli_target_flags(target) {
+        more.flags.push(flag)
     }
 
     let mut use_lto = release_mode
@@ -905,11 +951,11 @@ fn cli_compile_c11_opts(
     }
 }
 
-fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool) uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
-    cli_compile_c11_opts(out_c, rt_dir, out_bin, debug_lines, false, false).await
+fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool, target: str) uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
+    cli_compile_c11_opts(out_c, rt_dir, out_bin, debug_lines, false, false, target).await
 }
 
-fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Env, Fs, Io, Process] {
+fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str, target: str) uses [Alloc, Env, Fs, Io, Process] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -930,31 +976,17 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str) uses [Alloc, Env, 
     rto_sb.push_str("_rt.o")
     let rt_obj = rto_sb.finish()
 
-    cli_exec_checked(cli_cc().as_str(), [
-            "-std=c11".to_string(),
-            "-Wall".to_string(),
-            "-Wextra".to_string(),
-            "-Werror".to_string(),
-            "-O2".to_string(),
-            inc_flag,
-            "-c".to_string(),
-            c_path.to_string(),
-            "-o".to_string(),
-            obj_path,
-        ], "failed to execute cc")
-
-    cli_exec_checked(cli_cc().as_str(), [
-            "-std=c11".to_string(),
-            "-Wall".to_string(),
-            "-Wextra".to_string(),
-            "-Werror".to_string(),
-            "-O2".to_string(),
-            inc_flag,
-            "-c".to_string(),
-            rt_c,
-            "-o".to_string(),
-            rt_obj,
-        ], "failed to execute cc")
+    let mut flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", inc_flag]
+    for flag in cli_target_flags(target) {
+        flags.push(flag)
+    }
+    for (from, to) in [(c_path.to_string(), obj_path), (rt_c, rt_obj)] {
+        let mut args = flags
+        for arg in ["-c", from, "-o", to] {
+            args.push(arg)
+        }
+        cli_exec_checked(cli_cc().as_str(), args, "failed to execute cc")
+    }
 
     let _ = Fs.remove_file(out_path)
 
@@ -993,6 +1025,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     let mut emit_wasm = false
     let mut emit_wasi = false
     let mut native = "".to_string()
+    let mut target = "".to_string()
     let mut out_bin = "".to_string()
     let mut has_out = false
     let mut header_path = "".to_string()
@@ -1029,6 +1062,8 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
             native = a.as_str().slice("--emit=".len(), a.len()).to_string()
             emit_lib = false
             emit_wasm = false
+        } else if a.as_str().starts_with("--target=") {
+            target = cli_read_target(a.as_str())
         } else if ast_str_eq(a.as_str(), "--emit=bin") {
             emit_lib = false
             emit_wasm = false
@@ -1087,6 +1122,10 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
         cli_eprint_err(cli_usage("build").as_str())
         Io.exit(1)
     }
+    if target.len() > 0 && (emit_wasm || native.len() > 0) {
+        cli_eprint_err("--target goes with --emit=bin and --emit=lib only")
+        Io.exit(1)
+    }
 
     if frozen_mode {
         cli_verify_frozen_inputs(raw_files, false)
@@ -1105,6 +1144,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     let mut prog = cli_parse_files(files, false)
     prog.dep_policies = policies
     cli_require_ok(inout prog, false)
+    cli_refuse_spawns(prog, target)
 
     if emit_wasm {
         let mut skipped: Vec<String> = Vec.new()
@@ -1137,7 +1177,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
             let hdr_src = emit_c_abi_header(prog, prefix)
             cli_write_file(header_path.as_str(), hdr_src.as_str())
         }
-        cli_build_c11_lib(out_c.as_str(), rt_dir.as_str(), out_bin.as_str())
+        cli_build_c11_lib(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), target)
     } else {
         let mut elide_fns: Vec<String> = Vec.new()
         if verify_elide || (release_mode && verify_z3_available()) {
@@ -1149,7 +1189,7 @@ fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
             let hdr_src = emit_c_abi_header(prog, prefix)
             cli_write_file(header_path.as_str(), hdr_src.as_str())
         }
-        cli_compile_c11_opts(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), debug_lines, release_mode, hardened_mode).await
+        cli_compile_c11_opts(out_c.as_str(), rt_dir.as_str(), out_bin.as_str(), debug_lines, release_mode, hardened_mode, target).await
     }
 }
 
@@ -1317,13 +1357,16 @@ struct CliRun {
     err: String,
 }
 
-// Compiles `c_src` to `bin_path` and runs it, and removes both unless `keep`.
-fn cli_run_c(c_src: str, rt_dir: str, bin_path: str, keep: bool) -> CliRun uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
+// Compiles `c_src` to `bin_path` and runs it, and removes both unless `keep`. A program for iOS runs
+// in the simulator that is started.
+fn cli_run_c(c_src: str, rt_dir: str, bin_path: str, keep: bool, target: str) -> CliRun uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
     let out_c = String.concat(bin_path, ".c")
     cli_write_file(out_c.as_str(), c_src)
-    cli_compile_c11(out_c.as_str(), rt_dir, bin_path, false).await
+    cli_compile_c11(out_c.as_str(), rt_dir, bin_path, false, target).await
     let mut run = CliRun(has_run: false, code: 1, out: "".to_string(), err: "".to_string())
-    match Process.exec(bin_path, []) {
+    let in_sim = target.len() > 0
+    let path = if in_sim && !bin_path.starts_with("/") { f"./{bin_path}" } else { bin_path.to_string() }
+    match Process.exec(if in_sim { "xcrun" } else { bin_path }, if in_sim { ["simctl", "spawn", "booted", path] } else { [] }) {
         Ok(out) => {
             run = CliRun(has_run: true, code: out.code, out: out.stdout, err: out.stderr)
         },
@@ -1342,7 +1385,7 @@ struct CliContracts {
 }
 
 // Runs the contracts of the files in `roots` on random inputs. `raw` is the program before the checks.
-fn cli_run_contracts(raw: Program, prog: Program, roots: Vec<String>, rt_dir: str) -> CliContracts uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
+fn cli_run_contracts(raw: Program, prog: Program, roots: Vec<String>, rt_dir: str, target: str) -> CliContracts uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
     let mut wanted: Map<String, bool> = Map.new()
     for f in raw.src_files {
         if cov_is_wanted(f.as_str(), roots) {
@@ -1359,7 +1402,7 @@ fn cli_run_contracts(raw: Program, prog: Program, roots: Vec<String>, rt_dir: st
         Io.exit(1)
     }
     let c_src = emit_c11_watched(plan.prog, false, true, false, "", false, CgWatch(coverage: "".to_string(), profile: "".to_string(), verify: plan.tables))
-    let run = cli_run_c(c_src.as_str(), rt_dir, cli_temp_base("contracts").as_str(), false).await
+    let run = cli_run_c(c_src.as_str(), rt_dir, cli_temp_base("contracts").as_str(), false, target).await
     let results = mutate_read(plan, run.out.as_str())
     if results.is_empty() {
         cli_eprint_err(String.concat("the check of the contracts broke off: ", run.err.as_str()).as_str())
@@ -1413,6 +1456,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     let mut coverage = false
     let mut with_contracts = false
     let mut lcov_path = "".to_string()
+    let mut target = "".to_string()
     let mut frozen_mode = false
     let mut filter_pat = "".to_string()
     let mut out_path = "".to_string()
@@ -1432,6 +1476,8 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
         } else if ast_str_eq(a.as_str(), "--coverage") || a.as_str().starts_with("--coverage=") {
             coverage = true
             lcov_path = cli_opt_value(a.as_str())
+        } else if a.as_str().starts_with("--target=") {
+            target = cli_read_target(a.as_str())
         } else if ast_str_eq(a.as_str(), "--verify") {
             with_contracts = true
         } else if ast_str_eq(a.as_str(), "--frozen") {
@@ -1475,6 +1521,10 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
         cli_eprint_err(cli_usage("test").as_str())
         Io.exit(1)
     }
+    if target == "ios" {
+        cli_eprint_err("tests run in the simulator only: --target=ios-sim")
+        Io.exit(1)
+    }
 
     let start = Clock.now()
     if frozen_mode {
@@ -1495,6 +1545,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     raw.dep_policies = policies
     let mut prog = raw
     cli_require_ok(inout prog, json_out)
+    cli_refuse_spawns(prog, target)
     let cov_path = if coverage { cli_temp_base("coverage") } else { "".to_string() }
     let c_src = emit_c11_watched(prog, check_leaks, true, false, filter_pat.as_str(), json_out, CgWatch(coverage: cov_path, profile: "".to_string(), verify: "".to_string()))
 
@@ -1519,14 +1570,14 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     if !has_out {
         bin_path = base
     }
-    let run = cli_run_c(c_src.as_str(), rt_dir.as_str(), bin_path.as_str(), has_out).await
+    let run = cli_run_c(c_src.as_str(), rt_dir.as_str(), bin_path.as_str(), has_out, target).await
     if !run.has_run {
         cli_eprint_err("failed to execute compiled test binary")
         Io.exit(1)
     }
     let mut contracts: Vec<CliContracts> = Vec.new()
     if with_contracts && run.code == 0 {
-        contracts.push(cli_run_contracts(raw, prog, raw_files, rt_dir.as_str()).await)
+        contracts.push(cli_run_contracts(raw, prog, raw_files, rt_dir.as_str(), target).await)
     }
     if json_out {
         Io.print(cli_test_json(run, contracts, i64.from_u64(Clock.now() - start)).as_str())
@@ -1614,7 +1665,7 @@ fn cli_cmd_bench(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     let out_c = c_sb.finish()
 
     cli_write_file(out_c.as_str(), c_src.as_str())
-    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str(), false).await
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin_path.as_str(), false, "").await
 
     let mut run_ok = false
     let mut run_code: i32 = 1
@@ -1832,7 +1883,7 @@ fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock,
     let bin = String.concat(".faro-cache/debug/", proj_sha256_hex(args[start_idx].as_str()).as_str().slice(0, 16))
     let out_c = String.concat(bin.as_str(), ".c")
     cli_write_file(out_c.as_str(), emit_c11_program_debug(prog, false, true).as_str())
-    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin.as_str(), true).await
+    cli_compile_c11(out_c.as_str(), rt_dir.as_str(), bin.as_str(), true, "").await
 
     let mut lldb: Vec<String> = ["-o".to_string(), String.concat(["command script import \"", cli_join_path(rt_dir.as_str(), "faro_lldb.py").as_str(), "\""]), "--".to_string(), bin]
     let mut gdb: Vec<String> = ["-q".to_string(), "-x".to_string(), cli_join_path(rt_dir.as_str(), "faro_gdb.py"), "--args".to_string(), bin]
@@ -2002,7 +2053,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
     let tmp_c = tc_cat(tmp_bin.as_str(), ".c", "", "", "")
 
     cli_write_file(tmp_c.as_str(), c_src.as_str())
-    cli_compile_c11(tmp_c.as_str(), rt_dir.as_str(), tmp_bin.as_str(), debug_lines).await
+    cli_compile_c11(tmp_c.as_str(), rt_dir.as_str(), tmp_bin.as_str(), debug_lines, "").await
 
     let mut run_ok = false
     let mut run_code: i32 = 1
