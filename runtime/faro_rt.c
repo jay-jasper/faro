@@ -5525,12 +5525,14 @@ void faro_clock_sleep_ms(int64_t ms) {
         faro_loop_sleep(faro_loop, ms > INT64_MAX / 1000000 ? INT64_MAX : ms * 1000000);
         return;
     }
-    struct timespec req;
-    req.tv_sec = (time_t)(ms / 1000LL);
-    req.tv_nsec = (long)((ms % 1000LL) * 1000000LL);
-    struct timespec rem;
-    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
-        req = rem;
+    /* A signal ends nanosleep, and on Windows it may end a little too early by itself. */
+    int64_t end = faro_clock_monotonic_ns();
+    end = ms > (INT64_MAX - end) / 1000000 ? INT64_MAX : end + ms * 1000000;
+    for (int64_t left = end - faro_clock_monotonic_ns(); left > 0; left = end - faro_clock_monotonic_ns()) {
+        struct timespec req;
+        req.tv_sec = (time_t)(left / 1000000000);
+        req.tv_nsec = (long)(left % 1000000000);
+        (void)nanosleep(&req, NULL);
     }
 #else
     (void)ms;

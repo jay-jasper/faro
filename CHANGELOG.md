@@ -156,7 +156,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A closure with a body in `{ }` that does not return a value on every way is an error (`E_MISSING_RETURN`); it stopped the program when it ran.
 - `std/toml` took `["a.b"]` for `[a.b]`, and lost an empty name at the start of a path. A name that is empty or has a dot in it is now in quotes in `TomlEntry.section` and for `toml_get_*`: `a."b.c"`.
 - WASI programs can keep structs of more than 60 words in a list or map.
-- `Clock.sleep_ms` in WASI programs never ends early, also when the host wakes the program too soon.
+- `Clock.sleep_ms` never ends early. On Windows and in WASI programs it did so now and then, by less than a millisecond.
 - `str.slice` in WASI programs and native objects stops only inside a character, as through C. It also stopped at a byte that no character has.
 - Several parameters of a function or closure can be `_`; that was broken C.
 - A method of an `impl` with other parameters or another result than its trait is an error (`E_TRAIT_SIGNATURE`). Nothing noticed before.
