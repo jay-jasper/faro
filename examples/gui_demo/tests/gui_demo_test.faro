@@ -1,90 +1,58 @@
 @test
-fn test_gui_state_transitions_and_render() {
-    let mut state = gui_state_new()
-    assert(signal_i64_get(state.count) == 0)
-    assert(state.count.version == 0)
-    assert(signal_str_get(state.status).as_str().eq("Ready"))
-    assert(state.status.version == 0)
+fn test_gui_page() {
+    let state = gui_state_new()
+    let page = gui_render_page(state)
+    assert(page.contains("<!DOCTYPE html>") && page.contains("Count: 0") && page.contains("Status: Ready"))
+    assert(page.contains("action=\"/action/inc\"") && page.contains("Press a button"))
 
-    let page0 = gui_render_page(state)
-    let p0 = page0.as_str()
-    assert(p0.contains("<!DOCTYPE html>"))
-    assert(p0.contains("Faro Reactive GUI Demo"))
-    assert(p0.contains("Count: 0"))
-    assert(p0.contains("Status: Ready"))
-    assert(p0.contains("action=\"/action/inc\""))
-    assert(p0.contains("action=\"/action/dec\""))
-    assert(p0.contains("action=\"/action/reset\""))
-
-    // inc -> count = 1
-    gui_dispatch_action(inout state, "inc")
-    assert(signal_i64_get(state.count) == 1)
-    assert(state.count.version == 1)
-    assert(signal_str_get(state.status).as_str().eq("Incremented"))
-    assert(state.status.version == 1)
-
-    // inc -> count = 2 (status remains "Incremented", so status.version stays 1)
-    gui_dispatch_action(inout state, "inc")
-    assert(signal_i64_get(state.count) == 2)
-    assert(state.count.version == 2)
-    assert(state.status.version == 1)
-
-    // dec -> count = 1
-    gui_dispatch_action(inout state, "dec")
-    assert(signal_i64_get(state.count) == 1)
-    assert(state.count.version == 3)
-    assert(signal_str_get(state.status).as_str().eq("Decremented"))
-    assert(state.status.version == 2)
-
-    let page1 = gui_render_page(state)
-    assert(page1.as_str().contains("Count: 1"))
-    assert(page1.as_str().contains("Status: Decremented"))
-    assert(page1.as_str().contains("Positive count milestone reached"))
-
-    // reset -> count = 0
-    gui_dispatch_action(inout state, "reset")
-    assert(signal_i64_get(state.count) == 0)
-    assert(state.count.version == 4)
-    assert(signal_str_get(state.status).as_str().eq("Reset"))
-
-    let ansi = gui_render_ansi(state)
-    assert(ansi.as_str().contains("Reactive Counter"))
-    assert(ansi.as_str().contains("Task Board"))
-    assert(ansi.as_str().contains("Count: 0"))
+    assert(gui_page(state).press("inc") && gui_page(state).press("inc") && gui_page(state).press("dec"))
+    assert(Ui.read(state.count) == 1 && Ui.read(state.status) == "Decremented")
+    let lines = ui_render_ansi(gui_page(state))
+    assert(lines.contains("Count: 1  Status: Decremented") && lines.contains("Above zero"))
+    assert(gui_page(state).press("reset") && !gui_page(state).press("reset"))
+    assert(Ui.read(state.count) == 0)
+    Ui.dispose(state.count)
+    Ui.dispose(state.status)
 }
 
 @test
 fn test_gui_http_dispatch() {
-    let mut state = gui_state_new()
+    let state = gui_state_new()
 
     let req_home = http_parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n")
-    let resp_home = http_parse_response(gui_handle_request(inout state, req_home).as_str())
+    let resp_home = http_parse_response(gui_handle_request(state, req_home).as_str())
     assert(resp_home.ok)
     assert(resp_home.status == 200)
     assert(resp_home.body.as_str().contains("Count: 0"))
 
     let req_inc = http_parse_request("POST /action/inc HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 0\r\n\r\n")
-    let resp_inc = http_parse_response(gui_handle_request(inout state, req_inc).as_str())
+    let resp_inc = http_parse_response(gui_handle_request(state, req_inc).as_str())
     assert(resp_inc.ok)
     assert(resp_inc.status == 200)
     assert(resp_inc.body.as_str().contains("Count: 1"))
     assert(resp_inc.body.as_str().contains("Status: Incremented"))
 
     let req_dec = http_parse_request("POST /action/dec HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 0\r\n\r\n")
-    let resp_dec = http_parse_response(gui_handle_request(inout state, req_dec).as_str())
+    let resp_dec = http_parse_response(gui_handle_request(state, req_dec).as_str())
     assert(resp_dec.ok)
     assert(resp_dec.status == 200)
     assert(resp_dec.body.as_str().contains("Count: 0"))
     assert(resp_dec.body.as_str().contains("Status: Decremented"))
 
+    assert(gui_page(state).press("inc"))
     let req_reset = http_parse_request("POST /action/reset HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 0\r\n\r\n")
-    let resp_reset = http_parse_response(gui_handle_request(inout state, req_reset).as_str())
+    let resp_reset = http_parse_response(gui_handle_request(state, req_reset).as_str())
     assert(resp_reset.ok)
     assert(resp_reset.status == 200)
     assert(resp_reset.body.as_str().contains("Status: Reset"))
 
+    // The button is off at 0, like in a window.
+    assert(http_parse_response(gui_handle_request(state, req_reset)).status == 404)
+
     let req_404 = http_parse_request("GET /missing HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n")
-    let resp_404 = http_parse_response(gui_handle_request(inout state, req_404).as_str())
+    let resp_404 = http_parse_response(gui_handle_request(state, req_404).as_str())
     assert(resp_404.ok)
     assert(resp_404.status == 404)
+    Ui.dispose(state.count)
+    Ui.dispose(state.status)
 }

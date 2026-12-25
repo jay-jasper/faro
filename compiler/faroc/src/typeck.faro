@@ -3843,7 +3843,7 @@ fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
             tc_visit_args(inout prog, inout cx, e)
             return if e.arg_len == 0 || name.starts_with("__atomic_store") { "()".to_string() } else { tc_expr(inout prog, inout cx, first, "?") }
         }
-        if name.starts_with("__cell_") {
+        if ast_str_eq(name, "__cell_set") {
             let cell = tc_expr(inout prog, inout cx, first, "?")
             if e.arg_len > 1 {
                 tc_want(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start + 1)], tc_arg0(cell.as_str()).as_str(), "E_ARG_MISMATCH", "the value")

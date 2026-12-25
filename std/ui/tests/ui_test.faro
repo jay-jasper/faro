@@ -1,87 +1,332 @@
-@test
-fn test_signals_i64_and_str() {
-    let mut counter = signal_i64_new(10)
-    assert(signal_i64_get(counter) == 10)
-    assert(counter.version == 0)
+// A system that only writes down what it is told. Every letter is 8 wide and every line 20 high.
+struct FakeControl {
+    control: Control,
+    parent: i64,
+    words: String,
+    spoken: String,
+    nums: Map<String, i64>,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
 
-    // Setting same value must NOT bump version
-    signal_i64_set(inout counter, 10)
-    assert(signal_i64_get(counter) == 10)
-    assert(counter.version == 0)
+struct Fake {
+    controls: Map<i64, FakeControl>,
+    calls: i64,
+    measured: i64,
+}
 
-    // Setting different value bumps version
-    signal_i64_set(inout counter, 15)
-    assert(signal_i64_get(counter) == 15)
-    assert(counter.version == 1)
+fn fake_new() -> Fake uses [Alloc] {
+    return Fake(controls: Map.new(), calls: 0, measured: 0)
+}
 
-    // Capturing closure with signal_i64_update
-    let step: i64 = 5
-    signal_i64_update(inout counter, |v: i64| v + step)
-    assert(signal_i64_get(counter) == 20)
-    assert(counter.version == 2)
+impl Backend for Fake {
+    pub fn create(inout self, id: i64, control: Control, parent: i64) uses [Alloc] {
+        assert(!self.controls.contains(id) && (parent == 0 || self.controls[parent].control == Control.Scroll))
+        self.calls = self.calls + 1
+        self.controls[id] = FakeControl(control: control, parent: parent, words: "", spoken: "", nums: Map.new(), x: 0, y: 0, w: 0, h: 0)
+    }
 
-    // No-op closure must NOT bump version
-    signal_i64_update(inout counter, |v: i64| v)
-    assert(counter.version == 2)
+    pub fn set_text(inout self, id: i64, prop: Prop, text: str) uses [Alloc] {
+        self.calls = self.calls + 1
+        let c = self.controls[id]
+        self.controls[id] = if prop == Prop.Label { FakeControl(..c, spoken: text.to_string()) } else { FakeControl(..c, words: text.to_string()) }
+    }
 
-    let mut status = signal_str_new("idle")
-    assert(signal_str_get(status).as_str().eq("idle"))
-    assert(status.version == 0)
+    pub fn set_num(inout self, id: i64, prop: Prop, value: i64) uses [Alloc] {
+        self.calls = self.calls + 1
+        let mut c = self.controls[id]
+        let usual = if prop == Prop.Enabled { 1 } else { 0 }
+        if value == usual {
+            let _ = c.nums.remove(prop.to_string())
+        } else {
+            c.nums[prop.to_string()] = value
+        }
+        self.controls[id] = c
+    }
 
-    signal_str_set(inout status, "idle")
-    assert(status.version == 0)
+    pub fn measure(inout self, id: i64, max_width: i64) -> UiSize uses [Alloc] {
+        self.measured = self.measured + 1
+        let c = self.controls[id]
+        let wide = i64.from_usize(c.words.len()) * 8
+        if c.control == Control.Field {
+            return UiSize(w: ui_min(100, max_width), h: 24)
+        }
+        if c.control != Control.Text || wide <= max_width {
+            return UiSize(w: ui_min(wide, max_width), h: 20)
+        }
+        let per_line = ui_max(max_width / 8, 1)
+        return UiSize(w: max_width, h: (wide / 8 + per_line - 1) / per_line * 20)
+    }
 
-    signal_str_set(inout status, "active")
-    assert(signal_str_get(status).as_str().eq("active"))
-    assert(status.version == 1)
+    pub fn place(inout self, id: i64, x: i64, y: i64, w: i64, h: i64) uses [Alloc] {
+        self.calls = self.calls + 1
+        self.controls[id] = FakeControl(..self.controls[id], x: x, y: y, w: w, h: h)
+    }
+
+    pub fn remove(inout self, id: i64) uses [Alloc] {
+        self.calls = self.calls + 1
+        for (_, c) in self.controls {
+            assert(c.parent != id)
+        }
+        assert(self.controls.remove(id))
+    }
+}
+
+// What is on the screen, one line for each control, without the numbers of the controls.
+fn seen(s: Screen, fake: Fake) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    match s.root {
+        Some(n) => seen_in(n, 0, fake, inout out),
+        None => {},
+    }
+    assert(out.len() == fake.controls.len())
+    return out
+}
+
+fn seen_in(n: UiNode, parent: i64, fake: Fake, inout out: Vec<String>) uses [Alloc] {
+    if n.id > 0 {
+        let c = fake.controls[n.id]
+        assert(c.parent == parent)
+        let mut nums: Vec<String> = Vec.new()
+        for prop in ["Prop.Checked", "Prop.Content", "Prop.Enabled", "Prop.Style", "Prop.Tone"] {
+            nums.push(f"{c.nums.get(prop)}")
+        }
+        out.push(f"{c.control} '{c.words}' '{c.spoken}' {nums} {c.x},{c.y} {c.w}x{c.h}")
+    }
+    for k in n.kids {
+        seen_in(k, if n.id > 0 { n.id } else { parent }, fake, inout out)
+    }
+}
+
+fn nothing() {
+}
+
+struct Dice {
+    state: u64,
+}
+
+impl Dice {
+    fn roll(inout self, sides: i64) -> i64 {
+        self.state = u64.wrapping_add(u64.wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        return i64.from_u64((self.state >> 33) % u64.from_i64(sides))
+    }
+}
+
+fn some_view(inout d: Dice, depth: i64) -> View uses [Alloc] {
+    let word = "abcdefghijklmnopqrstuvwxyz".slice(0, usize.from_i64(d.roll(26)))
+    let kind = d.roll(if depth > 0 { 9 } else { 4 })
+    let mut v = match kind {
+        0 => text(word),
+        1 => button(word, || nothing()),
+        2 => text_field(word, |_| nothing()),
+        3 => checkbox(word, d.roll(2) == 0, |_| nothing()),
+        4 => scroll(some_view(inout d, depth - 1)),
+        5 => spacer(),
+        _ => {
+            let mut kids: Vec<View> = Vec.new()
+            let start = d.roll(5)
+            for i in 0..d.roll(6) {
+                let kid = some_view(inout d, depth - 1)
+                // Keys that turn up again in another order.
+                kids.push(if d.roll(3) == 0 { kid } else { kid.key((start + i * 3) % 7) })
+            }
+            if kind == 6 {
+                row(kids)
+            } else if kind == 7 {
+                column(kids)
+            } else {
+                stack(kids)
+            }
+        },
+    }
+    if d.roll(3) == 0 {
+        v = v.grow(d.roll(3)).padding(d.roll(9)).gap(d.roll(9))
+    }
+    if d.roll(6) == 0 {
+        v = v.min_size(d.roll(60), d.roll(60)).max_width(d.roll(300))
+    }
+    if d.roll(5) == 0 {
+        v = v.enabled(false).label(word).style(TextStyle.Title).tone(Tone.Danger).align(Align.End)
+    }
+    return v
 }
 
 @test
-fn test_ui_tree_html_escaping_and_ansi_render() {
-    let mut tree = ui_tree_new()
+fn test_changed_screen_equals_new_screen() {
+    let mut d = Dice(state: 7)
+    for round in 0..300 {
+        let (width, height) = (d.roll(500), d.roll(400))
+        let mut old = Screen.new(300, 200)
+        let mut old_system = fake_new()
+        old.show(some_view(inout d, 4), inout old_system)
+        let next = some_view(inout d, 4)
+        if round % 2 == 0 {
+            old.show(next, inout old_system)
+            old.resize(width, height, inout old_system)
+        } else {
+            old.resize(width, height, inout old_system)
+            old.show(next, inout old_system)
+        }
+        let mut fresh = Screen.new(width, height)
+        let mut fresh_system = fake_new()
+        fresh.show(next, inout fresh_system)
+        assert(seen(old, old_system) == seen(fresh, fresh_system))
+        // The same view again changes and measures nothing.
+        let (calls, measured) = (old_system.calls, old_system.measured)
+        old.show(next, inout old_system)
+        assert(old_system.calls == calls && old_system.measured == measured)
+        old.close(inout old_system)
+        assert(old_system.controls.is_empty())
+    }
+}
 
-    let h = ui_heading(inout tree, "Faro <UI> & \"Demo\"")
-    let t = ui_text(inout tree, "Status: 1 < 2 & 'ok'")
-    let b = ui_badge(inout tree, "v1.0")
-    let btn_inc = ui_button(inout tree, "Inc & Go", "inc")
-    let btn_rst = ui_button(inout tree, "Reset", "/action/reset")
+fn long_list(name: str) -> View uses [Alloc] {
+    let mut rows: Vec<View> = Vec.new()
+    for i in 0..1000 {
+        let title = if i == 700 { name } else { f"item {i}" }
+        rows.push(row([checkbox("", false, |_| nothing()), text(title).grow(1), button("x", || nothing())]).key(i))
+    }
+    return scroll(column(rows))
+}
 
-    let mut row: Vec<i64> = Vec.new()
-    row.push(btn_inc)
-    row.push(btn_rst)
-    let hstack = ui_hstack(inout tree, row)
+@test
+fn test_long_list_changes_one_control() {
+    let mut system = fake_new()
+    let mut s = Screen.new(300, 300)
+    s.show(long_list("a"), inout system)
+    let calls = system.calls
+    s.show(long_list("b"), inout system)
+    // The text, and the height of the list.
+    assert(system.calls == calls + 2)
+}
 
-    let mut card_kids: Vec<i64> = Vec.new()
-    card_kids.push(t)
-    card_kids.push(b)
-    card_kids.push(hstack)
-    let card = ui_card(inout tree, "Panel <Main>", card_kids)
+fn place_of(system: Fake, words: str) -> (i64, i64, i64, i64) uses [Alloc] {
+    for (_, c) in system.controls {
+        if c.words == words {
+            return (c.x, c.y, c.w, c.h)
+        }
+    }
+    panic(f"'{words}' is not on the screen")
+}
 
-    let mut root_kids: Vec<i64> = Vec.new()
-    root_kids.push(h)
-    root_kids.push(card)
-    let root = ui_vstack(inout tree, root_kids)
+fn id_of(system: Fake, words: str) -> i64 uses [Alloc] {
+    for (id, c) in system.controls {
+        if c.words == words {
+            return id
+        }
+    }
+    panic(f"'{words}' is not on the screen")
+}
 
-    let html = ui_render_html(tree, root)
-    let hs = html.as_str()
-    assert(hs.contains("Faro &lt;UI&gt; &amp; &quot;Demo&quot;"))
-    assert(hs.contains("Status: 1 &lt; 2 &amp; &#39;ok&#39;"))
-    assert(hs.contains("Panel &lt;Main&gt;"))
-    assert(hs.contains("Inc &amp; Go"))
-    assert(hs.contains("data-action=\"inc\""))
-    assert(hs.contains("action=\"/action/inc\""))
-    assert(hs.contains("data-action=\"/action/reset\""))
-    assert(hs.contains("action=\"/action/reset\""))
-    assert(!hs.contains("<UI>"))
-    assert(!hs.contains("<Main>"))
+@test
+fn test_layout() {
+    let mut system = fake_new()
+    let mut s = Screen.new(200, 100)
+    let page = column([
+            text("title"),
+            row([text("ab"), spacer(), button("ok", || nothing())]).gap(4),
+            scroll(column([text("one"), text("two")])).grow(1),
+            text_field("in", |_| nothing()),
+    ]).gap(10).padding(5)
+    s.show(page, inout system)
+    assert(place_of(system, "title") == (5, 5, 40, 20))
+    assert(place_of(system, "ab") == (5, 35, 16, 20) && place_of(system, "ok") == (179, 35, 16, 20))
+    assert(place_of(system, "in") == (5, 75, 190, 20))
+    // Nothing is left for the scroll, and in it the places start at 0.
+    assert(place_of(system, "two") == (0, 20, 24, 20))
+    s.resize(200, 200, inout system)
+    assert(place_of(system, "in") == (5, 171, 190, 24))
 
-    let ansi = ui_render_ansi(tree, root)
-    let ans = ansi.as_str()
-    assert(ans.contains("Faro <UI> & \"Demo\""))
-    assert(ans.contains("Panel <Main>"))
-    assert(ans.contains("[v1.0]"))
-    assert(ans.contains("[ Inc & Go ]"))
-    assert(ans.contains("┌─"))
-    assert(ans.contains("│"))
-    assert(ans.contains("└"))
+    // Shares, without a lost pixel.
+    let mut wide = Screen.new(100, 20)
+    system = fake_new()
+    wide.show(row([button("a", || nothing()).grow(1), button("b", || nothing()).grow(1), button("c", || nothing()).grow(1)]), inout system)
+    assert(place_of(system, "a") == (0, 0, 33, 20) && place_of(system, "b") == (33, 0, 33, 20) && place_of(system, "c") == (66, 0, 34, 20))
+
+    // A long text breaks its lines before it pushes a button out.
+    let mut small = Screen.new(100, 100)
+    system = fake_new()
+    small.show(row([text("a long text here"), button("ok", || nothing())]), inout system)
+    assert(place_of(system, "ok") == (84, 40, 16, 20) && place_of(system, "a long text here") == (0, 30, 84, 40))
+
+    let mut turned = Screen.new(100, 20).right_to_left()
+    system = fake_new()
+    turned.show(row([text("a"), text("bc")]), inout system)
+    assert(place_of(system, "a") == (92, 0, 8, 20) && place_of(system, "bc") == (76, 0, 16, 20))
+}
+
+@test
+fn test_keys_keep_controls() {
+    let mut system = fake_new()
+    let mut s = Screen.new(200, 200)
+    s.show(column([text("a").key(1), text("b").key(2), text("c").key(3)]), inout system)
+    let (a, c) = (id_of(system, "a"), id_of(system, "c"))
+    s.show(column([text("c").key(3), text("new"), text("a").key(1)]), inout system)
+    assert(id_of(system, "a") == a && id_of(system, "c") == c && system.controls.len() == 3)
+    // A row in the place of a column keeps what is in it.
+    s.show(row([text("c").key(3), text("new"), text("a").key(1)]), inout system)
+    assert(id_of(system, "a") == a && place_of(system, "a").0 == 32)
+}
+
+@test
+fn test_events() {
+    let draft = Ui.signal("")
+    let sent: Signal<Vec<String>> = Ui.signal([])
+    let done = Ui.signal(false)
+    let page = || column([
+            text_field(Ui.read(draft), |s| Ui.set(draft, s)).on_submit(|| Ui.set(sent, [Ui.read(draft)])).key("draft"),
+            checkbox("done", Ui.read(done), |on| Ui.set(done, on)),
+            button("clear", || Ui.set(draft, "")).enabled(Ui.read(draft) != ""),
+            text_field("fixed", |_| nothing()),
+    ])
+    let mut system = fake_new()
+    let mut s = Screen.new(200, 200)
+    s.show(page(), inout system)
+    let (field, clear, fixed) = (id_of(system, ""), id_of(system, "clear"), id_of(system, "fixed"))
+    assert(!s.event(clear, UiEvent.Pressed) && !s.event(99, UiEvent.Pressed))
+
+    // The person types: the control has the text already, so nobody writes it again.
+    assert(s.event(field, UiEvent.TextChanged("hi")))
+    assert(Ui.read(draft) == "hi")
+    s.show(page(), inout system)
+    assert(system.controls[field].words == "")
+    assert(s.event(field, UiEvent.Submitted) && Ui.read(sent) == ["hi"])
+
+    // The program changes it: now it is written.
+    system.controls[field] = FakeControl(..system.controls[field], words: "hi")
+    assert(s.event(clear, UiEvent.Pressed))
+    s.show(page(), inout system)
+    assert(system.controls[field].words == "")
+
+    // A program that does not keep the new text gets the old one back.
+    assert(s.event(fixed, UiEvent.TextChanged("other")))
+    system.controls[fixed] = FakeControl(..system.controls[fixed], words: "other")
+    s.show(page(), inout system)
+    assert(system.controls[fixed].words == "fixed")
+
+    assert(s.event(id_of(system, "done"), UiEvent.Toggled(true)) && Ui.read(done))
+    Ui.dispose(draft)
+    Ui.dispose(sent)
+    Ui.dispose(done)
+}
+
+@test
+fn test_html_and_terminal() {
+    let page = column([
+            text("Faro <UI> & \"Demo\"").style(TextStyle.Title),
+            row([button("Inc & Go", || nothing()).key("inc"), button("Off", || nothing()).enabled(false)]).gap(8),
+            row([column([text("a"), text("long")]), text("b")]),
+            checkbox("it's", true, |_| nothing()),
+            text_field("x\"y", |_| nothing()).key("name").label("Name"),
+    ])
+    let html = ui_render_html(page)
+    assert(html.contains("<h1>Faro &lt;UI&gt; &amp; &quot;Demo&quot;</h1>") && !html.contains("<UI>"))
+    assert(html.contains("<form method=\"post\" action=\"/action/inc\"><button type=\"submit\">Inc &amp; Go</button></form>"))
+    assert(html.contains("<button type=\"button\" disabled>Off</button>"))
+    assert(html.contains("<label><input type=\"checkbox\" name=\"\" checked> it&#39;s</label>"))
+    assert(html.contains("<input type=\"text\" name=\"name\" aria-label=\"Name\" value=\"x&quot;y\">"))
+    assert(ui_render_ansi(page) == "\x1b[1;36mFaro <UI> & \"Demo\"\x1b[0m\n\x1b[1;32m[ Inc & Go ]\x1b[0m  \x1b[1;32m[ Off ]\x1b[0m\na     b\nlong\n[x] it's\n[x\"y_]")
+    assert(page.press("inc") && !page.press("nope"))
 }

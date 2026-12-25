@@ -372,11 +372,21 @@ def extract_code_block(response: str, lang: str) -> str:
     return normalized.strip()
 
 
+# The tasks were written for the `View` in the compiler; programs today use the one of `std/ui`.
+UI_OF_THE_TASKS = (
+    '- `ui` (all `uses [Alloc]`): `ui.text(String) -> View, ui.vstack(gap: u32, take children: Vec<View>)'
+    ' -> View, ui.hstack(gap: u32, take children: Vec<View>) -> View, ui.button(label: String, take on_cl'
+    'ick: fn() uses [Ui]) -> View, ui.input(value: String, take on_change: fn(String) uses [Ui]) -> View,'
+    ' ui.checkbox(checked: bool, take on_toggle: fn(bool) uses [Ui]) -> View`'
+)
+
+
 def build_system_prompt(repo_root: Path, lang: str) -> str:
     """Load the language primer (+ std-card for Faro) as the system prompt."""
     if lang == "faro":
         primer = (repo_root / "spec" / "ai-primer.md").read_text(encoding="utf-8").strip()
         std_card = (repo_root / "spec" / "ai-std-card.md").read_text(encoding="utf-8").strip()
+        std_card += "\n" + UI_OF_THE_TASKS
         return (
             f"{primer}\n\n{std_card}\n\n"
             "## Output Format\n"

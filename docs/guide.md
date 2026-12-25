@@ -834,6 +834,28 @@ fn main() uses [Alloc, Async, Io, Net] {
 - A waiting task costs its stack: 1 MiB of addresses, of which only the pages it used take memory.
 - On processors other than ARM64 and x86-64, and in Wasm, a task runs to its end before the next one starts.
 
+### User interfaces (`std/ui`)
+
+A function turns the state of the program into a `View`. The state is in signals, and a button or field has a closure that
+changes them. Nothing changes the screen directly.
+
+```text
+fn counter(count: Signal<i64>) -> View uses [Alloc, Ui] {
+    return column([
+        text(f"Count: {Ui.read(count)}").style(TextStyle.Title),
+        row([
+            button("Less", || Ui.update(count, |n| n - 1)).enabled(Ui.read(count) > 0),
+            button("More", || Ui.update(count, |n| n + 1)),
+        ]).gap(8),
+    ]).gap(12).padding(16)
+}
+```
+
+`Screen.show` compares the new view with the last one and tells a `Backend` which controls to make, change, place and
+remove. A control stays as long as its kind does, with its focus and cursor; in a list that changes, `.key(id)` says which
+is which. `ui_render_html` and `ui_render_ansi` give a view as text, and `view.press("key")` presses a button in a test.
+There is no backend that opens a window yet. [examples/gui_demo](../examples/gui_demo) shows its view in a browser.
+
 ### HTTP servers
 
 `std/http` has a server for HTTP/1.1 and HTTP/2:

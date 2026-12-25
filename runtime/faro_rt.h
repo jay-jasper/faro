@@ -232,9 +232,8 @@ static inline size_t faro_vec_len(FaroVec v) {
     return v.inner != NULL ? v.inner->len : 0u;
 }
 bool faro_vec_is_empty(FaroVec v);
-/* A cell is a vector of at most one element that all its owners see change. The first moves *elem in. */
+/* A cell is a vector of one element that all its owners see change. Moves *elem in. */
 void faro_cell_set(FaroVec cell, const void *elem);
-void faro_cell_clear(FaroVec cell);
 /* Moves *elem into v (transfers ownership from caller to v). */
 void faro_vec_push(FaroVec *v, const void *elem);
 /* Pops last element: moves it into *out_elem if out_elem != NULL, else drops it. */

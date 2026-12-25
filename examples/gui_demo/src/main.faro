@@ -1,4 +1,4 @@
-pub fn main() uses [Alloc, Env, Io, Net] {
+pub fn main() uses [Alloc, Env, Io, Net, Ui] {
     let args = Env.args()
     let mut i: usize = 1
     while i < args.len() {
@@ -23,8 +23,8 @@ pub fn main() uses [Alloc, Env, Io, Net] {
 
     Io.print("Open http://127.0.0.1:8787 in your browser\n")
 
-    let mut state = gui_state_new()
+    let state = gui_state_new()
     while true {
-        gui_serve_one(listen_fd, inout state)
+        gui_serve_one(listen_fd, state)
     }
 }

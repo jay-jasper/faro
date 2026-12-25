@@ -1,0 +1,205 @@
+// What a program wants on the screen, as a value. `Screen` finds out what changed since the last one.
+
+pub enum TextStyle {
+    Body,
+    Title,
+    Heading,
+    Caption,
+}
+
+// What a colour means. The system chooses the colour itself, also for dark mode.
+pub enum Tone {
+    Normal,
+    Secondary,
+    Accent,
+    Danger,
+}
+
+// Where a child stands across the direction of its row or column.
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Fill,
+}
+
+enum ViewKind {
+    Row,
+    Column,
+    Stack,
+    Spacer,
+    Scroll,
+    Text(String),
+    Button(String, fn()),
+    Field(String, fn(String)),
+    Checkbox(String, bool, fn(bool)),
+}
+
+pub struct View {
+    kind: ViewKind,
+    children: Vec<View>,
+    id_key: Option<String>,
+    gap_px: i64,
+    pad_px: i64,
+    share: i64,
+    min_w: i64,
+    min_h: i64,
+    max_w: i64,
+    across: Align,
+    is_on: bool,
+    text_style: TextStyle,
+    text_tone: Tone,
+    spoken: String,
+    submit: Option<fn()>,
+}
+
+fn ui_node(kind: ViewKind, children: Vec<View>) -> View uses [Alloc] {
+    return View(
+        kind: kind,
+        children: children,
+        id_key: None,
+        gap_px: 0,
+        pad_px: 0,
+        share: 0,
+        min_w: 0,
+        min_h: 0,
+        max_w: i64.from_i32(2147483647),
+        across: Align.Start,
+        is_on: true,
+        text_style: TextStyle.Body,
+        text_tone: Tone.Normal,
+        spoken: "",
+        submit: None,
+    )
+}
+
+// Children next to each other, in the middle of the height.
+pub fn row(children: Vec<View>) -> View uses [Alloc] {
+    return ui_node(ViewKind.Row, children).align(Align.Center)
+}
+
+// Children below each other.
+pub fn column(children: Vec<View>) -> View uses [Alloc] {
+    return ui_node(ViewKind.Column, children)
+}
+
+// Children on top of each other, the last one in front.
+pub fn stack(children: Vec<View>) -> View uses [Alloc] {
+    return ui_node(ViewKind.Stack, children)
+}
+
+// Takes the room that is left in a row or column.
+pub fn spacer() -> View uses [Alloc] {
+    return ui_node(ViewKind.Spacer, []).grow(1)
+}
+
+// Shows a part of `child`, which can be higher than the room for it.
+pub fn scroll(child: View) -> View uses [Alloc] {
+    return ui_node(ViewKind.Scroll, [child])
+}
+
+pub fn text(content: str) -> View uses [Alloc] {
+    return ui_node(ViewKind.Text(content.to_string()), [])
+}
+
+pub fn button(title: str, on_press: fn()) -> View uses [Alloc] {
+    return ui_node(ViewKind.Button(title.to_string(), on_press), [])
+}
+
+// One line of text to edit. It shows `value` again when `on_change` does not keep the new text.
+pub fn text_field(value: str, on_change: fn(String)) -> View uses [Alloc] {
+    return ui_node(ViewKind.Field(value.to_string(), on_change), [])
+}
+
+pub fn checkbox(title: str, is_checked: bool, on_change: fn(bool)) -> View uses [Alloc] {
+    return ui_node(ViewKind.Checkbox(title.to_string(), is_checked, on_change), [])
+}
+
+impl View {
+    // Says which child of a list this is, so that it keeps its focus and text when the list changes.
+    // Children of one parent need different keys.
+    pub fn key<K>(self, k: K) -> View uses [Alloc] {
+        return View(..self, id_key: Some(k.to_string()))
+    }
+
+    // The room between children.
+    pub fn gap(self, px: i64) -> View uses [Alloc] {
+        return View(..self, gap_px: ui_max(px, 0))
+    }
+
+    // The room on all four sides.
+    pub fn padding(self, px: i64) -> View uses [Alloc] {
+        return View(..self, pad_px: ui_max(px, 0))
+    }
+
+    // The share of the room that is left in the row or column around it. 0 means its own size.
+    pub fn grow(self, share: i64) -> View uses [Alloc] {
+        return View(..self, share: ui_max(share, 0))
+    }
+
+    pub fn min_size(self, width: i64, height: i64) -> View uses [Alloc] {
+        return View(..self, min_w: ui_max(width, 0), min_h: ui_max(height, 0))
+    }
+
+    pub fn max_width(self, px: i64) -> View uses [Alloc] {
+        return View(..self, max_w: ui_max(px, 0))
+    }
+
+    pub fn align(self, across: Align) -> View uses [Alloc] {
+        return View(..self, across: across)
+    }
+
+    pub fn enabled(self, is_on: bool) -> View uses [Alloc] {
+        return View(..self, is_on: is_on)
+    }
+
+    pub fn style(self, style: TextStyle) -> View uses [Alloc] {
+        return View(..self, text_style: style)
+    }
+
+    pub fn tone(self, tone: Tone) -> View uses [Alloc] {
+        return View(..self, text_tone: tone)
+    }
+
+    // What a screen reader says for this.
+    pub fn label(self, spoken: str) -> View uses [Alloc] {
+        return View(..self, spoken: spoken.to_string())
+    }
+
+    // Runs when Enter is pressed in a text field.
+    pub fn on_submit(self, f: fn()) -> View uses [Alloc] {
+        return View(..self, submit: Some(f))
+    }
+
+    // Presses the button with this key, for tests and servers. False if there is none that is enabled.
+    pub fn press(self, key: str) -> bool {
+        match self.kind {
+            ViewKind.Button(_, f) if self.is_on && ui_has_key(self, key) => {
+                f()
+                return true
+            },
+            _ => {},
+        }
+        for c in self.children {
+            if c.press(key) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn ui_has_key(v: View, key: str) -> bool {
+    return match v.id_key {
+        Some(k) => k == key,
+        None => false,
+    }
+}
+
+fn ui_max(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
+}
+
+fn ui_min(a: i64, b: i64) -> i64 {
+    return if a < b { a } else { b }
+}

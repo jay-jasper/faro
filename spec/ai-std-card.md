@@ -11,7 +11,7 @@ Built-in types, capabilities, and methods in Phase 0a (`spec/std/phase0a_prelude
 
 ## Containers (`owned`)
 - `Vec<T>`: `Vec.new() uses [Alloc], Vec.with_capacity(capacity) uses [Alloc], .len(), .is_empty(), .push(inout self, take v) uses [Alloc], .pop(inout self) -> Option<T>, .at(i) -> Ref<T>, .at_mut(inout self, i) -> MutRef<T>, .take_at(inout self, i) -> T, .swap(inout self, i, j), .clear(inout self), .as_slice() -> Slice<T>`, `v[i]`, `v[i] = x`
-- `Map<K, V>`: `Map.new() uses [Alloc], .len(), .is_empty(), .contains(k) -> bool, .get(k) -> Option<Ref<V>>, .insert(inout self, take k, take v) -> Option<V> uses [Alloc], .remove(inout self, k) -> Option<V>, .keys() -> Vec<K> uses [Alloc], .values() -> Vec<V> uses [Alloc]`, `for (k, v) in m`
+- `Map<K, V>`: `Map.new() uses [Alloc], .len(), .is_empty(), .contains(k) -> bool, .get(k) -> Option<Ref<V>>, .insert(inout self, take k, take v) -> bool uses [Alloc], .remove(inout self, k) -> bool, .keys() -> Vec<K> uses [Alloc], .values() -> Vec<V> uses [Alloc]`, `for (k, v) in m`
 
 ## Shared & Graph Store
 - `Shared<T>`: `Shared.new(take v) uses [Alloc], .get() -> Ref<T>, Shared.update(take s, f: fn(inout T)) -> Shared<T> uses [Alloc]`
@@ -19,7 +19,7 @@ Built-in types, capabilities, and methods in Phase 0a (`spec/std/phase0a_prelude
 
 ## UI Capability & Views (`Signal<T>`)
 - `Ui`: `Ui.signal(initial: T) -> Signal<T> uses [Alloc], Ui.read(sig) -> T, Ui.try_read(sig) -> Option<T>, Ui.set(sig, v), Ui.update(sig, f: fn(T) -> T), Ui.dispose(sig)`
-- `ui` (all `uses [Alloc]`): `ui.text(String) -> View, ui.vstack(gap: u32, take children: Vec<View>) -> View, ui.hstack(gap: u32, take children: Vec<View>) -> View, ui.button(label: String, take on_click: fn() uses [Ui]) -> View, ui.input(value: String, take on_change: fn(String) uses [Ui]) -> View, ui.checkbox(checked: bool, take on_toggle: fn(bool) uses [Ui]) -> View`
+- `use std.ui` (all `uses [Alloc]`): `row(Vec<View>)`, `column(..)`, `stack(..)`, `spacer()`, `scroll(View)`, `text(str)`, `button(str, || ..)`, `text_field(value, |s| ..)`, `checkbox(str, bool, |on| ..)`, all `-> View`. Then `.key(k)`, `.gap(px)`, `.padding(px)`, `.grow(share)`, `.align(Align.Fill)`, `.enabled(b)`, `.style(TextStyle.Title)`, `.tone(Tone.Danger)`, `.label(str)`, `.on_submit(|| ..)`.
 
 ## Systems
 - `Clock.now() -> u64`

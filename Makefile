@@ -309,6 +309,7 @@ test-wasi: build/faroc
 	./build/faroc build --emit=wasi -o build/wasi_calls.wasm tools/wasi_calls.faro
 	./build/wasi_calls > build/wasi_calls.c.out
 	node --no-warnings examples/wasi_text/run.mjs build/wasi_calls.wasm | cmp - build/wasi_calls.c.out
+	python3 tools/wasi_pkg_test.py ./build/faroc std/ui
 	python3 tools/wasi_heap_test.py 1 120 ./build/faroc
 	python3 tools/main_result_test.py ./build/faroc
 	python3 tools/float_test.py ./build/faroc

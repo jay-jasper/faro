@@ -1,0 +1,566 @@
+// Keeps the controls of the system like the last `View`: compares, lays out, and hands on what
+// happens to them. The system itself is behind `Backend`.
+
+pub enum Control {
+    Text,
+    Button,
+    Field,
+    Checkbox,
+    Scroll,
+}
+
+pub enum Prop {
+    Text,
+    Label,
+    Enabled,
+    Checked,
+    Style,
+    Tone,
+    // The height of what is inside of a `Scroll`.
+    Content,
+}
+
+pub enum UiEvent {
+    Pressed,
+    TextChanged(String),
+    Toggled(bool),
+    Submitted,
+}
+
+pub struct UiSize {
+    pub w: i64,
+    pub h: i64,
+}
+
+// What an operating system has to do. A control is a number above 0. Its parent is the scroll that it
+// is in, or 0 for the window, and it stands where `place` puts it there.
+pub trait Backend {
+    fn create(inout self, id: i64, control: Control, parent: i64) uses [Alloc, Ui]
+    fn set_text(inout self, id: i64, prop: Prop, text: str) uses [Alloc, Ui]
+    fn set_num(inout self, id: i64, prop: Prop, value: i64) uses [Alloc, Ui]
+    // The size that shows everything, if it can be no wider than `max_width`.
+    fn measure(inout self, id: i64, max_width: i64) -> UiSize uses [Alloc, Ui]
+    fn place(inout self, id: i64, x: i64, y: i64, w: i64, h: i64) uses [Alloc, Ui]
+    fn remove(inout self, id: i64) uses [Alloc, Ui]
+}
+
+struct UiFrame {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+// One part of the screen. Rows, columns and stacks have no control, and the id 0.
+struct UiNode {
+    id: i64,
+    // What it shows now, without children.
+    shows: View,
+    kids: Vec<UiNode>,
+    frame: UiFrame,
+    // Whether it or something in it is not laid out yet.
+    is_stale: bool,
+    // The size for the widths from `size.w` to `asked`; -1 if nobody asked.
+    asked: i64,
+    size: UiSize,
+}
+
+pub struct Screen {
+    root: Option<UiNode>,
+    last_id: i64,
+    width: i64,
+    height: i64,
+    is_right_to_left: bool,
+}
+
+impl Screen {
+    pub fn new(width: i64, height: i64) -> Screen {
+        return Screen(root: None, last_id: 0, width: width, height: height, is_right_to_left: false)
+    }
+
+    // For languages that are written from right to left: turns every row around.
+    pub fn right_to_left(self) -> Screen uses [Alloc] {
+        return Screen(..self, is_right_to_left: true)
+    }
+
+    // Changes the controls to what `wanted` says, with as few calls as it takes.
+    pub fn show<B: Backend>(inout self, wanted: View, inout system: B) uses [Alloc, Ui] {
+        let mut last = self.last_id
+        let was = self.root
+        // Nobody else holds the old tree now, so it changes in place.
+        self.root = None
+        let mut root = match was {
+            Some(old) => ui_patch(old, wanted, 0, inout last, inout system),
+            None => ui_mount(wanted, 0, inout last, inout system),
+        }
+        self.last_id = last
+        let _ = ui_measure(inout root, self.width, inout system)
+        ui_place(inout root, UiFrame(x: 0, y: 0, w: self.width, h: self.height), self.is_right_to_left, inout system)
+        self.root = Some(root)
+    }
+
+    // The window has another size.
+    pub fn resize<B: Backend>(inout self, width: i64, height: i64, inout system: B) uses [Alloc, Ui] {
+        self.width = width
+        self.height = height
+        let was = self.root
+        self.root = None
+        match was {
+            Some(old) => {
+                let mut root = old
+                let _ = ui_measure(inout root, width, inout system)
+                ui_place(inout root, UiFrame(x: 0, y: 0, w: width, h: height), self.is_right_to_left, inout system)
+                self.root = Some(root)
+            },
+            None => {},
+        }
+    }
+
+    // Runs what the program wants to happen. False if the control is gone, or nothing waits for this.
+    pub fn event(inout self, id: i64, event: UiEvent) -> bool uses [Alloc, Ui] {
+        let was = self.root
+        self.root = None
+        let mut hit: Option<View> = None
+        match was {
+            Some(old) => {
+                let mut root = old
+                hit = ui_find(inout root, id, event)
+                self.root = Some(root)
+            },
+            None => {},
+        }
+        let v = match hit {
+            Some(v) => v,
+            None => return false,
+        }
+        if !v.is_on {
+            return false
+        }
+        match (v.kind, event) {
+            (ViewKind.Button(_, f), UiEvent.Pressed) => f(),
+            (ViewKind.Field(_, f), UiEvent.TextChanged(s)) => f(s),
+            (ViewKind.Checkbox(_, _, f), UiEvent.Toggled(on)) => f(on),
+            (ViewKind.Field(_, _), UiEvent.Submitted) => {
+                match v.submit {
+                    Some(f) => f(),
+                    None => return false,
+                }
+            },
+            _ => return false,
+        }
+        return true
+    }
+
+    // Takes everything off the screen.
+    pub fn close<B: Backend>(inout self, inout system: B) uses [Alloc, Ui] {
+        match self.root {
+            Some(old) => ui_unmount(old, inout system),
+            None => {},
+        }
+        self.root = None
+    }
+}
+
+// ---------------------------------------------------------------- what changed
+
+fn ui_control(v: View) -> Option<Control> {
+    return match v.kind {
+        ViewKind.Text(_) => Some(Control.Text),
+        ViewKind.Button(_, _) => Some(Control.Button),
+        ViewKind.Field(_, _) => Some(Control.Field),
+        ViewKind.Checkbox(_, _, _) => Some(Control.Checkbox),
+        ViewKind.Scroll => Some(Control.Scroll),
+        _ => None,
+    }
+}
+
+fn ui_words(v: View) -> String uses [Alloc] {
+    return match v.kind {
+        ViewKind.Text(s) => s,
+        ViewKind.Button(s, _) => s,
+        ViewKind.Field(s, _) => s,
+        ViewKind.Checkbox(s, _, _) => s,
+        _ => "",
+    }
+}
+
+fn ui_checked(v: View) -> bool {
+    return match v.kind {
+        ViewKind.Checkbox(_, on, _) => on,
+        _ => false,
+    }
+}
+
+fn ui_style_num(s: TextStyle) -> i64 {
+    return match s {
+        TextStyle.Body => 0,
+        TextStyle.Title => 1,
+        TextStyle.Heading => 2,
+        TextStyle.Caption => 3,
+    }
+}
+
+fn ui_tone_num(t: Tone) -> i64 {
+    return match t {
+        Tone.Normal => 0,
+        Tone.Secondary => 1,
+        Tone.Accent => 2,
+        Tone.Danger => 3,
+    }
+}
+
+// Tells the control what is different. Gives back whether its size can be another one now.
+fn ui_sync<B: Backend>(id: i64, was: View, now: View, inout system: B) -> bool uses [Alloc, Ui] {
+    let mut resized = false
+    let words = ui_words(now)
+    if ui_words(was) != words {
+        system.set_text(id, Prop.Text, words)
+        resized = ui_control(now) != Some(Control.Field)
+    }
+    if was.spoken != now.spoken {
+        system.set_text(id, Prop.Label, now.spoken)
+    }
+    if was.is_on != now.is_on {
+        system.set_num(id, Prop.Enabled, if now.is_on { 1 } else { 0 })
+    }
+    if ui_checked(was) != ui_checked(now) {
+        system.set_num(id, Prop.Checked, if ui_checked(now) { 1 } else { 0 })
+    }
+    if was.text_style != now.text_style {
+        system.set_num(id, Prop.Style, ui_style_num(now.text_style))
+        resized = true
+    }
+    if was.text_tone != now.text_tone {
+        system.set_num(id, Prop.Tone, ui_tone_num(now.text_tone))
+    }
+    return resized
+}
+
+fn ui_same_layout(a: View, b: View) -> bool {
+    let same_way = match (a.kind, b.kind) {
+        (ViewKind.Row, ViewKind.Row) => true,
+        (ViewKind.Column, ViewKind.Column) => true,
+        (ViewKind.Stack, ViewKind.Stack) => true,
+        (ViewKind.Spacer, ViewKind.Spacer) => true,
+        _ => ui_control(a).is_some(),
+    }
+    return same_way && a.gap_px == b.gap_px && a.pad_px == b.pad_px && a.share == b.share && a.min_w == b.min_w && a.min_h == b.min_h && a.max_w == b.max_w && a.across == b.across
+}
+
+fn ui_nowhere() -> UiFrame {
+    return UiFrame(x: 0, y: 0, w: -1, h: -1)
+}
+
+fn ui_mount<B: Backend>(v: View, parent: i64, inout last: i64, inout system: B) -> UiNode uses [Alloc, Ui] {
+    let mut id: i64 = 0
+    match ui_control(v) {
+        Some(c) => {
+            last = last + 1
+            id = last
+            system.create(id, c, parent)
+            let _ = ui_sync(id, text(""), v, inout system)
+        },
+        None => {},
+    }
+    ui_check_keys(v.children)
+    let inside = if id > 0 { id } else { parent }
+    let mut kids: Vec<UiNode> = Vec.new()
+    for c in v.children {
+        kids.push(ui_mount(c, inside, inout last, inout system))
+    }
+    return UiNode(
+        id: id,
+        shows: View(..v, children: []),
+        kids: kids,
+        frame: ui_nowhere(),
+        is_stale: true,
+        asked: -1,
+        size: UiSize(w: 0, h: 0),
+    )
+}
+
+fn ui_unmount<B: Backend>(n: UiNode, inout system: B) uses [Alloc, Ui] {
+    for k in n.kids {
+        ui_unmount(k, inout system)
+    }
+    if n.id > 0 {
+        system.remove(n.id)
+    }
+}
+
+fn ui_check_keys(children: Vec<View>) uses [Alloc] {
+    let mut seen: Map<String, bool> = Map.new()
+    for c in children {
+        match c.id_key {
+            Some(k) => {
+                if seen.contains(k) {
+                    panic(f"two children of one parent have the key {k}")
+                }
+                seen[k] = true
+            },
+            None => {},
+        }
+    }
+}
+
+// Turns `old` into what `v` says. A control stays if its kind does, with its focus and cursor.
+fn ui_patch<B: Backend>(old: UiNode, v: View, parent: i64, inout last: i64, inout system: B) -> UiNode uses [Alloc, Ui] {
+    if ui_control(old.shows) != ui_control(v) {
+        ui_unmount(old, inout system)
+        return ui_mount(v, parent, inout last, inout system)
+    }
+    let mut stale = !ui_same_layout(old.shows, v)
+    // Another padding moves the control also in the same frame.
+    let frame = if stale { ui_nowhere() } else { old.frame }
+    if old.id > 0 && ui_sync(old.id, old.shows, v, inout system) {
+        stale = true
+    }
+    ui_check_keys(v.children)
+    let mut by_key: Map<String, usize> = Map.new()
+    let mut loose: Vec<usize> = Vec.new()
+    for (i, k) in old.kids.enumerate() {
+        match k.shows.id_key {
+            Some(name) => { by_key[name] = i },
+            None => loose.push(i),
+        }
+    }
+    let inside = if old.id > 0 { old.id } else { parent }
+    let mut stays: Vec<bool> = ui_times(false, old.kids.len())
+    let mut kids: Vec<UiNode> = Vec.new()
+    let mut next_loose: usize = 0
+    for (i, c) in v.children.enumerate() {
+        let mut from: Option<usize> = None
+        match c.id_key {
+            Some(name) => { from = by_key.get(name) },
+            None => {
+                if next_loose < loose.len() {
+                    from = Some(loose[next_loose])
+                    next_loose = next_loose + 1
+                }
+            },
+        }
+        let kid = match from {
+            Some(at) => {
+                stays[at] = true
+                ui_patch(old.kids[at], c, inside, inout last, inout system)
+            },
+            None => ui_mount(c, inside, inout last, inout system),
+        }
+        stale = stale || kid.is_stale || from != Some(i)
+        kids.push(kid)
+    }
+    for (i, k) in old.kids.enumerate() {
+        if !stays[i] {
+            stale = true
+            ui_unmount(k, inout system)
+        }
+    }
+    return UiNode(..old, shows: View(..v, children: []), kids: kids, frame: frame, is_stale: old.is_stale || stale, asked: if stale { -1 } else { old.asked })
+}
+
+// ---------------------------------------------------------------- where everything goes
+
+fn ui_times<T>(value: T, count: usize) -> Vec<T> uses [Alloc] {
+    let mut out: Vec<T> = Vec.new()
+    for _ in 0..count {
+        out.push(value)
+    }
+    return out
+}
+
+fn ui_is_text(n: UiNode) -> bool {
+    return ui_control(n.shows) == Some(Control.Text)
+}
+
+// Whether a child of a column takes the whole width.
+fn ui_is_wide(n: UiNode) -> bool {
+    return match ui_control(n.shows) {
+        Some(c) => c == Control.Field || c == Control.Scroll,
+        None => true,
+    }
+}
+
+// The widths of the children of a row. Text gets what the others leave, and those that grow the rest.
+fn ui_widths<B: Backend>(inout n: UiNode, inner: i64, inout system: B) -> Vec<i64> uses [Alloc, Ui] {
+    let count = n.kids.len()
+    let mut out: Vec<i64> = ui_times(0, count)
+    let mut left = ui_max(inner - ui_gaps(n), 0)
+    let mut shares: i64 = 0
+    for want_text in [false, true] {
+        for i in 0..count {
+            if n.kids[i].shows.share == 0 && ui_is_text(n.kids[i]) == want_text {
+                out[i] = ui_measure(inout n.kids[i], left, inout system).w
+                left = left - out[i]
+            }
+        }
+    }
+    for k in n.kids {
+        shares = shares + k.shows.share
+    }
+    let mut given: i64 = 0
+    let mut taken: i64 = 0
+    for i in 0..count {
+        let share = n.kids[i].shows.share
+        if share > 0 {
+            // From the sum, so that no pixel is lost.
+            given = given + share
+            out[i] = left * given / shares - taken
+            taken = taken + out[i]
+        }
+    }
+    return out
+}
+
+fn ui_gaps(n: UiNode) -> i64 {
+    return n.shows.gap_px * ui_max(i64.from_usize(n.kids.len()) - 1, 0)
+}
+
+fn ui_measure<B: Backend>(inout n: UiNode, max_width: i64, inout system: B) -> UiSize uses [Alloc, Ui] {
+    if n.asked >= 0 && n.size.w <= max_width && max_width <= n.asked {
+        return n.size
+    }
+    let v = n.shows
+    let limit = ui_min(max_width, v.max_w)
+    let inner = ui_max(limit - 2 * v.pad_px, 0)
+    let mut w: i64 = 0
+    let mut h: i64 = 0
+    match v.kind {
+        ViewKind.Row => {
+            let widths = ui_widths(inout n, inner, inout system)
+            for (i, each) in widths.enumerate() {
+                w = w + each
+                h = ui_max(h, ui_measure(inout n.kids[i], each, inout system).h)
+            }
+            w = w + ui_gaps(n)
+        },
+        ViewKind.Column => {
+            for i in 0..n.kids.len() {
+                let s = ui_measure(inout n.kids[i], inner, inout system)
+                w = ui_max(w, s.w)
+                h = h + s.h
+            }
+            h = h + ui_gaps(n)
+        },
+        _ if n.id == 0 || n.kids.len() > 0 => {
+            for i in 0..n.kids.len() {
+                let s = ui_measure(inout n.kids[i], inner, inout system)
+                w = ui_max(w, s.w)
+                h = ui_max(h, s.h)
+            }
+        },
+        _ => {
+            let s = system.measure(n.id, inner)
+            w = s.w
+            h = s.h
+        },
+    }
+    n.asked = max_width
+    n.size = UiSize(w: ui_min(ui_max(w + 2 * v.pad_px, v.min_w), limit), h: ui_max(h + 2 * v.pad_px, v.min_h))
+    return n.size
+}
+
+fn ui_offset(across: Align, room: i64, size: i64) -> i64 {
+    return match across {
+        Align.Center => (room - size) / 2,
+        Align.End => room - size,
+        _ => 0,
+    }
+}
+
+fn ui_place<B: Backend>(inout n: UiNode, f: UiFrame, turned: bool, inout system: B) uses [Alloc, Ui] {
+    let moved = n.frame != f
+    if !moved && !n.is_stale {
+        return
+    }
+    n.frame = f
+    n.is_stale = false
+    let v = n.shows
+    let inner = UiFrame(x: f.x + v.pad_px, y: f.y + v.pad_px, w: ui_max(f.w - 2 * v.pad_px, 0), h: ui_max(f.h - 2 * v.pad_px, 0))
+    if n.id > 0 && moved {
+        system.place(n.id, inner.x, inner.y, inner.w, inner.h)
+    }
+    match v.kind {
+        ViewKind.Row => {
+            let mut x: i64 = 0
+            for (i, w) in ui_widths(inout n, inner.w, inout system).enumerate() {
+                let natural = ui_measure(inout n.kids[i], w, inout system).h
+                let kind = ui_control(n.kids[i].shows)
+                let fills = v.across == Align.Fill || kind == None || kind == Some(Control.Scroll)
+                let h = if fills { inner.h } else { ui_min(natural, inner.h) }
+                ui_put(inout n.kids[i], inner, UiFrame(x: x, y: ui_offset(v.across, inner.h, h), w: w, h: h), turned, inout system)
+                x = x + w + v.gap_px
+            }
+        },
+        ViewKind.Column => {
+            let mut heights: Vec<i64> = Vec.new()
+            let mut widths: Vec<i64> = Vec.new()
+            let mut left = ui_max(inner.h - ui_gaps(n), 0)
+            let mut shares: i64 = 0
+            for i in 0..n.kids.len() {
+                let s = ui_measure(inout n.kids[i], inner.w, inout system)
+                let k = n.kids[i]
+                let is_wide = v.across == Align.Fill || ui_is_wide(k)
+                widths.push(if is_wide { ui_min(inner.w, k.shows.max_w) } else { s.w })
+                let h = if k.shows.share == 0 { ui_min(s.h, left) } else { 0 }
+                heights.push(h)
+                left = left - h
+                shares = shares + k.shows.share
+            }
+            let mut given: i64 = 0
+            let mut taken: i64 = 0
+            let mut y: i64 = 0
+            for i in 0..n.kids.len() {
+                let share = n.kids[i].shows.share
+                if share > 0 {
+                    given = given + share
+                    heights[i] = left * given / shares - taken
+                    taken = taken + heights[i]
+                }
+                ui_put(inout n.kids[i], inner, UiFrame(x: ui_offset(v.across, inner.w, widths[i]), y: y, w: widths[i], h: heights[i]), turned, inout system)
+                y = y + heights[i] + v.gap_px
+            }
+        },
+        ViewKind.Scroll => {
+            // Inside of the scroll the places start at 0 again.
+            for i in 0..n.kids.len() {
+                let h = ui_max(ui_measure(inout n.kids[i], inner.w, inout system).h, inner.h)
+                system.set_num(n.id, Prop.Content, h)
+                ui_put(inout n.kids[i], UiFrame(x: 0, y: 0, w: inner.w, h: h), UiFrame(x: 0, y: 0, w: inner.w, h: h), turned, inout system)
+            }
+        },
+        _ => {
+            for i in 0..n.kids.len() {
+                ui_put(inout n.kids[i], inner, UiFrame(x: 0, y: 0, w: inner.w, h: inner.h), turned, inout system)
+            }
+        },
+    }
+}
+
+// Places a child, whose frame `f` starts at the corner of `room`.
+fn ui_put<B: Backend>(inout n: UiNode, room: UiFrame, f: UiFrame, turned: bool, inout system: B) uses [Alloc, Ui] {
+    let x = if turned { room.w - f.x - f.w } else { f.x }
+    ui_place(inout n, UiFrame(x: room.x + x, y: room.y + f.y, w: f.w, h: f.h), turned, inout system)
+}
+
+// ---------------------------------------------------------------- what happened
+
+// The view of the control `id`. What a person changed in it is on the screen already, so it goes into
+// the tree: the next `show` then writes only what the program wants different.
+fn ui_find(inout n: UiNode, id: i64, event: UiEvent) -> Option<View> uses [Alloc] {
+    if n.id == id {
+        let v = n.shows
+        match (v.kind, event) {
+            (ViewKind.Field(_, f), UiEvent.TextChanged(s)) => { n.shows = View(..v, kind: ViewKind.Field(s, f)) },
+            (ViewKind.Checkbox(t, _, f), UiEvent.Toggled(on)) => { n.shows = View(..v, kind: ViewKind.Checkbox(t, on, f)) },
+            _ => {},
+        }
+        return Some(v)
+    }
+    for i in 0..n.kids.len() {
+        let hit = ui_find(inout n.kids[i], id, event)
+        if hit.is_some() {
+            return hit
+        }
+    }
+    return None
+}

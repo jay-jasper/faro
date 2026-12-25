@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `to_string()` works on every value but `unique` ones, also in generic functions: `Point(x: 3, y: 4)`, `[Some(1), None]`, `{"a": 1}`. Texts inside a value are in quotes. A `to_string` method of your own comes first.
 - Patterns of `match`: several with `|`, ranges (`1..=5`, `'a'..='z'`), conditions (`n if n > 2 =>`) and the fields of a struct (`Point(x, y: 0)`, `Point(x, ..)`). The check that a `match` covers everything counts ranges, so `0..=255` is every `u8`.
 - A trait can write methods itself, which an `impl` may leave out. `Self` is the type of the `impl`, in types, values and patterns.
+- `std/ui` has a new model: a function gives a `View`, buttons and fields have closures, and the state is in `Signal`s. `Screen` compares two views and tells a `Backend` only what changed. It replaces `UiTree`, `SignalI64` and `SignalStr`. HTML and terminal output work with it; windows come next.
+- `Signal` and `Ui` work in WASI programs.
 - `for x in it` works for every type with `next(inout self) -> Option<T>`. After `in`, a list or a range in parentheses can have `.enumerate()`, `.rev()`, `.step(n)` and `.zip(other)`; none of them makes a new list.
 - `@rows for ...` gives a loop a name, and `break @rows` and `continue @rows` reach it from the loops inside.
 - `m[k]` reads and `m[k] = v` sets a value of a `Map`. A key that is not there stops the program and is in the message.

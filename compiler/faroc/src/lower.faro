@@ -2043,6 +2043,17 @@ fn lw_call_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Ve
         lw_trap(inout prog, cx, inout buf)
         return Vec.new()
     }
+    if cx.wasi && ast_str_eq(name, "__cell_set") {
+        // All copies of a signal have the address of the same element, so this skips making a copy first.
+        let list_ty = lw_ty(prog, cx, args[0])
+        let el = lw_elem(prog, inout cx, tc_arg0(list_ty))
+        let list = lw_settled(inout prog, inout cx, args[0], list_ty, inout buf)
+        let vals = lw_kept(inout prog, inout cx, args[1], el.ty, inout buf)
+        if list.len() == 2 {
+            lw_store(inout prog, cx, list[0], el, vals, inout buf)
+        }
+        return Vec.new()
+    }
     if cx.wasi && ast_str_eq(name, "println") && args.len() == 1 {
         lw_print(inout prog, inout cx, "__wasi_line", 1, args[0], inout buf)
         return Vec.new()

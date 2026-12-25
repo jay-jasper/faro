@@ -227,11 +227,16 @@ FARO_COLD_NORETURN void faro_trap(const char *kind, const char *msg, const char 
     if (faro_trap_hook != NULL) {
         faro_trap_hook(kind ? kind : "unknown", msg ? msg : "", file ? file : "<unknown>", offset);
     }
-    fprintf(stderr, "faro trap [%s]: %s at %s:%u\n",
-            kind ? kind : "unknown",
-            msg ? msg : "",
-            file ? file : "<unknown>",
-            offset);
+    if (file != NULL && file[0] == '\0') {
+        /* A function that the compiler wrote itself. */
+        fprintf(stderr, "faro trap [%s]: %s\n", kind ? kind : "unknown", msg ? msg : "");
+    } else {
+        fprintf(stderr, "faro trap [%s]: %s at %s:%u\n",
+                kind ? kind : "unknown",
+                msg ? msg : "",
+                file ? file : "<unknown>",
+                offset);
+    }
     fflush(stderr);
     exit(101);
 }
@@ -1136,16 +1141,6 @@ void faro_cell_set(FaroVec cell, const void *elem) {
         vec->ops.drop_elem(old);
     }
     faro_rt_free(old);
-}
-
-void faro_cell_clear(FaroVec cell) {
-    FaroVecInner *vec = cell.inner;
-    if (vec != NULL && vec->len == 1u) {
-        vec->len = 0u;
-        if (vec->ops.drop_elem != NULL) {
-            vec->ops.drop_elem(vec->data);
-        }
-    }
 }
 
 void *faro_vec_get_mut(FaroVec *v, size_t idx, const char *file, uint32_t offset) {

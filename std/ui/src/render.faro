@@ -1,0 +1,164 @@
+// A `View` as HTML and as text for a terminal, for servers and tests.
+
+fn ui_push_escaped(inout out: StringBuilder, s: str) {
+    for b in s.bytes() {
+        match b {
+            0x26 => out.push_str("&amp;"),
+            0x3C => out.push_str("&lt;"),
+            0x3E => out.push_str("&gt;"),
+            0x22 => out.push_str("&quot;"),
+            0x27 => out.push_str("&#39;"),
+            _ => out.push_byte(b),
+        }
+    }
+}
+
+fn ui_push_box(inout out: StringBuilder, v: View, name: str) uses [Alloc] {
+    out.push_str(f"<div class=\"faro-{name}\"")
+    if v.gap_px > 0 || v.pad_px > 0 || v.share > 0 {
+        out.push_str(f" style=\"gap:{v.gap_px}px;padding:{v.pad_px}px;flex-grow:{v.share}\"")
+    }
+    out.push_str(">")
+    for c in v.children {
+        ui_push_html(inout out, c)
+    }
+    out.push_str("</div>")
+}
+
+fn ui_push_html(inout out: StringBuilder, v: View) uses [Alloc] {
+    let off = if v.is_on { "" } else { " disabled" }
+    let key = match v.id_key {
+        Some(k) => k,
+        None => "",
+    }
+    match v.kind {
+        ViewKind.Row => ui_push_box(inout out, v, "row"),
+        ViewKind.Column => ui_push_box(inout out, v, "column"),
+        ViewKind.Stack => ui_push_box(inout out, v, "stack"),
+        ViewKind.Spacer => ui_push_box(inout out, v, "spacer"),
+        ViewKind.Scroll => ui_push_box(inout out, v, "scroll"),
+        ViewKind.Text(s) => {
+            let tag = match v.text_style {
+                TextStyle.Body => "p",
+                TextStyle.Title => "h1",
+                TextStyle.Heading => "h2",
+                TextStyle.Caption => "small",
+            }
+            let tone = match v.text_tone {
+                Tone.Normal => "",
+                Tone.Secondary => " class=\"faro-secondary\"",
+                Tone.Accent => " class=\"faro-accent\"",
+                Tone.Danger => " class=\"faro-danger\"",
+            }
+            out.push_str(f"<{tag}{tone}>")
+            ui_push_escaped(inout out, s)
+            out.push_str(f"</{tag}>")
+        },
+        ViewKind.Button(title, _) => {
+            // A key is the name under which a server hears of it.
+            if key != "" {
+                out.push_str("<form method=\"post\" action=\"/action/")
+                ui_push_escaped(inout out, key)
+                out.push_str("\">")
+            }
+            out.push_str(if key != "" { "<button type=\"submit\"" } else { "<button type=\"button\"" })
+            out.push_str(f"{off}>")
+            ui_push_escaped(inout out, title)
+            out.push_str(if key != "" { "</button></form>" } else { "</button>" })
+        },
+        ViewKind.Field(value, _) => {
+            out.push_str("<input type=\"text\" name=\"")
+            ui_push_escaped(inout out, key)
+            out.push_str("\" aria-label=\"")
+            ui_push_escaped(inout out, v.spoken)
+            out.push_str("\" value=\"")
+            ui_push_escaped(inout out, value)
+            out.push_str(f"\"{off}>")
+        },
+        ViewKind.Checkbox(title, on, _) => {
+            out.push_str("<label><input type=\"checkbox\" name=\"")
+            ui_push_escaped(inout out, key)
+            out.push_str(f"\"{if on { " checked" } else { "" }}{off}> ")
+            ui_push_escaped(inout out, title)
+            out.push_str("</label>")
+        },
+    }
+}
+
+// The view as HTML with its own style. A button with a key sends `POST /action/<key>`; `View.press`
+// runs what it does.
+pub fn ui_render_html(v: View) -> String uses [Alloc] {
+    let mut out = StringBuilder.new()
+    out.push_str("<div class=\"faro-ui\"><style>")
+    out.push_str(".faro-ui{font-family:system-ui,sans-serif;line-height:1.5}")
+    out.push_str(".faro-ui h1,.faro-ui h2,.faro-ui p,.faro-ui form{margin:0}")
+    out.push_str(".faro-column{display:flex;flex-direction:column}")
+    out.push_str(".faro-row{display:flex;flex-wrap:wrap;align-items:center}")
+    out.push_str(".faro-stack{display:grid}.faro-stack>*{grid-area:1/1}")
+    out.push_str(".faro-scroll{overflow:auto}")
+    out.push_str(".faro-secondary{opacity:.7}.faro-accent{color:#0369a1}.faro-danger{color:#b91c1c}")
+    out.push_str("</style>")
+    ui_push_html(inout out, v)
+    out.push_str("</div>")
+    return out.finish()
+}
+
+// The columns that a line takes, without the codes for colours.
+fn ui_columns(s: str) -> i64 {
+    let mut n: i64 = 0
+    let mut in_code = false
+    for b in s.bytes() {
+        if in_code {
+            in_code = b != 0x6D
+        } else if b == 0x1B {
+            in_code = true
+        } else if b & 0xC0 != 0x80 {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+fn ui_lines(v: View) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    match v.kind {
+        ViewKind.Text(s) => {
+            let is_large = v.text_style == TextStyle.Title || v.text_style == TextStyle.Heading
+            for line in s.split("\n") {
+                out.push(if is_large { f"\x1b[1;36m{line}\x1b[0m" } else { line })
+            }
+        },
+        ViewKind.Button(title, _) => out.push(f"\x1b[1;32m[ {title} ]\x1b[0m"),
+        ViewKind.Field(value, _) => out.push(f"[{value}_]"),
+        ViewKind.Checkbox(title, on, _) => out.push(f"[{if on { "x" } else { " " }}] {title}"),
+        ViewKind.Row => {
+            let mut width: i64 = 0
+            for c in v.children {
+                let lines = ui_lines(c)
+                let start = if width > 0 { width + 2 } else { 0 }
+                for (i, line) in lines.enumerate() {
+                    if i == out.len() {
+                        out.push("")
+                    }
+                    out[i] = String.concat([out[i], " ".repeat(usize.from_i64(start - ui_columns(out[i]))), line])
+                }
+                for line in out {
+                    width = ui_max(width, ui_columns(line))
+                }
+            }
+        },
+        _ => {
+            for c in v.children {
+                for line in ui_lines(c) {
+                    out.push(line)
+                }
+            }
+        },
+    }
+    return out
+}
+
+// The view as lines for a terminal.
+pub fn ui_render_ansi(v: View) -> String uses [Alloc] {
+    return ui_lines(v).join("\n")
+}

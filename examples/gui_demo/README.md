@@ -1,19 +1,14 @@
-# Faro Reactive GUI Demo
+# Faro GUI Demo
 
-An interactive reactive web/TUI GUI application written in 100% Faro using `std/ui`, `std/http`, and `std/net`.
+A small program with [`std/ui`](../../std/ui): its state is in signals, and one function turns the state into a `View`.
+Here an HTTP server shows that view as HTML, and a button sends a request that runs what the button does.
 
-## Features
-
-- **Reactive signals**: `SignalI64` counter and `SignalStr` status with change-only version tracking (`signal_i64_update`, `signal_i64_set`, `signal_str_set`).
-- **Declarative UI tree**: `UiTree` with `Heading`, `Card`, `HStack`, `VStack`, `Badge`, `Text`, and `Button` components rendered to HTML5 (`ui_render_html`) or terminal TUI (`ui_render_ansi`).
-- **HTTP GUI server**: Listens on `127.0.0.1:8787` and handles `GET /`, `GET /health`, `POST /action/inc`, `POST /action/dec`, and `POST /action/reset`.
+- `src/app.faro`: `gui_page` is the interface; `gui_handle_request` answers `GET /`, `GET /health` and `POST /action/<key>`.
+- `tests/`: presses buttons with `View.press`, and sends requests without a network.
 
 ## Test & Run
 
 ```sh
-# Run unit & HTTP dispatch tests (0 leaks verified)
 faroc test examples/gui_demo
-
-# Launch the GUI server on http://127.0.0.1:8787
-faroc run examples/gui_demo
+faroc run examples/gui_demo      # http://127.0.0.1:8787
 ```

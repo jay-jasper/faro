@@ -1966,108 +1966,230 @@ Other users of this computer can see the URL while the request runs, but not the
 
 ### Structs
 
-#### `pub struct SignalI64`
+#### `pub struct UiSize`
 
-- `value: i64`
-- `version: i64`
+- `w: i64`
+- `h: i64`
 
-#### `pub struct SignalStr`
+#### `pub struct Screen`
 
-- `value: String`
-- `version: i64`
-
-#### `pub struct UiNode`
-
-- `kind: UiNodeKind`
-- `text: String`
-- `action: String`
-- `children: Vec<i64>`
-
-#### `pub struct UiTree`
-
-- `nodes: Vec<UiNode>`
+#### `pub struct View`
 
 ### Enums
 
-#### `pub enum UiNodeKind`
+#### `pub enum Control`
 
-- `VStack`
-- `HStack`
 - `Text`
-- `Heading`
 - `Button`
-- `Badge`
-- `Card`
+- `Field`
+- `Checkbox`
+- `Scroll`
+
+#### `pub enum Prop`
+
+- `Text`
+- `Label`
+- `Enabled`
+- `Checked`
+- `Style`
+- `Tone`
+- `Content`
+
+#### `pub enum UiEvent`
+
+- `Pressed`
+- `TextChanged(String)`
+- `Toggled(bool)`
+- `Submitted`
+
+#### `pub enum TextStyle`
+
+- `Body`
+- `Title`
+- `Heading`
+- `Caption`
+
+#### `pub enum Tone`
+
+What a colour means. The system chooses the colour itself, also for dark mode.
+
+- `Normal`
+- `Secondary`
+- `Accent`
+- `Danger`
+
+#### `pub enum Align`
+
+Where a child stands across the direction of its row or column.
+
+- `Start`
+- `Center`
+- `End`
+- `Fill`
 
 ### Functions
 
-#### `pub fn signal_i64_new(v: i64) -> SignalI64`
+#### `pub fn ui_render_html(v: View) -> String`
+
+The view as HTML with its own style. A button with a key sends `POST /action/<key>`; `View.press`
+runs what it does.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn ui_render_ansi(v: View) -> String`
+
+The view as lines for a terminal.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Screen.new(width: i64, height: i64) -> Screen`
 
 - Effects: `pure`
 
-#### `pub fn signal_i64_get(s: SignalI64) -> i64`
+#### `pub fn Screen.right_to_left(self) -> Screen`
+
+For languages that are written from right to left: turns every row around.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn Screen<B: Backend>.show(inout self, wanted: View, inout system: B)`
+
+Changes the controls to what `wanted` says, with as few calls as it takes.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn Screen<B: Backend>.resize(inout self, width: i64, height: i64, inout system: B)`
+
+The window has another size.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn Screen.event(inout self, id: i64, event: UiEvent) -> bool`
+
+Runs what the program wants to happen. False if the control is gone, or nothing waits for this.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn Screen<B: Backend>.close(inout self, inout system: B)`
+
+Takes everything off the screen.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn row(children: Vec<View>) -> View`
+
+Children next to each other, in the middle of the height.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn column(children: Vec<View>) -> View`
+
+Children below each other.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn stack(children: Vec<View>) -> View`
+
+Children on top of each other, the last one in front.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn spacer() -> View`
+
+Takes the room that is left in a row or column.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn scroll(child: View) -> View`
+
+Shows a part of `child`, which can be higher than the room for it.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn text(content: str) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn button(title: str, on_press: fn()) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn text_field(value: str, on_change: fn(String)) -> View`
+
+One line of text to edit. It shows `value` again when `on_change` does not keep the new text.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn checkbox(title: str, is_checked: bool, on_change: fn(bool)) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View<K>.key(self, k: K) -> View`
+
+Says which child of a list this is, so that it keeps its focus and text when the list changes.
+Children of one parent need different keys.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.gap(self, px: i64) -> View`
+
+The room between children.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.padding(self, px: i64) -> View`
+
+The room on all four sides.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.grow(self, share: i64) -> View`
+
+The share of the room that is left in the row or column around it. 0 means its own size.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.min_size(self, width: i64, height: i64) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.max_width(self, px: i64) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.align(self, across: Align) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.enabled(self, is_on: bool) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.style(self, style: TextStyle) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.tone(self, tone: Tone) -> View`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.label(self, spoken: str) -> View`
+
+What a screen reader says for this.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.on_submit(self, f: fn()) -> View`
+
+Runs when Enter is pressed in a text field.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn View.press(self, key: str) -> bool`
+
+Presses the button with this key, for tests and servers. False if there is none that is enabled.
 
 - Effects: `pure`
-
-#### `pub fn signal_i64_set(inout s: SignalI64, v: i64)`
-
-- Effects: `pure`
-
-#### `pub fn signal_i64_update(inout s: SignalI64, f: fn(i64) -> i64)`
-
-- Effects: `pure`
-
-#### `pub fn signal_str_new(v: str) -> SignalStr`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn signal_str_get(s: SignalStr) -> String`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn signal_str_set(inout s: SignalStr, v: str)`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_tree_new() -> UiTree`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_text(inout t: UiTree, text: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_heading(inout t: UiTree, text: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_badge(inout t: UiTree, label: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_button(inout t: UiTree, label: str, action: str) -> i64`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_vstack(inout t: UiTree, children: Vec<i64>) -> i64`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_hstack(inout t: UiTree, children: Vec<i64>) -> i64`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_card(inout t: UiTree, title: str, children: Vec<i64>) -> i64`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_render_html(t: UiTree, root: i64) -> String`
-
-- Effects: `uses [Alloc]`
-
-#### `pub fn ui_render_ansi(t: UiTree, root: i64) -> String`
-
-- Effects: `uses [Alloc]`
 
 ## std/uuid
 
