@@ -408,7 +408,7 @@ fn main() { }
 
 ## E_NON_EXHAUSTIVE_MATCH
 
-A `match` has an arm for every value there can be. `_` stands for all that are left.
+A `match` has an arm for every value there can be. `_` stands for all that are left. An arm with `if` does not count, since its condition can be false. Ranges count: `0..=255` is every `u8`.
 
 Wrong:
 

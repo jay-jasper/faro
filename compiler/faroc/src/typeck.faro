@@ -107,6 +107,10 @@ struct TcCx {
     errs: Vec<CheckDiag>,
     // The arms that `tc_lower_rows` found a value for.
     arms: Vec<i64>,
+    // The values that a name can still have in the branch of a match being lowered.
+    left: Map<String, Vec<TcSpan>>,
+    // The types of the names that the arms bind, as `arm name`.
+    arm_tys: Map<String, String>,
     ops: Vec<TcOp>,
     insts: Vec<TcInst>,
     // How many of `insts` are followed, and those that were met.
@@ -888,7 +892,166 @@ struct TcBody {
     tail: i64,
 }
 
+// The values from `lo` to `hi`, or one text.
+struct TcSpan {
+    lo: i64,
+    hi: i64,
+    text: String,
+}
+
+// 4 for a pattern of numbers, 10 for texts, 11 for characters, also several joined by `|`. 0 for others.
+fn tc_set_kind(prog: Program, pat_id: i64) -> i64 {
+    let pat = prog.pats[usize.from_i64(pat_id)]
+    if pat.kind != 12 && pat.kind != 13 {
+        return if pat.kind == 4 || pat.kind == 10 || pat.kind == 11 { pat.kind } else { 0 }
+    }
+    let k = tc_set_kind(prog, prog.pat_ids[usize.from_i64(pat.sub_start)])
+    for i in 1..pat.sub_len {
+        if tc_set_kind(prog, prog.pat_ids[usize.from_i64(pat.sub_start + i)]) != k {
+            return 0
+        }
+    }
+    return k
+}
+
+fn tc_add_spans(prog: Program, pat_id: i64, inout out: Vec<TcSpan>) uses [Alloc] {
+    let pat = prog.pats[usize.from_i64(pat_id)]
+    if pat.kind == 12 {
+        for i in 0..pat.sub_len {
+            tc_add_spans(prog, prog.pat_ids[usize.from_i64(pat.sub_start + i)], inout out)
+        }
+    } else if pat.kind == 13 {
+        let lo = prog.pats[usize.from_i64(prog.pat_ids[usize.from_i64(pat.sub_start)])].int_val
+        let hi = prog.pats[usize.from_i64(prog.pat_ids[usize.from_i64(pat.sub_start + 1)])].int_val
+        out.push(TcSpan(lo: lo, hi: hi - 1 + pat.int_val, text: ""))
+    } else {
+        out.push(TcSpan(lo: pat.int_val, hi: pat.int_val, text: pat.name))
+    }
+}
+
+// What is in `xs` and not in `ys`.
+fn tc_spans_without(xs: Vec<TcSpan>, ys: Vec<TcSpan>) -> Vec<TcSpan> uses [Alloc] {
+    let mut out = xs
+    for y in ys {
+        let mut next: Vec<TcSpan> = Vec.new()
+        for x in out {
+            if x.text != y.text || y.hi < x.lo || y.lo > x.hi {
+                next.push(x)
+                continue
+            }
+            if x.lo < y.lo {
+                next.push(TcSpan(lo: x.lo, hi: y.lo - 1, text: x.text))
+            }
+            if y.hi < x.hi {
+                next.push(TcSpan(lo: y.hi + 1, hi: x.hi, text: x.text))
+            }
+        }
+        out = next
+    }
+    return out
+}
+
+// Every value of type `t`, or nothing if patterns cannot name them all.
+fn tc_all_spans(t: str) -> Vec<TcSpan> uses [Alloc] {
+    if t == "char" {
+        return [TcSpan(lo: 0, hi: 0xD7FF, text: ""), TcSpan(lo: 0xE000, hi: 0x10FFFF, text: "")]
+    }
+    let bits = cg_int_bits(cg_type_kind_from_name(tc_default(t).as_str()))
+    if !tc_is_int(t) || (bits == 64 && t.starts_with("u")) {
+        return []
+    }
+    if bits == 64 {
+        return [TcSpan(lo: -9223372036854775807 - 1, hi: 9223372036854775807, text: "")]
+    }
+    let top: i64 = 1 << u64.from_i64(if t.starts_with("u") { bits } else { bits - 1 })
+    return [TcSpan(lo: if t.starts_with("u") { 0 } else { -top }, hi: top - 1, text: "")]
+}
+
+fn tc_span_end(inout prog: Program, t: str, v: i64) -> i64 uses [Alloc] {
+    if t == "char" {
+        return p_make_expr_char(inout prog, v)
+    }
+    return p_make_expr_signed(inout prog, v)
+}
+
+// `name == 1 || name >= 3 && name <= 5`
+fn tc_span_test(inout prog: Program, name: str, t: str, spans: Vec<TcSpan>) -> i64 uses [Alloc] {
+    let mut all: i64 = -1
+    for x in spans {
+        let v = tc_ident_node(inout prog, name)
+        let mut one: i64 = -1
+        if t != "char" && !tc_is_int(t) {
+            let text = p_make_expr_str(inout prog, x.text)
+            one = p_make_expr_binary(inout prog, "==", v, text)
+        } else {
+            let lo = tc_span_end(inout prog, t, x.lo)
+            one = p_make_expr_binary(inout prog, if x.lo == x.hi { "==" } else { ">=" }, v, lo)
+            if x.lo != x.hi {
+                let w = tc_ident_node(inout prog, name)
+                let hi = tc_span_end(inout prog, t, x.hi)
+                let below = p_make_expr_binary(inout prog, "<=", w, hi)
+                one = p_make_expr_binary(inout prog, "&&", one, below)
+            }
+        }
+        all = if all < 0 { one } else { p_make_expr_binary(inout prog, "||", all, one) }
+    }
+    return all
+}
+
+// The names that a pattern binds. Every side of `|` has to bind the same ones.
+fn tc_pat_names(prog: Program, inout cx: TcCx, pat_id: i64) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    if pat_id < 0 {
+        return out
+    }
+    let pat = prog.pats[usize.from_i64(pat_id)]
+    if pat.kind == 8 {
+        out.push(pat.name)
+    }
+    for i in 0..pat.sub_len {
+        let names = tc_pat_names(prog, inout cx, prog.pat_ids[usize.from_i64(pat.sub_start + i)])
+        for n in names {
+            if pat.kind == 12 && i > 0 && !chk_has_str(out, n) {
+                tc_err(prog, inout cx, -1, tc_cat("E_UNDEFINED_IDENT: not every side of this '|' gives '", n, "' a value", "", ""))
+            }
+        }
+        if pat.kind == 12 && i > 0 {
+            for n in out {
+                if !chk_has_str(names, n) {
+                    tc_err(prog, inout cx, -1, tc_cat("E_UNDEFINED_IDENT: not every side of this '|' gives '", n, "' a value", "", ""))
+                }
+            }
+        } else {
+            for n in names {
+                out.push(n)
+            }
+        }
+    }
+    return out
+}
+
+// One row for each side of a `|`, unless a single test covers them all.
+// shortcut: the body of the arm is there once for each side; share it when programs get big from this.
+fn tc_add_sides(prog: Program, row: TcRow, inout out: Vec<TcRow>) uses [Alloc] {
+    for c in 0..row.pats.len() {
+        let id = row.pats[c]
+        if id >= 0 && prog.pats[usize.from_i64(id)].kind == 12 && tc_set_kind(prog, id) == 0 {
+            let pat = prog.pats[usize.from_i64(id)]
+            for i in 0..pat.sub_len {
+                let mut side = row
+                side.pats[c] = prog.pat_ids[usize.from_i64(pat.sub_start + i)]
+                tc_add_sides(prog, side, inout out)
+            }
+            return
+        }
+    }
+    out.push(row)
+}
+
 fn tc_arm_pat(inout prog: Program, arm: MatchArm) -> i64 uses [Alloc] {
+    if arm.pat_id >= 0 && prog.pats[usize.from_i64(arm.pat_id)].kind == 15 {
+        return prog.pat_ids[usize.from_i64(prog.pats[usize.from_i64(arm.pat_id)].sub_start)]
+    }
     if arm.pat_id >= 0 {
         return arm.pat_id
     }
@@ -1056,11 +1219,15 @@ fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Ve
         tc_err(prog, inout cx, -1, "E_NON_EXHAUSTIVE_MATCH: this match does not cover every value; add a '_' arm".to_string())
         return TcBody(ids: before, tail: -1)
     }
+    let mut sides: Vec<TcRow> = Vec.new()
+    for row in given {
+        tc_add_sides(prog, row, inout sides)
+    }
     let mut rows: Vec<TcRow> = Vec.new()
     let mut ri: usize = 0
     let mut tuple_col: i64 = -1
-    while ri < given.len() {
-        let mut row = given[ri]
+    while ri < sides.len() {
+        let mut row = sides[ri]
         let mut c: usize = 0
         while c < row.pats.len() {
             row.pats[c] = tc_set_pat(inout prog, tys[c].as_str(), row.pats[c])
@@ -1069,8 +1236,20 @@ fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Ve
                 if pat.kind == 8 {
                     let val = tc_ident_node(inout prog, vals[c].as_str())
                     row.lets.push(p_make_let(inout prog, pat.name, false, val, line))
+                    let key = tc_cat(row.arm.to_string().as_str(), " ", pat.name.as_str(), "", "")
+                    match cx.arm_tys.get(key) {
+                        Some(t) => {
+                            if tc_default(t) != tc_default(tys[c]) {
+                                cx.line = line
+                                tc_err(prog, inout cx, -1, tc_cat("E_TYPE_MISMATCH: the sides of this '|' give '", pat.name.as_str(), "' the types ", tc_show(t), tc_cat(" and ", tc_show(tys[c].as_str()), "", "", "").as_str()))
+                            }
+                        },
+                        None => {
+                            let _ = cx.arm_tys.insert(key, tys[c])
+                        },
+                    }
                 }
-                if pat.kind == 9 && tuple_col < 0 {
+                if (pat.kind == 9 || pat.kind == 14) && tuple_col < 0 {
                     tuple_col = i64.from_usize(c)
                 }
                 if pat.kind == 8 || pat.kind == 0 {
@@ -1085,6 +1264,11 @@ fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Ve
     let uid = i64.from_usize(prog.stmts.len())
     if tuple_col >= 0 {
         let c = usize.from_i64(tuple_col)
+        for row in rows {
+            if row.pats[c] >= 0 && prog.pats[usize.from_i64(row.pats[c])].kind == 14 {
+                return tc_lower_fields(inout prog, inout cx, vals, tys, rows, c, is_expr, line)
+            }
+        }
         let parts = if tys[c].as_str().starts_with("Tuple") { tc_args(tys[c].as_str()) } else { tc_empty_strs(0) }
         let mut names: Vec<String> = Vec.new()
         let mut i: usize = 0
@@ -1124,12 +1308,57 @@ fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Ve
         let arm = prog.match_arms[usize.from_i64(rows[0].arm)]
         cx.arms.push(rows[0].arm)
         let mut ids = rows[0].lets
-        let mut i: i64 = 0
-        while !is_expr && i < arm.body_len {
-            ids.push(prog.stmt_ids[usize.from_i64(arm.body_start + i)])
-            i = i + 1
+        let mut from = arm.body_start
+        let mut n = if is_expr { 0 } else { arm.body_len }
+        let mut tail = if is_expr { arm.tail_expr } else { -1 }
+        let mut guard: i64 = -1
+        if arm.pat_id >= 0 && prog.pats[usize.from_i64(arm.pat_id)].kind == 15 {
+            if is_expr {
+                guard = prog.exprs[usize.from_i64(tail)].left
+                tail = prog.exprs[usize.from_i64(tail)].right
+            } else {
+                let test = prog.stmts[usize.from_i64(prog.stmt_ids[usize.from_i64(from)])]
+                guard = test.expr
+                from = test.then_start
+                n = test.then_len
+            }
         }
-        return TcBody(ids: ids, tail: if is_expr { arm.tail_expr } else { -1 })
+        for i in 0..n {
+            ids.push(prog.stmt_ids[usize.from_i64(from + i)])
+        }
+        if guard < 0 {
+            return TcBody(ids: ids, tail: tail)
+        }
+        // The names are there for the condition and for the arm, not for the arms after it.
+        let mut looks: Vec<i64> = Vec.new()
+        for id in rows[0].lets {
+            let bind = prog.stmts[usize.from_i64(id)]
+            let key = tc_cat(rows[0].arm.to_string().as_str(), " ", bind.name.as_str(), "", "")
+            let t = match cx.arm_tys.get(key) {
+                Some(x) => x,
+                None => "?".to_string(),
+            }
+            if tc_holds(prog, cx, t.as_str(), "unique", 0) {
+                // The condition only looks at a unique value; the arm gets it.
+                let place = p_make_let(inout prog, bind.name, false, bind.expr, line)
+                prog.stmts[usize.from_i64(place)].field_name = "inout".to_string()
+                looks.push(place)
+            } else {
+                looks.push(id)
+            }
+        }
+        let cond = tc_body_block(inout prog, TcBody(ids: looks, tail: guard))
+        let mut rest: Vec<TcRow> = Vec.new()
+        for i in 1..rows.len() {
+            rest.push(rows[i])
+        }
+        let else_body = tc_lower_rows(inout prog, inout cx, vals, tys, rest, is_expr, line, -1)
+        return tc_choose(inout prog, cond, TcBody(ids: ids, tail: tail), else_body, is_expr, line)
+    }
+    for row in rows {
+        if row.pats[col] >= 0 && prog.pats[usize.from_i64(row.pats[col])].kind >= 10 {
+            return tc_lower_set(inout prog, inout cx, vals, tys, rows, col, is_expr, line)
+        }
     }
     let mut tests: Vec<PatNode> = Vec.new()
     let mut others: Vec<TcRow> = Vec.new()
@@ -1153,41 +1382,6 @@ fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Ve
     let mut value = root
     if value < 0 {
         value = tc_ident_node(inout prog, vals[col].as_str())
-    }
-    if tests[0].kind >= 10 {
-        // Strings and characters have no match of their own: test the first one, then the rest.
-        let mut same: Vec<TcRow> = Vec.new()
-        let mut rest: Vec<TcRow> = Vec.new()
-        ri = 0
-        while ri < rows.len() {
-            let pid = rows[ri].pats[col]
-            let hit = pid >= 0 && tc_same_test(prog.pats[usize.from_i64(pid)], tests[0])
-            if hit || pid < 0 {
-                same.push(tc_split_row(prog, rows[ri], col, 0, false))
-            }
-            if !hit {
-                rest.push(rows[ri])
-            }
-            ri = ri + 1
-        }
-        let then_body = tc_lower_rows(inout prog, inout cx, tc_without(vals, col, none), tc_without(tys, col, none), same, is_expr, line, -1)
-        let else_body = tc_lower_rows(inout prog, inout cx, vals, tys, rest, is_expr, line, -1)
-        let text = if tests[0].kind == 10 { p_make_expr_str(inout prog, tests[0].name) } else { p_make_expr_char(inout prog, tests[0].int_val) }
-        let cond = p_make_expr_binary(inout prog, "==", value, text)
-        if is_expr {
-            let a = tc_body_block(inout prog, then_body)
-            let b = tc_body_block(inout prog, else_body)
-            return TcBody(ids: before, tail: p_make_expr_node(inout prog, ExprKind.ExprIf, cond, a, b, 0))
-        }
-        let sid = p_make_stmt_simple(inout prog, StmtKind.StmtIf, cond, line)
-        let a = p_append_stmt_ids(inout prog, then_body.ids)
-        let b = p_append_stmt_ids(inout prog, else_body.ids)
-        prog.stmts[usize.from_i64(sid)].then_start = a.start
-        prog.stmts[usize.from_i64(sid)].then_len = a.len
-        prog.stmts[usize.from_i64(sid)].else_start = b.start
-        prog.stmts[usize.from_i64(sid)].else_len = b.len
-        before.push(sid)
-        return TcBody(ids: before, tail: -1)
     }
     let mut arms: Vec<MatchArm> = Vec.new()
     let mut ti: usize = 0
@@ -1231,6 +1425,170 @@ fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Ve
     prog.stmts[usize.from_i64(sid)].arm_len = range.len
     before.push(sid)
     return TcBody(ids: before, tail: -1)
+}
+
+fn tc_choose(inout prog: Program, cond: i64, yes: TcBody, no: TcBody, is_expr: bool, line: i64) -> TcBody uses [Alloc] {
+    if is_expr {
+        let a = tc_body_block(inout prog, yes)
+        let b = tc_body_block(inout prog, no)
+        return TcBody(ids: [], tail: p_make_expr_node(inout prog, ExprKind.ExprIf, cond, a, b, 0))
+    }
+    let sid = p_make_stmt_simple(inout prog, StmtKind.StmtIf, cond, line)
+    let a = p_append_stmt_ids(inout prog, yes.ids)
+    let b = p_append_stmt_ids(inout prog, no.ids)
+    prog.stmts[usize.from_i64(sid)].then_start = a.start
+    prog.stmts[usize.from_i64(sid)].then_len = a.len
+    prog.stmts[usize.from_i64(sid)].else_start = b.start
+    prog.stmts[usize.from_i64(sid)].else_len = b.len
+    return TcBody(ids: [sid], tail: -1)
+}
+
+// A column of numbers with ranges or `|`, of characters or of texts: tests what the first row wants,
+// then goes on with what is left.
+fn tc_lower_set(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Vec<String>, rows: Vec<TcRow>, col: usize, is_expr: bool, line: i64) -> TcBody uses [Alloc] {
+    let name = vals[col]
+    let t = tys[col]
+    let all = tc_all_spans(t)
+    let had = cx.left.get(name)
+    let left = match had {
+        Some(x) => x,
+        None => all,
+    }
+    let mut first: Vec<TcSpan> = Vec.new()
+    let mut same: Vec<TcRow> = Vec.new()
+    let mut rest: Vec<TcRow> = Vec.new()
+    for i in 0..rows.len() {
+        let id = rows[i].pats[col]
+        if id < 0 {
+            same.push(rows[i])
+            rest.push(rows[i])
+            continue
+        }
+        let k = tc_set_kind(prog, id)
+        if k == 0 || (t != "?" && k != (if t == "char" { 11 } else if tc_is_text(t) { 10 } else if tc_is_int(t) { 4 } else { -1 })) {
+            cx.line = line
+            tc_err(prog, inout cx, -1, tc_cat("E_TYPE_MISMATCH: this match is on ", tc_show(t), ", but one pattern is for ", if k == 10 { "text" } else if k == 11 { "a char" } else if k == 4 { "an integer" } else { "something else" }, ""))
+            return TcBody(ids: [], tail: -1)
+        }
+        let mut here: Vec<TcSpan> = Vec.new()
+        tc_add_spans(prog, id, inout here)
+        if tc_is_int(t) && all.len() > 0 && !tc_spans_without(here, all).is_empty() {
+            cx.line = line
+            tc_err(prog, inout cx, -1, tc_cat("E_TYPE_MISMATCH: a number in this pattern does not fit ", tc_show(t), "", "", ""))
+            return TcBody(ids: [], tail: -1)
+        }
+        if i == 0 {
+            first = here
+        }
+        let more = tc_spans_without(here, first)
+        if tc_spans_without(first, here).is_empty() {
+            let mut hit = rows[i]
+            hit.pats[col] = -1
+            same.push(hit)
+        } else if tc_spans_without(first, here) != first {
+            same.push(rows[i])
+        }
+        if !more.is_empty() {
+            rest.push(rows[i])
+        }
+    }
+    let after = tc_spans_without(left, first)
+    if all.len() > 0 && after == left {
+        // The arms before this one took all of its values.
+        let _ = cx.left.insert(name, left)
+        return tc_lower_rows(inout prog, inout cx, vals, tys, rest, is_expr, line, -1)
+    }
+    let _ = cx.left.insert(name, tc_spans_without(left, after))
+    let yes = tc_lower_rows(inout prog, inout cx, vals, tys, same, is_expr, line, -1)
+    let _ = cx.left.insert(name, after)
+    let is_last = all.len() > 0 && after.is_empty()
+    let no = if is_last { yes } else { tc_lower_rows(inout prog, inout cx, vals, tys, rest, is_expr, line, -1) }
+    let _ = cx.left.remove(name)
+    match had {
+        Some(x) => {
+            let _ = cx.left.insert(name, x)
+        },
+        None => {},
+    }
+    if is_last {
+        return yes
+    }
+    let cond = tc_span_test(inout prog, name, t, first)
+    return tc_choose(inout prog, cond, yes, no, is_expr, line)
+}
+
+// A column with struct patterns: goes on with the fields that they name.
+fn tc_lower_fields(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Vec<String>, rows: Vec<TcRow>, col: usize, is_expr: bool, line: i64) -> TcBody uses [Alloc] {
+    let t = tys[col]
+    let sidx = tc_lookup(cx.structs, tc_head(t))
+    let mut fields: Vec<String> = Vec.new()
+    let nothing = TcBody(ids: [], tail: -1)
+    let errs = cx.errs.len()
+    cx.line = line
+    for row in rows {
+        if row.pats[col] < 0 {
+            continue
+        }
+        let pat = prog.pats[usize.from_i64(row.pats[col])]
+        if pat.kind != 14 || sidx < 0 || pat.enum_name != prog.structs[usize.from_i64(sidx)].name {
+            tc_err(prog, inout cx, -1, tc_cat("E_TYPE_MISMATCH: this match is on ", tc_show(t), ", but one pattern is for ", if pat.kind == 14 { pat.enum_name } else { "a tuple" }, ""))
+            return nothing
+        }
+        let s = prog.structs[usize.from_i64(sidx)]
+        if s.is_unique {
+            tc_err(prog, inout cx, -1, tc_cat("E_TYPE_MISMATCH: a pattern cannot take the unique ", s.name, " apart; bind it to a name and use its fields", "", ""))
+            return nothing
+        }
+        let mut named: Vec<String> = Vec.new()
+        for i in 0..pat.sub_len {
+            let f = prog.pats[usize.from_i64(prog.pat_ids[usize.from_i64(pat.sub_start + i)])].name
+            if chk_has_str(named, f) {
+                tc_err(prog, inout cx, -1, tc_cat("E_DUPLICATE_DEF: this pattern names the field '", f, "' twice", "", ""))
+            }
+            named.push(f)
+            if !chk_has_str(fields, f) {
+                fields.push(f)
+            }
+        }
+        for i in 0..s.field_len {
+            let f = prog.fields[usize.from_i64(s.field_start + i)].name
+            if pat.int_val == 0 && !chk_has_str(named, f) {
+                tc_err(prog, inout cx, -1, tc_cat("E_ARG_MISMATCH: the pattern for ", s.name, " leaves out '", f, "'; name it, or end the pattern with '..'"))
+            }
+        }
+    }
+    let uid = prog.stmts.len().to_string()
+    let mut before: Vec<i64> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    let mut parts: Vec<String> = Vec.new()
+    for i in 0..fields.len() {
+        parts.push(tc_field_ty(prog, inout cx, -1, t, fields[i]))
+        let whole = tc_ident_node(inout prog, vals[col])
+        let part = p_make_expr_field(inout prog, whole, fields[i])
+        names.push(tc_cat("__part", uid, "_", i.to_string(), ""))
+        before.push(p_make_let(inout prog, names[i], false, part, line))
+    }
+    if cx.errs.len() > errs {
+        return nothing
+    }
+    let mut split: Vec<TcRow> = Vec.new()
+    for row in rows {
+        let mut next = tc_split_row(prog, row, col, fields.len(), false)
+        if row.pats[col] >= 0 {
+            let pat = prog.pats[usize.from_i64(row.pats[col])]
+            let from = next.pats.len() - fields.len()
+            for i in 0..pat.sub_len {
+                let f = prog.pats[usize.from_i64(prog.pat_ids[usize.from_i64(pat.sub_start + i)])]
+                next.pats[from + usize.from_i64(ast_index_of(fields, f.name))] = prog.pat_ids[usize.from_i64(f.sub_start)]
+            }
+        }
+        split.push(next)
+    }
+    let rest = tc_lower_rows(inout prog, inout cx, tc_without(vals, col, names), tc_without(tys, col, parts), split, is_expr, line, -1)
+    for id in rest.ids {
+        before.push(id)
+    }
+    return TcBody(ids: before, tail: rest.tail)
 }
 
 fn tc_arm_with(inout prog: Program, arm: MatchArm, body: TcBody, is_expr: bool) -> MatchArm uses [Alloc] {
@@ -1317,11 +1675,15 @@ fn tc_lower_match(inout prog: Program, inout cx: TcCx, scrut_id: i64, scrut: str
     while i < arm_len {
         let mut pats: Vec<i64> = Vec.new()
         let arm = prog.match_arms[usize.from_i64(arm_start + i)]
+        let _ = tc_pat_names(prog, inout cx, arm.pat_id)
         pats.push(tc_arm_pat(inout prog, arm))
         rows.push(TcRow(pats: pats, lets: Vec.new(), arm: arm_start + i))
         i = i + 1
     }
-    if names_whole {
+    let whole = prog.exprs[usize.from_i64(scrut_id)]
+    if names_whole && whole.kind == ExprKind.ExprIdent && tc_is_plain(scrut) {
+        vals[0] = whole.name
+    } else if names_whole {
         before.push(p_make_let(inout prog, vals[0], false, scrut_id, line))
     }
     let n_errs = cx.errs.len()
@@ -4247,7 +4609,14 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
                 return tc_expr(inout prog, inout cx, expr_id, expected)
             }
             let scrut = tc_expr(inout prog, inout cx, e.left, "?")
+            let errs = cx.errs.len()
             let flat = tc_lower_match(inout prog, inout cx, e.left, scrut.as_str(), e.arg_start, e.arg_len, true)
+            if flat.tail < 0 && cx.errs.len() > errs {
+                // The names in its arms have no values; one error is enough.
+                let gone = p_make_expr_unit(inout prog)
+                tc_replace(inout prog, expr_id, gone)
+                return "?".to_string()
+            }
             if flat.tail >= 0 {
                 let block = tc_body_block(inout prog, flat)
                 tc_replace(inout prog, expr_id, block)
@@ -4471,7 +4840,12 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 return
             }
             let scrut = tc_expr(inout prog, inout cx, s.expr, "?")
+            let errs = cx.errs.len()
             let flat = tc_lower_match(inout prog, inout cx, s.expr, scrut.as_str(), s.arm_start, s.arm_len, false)
+            if flat.ids.is_empty() && cx.errs.len() > errs {
+                prog.stmts[usize.from_i64(sid)].arm_len = 0
+                return
+            }
             if flat.ids.len() == 1 {
                 prog.stmts[usize.from_i64(sid)] = prog.stmts[usize.from_i64(flat.ids[0])]
                 tc_stmt(inout prog, inout cx, sid)
@@ -4566,6 +4940,8 @@ fn tc_new(prog: Program, sigs: Map<String, String>) -> TcCx uses [Alloc] {
         line: 1,
         errs: Vec.new(),
         arms: Vec.new(),
+        left: Map.new(),
+        arm_tys: Map.new(),
         ops: Vec.new(),
         insts: Vec.new(),
         insts_done: 0,

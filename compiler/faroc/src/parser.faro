@@ -868,6 +868,17 @@ fn p_make_expr_unit(inout prog: Program) -> i64 {
     return p_make_expr_node(inout prog, ExprKind.ExprUnit, -1, -1, 0, 0)
 }
 
+// A number that can be below 0, as the program would write it.
+fn p_make_expr_signed(inout prog: Program, v: i64) -> i64 uses [Alloc] {
+    if v >= 0 {
+        return p_make_expr_int(inout prog, v, u64.from_i64(v), v.to_string())
+    }
+    let size = u64.from_i64(0 - (v + 1)) + 1
+    // The size of the smallest number is no i64.
+    let n = p_make_expr_int(inout prog, if size > 9223372036854775807 { v } else { 0 - v }, size, size.to_string())
+    return p_make_expr_unary(inout prog, "-", n)
+}
+
 fn p_make_expr_int(inout prog: Program, val: i64, uval: u64, raw: String) -> i64 {
     return ast_add_expr(inout prog, ExprNode(
         kind: ExprKind.ExprInt,
@@ -2237,6 +2248,70 @@ fn p_parse_sub_patterns(inout p: Parser, inout prog: Program) -> Vec<i64> {
 }
 
 fn p_parse_pattern(inout p: Parser, inout prog: Program) -> i64 {
+    let first = p_parse_one_pattern(inout p, inout prog)
+    if !p_at(p, TokKind.Pipe) {
+        return first
+    }
+    let mut subs = [first]
+    while p_eat(inout p, TokKind.Pipe) {
+        subs.push(p_parse_one_pattern(inout p, inout prog))
+    }
+    return p_add_pat(inout prog, 12, "", "", 0, subs)
+}
+
+// The fields of `P(x, y: 1, ..)` after the opening parenthesis. Returns 1 if there is a `..`.
+fn p_parse_field_patterns(inout p: Parser, inout prog: Program, inout subs: Vec<i64>) -> i64 {
+    let none: Vec<i64> = Vec.new()
+    let mut has_rest: i64 = 0
+    while !p.has_error && has_rest == 0 && !p_at(p, TokKind.RParen) {
+        if p_eat(inout p, TokKind.DotDot) {
+            has_rest = 1
+        } else {
+            let tok = p_bump(inout p)
+            if tok.kind != TokKind.Ident || tok.text == "_" || !(p_at(p, TokKind.Colon) || p_at(p, TokKind.Comma) || p_at(p, TokKind.RParen)) {
+                p_fail(inout p, tok, "a struct pattern names its fields: P(x, y: 1, ..)")
+            }
+            let value = if p_eat(inout p, TokKind.Colon) { p_parse_pattern(inout p, inout prog) } else { p_add_pat(inout prog, 8, "", tok.text.as_str(), 0, none) }
+            subs.push(p_add_pat(inout prog, 16, "", tok.text.as_str(), 0, [value]))
+        }
+        if !p_eat(inout p, TokKind.Comma) {
+            break
+        }
+    }
+    let _ = p_expect(inout p, TokKind.RParen, "')'")
+    return has_rest
+}
+
+fn p_pattern_int(inout p: Parser, tok: Token, is_neg: bool) -> i64 {
+    if is_neg && tok.u64_val == 9223372036854775808 {
+        return -9223372036854775807 - 1
+    }
+    if tok.u64_val > 9223372036854775807 {
+        p_fail(inout p, tok, "a number in a pattern ends at 9223372036854775807; for more use a name with a condition: n if n == ...")
+    }
+    return if is_neg { -tok.int_val } else { tok.int_val }
+}
+
+// The end of a range that starts with the number or character `lo`.
+fn p_parse_pattern_range(inout p: Parser, inout prog: Program, kind: i64, lo: i64) -> i64 {
+    let none: Vec<i64> = Vec.new()
+    let first = p_add_pat(inout prog, kind, "", "", lo, none)
+    let with_end: i64 = if p_at(p, TokKind.DotDotEq) { 1 } else { 0 }
+    let _ = p_bump(inout p)
+    let is_neg = kind == 4 && p_eat(inout p, TokKind.Minus)
+    let tok = p_bump(inout p)
+    if tok.kind != (if kind == 4 { TokKind.IntLit } else { TokKind.CharLit }) {
+        p_fail(inout p, tok, "a range in a pattern needs both ends: 1..=5")
+    }
+    let hi = p_pattern_int(inout p, tok, is_neg)
+    if !p.has_error && (hi < lo || (hi == lo && with_end == 0)) {
+        p_fail(inout p, tok, "this range has no values")
+    }
+    let last = p_add_pat(inout prog, kind, "", "", hi, none)
+    return p_add_pat(inout prog, 13, "", "", with_end, [first, last])
+}
+
+fn p_parse_one_pattern(inout p: Parser, inout prog: Program) -> i64 {
     let none: Vec<i64> = Vec.new()
     if !p_enter_depth(inout p) {
         return p_add_pat(inout prog, 0, "", "", 0, none)
@@ -2269,6 +2344,13 @@ fn p_parse_pattern(inout p: Parser, inout prog: Program) -> i64 {
             if p_eat(inout p, TokKind.LParen) {
                 subs = p_parse_sub_patterns(inout p, inout prog)
             }
+        } else if called && p_is_upper_start(text) {
+            kind = 14
+            enum_name = tok.text
+            let _ = p_bump(inout p)
+            int_val = p_parse_field_patterns(inout p, inout prog, inout subs)
+        } else if p_at(p, TokKind.LBrace) && p_is_upper_start(text) {
+            p_fail(inout p, p_cur(p), "a struct pattern has its fields in '( )': P(x, y: 1, ..)")
         } else if called || p_is_upper_start(text) {
             p_fail(inout p, tok, "expected match pattern")
         } else {
@@ -2277,10 +2359,11 @@ fn p_parse_pattern(inout p: Parser, inout prog: Program) -> i64 {
         }
     } else if tok.kind == TokKind.IntLit {
         kind = 4
-        int_val = tok.int_val
+        int_val = p_pattern_int(inout p, tok, false)
     } else if tok.kind == TokKind.Minus && p_at(p, TokKind.IntLit) {
         kind = 4
-        int_val = -p_bump(inout p).int_val
+        let digits = p_bump(inout p)
+        int_val = p_pattern_int(inout p, digits, true)
     } else if tok.kind == TokKind.KwTrue || tok.kind == TokKind.KwFalse {
         kind = 5
         int_val = if tok.kind == TokKind.KwTrue { 1 } else { 0 }
@@ -2301,6 +2384,9 @@ fn p_parse_pattern(inout p: Parser, inout prog: Program) -> i64 {
         p_fail(inout p, tok, "expected match pattern")
     }
     p_leave_depth(inout p)
+    if (kind == 4 || kind == 11) && (p_at(p, TokKind.DotDot) || p_at(p, TokKind.DotDotEq)) {
+        return p_parse_pattern_range(inout p, inout prog, kind, int_val)
+    }
     return p_add_pat(inout prog, kind, enum_name.as_str(), name.as_str(), int_val, subs)
 }
 
@@ -2346,8 +2432,13 @@ pub fn ast_arm_of_pat(inout prog: Program, pat_id: i64) -> MatchArm uses [Alloc]
     )
 }
 
-fn p_parse_match_pattern(inout p: Parser, inout prog: Program) -> MatchArm {
-    let pat_id = p_parse_pattern(inout p, inout prog)
+// The condition of `pattern if condition =>` goes to `guard`.
+fn p_parse_match_pattern(inout p: Parser, inout prog: Program, inout guard: i64) -> MatchArm {
+    let mut pat_id = p_parse_pattern(inout p, inout prog)
+    if p_eat(inout p, TokKind.KwIf) {
+        guard = p_parse_expr(inout p, inout prog, true)
+        pat_id = p_add_pat(inout prog, 15, "", "", 0, [pat_id])
+    }
     let _ = p_expect(inout p, TokKind.FatArrow, "'=>'")
     return ast_arm_of_pat(inout prog, pat_id)
 }
@@ -2369,31 +2460,40 @@ fn p_finish_match_arm(pat: MatchArm, body_start: i64, body_len: i64, tail_expr: 
 }
 
 fn p_parse_match_arm(inout p: Parser, inout prog: Program) -> MatchArm {
-    let pat = p_parse_match_pattern(inout p, inout prog)
-    if p_at(p, TokKind.LBrace) {
-        let br = p_parse_block(inout p, inout prog)
+    let mut guard: i64 = -1
+    let line = p_cur(p).line + 1
+    let pat = p_parse_match_pattern(inout p, inout prog, inout guard)
+    let mut single: Vec<i64> = Vec.new()
+    let is_block = p_at(p, TokKind.LBrace)
+    if !is_block {
+        p_push_stmt(inout p, inout prog, inout single)
+    }
+    let br = if is_block { p_parse_block(inout p, inout prog) } else { p_append_stmt_ids(inout prog, single) }
+    if guard < 0 {
         return p_finish_match_arm(pat, br.start, br.len, -1)
     }
-    let mut single: Vec<i64> = Vec.new()
-    p_push_stmt(inout p, inout prog, inout single)
-    let br = p_append_stmt_ids(inout prog, single)
-    return p_finish_match_arm(pat, br.start, br.len, -1)
+    let test = p_make_stmt_simple(inout prog, StmtKind.StmtIf, guard, line)
+    prog.stmts[usize.from_i64(test)].then_start = br.start
+    prog.stmts[usize.from_i64(test)].then_len = br.len
+    let whole = p_append_stmt_ids(inout prog, [test])
+    return p_finish_match_arm(pat, whole.start, whole.len, -1)
 }
 
 fn p_parse_match_expr_arm(inout p: Parser, inout prog: Program) -> MatchArm {
-    let pat = p_parse_match_pattern(inout p, inout prog)
+    let mut guard: i64 = -1
+    let pat = p_parse_match_pattern(inout p, inout prog, inout guard)
+    let mut value: i64 = -1
     if p_at(p, TokKind.LBrace) {
-        let blk = p_parse_block_expr(inout p, inout prog)
-        return p_finish_match_arm(pat, 0, 0, blk)
-    }
-    if p_at_jump(p) {
+        value = p_parse_block_expr(inout p, inout prog)
+    } else if p_at_jump(p) {
         let mut ids: Vec<i64> = Vec.new()
         p_push_stmt(inout p, inout prog, inout ids)
         let r = p_append_stmt_ids(inout prog, ids)
-        return p_finish_match_arm(pat, 0, 0, p_make_expr_node(inout prog, ExprKind.ExprBlock, -1, -1, r.start, r.len))
+        value = p_make_expr_node(inout prog, ExprKind.ExprBlock, -1, -1, r.start, r.len)
+    } else {
+        value = p_parse_expr(inout p, inout prog, true)
     }
-    let expr = p_parse_expr(inout p, inout prog, true)
-    return p_finish_match_arm(pat, 0, 0, expr)
+    return p_finish_match_arm(pat, 0, 0, if guard < 0 { value } else { p_make_expr_node(inout prog, ExprKind.ExprIf, guard, value, -1, 0) })
 }
 
 fn p_parse_match_expr(inout p: Parser, inout prog: Program) -> i64 {
@@ -2733,6 +2833,10 @@ fn p_make_let(inout prog: Program, name: String, is_mut: bool, val: i64, line: i
 // `let (a, b) = value` names the value, then each part of it.
 fn p_bind_tuple(inout p: Parser, inout prog: Program, pat_id: i64, tmp: str, is_mut: bool, line: i64) {
     let pat = prog.pats[usize.from_i64(pat_id)]
+    if pat.kind > 9 {
+        p_fail(inout p, p_cur(p), "only names, '_' and tuples can stand in this pattern")
+        return
+    }
     let mut i: i64 = 0
     while i < pat.sub_len {
         let sub_id = prog.pat_ids[usize.from_i64(pat.sub_start + i)]

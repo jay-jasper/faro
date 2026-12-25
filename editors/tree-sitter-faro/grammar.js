@@ -801,6 +801,7 @@ module.exports = grammar({
     match_arm: ($) =>
       seq(
         field('pattern', $._pattern),
+        optional(seq('if', field('guard', $._expression))),
         '=>',
         field(
           'value',
@@ -822,8 +823,13 @@ module.exports = grammar({
     // Patterns
     // -------------------------------------------------------------------------
 
-    _pattern: ($) =>
+    _pattern: ($) => choice($._pattern_side, $.or_pattern),
+
+    or_pattern: ($) => prec.left(seq($._pattern, '|', $._pattern_side)),
+
+    _pattern_side: ($) =>
       choice(
+        $.range_pattern,
         $.wildcard_pattern,
         $._pattern_path,
         $.tuple_struct_pattern,
@@ -838,6 +844,18 @@ module.exports = grammar({
 
     wildcard_pattern: (_) => '_',
 
+    range_pattern: ($) =>
+      seq(
+        choice($.integer_literal, $.negative_literal, $.char_literal),
+        choice('..', '..='),
+        choice($.integer_literal, $.negative_literal, $.char_literal),
+      ),
+
+    field_pattern: ($) =>
+      seq(field('name', $.identifier), ':', field('pattern', $._pattern)),
+
+    rest_pattern: (_) => '..',
+
     _pattern_path: ($) =>
       choice($.identifier, alias($.scoped_pattern_path, $.scoped_identifier)),
 
@@ -848,7 +866,7 @@ module.exports = grammar({
       seq(
         field('type', $._pattern_path),
         '(',
-        commaSepTrailing($._pattern),
+        commaSepTrailing(choice($._pattern, $.field_pattern, $.rest_pattern)),
         ')',
       ),
 

@@ -2194,9 +2194,17 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             if st >= 0 && !prog.statics[usize.from_i64(st)].is_mut && lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str()) != TypeKind.TyUnit {
                 let init = prog.statics[usize.from_i64(st)].init_expr
                 let id = tc_copy(inout prog, init)
-                let k = prog.exprs[usize.from_i64(id)].kind
-                if k == ExprKind.ExprInt || k == ExprKind.ExprFloat || k == ExprKind.ExprBool {
-                    prog.exprs[usize.from_i64(id)].cast_ty = lw_kind_ty(lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str()))
+                let whole = prog.exprs[usize.from_i64(id)]
+                let ty = lw_kind_ty(lw_scalar_kind(lw_ty(prog, cx, expr_id).as_str()))
+                prog.exprs[usize.from_i64(id)].cast_ty = ty
+                if whole.kind == ExprKind.ExprUnary && whole.op == "-" {
+                    prog.exprs[usize.from_i64(whole.left)].cast_ty = ty
+                    return lw_expr(inout prog, inout cx, id, inout buf)
+                }
+                if whole.kind == ExprKind.ExprCast && whole.op == "char" {
+                    return lw_expr(inout prog, inout cx, id, inout buf)
+                }
+                if whole.kind == ExprKind.ExprInt || whole.kind == ExprKind.ExprFloat || whole.kind == ExprKind.ExprBool {
                     return lw_one(id)
                 }
             }

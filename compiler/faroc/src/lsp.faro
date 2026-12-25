@@ -1357,6 +1357,16 @@ fn lsp_is_label(toks: Vec<Token>, span: LspSpan, i: usize) -> bool {
     return false
 }
 
+// True for `x` of the pattern `Point(x, ..)`, which names a field and a variable at once.
+fn lsp_is_short(toks: Vec<Token>, i: usize) -> bool {
+    if i < 2 || !(toks[i - 1].kind == TokKind.LParen || toks[i - 1].kind == TokKind.Comma) || !(nm_is(toks, i + 1, TokKind.Comma) || nm_is(toks, i + 1, TokKind.RParen)) {
+        return false
+    }
+    let open = usize.from_i64(lsp_opener(toks, i))
+    let name = if open > 0 && toks[open].kind == TokKind.LParen { toks[open - 1].text } else { "" }
+    return p_is_upper_start(name.as_str()) && !",Some,Ok,Err,".contains(f",{name},") && !(open > 1 && toks[open - 2].kind == TokKind.Dot && p_is_upper_start(toks[open - 3].text.as_str()))
+}
+
 // True where a parameter or a variable gets its name.
 fn lsp_is_decl(toks: Vec<Token>, span: LspSpan, i: usize) -> bool {
     if i <= span.from + 1 || i >= span.to {
@@ -1590,6 +1600,8 @@ fn lsp_uses(prog: Program, sights: Vec<TcSight>, file: LspFile, target: LspTarge
                 is_use = ast_str_eq(before, own.as_str())
             } else if in_fn && lsp_is_label(toks, span, i) {
                 is_use = lsp_is_word(toks, usize.from_i64(lsp_opener(toks, i)) - 1, own.as_str())
+            } else if in_fn && lsp_is_short(toks, i) {
+                is_use = lsp_is_word(toks, usize.from_i64(lsp_opener(toks, i)) - 1, own.as_str())
             } else if i > 0 && toks[i - 1].kind == TokKind.KwFn {
                 let full = String.concat([owner, "__", word])
                 for f in prog.fns {
@@ -1774,7 +1786,13 @@ fn lsp_handle_rename(id_str: str, body: str, docs: Map<String, String>) uses [Al
             sb.push_str(if i > 0 { ",{\"range\":" } else { "{\"range\":" })
             lsp_push_occ(inout sb, file, occs[i])
             sb.push_str(",\"newText\":")
-            lsp_push_json_str(inout sb, new_name.as_str())
+            let mut text = new_name
+            for t in 0..file.toks.len() {
+                if file.toks[t].line == occs[i].line && file.toks[t].col == occs[i].start_char && lsp_is_short(file.toks, t) {
+                    text = if target.kind == 1 { f"{ask.word}: {new_name}" } else { f"{new_name}: {ask.word}" }
+                }
+            }
+            lsp_push_json_str(inout sb, text.as_str())
             sb.push_str("}")
         }
         sb.push_str("]")

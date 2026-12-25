@@ -209,6 +209,41 @@ fn count<T>(t: Tree<T>) -> i64 {
 }
 ```
 
+A pattern of `match` can stand for several values with `|`, for a range of integers or characters, and
+for the fields of a struct. Fields go by name, and `..` stands for the ones that are left. An arm with
+`if` runs only when its condition holds:
+
+```faro
+struct Point { x: i64, y: i64 }
+
+fn size(n: u8) -> str {
+    return match n {
+        0 | 1 => "tiny",
+        2..=99 => "small",
+        n if n % 100 == 0 => "round",
+        100..=255 => "big",
+    }
+}
+
+fn place(p: Point) -> String {
+    return match p {
+        Point(x: 0, y: 0) => "origin",
+        Point(x: 0, y: n) | Point(x: n, y: 0) => f"axis {n}",
+        Point(x, ..) if x < 0 => f"left {x}",
+        Point(x, y) => f"{x},{y}",
+    }
+}
+
+fn main() {
+    assert(size(1) == "tiny" && size(200) == "round" && size(201) == "big")
+    assert(place(Point(x: 3, y: 0)) == "axis 3" && place(Point(x: 3, y: 4)) == "3,4")
+}
+```
+
+The compiler counts the values: `size` needs no `_`, since its arms take everything from 0 to 255. An
+arm with `if` never counts. Every side of a `|` binds the same names. A number in a pattern ends at
+9223372036854775807, also for `u64`, so a `match` on `u64` or `usize` always has a `_`.
+
 A generic function can use an operator on its type parameter. Each call is checked with the types that it
 has: `==` works on everything but functions and `unique` values, `<` on numbers, `char` and text (by its
 bytes). Built-in types can have methods and traits too, also `impl<T> Vec<T>`, `impl Vec<String>` or

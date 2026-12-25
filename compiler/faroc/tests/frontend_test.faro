@@ -977,8 +977,8 @@ fn test_task_spawn_parallel_threads() {
     let sc2 = Task.scope_begin()
     for _ in 0..2 {
         Task.spawn_parallel(sc2, |a: AtomicI64| {
-            let _ = a.fetch_add(10)
-        }, c2)
+                let _ = a.fetch_add(10)
+            }, c2)
     }
     Task.scope_end(sc2)
     assert(c2.load() == 20)
@@ -1162,10 +1162,10 @@ fn test_capturing_closures_with_rc_env() {
     let offset: i64 = 100
     let prefix = "val=".to_string()
     let r1 = apply_fmt_fn(23, |x: i64| -> String {
-        let mut sb = StringBuilder.new()
-        sb.push_str(prefix.as_str())
-        sb.push_str((x + offset).to_string().as_str())
-        return sb.finish()
+            let mut sb = StringBuilder.new()
+            sb.push_str(prefix.as_str())
+            sb.push_str((x + offset).to_string().as_str())
+            return sb.finish()
     })
     assert(ast_str_eq(r1.as_str(), "val=123"))
 
@@ -2077,9 +2077,9 @@ fn test_phase3a_contract_scope_and_firewall() {
     parse_into_program("pub fn f(p: str) -> i64 uses [Fs] contract {\n    require Fs.exists(p)\n} {\n    return 1\n}\n", inout prog)
     assert(prog.error_msg.len() == 0)
     prog.dep_policies.push(DepCapPolicy(
-        file_path: "deps/evil/src/lib.faro".to_string(),
-        dep_name: "evil".to_string(),
-        allow_caps: "Alloc".to_string(),
+            file_path: "deps/evil/src/lib.faro".to_string(),
+            dep_name: "evil".to_string(),
+            allow_caps: "Alloc".to_string(),
     ))
     assert(check_dep_cap_firewall(prog).msg.as_str().contains("forbidden capability 'Fs'"))
 
@@ -2296,9 +2296,9 @@ fn test_phase2a_cap_firewall_and_sha256() {
     assert(prog.error_msg.len() == 0)
     assert(check_program_semantics(prog).len() == 0)
     prog.dep_policies.push(DepCapPolicy(
-        file_path: "deps/evil/src/lib.faro".to_string(),
-        dep_name: "evil".to_string(),
-        allow_caps: "Alloc".to_string(),
+            file_path: "deps/evil/src/lib.faro".to_string(),
+            dep_name: "evil".to_string(),
+            allow_caps: "Alloc".to_string(),
     ))
     let fw = check_program_semantics(prog)
     assert(fw.as_str().contains("E_CAP_FIREWALL: dependency 'evil' uses forbidden capability 'Net' (allowed: [Alloc])"))
@@ -2307,9 +2307,9 @@ fn test_phase2a_cap_firewall_and_sha256() {
     prog2.cur_file = "deps/good/src/lib.faro".to_string()
     parse_into_program("pub fn good() -> i64 uses [Alloc] {\n    return 1\n}\n", inout prog2)
     prog2.dep_policies.push(DepCapPolicy(
-        file_path: "deps/good/src/lib.faro".to_string(),
-        dep_name: "good".to_string(),
-        allow_caps: "Alloc".to_string(),
+            file_path: "deps/good/src/lib.faro".to_string(),
+            dep_name: "good".to_string(),
+            allow_caps: "Alloc".to_string(),
     ))
     assert(check_program_semantics(prog2).len() == 0)
 
@@ -2667,9 +2667,9 @@ fn helper_first_error(src: str) -> String {
 fn helper_two_packages(lib: str, app: str) -> String {
     let mut prog = program_new()
     parse_sources([
-        SourceFile(path: "lib.faro".to_string(), pkg: "std_lib".to_string(), src: lib.to_string()),
-        SourceFile(path: "app.faro".to_string(), pkg: "app".to_string(), src: app.to_string()),
-    ], inout prog)
+            SourceFile(path: "lib.faro".to_string(), pkg: "std_lib".to_string(), src: lib.to_string()),
+            SourceFile(path: "app.faro".to_string(), pkg: "app".to_string(), src: app.to_string()),
+        ], inout prog)
     if prog.error_msg.len() == 0 {
         let diags = check_program_all(inout prog)
         if diags.len() > 0 {
@@ -3160,6 +3160,50 @@ fn test_writes_need_a_mutable_place() {
             println(String.concat([code, "\n", json.as_str()]).as_str())
             assert(false)
         }
+    }
+}
+
+@test
+fn test_patterns_of_match() {
+    let wrong = [
+        ("fn f(n: u8) -> i64 { return match n { 0..=99 => 1, 101..=255 => 2 } }", "E_NON_EXHAUSTIVE_MATCH"),
+        ("fn f(n: i64) -> i64 { return match n { x if x > 1 => 1, y if y <= 1 => 2 } }", "E_NON_EXHAUSTIVE_MATCH"),
+        ("fn f(o: Option<i64>) -> i64 { return match o { Some(n) if n > 1 => n, None => 1 } }", "E_NON_EXHAUSTIVE_MATCH"),
+        ("fn f(n: i64) -> i64 { return match n { 1..=5 => 1, 2 | 3 => 2, _ => 3 } }", "E_UNREACHABLE_ARM: arm 2"),
+        ("fn f(n: i64) -> i64 { return match n { _ if n > 1 => 1, _ => 2, 3 => 4 } }", "E_UNREACHABLE_ARM: arm 3"),
+        ("fn f(n: u8) -> i64 { return match n { 0..=300 => 1, _ => 2 } }", "does not fit u8"),
+        ("fn f(n: i64) -> i64 { return match n { 5..=1 => 1, _ => 2 } }", "this range has no values"),
+        ("fn f(n: i64) -> i64 { return match n { 5.. => 1, _ => 2 } }", "a range in a pattern needs both ends"),
+        ("fn f(n: u64) -> i64 { return match n { 18446744073709551615 => 1, _ => 2 } }", "a number in a pattern ends at 9223372036854775807"),
+        ("fn f(p: i64) -> i64 { return match p { \"a\" | \"b\" => 1, _ => 2 } }", "this match is on i64, but one pattern is for text"),
+        ("fn f(p: i64) -> i64 { return match p { x if x => 1, _ => 2 } }", "E_TYPE_MISMATCH"),
+        ("fn main() { let (a | b, c) = (1, 2) }", "E_SYNTAX"),
+        ("enum E { A(i64), B(String), C }\nfn f(e: E) -> i64 { return match e { E.A(x) | E.B(x) => 1, E.C => 2 } }", "give 'x' the types i64 and String"),
+        ("enum E { A(i64), B(String), C }\nfn f(e: E) -> i64 { return match e { E.A(x) | E.C => 1, E.B(_) => 2 } }", "not every side of this '|' gives 'x' a value"),
+        ("enum E { A(i64), B(String), C }\nfn f(e: E) -> i64 { return match e { E.A(_) | E.C => 1 } }", "missing variant 'B'"),
+        ("struct P { x: i64, y: i64 }\nfn f(p: P) -> i64 { return match p { P(x) => x } }", "leaves out 'y'"),
+        ("struct P { x: i64, y: i64 }\nfn f(p: P) -> i64 { return match p { P(x, z, ..) => x } }", "E_UNKNOWN_FIELD"),
+        ("struct P { x: i64, y: i64 }\nfn f(p: P) -> i64 { return match p { P(x, 3) => x } }", "a struct pattern names its fields"),
+        ("struct P { x: i64, y: i64 }\nfn f(p: P) -> i64 { return match p { P { x, y } => x } }", "a struct pattern has its fields in '( )'"),
+        ("struct P { x: i64, y: i64 }\nfn f(p: P) -> i64 { return match p { P(x, x: 2, ..) => x, _ => 1 } }", "E_DUPLICATE_DEF"),
+        ("unique struct D { id: i64 }\nfn f(d: D) -> i64 { return match d { D(id) => id } }", "cannot take the unique D apart"),
+        ("unique struct D { id: i64 }\nimpl D { fn close(take self) -> i64 { return self.id } }\nfn f(take o: Option<D>) -> i64 { match o { Some(d) if d.close() > 3 => { return d.close() }\n Some(d) => return d.close(), None => return 0 } }", "E_USE_AFTER_MOVE"),
+    ]
+    for (code, want) in wrong {
+        let json = helper_check_json(code)
+        if !json.as_str().contains(want) {
+            println(String.concat([code, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+    let right = [
+        "fn f(p: bool) -> i64 { return match p { true | false => 1 } }",
+        "fn f(c: char) -> i64 { return match c { '\\u{0}'..='\\u{10FFFF}' => 1 } }",
+        "fn f(n: i8) -> i64 { return match n { -128..0 => 1, 0..=127 => 2 } }",
+        "struct P { x: i64, y: i64 }\nfn f(p: P) -> i64 { return match p { P(x: 1..=3 | 7, y) if y > 1 => y, P(..) => 0 } }",
+    ]
+    for code in right {
+        assert(helper_check_json(code) == "ok")
     }
 }
 

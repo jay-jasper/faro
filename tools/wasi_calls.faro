@@ -100,7 +100,26 @@ fn down(n: i64) -> i64 uses [Alloc, Io] {
     return down(n - 1)
 }
 
-pub fn main() uses [Alloc, Io] {
+pub const BELOW: i64 = 2 - 7
+const HALF: f64 = -2.5
+const LETTER: char = 'é'
+const LOWEST: i64 = -9223372036854775808
+
+struct Spot {
+    x: i64,
+    y: Option<i64>,
+}
+
+fn spot(s: Spot) -> String {
+    return match s {
+        Spot(x: 1 | 2, y) => f"{y}",
+        Spot(x: -9223372036854775808..=-6, ..) => "far",
+        Spot(x: a, y: Some(b)) if a > b => f"{a} over {b}",
+        Spot(x, ..) => f"{x}",
+    }
+}
+
+fn main() uses [Alloc, Io] {
     println(show(map_all([1, 2, 3], twice)).as_str())
     println(show(map_all([1, 2, 3], adder(10))).as_str())
     println(both(adder(1), both(twice, adder(-3)))(5).to_string().as_str())
@@ -168,4 +187,7 @@ pub fn main() uses [Alloc, Io] {
     println(show(xs).as_str())
     println(show(ys).as_str())
     println(down(3).to_string().as_str())
+    let low: i8 = -128
+    println(f"{BELOW} {HALF} {LETTER} {LOWEST} {low}")
+    println(f"{spot(Spot(x: 2, y: Some(4)))} {spot(Spot(x: LOWEST, y: None))} {spot(Spot(x: 9, y: Some(4)))} {spot(Spot(x: BELOW, y: None))}")
 }

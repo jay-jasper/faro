@@ -228,5 +228,20 @@ assert edits == [(0, 5, 9), (1, col("name"), col("name") + 4)], edits
 # A value in a format string is code: a rename reaches it, and an error in it has its place.
 fmt = 'fn main() {\n    let n = 3\n    println(f"n = {n}")\n}\n'
 assert renamed("let n", "n", text=fmt)[APP_URI] == fmt.replace("let n", "let zz").replace("{n}", "{zz}")
+# `P(a, ..)` names a field and a variable at once; a rename of one keeps the other.
+pat = """struct P { a: i64, b: i64 }
+
+fn f(p: P) -> i64 {
+    return match p {
+        P(a: 1, b) | P(b, a: 2) if b > 2 => b,
+        P(a, ..) if a > 5 => a + 1,
+        P(..) => p.a,
+    }
+}
+"""
+field = pat.replace("{ a:", "{ zz:").replace("P(a: ", "P(zz: ").replace(", a: 2", ", zz: 2").replace("P(a, ", "P(zz: a, ").replace("p.a", "p.zz")
+assert renamed("struct P", "a:", text=pat)[APP_URI] == field, renamed("struct P", "a:", text=pat)
+got = renamed("a > 5", "a >", text=pat)[APP_URI]
+assert "P(a: zz, ..) if zz > 5 => zz + 1" in got, got
 
 print("lsp: members, jumps and renames ok")

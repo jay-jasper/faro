@@ -1030,6 +1030,18 @@ fn cg_emit_static_init_node(prog: Program, e: ExprNode, ty: TypeRef, inout sb: S
         sb.push_str(", false }")
         return
     }
+    if e.kind == ExprKind.ExprUnary && e.op == "-" && prog.exprs[usize.from_i64(e.left)].kind == ExprKind.ExprInt {
+        // The size of the smallest number does not fit the type, so the cast goes around the whole.
+        let size = prog.exprs[usize.from_i64(e.left)].u64_val
+        if size == 9223372036854775808 {
+            sb.push_str("(-9223372036854775807LL - 1)")
+            return
+        }
+        if ty.kind == TypeKind.TyI8 || ty.kind == TypeKind.TyI16 || ty.kind == TypeKind.TyI32 {
+            sb.push_str(cg_small_literal(prog, ty, 0 - i64.from_u64(size)).as_str())
+            return
+        }
+    }
     if e.kind == ExprKind.ExprUnary {
         sb.push_str("(")
         sb.push_str(e.op.as_str())
@@ -2397,7 +2409,8 @@ fn cg_emit_match_cond(prog: Program, arm: MatchArm, m_cname: str, is_first: bool
     } else if arm.pat_kind == 4 {
         out.push_str(m_cname)
         out.push_str(" == ")
-        out.push_str(arm.pat_int.to_string().as_str())
+        // C has no literal for the smallest number.
+        out.push_str(if arm.pat_int == -9223372036854775807 - 1 { "(-9223372036854775807LL - 1)" } else { arm.pat_int.to_string() }.as_str())
         out.push_str(") {\n")
     } else if arm.pat_kind == 5 {
         out.push_str(m_cname)

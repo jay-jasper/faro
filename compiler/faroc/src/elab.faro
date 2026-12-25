@@ -540,12 +540,7 @@ fn ct_fold(inout prog: Program, expr_id: i64) -> String uses [Alloc] {
     } else if v.kind == 4 {
         lit = p_make_expr_char(inout prog, v.int)
     } else {
-        let size = if v.int < 0 { u64.from_i64(0 - (v.int + 1)) + 1 } else { u64.from_i64(v.int) }
-        lit = p_make_expr_int(inout prog, if v.int < 0 { 0 - (v.int + 1) } else { v.int }, size, size.to_string())
-        if v.int < 0 {
-            prog.exprs[usize.from_i64(lit)].int_val = if size > 9223372036854775807 { v.int } else { 0 - v.int }
-            lit = p_make_expr_unary(inout prog, "-", lit)
-        }
+        lit = p_make_expr_signed(inout prog, v.int)
     }
     tc_replace(inout prog, expr_id, lit)
     return "".to_string()

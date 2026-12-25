@@ -1,0 +1,195 @@
+// Patterns of `match`: several with `|`, ranges, conditions and the fields of a struct.
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+struct Tagged<T> {
+    v: T,
+    tag: String,
+}
+
+enum Tok {
+    Num(i64),
+    Neg(i64),
+    Name(String),
+    Plus,
+    Minus,
+    End,
+}
+
+unique struct Door {
+    id: i64,
+}
+
+impl Door {
+    fn close(take self) -> i64 {
+        return self.id
+    }
+}
+
+const LEVEL: i64 = 3
+const NAME: static str = match LEVEL { 1..=5 => "low", _ => "high" }
+
+fn kind(n: i64) -> str {
+    return match n {
+        0 => "zero",
+        1 | 3 | 5 => "odd",
+        2..=9 => "small",
+        -5..0 => "negative",
+        x if x > 1000 => "huge",
+        x if x % 2 == 0 => { "even" }
+        _ => "other",
+    }
+}
+
+// All values of a u8 are here, so there is no `_`.
+fn digits(n: u8) -> i64 {
+    match n {
+        0..=9 => return 1,
+        10..100 => { return 2 }
+        100..=255 => return 3,
+    }
+}
+
+fn letter(c: char) -> str {
+    return match c {
+        'a'..='z' | 'A'..='Z' => "letter",
+        '0'..='9' => "digit",
+        '_' => "line",
+        _ => "?",
+    }
+}
+
+fn word(s: str) -> i64 {
+    return match s {
+        "a" | "b" => 1,
+        "c" => 2,
+        t if t.len() > 3 => 3,
+        _ => 4,
+    }
+}
+
+fn place(p: Point) -> String {
+    return match p {
+        Point(x: 0, y: 0) => "origin",
+        Point(x: 0, y: n) | Point(x: n, y: 0) => f"axis {n}",
+        Point(x, ..) if x < 0 => f"left {x}",
+        Point(x, y) => f"{x},{y}",
+    }
+}
+
+fn tagged<T>(b: Tagged<Option<T>>, limit: T) -> String {
+    return match b {
+        Tagged(v: Some(n), tag) if n > limit => f"{tag} over {n}",
+        Tagged(v: Some(n), ..) => f"{n}",
+        Tagged(v: None, tag) => tag,
+    }
+}
+
+fn tok(t: Tok) -> String {
+    let mut out = "".to_string()
+    match t {
+        Tok.Num(n) | Tok.Neg(n) if n > 5 => { out = f"big {n}" }
+        Tok.Num(n) => { out = f"num {n}" }
+        Tok.Plus | Tok.Minus => { out = "op" }
+        Tok.Name(s) => { out = s }
+        Tok.Neg(_) | Tok.End => { out = "rest" }
+    }
+    return out
+}
+
+fn pair(a: Option<i64>, b: bool) -> i64 {
+    return match (a, b) {
+        (Some(1 | 2), true) => 1,
+        (Some(n), _) if n > 9 => n,
+        (None, true) | (Some(_), false) => 2,
+        (None, false) => 3,
+        (Some(_), true) => 4,
+    }
+}
+
+// A name of one arm is not there in the next one.
+fn shadow(n: i64) -> i64 {
+    let x = 100
+    return match n {
+        x if x > 5 => x,
+        _ => x,
+    }
+}
+
+// The condition looks at the unique value, the arm gets it.
+fn leave(take o: Option<Door>) -> i64 {
+    match o {
+        Some(d) if d.id > 3 => { return d.close() }
+        Some(d) => { return -d.close() }
+        None => return 0,
+    }
+}
+
+const LOWEST: i64 = -9223372036854775808
+const LOWEST_8: i8 = -128
+const BELOW: i64 = 2 - 7
+
+fn ends(n: i64) -> i64 {
+    return match n {
+        -9223372036854775808 => 1,
+        -9223372036854775807..=-6 => 2,
+        -5 => 3,
+        -4..=-1 => 4,
+        0..=9223372036854775807 => 5,
+    }
+}
+
+fn count(inout calls: i64) -> i64 {
+    calls = calls + 1
+    return 7
+}
+
+@test
+fn numbers_characters_and_texts() {
+    let ns = [0, 1, 3, 4, 9, -5, -1, 1001, 12, 13, -6]
+    let mut all: Vec<str> = Vec.new()
+    for n in ns {
+        all.push(kind(n))
+    }
+    assert(all == ["zero", "odd", "odd", "small", "small", "negative", "negative", "huge", "even", "other", "even"])
+    assert(digits(0) == 1 && digits(9) == 1 && digits(10) == 2 && digits(99) == 2 && digits(100) == 3 && digits(255) == 3)
+    assert(letter('q') == "letter" && letter('Z') == "letter" && letter('7') == "digit" && letter('_') == "line" && letter('é') == "?")
+    assert(word("a") == 1 && word("b") == 1 && word("c") == 2 && word("long") == 3 && word("x") == 4)
+    assert(NAME == "low")
+}
+
+@test
+fn structs_and_enums() {
+    assert(place(Point(x: 0, y: 0)) == "origin" && place(Point(x: 0, y: 4)) == "axis 4" && place(Point(x: 3, y: 0)) == "axis 3")
+    assert(place(Point(x: -3, y: 2)) == "left -3" && place(Point(x: 3, y: 2)) == "3,2")
+    assert(tagged(Tagged(v: Some(9), tag: "t"), 5) == "t over 9" && tagged(Tagged(v: Some(2), tag: "t"), 5) == "2")
+    assert(tagged(Tagged(v: Some("b"), tag: "t"), "a") == "t over b" && tagged(Tagged(v: None, tag: "none"), 1) == "none")
+    assert(tok(Tok.Num(9)) == "big 9" && tok(Tok.Neg(8)) == "big 8" && tok(Tok.Num(1)) == "num 1" && tok(Tok.Neg(1)) == "rest")
+    assert(tok(Tok.Plus) == "op" && tok(Tok.Minus) == "op" && tok(Tok.Name("n")) == "n" && tok(Tok.End) == "rest")
+    assert(pair(Some(1), true) == 1 && pair(Some(12), true) == 12 && pair(None, true) == 2)
+    assert(pair(Some(1), false) == 2 && pair(None, false) == 3 && pair(Some(5), true) == 4)
+}
+
+@test
+fn the_smallest_numbers() {
+    let low: i8 = -128
+    assert(LOWEST_8 == low && LOWEST + 1 == -9223372036854775807 && BELOW == -5)
+    assert(ends(LOWEST) == 1 && ends(LOWEST + 1) == 2 && ends(-6) == 2 && ends(BELOW) == 3)
+    assert(ends(-4) == 4 && ends(-1) == 4 && ends(0) == 5 && ends(9223372036854775807) == 5)
+}
+
+@test
+fn conditions_and_names() {
+    assert(shadow(3) == 100 && shadow(8) == 8)
+    assert(leave(Some(Door(id: 5))) == 5 && leave(Some(Door(id: 2))) == -2 && leave(None) == 0)
+    let k = 7
+    let f = |n: i64| match n { m if m == k => "k", 1..=3 => "low", _ => "no" }
+    assert(f(7) == "k" && f(2) == "low" && f(9) == "no")
+    // The value is worked out once, however many arms look at it.
+    let mut calls: i64 = 0
+    let r = match count(inout calls) { 1..=3 => 1, 4 | 5 => 2, n if n > 100 => 3, _ => 4 }
+    assert(r == 4 && calls == 1)
+}

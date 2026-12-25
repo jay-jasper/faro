@@ -448,7 +448,9 @@ match_arm_tail = struct_sep_req match_arm_list | EMPTY ;
 
 struct_sep_req = ',' struct_sep_opt | SEMI struct_sep_opt ;
 
-match_arm = pattern '=>' arm_body ;
+match_arm = pattern guard_opt '=>' arm_body ;
+
+guard_opt = 'if' expr | EMPTY ;
 
 arm_body
     = 'fail' expr
@@ -490,21 +492,60 @@ unary_no_ident
 # Patterns
 # ---------------------------------------------------------------------------
 
-pattern
+pattern = pattern_side pattern_sides ;
+
+pattern_sides = '|' pattern_side pattern_sides | EMPTY ;
+
+pattern_side
     = IDENT pattern_after_ident
-    | INT_LIT
+    | pattern_no_ident
+    ;
+
+pattern_no_ident
+    = INT_LIT pattern_range_tail
+    | '-' INT_LIT pattern_range_tail
+    | CHAR_LIT pattern_range_tail
     | FLOAT_LIT
     | STRING_LIT
-    | CHAR_LIT
     | 'true'
     | 'false'
     | '(' pattern_list_opt ')'
     ;
 
+pattern_range_tail
+    = '..' pattern_range_end
+    | '..=' pattern_range_end
+    | EMPTY
+    ;
+
+pattern_range_end
+    = INT_LIT
+    | '-' INT_LIT
+    | CHAR_LIT
+    ;
+
 pattern_after_ident
     = '.' IDENT pattern_after_ident
-    | '(' pattern_list_opt ')'
+    | '(' pattern_item_list_opt ')'
     | EMPTY
+    ;
+
+# `E.A(x, _)` gives the values of a variant, `P(x, y: 1, ..)` the fields of a struct.
+pattern_item_list_opt = pattern_item pattern_item_tail | EMPTY ;
+
+pattern_item_tail = ',' pattern_item_after_comma | EMPTY ;
+
+pattern_item_after_comma = pattern_item pattern_item_tail | EMPTY ;
+
+pattern_item
+    = IDENT pattern_item_after_ident
+    | pattern_no_ident pattern_sides
+    | '..'
+    ;
+
+pattern_item_after_ident
+    = ':' pattern
+    | pattern_after_ident pattern_sides
     ;
 
 pattern_list_opt = pattern pattern_list_tail | EMPTY ;

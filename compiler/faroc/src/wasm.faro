@@ -1085,6 +1085,13 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
             }
             return sub_k
         }
+        let size = prog.exprs[usize.from_i64(e.left)]
+        if size.kind == ExprKind.ExprInt && wasm_is_i32_family(sub_k) {
+            // The size of the smallest number does not fit the type.
+            out.push_byte(0x41)
+            wasm_push_i32(inout out, i32.from_i64(0 - size.int_val))
+            return sub_k
+        }
         if wasm_is_i32_family(sub_k) {
             out.push_byte(0x41)
         } else {

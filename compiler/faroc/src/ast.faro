@@ -247,6 +247,9 @@ pub struct MatchArm {
 }
 
 // Kinds 0 to 7 are those of MatchArm; 8 binds `name`, 9 is a tuple, 10 the string `name`.
+// kind: 0 `_`, 1 variant, 2 Ok, 3 Err, 4 integer, 5 bool, 6 Some, 7 None, 8 name, 9 tuple, 10 text,
+// 11 char, 12 `a | b`, 13 range (int_val 1: with its end), 14 struct (int_val 1: with `..`),
+// 15 pattern with an `if`, which is the first thing in the arm, 16 field of a struct pattern.
 pub struct PatNode {
     pub kind: i64,
     pub enum_name: String,

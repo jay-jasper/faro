@@ -25,6 +25,7 @@ Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@expo
 - **No turbofish in expressions**: annotate the binding instead: `let v: Vec<u8> = Vec.new()`.
 - **No implicit numeric conversion**: call `u64.from_u32(x)`. Integer/string literals type-check by expected type.
 - **No string `+`**: use `f"x={n}"` (`{{` is a brace) or `String.concat([a, b])`. `r"\d"` has no escapes, `"""` text has several lines.
+- **Patterns**: `1 | 3`, `1..=5`, `n if n > 2`, `P(x, y: 0)`, `P(x, ..)`, `Some(1 | 2)`. Ranges count for exhaustiveness; an arm with `if` does not.
 - **`x.to_string()`** works on every value but `unique` ones: `Point(x: 1, y: 2)`. `main() -> Result<(), E>` prints its error and exits with 1.
 - **Function types as return types**: parenthesize if returning a `fn` type: `-> (fn(u32) -> u32)`.
 - **Closed `pub` fields**: `pub` struct fields are read-only outside their package; other packages change them through methods. What has no `pub` can be used in the whole package.
