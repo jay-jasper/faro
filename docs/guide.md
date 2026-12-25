@@ -856,7 +856,7 @@ remove. A control stays as long as its kind does, with its focus and cursor; in 
 is which. `ui_render_html` and `ui_render_ansi` give a view as text, and `view.press("key")` presses a button in a test.
 [examples/gui_demo](../examples/gui_demo) shows its view in a browser.
 
-`ui_run` opens a window with the controls of the system, and comes back when a person closes it. It works on macOS and,
+`ui_run` opens a window with the controls of the system, and comes back when a person closes it. It works on macOS and iOS and,
 with GTK 4, on Linux (`libgtk-4-dev` on Debian and Ubuntu, `gtk4-devel` on Fedora, `gtk4` on Arch); elsewhere the build stops
 with a message. Only a program that calls it is linked with the window system.
 
@@ -1039,7 +1039,9 @@ faroc build --target=ios --emit=lib --prefix primes --header build/primes_api.h 
 faroc test --target=ios-sim std/text      # in the simulator that is started
 ```
 
-`Process.exec`, `Process.exec_input` and `Process.run` are errors there, since iOS lets no program start another; `std/tls` needs them. `std/ui` opens no windows on iOS yet.
+`Process.exec`, `Process.exec_input` and `Process.run` are errors there, since iOS lets no program start another; `std/tls` needs them.
+
+`std/ui` works there with the controls of iOS: `faroc build --target=ios-sim -o Todo.app/todo examples/todo` makes the program, and a file `Info.plist` beside it makes the directory an app. It is the one of `examples/ios_app` with other names and without `UISceneConfigurations`. The window has the size of the screen without its edges and the keyboard. Menus are behind a button at the top, `ui_save_file` asks for a name in the documents of the app, and `ui_run` does not come back, since iOS ends an app from outside.
 
 See [examples/ios_app/](../examples/ios_app/) for a whole app.
 

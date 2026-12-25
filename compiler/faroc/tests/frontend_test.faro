@@ -1915,7 +1915,7 @@ fn helper_mark_proved(inout prog: Program) {
     }
 }
 
-fn helper_verify(src: str, bitvec: bool) -> String uses [Alloc, Clock, Env, Fs, Process] {
+fn helper_verify(src: str, bitvec: bool) -> String uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
@@ -2161,7 +2161,7 @@ fn test_verify_looks_at_invariants_without_a_contract() {
     assert(helper_verify(ok_inside, false).as_str().contains("verify closure in line 2 ... PROVED (Z3"))
 }
 
-fn helper_audit(old_src: str, new_src: str) -> String uses [Alloc, Clock, Env, Fs, Process] {
+fn helper_audit(old_src: str, new_src: str) -> String uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut a = program_new()
     parse_into_program(old_src, inout a)
     let mut b = program_new()

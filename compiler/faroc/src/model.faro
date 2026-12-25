@@ -1007,7 +1007,7 @@ fn vfy_show_vars(ctx: VfyCtx, vars: Vec<VfyVar>, vals: Vec<String>, inout terms:
 }
 
 // The inputs with which obligation `bad` fails, as lines of the report.
-fn vfy_counterexample(ctx: VfyCtx, script: str, bad: usize) -> String uses [Alloc, Clock, Env, Fs, Process] {
+fn vfy_counterexample(ctx: VfyCtx, script: str, bad: usize) -> String uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mark = "(check-sat)\n"
     let mut sb = StringBuilder.new()
     let mut seen: usize = 0
@@ -1228,7 +1228,7 @@ fn vfy_has_guess(ctx: VfyCtx, key: i64) -> bool {
 // that a loop does not keep are dropped until the rest holds. `res` gets the answers for the
 // obligations of the returned state, which is marked unsupported if nothing came of it.
 // `limit` holds the solver options for the search; `is_quick` keeps them for the answers too.
-fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, limit: str, is_quick: bool, inout res: String) -> VfyCtx uses [Alloc, Clock, Env, Fs, Process] {
+fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, limit: str, is_quick: bool, inout res: String) -> VfyCtx uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut p = prog
     let mut guesses: Vec<VfyGuess> = Vec.new()
     let mut guessed: Vec<i64> = Vec.new()

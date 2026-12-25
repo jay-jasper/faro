@@ -3161,13 +3161,13 @@ fn vfy_write_cache(cache_path: str, results: str) uses [Alloc, Fs] {
 }
 
 // What Z3 prints for a script, line by line. Empty if it did not run or found a mistake.
-fn vfy_ask(script: str) -> Vec<String> uses [Alloc, Clock, Env, Fs, Process] {
+fn vfy_ask(script: str) -> Vec<String> uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut nsb = StringBuilder.new()
     // Runs in parallel must not read each other's file.
     nsb.push_str("faroc_vc_")
     nsb.push_str(vfy_fnv1a_hex(script).as_str())
     nsb.push_str("_")
-    nsb.push_str(Clock.monotonic_ns().to_string().as_str())
+    nsb.push_str(Rand.u64().to_string().as_str())
     nsb.push_str(".smt2")
     let path = vfy_join_path(Env.temp_dir().as_str(), nsb.finish().as_str())
     let mut code: i32 = 1
@@ -3179,7 +3179,7 @@ fn vfy_ask(script: str) -> Vec<String> uses [Alloc, Clock, Env, Fs, Process] {
 }
 
 // One character per obligation: '1' proved, '0' refuted, '?' neither. Empty if Z3 did not run.
-fn vfy_solve(script: str, expected: usize) -> String uses [Alloc, Clock, Env, Fs, Process] {
+fn vfy_solve(script: str, expected: usize) -> String uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let lines = vfy_ask(script)
     if lines.len() != expected {
         return "".to_string()
@@ -3264,7 +3264,7 @@ fn vfy_is_plain(prog: Program, f: FnDef) -> bool {
     return f.tp_len == 0
 }
 
-fn vfy_translation_check(prog: Program, f: FnDef, ctx: VfyCtx, facts: str, c11_src: str) -> str uses [Alloc, Clock, Env, Fs, Process] {
+fn vfy_translation_check(prog: Program, f: FnDef, ctx: VfyCtx, facts: str, c11_src: str) -> str uses [Alloc, Clock, Env, Fs, Process, Rand] {
     if ctx.has_loop || ctx.imprecise {
         return " ... SKIPPED (loops are not translation-checked)\n"
     }
@@ -3316,7 +3316,7 @@ const VFY_LIMIT: static str = "(set-option :rlimit 100000)\n"
 // Finds the checks that cannot fail in functions that have no contract, or whose contract is not
 // proved. Each proof uses only what still is checked at run time, so it holds without the others;
 // invariants that nobody wrote are not checked, so those must all hold.
-fn vfy_mark_rest(prog: Program, proved: Vec<String>, first: usize) -> Vec<i64> uses [Alloc, Clock, Env, Fs, Process] {
+fn vfy_mark_rest(prog: Program, proved: Vec<String>, first: usize) -> Vec<i64> uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut out_marks: Vec<i64> = Vec.new()
     let mut at = first
     while at < prog.fns.len() {
@@ -3374,7 +3374,7 @@ fn verify_run_z3_opts(
     inout out_report: String,
     inout out_proved: Vec<String>,
     inout out_marks: Vec<i64>,
-) -> i32 uses [Alloc, Clock, Env, Fs, Process] {
+) -> i32 uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut proved: i64 = 0
     let mut failed: i64 = 0
     let mut skipped: i64 = 0
@@ -3509,7 +3509,7 @@ fn verify_run_z3_opts(
     return 1
 }
 
-pub fn verify_program_z3_bitvec_report(prog: Program, bitvec_mode: bool, inout out_report: String) -> i32 uses [Alloc, Clock, Env, Fs, Process] {
+pub fn verify_program_z3_bitvec_report(prog: Program, bitvec_mode: bool, inout out_report: String) -> i32 uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut proved_fns: Vec<String> = Vec.new()
     let mut marks: Vec<i64> = Vec.new()
     return verify_run_z3_opts(prog, !bitvec_mode, false, bitvec_mode, inout out_report, inout proved_fns, inout marks)
@@ -3517,7 +3517,7 @@ pub fn verify_program_z3_bitvec_report(prog: Program, bitvec_mode: bool, inout o
 
 // What is known about the contract of each function, by its name. Asks Z3 when `run`; else it only looks
 // for proofs that `faroc verify` kept.
-pub fn verify_known(prog: Program, run: bool) -> Map<String, String> uses [Alloc, Clock, Env, Fs, Process] {
+pub fn verify_known(prog: Program, run: bool) -> Map<String, String> uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut out: Map<String, String> = Map.new()
     if run {
         let mut report = "".to_string()
@@ -3550,7 +3550,7 @@ pub fn verify_known(prog: Program, run: bool) -> Map<String, String> uses [Alloc
     return out
 }
 
-pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 uses [Alloc, Clock, Env, Fs, Process] {
+pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 uses [Alloc, Clock, Env, Fs, Process, Rand] {
     return verify_program_z3_bitvec_report(prog, false, inout out_report)
 }
 
@@ -3558,7 +3558,7 @@ pub fn verify_program_z3_report(prog: Program, inout out_report: String) -> i32 
 // the functions whose `ensure` and loop invariants are proved. `require` always stays: it
 // guards against callers that were not verified. `is_all` looks at functions without a contract
 // too, which takes a solver run for each.
-pub fn verify_mark_proved(inout prog: Program, is_all: bool) -> Vec<String> uses [Alloc, Async, Clock, Env, Fs, Process] {
+pub fn verify_mark_proved(inout prog: Program, is_all: bool) -> Vec<String> uses [Alloc, Async, Clock, Env, Fs, Process, Rand] {
     let mut report = "".to_string()
     let mut proved_fns: Vec<String> = Vec.new()
     let mut marks: Vec<i64> = Vec.new()
@@ -3597,7 +3597,7 @@ pub fn verify_mark_proved(inout prog: Program, is_all: bool) -> Vec<String> uses
     return proved_fns
 }
 
-pub fn verify_program_z3_bitvec_opts(prog: Program, use_cache: bool, translation_check: bool, bitvec_mode: bool) -> i32 uses [Alloc, Clock, Env, Fs, Io, Process] {
+pub fn verify_program_z3_bitvec_opts(prog: Program, use_cache: bool, translation_check: bool, bitvec_mode: bool) -> i32 uses [Alloc, Clock, Env, Fs, Io, Process, Rand] {
     let mut report = "".to_string()
     let mut proved_fns: Vec<String> = Vec.new()
     let mut marks: Vec<i64> = Vec.new()
@@ -4029,7 +4029,7 @@ fn audit_clause_note(i: usize, why: str) -> String uses [Alloc] {
 
 // Every call the old contract allowed must still be allowed, and must still get every
 // guarantee the old contract gave.
-fn audit_compare_contracts(old_prog: Program, f: FnDef, new_prog: Program, g: FnDef, inout out_regs: Vec<String>) uses [Alloc, Clock, Env, Fs, Process] {
+fn audit_compare_contracts(old_prog: Program, f: FnDef, new_prog: Program, g: FnDef, inout out_regs: Vec<String>) uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let name = f.name.as_str()
     let same_sig = audit_same_signature(old_prog, f, new_prog, g, true)
     let mut calls: Vec<String> = Vec.new()
@@ -4136,7 +4136,7 @@ pub fn audit_compare_programs_list(
     new_src: Program,
     inout out_regs: Vec<String>,
     inout out_report: String,
-) -> i32 uses [Alloc, Clock, Env, Fs, Process] {
+) -> i32 uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let old_prog = audit_typed(old_src)
     let new_prog = audit_typed(new_src)
     let mut fi: usize = 0
@@ -4198,7 +4198,7 @@ pub fn audit_compare_programs_list(
     return 1
 }
 
-pub fn audit_compare_programs(old_prog: Program, new_prog: Program, inout out_report: String) -> i32 uses [Alloc, Clock, Env, Fs, Process] {
+pub fn audit_compare_programs(old_prog: Program, new_prog: Program, inout out_report: String) -> i32 uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut regs: Vec<String> = Vec.new()
     return audit_compare_programs_list(old_prog, new_prog, inout regs, inout out_report)
 }

@@ -59,6 +59,19 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y z3
       - run: make -k -j4 test-sanitizers
 
+  ios:
+    if: inputs.only == '' || inputs.only == 'ios'
+    name: iOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: make test-ios
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-window
+          path: build/ios/window.png
+
   android:
     if: inputs.only == '' || inputs.only == 'android'
     name: Android

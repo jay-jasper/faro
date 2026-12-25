@@ -1,0 +1,35 @@
+// An app for tools/phone_test.py: it says so when its window shows and its tasks run.
+
+fn main() uses [Alloc, Async, Clock, Io, Ui] {
+    let seconds = Ui.signal(0)
+    let has_begun = Ui.signal(false)
+    let name = Ui.signal("Faro 你好")
+    let color = Ui.signal(1)
+    let volume = Ui.signal(4)
+    let is_on = Ui.signal(true)
+    ui_run(App(title: "Phone", width: 320, height: 480), || {
+            if !Ui.read(has_begun) {
+                Ui.set(has_begun, true)
+                ui_spawn(|| {
+                        for i in 1..=3 {
+                            Clock.sleep_ms(500).await
+                            Ui.set(seconds, i)
+                        }
+                        println("the window shows, and its tasks run")
+                })
+            }
+            return column([
+                    text("Controls").style(TextStyle.Title),
+                    text(f"The task has woken up {Ui.read(seconds)} times. This is a longer text, which goes on in a second line."),
+                    text_field(Ui.read(name), |s| Ui.set(name, s)).label("Name"),
+                    text_area("one\ntwo", |_| {}).label("Notes"),
+                    checkbox("On", Ui.read(is_on), |b| Ui.set(is_on, b)),
+                    select(["Red", "Green"], Ui.read(color), |i| Ui.set(color, i)).label("Color"),
+                    slider(Ui.read(volume), 0, 10, |n| Ui.set(volume, n)).label("Volume"),
+                    progress(Ui.read(volume), 10).label("Part"),
+                    progress(0, 0).label("Busy"),
+                    row([button("Add", || ui_alert("Hello", "An alert.")), button("Delete", || {}).tone(Tone.Danger)]).gap(8),
+                    list(1000, 24, |i| text(f"Row {i}")).grow(1),
+            ]).gap(10).padding(16).menus([menu("File", [menu_item("About", || ui_alert("Phone", "A test."))])])
+    })
+}

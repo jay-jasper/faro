@@ -438,7 +438,7 @@ fn cli_write_file(path: str, content: str) uses [Alloc, Fs, Io] {
     }
 }
 
-fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_emit_c(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io, Rand] {
     let mut check_leaks = false
     let mut freestanding = false
     let mut debug_lines = false
@@ -636,7 +636,7 @@ fn cli_cc_job(c_path: str, part: i64, text: str, header: str, cc_version: str, f
 
 // Runs every fourth job, from `first` on, and stops at an error. Objects are moved into place
 // whole, so parallel builds cannot see each other's half-written ones.
-fn cli_cc_run(cc: str, jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> CcFail uses [Alloc, Clock, Fs, Process, Io] {
+fn cli_cc_run(cc: str, jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> CcFail uses [Alloc, Clock, Fs, Process, Io, Rand] {
     let mut fail = CcFail(code: 0, err: "".to_string())
     let mut i = first
     while i < jobs.len() && fail.code == 0 {
@@ -645,7 +645,8 @@ fn cli_cc_run(cc: str, jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> Cc
         if Fs.exists(job.obj.as_str()) {
             continue
         }
-        let tmp = String.concat([job.obj.as_str(), ".", Clock.monotonic_ns().to_string().as_str(), "-", first.to_string().as_str(), ".tmp"])
+        // Others may compile the same file now, and the clock of macOS counts microseconds only.
+        let tmp = f"{job.obj}.{Rand.u64()}.tmp"
         let mut args = flags
         if job.part >= 0 {
             args.push(String.concat("-DFARO_PART=", job.part.to_string().as_str()))
@@ -669,7 +670,7 @@ fn cli_cc_run(cc: str, jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> Cc
 }
 
 // Runs up to four C compilers at the same time.
-fn cli_cc_run_all(cc: String, jobs: Vec<CcJob>, flags: Vec<String>, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Fs, Process, Io] {
+fn cli_cc_run_all(cc: String, jobs: Vec<CcJob>, flags: Vec<String>, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Fs, Process, Io, Rand] {
     let none = CcFail(code: 0, err: "".to_string())
     let mut a = none
     let mut b = none
@@ -745,7 +746,7 @@ fn cli_trim_objs(limit: usize) uses [Alloc, Fs] {
     }
 }
 
-fn cli_cc_build(out_c: str, rt_c: str, more: CcMore, header: str, cc_version: str, base_flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
+fn cli_cc_build(out_c: str, rt_c: str, more: CcMore, header: str, cc_version: str, base_flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
     out_err = "".to_string()
     let mut flags = base_flags
     for flag in more.flags {
@@ -891,8 +892,17 @@ fn cli_refuse_spawns(prog: Program, target: str) uses [Alloc, Io] {
 
 // Adds what a program with a window needs.
 fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, Io, Process] {
+    if target.starts_with("ios") {
+        more.files.push(cli_join_path(rt_dir, "faro_ui_ios.c"))
+        for lib in ["UIKit", "UniformTypeIdentifiers", "CoreGraphics", "Foundation"] {
+            more.libs.push("-framework")
+            more.libs.push(lib)
+        }
+        more.libs.push("-lobjc")
+        return
+    }
     if target.len() > 0 {
-        cli_eprint_err(f"'ui_run' and 'ui_test' do not work on {if target.starts_with("ios") { "iOS" } else { "Android" }} yet; 'ui_render_html' and 'ui_render_ansi' do")
+        cli_eprint_err("'ui_run' and 'ui_test' do not work on Android yet; 'ui_render_html' and 'ui_render_ansi' do")
         Io.exit(1)
     }
     let system = match Process.exec("uname", ["-s"]) {
@@ -941,7 +951,7 @@ fn cli_compile_c11_opts(
     release_mode: bool,
     hardened_mode: bool,
     target: str,
-) uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
+) uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
     let mut inc_sb = StringBuilder.new()
     inc_sb.push_str("-I")
     inc_sb.push_str(rt_dir)
@@ -952,6 +962,7 @@ fn cli_compile_c11_opts(
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_arith.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_verify.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui.h").as_str()).as_str())
+    hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui_apple.h").as_str()).as_str())
     let header = hdr_sb.finish()
     let mut more = cli_target_tools(target)
     let cc_version = cli_cc_version(more.cc)
@@ -981,7 +992,7 @@ fn cli_compile_c11_opts(
     }
 }
 
-fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool, target: str) uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
+fn cli_compile_c11(out_c: str, rt_dir: str, out_bin: str, debug_lines: bool, target: str) uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
     cli_compile_c11_opts(out_c, rt_dir, out_bin, debug_lines, false, false, target).await
 }
 
@@ -1045,7 +1056,7 @@ fn cli_note_skipped(skipped: Vec<String>) uses [Alloc, Io] {
     }
 }
 
-fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_build(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io, Rand] {
     let mut check_leaks = false
     let mut debug_lines = false
     let mut verify_elide = false
@@ -1411,7 +1422,7 @@ fn cli_run_args(bin_path: str, target: str) -> Vec<String> uses [Alloc, Env, Fs,
 }
 
 // Compiles `c_src` to `bin_path` and runs it, and removes both unless `keep`.
-fn cli_run_c(c_src: str, rt_dir: str, bin_path: str, keep: bool, target: str) -> CliRun uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
+fn cli_run_c(c_src: str, rt_dir: str, bin_path: str, keep: bool, target: str) -> CliRun uses [Alloc, Async, Clock, Env, Fs, Io, Process, Rand] {
     let out_c = String.concat(bin_path, ".c")
     cli_write_file(out_c.as_str(), c_src)
     cli_compile_c11(out_c.as_str(), rt_dir, bin_path, false, target).await
@@ -1918,7 +1929,7 @@ fn cli_cmd_init(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io] {
     }
 }
 
-fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_debug(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, Env, Fs, Process, Io, Rand] {
     if start_idx >= args.len() || args[start_idx].as_str().starts_with("-") {
         cli_eprint_err(cli_usage("debug").as_str())
         Io.exit(1)
@@ -2218,7 +2229,7 @@ fn cli_cmd_fmt(args: Vec<String>, start_idx: usize) uses [Alloc, Fs, Io, Process
     }
 }
 
-fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io] {
+fn cli_cmd_verify(args: Vec<String>, start_idx: usize) uses [Alloc, Clock, Env, Fs, Process, Io, Rand] {
     let mut use_cache = true
     let mut translation_check = false
     let mut bitvec_mode = false

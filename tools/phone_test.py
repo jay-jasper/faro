@@ -3,9 +3,10 @@
 
 Builds the example app for a phone. In a simulator of iOS that is started, or on the Android emulator or phone
 that adb finds, it also runs the tests of std and the app. In CI it starts a simulator of iOS itself, and a
-missing tool is an error."""
+missing tool is an error. build/<system>/window.png shows the window of tools/ui/phone, to look at."""
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -22,8 +23,7 @@ OUT = ROOT / "build" / SYSTEM
 IN_CI = "CI" in os.environ
 C_FLAGS = ["-std=c11", "-Wall", "-Wextra", "-Werror"]
 HELLO = "the first prime is 2"
-# They start programs that phones do not have, or open windows.
-NOT_ON_PHONES = {"tls", "ui"}
+WINDOW = "the window shows, and its tasks run"
 
 
 def out(*cmd, **more):
@@ -51,17 +51,18 @@ def build_lib(target):
     return to
 
 
-def test_std(target):
+def test_all(target, more=()):
     def test(pkg):
         p = out(FAROC, "test", f"--target={target}", "--rt", "runtime", "-o", OUT / f"test_{pkg.name}", pkg, timeout=600)
         last = p.stdout.strip().split("\n")[-1]
         ok = p.returncode == 0 and last.startswith("test result: ok")
-        print(f"{SYSTEM} std/{pkg.name}: {last}" if ok else f"{SYSTEM} std/{pkg.name}: FAILED ({p.returncode})\n{p.stdout}{p.stderr}", flush=True)
+        print(f"{SYSTEM} {pkg}: {last}" if ok else f"{SYSTEM} {pkg}: FAILED ({p.returncode})\n{p.stdout}{p.stderr}", flush=True)
         return ok
 
-    packages = [p.parent for p in sorted((ROOT / "std").glob("*/faro.toml")) if p.parent.name not in NOT_ON_PHONES]
+    # std/tls starts curl, which phones do not have.
+    packages = [p.parent.relative_to(ROOT) for p in sorted((ROOT / "std").glob("*/faro.toml")) if p.parent.name != "tls"]
     with ThreadPoolExecutor(3) as pool:
-        if not all(list(pool.map(test, packages))):
+        if not all(list(pool.map(test, packages + [Path(p) for p in more]))):
             sys.exit(1)
 
 
@@ -73,6 +74,25 @@ def ios_app(target, sdk, cpu):
          "-lobjc", "-framework", "UIKit", "-o", app / "primes")
     shutil.copy(APP / "Info.plist", app)
     return app
+
+
+def ios_start(phone, app, name, want):
+    """Starts an app and waits until it writes `want`."""
+    need("xcrun", "simctl", "install", phone, app)
+    run = subprocess.Popen(["xcrun", "simctl", "launch", "--console", "--terminate-running-process", phone, name],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    timer = threading.Timer(120, run.kill)
+    timer.start()
+    seen = []
+    for line in run.stdout:
+        seen.append(line)
+        if want in line:
+            break
+    timer.cancel()
+    if not seen or want not in seen[-1]:
+        run.kill()
+        sys.exit(f"ios: {app.name} did not write '{want}'\n" + "".join(seen))
+    return run
 
 
 def started_iphone():
@@ -97,25 +117,23 @@ def ios():
     p = out(FAROC, "build", "--target=ios", "--rt", "runtime", "-o", OUT / "tls", "std/tls")
     if p.returncode == 0 or "tls.faro:" not in p.stderr or "does not work on iOS" not in p.stderr:
         sys.exit(f"ios: a program that starts others was not refused\n{p.stderr}")
-    print("ios: the app is built", flush=True)
+    window = OUT / "Phone.app"
+    shutil.rmtree(window, ignore_errors=True)
+    window.mkdir()
+    need(FAROC, "build", "--target=ios-sim", "--rt", "runtime", "-o", window / "phone", "tools/ui/phone")
+    info = plistlib.loads((APP / "Info.plist").read_bytes())
+    info |= {"CFBundleIdentifier": "org.example.faro-phone", "CFBundleName": "Phone", "CFBundleExecutable": "phone",
+             "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False}}
+    (window / "Info.plist").write_bytes(plistlib.dumps(info))
+    print("ios: the apps are built", flush=True)
     phone = started_iphone()
     if phone is None:
         skip("no simulator of an iPhone is started")
-    test_std("ios-sim")
-    need("xcrun", "simctl", "install", phone, app)
-    run = subprocess.Popen(["xcrun", "simctl", "launch", "--console", "--terminate-running-process", phone, "org.example.faro-primes"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    timer = threading.Timer(120, run.kill)
-    timer.start()
-    seen = []
-    for line in run.stdout:
-        seen.append(line)
-        if HELLO in line:
-            break
-    timer.cancel()
+    test_all("ios-sim", ["examples/todo", "tools/ui/controls"])
+    ios_start(phone, app, "org.example.faro-primes", HELLO).kill()
+    run = ios_start(phone, window, "org.example.faro-phone", WINDOW)
+    need("xcrun", "simctl", "io", phone, "screenshot", OUT / "window.png")
     run.kill()
-    if not seen or HELLO not in seen[-1]:
-        sys.exit("ios: the app did not start\n" + "".join(seen))
 
 
 def android_app(target, abi):
@@ -152,7 +170,7 @@ def android():
         skip("adb finds no phone or emulator")
     if need(adb, "shell", "getprop", "ro.product.cpu.abi").strip() != "x86_64":
         skip("the phone is no emulator on x86-64")
-    test_std("android-x64")
+    test_all("android-x64")
     need(adb, "install", "-r", apk)
     need(adb, "logcat", "-c")
     need(adb, "shell", "am", "start", "-W", "-n", "org.example.faro_primes/android.app.NativeActivity")
