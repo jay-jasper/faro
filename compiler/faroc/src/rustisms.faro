@@ -50,6 +50,10 @@ fn ru_at(toks: Vec<Token>, e: usize, msg: str) -> Option<Rustism> uses [Alloc] {
     let prev = if e > 0 { toks[e - 1].kind } else { TokKind.Eof }
     if k == TokKind.Error {
         if msg.contains("a character literal holds one character") && next == TokKind.Ident && ru_touch(toks, e, 1) {
+            let is_label = ru_kind(toks, e + 2) == TokKind.Colon && (ru_is(toks, e + 3, "loop") || ru_kind(toks, e + 3) == TokKind.KwFor || ru_kind(toks, e + 3) == TokKind.KwWhile)
+            if is_label || prev == TokKind.KwBreak || prev == TokKind.KwContinue {
+                return ru_fix("E_RUSTISM_LABEL", "a label is written '@name', without ':'", e, if is_label { e + 2 } else { e + 1 }, String.concat("@", toks[e + 1].text))
+            }
             let advice: static str = "Faro has no lifetimes; leave them out"
             if prev == TokKind.Lt && ru_kind(toks, e + 2) == TokKind.Gt {
                 return ru_fix("E_RUSTISM_LIFETIME", advice, e - 1, e + 2, "")

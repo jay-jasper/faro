@@ -160,8 +160,59 @@ fn min_max(a: i64, b: i64) -> (i64, i64) {
 fn main() {
     let (low, high) = min_max(b: 3, a: 7)
     assert((low, high) == (3, 7))
+    let both = min_max(1, 2)
+    assert(both.0 == 1 && both.1 == 2)
 }
 ```
+
+`Point(..p, x: 3)` is a copy of `p` with another `x`. `m["a"] = 1` puts a value in a `Map` and `m["a"]` reads it. If the
+key is not there, the program stops and names it; `m.get("a")` gives an `Option` instead. A value in a `Map` does not
+change in place: change a copy, then put it back.
+
+### What `for` goes over
+
+`for` goes over ranges, lists, maps, and every type with a method `next(inout self) -> Option<T>`, until that
+gives `None`. It works on a copy, so `it` is the same after `for x in it`. After `in`, a list or a range in
+parentheses can have `.enumerate()`, `.rev()`, `.step(n)` and `.zip(other)`, one after the other. They make no new list.
+
+`@name` before a `for` or `while` gives that loop a name, for `break @name` and `continue @name` in the loops inside.
+
+```faro
+struct Halves {
+    n: i64,
+}
+
+impl Halves {
+    fn next(inout self) -> Option<i64> {
+        self.n = self.n / 2
+        return if self.n == 0 { None } else { Some(self.n) }
+    }
+}
+
+fn first_negative(rows: Vec<Vec<i64>>) -> Option<(usize, usize)> {
+    let mut found: Option<(usize, usize)> = None
+    @rows for (y, row) in rows.enumerate() {
+        for (x, cell) in row.enumerate() {
+            if cell < 0 {
+                found = Some((y, x))
+                break @rows
+            }
+        }
+    }
+    return found
+}
+
+fn main() {
+    let mut seen: Vec<i64> = Vec.new()
+    for n in Halves(n: 9) { seen.push(n) }
+    for i in (0..=6).rev().step(3) { seen.push(i) }
+    assert(seen == [4, 2, 1, 6, 3, 0])
+    assert(first_negative([[1, 2], [3, -4]]) == Some((1, 1)))
+}
+```
+
+A function can stand inside another one and is known in that block only. It does not see the variables around it; a
+closure does.
 
 ### Generics & Closures
 Generic structs and functions are monomorphized at compile time; closures support inline expressions or block bodies:

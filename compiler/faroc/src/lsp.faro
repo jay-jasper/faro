@@ -776,7 +776,8 @@ pub fn lsp_find_hover_sig(prog: Program, word: str) -> String uses [Alloc] {
     let mut fi: usize = 0
     while fi < prog.fns.len() {
         let f = prog.fns[fi]
-        if ast_str_eq(f.name.as_str(), word) {
+        // A function inside of another one is called `inner_in_outer`.
+        if ast_str_eq(f.name.as_str(), word) || (word.len() > 0 && f.name.starts_with(f"{word}_in_")) {
             let mut sb = StringBuilder.new()
             if f.is_pub {
                 sb.push_str("pub ")
@@ -2252,8 +2253,11 @@ pub fn lsp_document_symbols_json(text: str) -> String uses [Alloc] {
     let mut si: usize = 0
     while si < prog.structs.len() {
         let s = prog.structs[si]
-        lsp_push_doc_symbol(inout sb, inout count, text, s.name.as_str(), 23, s.decl_line, s.decl_col)
         si = si + 1
+        if doc_is_made(s) {
+            continue
+        }
+        lsp_push_doc_symbol(inout sb, inout count, text, s.name.as_str(), 23, s.decl_line, s.decl_col)
     }
 
     let mut ei: usize = 0
@@ -2274,7 +2278,9 @@ pub fn lsp_document_symbols_json(text: str) -> String uses [Alloc] {
     while fi < prog.fns.len() {
         let f = prog.fns[fi]
         if !f.is_closure {
-            lsp_push_doc_symbol(inout sb, inout count, text, f.name.as_str(), 12, f.decl_line, f.decl_col)
+            let written = lsp_word_at(text, f.decl_line, f.decl_col)
+            let name = if f.name.starts_with(f"{written}_in_") { written } else { f.name }
+            lsp_push_doc_symbol(inout sb, inout count, text, name, 12, f.decl_line, f.decl_col)
         }
         fi = fi + 1
     }

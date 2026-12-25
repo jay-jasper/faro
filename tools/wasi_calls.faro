@@ -263,4 +263,38 @@ fn main() uses [Alloc, Io] {
     let tree = Tree.Fork(Tree.Fork(Tree.Leaf, 1, Tree.Leaf), 2, Tree.Leaf)
     println(f"{tree_total(tree)} {tree} {tree == tree}")
     println(f"{first([4, 2])} {[[1, 2], [3]] == [[1, 2], [3]]} {["a", "b"] == ["a", "c"]}")
+    let mut out = StringBuilder.new()
+    @rows for (i, name) in ["a", "b", "c", "d"].enumerate().rev() {
+        for (n, l) in (7..=9).zip(name.chars()).step(1) {
+            if i == 1 {
+                break @rows
+            }
+            if n == 7 {
+                out.push_str(f"{i}{l}{n} ")
+                continue @rows
+            }
+        }
+    }
+    for n in Fade(from: 100) {
+        out.push_str(f"{n} ")
+    }
+    println(out.finish())
+    fn halves(n: i64) -> (i64, (i64, bool)) {
+        return (n / 2, (n - n / 2, n % 2 == 0))
+    }
+    let mut by_name: Map<String, i64> = Map.new()
+    by_name["odd"] = halves(7).1.0
+    by_name["odd"] = by_name["odd"] + 1
+    println(f"{by_name["odd"]} {halves(8).1.1} {Money(..tea, cents: 5)}")
+}
+
+struct Fade {
+    from: i64,
+}
+
+impl Fade {
+    fn next(inout self) -> Option<i64> {
+        self.from = self.from / 3
+        return if self.from == 0 { None } else { Some(self.from) }
+    }
 }

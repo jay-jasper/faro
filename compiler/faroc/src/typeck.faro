@@ -428,7 +428,48 @@ fn tc_cat(a: str, b: str, c: str, d: str, e: str) -> String uses [Alloc] {
     return sb.finish()
 }
 
-fn tc_err(prog: Program, inout cx: TcCx, expr_id: i64, msg: String) uses [Alloc] {
+// A tuple is a struct inside of the compiler; a message shows it as it is written.
+fn tc_show_tuples(msg: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    // For each open '<': whether it belongs to a tuple.
+    let mut open: Vec<bool> = Vec.new()
+    let mut i: usize = 0
+    while i < msg.len() {
+        let rest = msg.slice(i, msg.len())
+        if rest.starts_with("Tuple") && rest.len() > 6 && rest.byte_at(6) == 0x3C {
+            sb.push_str("(")
+            open.push(true)
+            i = i + 7
+            continue
+        }
+        if rest.starts_with("field 'f") && rest.len() > 9 && lex_is_digit(rest.byte_at(8)) && rest.byte_at(9) == 0x27 {
+            sb.push_str(String.concat("part ", rest.slice(8, 9)))
+            i = i + 10
+            continue
+        }
+        if rest.starts_with("of Tuple") && rest.len() > 8 && (rest.len() == 9 || rest.byte_at(9) == 0x20) {
+            sb.push_str("of a tuple")
+            i = i + 9
+            continue
+        }
+        let b = msg.byte_at(i)
+        if b == 0x3C {
+            open.push(false)
+        }
+        let is_end = b == 0x3E && open.len() > 0 && (i == 0 || msg.byte_at(i - 1) != 0x2D)
+        let mut is_tuple = false
+        if is_end {
+            is_tuple = open[open.len() - 1]
+            let _ = open.pop()
+        }
+        sb.push_byte(if is_tuple { 0x29 } else { b })
+        i = i + 1
+    }
+    return sb.finish()
+}
+
+fn tc_err(prog: Program, inout cx: TcCx, expr_id: i64, text: String) uses [Alloc] {
+    let msg = if text.contains("Tuple") { tc_show_tuples(text) } else { text }
     let mut line = cx.line - 1
     let mut col: i64 = 0
     if expr_id >= 0 {
@@ -2513,7 +2554,11 @@ fn tc_field_ty(prog: Program, inout cx: TcCx, expr_id: i64, base: str, field: st
             i = i + 1
         }
     }
-    tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_FIELD: ", tc_show(base), " has no field '", field, tc_cat("'", tc_near_member(prog, base, field, false).as_str(), "", "", "").as_str()))
+    if field.len() == 2 && field.byte_at(0) == 0x66 && lex_is_digit(field.byte_at(1)) && sidx < 0 {
+        tc_err(prog, inout cx, expr_id, f"E_UNKNOWN_FIELD: {tc_show(base)} is no tuple, so it has no part {field.slice(1, 2)}")
+        return "?"
+    }
+    tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_FIELD: ", tc_show(base), " has no field '", field, tc_cat("'", if tc_head(base).starts_with("Tuple") { "" } else { tc_near_member(prog, base, field, false) }, "", "", "")))
     return "?".to_string()
 }
 
@@ -2525,6 +2570,10 @@ fn tc_write(inout prog: Program, inout cx: TcCx, place: i64) uses [Alloc] {
     while at >= 0 {
         let e = prog.exprs[usize.from_i64(at)]
         let mut base = "".to_string()
+        if (e.kind == ExprKind.ExprBlock && e.name == "of a Map") || (e.kind == ExprKind.ExprIndex && tc_head(tc_expr(inout prog, inout cx, e.left, "?")) == "Map") {
+            tc_err(prog, inout cx, at, "E_TYPE_MISMATCH: a value of a Map does not change in place; change a copy and put it back with 'm[k] = v'")
+            return
+        }
         if e.kind == ExprKind.ExprEnumLit {
             base = tc_var_ty(cx, e.op.as_str())
         } else if e.kind == ExprKind.ExprField {
@@ -2660,6 +2709,9 @@ fn tc_unknown_variant(prog: Program, inout cx: TcCx, expr_id: i64, ename: str, v
 
 fn tc_struct_lit(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
     let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.field_init_len > 0 && prog.field_inits[usize.from_i64(e.field_init_start)].name == ".." {
+        return tc_fill_fields(inout prog, inout cx, expr_id, expected)
+    }
     let sidx = tc_lookup(cx.structs, e.name.as_str())
     if sidx < 0 && tc_lookup(cx.fns, e.name.as_str()) >= 0 {
         // `f(a: 1)` reads like a struct until names are known.
@@ -3775,6 +3827,10 @@ fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
             args.push(if !is_ok { settled } else if is_result { ea[1] } else { "?".to_string() })
             return tc_build("Result", args)
         }
+        if name == "__range" {
+            tc_err(prog, inout cx, expr_id, "E_TYPE_MISMATCH: a range is no value; 'for' goes over it, and it can stand in '[ ]' and in a pattern")
+            return "?"
+        }
         if name.starts_with("__cap_") {
             return tc_cap_step(inout prog, inout cx, expr_id)
         }
@@ -4189,6 +4245,8 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
             tc_err(prog, inout cx, expr_id, "E_RUSTISM_ITER: a list needs no iterator: 'for x in list', or 'for inout x in list' to change it".to_string())
         } else if (ast_str_eq(m, "unwrap") || ast_str_eq(m, "expect")) && (ast_str_eq(head, "Option") || ast_str_eq(head, "Result")) {
             tc_err(prog, inout cx, expr_id, "E_RUSTISM_UNWRAP: write 'match x { ... }', or 'x?' to pass an error or None on".to_string())
+        } else if tc_is_walk(m) && tc_is_list_head(head) {
+            tc_err(prog, inout cx, expr_id, f"E_UNKNOWN_METHOD: '{m}' makes no list; it stands after 'in' of a 'for'")
         } else {
             tc_err(prog, inout cx, expr_id, tc_cat("E_UNKNOWN_METHOD: ", r, " has no method '", m, tc_cat("'", tc_near_member(prog, r, m, false).as_str(), "", "", "").as_str()))
         }
@@ -4258,6 +4316,277 @@ fn tc_loop_over_map(inout prog: Program, inout cx: TcCx, sid: i64, ty: str) uses
     prog.stmts[usize.from_i64(block)].then_start = whole.start
     prog.stmts[usize.from_i64(block)].then_len = whole.len
     prog.stmts[usize.from_i64(sid)] = prog.stmts[usize.from_i64(block)]
+}
+
+// What a `for` goes over, when that is made of a list or a range: `xs.zip(ys).enumerate()`.
+struct TcWalk {
+    // "list", "range", "rev", "step", "enumerate" or "zip"
+    kind: String,
+    // Variables that keep the list or the start of the range, and the number of steps.
+    from: String,
+    len: String,
+    by: String,
+    ty: String,
+    // What it is made of, as places in the list of walks.
+    of: usize,
+    other: usize,
+}
+
+fn tc_is_walk(m: str) -> bool {
+    return m == "rev" || m == "step" || m == "enumerate" || m == "zip"
+}
+
+fn tc_is_list_head(head: str) -> bool {
+    return head == "Vec" || head == "Slice" || head == "["
+}
+
+// Whether `for` goes over this expression step by step instead of making a list of it.
+fn tc_walks(inout prog: Program, inout cx: TcCx, expr_id: i64) -> bool uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    if e.kind == ExprKind.ExprCall {
+        return e.name == "__range"
+    }
+    if e.kind != ExprKind.ExprMethod || !tc_is_walk(e.name) || tc_lookup(cx.fns, f"Vec__{e.name}") >= 0 {
+        return false
+    }
+    return tc_walks(inout prog, inout cx, e.left) || tc_is_list_head(tc_head(tc_expr(inout prog, inout cx, e.left, "?")))
+}
+
+// Keeps `value` in a new variable, set before the loop. `ty` is its type, or empty.
+fn tc_keep(inout prog: Program, what: str, value: i64, ty: str, line: i64, inout before: Vec<i64>) -> String uses [Alloc] {
+    let name = p_numbered(what, i64.from_usize(prog.stmts.len()))
+    let sid = p_make_let(inout prog, name, false, value, line)
+    if ty != "" {
+        let known = parse_type_text(ty, inout prog)
+        prog.stmts[usize.from_i64(sid)].has_ty = true
+        prog.stmts[usize.from_i64(sid)].ty = known
+    }
+    before.push(sid)
+    return name
+}
+
+fn tc_call_node(inout prog: Program, name: str, args: Vec<i64>) -> i64 uses [Alloc] {
+    let id = tc_ident_node(inout prog, "")
+    tc_replace_call(inout prog, id, name, args)
+    return id
+}
+
+// Adds the walk over an expression to `walks` and gives its place there.
+fn tc_walk(inout prog: Program, inout cx: TcCx, expr_id: i64, line: i64, inout walks: Vec<TcWalk>, inout before: Vec<i64>) -> usize uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let mut w = TcWalk(kind: "list", from: "", len: "", by: "", ty: "", of: 0, other: 0)
+    if !tc_walks(inout prog, inout cx, expr_id) {
+        w.ty = tc_expr(inout prog, inout cx, expr_id, "?")
+        if !tc_is_list_head(tc_head(w.ty)) && w.ty != "?" {
+            tc_err(prog, inout cx, expr_id, f"E_TYPE_MISMATCH: 'zip' needs a list or a range, found {tc_show(w.ty)}")
+        }
+        w.from = tc_keep(inout prog, "__list", expr_id, "", line, inout before)
+        let len = p_make_expr_call(inout prog, ExprKind.ExprMethod, tc_ident_node(inout prog, w.from), "len", IdRange(start: 0, len: 0))
+        w.len = tc_keep(inout prog, "__len", len, "usize", line, inout before)
+    } else if e.kind == ExprKind.ExprCall {
+        let lo = prog.expr_ids[usize.from_i64(e.arg_start)]
+        let hi = prog.expr_ids[usize.from_i64(e.arg_start + 1)]
+        let a = tc_expr(inout prog, inout cx, lo, "?")
+        let b = tc_expr(inout prog, inout cx, hi, if tc_is_int(a) && a != "int" { a } else { "?" })
+        if !tc_is_int(a) || !tc_is_int(b) || !(tc_fits(a, b) || tc_fits(b, a)) {
+            if a != "?" && b != "?" {
+                tc_err(prog, inout cx, hi, f"E_TYPE_MISMATCH: a range needs two integers of one type, found {tc_show(a)} and {tc_show(b)}")
+            }
+            w.kind = ""
+        }
+        let t = tc_default(tc_join(a, b))
+        tc_literal(inout prog, inout cx, lo, t)
+        tc_literal(inout prog, inout cx, hi, t)
+        w.ty = t
+        if w.kind != "" {
+            w.kind = "range"
+            let end = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(e.arg_start + 2)])].bool_val
+            // Differences of small types need more room than those have.
+            let wide = if t.starts_with("u") { "u64" } else { "i64" }
+            let (na, nb) = if t == wide { ("a", "b") } else { (f"{wide}.from_{t}(a)", f"{wide}.from_{t}(b)") }
+            let count = tc_make_fn(inout prog, inout cx, f"count:{t}:{end}", f"fn @(a: {t}, b: {t}) -> usize {{ return if b {if end { "<" } else { "<=" }} a {{ 0 }} else {{ usize.from_{wide}({nb} - {na}){if end { " + 1" } else { "" }} }} }}")
+            w.from = tc_keep(inout prog, "__from", lo, t, line, inout before)
+            let args = [tc_ident_node(inout prog, w.from), hi]
+            w.len = tc_keep(inout prog, "__len", tc_call_node(inout prog, count, args), "usize", line, inout before)
+        }
+    } else {
+        w.kind = e.name
+        w.of = tc_walk(inout prog, inout cx, e.left, line, inout walks, inout before)
+        let inner = walks[w.of]
+        w.len = inner.len
+        let wanted = if e.name == "zip" || e.name == "step" { 1 } else { 0 }
+        if !tc_check_count(prog, inout cx, expr_id, e.name, wanted, e.arg_len) {
+            w.kind = ""
+        } else if e.name == "zip" {
+            w.other = tc_walk(inout prog, inout cx, prog.expr_ids[usize.from_i64(e.arg_start)], line, inout walks, inout before)
+            let small = tc_make_fn(inout prog, inout cx, "min:usize", "fn @(a: usize, b: usize) -> usize { return if a < b { a } else { b } }")
+            let args = [tc_ident_node(inout prog, inner.len), tc_ident_node(inout prog, walks[w.other].len)]
+            w.len = tc_keep(inout prog, "__len", tc_call_node(inout prog, small, args), "usize", line, inout before)
+        } else if e.name == "step" {
+            let by = prog.expr_ids[usize.from_i64(e.arg_start)]
+            tc_want(inout prog, inout cx, by, "usize", "E_ARG_MISMATCH", "'step'")
+            w.by = tc_keep(inout prog, "__by", by, "usize", line, inout before)
+            let count = tc_make_fn(inout prog, inout cx, "steps", "fn @(n: usize, by: usize) -> usize { if by == 0 { panic(\"step: 0 goes nowhere\") }\n return if n == 0 { 0 } else { (n - 1) / by + 1 } }")
+            let args = [tc_ident_node(inout prog, inner.len), tc_ident_node(inout prog, w.by)]
+            w.len = tc_keep(inout prog, "__len", tc_call_node(inout prog, count, args), "usize", line, inout before)
+        }
+    }
+    walks.push(w)
+    return walks.len() - 1
+}
+
+// The value of a walk at step `at`, a variable. Statements that work out other places go to `inner`.
+fn tc_walk_item(inout prog: Program, inout cx: TcCx, walks: Vec<TcWalk>, i: usize, at: str, line: i64, inout inner: Vec<i64>) -> i64 uses [Alloc] {
+    let w = walks[i]
+    let here = tc_ident_node(inout prog, at)
+    if w.kind == "list" {
+        let item = p_make_expr_index(inout prog, tc_ident_node(inout prog, w.from), here)
+        // Every step is below the length of the list, which nothing can change.
+        prog.exprs[usize.from_i64(item)].bool_val = true
+        return item
+    }
+    if w.kind == "range" {
+        let t = w.ty
+        let wide = if t.starts_with("u") { "u64" } else { "i64" }
+        let sum = if t == wide { f"a + {t}.from_usize(i)" } else if t == "usize" { "a + i" } else { f"{t}.from_{wide}({wide}.from_{t}(a) + {wide}.from_usize(i))" }
+        let nth = tc_make_fn(inout prog, inout cx, f"nth:{t}", f"fn @(a: {t}, i: usize) -> {t} {{ return {sum} }}")
+        return tc_call_node(inout prog, nth, [tc_ident_node(inout prog, w.from), here])
+    }
+    if w.kind == "enumerate" || w.kind == "zip" {
+        let first = if w.kind == "zip" { tc_walk_item(inout prog, inout cx, walks, w.of, at, line, inout inner) } else { here }
+        let second = tc_walk_item(inout prog, inout cx, walks, if w.kind == "zip" { w.other } else { w.of }, at, line, inout inner)
+        return p_make_expr_struct_lit(inout prog, p_tuple_name(inout prog, 2), p_append_field_inits(inout prog, [FieldInit(name: "f0", expr: first), FieldInit(name: "f1", expr: second)]))
+    }
+    if w.kind == "" {
+        return tc_ident_node(inout prog, "")
+    }
+    let mut place = p_make_expr_binary(inout prog, "*", here, tc_ident_node(inout prog, w.by))
+    if w.kind == "rev" {
+        let last = p_make_expr_binary(inout prog, "-", tc_ident_node(inout prog, w.len), tc_int_node(inout prog, 1))
+        place = p_make_expr_binary(inout prog, "-", last, here)
+    }
+    let there = tc_keep(inout prog, "__place", place, "usize", line, inout inner)
+    return tc_walk_item(inout prog, inout cx, walks, w.of, there, line, inout inner)
+}
+
+// Puts `ids` in the place of the statement, as a block of its own.
+fn tc_put_block(inout prog: Program, sid: i64, ids: Vec<i64>) uses [Alloc] {
+    let line = prog.stmts[usize.from_i64(sid)].line
+    let whole = p_append_stmt_ids(inout prog, ids)
+    let block = p_make_stmt_simple(inout prog, StmtKind.StmtIf, p_make_expr_bool(inout prog, true), line)
+    prog.stmts[usize.from_i64(block)].then_start = whole.start
+    prog.stmts[usize.from_i64(block)].then_len = whole.len
+    prog.stmts[usize.from_i64(sid)] = prog.stmts[usize.from_i64(block)]
+}
+
+// `for (i, x) in xs.enumerate()` and its kind become a loop over the numbers of the steps.
+fn tc_loop_over_walk(inout prog: Program, inout cx: TcCx, sid: i64) -> bool uses [Alloc] {
+    let s = prog.stmts[usize.from_i64(sid)]
+    let errs = cx.errs.len()
+    let mut walks: Vec<TcWalk> = Vec.new()
+    let mut outer: Vec<i64> = Vec.new()
+    let top = tc_walk(inout prog, inout cx, s.expr, s.line, inout walks, inout outer)
+    if cx.errs.len() > errs {
+        return false
+    }
+    let at = p_numbered("__at", i64.from_usize(prog.stmts.len()))
+    let mut inner: Vec<i64> = Vec.new()
+    prog.cur_pos = prog.expr_pos[usize.from_i64(s.expr)]
+    let item = tc_walk_item(inout prog, inout cx, walks, top, at, s.line, inout inner)
+    inner.push(p_make_let(inout prog, s.name, false, item, s.line))
+    for i in 0..s.then_len {
+        inner.push(prog.stmt_ids[usize.from_i64(s.then_start + i)])
+    }
+    let body = p_append_stmt_ids(inout prog, inner)
+    let each = p_make_stmt_simple(inout prog, StmtKind.StmtForRange, tc_int_node(inout prog, 0), s.line)
+    prog.stmts[usize.from_i64(each)].name = at
+    prog.stmts[usize.from_i64(each)].idx_expr = tc_ident_node(inout prog, walks[top].len)
+    prog.stmts[usize.from_i64(each)].then_start = body.start
+    prog.stmts[usize.from_i64(each)].then_len = body.len
+    prog.stmts[usize.from_i64(each)].arm_start = s.arm_start
+    prog.stmts[usize.from_i64(each)].arm_len = s.arm_len
+    outer.push(each)
+    tc_put_block(inout prog, sid, outer)
+    return true
+}
+
+// `for x in it`, where `it` has a method `next` that gives an `Option`, asks for values until `None`.
+fn tc_loop_over_next(inout prog: Program, sid: i64) uses [Alloc] {
+    let s = prog.stmts[usize.from_i64(sid)]
+    let it = p_numbered("__it", i64.from_usize(prog.stmts.len()))
+    let next = p_make_expr_call(inout prog, ExprKind.ExprMethod, tc_ident_node(inout prog, it), "next", IdRange(start: 0, len: 0))
+    let stop = p_append_stmt_ids(inout prog, [p_make_stmt_simple(inout prog, StmtKind.StmtBreak, -1, s.line)])
+    let bound = p_add_pat(inout prog, if s.name == "_" { 0 } else { 8 }, "", s.name, 0, Vec.new())
+    let mut some = ast_arm_of_pat(inout prog, p_add_pat(inout prog, 6, "", "", 0, [bound]))
+    some.body_start = s.then_start
+    some.body_len = s.then_len
+    let mut none = ast_arm_of_pat(inout prog, p_add_pat(inout prog, 7, "", "", 0, Vec.new()))
+    none.body_start = stop.start
+    none.body_len = stop.len
+    let arms = p_append_match_arms(inout prog, [some, none])
+    let ask = p_make_stmt_simple(inout prog, StmtKind.StmtMatch, next, s.line)
+    prog.stmts[usize.from_i64(ask)].arm_start = arms.start
+    prog.stmts[usize.from_i64(ask)].arm_len = arms.len
+    let body = p_append_stmt_ids(inout prog, [ask])
+    let each = p_make_stmt_simple(inout prog, StmtKind.StmtWhile, p_make_expr_bool(inout prog, true), s.line)
+    prog.stmts[usize.from_i64(each)].then_start = body.start
+    prog.stmts[usize.from_i64(each)].then_len = body.len
+    prog.stmts[usize.from_i64(each)].arm_start = s.arm_start
+    prog.stmts[usize.from_i64(each)].arm_len = s.arm_len
+    tc_put_block(inout prog, sid, [p_make_let(inout prog, it, true, s.expr, s.line), each])
+}
+
+// Whether values of type `ty` have `next(inout self) -> Option<T>`.
+fn tc_has_next(prog: Program, cx: TcCx, ty: str) -> bool uses [Alloc] {
+    if chk_has_str(cx.tparams, ty) {
+        return tc_head(tc_bound_method(prog, cx, ty, "next")) == "Option"
+    }
+    let at = tc_lookup(cx.fns, f"{tc_head(ty)}__next")
+    return at >= 0 && prog.fns[usize.from_i64(at)].param_len == 1 && prog.params[usize.from_i64(prog.fns[usize.from_i64(at)].param_start)].is_inout && tc_head(tc_ty(prog, prog.fns[usize.from_i64(at)].ret_ty)) == "Option"
+}
+
+// `P(..p, x: 1)` is `P` with the fields of `p` that are not given again.
+fn tc_fill_fields(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    let from = prog.field_inits[usize.from_i64(e.field_init_start)].expr
+    let ty = tc_expr(inout prog, inout cx, from, expected)
+    let sidx = tc_lookup(cx.structs, e.name)
+    if tc_head(ty) != e.name || sidx < 0 {
+        if ty != "?" {
+            tc_err(prog, inout cx, from, f"E_TYPE_MISMATCH: '..' in {e.name}(...) needs a {e.name}, found {tc_show(ty)}")
+        }
+        return "?"
+    }
+    let s = prog.structs[usize.from_i64(sidx)]
+    if s.is_unique {
+        tc_err(prog, inout cx, from, f"E_TYPE_MISMATCH: '..' would copy fields of the unique {e.name}")
+        return "?"
+    }
+    let line = cx.line
+    let mut before: Vec<i64> = Vec.new()
+    let name = tc_keep(inout prog, "__old_value", from, "", line, inout before)
+    let mut inits: Vec<FieldInit> = Vec.new()
+    let mut given: Vec<String> = Vec.new()
+    for i in 1..e.field_init_len {
+        let init = prog.field_inits[usize.from_i64(e.field_init_start + i)]
+        given.push(init.name)
+        inits.push(init)
+    }
+    prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+    for i in 0..s.field_len {
+        let f = prog.fields[usize.from_i64(s.field_start + i)]
+        if !chk_has_str(given, f.name) {
+            let part = p_make_expr_field(inout prog, tc_ident_node(inout prog, name), f.name)
+            inits.push(FieldInit(name: f.name, expr: part))
+        }
+    }
+    let lit = tc_copy(inout prog, expr_id)
+    let range = p_append_field_inits(inout prog, inits)
+    prog.exprs[usize.from_i64(lit)].field_init_start = range.start
+    prog.exprs[usize.from_i64(lit)].field_init_len = range.len
+    let steps = p_append_stmt_ids(inout prog, before)
+    tc_replace(inout prog, expr_id, p_make_expr_node(inout prog, ExprKind.ExprBlock, lit, -1, steps.start, steps.len))
+    return tc_expr_ty(inout prog, inout cx, expr_id, expected)
 }
 
 // Atomic operations work on the static itself, not on a copy of it.
@@ -4577,6 +4906,22 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
         },
         ExprKind.ExprIndex => {
             let base = tc_expr(inout prog, inout cx, e.left, "?")
+            if tc_head(base) == "Map" && tc_is_known(base) {
+                // `m[k]` is the value of a key that has to be there. It says where when it is not.
+                let k = tc_arg0(base)
+                let mut steps: Vec<i64> = Vec.new()
+                let key = tc_keep(inout prog, "__key", e.right, if tc_is_text(k) { "" } else { k }, cx.line, inout steps)
+                let mut p = p_new(f"match 0 {{ Some(__v) => __v, None => panic(f\"the map has no key {{{key}}}\") }}")
+                let found = p_parse_expr(inout p, inout prog, true)
+                let get = p_append_expr_ids(inout prog, [tc_ident_node(inout prog, key)])
+                prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+                prog.exprs[usize.from_i64(found)].left = p_make_expr_call(inout prog, ExprKind.ExprMethod, e.left, "get", get)
+                let before = p_append_stmt_ids(inout prog, steps)
+                let block = p_make_expr_node(inout prog, ExprKind.ExprBlock, found, -1, before.start, before.len)
+                prog.exprs[usize.from_i64(block)].name = "of a Map"
+                tc_replace(inout prog, expr_id, block)
+                return tc_expr_ty(inout prog, inout cx, expr_id, expected)
+            }
             tc_want(inout prog, inout cx, e.right, "#", "E_TYPE_MISMATCH", "an index")
             if ast_str_eq(tc_head(base.as_str()), "Mmio") && tc_arg0(base.as_str()).as_str().starts_with("[") {
                 let arr = tc_args(tc_arg0(base.as_str()).as_str())
@@ -4777,6 +5122,9 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 prog.stmts[usize.from_i64(sid)].field_name = "inout".to_string()
                 prog.stmts[usize.from_i64(sid)].is_mut = true
             }
+            if prog.stmts[usize.from_i64(sid)].field_name == "inout" && prog.stmts[usize.from_i64(sid)].is_mut {
+                tc_write(inout prog, inout cx, s.expr)
+            }
             if s.has_ty {
                 let want = tc_ty(prog, s.ty)
                 tc_no_cell(prog, inout cx, s.expr, want.as_str())
@@ -4827,6 +5175,16 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
         StmtKind.StmtIndexAssign => {
             let base = tc_expr(inout prog, inout cx, s.target_expr, "?")
             tc_write(inout prog, inout cx, s.target_expr)
+            if tc_head(base) == "Map" {
+                // `m[k] = v` puts the value in, whether the key was there or not.
+                let put = p_append_expr_ids(inout prog, [s.idx_expr, s.expr])
+                prog.cur_pos = prog.expr_pos[usize.from_i64(s.idx_expr)]
+                let call = p_make_expr_call(inout prog, ExprKind.ExprMethod, s.target_expr, "insert", put)
+                let does = p_make_let(inout prog, "_", false, call, s.line)
+                prog.stmts[usize.from_i64(sid)] = prog.stmts[usize.from_i64(does)]
+                tc_stmt(inout prog, inout cx, sid)
+                return
+            }
             tc_want(inout prog, inout cx, s.idx_expr, "#", "E_TYPE_MISMATCH", "an index")
             let head = tc_head(base.as_str())
             let mut want = "?".to_string()
@@ -4864,6 +5222,17 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
             tc_pop_to(inout cx, saved)
         },
         StmtKind.StmtForEach => {
+            if tc_walks(inout prog, inout cx, s.expr) {
+                if tc_loop_over_walk(inout prog, inout cx, sid) {
+                    tc_stmt(inout prog, inout cx, sid)
+                } else {
+                    let saved = cx.vars.len()
+                    tc_push(inout cx, s.name, "?")
+                    tc_block(inout prog, inout cx, s.then_start, s.then_len)
+                    tc_pop_to(inout cx, saved)
+                }
+                return
+            }
             let base = tc_expr(inout prog, inout cx, s.expr, "?")
             let head = tc_head(base.as_str())
             let mut elem = "?".to_string()
@@ -4872,10 +5241,19 @@ fn tc_stmt(inout prog: Program, inout cx: TcCx, sid: i64) uses [Alloc] {
                 tc_stmt(inout prog, inout cx, sid)
                 return
             }
+            if tc_has_next(prog, cx, base) {
+                if chk_is_unique_struct_name(prog, head) {
+                    tc_err(prog, inout cx, s.expr, f"E_TYPE_MISMATCH: 'for' would use up the unique {tc_show(base)}; call 'next' in a 'while'")
+                    return
+                }
+                tc_loop_over_next(inout prog, sid)
+                tc_stmt(inout prog, inout cx, sid)
+                return
+            }
             if ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[") {
                 elem = tc_arg0(base.as_str())
             } else if !tc_eq(base, "?") {
-                tc_err(prog, inout cx, s.expr, tc_cat("E_TYPE_MISMATCH: 'for' cannot go over ", tc_show(base.as_str()), "", "", ""))
+                tc_err(prog, inout cx, s.expr, tc_cat("E_TYPE_MISMATCH: 'for' cannot go over ", tc_show(base.as_str()), if tc_lookup(cx.structs, head) >= 0 { "; a method 'next(inout self)' that gives an Option makes it possible" } else { "" }, "", ""))
             }
             tc_clauses(inout prog, inout cx, s.arm_start, s.arm_len, "'invariant'")
             let saved = cx.vars.len()

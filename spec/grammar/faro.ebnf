@@ -253,17 +253,23 @@ stmt
     = let_stmt
     | return_stmt
     | fail_stmt
-    | 'break'
-    | 'continue'
+    | 'break' jump_label_opt
+    | 'continue' jump_label_opt
     | while_stmt
     | for_stmt
+    | '@' IDENT labelled_loop
     | with_stmt
+    | fn_decl
     | expr assign_opt
     ;
 
 let_stmt = 'let' mut_opt pattern type_annot_opt '=' expr ;
 
 type_annot_opt = ':' type | EMPTY ;
+
+jump_label_opt = '@' IDENT | EMPTY ;
+
+labelled_loop = while_stmt | for_stmt ;
 
 return_stmt = 'return' opt_expr ;
 
@@ -339,7 +345,7 @@ cmp_tail
 
 range_expr = bitor_expr range_tail ;
 
-range_tail = '..' bitor_expr | EMPTY ;
+range_tail = '..' bitor_expr | '..=' bitor_expr | EMPTY ;
 
 bitor_expr = bitxor_expr bitor_tail ;
 
@@ -396,6 +402,8 @@ postfix_tail
 
 postfix_dot
     = IDENT
+    | INT_LIT
+    | FLOAT_LIT
     | 'await'
     ;
 
@@ -459,8 +467,8 @@ guard_opt = 'if' expr | EMPTY ;
 arm_body
     = 'fail' expr
     | 'return' opt_expr
-    | 'break'
-    | 'continue'
+    | 'break' jump_label_opt
+    | 'continue' jump_label_opt
     | expr
     ;
 
@@ -472,6 +480,7 @@ arg_after_comma = arg arg_list_tail | EMPTY ;
 
 arg
     = 'inout' expr
+    | '..' expr
     | IDENT arg_after_ident
     | closure
     | expr_no_ident_start

@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `to_string()` works on every value but `unique` ones, also in generic functions: `Point(x: 3, y: 4)`, `[Some(1), None]`, `{"a": 1}`. Texts inside a value are in quotes. A `to_string` method of your own comes first.
 - Patterns of `match`: several with `|`, ranges (`1..=5`, `'a'..='z'`), conditions (`n if n > 2 =>`) and the fields of a struct (`Point(x, y: 0)`, `Point(x, ..)`). The check that a `match` covers everything counts ranges, so `0..=255` is every `u8`.
 - A trait can write methods itself, which an `impl` may leave out. `Self` is the type of the `impl`, in types, values and patterns.
+- `for x in it` works for every type with `next(inout self) -> Option<T>`. After `in`, a list or a range in parentheses can have `.enumerate()`, `.rev()`, `.step(n)` and `.zip(other)`; none of them makes a new list.
+- `@rows for ...` gives a loop a name, and `break @rows` and `continue @rows` reach it from the loops inside.
+- `m[k]` reads and `m[k] = v` sets a value of a `Map`. A key that is not there stops the program and is in the message.
+- `t.0` for the parts of a tuple, `let (a, b): (u8, str) = ...`, `Point(..p, x: 3)` for a copy with some other fields, and functions inside of functions.
 - Operators for your own structs and enums: `impl Add for Money`, and `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Eq` and `Ord`. Generic functions, lists and `faroc verify` use them too.
 - Types that contain themselves: `enum Expr { Num(i64), Add(Expr, Expr) }`, `struct Node { next: Option<Node> }`. Making a list of a million such values and dropping it does not use up the stack.
 - The Wasm and native backends compile contracts with `forall` and `exists`.
@@ -30,7 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `invariant` on `for i in a..=b`, `for x in list` and `for inout x in list`.
 - `faroc verify` proves invariants inside closures that use variables from outside. A closure has no `require`, so one that does not hold for every such value is skipped, not failed.
 - Every error of `faroc check` and `faro_check` has a `code` (`E_TYPE_MISMATCH`), which stays the same when its text changes. Errors of the parser have `E_SYNTAX`.
-- Rust written out of habit (`&x`, `Vec::new()`, `println!`, `.clone()`, `if let`, `a += 1`, lifetimes and 13 more) gets an error of its own, `E_RUSTISM_*`, that says what Faro has instead.
+- Rust written out of habit (`&x`, `Vec::new()`, `println!`, `.clone()`, `if let`, `a += 1`, lifetimes and 14 more) gets an error of its own, `E_RUSTISM_*`, that says what Faro has instead.
 - `faroc check` and `faro_check` say with an error which edit mends it (`verified_patches`), and whether the whole program is correct after it. Editors offer the same edits, now for syntax errors too.
 - `faroc test --verify` runs each contract on random inputs, shows one that breaks it, and tells how many wrong versions of the function the contract and the tests catch, and which not. `faroc audit --verify` shows the result.
 - `faroc test --json` reports a failed test and errors of the compiler as JSON too.

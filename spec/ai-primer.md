@@ -50,7 +50,11 @@ Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@expo
 - `inout x: T`: exclusive mutable borrow. **Caller MUST write `inout`** at the call site: `debit(inout acc, 100)`. Method receiver `inout self` requires a `let mut` receiver (no call-site keyword).
 - `take x: T`: moves ownership into callee. **Caller does NOT write `take`.** Needed for `unique` values only.
 - **Exclusivity**: never pass the same root place as `inout` alongside another borrow of that root (`swap(inout v[i], inout v[j])` is rejected; use `v.swap(i, j)`).
-- **Built-in `for`**: `for x in xs` binds each element; `for (k, v) in map` each entry; `for inout x in xs` changes the elements in place; `for i in 0..n`.
+- **Built-in `for`**: `for x in xs` binds each element; `for (k, v) in map` each entry; `for inout x in xs` changes the elements in place; `for i in 0..n`. Own types: `for x in it` calls `next(inout self) -> Option<T>` until `None`.
+- **After `in`** a list or `(a..b)` can have `.enumerate()`, `.rev()`, `.step(n)`, `.zip(ys)`: `for (i, x) in xs.enumerate()`, `for i in (0..n).rev()`. They make no list.
+- **Labels**: `@rows for r in rows { for c in r { if c == 0 { continue @rows } } }`, also `break @rows`.
+- **Maps**: `m[k] = v` sets, `m[k]` traps without the key (`m.get(k)` gives an `Option`). A value inside does not change in place: copy, change, put back.
+- **Tuples**: `t.0`, `let (a, b): (u8, str) = t`. **Copy with other fields**: `P(..p, x: 3)`. A `fn` inside a `fn` sees no variables around it.
 
 ### Views (Zero Lifetime Annotations)
 

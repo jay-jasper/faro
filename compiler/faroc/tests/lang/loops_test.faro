@@ -1,0 +1,276 @@
+// What a `for` can go over, jumps out of several loops, functions inside of functions, and the
+// short forms for tuples, structs and maps.
+
+struct Countdown {
+    n: i64,
+}
+
+impl Countdown {
+    fn next(inout self) -> Option<i64> {
+        if self.n == 0 {
+            return None
+        }
+        self.n = self.n - 1
+        return Some(self.n)
+    }
+}
+
+struct Words {
+    text: String,
+    at: usize,
+}
+
+impl Words {
+    fn next(inout self) -> Option<String> {
+        if self.at >= self.text.len() {
+            return None
+        }
+        let from = self.at
+        while self.at < self.text.len() && self.text.byte_at(self.at) != 0x20 {
+            self.at = self.at + 1
+        }
+        let word = self.text.slice(from, self.at).to_string()
+        self.at = self.at + 1
+        return Some(word)
+    }
+}
+
+trait Source {
+    fn next(inout self) -> Option<i64>
+}
+
+struct Twos {
+    left: i64,
+}
+
+impl Source for Twos {
+    fn next(inout self) -> Option<i64> {
+        self.left = self.left - 1
+        return if self.left < 0 { None } else { Some(2) }
+    }
+}
+
+fn total<T: Source>(from: T) -> i64 {
+    let mut sum = 0
+    for n in from {
+        sum = sum + n
+    }
+    return sum
+}
+
+struct Point {
+    x: i64,
+    y: i64,
+    name: String,
+}
+
+struct Pair<T> {
+    a: T,
+    rest: Vec<T>,
+}
+
+fn origin() -> Point {
+    return Point(x: 0, y: 0, name: "origin")
+}
+
+enum Color {
+    Red,
+    Blue,
+}
+
+fn at<K>(m: Map<K, i64>, k: K) -> i64 {
+    return m[k]
+}
+
+@test
+fn own_types_with_next() {
+    let mut seen: Vec<i64> = Vec.new()
+    let from = Countdown(n: 6)
+    for n in from {
+        if n == 4 {
+            continue
+        }
+        if n == 1 {
+            break
+        }
+        seen.push(n)
+    }
+    assert(seen == [5, 3, 2] && from.n == 6)
+    let mut words: Vec<String> = Vec.new()
+    for w in Words(text: "ab cd e", at: 0) {
+        words.push(w)
+    }
+    assert(words == ["ab", "cd", "e"])
+    assert(total(Twos(left: 4)) == 8)
+}
+
+@test
+fn steps_over_lists() {
+    let xs = ["a", "b", "c", "d", "e"]
+    let mut out = StringBuilder.new()
+    for (i, x) in xs.enumerate() {
+        out.push_str(f"{i}{x} ")
+    }
+    for x in xs.rev() {
+        out.push_str(x)
+    }
+    for (i, x) in xs.enumerate().rev().step(2) {
+        out.push_str(f" {i}{x}")
+    }
+    for (a, (i, b)) in xs.rev().zip(xs.enumerate()).step(4) {
+        out.push_str(f" {a}{i}{b}")
+    }
+    for (x, n) in xs.zip((7..9)) {
+        out.push_str(f" {x}{n}")
+    }
+    assert(out.finish() == "0a 1b 2c 3d 4e edcba 4e 2c 0a e0a a4e a7 b8")
+    let none: Vec<i64> = Vec.new()
+    for (_, _) in none.enumerate().rev() {
+        assert(false)
+    }
+}
+
+@test
+fn steps_over_ranges() {
+    let mut seen: Vec<i64> = Vec.new()
+    for i in (0..3).rev() {
+        seen.push(i)
+    }
+    for i in (0..=10).step(5) {
+        seen.push(i)
+    }
+    for i in (0..=10).rev().step(4) {
+        seen.push(i)
+    }
+    for i in (5..2).rev() {
+        seen.push(i)
+    }
+    assert(seen == [2, 1, 0, 0, 5, 10, 10, 6, 2])
+    let mut bytes: Vec<u8> = Vec.new()
+    let top: u8 = 255
+    for b in (253..=top).rev() {
+        bytes.push(b)
+    }
+    assert(bytes == [255, 254, 253])
+    let low: i8 = -128
+    let mut sum = 0
+    let mut count = 0
+    for i in (low..=127).rev() {
+        sum = sum + i64.from_i8(i)
+        count = count + 1
+    }
+    assert(sum == -128 && count == 256)
+}
+
+@test
+fn jumps_with_a_label() {
+    let mut seen: Vec<i64> = Vec.new()
+    @rows for i in 0..5 {
+        for j in 0..5 {
+            if j == 2 {
+                continue @rows
+            }
+            if i == 3 {
+                break @rows
+            }
+            seen.push(i * 10 + j)
+        }
+        assert(false)
+    }
+    assert(seen == [0, 1, 10, 11, 20, 21])
+    let mut n = 0
+    @a while true {
+        @b while true {
+            for k in 0..9 {
+                n = n + 1
+                if k == 1 && n < 10 {
+                    continue @a
+                }
+                if n > 20 {
+                    break @a
+                }
+                match n {
+                    12 => break @b,
+                    15..=20 => { continue @b },
+                    _ => {},
+                }
+            }
+        }
+        n = n + 100
+    }
+    assert(n == 113)
+}
+
+@test
+fn functions_inside_of_functions() {
+    assert(fact(5) == 120 && twice(4) == 8)
+    fn fact(n: i64) -> i64 {
+        return if n < 2 { 1 } else { n * fact(n - 1) }
+    }
+    fn twice(n: i64) -> i64 {
+        let double = |x: i64| x * 2
+        return double(n)
+    }
+    if true {
+        assert(twice(4) == 4)
+        fn twice(n: i64) -> i64 {
+            return n
+        }
+    }
+    let fact = 3
+    assert(fact == 3 && count_of(["a", "b"]) == 2)
+}
+
+fn count_of<T>(xs: Vec<T>) -> usize {
+    fn len<U>(xs: Vec<U>) -> usize {
+        return xs.len()
+    }
+    return len(xs)
+}
+
+@test
+fn parts_of_tuples() {
+    let t = (1, "two", (3.5, true))
+    assert(t.0 == 1 && t.1 == "two" && t.2.0 == 3.5 && t.2.1)
+    let mut u = (1, [1, 2])
+    u.0 = 7
+    u.1.push(3)
+    u.1[0] = u.0 + 2
+    assert(u == (7, [9, 2, 3]))
+    let (a, (b, _)): (u8, (i32, str)) = (255, (2, "x"))
+    assert(a == 255 && b == 2)
+}
+
+@test
+fn structs_from_others() {
+    let p = Point(x: 1, y: 2, name: "p")
+    let q = Point(..p, x: 3)
+    assert(q == Point(x: 3, y: 2, name: "p") && p.x == 1 && Point(..q) == q)
+    assert(Point(..origin(), name: "o").name == "o")
+    assert(Pair(..Pair(a: "x", rest: ["y"]), a: "w") == Pair(a: "w", rest: ["y"]))
+}
+
+@test
+fn maps_with_brackets() {
+    let mut m: Map<String, i64> = Map.new()
+    m["a"] = 1
+    m["b"] = m["a"] + 1
+    m["a"] = m["b"] * 5
+    assert(m["a"] == 10 && m.len() == 2 && at(m, "b") == 2)
+    let mut lists: Map<u8, Vec<i64>> = Map.new()
+    lists[3] = [1, 2]
+    assert(lists[3][1] == 2)
+    let mut count: Map<char, i64> = Map.new()
+    for c in "hello".chars() {
+        count[c] = match count.get(c) {
+            Some(n) => n + 1,
+            None => 1,
+        }
+    }
+    assert(count['l'] == 2 && count.len() == 4)
+    let mut colors: Map<Color, i64> = Map.new()
+    colors[Color.Blue] = 4
+    let mut all = [colors]
+    all[0][Color.Red] = 5
+    assert(all[0].len() == 2 && colors.len() == 1 && at(colors, Color.Blue) == 4)
+}

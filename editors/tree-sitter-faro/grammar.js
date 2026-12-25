@@ -115,7 +115,11 @@ function makeExprRules(suffix, exprFn, allowStruct) {
     [name('field_expression')]: ($) =>
       prec(
         PREC.POSTFIX,
-        seq(field('value', exprFn($)), '.', field('field', $.identifier)),
+        seq(
+          field('value', exprFn($)),
+          '.',
+          field('field', choice($.identifier, $.tuple_index)),
+        ),
       ),
 
     [name('await_expression')]: ($) =>
@@ -612,6 +616,7 @@ module.exports = grammar({
         $.for_statement,
         $.loop_statement,
         $.with_statement,
+        $.function_item,
         $.expression_statement,
       ),
 
@@ -630,14 +635,22 @@ module.exports = grammar({
 
     fail_statement: ($) => seq('fail', field('value', $._expression)),
 
-    break_statement: (_) => 'break',
+    break_statement: ($) =>
+      prec.right(seq('break', optional(field('label', $.loop_label)))),
 
-    continue_statement: (_) => 'continue',
+    continue_statement: ($) =>
+      prec.right(seq('continue', optional(field('label', $.loop_label)))),
+
+    loop_label: ($) => seq('@', $.identifier),
+
+    // `t.0`, and `t.0.1` for a tuple in a tuple.
+    tuple_index: (_) => token.immediate(/[0-9]+(\.[0-9]+)?/),
 
     defer_statement: ($) => seq('defer', $._statement),
 
     while_statement: ($) =>
       seq(
+        optional(field('label', $.loop_label)),
         'while',
         field('condition', $._expression_no_struct),
         repeat($.loop_clause),
@@ -652,6 +665,7 @@ module.exports = grammar({
 
     for_statement: ($) =>
       seq(
+        optional(field('label', $.loop_label)),
         'for',
         optional('inout'),
         field('pattern', $._pattern),
@@ -703,7 +717,7 @@ module.exports = grammar({
 
     arguments: ($) => seq('(', commaSepTrailing($._argument), ')'),
 
-    _argument: ($) => choice($.named_argument, $.inout_argument, $._expression),
+    _argument: ($) => choice($.named_argument, $.inout_argument, $.rest_argument, $._expression),
 
     named_argument: ($) =>
       seq(
@@ -714,6 +728,9 @@ module.exports = grammar({
       ),
 
     inout_argument: ($) => seq('inout', $._expression),
+
+    // `P(..p, x: 3)`: the fields that are left come from `p`.
+    rest_argument: ($) => seq('..', $._expression),
 
     struct_literal: ($) =>
       seq(

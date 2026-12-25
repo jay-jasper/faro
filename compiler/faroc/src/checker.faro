@@ -2088,7 +2088,7 @@ fn chk_check_name(prog: Program, inout ctx: ChkCtx, name: str, role: i64, line: 
     if role == 1 && (chk_is_known_named_type(prog, name) || chk_is_cap_namespace(name) || ast_str_eq(name, "Task") || cg_type_kind_from_name(name) != TypeKind.TyNamed) {
         return
     }
-    if role == 2 && (chk_is_builtin_fn(name) || chk_is_known_named_type(prog, name)) {
+    if role == 2 && (name == "__range" || chk_is_builtin_fn(name) || chk_is_known_named_type(prog, name)) {
         return
     }
     if ast_str_eq(name, "move") {

@@ -126,6 +126,8 @@
 (field_initializer name: (identifier) @property)
 (named_argument name: (identifier) @property)
 (field_expression field: (identifier) @property)
+(field_expression field: (tuple_index) @property)
+(loop_label) @label
 (parameter pattern: (identifier) @variable.parameter)
 (closure_parameter pattern: (identifier) @variable.parameter)
 

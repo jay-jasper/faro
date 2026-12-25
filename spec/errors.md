@@ -786,6 +786,30 @@ fn sum(v: Vec<i64>) -> i64 {
 fn main() { }
 ```
 
+## E_RUSTISM_LABEL
+
+A label starts with `@` and has no `:` after it, also in `break @rows` and `continue @rows`.
+
+Wrong:
+
+```faro
+fn main() {
+    'rows: for i in 0..3 {
+        break 'rows
+    }
+}
+```
+
+Right:
+
+```faro
+fn main() {
+    @rows for i in 0..3 {
+        break @rows
+    }
+}
+```
+
 ## E_RUSTISM_LIFETIME
 
 There are no lifetimes. A type that holds a `str` or a `Slice` is a `view struct`.

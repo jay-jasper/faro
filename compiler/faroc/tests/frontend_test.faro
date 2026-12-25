@@ -1236,6 +1236,8 @@ fn test_lsp_m5_symbols_refs_and_code_actions() {
     assert(syms.as_str().contains("\"name\":\"Show\",\"kind\":11"))
     assert(syms.as_str().contains("\"name\":\"calc\",\"kind\":12"))
     assert(syms.as_str().contains("\"line\":3,\"character\":7"))
+    let inside = lsp_document_symbols_json("fn main() {\n    let t = (1, 2)\n    fn one() -> i64 { return t.0 }\n}\n")
+    assert(inside.contains("\"name\":\"one\"") && !inside.contains("Tuple") && !inside.contains("one_in_main"))
 
     let ca_src1 = "pub fn pure_bad() {\n    Io.print(\"hi\")\n}\n"
     let ca1 = lsp_code_actions_json("file:///ca1.faro", ca_src1, Map.new())
@@ -3384,6 +3386,8 @@ fn test_rustisms_and_their_fixes() {
         ("MACRO", "fn main() { println!(\"a\") }", "Delete '!'"),
         ("MACRO", "fn main() uses [Alloc] { let v = vec![1] }", "Delete 'vec!'"),
         ("COMPOUND_ASSIGN", "fn main() { let mut n = 1\n n -= 2 }", "\"replacement\":\"= n -\""),
+        ("LABEL", "fn main() { 'a: while true { break @a } }", "\"replacement\":\"@a\""),
+        ("LABEL", "fn main() { @a while true { break 'a } }", "\"replacement\":\"@a\""),
         ("LOOP", "fn main() { loop { break } }", "\"replacement\":\"while true\""),
         ("PUB_CRATE", "pub(crate) fn f() { }\nfn main() { }", "\"start\":0,\"end\":11,"),
         ("CLONE", "fn main() uses [Alloc] { let a = [1]\n let b = a.clone() }", "Delete '.clone()'"),
@@ -3430,6 +3434,49 @@ fn test_rustisms_and_their_fixes() {
     assert(ast_str_eq(helper_check_json("fn f(a: i64, b: i64) -> i64 { return a & b * -a }\nfn main() { let c = 'a'\n let mut x = 1\n x = x * 2 }").as_str(), "ok"))
     let ca = lsp_code_actions_json("file:///ca3.faro", "fn main() uses [Alloc] {\n    let v: Vec<u8> = Vec::new()\n}\n", Map.new())
     assert(ca.as_str().contains("\"title\":\"Change '::' to '.'\"") && ca.as_str().contains("{\"line\":1,\"character\":24}"))
+}
+
+@test
+fn test_loops_places_and_inner_functions() {
+    let q = "struct Q { a: i64 }\nimpl Q { fn next(inout self) -> Option<i64> { return None } }\n"
+    let map = "fn change(inout x: i64) { x = 1 }\nfn main() { let mut m: Map<i64, i64> = Map.new()\n let mut l: Map<i64, Vec<i64>> = Map.new()\n "
+    let in_place = "a value of a Map does not change in place"
+    let bad = [
+        ("a range is no value", "fn main() { let x = (0..3) }"),
+        ("'zip' needs a list or a range, found an integer", "fn main() { for x in [1].zip(3) { } }"),
+        ("'rev' makes no list", "fn main() { let a = [1].rev() }"),
+        ("'step' takes 1 argument, found 2", "fn main() { for x in [1].step(1, 2) { } }"),
+        ("'for' cannot go over Q; a method 'next(inout self)'", "struct Q { a: i64 }\nfn main() { for x in Q(a: 1) { } }"),
+        ("'for' cannot go over Q; a method 'next(inout self)'", "struct Q { a: i64 }\nimpl Q { fn next(self) -> Option<i64> { return None } }\nfn main() { for x in Q(a: 1) { } }"),
+        ("'for' would use up the unique Q", "unique struct Q { a: i64 }\nimpl Q { fn next(inout self) -> Option<i64> { return None }\n fn close(take self) { } }\nfn main() { let q = Q(a: 1)\n for a in q { }\n q.close() }"),
+        ("i64 is no tuple, so it has no part 0", String.concat(q, "fn main() { for (a, b) in Q(a: 1) { } }")),
+        ("no loop around this has the label '@b'", "fn main() { @a for i in 0..3 { break @b } }"),
+        ("no loop around this has the label '@a'", "fn main() { @a for i in 0..3 { let f = || { break @a } } }"),
+        ("a label stands before 'for' or 'while'", "fn main() { @a let x = 1 }"),
+        ("E_MISSING_RETURN", "fn f() -> i64 { @x while true { while true { break @x } } }\nfn main() { }"),
+        ("'..' in P(...) needs a P, found an integer", "struct P { x: i64 }\nfn main() { let p = P(..3, x: 1) }"),
+        ("'..' would copy fields of the unique P", "unique struct P { x: i64 }\nimpl P { fn close(take self) { } }\nfn main() { let p = P(x: 1)\n let q = P(..p)\n p.close()\n q.close() }"),
+        ("(i64, i64) has no part 2", "fn main() { let t = (1, 2)\n let x = t.2 }"),
+        ("part 1 of a tuple expects str, found an integer", "fn main() { let (a, b): (u8, str) = (1, 2) }"),
+        ("cannot change 't'", "fn main() { let t = (1, 2)\n t.0 = 3 }"),
+        ("this block already has a function 'f'", "fn main() { fn f() { }\n fn f() { } }"),
+        ("undefined name 'k'", "fn main() { let k = 3\n fn f() -> i64 { return k } }"),
+        ("undefined function 'f'", "fn main() { fn f() { } }\nfn g() { f() }"),
+        ("undefined function 'f'", "fn main() { if true { fn f() { } }\n f() }"),
+        ("cannot change 'm'", "fn main() { let m: Map<i64, i64> = Map.new()\n m[1] = 3 }"),
+        ("expects i64, found str", String.concat(map, "m[\"x\"] = 3 }")),
+        (in_place, String.concat(map, "l[1].push(3) }")),
+        (in_place, String.concat(map, "l[1][0] = 3 }")),
+        (in_place, String.concat(map, "for inout x in l[1] { x = 2 } }")),
+        (in_place, String.concat(map, "change(inout m[1]) }")),
+    ]
+    for (text, src) in bad {
+        let json = helper_check_json(src)
+        if !json.contains(text) {
+            println(String.concat([src, "\n", json]))
+            assert(false)
+        }
+    }
 }
 
 @test

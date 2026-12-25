@@ -901,13 +901,14 @@ fn vfy_show(ctx: VfyCtx, v: VfyVal, depth: i64, vals: Vec<String>, inout terms: 
         let head = tc_head(v.ty.as_str())
         let is_builtin = ast_str_eq(head, "Option") || ast_str_eq(head, "Result")
         let is_struct = ast_str_eq(c.name.as_str(), "mk")
-        sb.push_str(if is_builtin { "" } else { head })
+        let is_tuple = is_struct && head.starts_with("Tuple") && v.ty.len() > head.len() && v.ty.byte_at(head.len()) == 0x3C
+        sb.push_str(if is_tuple || is_builtin { "" } else { head })
         sb.push_str(if is_builtin || is_struct { "" } else { "." })
         sb.push_str(if is_struct { "" } else { c.name.as_str() })
         let mut i: usize = 0
         while i < c.tys.len() {
             sb.push_str(if i == 0 { "(" } else { ", " })
-            if is_struct {
+            if is_struct && !is_tuple {
                 sb.push_str(c.fields[i].as_str())
                 sb.push_str(": ")
             }
