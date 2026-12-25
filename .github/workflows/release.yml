@@ -20,19 +20,35 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
           - os: macos-latest
             target: macos-arm64
+          - os: macos-15-intel
+            target: macos-x64
+          - os: windows-2025
+            target: windows-x64
 
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
       # Without Z3 the checks of the verifier skip themselves.
       - name: Install Z3
+        if: runner.os != 'Windows'
         run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3; fi && z3 --version
 
       - name: Run full zero-Rust check suite and build release tarball
+        if: runner.os != 'Windows'
         run: make check-all && make dist
+
+      # CI runs the other tests there.
+      - name: Build release tarball on Windows
+        if: runner.os == 'Windows'
+        run: mingw32-make bootstrap verify-fixed-point test-compiler dist
 
       - name: Stage target release tarball
         env:

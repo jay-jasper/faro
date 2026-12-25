@@ -66,6 +66,7 @@ check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-
 # MinGW-w64; faroc links the same for the programs that it builds.
 ifeq ($(OS),Windows_NT)
 CC := gcc
+EXE := .exe
 LDLIBS := -static -Wl,--stack,67108864 -lws2_32 -lbcrypt -lshell32
 endif
 
@@ -639,7 +640,7 @@ test-version: build/faroc
 dist: build/faroc sbom test-version
 	@rm -rf build/faro-$(DIST_VERSION)-dist build/faro-$(DIST_VERSION)-dist.tar.gz
 	@mkdir -p build/faro-$(DIST_VERSION)-dist/bin build/faro-$(DIST_VERSION)-dist/bootstrap build/faro-$(DIST_VERSION)-dist/editors
-	cp build/faroc build/faro-$(DIST_VERSION)-dist/bin/faroc
+	cp build/faroc$(EXE) build/faro-$(DIST_VERSION)-dist/bin/
 	cp -R runtime std spec examples docs LICENSE README.md CHANGELOG.md Makefile build/faro-$(DIST_VERSION)-dist/
 	cp bootstrap/faroc.c build/faro-$(DIST_VERSION)-dist/bootstrap/faroc.c
 	cp -R editors/vscode-faro build/faro-$(DIST_VERSION)-dist/editors/vscode-faro
