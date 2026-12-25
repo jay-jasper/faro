@@ -73,9 +73,16 @@ jobs:
           PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           image='system-images;android-34;default;x86_64'
           yes | sdkmanager --install "$image" emulator platform-tools > /dev/null
+          export ANDROID_AVD_HOME="$HOME/avd" && mkdir -p "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd -n phone -k "$image"
           nohup emulator -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
-          timeout 600 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { cat emulator.log; exit 1; }
+          for _ in $(seq 200); do
+            if [ "$(adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ]; then exit 0; fi
+            if ! kill -0 $! 2> /dev/null; then break; fi
+            sleep 3
+          done
+          cat emulator.log
+          exit 1
       - run: make test-android
 
   fuzz:
