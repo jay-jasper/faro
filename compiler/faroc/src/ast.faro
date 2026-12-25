@@ -48,6 +48,8 @@ pub struct FieldDef {
     pub name: String,
     pub ty: TypeRef,
     pub is_pub: bool,
+    // Leads back to the type that has the field, so its value lives on the heap (see `tc_box`).
+    pub is_boxed: bool,
 }
 
 pub struct StructDef {
@@ -155,6 +157,16 @@ pub struct TraitMethodDef {
     pub param_len: i64,
     pub ret_ty: TypeRef,
     pub uses_caps: String,
+}
+
+// A method that a trait writes out: its tokens from `fn` on, for the types that leave it out.
+pub struct TraitDefault {
+    // Its trait is `pub`.
+    pub is_pub: bool,
+    pub trait_name: String,
+    pub name: String,
+    pub file_name: String,
+    pub tokens: Vec<Token>,
 }
 
 pub struct TraitDef {
@@ -322,6 +334,7 @@ pub struct Program {
     pub params: Vec<ParamDef>,
     pub traits: Vec<TraitDef>,
     pub trait_methods: Vec<TraitMethodDef>,
+    pub trait_defaults: Vec<TraitDefault>,
     pub impl_traits: Vec<ImplTraitRecord>,
     pub closure_caps: Vec<ClosureCap>,
     pub type_params: Vec<String>,
@@ -347,6 +360,8 @@ pub struct Program {
     pub expr_pos: Vec<i64>,
     // What the type checker found for each expression; empty where it did not look.
     pub expr_ty: Vec<String>,
+    // The fields marked `is_boxed` are lists by now.
+    pub did_box: bool,
     pub cur_pos: i64,
     pub expr_ids: Vec<i64>,
     pub field_inits: Vec<FieldInit>,
@@ -428,6 +443,7 @@ pub fn program_new() -> Program uses [Alloc] {
         params: Vec.new(),
         traits: Vec.new(),
         trait_methods: Vec.new(),
+        trait_defaults: Vec.new(),
         impl_traits: Vec.new(),
         closure_caps: Vec.new(),
         type_params: Vec.new(),
@@ -447,6 +463,7 @@ pub fn program_new() -> Program uses [Alloc] {
         exprs: Vec.new(),
         expr_pos: Vec.new(),
         expr_ty: Vec.new(),
+        did_box: false,
         cur_pos: 0,
         expr_ids: Vec.new(),
         field_inits: Vec.new(),

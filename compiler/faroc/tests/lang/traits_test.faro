@@ -1,0 +1,269 @@
+// Methods that a trait writes itself, `Self`, operators of the program's own types, and types that
+// contain themselves.
+
+trait Greet {
+    fn name(self) -> String
+
+    fn hello(self) -> String {
+        return f"hi {self.name()}"
+    }
+
+    fn twice(self, other: Self) -> String {
+        return String.concat([self.hello(), " ", other.hello()])
+    }
+}
+
+struct Cat {
+    age: i64,
+}
+
+struct Dog {
+    age: i64,
+}
+
+impl Greet for Cat {
+    fn name(self) -> String {
+        return f"cat {self.age}"
+    }
+}
+
+impl Greet for Dog {
+    fn name(self) -> String {
+        return "dog"
+    }
+
+    fn hello(self) -> String {
+        return "wuff"
+    }
+}
+
+impl Greet for i64 {
+    fn name(self) -> String {
+        return self.to_string()
+    }
+}
+
+fn greet<T: Greet>(x: T) -> String {
+    return x.twice(x)
+}
+
+struct Cell<T> {
+    v: T,
+}
+
+impl<T> Cell<T> {
+    fn of(v: T) -> Self {
+        return Self(v: v)
+    }
+
+    fn pick(self, other: Self) -> Self {
+        return match other {
+            Self(v) => Self.of(v),
+        }
+    }
+}
+
+enum Side {
+    L,
+    R,
+}
+
+impl Side {
+    fn flip(self) -> Self {
+        return match self {
+            Self.L => Self.R,
+            Side.R => Self.L,
+        }
+    }
+}
+
+struct Money {
+    cents: i64,
+    note: String,
+}
+
+impl Add for Money {
+    fn add(self, other: Self) -> Self {
+        return Money(cents: self.cents + other.cents, note: String.concat(self.note, other.note))
+    }
+}
+
+impl Eq for Money {
+    fn eq(self, other: Self) -> bool {
+        return self.cents == other.cents
+    }
+}
+
+impl Ord for Money {
+    fn cmp(self, other: Self) -> i64 {
+        return self.cents - other.cents
+    }
+}
+
+struct Complex<T> {
+    re: T,
+    im: T,
+}
+
+impl<T> Add for Complex<T> {
+    fn add(self, other: Self) -> Self {
+        return Complex(re: self.re + other.re, im: self.im + other.im)
+    }
+}
+
+impl<T> Sub for Complex<T> {
+    fn sub(self, other: Self) -> Self {
+        return Complex(re: self.re - other.re, im: self.im - other.im)
+    }
+}
+
+impl<T> Mul for Complex<T> {
+    fn mul(self, other: Self) -> Self {
+        return Complex(re: self.re * other.re - self.im * other.im, im: self.re * other.im + self.im * other.re)
+    }
+}
+
+impl<T> Neg for Complex<T> {
+    fn neg(self) -> Self {
+        return Complex(re: -self.re, im: -self.im)
+    }
+}
+
+struct Mod7 {
+    n: i64,
+}
+
+impl Div for Mod7 {
+    fn div(self, other: Self) -> Self {
+        let mut n = 0
+        while (n * other.n) % 7 != self.n {
+            n = n + 1
+        }
+        return Mod7(n: n)
+    }
+}
+
+impl Rem for Mod7 {
+    fn rem(self, other: Self) -> Self {
+        return Mod7(n: self.n % other.n)
+    }
+}
+
+fn sum<T: Add>(xs: Vec<T>) -> T {
+    let mut s = xs[0]
+    for i in 1..xs.len() {
+        s = s + xs[i]
+    }
+    return s
+}
+
+fn largest<T: Ord>(xs: Vec<T>) -> T {
+    let mut best = xs[0]
+    for x in xs {
+        if x > best {
+            best = x
+        }
+    }
+    return best
+}
+
+fn square<T>(x: T) -> T {
+    return x * x
+}
+
+fn minus<T>(x: T) -> T {
+    return -x
+}
+
+fn has<T>(xs: Vec<T>, wanted: T) -> bool {
+    for x in xs {
+        if x == wanted {
+            return true
+        }
+    }
+    return false
+}
+
+enum Expr {
+    Num(i64),
+    Plus(Expr, Expr),
+    Not(Expr),
+}
+
+fn value(e: Expr) -> i64 {
+    return match e {
+        Expr.Num(n) => n,
+        Expr.Plus(a, b) => value(a) + value(b),
+        Expr.Not(a) => -value(a),
+    }
+}
+
+struct Node {
+    value: i64,
+    next: Option<Node>,
+}
+
+fn pay(cents: i64, note: str) -> Money {
+    return Money(cents: cents, note: note)
+}
+
+@test
+fn methods_that_a_trait_writes() {
+    assert(greet(Cat(age: 3)) == "hi cat 3 hi cat 3")
+    assert(greet(Dog(age: 1)) == "wuff wuff")
+    assert(greet(7) == "hi 7 hi 7" && 8.hello() == "hi 8")
+}
+
+@test
+fn self_is_the_type_of_the_impl() {
+    assert(Cell.of(1).pick(Cell.of(2)).v == 2)
+    assert(Side.L.flip() == Side.R && Side.R.flip() == Side.L)
+}
+
+@test
+fn operators_of_own_types() {
+    let sum_of_two = pay(1, "a") + pay(2, "b")
+    assert(sum_of_two.cents == 3 && sum_of_two.note == "ab")
+    assert(pay(1, "a") == pay(1, "b") && !(pay(1, "a") != pay(1, "b")) && pay(1, "a") != pay(2, "a"))
+    assert(pay(1, "") < pay(2, "") && pay(2, "") >= pay(2, "") && !(pay(1, "") > pay(2, "")) && pay(1, "") <= pay(1, "x"))
+    assert(Complex(re: 1, im: 2) * Complex(re: 3, im: 4) - Complex(re: 1, im: 1) == Complex(re: -6, im: 9))
+    assert(-Complex(re: 1.5, im: -2.0) == Complex(re: -1.5, im: 2.0))
+    assert((Mod7(n: 3) / Mod7(n: 5)).n == 2 && (Mod7(n: 5) % Mod7(n: 3)).n == 2)
+}
+
+@test
+fn values_around_them_compare_the_same_way() {
+    assert([pay(1, "a")] == [pay(1, "b")] && Some(pay(1, "a")) != Some(pay(2, "a")))
+    assert(Cell(v: pay(1, "a")) == Cell(v: pay(1, "b")))
+}
+
+@test
+fn generic_functions_use_them() {
+    assert(sum([pay(1, "a"), pay(2, "b"), pay(3, "c")]).note == "abc" && sum([1, 2, 3]) == 6)
+    assert(sum([Complex(re: 1, im: 1), Complex(re: 2, im: 2)]) == Complex(re: 3, im: 3))
+    assert(largest([pay(1, "a"), pay(9, "b"), pay(3, "c")]).note == "b" && largest(["b", "c", "a"]) == "c")
+    assert(square(Complex(re: 0, im: 1)) == Complex(re: -1, im: 0) && square(4) == 16)
+    assert(minus(Complex(re: 1, im: 1)) == Complex(re: -1, im: -1) && minus(2.5) == -2.5)
+    assert(has([pay(1, "a")], pay(1, "z")) && !has([pay(1, "a")], pay(2, "a")))
+}
+
+@test
+fn types_that_contain_themselves() {
+    let e = Expr.Plus(Expr.Num(3), Expr.Not(Expr.Plus(Expr.Num(1), Expr.Num(1))))
+    assert(value(e) == 1 && e == e && e != Expr.Num(1))
+    assert(Expr.Not(Expr.Num(2)).to_string() == "Not(Num(2))")
+    let mut list = Node(value: 0, next: None)
+    for i in 1..=200000 {
+        list = Node(value: i, next: Some(list))
+    }
+    let mut n = 0
+    let mut at = list
+    let mut goes = true
+    while goes {
+        match at.next {
+            Some(next) => { n = n + 1; at = next },
+            None => goes = false,
+        }
+    }
+    assert(n == 200000)
+}

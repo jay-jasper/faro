@@ -2111,13 +2111,13 @@ fn lw_binary(inout prog: Program, inout cx: LwCx, expr_id: i64, e: ExprNode, ino
         let is_eq = ast_str_eq(op, "==") || ast_str_eq(op, "!=")
         let ty = lw_decl_ty(prog, cx, e.cast_ty)
         let known = parse_type_text(ty.as_str(), inout prog)
-        let key = if is_eq { ast_type_c_tag(prog, known) } else if lw_is_text(ty.as_str()) { "cmp".to_string() } else { "".to_string() }
+        let key = mono_op_key(op, ast_type_c_tag(prog, known), lw_is_text(ty))
         match prog.op_fns.get(key.as_str()) {
             Some(f) => {
                 let args = p_append_expr_ids(inout prog, lw_two(lw_one(e.left), lw_one(e.right)))
                 let call = p_make_expr_call(inout prog, ExprKind.ExprCall, -1, f, args)
                 let got = lw_call_fn(inout prog, inout cx, call, usize.from_i64(cg_find_fn_idx(prog, f.as_str())), lw_two(lw_one(e.left), lw_one(e.right)), inout buf)
-                if cx.why.len() > 0 || ast_str_eq(op, "==") {
+                if cx.why.len() > 0 || !(op == "!=" || op.starts_with("<") || op.starts_with(">")) {
                     return got
                 }
                 let zero = lw_int(inout prog, 0, TypeKind.TyI64)
@@ -2217,6 +2217,17 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
         },
         ExprKind.ExprInoutArg => return lw_expr(inout prog, inout cx, e.left, inout buf),
         ExprKind.ExprUnary => {
+            if e.cast_ty.kind == TypeKind.TyNamed {
+                let known = parse_type_text(lw_decl_ty(prog, cx, e.cast_ty), inout prog)
+                match prog.op_fns.get(mono_op_key("neg", ast_type_c_tag(prog, known), false)) {
+                    Some(f) => {
+                        let args = p_append_expr_ids(inout prog, [e.left])
+                        let call = p_make_expr_call(inout prog, ExprKind.ExprCall, -1, f, args)
+                        return lw_call_fn(inout prog, inout cx, call, usize.from_i64(cg_find_fn_idx(prog, f)), [e.left], inout buf)
+                    },
+                    None => {},
+                }
+            }
             let a = lw_scalar(inout prog, inout cx, e.left)
             return lw_one(p_make_expr_unary(inout prog, e.op.as_str(), a))
         },
@@ -2313,7 +2324,8 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             return lw_names_as_vals(inout prog, names, kinds)
         },
         ExprKind.ExprBlock => {
-            if e.op.len() > 0 {
+            // `forall` and `exists` hold their loop.
+            if e.op != "" && e.op != "forall" && e.op != "exists" {
                 lw_fail(inout cx, tc_cat("uses `", e.op.as_str(), "`", "", "").as_str())
                 return Vec.new()
             }

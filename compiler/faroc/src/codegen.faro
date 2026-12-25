@@ -11817,7 +11817,7 @@ fn mono_push_enum(src: Program, inout ms: MonoState, edef: EnumDef, name: str, t
         while fi < vdef.field_len {
             let pf = src.fields[usize.from_i64(vdef.field_start + fi)]
             let pty = mono_subst_type_ref(src, inout ms, pf.ty, tp_names, tp_args)
-            vfields.push(FieldDef(name: pf.name, ty: pty, is_pub: true))
+            vfields.push(FieldDef(name: pf.name, ty: pty, is_pub: true, is_boxed: false))
             fi = fi + 1
         }
         let fstart = i64.from_usize(ms.dst.fields.len())
@@ -11909,7 +11909,7 @@ fn mono_ensure_struct(src: Program, inout ms: MonoState, base_name: str, sub_arg
     while fi < sdef.field_len {
         let f = src.fields[usize.from_i64(sdef.field_start + fi)]
         let fty = mono_subst_type_ref(src, inout ms, f.ty, tp_names, sub_args)
-        sub_fields.push(FieldDef(name: f.name, ty: fty, is_pub: f.is_pub))
+        sub_fields.push(FieldDef(name: f.name, ty: fty, is_pub: f.is_pub, is_boxed: false))
         fi = fi + 1
     }
     let fstart = i64.from_usize(ms.dst.fields.len())
@@ -12200,19 +12200,33 @@ fn mono_append_stmt_ids(inout dst: Program, ids: Vec<i64>) -> i64 {
     return start
 }
 
-// `a op b` on values of type `ty` for which C has no operator, or -1.
+// The function in `op_fns` for `op` on values with this tag.
+fn mono_op_key(op: str, tag: str, is_text: bool) -> String {
+    for (_, method, ops) in el_operators() {
+        if ops.contains(f",{op},") {
+            return if method == "eq" { tag } else if method == "cmp" && is_text { "cmp" } else { f"{method}:{tag}" }
+        }
+    }
+    return ""
+}
+
+// `a op b` on values of type `ty` for which C has no operator, or -1. `b` is -1 for `-a`.
 fn mono_compare(src: Program, inout ms: MonoState, e: ExprNode, a: i64, b: i64, ty: TypeRef) -> i64 {
     let is_eq = ast_str_eq(e.op.as_str(), "==") || ast_str_eq(e.op.as_str(), "!=")
     let is_text = ty.kind == TypeKind.TyStr || ty.kind == TypeKind.TyString
-    let key = if is_eq { ast_type_c_tag(ms.dst, ty) } else if is_text { "cmp".to_string() } else { "".to_string() }
+    let key = mono_op_key(if b < 0 { "neg" } else { e.op }, ast_type_c_tag(ms.dst, ty), is_text)
     match src.op_fns.get(key.as_str()) {
         Some(f) => {
-            let mut ids: Vec<i64> = Vec.new()
-            ids.push(a)
-            ids.push(b)
+            let mut ids: Vec<i64> = [a]
+            if b >= 0 {
+                ids.push(b)
+            }
             let call = mono_call(inout ms, f.as_str(), ids)
             if is_eq {
                 return if ast_str_eq(e.op.as_str(), "==") { call } else { p_make_expr_unary(inout ms.dst, "!", call) }
+            }
+            if !e.op.starts_with("<") && !e.op.starts_with(">") {
+                return call
             }
             let zero = p_make_expr_int(inout ms.dst, 0, 0, "0".to_string())
             return p_make_expr_binary(inout ms.dst, e.op.as_str(), call, zero)
@@ -12319,6 +12333,12 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
     }
     if e.kind == ExprKind.ExprUnary || e.kind == ExprKind.ExprTry || e.kind == ExprKind.ExprInoutArg || e.kind == ExprKind.ExprField {
         let new_left = mono_clone_expr(src, inout ms, inout cg, e.left, type_ref_unit(), tp_names, tp_args)
+        if e.kind == ExprKind.ExprUnary && e.cast_ty.kind != TypeKind.TyUnit {
+            let made = mono_compare(src, inout ms, e, new_left, -1, mono_subst_type_ref(src, inout ms, e.cast_ty, tp_names, tp_args))
+            if made >= 0 {
+                return made
+            }
+        }
         // The statements that a failing `?` runs before it leaves.
         let release = if e.arg_len > 0 { mono_clone_stmt_range(src, inout ms, inout cg, e.arg_start, e.arg_len, tp_names, tp_args) } else { 0 }
         return ast_add_expr(inout ms.dst, ExprNode(
@@ -13348,7 +13368,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
             while fi < sdef.field_len {
                 let f = src.fields[usize.from_i64(sdef.field_start + fi)]
                 let fty = mono_subst_type_ref(src, inout ms, f.ty, empty_names, empty_args)
-                sub_fields.push(FieldDef(name: f.name, ty: fty, is_pub: f.is_pub))
+                sub_fields.push(FieldDef(name: f.name, ty: fty, is_pub: f.is_pub, is_boxed: false))
                 fi = fi + 1
             }
             let fstart = i64.from_usize(ms.dst.fields.len())

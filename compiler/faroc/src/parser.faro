@@ -22,6 +22,9 @@ struct Parser {
     scopes: Vec<String>,
     // How many `.await` there were so far.
     awaits: i64,
+    // What `Self` stands for in an `impl`; no name outside of one.
+    self_ty: TypeRef,
+    self_name: String,
 }
 
 fn p_new(text: str) -> Parser uses [Alloc] {
@@ -42,6 +45,8 @@ fn p_new(text: str) -> Parser uses [Alloc] {
         keep_uses: false,
         scopes: Vec.new(),
         awaits: 0,
+        self_ty: type_ref_unit(),
+        self_name: "",
     )
 }
 
@@ -409,6 +414,10 @@ fn p_parse_type_ref(inout p: Parser, inout prog: Program) -> TypeRef {
 fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
     let keep_uses = p.keep_uses
     p.keep_uses = false
+    if p_at_word(p, "Self") && p.self_name != "" {
+        let _ = p_bump(inout p)
+        return p.self_ty
+    }
     if p_eat(inout p, TokKind.KwStatic) {
         let mut ty = p_parse_type_ref(inout p, inout prog)
         if ty.kind != TypeKind.TyStr && ty.kind != TypeKind.TySlice {
@@ -633,7 +642,7 @@ fn p_tuple_name(inout prog: Program, n: usize) -> String {
     let mut i: i64 = 0
     while i < i64.from_usize(n) {
         let tp = p_numbered("T", i)
-        ast_push_field(inout prog, FieldDef(name: p_numbered("f", i), ty: type_ref_simple(TypeKind.TyNamed, tp.as_str()), is_pub: true))
+        ast_push_field(inout prog, FieldDef(name: p_numbered("f", i), ty: type_ref_simple(TypeKind.TyNamed, tp.as_str()), is_pub: true, is_boxed: false))
         ast_push_type_param(inout prog, tp)
         i = i + 1
     }
@@ -709,7 +718,7 @@ fn p_error_set(inout prog: Program, members: Vec<TypeRef>) -> TypeRef {
         i = 0
         while i < sorted.len() {
             let fstart = i64.from_usize(prog.fields.len())
-            ast_push_field(inout prog, FieldDef(name: "f0".to_string(), ty: sorted[i], is_pub: true))
+            ast_push_field(inout prog, FieldDef(name: "f0".to_string(), ty: sorted[i], is_pub: true, is_boxed: false))
             ast_push_enum_variant(inout prog, EnumVariantDef(name: sorted[i].name, field_start: fstart, field_len: 1))
             i = i + 1
         }
@@ -1247,7 +1256,15 @@ fn p_parse_fmt_str(inout p: Parser, inout prog: Program) -> i64 {
     return p_make_expr_call(inout prog, ExprKind.ExprMethod, p_make_expr_ident(inout prog, "String".to_string()), "concat".to_string(), range)
 }
 
+// `Self(x: 1)` and `Self.new()` name the type of the `impl`.
+fn p_name_self(inout p: Parser) {
+    if p.self_name != "" && p_at_word(p, "Self") {
+        p.tokens[p.pos].text = p.self_name
+    }
+}
+
 fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
+    p_name_self(inout p)
     let tok = p_cur(p)
     p_mark_pos(inout prog, tok)
     let k = tok.kind
@@ -2312,6 +2329,7 @@ fn p_parse_pattern_range(inout p: Parser, inout prog: Program, kind: i64, lo: i6
 }
 
 fn p_parse_one_pattern(inout p: Parser, inout prog: Program) -> i64 {
+    p_name_self(inout p)
     let none: Vec<i64> = Vec.new()
     if !p_enter_depth(inout p) {
         return p_add_pat(inout prog, 0, "", "", 0, none)
@@ -3149,7 +3167,7 @@ fn p_parse_struct_def(inout p: Parser, inout prog: Program, is_pub: bool, is_vie
         let fname = p_expect_ident(inout p, "field name")
         let _ = p_expect(inout p, TokKind.Colon, "':'")
         let fty = p_parse_type_ref(inout p, inout prog)
-        fields.push(FieldDef(name: fname, ty: fty, is_pub: is_open))
+        fields.push(FieldDef(name: fname, ty: fty, is_pub: is_open, is_boxed: false))
         p_skip_seps(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
@@ -3265,7 +3283,7 @@ fn p_parse_enum_def(inout p: Parser, inout prog: Program, is_pub: bool) {
         if p_eat(inout p, TokKind.LParen) {
             while !p.has_error && !p_at(p, TokKind.RParen) && !p_at(p, TokKind.Eof) {
                 let fty = p_parse_type_ref(inout p, inout prog)
-                fields.push(FieldDef(name: p_numbered("f", i64.from_usize(fields.len())), ty: fty, is_pub: true))
+                fields.push(FieldDef(name: p_numbered("f", i64.from_usize(fields.len())), ty: fty, is_pub: true, is_boxed: false))
                 if !p_eat(inout p, TokKind.Comma) {
                     break
                 }
@@ -3659,6 +3677,7 @@ fn p_parse_trait_def(inout p: Parser, inout prog: Program, is_pub: bool) {
     let mut mcount: i64 = 0
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
         let _ = p_eat(inout p, TokKind.KwPub)
+        let start = p.pos
         let _ = p_expect(inout p, TokKind.KwFn, "'fn'")
         let mname = p_expect_ident(inout p, "method name")
         if p_at(p, TokKind.Lt) {
@@ -3689,8 +3708,19 @@ fn p_parse_trait_def(inout p: Parser, inout prog: Program, is_pub: bool) {
             ast_push_param(inout prog, pdefs[pi])
             pi = pi + 1
         }
+        let has_body = p_at(p, TokKind.KwContract) || p_at(p, TokKind.LBrace)
         ast_push_trait_method(inout prog, TraitMethodDef(name: mname, param_start: pstart, param_len: i64.from_usize(pdefs.len()), ret_ty: ret_ty, uses_caps: uses_caps))
         mcount = mcount + 1
+        if has_body {
+            // Only looks for mistakes: `p_add_defaults` makes the functions, one for each type.
+            let n_fns = prog.fns.len()
+            p.pos = start
+            let attrs = p_parse_attrs(inout p)
+            p_parse_fn_def_named(inout p, inout prog, name_tok.text, [], [], type_ref_simple(TypeKind.TyNamed, "Self"), false, attrs)
+            while prog.fns.len() > n_fns {
+                let _ = prog.fns.pop()
+            }
+        }
         p_skip_semis(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
@@ -3721,6 +3751,75 @@ fn p_parse_impl_type(inout p: Parser, inout prog: Program, inout head: String) -
     }
     head = if ty.kind == TypeKind.TyNamed { ty.name } else { tok.text }
     return ty
+}
+
+// The methods of the trait that the type leaves out and that the trait writes itself.
+fn p_add_defaults(inout p: Parser, inout prog: Program, trait_name: str, type_name: str, tps: Vec<String>, bounds: Vec<String>, self_ty: TypeRef, first_fn: usize) {
+    let file = prog.cur_file
+    for d in prog.trait_defaults {
+        let mut is_there = d.trait_name != trait_name
+        for i in first_fn..prog.fns.len() {
+            is_there = is_there || prog.fns[i].name == f"{type_name}__{d.name}"
+        }
+        if is_there || p.has_error {
+            continue
+        }
+        let mut q = p_new("")
+        q.tokens = d.tokens
+        q.self_ty = self_ty
+        q.self_name = type_name
+        prog.cur_file = d.file_name
+        let attrs = p_parse_attrs(inout q)
+        p_parse_fn_def_named(inout q, inout prog, type_name, tps, bounds, self_ty, d.is_pub, attrs)
+        prog.cur_file = file
+    }
+}
+
+// Keeps the methods that the traits in `toks` write out, before any `impl` needs them.
+pub fn note_defaults(toks: Vec<Token>, inout prog: Program) uses [Alloc] {
+    let mut p = p_new("")
+    p.tokens = toks
+    while !p_at(p, TokKind.Eof) {
+        let is_trait = p_at(p, TokKind.KwTrait) || (p_at_word(p, "cap") && p_peek(p, 1).kind == TokKind.Ident)
+        let name = p_peek(p, 1).text
+        let is_pub = p.pos > 0 && toks[p.pos - 1].kind == TokKind.KwPub
+        let _ = p_bump(inout p)
+        if !is_trait {
+            continue
+        }
+        while !p_at(p, TokKind.LBrace) && !p_at(p, TokKind.Eq) && !p_at(p, TokKind.Eof) {
+            let _ = p_bump(inout p)
+        }
+        if !p_eat(inout p, TokKind.LBrace) {
+            continue
+        }
+        while !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
+            let start = p.pos
+            let method = p_peek(p, 1).text
+            let is_fn = p_at(p, TokKind.KwFn)
+            let _ = p_bump(inout p)
+            let mut has_body = false
+            while is_fn && !has_body && !p_at(p, TokKind.KwFn) && !p_at(p, TokKind.Semi) && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
+                let is_contract = p_eat(inout p, TokKind.KwContract)
+                if p_at(p, TokKind.LBrace) {
+                    has_body = !is_contract
+                    p_skip_balanced(inout p, TokKind.LBrace, TokKind.RBrace)
+                } else if p_at(p, TokKind.LParen) {
+                    p_skip_balanced(inout p, TokKind.LParen, TokKind.RParen)
+                } else {
+                    let _ = p_bump(inout p)
+                }
+            }
+            if has_body {
+                let mut own: Vec<Token> = Vec.new()
+                for i in start..p.pos {
+                    own.push(toks[i])
+                }
+                own.push(toks[toks.len() - 1])
+                prog.trait_defaults.push(TraitDefault(is_pub: is_pub, trait_name: name, name: method, file_name: prog.cur_file, tokens: own))
+            }
+        }
+    }
 }
 
 fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
@@ -3765,6 +3864,8 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
             decl_col: first_tok.col,
         ))
     }
+    p.self_ty = impl_self_ty
+    p.self_name = type_name
     let first_fn = prog.fns.len()
     let uses_caps = p_parse_uses(inout p)
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
@@ -3779,7 +3880,9 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
         p_skip_semis(inout p)
     }
     let _ = p_expect(inout p, TokKind.RBrace, "'}'")
+    p.self_name = ""
     if has_trait {
+        p_add_defaults(inout p, inout prog, trait_name, type_name, impl_tps, impl_bounds, impl_self_ty, first_fn)
         let at = prog.impl_traits.len() - 1
         prog.impl_traits[at].fn_len = i64.from_usize(prog.fns.len() - first_fn)
     }
@@ -3928,6 +4031,7 @@ pub fn parse_lex(src: str, inout prog: Program) -> Vec<Token> uses [Alloc] {
 pub fn parse_into_program(src: str, inout prog: Program) uses [Alloc] {
     let tokens = parse_lex(src, inout prog)
     if prog.error_msg.len() == 0 {
+        note_defaults(tokens, inout prog)
         parse_tokens(tokens, inout prog)
     }
 }

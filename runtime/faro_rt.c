@@ -366,11 +366,29 @@ void *faro_rc_alloc(size_t payload_size, uint32_t tag, FaroDropFn drop_fn) {
     return (void *)((char *)hdr + sizeof(FaroRcHeader));
 }
 
+/* A block can own a block that owns a block, a million times over, as in a linked list. Below this
+ * depth blocks wait in a list, linked through their counts, for the outermost call to free them. */
+#define FARO_DROP_DEPTH 64u
+static FARO_THREAD_LOCAL uint32_t faro_t_drops = 0u;
+static FARO_THREAD_LOCAL void *faro_t_waiting = NULL;
+
 static void faro_rc_free(void *payload) {
     FaroRcHeader *hdr = faro_rc_hdr_mut(payload);
     size_t total = sizeof(FaroRcHeader) + hdr->alloc_size;
     if (hdr->drop_fn != NULL) {
+        if (faro_t_drops == FARO_DROP_DEPTH) {
+            hdr->rc = (int64_t)(intptr_t)faro_t_waiting;
+            faro_t_waiting = payload;
+            return;
+        }
+        faro_t_drops += 1u;
         hdr->drop_fn(payload);
+        while (faro_t_drops == 1u && faro_t_waiting != NULL) {
+            void *next = faro_t_waiting;
+            faro_t_waiting = (void *)(intptr_t)faro_rc_hdr_mut(next)->rc;
+            faro_rc_free(next);
+        }
+        faro_t_drops -= 1u;
     }
     atomic_fetch_sub_explicit(&faro_g_live_allocs, 1, memory_order_relaxed);
     faro_heap_release(total);

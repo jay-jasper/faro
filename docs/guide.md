@@ -275,6 +275,87 @@ fn main() {
 
 `largest` of points is an error at the call: `'>' does not work on Point, and 'largest' uses it`.
 
+### Traits: methods they write themselves, and operators
+
+A trait can write a method itself, with a body that uses the others. An `impl` can leave such a method
+out or write its own. `Self` is the type of the `impl`:
+
+```faro
+trait Shape {
+    fn area(self) -> f64
+    fn is_larger(self, other: Self) -> bool { return self.area() > other.area() }
+}
+
+struct Square { side: f64 }
+
+impl Square { fn unit() -> Self { return Self(side: 1.0) } }
+impl Shape for Square { fn area(self) -> f64 { return self.side * self.side } }
+
+fn main() {
+    assert(Square(side: 2.0).is_larger(Square.unit()))
+}
+```
+
+Eight traits give your structs and enums an operator. You need no `use` for them:
+
+| Operator | Trait and method |
+| :--- | :--- |
+| `+` `-` `*` `/` `%` | `Add.add`, `Sub.sub`, `Mul.mul`, `Div.div`, `Rem.rem`: `fn add(self, other: Self) -> Self` |
+| `-x` | `Neg.neg`: `fn neg(self) -> Self` |
+| `==` `!=` | `Eq.eq`: `fn eq(self, other: Self) -> bool` |
+| `<` `<=` `>` `>=` | `Ord.cmp`: `fn cmp(self, other: Self) -> i64`, below 0 when `self` comes first |
+
+```faro
+struct Money { cents: i64, note: String }
+
+impl Add for Money {
+    fn add(self, other: Self) -> Self { return Money(cents: self.cents + other.cents, note: self.note) }
+}
+impl Eq for Money { fn eq(self, other: Self) -> bool { return self.cents == other.cents } }
+impl Ord for Money { fn cmp(self, other: Self) -> i64 { return self.cents - other.cents } }
+
+fn sum<T: Add>(xs: Vec<T>) -> T {
+    let mut s = xs[0]
+    for i in 1..xs.len() { s = s + xs[i] }
+    return s
+}
+
+fn main() {
+    let bus = Money(cents: 290, note: "bus")
+    let tea = Money(cents: 180, note: "tea")
+    assert(sum([bus, tea, tea]).cents == 650 && sum([1, 2, 3]) == 6)
+    assert(tea < bus && [bus] == [Money(cents: 290, note: "train")])
+}
+```
+
+Both sides have the same type. Without an `Eq` of its own, a type is equal when all of its fields are;
+with one, lists and other values around it use it too. Such a type cannot be the key of a `Map`.
+
+### Types that contain themselves
+
+```faro
+enum Expr { Num(i64), Plus(Expr, Expr), Minus(Expr) }
+
+fn value(e: Expr) -> i64 {
+    return match e {
+        Expr.Num(n) => n,
+        Expr.Plus(a, b) => value(a) + value(b),
+        Expr.Minus(a) => -value(a),
+    }
+}
+
+struct Node { value: i64, next: Option<Node> }
+
+fn main() {
+    assert(value(Expr.Plus(Expr.Num(5), Expr.Minus(Expr.Num(2)))) == 3)
+    let list = Node(value: 1, next: Some(Node(value: 2, next: None)))
+    assert(match list.next { Some(n) => n.value == 2, None => false })
+}
+```
+
+There is no `Box` to write. The compiler keeps the inner values on the heap, so making one needs
+`Alloc`. `faroc verify` skips functions that use such a type.
+
 ### Characters and text that never goes away
 
 A `char` is one Unicode character: `'a'`, `'\n'`, `'é'`, `'\u{1F600}'`. `s.chars()` splits text into them, `sb.push_char(c)` and `c.to_string()` go back, `u32.from_char(c)` gives the number, and `char.from_u32(n)` traps when `n` is no character.
@@ -497,7 +578,7 @@ verify result: 3 proved; 0 failed; 0 skipped
 
 - `PROVED`: the contract holds for every input that satisfies `require`, on every path that does not trap.
 - `FAILED (counterexample)`: Z3 found values that break it, and the next line shows them: `with s = Shape.Box(5), xs = [7]`. The command exits non-zero.
-- `SKIPPED`: the function uses something the verifier does not model, or Z3 gave no answer. Nothing is claimed about it.
+- `SKIPPED`: the function uses something the verifier does not model, or a function with a loop and no `ensure`, or Z3 gave no answer. Nothing is claimed about it.
 - `--bitvec` models machine integers bit by bit and also requires that no arithmetic overflows.
 - **Requirements**: `z3` installed in `PATH` (or `/opt/homebrew/bin/z3` on macOS).
 

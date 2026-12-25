@@ -2609,9 +2609,13 @@ fn test_errors_of_capabilities_places_and_unique_values() uses [Alloc] {
         "OK fn g() -> bool { return Fs.exists(\"a\") }\npub fn f() -> bool uses [Fs] { return g() }",
         "OK pub fn f() -> Vec<i64> { return Vec.new() }",
         "OK fn is_big(n: i64) -> bool { return n > 9 }\nfn f(n: i64) contract { require is_big(n) } { }",
-        "E_ENDLESS_TYPE struct N { next: Option<N> }\nfn f() { }",
-        "E_ENDLESS_TYPE enum T { Leaf, Two(T, T) }\nfn f() { }",
+        "E_ENDLESS_TYPE struct N { next: N }\nfn f() { }",
+        "E_ENDLESS_TYPE enum T { One(T), Two(T, T) }\nfn f() { }",
         "E_ENDLESS_TYPE struct W<A> { a: A }\nstruct N { w: W<N> }\nfn f() { }",
+        "E_ENDLESS_TYPE unique struct N { next: Option<N> }\nfn f() { }",
+        "OK struct N { next: Option<N> }\nfn f() { }",
+        "OK enum T { Leaf, Two(T, T) }\nfn f() { }",
+        "OK struct W<A> { a: A }\nenum N { End, W(W<N>) }\nfn f() { }",
         "OK struct W<A> { a: Vec<A> }\nstruct N { w: W<N>, next: Option<Vec<N>> }\nfn f() { }",
         "OK fn g() { Log.note(1) }\nfn f() { let mut s = Sink(n: 0)\nwith { Log: inout s } { g() } }",
     ]
@@ -3205,6 +3209,60 @@ fn test_patterns_of_match() {
     for code in right {
         assert(helper_check_json(code) == "ok")
     }
+}
+
+@test
+fn test_traits_and_operators() {
+    let types = "trait A { fn f(self, n: i64) -> i64 }\nstruct B { v: i64 }\n"
+    let wrong = [
+        ("impl A for B { fn f(self) -> i64 { return 1 } }", "E_TRAIT_SIGNATURE: 'B.f' takes 1 parameters with self, but the trait A says 2"),
+        ("impl A for B { fn f(self, n: i64) -> str { return \"\" } }", "the result of 'B.f' is str, but the trait A says i64"),
+        ("impl A for B { fn f(self, n: u8) -> i64 { return 1 } }", "parameter 'n' of 'B.f' is u8, but the trait A says i64"),
+        ("impl A for B { fn f(inout self, n: i64) -> i64 { return 1 } }", "parameter 'self' of 'B.f' is 'inout', and in the trait A it is not"),
+        ("trait C { fn g(self)\n fn h(self) { self.no() } }\nimpl C for B { fn g(self) { } }", "E_UNKNOWN_METHOD"),
+        ("trait C { fn g(self)\n fn h(self) { let } }", "E_SYNTAX"),
+        ("trait C { fn g(self)\n fn h(self) { } }\nimpl C for B { fn h(self) { } }", "E_MISSING_TRAIT_METHOD"),
+        ("fn main() { let a = B(v: 1) + B(v: 2) }", "'+' does not work on B; 'impl Add for B' gives it one"),
+        ("fn main() { let a = -B(v: 1) }", "'-' does not work on B; 'impl Neg for B' gives it one"),
+        ("impl Add for B { fn add(self, other: i64) -> B { return self } }", "parameter 'other' of 'B.add' is i64, but the trait Add says B"),
+        ("impl Add for B { fn add(self, other: B) -> B { return self } }\nfn main() { let a = B(v: 1) + 2 }", "E_TYPE_MISMATCH"),
+        ("fn s<T: Add>(a: T) -> T { return a + a }\nfn main() { let a = s(B(v: 1)) }", "T is B, which does not implement Add"),
+        ("fn s<T: Neg>(a: T) -> T { return -a }\nfn main() { let a: u8 = 1\n let b = s(a) }", "T is u8, which does not implement Neg"),
+        ("impl Eq for i64 { fn eq(self, other: i64) -> bool { return true } }", "E_BUILTIN_OPERATOR"),
+        ("enum K { X, Y }\nimpl Eq for K { fn eq(self, other: Self) -> bool { return true } }\nfn main() { let mut m: Map<K, i64> = Map.new()\n let _ = m.insert(K.X, 1) }", "K cannot be the key of a Map"),
+    ]
+    for (code, want) in wrong {
+        let json = helper_check_json(String.concat(types, code))
+        if !json.contains(want) {
+            println(f"{code}\n{json}")
+            assert(false)
+        }
+    }
+    let right = [
+        // Names of the program's own come before those of the operators.
+        "trait Eq { fn eq(self, o: i64) -> bool }\nimpl Eq for B { fn eq(self, o: i64) -> bool { return self.v == o } }\nfn f(b: B) -> bool { return b == b && b.eq(1) }",
+        "enum Op { Add, Sub }\nstruct Neg { v: i64 }\nfn f(o: Op, n: Neg) -> bool { return o == Op.Add && n == n }",
+        "fn s<T: Add>(a: T) -> T { return a + a }\nfn f() -> f64 { return s(1.5) }",
+    ]
+    for code in right {
+        assert(helper_check_json(String.concat(types, code)) == "ok")
+    }
+}
+
+@test
+fn test_verify_knows_what_equal_means() {
+    if !verify_z3_available() {
+        return
+    }
+    let own = "struct M { cents: i64, tag: i64 }\nimpl Eq for M { fn eq(self, other: Self) -> bool { return self.cents == other.cents } }\n"
+    let one = "fn f(a: M, b: M) -> bool contract { require a == b\n ensure result } { return a.cents == b.cents }\n"
+    assert(helper_verify(String.concat(own, one), false).contains("verify f ... PROVED"))
+    assert(helper_verify(helper_replace(String.concat(own, one), "return a.cents == b.cents", "return a.tag == b.tag"), false).contains("verify f ... FAILED (counterexample)"))
+    let list = "fn f(a: Vec<M>, b: Vec<M>) -> bool contract { require a == b && a.len() == 1\n ensure result } { return b.len() == 1 && a[0].cents == b[0].cents }\n"
+    assert(helper_verify(String.concat(own, list), false).contains("verify f ... PROVED"))
+    // What a function with a loop gives is not known, so no values are said to break it.
+    let slow = "fn same(a: i64, b: i64) -> bool { let mut i = 0\n while i < 3 { i = i + 1 }\n return a == b }\nfn f(a: i64, b: i64) -> bool contract { require same(a, b)\n ensure result } { return a == b }\n"
+    assert(helper_verify(slow, false).contains("verify f ... SKIPPED"))
 }
 
 @test

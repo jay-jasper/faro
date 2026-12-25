@@ -460,7 +460,7 @@ module.exports = grammar({
       ),
 
     trait_body: ($) =>
-      seq('{', repeat(choice(seq($.function_signature_item, optional(';')), ';')), '}'),
+      seq('{', repeat(choice(seq(choice($.function_signature_item, $.function_item), optional(';')), ';')), '}'),
 
     impl_item: ($) =>
       seq(

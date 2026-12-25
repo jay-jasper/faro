@@ -504,52 +504,131 @@ fn chk_direct_ident_or_index_root(prog: Program, expr_id: i64) -> String uses [A
 }
 
 fn chk_endless(name: str) -> String uses [Alloc] {
-    return String.concat(["E_ENDLESS_TYPE: a '", name, "' contains another '", name, "', and so on without end; keep the inner one in a Vec"])
+    return String.concat(["E_ENDLESS_TYPE: a '", name, "' contains another '", name, "', and so on without end; keep the inner one in an Option or a Vec, or add a variant without one"])
 }
 
-// Whether a value of the type has another one of it in its own memory, not in that of a Vec or Map.
-fn chk_contains_itself(prog: Program, name: str) -> bool uses [Alloc] {
-    let mut seen: Vec<String> = [name.to_string()]
+// The type of a field as the program has it.
+fn chk_field_ty(prog: Program, at: i64) -> String uses [Alloc] {
+    let f = prog.fields[usize.from_i64(at)]
+    let whole = tc_ty(prog, f.ty)
+    return if f.is_boxed && prog.did_box { tc_arg0(whole) } else { whole }
+}
+
+// The types in the own memory of a `t`, one list for each variant. None for a type without fields.
+// Fields on the heap are left out unless `all`.
+fn chk_inside(prog: Program, t: str, all: bool) -> Vec<Vec<String>> uses [Alloc] {
+    let head = tc_head(t)
+    let args = tc_args(t)
+    let mut out: Vec<Vec<String>> = Vec.new()
+    if head == "Option" {
+        return [[], args]
+    }
+    if head == "Result" {
+        return [[args[0]], [args[1]]]
+    }
+    if head == "[" {
+        return [[args[0]]]
+    }
+    let sidx = cg_find_struct_idx(prog, head)
+    let eidx = cg_find_enum_idx(prog, head)
+    let mut ranges: Vec<(i64, i64)> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    if sidx >= 0 {
+        let s = prog.structs[usize.from_i64(sidx)]
+        names = chk_collect_tparams(prog, s.tp_start, s.tp_len)
+        ranges.push((s.field_start, s.field_len))
+    } else if eidx >= 0 {
+        let e = prog.enums[usize.from_i64(eidx)]
+        names = chk_collect_tparams(prog, e.tp_start, e.tp_len)
+        for v in 0..e.var_len {
+            let vd = prog.enum_variants[usize.from_i64(e.var_start + v)]
+            ranges.push((vd.field_start, vd.field_len))
+        }
+    }
+    for (start, len) in ranges {
+        let mut tys: Vec<String> = Vec.new()
+        for i in 0..len {
+            let f = prog.fields[usize.from_i64(start + i)]
+            if all || !f.is_boxed {
+                let declared = chk_field_ty(prog, start + i)
+                tys.push(if args.len() == names.len() { tc_subst(declared.as_str(), names, args) } else { declared })
+            }
+        }
+        out.push(tys)
+    }
+    return out
+}
+
+// All types that a value of type `t` can have in its own memory, itself first.
+fn chk_all_inside(prog: Program, t: str, all: bool) -> Vec<String> uses [Alloc] {
+    let mut seen: Vec<String> = [t.to_string()]
     let mut at: usize = 0
     // shortcut: a generic type that grows in every round ends the search here.
     while at < seen.len() && seen.len() < 1000 {
-        let t = seen[at]
-        let head = tc_head(t.as_str())
-        let args = tc_args(t.as_str())
-        let mut inside: Vec<String> = Vec.new()
-        let sidx = cg_find_struct_idx(prog, head)
-        let eidx = cg_find_enum_idx(prog, head)
-        if ast_str_eq(head, "Option") || ast_str_eq(head, "Result") {
-            inside = args
-        } else if ast_str_eq(head, "[") {
-            inside.push(args[0])
-        } else if sidx >= 0 {
-            let s = prog.structs[usize.from_i64(sidx)]
-            let names = chk_collect_tparams(prog, s.tp_start, s.tp_len)
-            for i in 0..s.field_len {
-                inside.push(tc_subst(tc_ty(prog, prog.fields[usize.from_i64(s.field_start + i)].ty).as_str(), if at == 0 { Vec.new() } else { names }, args))
-            }
-        } else if eidx >= 0 {
-            let e = prog.enums[usize.from_i64(eidx)]
-            let names = chk_collect_tparams(prog, e.tp_start, e.tp_len)
-            for v in 0..e.var_len {
-                let vd = prog.enum_variants[usize.from_i64(e.var_start + v)]
-                for i in 0..vd.field_len {
-                    inside.push(tc_subst(tc_ty(prog, prog.fields[usize.from_i64(vd.field_start + i)].ty).as_str(), if at == 0 { Vec.new() } else { names }, args))
+        for tys in chk_inside(prog, seen[at], all) {
+            for x in tys {
+                if !chk_has_str(seen, x) {
+                    seen.push(x)
                 }
-            }
-        }
-        for t in inside {
-            if ast_str_eq(tc_head(t.as_str()), name) {
-                return true
-            }
-            if !chk_has_str(seen, t.as_str()) {
-                seen.push(t)
             }
         }
         at = at + 1
     }
+    return seen
+}
+
+// Whether a field of type `t` has a value of `name` in its own memory.
+fn chk_leads_to(prog: Program, t: str, name: str) -> bool uses [Alloc] {
+    for x in chk_all_inside(prog, t, false) {
+        if tc_head(x) == name {
+            return true
+        }
+    }
     return false
+}
+
+// Whether every value of the type needs another one of it first, or it has a unique value inside
+// of a cycle, which the heap cannot give back.
+fn chk_is_endless(prog: Program, uniq: Vec<String>, name: str) -> bool uses [Alloc] {
+    let mut open = chk_all_inside(prog, name, true)
+    if open.len() >= 1000 {
+        return false
+    }
+    let mut is_cycle = false
+    for i in 1..open.len() {
+        for tys in chk_inside(prog, open[i], true) {
+            is_cycle = is_cycle || chk_has_str(tys, name)
+        }
+    }
+    for tys in chk_inside(prog, name, true) {
+        is_cycle = is_cycle || chk_has_str(tys, name)
+    }
+    if is_cycle && chk_holds(uniq, name) {
+        return true
+    }
+    let mut is_done = false
+    while !is_done {
+        is_done = true
+        let mut next: Vec<String> = Vec.new()
+        for t in open {
+            let ways = chk_inside(prog, t, true)
+            let mut can_be = ways.is_empty()
+            for tys in ways {
+                let mut is_ready = true
+                for x in tys {
+                    is_ready = is_ready && !chk_has_str(open, x)
+                }
+                can_be = can_be || is_ready
+            }
+            if can_be {
+                is_done = false
+            } else {
+                next.push(t)
+            }
+        }
+        open = next
+    }
+    return chk_has_str(open, name)
 }
 
 fn chk_alias_err(name: str) -> String uses [Alloc] {
@@ -958,6 +1037,39 @@ fn chk_unique_types(prog: Program) -> Vec<String> uses [Alloc] {
         }
     }
     return out
+}
+
+// What the method of an `impl` has differently from the trait, or empty.
+fn chk_other_signature(prog: Program, r: ImplTraitRecord, want: TraitMethodDef, fidx: i64) -> String uses [Alloc] {
+    if fidx < 0 {
+        return ""
+    }
+    let f = prog.fns[usize.from_i64(fidx)]
+    let shown = f"{r.type_name}.{want.name}"
+    if f.param_len != want.param_len {
+        return f"E_TRAIT_SIGNATURE: '{shown}' takes {f.param_len} parameters with self, but the trait {r.trait_name} says {want.param_len}"
+    }
+    let self_ty = if f.param_len > 0 { tc_ty(prog, prog.params[usize.from_i64(f.param_start)].ty) } else { r.type_name }
+    let known = chk_collect_tparams(prog, f.tp_start, f.tp_len)
+    for i in 0..=want.param_len {
+        let is_ret = i == want.param_len
+        let declared = if is_ret { want.ret_ty } else { prog.params[usize.from_i64(want.param_start + i)].ty }
+        let have = tc_ty(prog, if is_ret { f.ret_ty } else { prog.params[usize.from_i64(f.param_start + i)].ty })
+        let need = tc_subst(tc_ty(prog, declared), ["Self"], [self_ty])
+        // The type parameters of a trait or of its method have names of their own.
+        let is_open = need != have && chk_check_type_ref(prog, declared, ["Self"]) != ""
+        if need != have && !is_open {
+            return f"E_TRAIT_SIGNATURE: {if is_ret { "the result" } else { f"parameter '{prog.params[usize.from_i64(f.param_start + i)].name}'" }} of '{shown}' is {tc_show(have)}, but the trait {r.trait_name} says {tc_show(need)}"
+        }
+        if !is_ret {
+            let a = prog.params[usize.from_i64(f.param_start + i)]
+            let b = prog.params[usize.from_i64(want.param_start + i)]
+            if a.is_inout != b.is_inout || a.is_take != b.is_take {
+                return f"E_TRAIT_SIGNATURE: parameter '{a.name}' of '{shown}' is {if a.is_inout { "'inout'" } else if a.is_take { "'take'" } else { "neither 'inout' nor 'take'" }}, and in the trait {r.trait_name} it is not"
+            }
+        }
+    }
+    return ""
 }
 
 fn chk_struct_idx(prog: Program, name: str) -> i64 {
@@ -2957,13 +3069,14 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs:
         fni = fni + 1
     }
 
+    let uniq = chk_unique_types(prog)
     for s in prog.structs {
-        if chk_contains_itself(prog, s.name.as_str()) {
+        if chk_is_endless(prog, uniq, s.name) {
             return CheckDiag(msg: chk_endless(s.name.as_str()), line: s.decl_line, col: s.decl_col, file: s.file_name)
         }
     }
     for e in prog.enums {
-        if e.has_payload && chk_contains_itself(prog, e.name.as_str()) {
+        if e.has_payload && chk_is_endless(prog, uniq, e.name) {
             return CheckDiag(msg: chk_endless(e.name.as_str()), line: e.decl_line, col: e.decl_col, file: e.file_name)
         }
     }
@@ -3061,6 +3174,14 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs:
                 file: irec.file_name,
             )
         }
+        if el_is_operator(prog, irec.trait_name) && !chk_has_str(seen_types, irec.type_name) && (tc_is_plain(irec.type_name) || chk_is_container(irec.type_name)) {
+            return CheckDiag(
+                msg: f"E_BUILTIN_OPERATOR: 'impl {irec.trait_name}' is for structs and enums; the operators of '{irec.type_name}' cannot change",
+                line: irec.decl_line,
+                col: irec.decl_col,
+                file: irec.file_name,
+            )
+        }
         if !chk_has_str(seen_types, irec.type_name.as_str()) && !tc_is_plain(irec.type_name.as_str()) && !chk_is_container(irec.type_name.as_str()) {
             return CheckDiag(
                 msg: chk_err_msg("E_UNKNOWN_TYPE", "unknown type", irec.type_name.as_str()),
@@ -3078,6 +3199,10 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs:
             full_sb.push_str("__")
             full_sb.push_str(tm.name.as_str())
             let full_name = full_sb.finish()
+            let other = chk_other_signature(prog, irec, tm, chk_find_fn_idx(prog, full_name))
+            if other != "" {
+                return CheckDiag(msg: other, line: irec.decl_line, col: irec.decl_col, file: irec.file_name)
+            }
             if !chk_has_str(seen_fns, full_name.as_str()) {
                 let mut sb = StringBuilder.new()
                 sb.push_str("E_MISSING_TRAIT_METHOD: missing method ")

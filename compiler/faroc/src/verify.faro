@@ -940,7 +940,8 @@ fn vfy_call_fn(inout ctx: VfyCtx, cidx: i64, e: ExprNode, recv: i64) -> VfyVal u
         let v = vfy_inline(inout ctx, cidx, args, inout outs)
         if v.ok {
             vfy_put_back(inout ctx, args, places, outs)
-            return if is_unit { v } else { vfy_typed(vfy_define(inout ctx, v), ret.as_str()) }
+            // Under a `forall` there is no one value to give a name to.
+            return if is_unit { v } else { vfy_typed(if ctx.in_quant { v.smt } else { vfy_define(inout ctx, v) }, ret) }
         }
     }
     if !vfy_has_str(ctx.called_fns, cname) {
@@ -989,6 +990,10 @@ fn vfy_call_fn(inout ctx: VfyCtx, cidx: i64, e: ExprNode, recv: i64) -> VfyVal u
             term = tsb.finish()
         }
         res = vfy_typed(term, ret.as_str())
+        if cfn.ens_len == 0 || ctx.in_spec {
+            // Nothing is known about the result, so values that break something can be impossible ones.
+            ctx.imprecise = true
+        }
         vfy_fact(inout ctx, vfy_range(ctx, res.smt.as_str(), res.kind).as_str())
     }
     let mut after = args

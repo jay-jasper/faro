@@ -706,6 +706,9 @@ fn tc_try_option(inout prog: Program, inout cx: TcCx, expr_id: i64, opt: str) ->
 
 // Whether `==` works on every value of type `t`.
 fn tc_can_eq(prog: Program, cx: TcCx, t: str, depth: i64) -> bool uses [Alloc] {
+    if tc_operator(prog, cx, "==", t) != "" {
+        return true
+    }
     if depth > 8 || ast_str_eq(t, "?") || tc_is_int(t) || tc_is_float(t) || tc_is_text(t) || ast_str_eq(t, "bool") || ast_str_eq(t, "char") || ast_str_eq(t, "()") || ast_str_eq(t, "IoErr") || chk_has_str(cx.tparams, t) {
         return true
     }
@@ -816,7 +819,8 @@ fn tc_eq_fn(inout prog: Program, inout cx: TcCx, t: str) -> String uses [Alloc] 
         sb.push_str("}")
         body = sb.finish()
     } else {
-        body = "if a.len() != b.len() { return false }; let mut i: usize = 0; while i < a.len() { if a[i] != b[i] { return false }; i = i + 1 }; return true".to_string()
+        // `forall` and not a loop, so that a proof can look inside.
+        body = "return a.len() == b.len() && forall(0..a.len(), |i| a[i] == b[i])"
     }
     let src = tc_cat("fn @", tc_generics_of(cx, t).as_str(), "(a: ", t, tc_cat(", b: ", t, ") -> bool { ", body.as_str(), " }").as_str())
     return tc_make_fn(inout prog, inout cx, tc_cat("eq:", t, "", "", "").as_str(), src.as_str())
@@ -1338,7 +1342,7 @@ fn tc_lower_rows(inout prog: Program, inout cx: TcCx, vals: Vec<String>, tys: Ve
                 Some(x) => x,
                 None => "?".to_string(),
             }
-            if tc_holds(prog, cx, t.as_str(), "unique", 0) {
+            if tc_holds(prog, cx, t.as_str(), "unique") {
                 // The condition only looks at a unique value; the arm gets it.
                 let place = p_make_let(inout prog, bind.name, false, bind.expr, line)
                 prog.stmts[usize.from_i64(place)].field_name = "inout".to_string()
@@ -2074,11 +2078,31 @@ fn tc_implements(prog: Program, cx: TcCx, name: str, ty: str) -> bool uses [Allo
         return chk_has_str(tc_split(cx.bounds[usize.from_i64(at)].as_str()), name)
     }
     let known = tc_default(ty)
+    for (t, _, ops) in el_operators() {
+        if t == name && tc_is_plain(known) && el_is_operator(prog, name) {
+            // Numbers and texts have their operators without an `impl`.
+            let is_num = tc_is_int(known) || tc_is_float(known)
+            return name == "Eq" || (name == "Ord" && known != "bool") || (is_num && !(name == "Rem" && tc_is_float(known)) && !(name == "Neg" && known.starts_with("u")))
+        }
+    }
     return el_impl_tag(prog, name, if tc_is_text(ty) { "str" } else { tc_head(known.as_str()) }) > 0
 }
 
 fn tc_is_plain(t: str) -> bool {
     return tc_is_int(t) || tc_is_float(t) || tc_is_text(t) || ast_str_eq(t, "bool") || ast_str_eq(t, "char")
+}
+
+// The method that `op` stands for on values of type `ty`, or empty if the type has none of its own.
+fn tc_operator(prog: Program, cx: TcCx, op: str, ty: str) -> String uses [Alloc] {
+    if tc_is_plain(ty) || chk_has_str(cx.tparams, ty) {
+        return ""
+    }
+    for (name, method, ops) in el_operators() {
+        if ops.contains(f",{op},") && el_impl_tag(prog, name, tc_head(ty)) > 0 && el_is_operator(prog, name) {
+            return method
+        }
+    }
+    return ""
 }
 
 // Notes `op` on values of type `ty`, if that depends on a type parameter of this function.
@@ -2137,7 +2161,17 @@ fn tc_check_op(inout prog: Program, inout cx: TcCx, c: TcInst, name: str, o: TcO
     let op = o.op.as_str()
     let is_num = tc_is_int(ty) || tc_is_float(ty)
     let mut ok = true
-    if ast_str_eq(op, "==") || ast_str_eq(op, "!=") {
+    let own = tc_operator(prog, cx, op, ty)
+    if own != "" {
+        let kept = cx.tparams
+        cx.tparams = Vec.new()
+        let head = if own == "neg" { f"fn @(a: {ty}) -> {ty}" } else { f"fn @(a: {ty}, b: {ty}) -> {if own == "eq" { "bool" } else if own == "cmp" { "i64" } else { ty }}" }
+        let f = tc_make_fn(inout prog, inout cx, f"{own}:{ty}", f"{head} {{ return a.{own}({if own == "neg" { "" } else { "b" }}) }}")
+        cx.tparams = kept
+        let known = parse_type_text(ty, inout prog)
+        let tag = ast_type_c_tag(prog, known)
+        let _ = prog.op_fns.insert(if own == "eq" { tag } else { f"{own}:{tag}" }, f)
+    } else if ast_str_eq(op, "==") || ast_str_eq(op, "!=") {
         let eidx = tc_lookup(cx.enums, ty)
         ok = tc_can_eq(prog, cx, ty, 0) && !ast_str_eq(ty, "()")
         if ok && !tc_is_plain(ty) && !ast_str_eq(ty, "IoErr") && !(eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload) {
@@ -2215,6 +2249,10 @@ fn tc_check_op(inout prog: Program, inout cx: TcCx, c: TcInst, name: str, o: TcO
 }
 
 fn tc_can_key(prog: Program, cx: TcCx, ty: str) -> bool uses [Alloc] {
+    if tc_operator(prog, cx, "==", ty) != "" {
+        // A Map compares the values as they are.
+        return false
+    }
     let eidx = tc_lookup(cx.enums, ty)
     return ast_str_eq(ty, "?") || (tc_is_plain(ty) && !tc_is_float(ty)) || (eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload)
 }
@@ -2330,7 +2368,7 @@ fn tc_text_fn(inout prog: Program, inout cx: TcCx, t: str) -> String uses [Alloc
     let sidx = tc_lookup(cx.structs, head)
     let eidx = tc_lookup(cx.enums, head)
     let mut sb = StringBuilder.new()
-    if tc_holds(prog, cx, t, "unique", 0) {
+    if tc_holds(prog, cx, t, "unique") {
         return "".to_string()
     } else if ast_str_eq(t, "()") || t.starts_with("fn(") {
         sb.push_str(tc_cat("sb.push_str(\"", t, "\")\n", "", "").as_str())
@@ -2665,6 +2703,9 @@ fn tc_struct_lit(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: st
             tc_err(prog, inout cx, init.expr, tc_cat("E_DUPLICATE_DEF: field '", init.name.as_str(), "' is set twice", "", ""))
         } else {
             seen.push(init.name)
+            if prog.fields[usize.from_i64(s.field_start + fi)].is_boxed {
+                tc_need_cap(prog, inout cx, expr_id, "Alloc", e.name)
+            }
             if !prog.fields[usize.from_i64(s.field_start + fi)].is_pub && !same_package(prog, cx.file.as_str(), s.file_name.as_str()) {
                 tc_err(prog, inout cx, init.expr, tc_cat("E_PRIVATE: field '", init.name.as_str(), "' is private to the package of ", s.name.as_str(), ", so only that package builds one"))
             }
@@ -2914,7 +2955,7 @@ fn tc_check_thread_caps(prog: Program, inout cx: TcCx) uses [Alloc] {
                 if !ast_str_eq(rec.trait_name.as_str(), cap) || el_cap_idx(prog, cap) < 0 || chk_has_str(need.bound, cap) {
                     continue
                 }
-                let mut bad = tc_holds(prog, cx, rec.type_name.as_str(), ",fn,Signal,Mmio,Volatile,TaskScope,", 0) || tc_holds(prog, cx, rec.type_name.as_str(), "unique", 0)
+                let mut bad = tc_holds(prog, cx, rec.type_name.as_str(), ",fn,Signal,Mmio,Volatile,TaskScope,") || tc_holds(prog, cx, rec.type_name.as_str(), "unique")
                 let mut k = rec.fn_start
                 while k < rec.fn_start + rec.fn_len {
                     let m = prog.fns[usize.from_i64(k)]
@@ -3077,66 +3118,57 @@ fn tc_fill_body(inout prog: Program, from: usize, by: i64) uses [Alloc] {
 
 // Whether two threads may use a copy each of a value of type `t`.
 fn tc_sendable(prog: Program, cx: TcCx, t: str) -> bool uses [Alloc] {
-    return !tc_holds(prog, cx, t, ",fn,Signal,Mmio,Volatile,TaskScope,Atomic,SpinLock,Mutex,", 0) && !tc_holds(prog, cx, t, "unique", 0)
+    return !tc_holds(prog, cx, t, ",fn,Signal,Mmio,Volatile,TaskScope,Atomic,SpinLock,Mutex,") && !tc_holds(prog, cx, t, "unique")
 }
 
 // Whether a value of type `t` can change in place; copies of one would go separate ways.
 fn tc_has_cell(prog: Program, cx: TcCx, t: str) -> bool uses [Alloc] {
-    return tc_holds(prog, cx, t, ",Atomic,SpinLock,Mutex,", 0)
+    return tc_holds(prog, cx, t, ",Atomic,SpinLock,Mutex,")
 }
 
 // Whether `t` is, or has inside, one of `heads`, or a `unique` struct when that is "unique".
-fn tc_holds(prog: Program, cx: TcCx, t: str, heads: str, depth: i64) -> bool uses [Alloc] {
-    let head = tc_head(t)
-    if ast_str_eq(heads, "unique") {
-        if chk_is_unique_struct_name(prog, head) {
+fn tc_holds(prog: Program, cx: TcCx, t: str, heads: str) -> bool uses [Alloc] {
+    let mut seen: Vec<String> = [t.to_string()]
+    let mut at: usize = 0
+    while at < seen.len() && seen.len() < 1000 {
+        let head = tc_head(seen[at])
+        if heads == "unique" {
+            if chk_is_unique_struct_name(prog, head) {
+                return true
+            }
+        } else if heads.contains(f",{head},") {
             return true
         }
-    } else if heads.contains(tc_cat(",", head, ",", "", "").as_str()) {
-        return true
-    }
-    if depth > 8 {
-        return false
-    }
-    let args = tc_args(t)
-    let mut i: usize = 0
-    while i < args.len() {
-        if tc_holds(prog, cx, args[i].as_str(), heads, depth + 1) {
-            return true
+        let mut inside = tc_args(seen[at])
+        let sidx = tc_lookup(cx.structs, head)
+        let eidx = tc_lookup(cx.enums, head)
+        if sidx >= 0 {
+            let s = prog.structs[usize.from_i64(sidx)]
+            for i in 0..s.field_len {
+                inside.push(tc_ty(prog, prog.fields[usize.from_i64(s.field_start + i)].ty))
+            }
+        } else if eidx >= 0 {
+            let e = prog.enums[usize.from_i64(eidx)]
+            for v in 0..e.var_len {
+                let vd = prog.enum_variants[usize.from_i64(e.var_start + v)]
+                for i in 0..vd.field_len {
+                    inside.push(tc_ty(prog, prog.fields[usize.from_i64(vd.field_start + i)].ty))
+                }
+            }
         }
-        i = i + 1
-    }
-    let mut from: i64 = 0
-    let mut len: i64 = 0
-    let sidx = tc_lookup(cx.structs, head)
-    let eidx = tc_lookup(cx.enums, head)
-    if sidx >= 0 {
-        from = prog.structs[usize.from_i64(sidx)].field_start
-        len = prog.structs[usize.from_i64(sidx)].field_len
-    } else if eidx >= 0 {
-        // The values of the variants lie one after the other.
-        let ed = prog.enums[usize.from_i64(eidx)]
-        let mut vi: i64 = 0
-        while vi < ed.var_len {
-            let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)]
-            from = if vi == 0 { v.field_start } else { from }
-            len = v.field_start + v.field_len - from
-            vi = vi + 1
+        for x in inside {
+            if !chk_has_str(seen, x) {
+                seen.push(x)
+            }
         }
-    }
-    let mut k: i64 = 0
-    while k < len {
-        if tc_holds(prog, cx, tc_ty(prog, prog.fields[usize.from_i64(from + k)].ty).as_str(), heads, depth + 1) {
-            return true
-        }
-        k = k + 1
+        at = at + 1
     }
     return false
 }
 
 // Whether a task beside this one, on its thread or on another, may use a value of type `t`.
 fn tc_can_go(prog: Program, cx: TcCx, t: str, is_fiber: bool) -> bool uses [Alloc] {
-    return if is_fiber { !tc_holds(prog, cx, t, "unique", 0) } else { tc_sendable(prog, cx, t) }
+    return if is_fiber { !tc_holds(prog, cx, t, "unique") } else { tc_sendable(prog, cx, t) }
 }
 
 // `Task.spawn_parallel(scope, worker, value)` hands over the variables that its arguments mention.
@@ -3527,7 +3559,7 @@ fn tc_static(prog: Program, inout cx: TcCx, expr_id: i64, idx: i64) -> String us
 
 fn tc_check_static(prog: Program, inout cx: TcCx, st: StaticDef) uses [Alloc] {
     let ty = tc_ty(prog, st.ty)
-    if tc_holds(prog, cx, ty.as_str(), ",Vec,String,Map,StringBuilder,AtomicI64,MutexI64,ChanI64,ChanStr,Store,Shared,Signal,fn,TaskScope,", 0) {
+    if tc_holds(prog, cx, ty.as_str(), ",Vec,String,Map,StringBuilder,AtomicI64,MutexI64,ChanI64,ChanStr,Store,Shared,Signal,fn,TaskScope,") {
         tc_err(prog, inout cx, -1, tc_cat("E_STATIC_TYPE: static '", st.name.as_str(), "' of type ", ty.as_str(), " would need memory from the heap; a static holds plain data, 'static str', 'static Slice<T>' or an Atomic"))
     }
 }
@@ -3553,6 +3585,16 @@ fn tc_name_first(inout prog: Program, cx: TcCx, expr_id: i64, ty: str, writes: i
     let block = p_make_expr_node(inout prog, ExprKind.ExprBlock, rest, -1, steps.start, steps.len)
     tc_replace(inout prog, expr_id, block)
     return true
+}
+
+// How a type of the program gets the operator.
+fn tc_operator_hint(cx: TcCx, op: str, ty: str) -> String uses [Alloc] {
+    for (name, _, ops) in el_operators() {
+        if ops.contains(f",{op},") && (tc_lookup(cx.structs, tc_head(ty)) >= 0 || tc_lookup(cx.enums, tc_head(ty)) >= 0) {
+            return f"; 'impl {name} for {tc_head(ty)}' gives it one"
+        }
+    }
+    return ""
 }
 
 fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> String uses [Alloc] {
@@ -3609,6 +3651,20 @@ fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
             return tc_expr_ty(inout prog, inout cx, expr_id, expected)
         }
         return lt
+    }
+    let own = tc_operator(prog, cx, op, l)
+    if own != "" && (tc_fits(l, r) || tc_fits(r, l)) {
+        let args = p_append_expr_ids(inout prog, [e.right])
+        prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+        let mut call = p_make_expr_call(inout prog, ExprKind.ExprMethod, e.left, own, args)
+        if own == "cmp" {
+            let zero = p_make_expr_int(inout prog, 0, 0, "0")
+            call = p_make_expr_binary(inout prog, op, call, zero)
+        } else if op == "!=" {
+            call = p_make_expr_unary(inout prog, "!", call)
+        }
+        tc_replace(inout prog, expr_id, call)
+        return tc_expr_ty(inout prog, inout cx, expr_id, expected)
     }
     if !tc_fits(l, r) && !tc_fits(r, l) {
         let mut sb = StringBuilder.new()
@@ -3681,7 +3737,7 @@ fn tc_binary(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         if ast_str_eq(op, "+") && tc_is_text(t) {
             tc_err(prog, inout cx, expr_id, "E_RUSTISM_STRING_ADD: write String.concat(a, b), or String.concat([a, b, c]) for more".to_string())
         } else {
-            tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '", op, "' does not work on ", tc_show(t), ""))
+            tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '", op, "' does not work on ", tc_show(t), tc_operator_hint(cx, op, t)))
         }
     }
     if tc_name_first(inout prog, cx, expr_id, lt.as_str(), writes) {
@@ -3938,6 +3994,9 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
                     let mut i: i64 = 0
                     while i < e.arg_len {
                         let declared = tc_ty(prog, prog.fields[usize.from_i64(vd.field_start + i)].ty)
+                        if prog.fields[usize.from_i64(vd.field_start + i)].is_boxed {
+                            tc_need_cap(prog, inout cx, expr_id, "Alloc", shown)
+                        }
                         let arg = prog.expr_ids[usize.from_i64(e.arg_start + i)]
                         let have = tc_expr(inout prog, inout cx, arg, tc_subst(declared.as_str(), names, tys).as_str())
                         tc_unify(declared.as_str(), have.as_str(), names, inout tys)
@@ -4406,10 +4465,17 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
             }
             let t = tc_expr(inout prog, inout cx, e.left, expected)
             let u = t.as_str()
+            if tc_operator(prog, cx, "neg", u) != "" {
+                prog.cur_pos = prog.expr_pos[usize.from_i64(expr_id)]
+                let call = p_make_expr_call(inout prog, ExprKind.ExprMethod, e.left, "neg", IdRange(start: 0, len: 0))
+                tc_replace(inout prog, expr_id, call)
+                return tc_expr_ty(inout prog, inout cx, expr_id, expected)
+            }
             if !(tc_is_int(u) || tc_is_float(u) || ast_str_eq(u, "?") || chk_has_str(cx.tparams, u)) || u.starts_with("u") {
-                tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '-' does not work on ", tc_show(u), "", "", ""))
+                tc_err(prog, inout cx, expr_id, tc_cat("E_TYPE_MISMATCH: '-' does not work on ", tc_show(u), tc_operator_hint(cx, "neg", u), "", ""))
             }
             if chk_has_str(cx.tparams, u) {
+                prog.exprs[usize.from_i64(expr_id)].cast_ty = parse_type_text(u, inout prog)
                 tc_add_op(inout cx, "neg", u)
             }
             return t
@@ -4482,6 +4548,12 @@ fn tc_expr_ty(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) 
                     let whole = tc_ident_node(inout prog, ename)
                     let place = p_make_expr_field(inout prog, whole, e.name)
                     tc_replace(inout prog, expr_id, place)
+                } else if tc_is_boxed(prog, base, e.name) {
+                    // `tc_box` needs the type of the variable at the node.
+                    let whole = tc_ident_node(inout prog, ename)
+                    let place = p_make_expr_field(inout prog, whole, e.name)
+                    tc_replace(inout prog, expr_id, place)
+                    return tc_expr(inout prog, inout cx, expr_id, expected)
                 }
                 return tc_field_ty(prog, inout cx, expr_id, base.as_str(), e.name.as_str())
             }
@@ -5011,8 +5083,196 @@ fn tc_main_fn(inout prog: Program, inout cx: TcCx, ret: str) uses [Alloc] {
     let _ = prog.op_fns.insert("main", f)
 }
 
+// ---- Types that contain themselves
+//
+// A field that leads back to its own type holds a `Vec` with one value: `Cons(1, rest)` becomes
+// `Cons(1, [rest])`, reading it `field[0]`. So copies, changes, equality and release are those of a
+// list on every backend. shortcut: a block has room for the length and capacity too; give such
+// fields a kind of their own when the memory matters.
+
+// Marks these fields, before anything looks at their types.
+fn tc_mark_boxed(inout prog: Program) uses [Alloc] {
+    if prog.did_box {
+        return
+    }
+    for si in 0..prog.structs.len() {
+        let s = prog.structs[si]
+        tc_mark_fields(inout prog, s.name, s.field_start, s.field_len)
+    }
+    for ei in 0..prog.enums.len() {
+        let e = prog.enums[ei]
+        for v in 0..e.var_len {
+            let vd = prog.enum_variants[usize.from_i64(e.var_start + v)]
+            tc_mark_fields(inout prog, e.name, vd.field_start, vd.field_len)
+        }
+    }
+}
+
+fn tc_mark_fields(inout prog: Program, name: str, start: i64, len: i64) uses [Alloc] {
+    for i in start..start + len {
+        let f = prog.fields[usize.from_i64(i)]
+        prog.fields[usize.from_i64(i)].is_boxed = f.is_boxed || chk_leads_to(prog, tc_ty(prog, f.ty), name)
+    }
+}
+
+fn tc_is_boxed(prog: Program, base: str, field: str) -> bool {
+    let sidx = cg_find_struct_idx(prog, tc_head(base))
+    if sidx >= 0 {
+        let s = prog.structs[usize.from_i64(sidx)]
+        for i in 0..s.field_len {
+            let f = prog.fields[usize.from_i64(s.field_start + i)]
+            if f.name == field {
+                return f.is_boxed
+            }
+        }
+    }
+    return false
+}
+
+// `value[0]`, which is there for sure.
+fn tc_unbox(inout prog: Program, value: i64, t: str) -> i64 uses [Alloc] {
+    let zero = p_make_expr_int(inout prog, 0, 0, "0")
+    tc_note(inout prog, zero, "i64")
+    let id = p_make_expr_index(inout prog, value, zero)
+    prog.exprs[usize.from_i64(id)].bool_val = true
+    tc_note(inout prog, value, f"Vec<{t}>")
+    tc_note(inout prog, id, t)
+    return id
+}
+
+// `[value]`, unless it is that already: nodes share their lists of values.
+fn tc_box_value(inout prog: Program, value: i64) -> i64 uses [Alloc] {
+    let e = prog.exprs[usize.from_i64(value)]
+    if e.kind == ExprKind.ExprArray && e.op == "box" {
+        return value
+    }
+    let t = tc_default(prog.expr_ty[usize.from_i64(value)])
+    let range = p_append_expr_ids(inout prog, [value])
+    let id = p_make_expr_array(inout prog, range, 0, "")
+    prog.exprs[usize.from_i64(id)].op = "box"
+    prog.exprs[usize.from_i64(id)].cast_ty = parse_type_text(f"Vec<{t}>", inout prog)
+    tc_note(inout prog, id, f"Vec<{t}>")
+    return id
+}
+
+// Once the program is typed: puts the values of marked fields into lists, and takes them out where
+// the program uses them.
+fn tc_box(inout prog: Program) uses [Alloc] {
+    let mut is_any = false
+    for f in prog.fields {
+        is_any = is_any || f.is_boxed
+    }
+    if !is_any || prog.did_box {
+        return
+    }
+    prog.did_box = true
+    let n = prog.exprs.len()
+    while prog.expr_ty.len() < n {
+        prog.expr_ty.push("")
+    }
+    for i in 0..n {
+        let id = i64.from_usize(i)
+        let e = prog.exprs[i]
+        if e.kind == ExprKind.ExprField && e.left >= 0 && tc_is_boxed(prog, prog.expr_ty[usize.from_i64(e.left)], e.name) {
+            let raw = p_make_expr_field(inout prog, e.left, e.name)
+            let place = tc_unbox(inout prog, raw, prog.expr_ty[i])
+            tc_replace(inout prog, id, place)
+        } else if e.kind == ExprKind.ExprStructLit {
+            for k in 0..e.field_init_len {
+                let at = usize.from_i64(e.field_init_start + k)
+                if tc_is_boxed(prog, e.name, prog.field_inits[at].name) {
+                    prog.field_inits[at].expr = tc_box_value(inout prog, prog.field_inits[at].expr)
+                }
+            }
+        } else if e.kind == ExprKind.ExprMethod && e.arg_len > 0 && prog.exprs[usize.from_i64(e.left)].kind == ExprKind.ExprIdent {
+            for (at, _) in tc_boxed_of(prog, prog.exprs[usize.from_i64(e.left)].name, e.name) {
+                let arg = usize.from_i64(e.arg_start + at)
+                if at < e.arg_len && prog.expr_ty[i] != "" && tc_head(prog.expr_ty[i]) == prog.exprs[usize.from_i64(e.left)].name {
+                    prog.expr_ids[arg] = tc_box_value(inout prog, prog.expr_ids[arg])
+                }
+            }
+        }
+    }
+    for i in 0..prog.stmts.len() {
+        let s = prog.stmts[i]
+        if s.kind == StmtKind.StmtFieldAssign && tc_is_boxed(prog, prog.expr_ty[usize.from_i64(s.idx_expr)], s.field_name) {
+            let raw = p_make_expr_field(inout prog, s.idx_expr, s.field_name)
+            let place = tc_unbox(inout prog, raw, prog.expr_ty[usize.from_i64(s.expr)])
+            prog.stmts[i].kind = StmtKind.StmtIndexAssign
+            prog.stmts[i].name = ""
+            prog.stmts[i].field_name = ""
+            prog.stmts[i].target_expr = raw
+            prog.stmts[i].idx_expr = prog.exprs[usize.from_i64(place)].right
+            prog.stmts[i].is_mut = true
+        }
+    }
+    for i in 0..prog.match_arms.len() {
+        let arm = prog.match_arms[i]
+        let mut lets: Vec<i64> = Vec.new()
+        if arm.pat_kind != 1 || arm.pat_id >= 0 {
+            continue
+        }
+        for (at, t) in tc_boxed_of(prog, arm.pat_enum, arm.pat_variant) {
+            let slot = usize.from_i64(arm.bind_start + at)
+            if at >= arm.bind_len || prog.match_binds[slot] == "_" {
+                continue
+            }
+            let name = prog.match_binds[slot]
+            // Copies of an arm share their names.
+            let boxed = if name.starts_with("__box_") { name } else { f"__box_{name}" }
+            prog.match_binds[slot] = boxed
+            let whole = tc_ident_node(inout prog, boxed)
+            let value = tc_unbox(inout prog, whole, t)
+            lets.push(p_make_let(inout prog, boxed.slice(6, boxed.len()), false, value, 0))
+        }
+        if lets.is_empty() {
+            continue
+        }
+        if arm.tail_expr >= 0 {
+            let r = p_append_stmt_ids(inout prog, lets)
+            let block = p_make_expr_node(inout prog, ExprKind.ExprBlock, arm.tail_expr, -1, r.start, r.len)
+            tc_note(inout prog, block, prog.expr_ty[usize.from_i64(arm.tail_expr)])
+            prog.match_arms[i].tail_expr = block
+        } else {
+            for k in 0..arm.body_len {
+                lets.push(prog.stmt_ids[usize.from_i64(arm.body_start + k)])
+            }
+            let r = p_append_stmt_ids(inout prog, lets)
+            prog.match_arms[i].body_start = r.start
+            prog.match_arms[i].body_len = r.len
+        }
+    }
+    for i in 0..prog.fields.len() {
+        if prog.fields[i].is_boxed {
+            let ty = parse_type_text(f"Vec<{tc_ty(prog, prog.fields[i].ty)}>", inout prog)
+            prog.fields[i].ty = ty
+        }
+    }
+}
+
+// The positions and types of the marked values of a variant.
+fn tc_boxed_of(prog: Program, ename: str, variant: str) -> Vec<(i64, String)> uses [Alloc] {
+    let mut out: Vec<(i64, String)> = Vec.new()
+    let eidx = cg_find_enum_idx(prog, ename)
+    if eidx < 0 {
+        return out
+    }
+    let e = prog.enums[usize.from_i64(eidx)]
+    for v in 0..e.var_len {
+        let vd = prog.enum_variants[usize.from_i64(e.var_start + v)]
+        for i in 0..vd.field_len {
+            let f = prog.fields[usize.from_i64(vd.field_start + i)]
+            if vd.name == variant && f.is_boxed {
+                out.push((i, tc_ty(prog, f.ty)))
+            }
+        }
+    }
+    return out
+}
+
 fn tc_run(inout prog: Program, look: str, look_file: str, look_line: i64) -> TcCx uses [Alloc] {
     let sigs = tc_sig_map()
+    tc_mark_boxed(inout prog)
     let early = el_prepare(inout prog, sigs)
     let mut cx = tc_new(prog, sigs)
     cx.errs = early
@@ -5146,6 +5406,9 @@ fn tc_run(inout prog: Program, look: str, look_file: str, look_line: i64) -> TcC
             tc_err(prog, inout cx, id, tc_cat("E_COMPTIME: ", err.as_str(), "", "", ""))
         }
         i = i + 1
+    }
+    if cx.errs.is_empty() {
+        tc_box(inout prog)
     }
     return cx
 }

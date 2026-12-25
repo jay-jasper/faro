@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Multiline strings (`"""..."""`), raw strings (`r"..."`, `r#"..."#`, `r"""..."""`), and interpolated strings (`f"n = {n}"`, `f"""..."""`, with `{{`/`}}` for literal braces; ordinary `"..."` strings remain unchanged). Supported in `faroc fmt`, tree-sitter, and VS Code highlighting.
 - `to_string()` works on every value but `unique` ones, also in generic functions: `Point(x: 3, y: 4)`, `[Some(1), None]`, `{"a": 1}`. Texts inside a value are in quotes. A `to_string` method of your own comes first.
 - Patterns of `match`: several with `|`, ranges (`1..=5`, `'a'..='z'`), conditions (`n if n > 2 =>`) and the fields of a struct (`Point(x, y: 0)`, `Point(x, ..)`). The check that a `match` covers everything counts ranges, so `0..=255` is every `u8`.
+- A trait can write methods itself, which an `impl` may leave out. `Self` is the type of the `impl`, in types, values and patterns.
+- Operators for your own structs and enums: `impl Add for Money`, and `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Eq` and `Ord`. Generic functions, lists and `faroc verify` use them too.
+- Types that contain themselves: `enum Expr { Num(i64), Add(Expr, Expr) }`, `struct Node { next: Option<Node> }`. Making a list of a million such values and dropping it does not use up the stack.
+- The Wasm and native backends compile contracts with `forall` and `exists`.
 - `?` works on an `Option` in a function that returns one. `std/core` has the methods `map`, `and_then`, `unwrap_or`, `filter`, `ok_or`, `is_ok`, `is_err`, `map_err` and `ok` for `Option` and `Result`.
 - The result of a closure takes its type from the place of the call: `let x: u8 = f(|n| 2)`. A type that nothing decides is an error (`E_CANNOT_INFER`), no longer broken C.
 - `f64` and `f32` math in `std/core`: `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `floor`, `ceil`, `round`, `trunc`, `is_nan`, `is_infinite`, `is_finite`, plus built-in `to_bits`/`from_bits` on every backend. Written in pure Faro so C, Wasm/WASI, native ARM64/x86-64 and freestanding produce bit-identical results (0 ULP for `sqrt` and rounding; <= 1 ULP for `exp`/`log`/`pow`/`sin`/`cos`/`atan`/`asin`/`acos`/`atan2`; <= 3 ULP for `tan`).
@@ -117,6 +121,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- A method of an `impl` with other parameters or another result than its trait is an error (`E_TRAIT_SIGNATURE`). Nothing noticed before.
+- `faroc verify` called values a counterexample that cannot occur, when a contract compared lists or used a function with a loop. It knows what `==` of lists means now, and skips the other case.
+- Dropping a very long chain of values used up the stack.
 - `main` returning `Result<T, E>` writes the error to standard error, with what it holds, and exits with code 1 on both the C and WASI backends, instead of discarding the error and exiting with 0.
 - Generic enum literals (`let e: E<u8> = same(E.A(1))`) defer literal defaulting until the enclosing context decides their type arguments.
 - `faroc verify` proves or refutes loop invariants inside closures (including closures without an explicit return type and closures that capture variables from the enclosing scope) instead of skipping them.

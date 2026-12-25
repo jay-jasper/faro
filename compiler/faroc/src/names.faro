@@ -491,16 +491,20 @@ pub fn parse_sources(files: Vec<SourceFile>, inout prog: Program) uses [Alloc] {
         lexed.push(toks)
     }
     let flat = table.pkgs.len() < 2 && table.mods.len() == 0
+    for i in 0..files.len() {
+        prog.cur_file = files[i].path
+        if !flat {
+            lexed[i] = nm_resolve(lexed[i], files[i].pkg.as_str(), table, inout prog)
+        }
+        if prog.error_msg.len() > 0 {
+            return
+        }
+        note_defaults(lexed[i], inout prog)
+    }
     let mut i: usize = 0
     while i < files.len() {
         prog.cur_file = files[i].path
-        let mut toks = lexed[i]
-        if !flat {
-            toks = nm_resolve(toks, files[i].pkg.as_str(), table, inout prog)
-        }
-        if prog.error_msg.len() == 0 {
-            parse_tokens(toks, inout prog)
-        }
+        parse_tokens(lexed[i], inout prog)
         if prog.error_msg.len() > 0 {
             return
         }

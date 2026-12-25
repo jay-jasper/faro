@@ -334,7 +334,7 @@ fn mu_field_types(m: Mu, t: str) -> Vec<String> uses [Alloc] {
     let s = m.typed.structs[usize.from_i64(mu_struct(m, t))]
     let mut out: Vec<String> = Vec.new()
     for i in 0..s.field_len {
-        out.push(tc_subst(tc_ty(m.typed, m.typed.fields[usize.from_i64(s.field_start + i)].ty).as_str(), chk_collect_tparams(m.typed, s.tp_start, s.tp_len), tc_args(t)))
+        out.push(tc_subst(chk_field_ty(m.typed, s.field_start + i), chk_collect_tparams(m.typed, s.tp_start, s.tp_len), tc_args(t)))
     }
     return out
 }
@@ -342,7 +342,8 @@ fn mu_field_types(m: Mu, t: str) -> Vec<String> uses [Alloc] {
 fn mu_payload_types(m: Mu, t: str, v: EnumVariantDef) -> Vec<String> uses [Alloc] {
     let mut out: Vec<String> = Vec.new()
     for i in 0..v.field_len {
-        out.push(tc_payload_ty(m.typed, m.cx, t, v.field_start + i))
+        let whole = tc_payload_ty(m.typed, m.cx, t, v.field_start + i)
+        out.push(if m.typed.fields[usize.from_i64(v.field_start + i)].is_boxed { tc_arg0(whole) } else { whole })
     }
     return out
 }

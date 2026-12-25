@@ -1,6 +1,6 @@
 # Faro Language Primer (`faroc spec --ai`)
 
-Faro is a memory-safe, zero-GC, zero-lifetime-annotation systems-to-application language. One canonical way to write every construct. No macros, no operator overloading, no `null`, no implicit conversions.
+Faro is a memory-safe, zero-GC, zero-lifetime-annotation systems-to-application language. One canonical way to write every construct. No macros, no `null`, no implicit conversions.
 
 `faroc check` prints errors as JSON with a `code`, and in `verified_patches` the edits that mend them. `faroc explain <code>` shows a wrong and a right example.
 
@@ -27,6 +27,7 @@ Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@expo
 - **No string `+`**: use `f"x={n}"` (`{{` is a brace) or `String.concat([a, b])`. `r"\d"` has no escapes, `"""` text has several lines.
 - **Patterns**: `1 | 3`, `1..=5`, `n if n > 2`, `P(x, y: 0)`, `P(x, ..)`, `Some(1 | 2)`. Ranges count for exhaustiveness; an arm with `if` does not.
 - **`x.to_string()`** works on every value but `unique` ones: `Point(x: 1, y: 2)`. `main() -> Result<(), E>` prints its error and exits with 1.
+- **Traits** can write methods themselves; `Self` is the type of the `impl`. Operators of own types: `impl Add for P { fn add(self, other: Self) -> Self { ... } }`, also `Sub` `Mul` `Div` `Rem` `Neg`, `Eq` (`eq -> bool`), `Ord` (`cmp -> i64`, below 0 is less). Types can contain themselves without a box: `enum E { Num(i64), Add(E, E) }`.
 - **Function types as return types**: parenthesize if returning a `fn` type: `-> (fn(u32) -> u32)`.
 - **Closed `pub` fields**: `pub` struct fields are read-only outside their package; other packages change them through methods. What has no `pub` can be used in the whole package.
 - **Explicit `pub` signatures**: `pub` items must declare full types, error sets, and `uses`. Private `fn`s declare param/return types and **omit** `uses` (inferred).

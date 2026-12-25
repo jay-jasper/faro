@@ -8,6 +8,21 @@ fn prelude_has(name: str) -> bool {
         ast_str_eq(name, "Ptr") || ast_str_eq(name, "MutPtr") || ast_str_eq(name, "PanicInfo")
 }
 
+// `Add` for `+` and so on: the trait behind an operator, its method and the operators.
+fn el_operators() -> Vec<(str, str, str)> uses [Alloc] {
+    return [("Add", "add", ",+,"), ("Sub", "sub", ",-,"), ("Mul", "mul", ",*,"), ("Div", "div", ",/,"), ("Rem", "rem", ",%,"), ("Neg", "neg", ",neg,"), ("Eq", "eq", ",==,!=,"), ("Ord", "cmp", ",<,<=,>,>=,")]
+}
+
+// Whether `name` is that trait, and not one of the program with the same name.
+fn el_is_operator(prog: Program, name: str) -> bool {
+    for t in prog.traits {
+        if t.name == name {
+            return t.file_name == ast_made_file() && !t.is_cap
+        }
+    }
+    return false
+}
+
 fn el_defines(prog: Program, name: str) -> bool uses [Alloc] {
     let mut i: usize = 0
     while i < prog.structs.len() {
@@ -48,13 +63,27 @@ fn el_defines(prog: Program, name: str) -> bool uses [Alloc] {
     return false
 }
 
+fn el_names_trait(prog: Program, name: str) -> bool uses [Alloc] {
+    for r in prog.impl_traits {
+        if r.trait_name == name {
+            return true
+        }
+    }
+    for b in prog.type_bounds {
+        if b != "" && chk_has_str(tc_split(b), name) {
+            return true
+        }
+    }
+    return false
+}
+
 // Adds `src` when the program names one of `names`, unless it defines one of them itself.
 fn el_add(inout prog: Program, names: str, src: str) uses [Alloc] {
     let all = tc_split(names)
     let mut used = false
     let mut i: usize = 0
     while i < all.len() {
-        used = used || ast_index_of(prog.mentions, all[i].as_str()) >= 0
+        used = used || ast_index_of(prog.mentions, all[i].as_str()) >= 0 || el_names_trait(prog, all[i])
         if el_defines(prog, all[i].as_str()) {
             return
         }
@@ -73,10 +102,14 @@ fn el_parse(inout prog: Program, src: str) uses [Alloc] {
 }
 
 fn el_prelude(inout prog: Program) uses [Alloc] {
-    if prog.mentions.len() == 0 {
+    if prog.mentions.len() == 0 && prog.impl_traits.is_empty() && prog.type_bounds.is_empty() {
         return
     }
     el_add(inout prog, "Handle,Store", "pub struct Handle<T> { pub index: usize, pub gen: u64 }\npub struct Store<T> { slots: Vec<Option<T>>, gens: Vec<u64>, free: Vec<usize>, count: usize }\nimpl<T> Store<T> {\npub fn new() -> Store<T> uses [Alloc] { return Store(slots: Vec.new(), gens: Vec.new(), free: Vec.new(), count: 0) }\npub fn len(self) -> usize { return self.count }\npub fn is_empty(self) -> bool { return self.count == 0 }\npub fn insert(inout self, value: T) -> Handle<T> uses [Alloc] {\nself.count = self.count + 1\nmatch self.free.pop() {\nSome(i) => { self.slots[i] = Some(value); return Handle(index: i, gen: self.gens[i]) },\nNone => {},\n}\nself.slots.push(Some(value))\nself.gens.push(1)\nreturn Handle(index: self.slots.len() - 1, gen: 1)\n}\npub fn contains(self, h: Handle<T>) -> bool {\nreturn h.index < self.gens.len() && self.gens[h.index] == h.gen && self.slots[h.index].is_some()\n}\npub fn get(self, h: Handle<T>) -> Option<T> {\nif !self.contains(h) { return None }\nreturn self.slots[h.index]\n}\npub fn remove(inout self, h: Handle<T>) -> Option<T> {\nif !self.contains(h) { return None }\nlet was = self.slots[h.index]\nself.slots[h.index] = None\nself.gens[h.index] = self.gens[h.index] + 1\nself.free.push(h.index)\nself.count = self.count - 1\nreturn was\n}\npub fn handles(self) -> Vec<Handle<T>> uses [Alloc] {\nlet mut out: Vec<Handle<T>> = Vec.new()\nlet mut i: usize = 0\nwhile i < self.slots.len() {\nif self.slots[i].is_some() { out.push(Handle(index: i, gen: self.gens[i])) }\ni = i + 1\n}\nreturn out\n}\n}\n")
+    for (name, method, _) in el_operators() {
+        let ret = if name == "Eq" { "bool" } else if name == "Ord" { "i64" } else { "Self" }
+        el_add(inout prog, name, f"pub trait {name} {{ fn {method}(self{if name == "Neg" { "" } else { ", other: Self" }}) -> {ret} }}\n")
+    }
     // All copies of a signal are the same cell.
     el_add(inout prog, "Signal,Ui", "pub struct Signal<T> { cell: Vec<T> }\npub fn Ui__signal<T>(initial: T) -> Signal<T> uses [Alloc] {\nlet mut cell: Vec<T> = Vec.new()\ncell.push(initial)\nreturn Signal(cell: cell)\n}\npub fn Ui__read<T>(sig: Signal<T>) -> T {\nif sig.cell.is_empty() { panic(\"read of a signal that was disposed\") }\nreturn sig.cell[0]\n}\npub fn Ui__try_read<T>(sig: Signal<T>) -> Option<T> {\nif sig.cell.is_empty() { return None }\nreturn Some(sig.cell[0])\n}\npub fn Ui__set<T>(sig: Signal<T>, value: T) { __cell_set(sig.cell, value) }\npub fn Ui__update<T>(sig: Signal<T>, f: fn(T) -> T) {\nlet next = f(Ui__read(sig))\n__cell_set(sig.cell, next)\n}\npub fn Ui__dispose<T>(sig: Signal<T>) { __cell_clear(sig.cell) }\n")
     el_add(inout prog, "View,ui", "pub enum View {\nText(String),\nVStack(u32, Vec<View>),\nHStack(u32, Vec<View>),\nButton(String, fn()),\nInput(String, fn(String)),\nCheckbox(bool, fn(bool)),\n}\npub fn ui__text(content: String) -> View { return View.Text(content) }\npub fn ui__vstack(gap: u32, children: Vec<View>) -> View { return View.VStack(gap, children) }\npub fn ui__hstack(gap: u32, children: Vec<View>) -> View { return View.HStack(gap, children) }\npub fn ui__button(label: String, on_click: fn()) -> View { return View.Button(label, on_click) }\npub fn ui__input(value: String, on_change: fn(String)) -> View { return View.Input(value, on_change) }\npub fn ui__checkbox(checked: bool, on_toggle: fn(bool)) -> View { return View.Checkbox(checked, on_toggle) }\n")
@@ -598,7 +631,7 @@ fn el_fields_layout(prog: Program, s: StructDef, t: str, stop: str, depth: i64) 
     let mut i: i64 = 0
     while i < s.field_len {
         let f = prog.fields[usize.from_i64(s.field_start + i)]
-        let one = el_layout(prog, tc_subst(tc_ty(prog, f.ty).as_str(), names, args).as_str(), depth + 1)
+        let one = el_layout(prog, if f.is_boxed { "Vec<i64>" } else { tc_subst(tc_ty(prog, f.ty).as_str(), names, args) }, depth + 1)
         if one.size < 0 {
             return one
         }

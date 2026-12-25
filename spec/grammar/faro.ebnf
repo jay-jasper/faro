@@ -149,7 +149,11 @@ enum_variant = IDENT enum_payload_opt ;
 
 enum_payload_opt = '(' type_list_opt ')' | EMPTY ;
 
-trait_decl = 'trait' IDENT generics_opt '{' semi_opt fn_sig_list '}' ;
+trait_decl = 'trait' IDENT generics_opt '{' semi_opt trait_item_list '}' ;
+
+trait_item_list = fn_sig contract_opt block_opt semi_opt trait_item_list | EMPTY ;
+
+block_opt = block | EMPTY ;
 
 fn_sig_list = fn_sig semi_opt fn_sig_list | EMPTY ;
 
@@ -162,7 +166,7 @@ impl_item_list = attr_list pub_opt fn_decl semi_opt impl_item_list | EMPTY ;
 cap_decl = 'cap' IDENT cap_body ;
 
 cap_body
-    = '{' semi_opt fn_sig_list '}'
+    = '{' semi_opt trait_item_list '}'
     | '=' '[' type_path_list_opt ']'
     ;
 

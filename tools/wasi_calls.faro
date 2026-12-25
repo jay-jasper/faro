@@ -119,6 +119,73 @@ fn spot(s: Spot) -> String {
     }
 }
 
+trait Named {
+    fn name(self) -> String
+
+    fn both(self, other: Self) -> String {
+        return f"{self.name()} and {other.name()}"
+    }
+}
+
+struct Money {
+    cents: i64,
+    note: String,
+}
+
+impl Named for Money {
+    fn name(self) -> String {
+        return self.note
+    }
+}
+
+impl Add for Money {
+    fn add(self, other: Self) -> Self {
+        return Self(cents: self.cents + other.cents, note: String.concat(self.note, other.note))
+    }
+}
+
+impl Eq for Money {
+    fn eq(self, other: Self) -> bool {
+        return self.cents == other.cents
+    }
+}
+
+impl Ord for Money {
+    fn cmp(self, other: Self) -> i64 {
+        return self.cents - other.cents
+    }
+}
+
+impl Neg for Money {
+    fn neg(self) -> Self {
+        return Money(cents: -self.cents, note: self.note)
+    }
+}
+
+fn largest_sum<T: Ord>(a: T, b: T) -> T {
+    return if a + a > b { a + a } else { -b }
+}
+
+enum Tree {
+    Leaf,
+    Fork(Tree, i64, Tree),
+}
+
+fn tree_total(t: Tree) -> i64 {
+    return match t {
+        Tree.Leaf => 0,
+        Tree.Fork(a, n, b) => tree_total(a) + n + tree_total(b),
+    }
+}
+
+fn first(xs: Vec<i64>) -> i64
+contract {
+    require xs.len() > 0 && forall(0..xs.len(), |i| xs[i] > 0)
+    ensure exists(0..xs.len(), |i| xs[i] == result)
+} {
+    return xs[0]
+}
+
 fn main() uses [Alloc, Io] {
     println(show(map_all([1, 2, 3], twice)).as_str())
     println(show(map_all([1, 2, 3], adder(10))).as_str())
@@ -190,4 +257,10 @@ fn main() uses [Alloc, Io] {
     let low: i8 = -128
     println(f"{BELOW} {HALF} {LETTER} {LOWEST} {low}")
     println(f"{spot(Spot(x: 2, y: Some(4)))} {spot(Spot(x: LOWEST, y: None))} {spot(Spot(x: 9, y: Some(4)))} {spot(Spot(x: BELOW, y: None))}")
+    let (tea, bus) = (Money(cents: 180, note: "tea"), Money(cents: 290, note: "bus"))
+    println(f"{tea.both(bus)} {tea + bus} {tea < bus} {tea == bus} {[tea] == [Money(cents: 180, note: "")]}")
+    println(f"{largest_sum(tea, bus)} {largest_sum(tea, tea + tea)} {largest_sum(2, 5)}")
+    let tree = Tree.Fork(Tree.Fork(Tree.Leaf, 1, Tree.Leaf), 2, Tree.Leaf)
+    println(f"{tree_total(tree)} {tree} {tree == tree}")
+    println(f"{first([4, 2])} {[[1, 2], [3]] == [[1, 2], [3]]} {["a", "b"] == ["a", "c"]}")
 }

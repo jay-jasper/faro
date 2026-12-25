@@ -72,6 +72,32 @@ fn main() uses [Async, Clock] {
 }
 ```
 
+## E_BUILTIN_OPERATOR
+
+`impl Add`, `Eq` and the other traits of operators are for your own structs and enums. What `+` and `==` mean for numbers, text and lists cannot change.
+
+Wrong:
+
+```faro
+impl Eq for f64 {
+    fn eq(self, other: Self) -> bool { return self - other < 0.001 && other - self < 0.001 }
+}
+
+fn main() { }
+```
+
+Right:
+
+```faro
+struct Metres { n: f64 }
+
+impl Eq for Metres {
+    fn eq(self, other: Self) -> bool { return self.n - other.n < 0.001 && other.n - self.n < 0.001 }
+}
+
+fn main() { }
+```
+
 ## E_CANNOT_INFER
 
 Nothing around the value says what type it has. Write the type at the variable.
@@ -236,12 +262,12 @@ fn main() { }
 
 ## E_ENDLESS_TYPE
 
-A value of this type would contain another one of the same type, and so on. Put the inner ones in a `Vec`.
+Every value of this type would contain another one of the same type, and so on. A type can contain itself, but some value has to end: put the inner one in an `Option` or a `Vec`, or give the enum a variant without one. A `unique` struct cannot contain itself, only a `Vec` of its own type.
 
 Wrong:
 
 ```faro
-struct Node { value: i64, next: Option<Node> }
+struct Node { value: i64, next: Node }
 
 fn main() { }
 ```
@@ -249,7 +275,9 @@ fn main() { }
 Right:
 
 ```faro
-struct Node { value: i64, children: Vec<Node> }
+struct Node { value: i64, next: Option<Node> }
+
+enum Expr { Num(i64), Add(Expr, Expr) }
 
 fn main() { }
 ```
@@ -373,7 +401,7 @@ fn main() { }
 
 ## E_MISSING_TRAIT_METHOD
 
-An `impl Trait for Type` has all methods of the trait.
+An `impl Trait for Type` has all methods of the trait. It can leave out those that the trait writes itself.
 
 Wrong:
 
@@ -1060,6 +1088,34 @@ Right:
 ```faro
 @total
 fn f(n: i64) -> i64 { return n }
+
+fn main() { }
+```
+
+## E_TRAIT_SIGNATURE
+
+A method in `impl Trait for Type` takes and gives the types that the trait says. `Self` in the trait stands for the type of the `impl`.
+
+Wrong:
+
+```faro
+trait Shape { fn scaled(self, by: i64) -> Self }
+struct Square { a: i64 }
+impl Shape for Square {
+    fn scaled(self, by: i64) -> i64 { return self.a * by }
+}
+
+fn main() { }
+```
+
+Right:
+
+```faro
+trait Shape { fn scaled(self, by: i64) -> Self }
+struct Square { a: i64 }
+impl Shape for Square {
+    fn scaled(self, by: i64) -> Self { return Square(a: self.a * by) }
+}
 
 fn main() { }
 ```
