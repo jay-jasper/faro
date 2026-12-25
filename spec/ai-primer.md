@@ -24,7 +24,8 @@ Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@expo
 - **Struct construction** uses call syntax with named args (never `{}`): `Account(id: 1, balance: 0)`.
 - **No turbofish in expressions**: annotate the binding instead: `let v: Vec<u8> = Vec.new()`.
 - **No implicit numeric conversion**: call `u64.from_u32(x)`. Integer/string literals type-check by expected type.
-- **No string `+`**: use `String.fmt("x={}", [n.to_string()])` or `String.concat([a, b])`.
+- **No string `+`**: use `f"x={n}"` (`{{` is a brace) or `String.concat([a, b])`. `r"\d"` has no escapes, `"""` text has several lines.
+- **`x.to_string()`** works on every value but `unique` ones: `Point(x: 1, y: 2)`. `main() -> Result<(), E>` prints its error and exits with 1.
 - **Function types as return types**: parenthesize if returning a `fn` type: `-> (fn(u32) -> u32)`.
 - **Closed `pub` fields**: `pub` struct fields are read-only outside their package; other packages change them through methods. What has no `pub` can be used in the whole package.
 - **Explicit `pub` signatures**: `pub` items must declare full types, error sets, and `uses`. Private `fn`s declare param/return types and **omit** `uses` (inferred).
@@ -133,7 +134,7 @@ contract {
 | `v.iter()`, `loop`, `a += 1` | `for x in v`, `while true`, `a = a + 1` |
 | `Type::method()`, `Enum::Var` | `Type.method()`, `Enum.Var` |
 | `Vec::<u8>::new()` | `let v: Vec<u8> = Vec.new()` |
-| `format!()`, `vec![]`, `println!()` | no macros: `String.fmt("{}", [n.to_string()])`, `[a, b]`, `println(s)` |
+| `format!()`, `vec![]`, `println!()` | no macros: `f"{n}"`, `[a, b]`, `println(s)` |
 | `a + b` (strings) | `String.concat(a, b)` or `String.concat([a, b, c])` |
 | `async fn f()` | `fn f() uses [Async]` + immediate `.await` |
 | `x as u64` | `u64.from_u32(x)` |

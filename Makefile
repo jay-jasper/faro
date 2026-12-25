@@ -192,7 +192,7 @@ test-verify-doc: build/faroc
 	./build/faroc bench --rt runtime std/core | tee build/bench_core.out
 	grep -q "bench bench_clamp_and_gcd ... " build/bench_core.out
 	./build/faroc test --rt runtime --filter math --json -o build/test_core_math_json std/core | tee build/test_math.json
-	grep -q '"ok":true,"passed":2,"failed":0' build/test_math.json
+	grep -q '"ok":true,"passed":3,"failed":0' build/test_math.json
 
 test-rattle-verify: build/faroc
 	@mkdir -p build
@@ -310,6 +310,9 @@ test-wasi: build/faroc
 	./build/wasi_calls > build/wasi_calls.c.out
 	node --no-warnings examples/wasi_text/run.mjs build/wasi_calls.wasm | cmp - build/wasi_calls.c.out
 	python3 tools/wasi_heap_test.py 1 120 ./build/faroc
+	python3 tools/main_result_test.py ./build/faroc
+	python3 tools/float_test.py ./build/faroc
+	python3 tools/text_test.py ./build/faroc
 
 # The documentation and the playground, in build/site/.
 site: build/faroc

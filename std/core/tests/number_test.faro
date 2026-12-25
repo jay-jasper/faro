@@ -9,3 +9,75 @@ fn test_methods_of_numbers() {
     assert((-1.5).abs() == 1.5 && 1.5.min(-2.0) == -2.0 && 1.5.max(2.0) == 2.0)
     assert((1.0 / (-zero).abs()) > 0.0 && nan.min(1.0) == 1.0 && 1.0.min(nan) == 1.0 && nan.max(1.0) == 1.0 && nan.abs() != nan.abs())
 }
+
+@test
+fn test_float_bits_and_rounding() {
+    assert(1.0.to_bits() == 0x3FF0000000000000)
+    assert(f64.from_bits(0x3FF0000000000000) == 1.0)
+    let f1: f32 = 1.5
+    assert(f1.to_bits() == 0x3FC00000 && f32.from_bits(0x3FC00000) == 1.5)
+
+    let zero = 0.0
+    let inf = 1.0 / zero
+    let nan = zero / zero
+    assert(nan.is_nan() && !nan.is_finite() && !nan.is_infinite())
+    assert(inf.is_infinite() && (-inf).is_infinite() && !inf.is_finite())
+    assert(1.0.is_finite() && !1.0.is_nan() && !1.0.is_infinite())
+
+    assert(2.7.trunc() == 2.0 && (-2.7).trunc() == -2.0 && 0.9.trunc() == 0.0)
+    assert(2.7.floor() == 2.0 && (-2.7).floor() == -3.0 && (-2.0).floor() == -2.0)
+    assert(2.1.ceil() == 3.0 && (-2.1).ceil() == -2.0 && 2.0.ceil() == 2.0)
+    assert(2.5.round() == 3.0 && (-2.5).round() == -3.0 && 2.4.round() == 2.0 && (-2.4).round() == -2.0)
+    // Halfway boundary just below 0.5 must round to 0.0, not 1.0.
+    assert(f64.from_bits(0x3FDFFFFFFFFFFFFF).round() == 0.0)
+    assert(inf.floor() == inf && nan.ceil().is_nan() && (-0.0).trunc().to_bits() == 0x8000000000000000)
+
+    let s: f32 = -2.5
+    assert(s.floor() == -3.0 && s.ceil() == -2.0 && s.trunc() == -2.0 && s.round() == -3.0)
+}
+
+@test
+fn test_float_math() {
+    assert(0.0.sqrt() == 0.0 && (-0.0).sqrt().to_bits() == 0x8000000000000000)
+    assert(4.0.sqrt() == 2.0 && 2.25.sqrt() == 1.5 && (-1.0).sqrt().is_nan())
+    // Smallest subnormal sqrt: sqrt(2^-1074) = 2^-537.
+    assert(f64.from_bits(1).sqrt().to_bits() == (u64.from_i64(1023 - 537) << 52))
+
+    assert(0.0.exp() == 1.0 && (1.0.exp() - 2.718281828459045).abs() < 1.0e-15)
+    assert(1.0.log() == 0.0 && 2.718281828459045.log().abs() - 1.0 < 1.0e-15)
+    assert(0.0.log().is_infinite() && 0.0.log() < 0.0 && (-1.0).log().is_nan())
+
+    assert(2.0.pow(10.0) == 1024.0 && 2.0.pow(-3.0) == 0.125 && (-2.0).pow(3.0) == -8.0)
+    assert((-2.0).pow(2.0) == 4.0 && (-2.0).pow(0.5).is_nan() && 0.0.pow(0.0) == 1.0)
+    assert((9.0.pow(0.5) - 3.0).abs() < 1.0e-14)
+
+    assert(0.0.sin() == 0.0 && 0.0.cos() == 1.0 && 0.0.tan() == 0.0)
+    assert((1.5707963267948966.sin() - 1.0).abs() < 1.0e-15)
+    assert(1.5707963267948966.cos().abs() < 1.0e-15)
+    assert((0.7853981633974483.tan() - 1.0).abs() < 1.0e-15)
+    assert((1.0.atan() - 0.7853981633974483).abs() < 1.0e-15)
+    assert((1.0.atan2(1.0) - 0.7853981633974483).abs() < 1.0e-15)
+    assert((0.0.atan2(-1.0) - 3.141592653589793).abs() < 1.0e-15)
+    assert((0.5.asin() - 0.5235987755982989).abs() < 1.0e-15)
+    assert((0.5.acos() - 1.0471975511965979).abs() < 1.0e-15)
+    assert(1.5.asin().is_nan() && (-1.5).acos().is_nan())
+
+    let x32: f32 = 4.0
+    assert(x32.sqrt() == 2.0 && x32.pow(0.5) == 2.0 && (0.0 as f32).exp() == 1.0 && (1.0 as f32).log() == 0.0)
+    assert((0.0 as f32).sin() == 0.0 && (0.0 as f32).cos() == 1.0 && (0.0 as f32).tan() == 0.0)
+}
+
+@test
+fn test_parse_f64_basic() uses [Alloc] {
+    match "0".parse_f64() { Some(v) => assert(v.to_bits() == 0), None => panic("0") }
+    match "-0.0".parse_f64() { Some(v) => assert(v.to_bits() == 0x8000000000000000), None => panic("-0") }
+    match "3.141592653589793".parse_f64() { Some(v) => assert(v == 3.141592653589793), None => panic("pi") }
+    match "1e-308".parse_f64() { Some(v) => assert(v == 1.0e-308), None => panic("1e-308") }
+    match "5e-324".parse_f64() { Some(v) => assert(v.to_bits() == 1), None => panic("5e-324") }
+    match "2.2250738585072014e-308".parse_f64() { Some(v) => assert(v.to_bits() == 0x0010000000000000), None => panic("min_normal") }
+    match "1.7976931348623157e308".parse_f64() { Some(v) => assert(v.to_bits() == 0x7FEFFFFFFFFFFFFF), None => panic("max") }
+    match "inf".parse_f64() { Some(v) => assert(v.is_infinite() && v > 0.0), None => panic("inf") }
+    match "-inf".parse_f64() { Some(v) => assert(v.is_infinite() && v < 0.0), None => panic("-inf") }
+    match "NaN".parse_f64() { Some(v) => assert(v.is_nan()), None => panic("NaN") }
+    assert("".parse_f64().is_none() && ".".parse_f64().is_none() && "1e".parse_f64().is_none() && "abc".parse_f64().is_none() && " 1.0".parse_f64().is_none())
+}

@@ -116,6 +116,13 @@ pub fn eight(a: i64, b: u8, c: i32, d: u32, e: u64, f: bool, g: i64, h: u8) -> i
     if f { return pick(a) ^ i64.from_u8(b) ^ i64.from_i32(c) ^ i64.from_u32(d) }
     return i64.from_u64(e) ^ g ^ i64.from_u8(h) ^ for_sum(pick(g))
 }
+pub fn float_bits_roundtrip(x: f64, y: f32) -> u64 {
+    let bx = x.to_bits()
+    let by = y.to_bits()
+    let x2 = f64.from_bits(bx ^ 0x8000000000000000)
+    let y2 = f32.from_bits(by ^ 0x80000000)
+    return x2.to_bits() ^ u64.from_u32(y2.to_bits())
+}
 """
 
 FIXED += """

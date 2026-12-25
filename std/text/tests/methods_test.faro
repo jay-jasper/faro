@@ -5,5 +5,30 @@ fn test_methods_of_text() {
     assert(s.find("b") == Some(2) && s.find("x").is_none() && "é!".find("!") == Some(2) && String.concat("x", "y").find("y") == Some(1))
     assert("one\ntwo\r\n\nend".lines() == ["one", "two", "", "end"] && "a\n".lines() == ["a"] && "".lines().is_empty() && "\r\n".lines() == [""])
     assert("aXbX".replace("X", "--") == "a--b--" && "ab".repeat(3) == "ababab" && "ab".repeat(0) == "")
-    assert("Aé1z".to_upper() == "Aé1Z" && "AÉ1z".to_lower() == "aÉ1z")
+    assert("Aé1z".to_upper() == "AÉ1Z" && "AÉ1z".to_lower() == "aé1z")
+    assert("straße".to_upper() == "STRASSE" && "ﬁle".to_upper() == "FILE")
+    assert("привет".to_upper() == "ПРИВЕТ" && "ПРИВЕТ".to_lower() == "привет")
+    assert("αβγ".to_upper() == "ΑΒΓ" && "ΑΒΓ".to_lower() == "αβγ")
+    assert("İstanbul".to_lower() == "i\xCC\x87stanbul")
+    assert("42".pad_left(5, '0') == "00042" && "42".pad_left(2, '0') == "42" && "42".pad_left(1, '0') == "42")
+    assert("hi".pad_right(5, '.') == "hi..." && "é".pad_left(3, '_') == "__é")
+}
+
+@test
+fn test_number_formatting() uses [Alloc] {
+    assert(0.to_hex() == "0" && 255.to_hex() == "ff" && (-16).to_hex() == "-10")
+    assert(0.to_bin() == "0" && 10.to_bin() == "1010" && (-5).to_bin() == "-101")
+    let u: u64 = 0xDEADBEEF
+    assert(u.to_hex() == "deadbeef")
+    let b: u8 = 15
+    assert(b.to_hex() == "f" && b.to_bin() == "1111")
+    let s: usize = 42
+    assert(s.to_hex() == "2a" && s.to_bin() == "101010")
+    assert(3.14159.to_fixed(2) == "3.14" && 3.14159.to_fixed(0) == "3" && (-0.5).to_fixed(2) == "-0.50")
+    assert(0.0.to_fixed(3) == "0.000" && 9.995.to_fixed(2) == "10.00" && 0.0000123.to_fixed(6) == "0.000012")
+    assert(1.5e-5.to_fixed(7) == "0.0000150" && 1.25e6.to_fixed(1) == "1250000.0")
+    let zero = 0.0
+    assert((zero / zero).to_fixed(2) == "NaN" && (1.0 / zero).to_fixed(2) == "inf" && (-1.0 / zero).to_fixed(2) == "-inf")
+    let f: f32 = 2.5
+    assert(f.to_fixed(3) == "2.500")
 }

@@ -3,7 +3,7 @@
 Built-in types, capabilities, and methods in Phase 0a (`spec/std/phase0a_prelude.faro`).
 
 ## Text
-- `str` (view): `.len() -> usize, .is_empty() -> bool, .byte_at(i: usize) -> u8, .slice(start: usize, end: usize) -> str, .bytes() -> Slice<u8>, .starts_with(prefix: str) -> bool, .ends_with(suffix: str) -> bool, .trim() -> str, .eq(other: str) -> bool, .parse_u64() -> Option<u64>, .parse_i64() -> Option<i64>, .to_string() -> String uses [Alloc]`
+- `str` (view): `.len() -> usize, .is_empty() -> bool, .byte_at(i: usize) -> u8, .slice(start: usize, end: usize) -> str, .bytes() -> Slice<u8>, .starts_with(prefix: str) -> bool, .ends_with(suffix: str) -> bool, .trim() -> str, .eq(other: str) -> bool, .parse_u64() -> Option<u64>, .parse_i64() -> Option<i64>, .parse_f64() -> Option<f64>, .to_string() -> String uses [Alloc]`
 - `String` (shared): `String.new() -> String uses [Alloc], .len() -> usize, .is_empty() -> bool, .as_str() -> str, String.fmt(tmpl: static str, args: Slice<String>) -> String uses [Alloc], String.concat(parts: Slice<str>) -> String uses [Alloc]`
 
 ## Slices & Views

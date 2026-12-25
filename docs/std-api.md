@@ -485,6 +485,168 @@ Of a number and what is not a number, the number.
 
 - Effects: `pure`
 
+#### `pub fn f64.is_nan(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn f64.is_infinite(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn f64.is_finite(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn f64.trunc(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.floor(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.ceil(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.round(self) -> f64`
+
+Rounds to the nearest integer, halfway cases away from zero.
+
+- Effects: `pure`
+
+#### `pub fn f64.sqrt(self) -> f64`
+
+IEEE 754 correctly rounded square root (0 ULP).
+
+- Effects: `pure`
+
+#### `pub fn f64.exp(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.log(self) -> f64`
+
+Natural logarithm.
+
+- Effects: `pure`
+
+#### `pub fn f64.pow(self, exp: f64) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.sin(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.cos(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.tan(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.atan(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.atan2(self, x: f64) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.asin(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f64.acos(self) -> f64`
+
+- Effects: `pure`
+
+#### `pub fn f32.abs(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.min(self, other: f32) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.max(self, other: f32) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.is_nan(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn f32.is_infinite(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn f32.is_finite(self) -> bool`
+
+- Effects: `pure`
+
+#### `pub fn f32.trunc(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.floor(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.ceil(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.round(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.sqrt(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.exp(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.log(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.pow(self, exp: f32) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.sin(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.cos(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.tan(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.atan(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.atan2(self, x: f32) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.asin(self) -> f32`
+
+- Effects: `pure`
+
+#### `pub fn f32.acos(self) -> f32`
+
+- Effects: `pure`
+
 #### `pub fn is_sorted_i64(xs: Slice<i64>) -> bool`
 
 - Effects: `pure`
@@ -1488,6 +1650,74 @@ The lines without their ends, "\n" or "\r\n". The end of the last line may be mi
 
 - Effects: `uses [Alloc]`
 
+#### `pub fn str.pad_left(self, width: usize, fill: char) -> String`
+
+Pads on the left with `fill` until at least `width` characters wide.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str.pad_right(self, width: usize, fill: char) -> String`
+
+Pads on the right with `fill` until at least `width` characters wide.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn i64.to_hex(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn i64.to_bin(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn u64.to_hex(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn u64.to_bin(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn i32.to_hex(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn i32.to_bin(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn u32.to_hex(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn u32.to_bin(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn usize.to_hex(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn usize.to_bin(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn u8.to_hex(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn u8.to_bin(self) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn f64.to_fixed(self, places: usize) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn f32.to_fixed(self, places: usize) -> String`
+
+- Effects: `uses [Alloc]`
+
 #### `pub fn Vec.join(self, sep: str) -> String`
 
 - Effects: `uses [Alloc]`
@@ -1535,6 +1765,18 @@ The parts between the separators. An empty separator gives each character.
 - Effects: `uses [Alloc]`
 
 #### `pub fn str_to_lower_ascii(s: str) -> String`
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_to_upper(s: str) -> String`
+
+Full Unicode 17.0.0 uppercase conversion (including 1-to-many SpecialCasing such as "ß" -> "SS").
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn str_to_lower(s: str) -> String`
+
+Full Unicode 17.0.0 lowercase conversion (including SpecialCasing such as "İ" -> "i\u0307").
 
 - Effects: `uses [Alloc]`
 

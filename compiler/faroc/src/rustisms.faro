@@ -65,12 +65,12 @@ fn ru_at(toks: Vec<Token>, e: usize, msg: str) -> Option<Rustism> uses [Alloc] {
     if k == TokKind.Bang && prev == TokKind.Ident && ru_touch(toks, e - 1, toks[e - 1].text.len()) {
         let plain = ru_is(toks, e - 1, "println") || ru_is(toks, e - 1, "panic") || ru_is(toks, e - 1, "assert")
         if plain && next == TokKind.LParen {
-            return ru_fix("E_RUSTISM_MACRO", "Faro has no macros; this is a function. Text with values comes from String.fmt(\"{}\", [n.to_string()])", e, e, "")
+            return ru_fix("E_RUSTISM_MACRO", "Faro has no macros; this is a function. Text with values is f\"n = {n}\"", e, e, "")
         }
         if ru_is(toks, e - 1, "vec") && next == TokKind.LBracket {
             return ru_fix("E_RUSTISM_MACRO", "Faro has no macros; write [a, b], or Vec.new() for an empty list", e - 1, e, "")
         }
-        return ru_none("E_RUSTISM_MACRO", "Faro has no macros; write String.fmt(\"{}\", [n.to_string()]) for text with values, and assert(a == b)", e)
+        return ru_none("E_RUSTISM_MACRO", "Faro has no macros; write f\"n = {n}\" for text with values, and assert(a == b)", e)
     }
     if k == TokKind.Colon && (next == TokKind.Colon || prev == TokKind.Colon) {
         let first = if next == TokKind.Colon { e } else { e - 1 }

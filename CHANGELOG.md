@@ -9,12 +9,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [docs/upgrade-2.0.md](docs/upgrade-2.0.md) shows what to change in a program for 1.0.
 
 ### Added
+- Full Unicode 17.0.0 `str.to_upper()` and `str.to_lower()` (including 1-to-many SpecialCasing such as `"straße".to_upper() == "STRASSE"` and `"ﬁle".to_upper() == "FILE"`), generated from official Unicode data via `tools/gen_unicode_case.py`.
+- Multiline strings (`"""..."""`), raw strings (`r"..."`, `r#"..."#`, `r"""..."""`), and interpolated strings (`f"n = {n}"`, `f"""..."""`, with `{{`/`}}` for literal braces; ordinary `"..."` strings remain unchanged). Supported in `faroc fmt`, tree-sitter, and VS Code highlighting.
+- `to_string()` works on every value but `unique` ones, also in generic functions: `Point(x: 3, y: 4)`, `[Some(1), None]`, `{"a": 1}`. Texts inside a value are in quotes. A `to_string` method of your own comes first.
+- `f64` and `f32` math in `std/core`: `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `floor`, `ceil`, `round`, `trunc`, `is_nan`, `is_infinite`, `is_finite`, plus built-in `to_bits`/`from_bits` on every backend. Written in pure Faro so C, Wasm/WASI, native ARM64/x86-64 and freestanding produce bit-identical results (0 ULP for `sqrt` and rounding; <= 1 ULP for `exp`/`log`/`pow`/`sin`/`cos`/`atan`/`asin`/`acos`/`atan2`; <= 3 ULP for `tan`).
+- Exact `str.parse_f64() -> Option<f64>` (correctly rounded to nearest-even, round-trips `to_string()` bit-for-bit on C and WASI).
+- Number and text formatting in `std/text`: `f64.to_fixed(n)`, `f32.to_fixed(n)`, `to_hex()` and `to_bin()` on integers, and `str.pad_left(width, fill)` / `str.pad_right(width, fill)`.
 - `for (k, v) in map`, `map.keys()` and `map.values()`. A `Map` keeps the order in which its keys came, on every backend; a `remove` puts the last entry in the place of the one that left. It also takes less memory.
 - Text has `<`, `<=`, `>` and `>=`, by its bytes. Every built-in type can have methods and traits (`impl Show for i64`, `impl<T> Vec<T>`, `impl Vec<String>`). An enum without values can be the key of a `Map`.
 - `std/collections` works with any type: `Vec<T>` has the methods `map`, `filter`, `fold`, `find`, `sorted`, `sorted_by` (stable) and more, and there are `Deque<T>` and `Set<K>`. `std/text` gives text `split`, `lines`, `find`, `replace`, `repeat`, `to_upper` and `to_lower`, and `std/core` gives numbers `abs`, `min` and `max`.
 - `faroc verify` understands structs, enums, tuples, `Option`, `Result`, lists, text, integers of every width, `match`, `?`, `defer`, `old`, `forall`, `exists`, methods and `inout` parameters. It used to skip functions with any of them.
 - `faroc verify` shows the inputs that break a contract, and finds simple loop invariants that nobody wrote down.
 - `invariant` on `for i in a..=b`, `for x in list` and `for inout x in list`.
+- `faroc verify` proves invariants inside closures that use variables from outside. A closure has no `require`, so one that does not hold for every such value is skipped, not failed.
 - Every error of `faroc check` and `faro_check` has a `code` (`E_TYPE_MISMATCH`), which stays the same when its text changes. Errors of the parser have `E_SYNTAX`.
 - Rust written out of habit (`&x`, `Vec::new()`, `println!`, `.clone()`, `if let`, `a += 1`, lifetimes and 13 more) gets an error of its own, `E_RUSTISM_*`, that says what Faro has instead.
 - `faroc check` and `faro_check` say with an error which edit mends it (`verified_patches`), and whether the whole program is correct after it. Editors offer the same edits, now for syntax errors too.
@@ -107,6 +114,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- `main` returning `Result<T, E>` writes the error to standard error, with what it holds, and exits with code 1 on both the C and WASI backends, instead of discarding the error and exiting with 0.
+- Generic enum literals (`let e: E<u8> = same(E.A(1))`) defer literal defaulting until the enclosing context decides their type arguments.
+- `faroc verify` proves or refutes loop invariants inside closures (including closures without an explicit return type and closures that capture variables from the enclosing scope) instead of skipping them.
 - `faroc verify` looks at a loop `invariant` in a function without a contract too. It passed over such functions without a word, also when the invariant was wrong.
 - The literals in an argument of a generic call take the type that the place of the call decides. `let xs: Vec<u8> = same(same([1, 2]))` gave `1 0`, and with `--emit=wasi` also `same([1, 2])`.
 - A method of `Box<i64>` could be called on a `Box<str>`, and the bounds of `impl<T: Show> Box<T>` were not checked.

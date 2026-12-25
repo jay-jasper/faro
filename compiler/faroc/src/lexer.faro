@@ -39,6 +39,9 @@ pub enum TokKind {
     IntLit,
     FloatLit,
     StrLit,
+    // `f"a {b} c"` is FmtStrLit "a ", the tokens of b, FmtPart " c". `int_val` is 1 if a value follows.
+    FmtStrLit,
+    FmtPart,
     CharLit,
     LParen,
     RParen,
@@ -336,6 +339,8 @@ fn lex_can_end_stmt(kind: TokKind) -> bool {
         TokKind.IntLit => return true,
         TokKind.FloatLit => return true,
         TokKind.StrLit => return true,
+        TokKind.FmtStrLit => return true,
+        TokKind.FmtPart => return true,
         TokKind.CharLit => return true,
         TokKind.KwTrue => return true,
         TokKind.KwFalse => return true,
@@ -442,6 +447,58 @@ fn lex_push_delim(inout stack: Vec<TokKind>, inout len: usize, k: TokKind) {
     len = len + 1
 }
 
+// Adds what the escape at `i` stands for to `sb`, and tells how many bytes it has. One at the end of
+// a line joins that line and the next.
+fn lex_escape(src: str, i: usize, inout sb: StringBuilder) -> usize uses [Alloc] {
+    let esc = src.byte_at(i + 1)
+    if esc == 0x78 && i + 3 < src.len() {
+        let hi = lex_hex_val(src.byte_at(i + 2))
+        let lo = lex_hex_val(src.byte_at(i + 3))
+        if hi >= 0 && lo >= 0 {
+            sb.push_byte(u8.from_i64(hi * 16 + lo))
+            return 4
+        }
+    }
+    if esc != 0x0A {
+        sb.push_byte(if esc == 0x6E { 0x0A } else if esc == 0x72 { 0x0D } else if esc == 0x74 { 0x09 } else if esc == 0x30 { 0 } else { esc })
+    }
+    return 2
+}
+
+// Where the `}` is that ends the value which begins at `from` in a format string, or `src.len()`.
+fn lex_value_end(src: str, from: usize, can_break: bool) -> usize {
+    let mut i = from
+    let mut depth: i64 = 0
+    let mut in_text = false
+    while i < src.len() {
+        let b = src.byte_at(i)
+        if b == 0x0A && !can_break {
+            return src.len()
+        }
+        if in_text {
+            if b == 0x5C {
+                i = i + 1
+            } else if b == 0x22 {
+                in_text = false
+            }
+        } else if b == 0x22 {
+            in_text = true
+        } else if b == 0x27 {
+            let ch = lex_char(src, i)
+            i = i + (if ch.len > 0 { ch.len - 1 } else { 0 })
+        } else if b == 0x7B {
+            depth = depth + 1
+        } else if b == 0x7D {
+            if depth == 0 {
+                return i
+            }
+            depth = depth - 1
+        }
+        i = i + 1
+    }
+    return src.len()
+}
+
 pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
     let mut raw: Vec<RawLexItem> = Vec.new()
     let n = src.len()
@@ -512,6 +569,232 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
             continue
         }
 
+        // Raw string literal: r"...", r#"..."#, r"""..."""
+        if b == 0x72 && i + 1 < n && (src.byte_at(i + 1) == 0x22 || src.byte_at(i + 1) == 0x23) {
+            let mut hashes: usize = 0
+            let mut k = i + 1
+            while k < n && src.byte_at(k) == 0x23 {
+                hashes = hashes + 1
+                k = k + 1
+            }
+            if k < n && src.byte_at(k) == 0x22 {
+                let start_line = line
+                let start_col = col
+                let is_triple = hashes == 0 && k + 2 < n && src.byte_at(k + 1) == 0x22 && src.byte_at(k + 2) == 0x22
+                let advance = (k - i) + (if is_triple { 3 } else { 1 })
+                i = i + advance
+                col = col + i64.from_usize(advance)
+                if is_triple {
+                    if i + 1 < n && src.byte_at(i) == 0x0D && src.byte_at(i + 1) == 0x0A {
+                        i = i + 2
+                        line = line + 1
+                        col = 0
+                    } else if i < n && src.byte_at(i) == 0x0A {
+                        i = i + 1
+                        line = line + 1
+                        col = 0
+                    }
+                }
+                let mut sb = StringBuilder.new()
+                let mut closed = false
+                while i < n {
+                    let ch = src.byte_at(i)
+                    if !is_triple && hashes == 0 && ch == 0x0A {
+                        break
+                    }
+                    if is_triple && ch == 0x22 && i + 2 < n && src.byte_at(i + 1) == 0x22 && src.byte_at(i + 2) == 0x22 {
+                        i = i + 3
+                        col = col + 3
+                        closed = true
+                        break
+                    }
+                    if !is_triple && ch == 0x22 {
+                        let mut matched: usize = 0
+                        while matched < hashes && i + 1 + matched < n && src.byte_at(i + 1 + matched) == 0x23 {
+                            matched = matched + 1
+                        }
+                        if matched == hashes {
+                            i = i + 1 + hashes
+                            col = col + 1 + i64.from_usize(hashes)
+                            closed = true
+                            break
+                        }
+                    }
+                    sb.push_byte(ch)
+                    i = i + 1
+                    if ch == 0x0A {
+                        line = line + 1
+                        col = 0
+                    } else {
+                        col = col + 1
+                    }
+                }
+                let decoded = sb.finish()
+                if closed {
+                    let t = lex_tok(TokKind.StrLit, decoded.as_str(), 0, start_line, start_col)
+                    raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
+                } else {
+                    let err = lex_tok(TokKind.Error, "unterminated raw string literal", 0, start_line, start_col)
+                    raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
+                }
+                continue
+            }
+        }
+
+        // Text with values in it: f"..." or f"""..."""
+        if b == 0x66 && i + 1 < n && src.byte_at(i + 1) == 0x22 {
+            let mut kind = TokKind.FmtStrLit
+            let mut at_line = line
+            let mut at_col = col
+            let is_triple = i + 3 < n && src.byte_at(i + 2) == 0x22 && src.byte_at(i + 3) == 0x22
+            let quotes: usize = if is_triple { 3 } else { 1 }
+            i = i + 1 + quotes
+            col = col + 1 + i64.from_usize(quotes)
+            if is_triple {
+                let skip: usize = if i + 1 < n && src.byte_at(i) == 0x0D && src.byte_at(i + 1) == 0x0A { 2 } else if i < n && src.byte_at(i) == 0x0A { 1 } else { 0 }
+                if skip > 0 {
+                    i = i + skip
+                    line = line + 1
+                    col = 0
+                }
+            }
+            let mut sb = StringBuilder.new()
+            let mut wrong = "unterminated format string literal"
+            while i < n && (is_triple || src.byte_at(i) != 0x0A) {
+                let ch = src.byte_at(i)
+                if ch == 0x22 && (!is_triple || (i + 2 < n && src.byte_at(i + 1) == 0x22 && src.byte_at(i + 2) == 0x22)) {
+                    i = i + quotes
+                    col = col + i64.from_usize(quotes)
+                    wrong = ""
+                    break
+                }
+                if ch == 0x5C && i + 1 < n && (is_triple || src.byte_at(i + 1) != 0x0A) {
+                    let used = lex_escape(src, i, inout sb)
+                    if src.byte_at(i + 1) == 0x0A {
+                        line = line + 1
+                        col = 0
+                    } else {
+                        col = col + i64.from_usize(used)
+                    }
+                    i = i + used
+                    continue
+                }
+                if (ch == 0x7B || ch == 0x7D) && i + 1 < n && src.byte_at(i + 1) == ch {
+                    sb.push_byte(ch)
+                    i = i + 2
+                    col = col + 2
+                    continue
+                }
+                if ch == 0x7D {
+                    wrong = "unmatched '}' in format string; use '}}' for a literal brace"
+                    break
+                }
+                if ch == 0x7B {
+                    let end = lex_value_end(src, i + 1, is_triple)
+                    if end == n {
+                        wrong = "unterminated '{' in format string"
+                        break
+                    }
+                    let value = src.slice(i + 1, end)
+                    if value.trim().is_empty() {
+                        wrong = "empty '{}' in format string"
+                        break
+                    }
+                    raw.push(RawLexItem(is_newline: false, line: at_line, col: at_col, tok: lex_tok(kind, sb.finish().as_str(), 1, at_line, at_col)))
+                    kind = TokKind.FmtPart
+                    sb = StringBuilder.new()
+                    col = col + 1
+                    for t in lex_tokens(value) {
+                        if t.kind != TokKind.Eof && !t.is_virtual_semi {
+                            let mut moved = t
+                            moved.col = t.col + (if t.line == 0 { col } else { 0 })
+                            moved.line = t.line + line
+                            raw.push(RawLexItem(is_newline: false, line: moved.line, col: moved.col, tok: moved))
+                        }
+                    }
+                    for k in 0..value.len() {
+                        if value.byte_at(k) == 0x0A {
+                            line = line + 1
+                            col = 0
+                        } else {
+                            col = col + 1
+                        }
+                    }
+                    at_line = line
+                    at_col = col
+                    i = end + 1
+                    col = col + 1
+                    continue
+                }
+                sb.push_byte(ch)
+                i = i + 1
+                if ch == 0x0A {
+                    line = line + 1
+                    col = 0
+                } else {
+                    col = col + 1
+                }
+            }
+            let last = if wrong.is_empty() { lex_tok(kind, sb.finish().as_str(), 0, at_line, at_col) } else { lex_tok(TokKind.Error, wrong, 0, at_line, at_col) }
+            raw.push(RawLexItem(is_newline: false, line: at_line, col: at_col, tok: last))
+            continue
+        }
+
+        // Multiline string literal """..."""
+        if b == 0x22 && i + 2 < n && src.byte_at(i + 1) == 0x22 && src.byte_at(i + 2) == 0x22 {
+            let start_line = line
+            let start_col = col
+            i = i + 3
+            col = col + 3
+            if i + 1 < n && src.byte_at(i) == 0x0D && src.byte_at(i + 1) == 0x0A {
+                i = i + 2
+                line = line + 1
+                col = 0
+            } else if i < n && src.byte_at(i) == 0x0A {
+                i = i + 1
+                line = line + 1
+                col = 0
+            }
+            let mut sb = StringBuilder.new()
+            let mut closed = false
+            while i < n {
+                let sb_byte = src.byte_at(i)
+                if sb_byte == 0x5C && i + 1 < n {
+                    let used = lex_escape(src, i, inout sb)
+                    if src.byte_at(i + 1) == 0x0A {
+                        line = line + 1
+                        col = 0
+                    } else {
+                        col = col + i64.from_usize(used)
+                    }
+                    i = i + used
+                } else if sb_byte == 0x22 && i + 2 < n && src.byte_at(i + 1) == 0x22 && src.byte_at(i + 2) == 0x22 {
+                    i = i + 3
+                    col = col + 3
+                    closed = true
+                    break
+                } else {
+                    sb.push_byte(sb_byte)
+                    i = i + 1
+                    if sb_byte == 0x0A {
+                        line = line + 1
+                        col = 0
+                    } else {
+                        col = col + 1
+                    }
+                }
+            }
+            let decoded = sb.finish()
+            if closed {
+                let t = lex_tok(TokKind.StrLit, decoded.as_str(), 0, start_line, start_col)
+                raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: t))
+            } else {
+                let err = lex_tok(TokKind.Error, "unterminated multiline string literal", 0, start_line, start_col)
+                raw.push(RawLexItem(is_newline: false, line: start_line, col: start_col, tok: err))
+            }
+            continue
+        }
+
         // String literal "..."
         if b == 0x22 {
             let start_line = line
@@ -523,48 +806,9 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
             while i < n && src.byte_at(i) != 0x0A {
                 let sb_byte = src.byte_at(i)
                 if sb_byte == 0x5C && i + 1 < n && src.byte_at(i + 1) != 0x0A {
-                    let esc = src.byte_at(i + 1)
-                    if esc == 0x6E {
-                        sb.push_byte(0x0A)
-                        i = i + 2
-                        col = col + 2
-                    } else if esc == 0x72 {
-                        sb.push_byte(0x0D)
-                        i = i + 2
-                        col = col + 2
-                    } else if esc == 0x74 {
-                        sb.push_byte(0x09)
-                        i = i + 2
-                        col = col + 2
-                    } else if esc == 0x5C {
-                        sb.push_byte(0x5C)
-                        i = i + 2
-                        col = col + 2
-                    } else if esc == 0x22 {
-                        sb.push_byte(0x22)
-                        i = i + 2
-                        col = col + 2
-                    } else if esc == 0x30 {
-                        sb.push_byte(0x00)
-                        i = i + 2
-                        col = col + 2
-                    } else if esc == 0x78 && i + 3 < n {
-                        let hi = lex_hex_val(src.byte_at(i + 2))
-                        let lo = lex_hex_val(src.byte_at(i + 3))
-                        if hi >= 0 && lo >= 0 {
-                            sb.push_byte(u8.from_i64(hi * 16 + lo))
-                            i = i + 4
-                            col = col + 4
-                        } else {
-                            sb.push_byte(esc)
-                            i = i + 2
-                            col = col + 2
-                        }
-                    } else {
-                        sb.push_byte(esc)
-                        i = i + 2
-                        col = col + 2
-                    }
+                    let used = lex_escape(src, i, inout sb)
+                    i = i + used
+                    col = col + i64.from_usize(used)
                 } else if sb_byte == 0x22 {
                     i = i + 1
                     col = col + 1

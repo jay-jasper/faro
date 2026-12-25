@@ -115,7 +115,7 @@ struct TcCx {
 // Built-in methods as `name=params|result`. `Type:name` has no receiver value, `Type.name` has one.
 // `$0` and `$1` are the type arguments of the receiver, `#` is any integer.
 fn tc_builtin_sigs() -> str {
-    return "Slice:empty=|Slice<?>;String:concat=?,..|String;str:concat=?,..|String;Vec:new=|Vec<?>;Vec:with_capacity=#|Vec<?>;StringBuilder:new=|StringBuilder;Map:new=|Map<?, ?>;AtomicI64:new=i64|AtomicI64;MutexI64:new=i64|MutexI64;ChanI64:new=|ChanI64;ChanStr:new=|ChanStr;Task:scope_begin=|TaskScope;Task:scope_end=TaskScope|();Task:spawn_parallel=TaskScope,?,?|();Task:spawn=TaskScope,?,?|();Env:args=|Vec<String>;Env:temp_dir=|String;Env:current_dir=|Result<String, IoErr>;Env:var=str|Option<String>;Fs:read_to_string=str|Result<String, IoErr>;Fs:read_dir=str|Result<Vec<String>, IoErr>;Fs:write=str,str|Result<(), IoErr>;Fs:append=str,str|Result<(), IoErr>;Fs:rename=str,str|Result<(), IoErr>;Fs:file_size=str|Result<i64, IoErr>;Fs:create_dir_all=str|Result<(), IoErr>;Fs:remove_file=str|Result<(), IoErr>;Fs:remove_dir=str|Result<(), IoErr>;Fs:exists=str|bool;Fs:is_dir=str|bool;Io:print=str|();Io:eprint=str|();Io:read_line=|Option<String>;Io:read_exact=i64|Option<String>;Io:exit=i32|!;Process:exec=str,Vec<String>|Result<ProcessOutput, IoErr>;Process:exec_input=str,Vec<String>,str|Result<ProcessOutput, IoErr>;Process:run=str,Vec<String>|Result<i32, IoErr>;Process:install_sigint_handler=|();Process:should_exit=|bool;Clock:now_unix_ms=|i64;Clock:monotonic_ns=|i64;Clock:sleep_ms=i64|();Rand:bytes=usize|Vec<u8>;Rand:u64=|u64;Net:tcp_listen=str,i32|Result<i32, IoErr>;Net:tcp_connect=str,i32|Result<i32, IoErr>;Net:tcp_local_port=i32|i32;Net:tcp_accept=i32|Result<i32, IoErr>;Net:tcp_read=i32,usize|Result<String, IoErr>;Net:tcp_write=i32,str|Result<i64, IoErr>;Net:tcp_close=i32|();Net:tcp_shutdown=i32,bool|();Net:tcp_set_timeout_ms=i32,i64|Result<(), IoErr>;Hardware:mmio_read_u8=usize|u8;Hardware:mmio_write_u8=usize,u8|();Hardware:mmio_read_u16=usize|u16;Hardware:mmio_write_u16=usize,u16|();Hardware:mmio_read_u32=usize|u32;Hardware:mmio_write_u32=usize,u32|();Hardware:mmio_read_u64=usize|u64;Hardware:mmio_write_u64=usize,u64|();Hardware:addr_of=?|usize;Hardware:atomic_load_u64=usize|u64;Hardware:atomic_store_u64=usize,u64|();Hardware:atomic_cas_u64=usize,u64,u64|bool;Hardware:atomic_fetch_add_u64=usize,u64|u64;Hardware:fence=|();Hardware:pause=|();Hardware:asm=str|();Vec.len=|usize;Vec.is_empty=|bool;Vec.as_slice=|Slice<$0>;Vec.copy=|Vec<$0>;Vec.push=$0|();Vec.pop=|Option<$0>;Vec.clear=|();Vec.swap=#,#|();Vec.take_at=#|$0;Vec.at=#|$0;Map.len=|usize;Map.is_empty=|bool;Map.contains=$0|bool;Map.insert=$0,$1|bool;Map.remove=$0|bool;Map.get=$0|Option<$1>;Map.clear=|();Map.keys=|Vec<$0>;Map.values=|Vec<$1>;Map.__key_at=usize|$0;Map.__val_at=usize|$1;AtomicI64.load=|i64;AtomicI64.store=i64|();AtomicI64.fetch_add=i64|i64;AtomicI64.cas=i64,i64|bool;MutexI64.get=|i64;MutexI64.set=i64|();MutexI64.add=i64|i64;ChanI64.send=i64|bool;ChanI64.try_recv=|Option<i64>;ChanI64.recv=|Option<i64>;ChanI64.close=|();ChanI64.len=|usize;ChanStr.send=str|bool;ChanStr.try_recv=|Option<String>;ChanStr.recv=|Option<String>;ChanStr.close=|();ChanStr.len=|usize;Slice.len=|usize;Slice.is_empty=|bool;Option.is_some=|bool;Option.is_none=|bool;StringBuilder.len=|usize;StringBuilder.is_empty=|bool;StringBuilder.finish=|String;StringBuilder.push_str=str|();StringBuilder.push_byte=u8|();StringBuilder.push_bytes=Slice<u8>|();StringBuilder.clear=|();str.as_str=|str;str.to_string=|String;str.len=|usize;str.is_empty=|bool;str.trim=|str;str.byte_at=#|u8;str.slice=#,#|str;str.eq=str|bool;str.bytes=|Slice<u8>;Slice.slice=#,#|Slice<$0>;str.starts_with=str|bool;str.ends_with=str|bool;str.contains=str|bool"
+    return "Slice:empty=|Slice<?>;String:concat=?,..|String;str:concat=?,..|String;Vec:new=|Vec<?>;Vec:with_capacity=#|Vec<?>;StringBuilder:new=|StringBuilder;Map:new=|Map<?, ?>;AtomicI64:new=i64|AtomicI64;MutexI64:new=i64|MutexI64;ChanI64:new=|ChanI64;ChanStr:new=|ChanStr;Task:scope_begin=|TaskScope;Task:scope_end=TaskScope|();Task:spawn_parallel=TaskScope,?,?|();Task:spawn=TaskScope,?,?|();Env:args=|Vec<String>;Env:temp_dir=|String;Env:current_dir=|Result<String, IoErr>;Env:var=str|Option<String>;Fs:read_to_string=str|Result<String, IoErr>;Fs:read_dir=str|Result<Vec<String>, IoErr>;Fs:write=str,str|Result<(), IoErr>;Fs:append=str,str|Result<(), IoErr>;Fs:rename=str,str|Result<(), IoErr>;Fs:file_size=str|Result<i64, IoErr>;Fs:create_dir_all=str|Result<(), IoErr>;Fs:remove_file=str|Result<(), IoErr>;Fs:remove_dir=str|Result<(), IoErr>;Fs:exists=str|bool;Fs:is_dir=str|bool;Io:print=str|();Io:eprint=str|();Io:read_line=|Option<String>;Io:read_exact=i64|Option<String>;Io:exit=i32|!;Process:exec=str,Vec<String>|Result<ProcessOutput, IoErr>;Process:exec_input=str,Vec<String>,str|Result<ProcessOutput, IoErr>;Process:run=str,Vec<String>|Result<i32, IoErr>;Process:install_sigint_handler=|();Process:should_exit=|bool;Clock:now_unix_ms=|i64;Clock:monotonic_ns=|i64;Clock:sleep_ms=i64|();Rand:bytes=usize|Vec<u8>;Rand:u64=|u64;Net:tcp_listen=str,i32|Result<i32, IoErr>;Net:tcp_connect=str,i32|Result<i32, IoErr>;Net:tcp_local_port=i32|i32;Net:tcp_accept=i32|Result<i32, IoErr>;Net:tcp_read=i32,usize|Result<String, IoErr>;Net:tcp_write=i32,str|Result<i64, IoErr>;Net:tcp_close=i32|();Net:tcp_shutdown=i32,bool|();Net:tcp_set_timeout_ms=i32,i64|Result<(), IoErr>;Hardware:mmio_read_u8=usize|u8;Hardware:mmio_write_u8=usize,u8|();Hardware:mmio_read_u16=usize|u16;Hardware:mmio_write_u16=usize,u16|();Hardware:mmio_read_u32=usize|u32;Hardware:mmio_write_u32=usize,u32|();Hardware:mmio_read_u64=usize|u64;Hardware:mmio_write_u64=usize,u64|();Hardware:addr_of=?|usize;Hardware:atomic_load_u64=usize|u64;Hardware:atomic_store_u64=usize,u64|();Hardware:atomic_cas_u64=usize,u64,u64|bool;Hardware:atomic_fetch_add_u64=usize,u64|u64;Hardware:fence=|();Hardware:pause=|();Hardware:asm=str|();Vec.len=|usize;Vec.is_empty=|bool;Vec.as_slice=|Slice<$0>;Vec.copy=|Vec<$0>;Vec.push=$0|();Vec.pop=|Option<$0>;Vec.clear=|();Vec.swap=#,#|();Vec.take_at=#|$0;Vec.at=#|$0;Map.len=|usize;Map.is_empty=|bool;Map.contains=$0|bool;Map.insert=$0,$1|bool;Map.remove=$0|bool;Map.get=$0|Option<$1>;Map.clear=|();Map.keys=|Vec<$0>;Map.values=|Vec<$1>;Map.__key_at=usize|$0;Map.__val_at=usize|$1;AtomicI64.load=|i64;AtomicI64.store=i64|();AtomicI64.fetch_add=i64|i64;AtomicI64.cas=i64,i64|bool;MutexI64.get=|i64;MutexI64.set=i64|();MutexI64.add=i64|i64;ChanI64.send=i64|bool;ChanI64.try_recv=|Option<i64>;ChanI64.recv=|Option<i64>;ChanI64.close=|();ChanI64.len=|usize;ChanStr.send=str|bool;ChanStr.try_recv=|Option<String>;ChanStr.recv=|Option<String>;ChanStr.close=|();ChanStr.len=|usize;Slice.len=|usize;Slice.is_empty=|bool;Option.is_some=|bool;Option.is_none=|bool;StringBuilder.len=|usize;StringBuilder.is_empty=|bool;StringBuilder.finish=|String;StringBuilder.push_str=str|();StringBuilder.push_byte=u8|();StringBuilder.push_bytes=Slice<u8>|();StringBuilder.clear=|();str.as_str=|str;str.to_string=|String;str.len=|usize;str.is_empty=|bool;str.trim=|str;str.byte_at=#|u8;str.slice=#,#|str;str.eq=str|bool;str.bytes=|Slice<u8>;Slice.slice=#,#|Slice<$0>;str.starts_with=str|bool;str.ends_with=str|bool;str.contains=str|bool;f64:from_bits=u64|f64;f32:from_bits=u32|f32;f64.to_bits=|u64;f32.to_bits=|u32"
 }
 
 fn tc_find_byte(s: str, b: u8, from: usize) -> usize {
@@ -916,9 +916,11 @@ fn tc_enum_type(inout prog: Program, inout cx: TcCx, expr_id: i64, ename: str, n
         args.push(if i < tys.len() && tys[i].len() > 0 { tys[i] } else { "?".to_string() })
         i = i + 1
     }
-    let built = tc_default(tc_build(ename, args).as_str())
-    if tc_is_known(built.as_str()) {
-        let known = parse_type_text(built.as_str(), inout prog)
+    let built = tc_build(ename, args)
+    let def = tc_default(built.as_str())
+    if tc_is_known(def.as_str()) {
+        let mut known = parse_type_text(def.as_str(), inout prog)
+        known.array_len = if def != built { 1 } else { 0 }
         prog.exprs[usize.from_i64(expr_id)].cast_ty = known
     } else {
         tc_err(prog, inout cx, expr_id, tc_cat("E_CANNOT_INFER: write the type here, as in 'let x: ", tc_build(ename, names).as_str(), " = ...'", "", ""))
@@ -1750,7 +1752,8 @@ fn tc_check_op(inout prog: Program, inout cx: TcCx, c: TcInst, name: str, o: TcO
         let eidx = tc_lookup(cx.enums, ty)
         ok = is_num || ast_str_eq(ty, "bool") || ast_str_eq(ty, "char") || (eidx >= 0 && !prog.enums[usize.from_i64(eidx)].has_payload)
     } else if op.starts_with(".") {
-        let m = op.slice(1, op.len())
+        let is_inner = ast_str_eq(op, ".__text")
+        let m = if is_inner { "to_string" } else { op.slice(1, op.len()) }
         let head = tc_head(ty)
         let kind = if tc_is_text(ty) { "str" } else if ast_str_eq(head, "[") { "Slice" } else { head }
         let fidx = tc_lookup(cx.fns, tc_cat(kind, "__", m, "", "").as_str())
@@ -1764,6 +1767,20 @@ fn tc_check_op(inout prog: Program, inout cx: TcCx, c: TcInst, name: str, o: TcO
             }
         }
         ok = is_own || cx.sigs.contains(tc_cat(kind, ".", m, "", "").as_str()) || (ast_str_eq(m, "to_string") && (is_num || ast_str_eq(ty, "bool") || ast_str_eq(ty, "char")))
+        let is_quoted = is_inner && (tc_is_text(ty) || ast_str_eq(ty, "char"))
+        if ast_str_eq(m, "to_string") && (is_quoted || !ok) {
+            let kept = cx.tparams
+            cx.tparams = Vec.new()
+            let f = if is_quoted { tc_quote_fn(inout prog, inout cx, ty) } else { tc_text_fn(inout prog, inout cx, ty) }
+            cx.tparams = kept
+            ok = f.len() > 0
+            if ok {
+                tc_note_text_fn(inout prog, "__text", ty, f)
+                if !is_quoted {
+                    tc_note_text_fn(inout prog, "to_string", ty, f)
+                }
+            }
+        }
     } else {
         ok = tc_is_int(ty) || (tc_is_float(ty) && (ast_str_eq(op, "+") || ast_str_eq(op, "-") || ast_str_eq(op, "*") || ast_str_eq(op, "/")))
     }
@@ -1890,8 +1907,78 @@ fn tc_library_fn(inout prog: Program, inout cx: TcCx, name: str) -> String uses 
         src = "fn @(s: str) -> Option<u64> {\nlet mut v: u64 = 0\nlet mut i: usize = 0\nwhile i < s.len() {\nlet b = s.byte_at(i)\nif b < 0x30 || b > 0x39 { return None }\nlet d = u64.from_u8(b - 0x30)\nif v > (18446744073709551615 - d) / 10 { return None }\nv = v * 10 + d\ni = i + 1\n}\nif i == 0 { return None }\nreturn Some(v)\n}"
     } else if ast_str_eq(name, "str.parse_i64") {
         src = "fn @(s: str) -> Option<i64> {\nlet minus = s.starts_with(\"-\")\nlet from: usize = if minus { 1 } else { 0 }\nlet mut v: i64 = 0\nlet mut i = from\nwhile i < s.len() {\nlet b = s.byte_at(i)\nif b < 0x30 || b > 0x39 { return None }\nlet d = i64.from_u8(b - 0x30)\nif v < (d - 9223372036854775807 - 1) / 10 { return None }\nv = v * 10 - d\ni = i + 1\n}\nif i == from || (!minus && v < -9223372036854775807) { return None }\nreturn Some(if minus { v } else { 0 - v })\n}"
+    } else if ast_str_eq(name, "str.parse_f64") {
+        src = "fn @(s: str) -> Option<f64> {\nlet n = s.len()\nif n == 0 { return None }\nlet mut i: usize = 0\nlet mut neg = false\nif s.byte_at(0) == 0x2D { neg = true\n i = 1 } else if s.byte_at(0) == 0x2B { i = 1 }\nif i >= n { return None }\nlet sign_bit: u64 = if neg { 0x8000000000000000 } else { 0 }\nlet rest_s = s.slice(i, n)\nif rest_s == \"inf\" || rest_s == \"Inf\" || rest_s == \"INF\" || rest_s == \"infinity\" || rest_s == \"Infinity\" || rest_s == \"INFINITY\" { return Some(f64.from_bits(sign_bit | 0x7FF0000000000000)) }\nif rest_s == \"NaN\" || rest_s == \"nan\" || rest_s == \"NAN\" { return Some(f64.from_bits(0x7FF8000000000000)) }\nlet int_start = i\nwhile i < n && s.byte_at(i) >= 0x30 && s.byte_at(i) <= 0x39 { i = i + 1 }\nlet int_end = i\nlet mut frac_start = i\nlet mut frac_end = i\nif i < n && s.byte_at(i) == 0x2E {\ni = i + 1\nfrac_start = i\nwhile i < n && s.byte_at(i) >= 0x30 && s.byte_at(i) <= 0x39 { i = i + 1 }\nfrac_end = i\n}\nif int_end == int_start && frac_end == frac_start { return None }\nlet mut exp_val: i64 = 0\nif i < n && (s.byte_at(i) == 0x65 || s.byte_at(i) == 0x45) {\ni = i + 1\nlet mut eneg = false\nif i < n && s.byte_at(i) == 0x2D { eneg = true\n i = i + 1 } else if i < n && s.byte_at(i) == 0x2B { i = i + 1 }\nlet exp_start = i\nwhile i < n && s.byte_at(i) >= 0x30 && s.byte_at(i) <= 0x39 {\nif exp_val < 1000000 { exp_val = exp_val * 10 + i64.from_u8(s.byte_at(i) - 0x30) }\ni = i + 1\n}\nif i == exp_start { return None }\nif eneg { exp_val = -exp_val }\n}\nif i != n { return None }\nlet mut e10: i64 = 0\nlet mut found = false\nlet mut sig: u64 = 0\nlet mut sig_n: i64 = 0\nlet mut any_more = false\nlet mut first_in_frac = false\nlet mut first_idx: usize = 0\nlet mut p = int_start\nwhile p < int_end {\nlet d = u64.from_u8(s.byte_at(p) - 0x30)\nif !found {\nif d != 0 {\nfound = true\nfirst_idx = p\ne10 = i64.from_usize(int_end - 1 - p) + exp_val\nsig = d\nsig_n = 1\n}\n} else if sig_n < 15 {\nsig = sig * 10 + d\nsig_n = sig_n + 1\n} else if d != 0 {\nany_more = true\n}\np = p + 1\n}\np = frac_start\nwhile p < frac_end {\nlet d = u64.from_u8(s.byte_at(p) - 0x30)\nif !found {\nif d != 0 {\nfound = true\nfirst_in_frac = true\nfirst_idx = p\ne10 = -1 - i64.from_usize(p - frac_start) + exp_val\nsig = d\nsig_n = 1\n}\n} else if sig_n < 15 {\nsig = sig * 10 + d\nsig_n = sig_n + 1\n} else if d != 0 {\nany_more = true\n}\np = p + 1\n}\nif !found { return Some(f64.from_bits(sign_bit)) }\nif e10 > 309 { return Some(f64.from_bits(sign_bit | 0x7FF0000000000000)) }\nif e10 < -325 { return Some(f64.from_bits(sign_bit)) }\nlet fast_exp = e10 - (sig_n - 1)\nif !any_more && sig_n <= 15 && fast_exp >= -22 && fast_exp <= 22 {\nlet mut p10: f64 = 1.0\nlet mut k: i64 = if fast_exp < 0 { -fast_exp } else { fast_exp }\nwhile k > 0 { p10 = p10 * 10.0\n k = k - 1 }\nlet val: f64 = if fast_exp >= 0 { f64.from_u64(sig) * p10 } else { f64.from_u64(sig) / p10 }\nreturn Some(if neg { -val } else { val })\n}\nlet base: u64 = 1000000000000000000\nlet mut limbs: [u64; 46] = [0; 46]\nlet mut len: usize = 0\nlet mut q18 = e10 / 18\nlet mut r18 = e10 % 18\nif r18 < 0 { q18 = q18 - 1\n r18 = r18 + 18 }\nlet mut dp: i64 = q18 + 1\nlet mut li: usize = 0\nlet mut pos_in: i64 = r18\nlet mut p10_at: u64 = 1\nlet mut pk: i64 = 0\nwhile pk < pos_in { p10_at = p10_at * 10\n pk = pk + 1 }\nlet mut sticky = false\nif !first_in_frac {\np = first_idx\nwhile p < int_end {\nlet d = u64.from_u8(s.byte_at(p) - 0x30)\nif li < 46 {\nlimbs[li] = limbs[li] + d * p10_at\nif d != 0 && li + 1 > len { len = li + 1 }\nif pos_in == 0 { li = li + 1\n pos_in = 17\n p10_at = 100000000000000000 } else { pos_in = pos_in - 1\n p10_at = p10_at / 10 }\n} else if d != 0 { sticky = true }\np = p + 1\n}\np = frac_start\n} else { p = first_idx }\nwhile p < frac_end {\nlet d = u64.from_u8(s.byte_at(p) - 0x30)\nif li < 46 {\nlimbs[li] = limbs[li] + d * p10_at\nif d != 0 && li + 1 > len { len = li + 1 }\nif pos_in == 0 { li = li + 1\n pos_in = 17\n p10_at = 100000000000000000 } else { pos_in = pos_in - 1\n p10_at = p10_at / 10 }\n} else if d != 0 { sticky = true }\np = p + 1\n}\nlet mut e2: i64 = 0\nwhile dp > 1 || (dp == 1 && limbs[0] >= 2) {\nlet step: i64 = if dp > 1 || limbs[0] >= 16 { 3 } else { 1 }\nlet div: u64 = if step == 3 { 8 } else { 2 }\nlet mut rem: u64 = 0\nlet mut j: usize = 0\nwhile j < len {\nlet v = rem * base + limbs[j]\nlimbs[j] = v / div\nrem = v % div\nj = j + 1\n}\nif rem > 0 {\nif len < 46 { limbs[len] = (rem * base) / div\n len = len + 1 } else { sticky = true }\n}\nif len > 0 && limbs[0] == 0 {\nj = 0\nwhile j + 1 < len { limbs[j] = limbs[j + 1]\n j = j + 1 }\nlimbs[len - 1] = 0\nlen = len - 1\ndp = dp - 1\n}\ne2 = e2 + step\n}\nwhile dp <= 0 {\nlet step: i64 = if dp < 0 || limbs[0] < 125000000000000000 { 3 } else { 1 }\nlet mul: u64 = if step == 3 { 8 } else { 2 }\nlet mut carry: u64 = 0\nlet mut j = len\nwhile j > 0 {\nj = j - 1\nlet v = limbs[j] * mul + carry\nlimbs[j] = v % base\ncarry = v / base\n}\nif carry > 0 {\nif len == 46 {\nif limbs[45] != 0 { sticky = true }\n} else { len = len + 1 }\nj = len - 1\nwhile j > 0 { limbs[j] = limbs[j - 1]\n j = j - 1 }\nlimbs[0] = carry\ndp = dp + 1\n}\nwhile len > 0 && limbs[len - 1] == 0 { len = len - 1 }\ne2 = e2 - step\n}\nif e2 > 1023 { return Some(f64.from_bits(sign_bit | 0x7FF0000000000000)) }\nif e2 < -1075 { return Some(f64.from_bits(sign_bit)) }\nlet bits: i64 = if e2 >= -1022 { 53 } else { e2 + 1075 }\nlet mut m: u64 = 0\nlet mut bi: i64 = 0\nwhile bi < bits {\nlet bit: u64 = if len > 0 && dp == 1 && limbs[0] >= 1 { 1 } else { 0 }\nif bit == 1 {\nlimbs[0] = limbs[0] - 1\nwhile len > 0 && limbs[0] == 0 {\nlet mut j: usize = 0\nwhile j + 1 < len { limbs[j] = limbs[j + 1]\n j = j + 1 }\nlimbs[len - 1] = 0\nlen = len - 1\ndp = dp - 1\n}\n}\nm = (m << 1) | bit\nif len > 0 {\nlet mut carry: u64 = 0\nlet mut j = len\nwhile j > 0 {\nj = j - 1\nlet v = limbs[j] * 2 + carry\nlimbs[j] = v % base\ncarry = v / base\n}\nif carry > 0 {\nif len == 46 { if limbs[45] != 0 { sticky = true } } else { len = len + 1 }\nj = len - 1\nwhile j > 0 { limbs[j] = limbs[j - 1]\n j = j - 1 }\nlimbs[0] = carry\ndp = dp + 1\n}\nwhile len > 0 && limbs[len - 1] == 0 { len = len - 1 }\n}\nbi = bi + 1\n}\nlet half = len > 0 && dp == 1 && limbs[0] >= 1\nif half {\nlimbs[0] = limbs[0] - 1\nwhile len > 0 && limbs[0] == 0 {\nlet mut j: usize = 0\nwhile j + 1 < len { limbs[j] = limbs[j + 1]\n j = j + 1 }\nlimbs[len - 1] = 0\nlen = len - 1\ndp = dp - 1\n}\n}\nif half && (sticky || len > 0 || (m & 1) == 1) { m = m + 1 }\nlet mut biased: i64 = 0\nif e2 >= -1022 {\nbiased = e2 + 1023\nif m == 9007199254740992 { m = m >> 1\n biased = biased + 1 }\nif biased >= 2047 { return Some(f64.from_bits(sign_bit | 0x7FF0000000000000)) }\n} else {\nif m == 4503599627370496 { biased = 1\n m = 0 }\n}\nreturn Some(f64.from_bits(sign_bit | (u64.from_i64(biased) << 52) | (m & 4503599627370495)))\n}"
     }
     return if src.len() == 0 { "".to_string() } else { tc_make_fn(inout prog, inout cx, name, src) }
+}
+
+// The name of the function that writes a value of the composite type `t` for a person to read, or
+// empty if there is none. What is in it goes through `__text`, which puts texts in quotes.
+fn tc_text_fn(inout prog: Program, inout cx: TcCx, t: str) -> String uses [Alloc] {
+    let head = tc_head(t)
+    let args = tc_args(t)
+    let sidx = tc_lookup(cx.structs, head)
+    let eidx = tc_lookup(cx.enums, head)
+    let mut sb = StringBuilder.new()
+    if tc_holds(prog, cx, t, "unique", 0) {
+        return "".to_string()
+    } else if ast_str_eq(t, "()") || t.starts_with("fn(") {
+        sb.push_str(tc_cat("sb.push_str(\"", t, "\")\n", "", "").as_str())
+    } else if ast_str_eq(t, "IoErr") {
+        sb.push_str("sb.push_str(if v == IoErr.NotFound { \"NotFound\" } else if v == IoErr.PermissionDenied { \"PermissionDenied\" } else if v == IoErr.AlreadyExists { \"AlreadyExists\" } else if v == IoErr.InvalidInput { \"InvalidInput\" } else { \"Other\" })\n")
+    } else if ast_str_eq(head, "Option") {
+        sb.push_str("match v {\nSome(x) => { sb.push_str(\"Some(\")\nsb.push_str(x.__text().as_str())\nsb.push_str(\")\") },\nNone => sb.push_str(\"None\"),\n}\n")
+    } else if ast_str_eq(head, "Result") {
+        sb.push_str("match v {\nOk(x) => { sb.push_str(\"Ok(\")\nsb.push_str(x.__text().as_str())\nsb.push_str(\")\") },\nErr(x) => { sb.push_str(\"Err(\")\nsb.push_str(x.__text().as_str())\nsb.push_str(\")\") },\n}\n")
+    } else if ast_str_eq(head, "Vec") || ast_str_eq(head, "Slice") || ast_str_eq(head, "[") {
+        sb.push_str("sb.push_str(\"[\")\nfor i in 0..v.len() {\nif i > 0 { sb.push_str(\", \") }\nlet x = v[i]\nsb.push_str(x.__text().as_str())\n}\nsb.push_str(\"]\")\n")
+    } else if ast_str_eq(head, "Map") {
+        sb.push_str("sb.push_str(\"{\")\nlet mut is_next = false\nfor (k, x) in v {\nif is_next { sb.push_str(\", \") }\nis_next = true\nsb.push_str(k.__text().as_str())\nsb.push_str(\": \")\nsb.push_str(x.__text().as_str())\n}\nsb.push_str(\"}\")\n")
+    } else if sidx >= 0 {
+        let sd = prog.structs[usize.from_i64(sidx)]
+        let is_tuple = head.starts_with("Tuple") && sd.field_len > 0 && ast_str_eq(prog.fields[usize.from_i64(sd.field_start)].name.as_str(), "f0")
+        sb.push_str(tc_cat("sb.push_str(\"", if is_tuple { "" } else { head }, "(\")\n", "", "").as_str())
+        for i in 0..sd.field_len {
+            let name = prog.fields[usize.from_i64(sd.field_start + i)].name
+            let label = if is_tuple { "".to_string() } else { tc_cat(name.as_str(), ": ", "", "", "") }
+            sb.push_str(tc_cat("sb.push_str(\"", if i > 0 { ", " } else { "" }, label.as_str(), "\")\nsb.push_str(v.", tc_cat(name.as_str(), ".__text().as_str())\n", "", "", "").as_str()).as_str())
+        }
+        sb.push_str("sb.push_str(\")\")\n")
+    } else if eidx >= 0 {
+        let ed = prog.enums[usize.from_i64(eidx)]
+        sb.push_str("match v {\n")
+        for vi in 0..ed.var_len {
+            let v = prog.enum_variants[usize.from_i64(ed.var_start + vi)]
+            // A set of errors holds one of its enums, which has a name of its own.
+            let shown = if tc_is_error_set(head) { "" } else { v.name.as_str() }
+            sb.push_str(tc_cat(tc_cat(head, ".", v.name.as_str(), "", "").as_str(), tc_numbered_list("x", v.field_len).as_str(), " => {\nsb.push_str(\"", shown, "\")\n").as_str())
+            for i in 0..v.field_len {
+                let before = if i > 0 { ", " } else if shown.is_empty() { "" } else { "(" }
+                sb.push_str(tc_cat("sb.push_str(\"", before, "\")\nsb.push_str(x", i.to_string().as_str(), ".__text().as_str())\n").as_str())
+            }
+            sb.push_str(if v.field_len > 0 && !shown.is_empty() { "sb.push_str(\")\")\n},\n" } else { "},\n" })
+        }
+        sb.push_str("}\n")
+    } else {
+        return "".to_string()
+    }
+    let src = tc_cat(tc_cat("fn @", tc_generics_of(cx, t).as_str(), "(v: ", t, ") -> String uses [Alloc] {\nlet mut sb = StringBuilder.new()\n").as_str(), sb.finish().as_str(), "return sb.finish()\n}", "", "")
+    return tc_make_fn(inout prog, inout cx, tc_cat("text:", t, "", "", "").as_str(), src.as_str())
+}
+
+// The function that puts a text, or a character, in quotes.
+fn tc_quote_fn(inout prog: Program, inout cx: TcCx, t: str) -> String uses [Alloc] {
+    if ast_str_eq(t, "char") {
+        return tc_make_fn(inout prog, inout cx, "quote:char", "fn @(c: char) -> String uses [Alloc] {\nreturn String.concat([\"'\", if c == '\\'' || c == '\\\\' { \"\\\\\" } else { \"\" }, c.to_string().as_str(), \"'\"])\n}")
+    }
+    return tc_make_fn(inout prog, inout cx, "quote:str", "fn @(s: str) -> String uses [Alloc] {\nlet mut sb = StringBuilder.new()\nsb.push_byte(0x22)\nfor i in 0..s.len() {\nlet b = s.byte_at(i)\nif b == 0x22 || b == 0x5C || b == 0x0A || b == 0x0D || b == 0x09 { sb.push_byte(0x5C) }\nsb.push_byte(if b == 0x0A { 0x6E } else if b == 0x0D { 0x72 } else if b == 0x09 { 0x74 } else { b })\n}\nsb.push_byte(0x22)\nreturn sb.finish()\n}")
+}
+
+// Notes for the backends that `f` is what `op` does on values of type `ty`.
+fn tc_note_text_fn(inout prog: Program, op: str, ty: str, f: String) uses [Alloc] {
+    let t = parse_type_text(ty, inout prog)
+    let _ = prog.op_fns.insert(tc_cat(op, ":", ast_type_c_tag(prog, t).as_str(), "", ""), f)
 }
 
 // Whether a built-in operation can take memory from the heap: it makes a text or a collection, or
@@ -2922,6 +3009,18 @@ fn tc_closure(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, expe
     cg_collect_free_expr(prog, expr_id, tc_as_vars(cx.vars), inout inner, inout held, inout unused)
     if held.len() > 0 {
         tc_need_cap(prog, inout cx, expr_id, "Alloc", tc_cat("a closure that takes '", held[0].as_str(), "' along,", "", "").as_str())
+        if f.cap_len == 0 {
+            let cstart = i64.from_usize(prog.closure_caps.len())
+            let mut ci: usize = 0
+            while ci < held.len() {
+                let cty_s = tc_default(tc_var_ty(cx, held[ci].as_str()).as_str())
+                let cty = if tc_is_known(cty_s.as_str()) { parse_type_text(cty_s.as_str(), inout prog) } else { type_ref_unit() }
+                ast_push_closure_cap(inout prog, ClosureCap(name: held[ci], ty: cty))
+                ci = ci + 1
+            }
+            prog.fns[usize.from_i64(fidx)].cap_start = cstart
+            prog.fns[usize.from_i64(fidx)].cap_len = i64.from_usize(held.len())
+        }
     }
     let saved_len = cx.vars.len()
     let saved_ret = cx.ret_ty
@@ -2953,6 +3052,10 @@ fn tc_closure(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, expe
     let mut ret = cx.ret_ty
     if tc_eq(ret, "?") {
         ret = if cx.ret_seen.len() > 0 { tc_default(cx.ret_seen.as_str()) } else { "()".to_string() }
+    }
+    if tc_eq(tc_ty(prog, f.ret_ty), "?") && tc_is_known(ret.as_str()) && tc_default(ret.as_str()) == ret && (cx.ret_seen.len() == 0 || tc_default(cx.ret_seen.as_str()) == cx.ret_seen) {
+        let known_ret = parse_type_text(ret.as_str(), inout prog)
+        prog.fns[usize.from_i64(fidx)].ret_ty = known_ret
     }
     tc_pop_to(inout cx, saved_len)
     cx.ret_ty = saved_ret
@@ -3496,6 +3599,20 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
     if chk_has_str(cx.tparams, r) {
         tc_add_op(inout cx, tc_cat(".", m, "", "", "").as_str(), r)
     }
+    if chk_has_str(cx.tparams, r) && e.arg_len == 0 && (ast_str_eq(m, "to_string") || ast_str_eq(m, "__text")) {
+        return "String".to_string()
+    }
+    if ast_str_eq(m, "__text") {
+        if tc_is_text(r) || ast_str_eq(r, "char") {
+            let mut args: Vec<i64> = Vec.new()
+            args.push(e.left)
+            let f = tc_quote_fn(inout prog, inout cx, r)
+            tc_replace_call(inout prog, expr_id, f.as_str(), args)
+            return tc_expr(inout prog, inout cx, expr_id, "String")
+        }
+        prog.exprs[usize.from_i64(expr_id)].name = "to_string".to_string()
+        return tc_method(inout prog, inout cx, expr_id, expected)
+    }
     let promised = tc_bound_method(prog, cx, r, m)
     if promised.len() > 0 {
         tc_visit_args(inout prog, inout cx, e)
@@ -3549,6 +3666,22 @@ fn tc_method(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -
         let _ = tc_check_count(prog, inout cx, expr_id, m, 0, e.arg_len)
         tc_need_cap(prog, inout cx, expr_id, "Alloc", m)
         return "String".to_string()
+    }
+    if ast_str_eq(m, "to_string") && tc_is_known(r) && !chk_has_str(cx.tparams, r) {
+        let f = tc_text_fn(inout prog, inout cx, tc_default(r).as_str())
+        if f.len() > 0 {
+            let _ = tc_check_count(prog, inout cx, expr_id, m, 0, e.arg_len)
+            tc_need_cap(prog, inout cx, expr_id, "Alloc", m)
+            let mut args: Vec<i64> = Vec.new()
+            args.push(e.left)
+            tc_replace_call(inout prog, expr_id, f.as_str(), args)
+            let fidx = tc_lookup(cx.fns, f.as_str())
+            let made = prog.fns[usize.from_i64(fidx)]
+            if made.tp_len > 0 {
+                tc_add_inst(prog, inout cx, expr_id, fidx, tc_build("__of", chk_collect_tparams(prog, made.tp_start, made.tp_len)).as_str())
+            }
+            return "String".to_string()
+        }
     }
     let sidx = tc_lookup(cx.structs, head)
     if sidx >= 0 {
@@ -4414,6 +4547,16 @@ fn tc_fn_line(prog: Program, file: str, line: i64) -> i64 {
     return best
 }
 
+// Adds the function that makes the exit code of a `main` that can fail, and shows its error.
+fn tc_main_fn(inout prog: Program, inout cx: TcCx, ret: str) uses [Alloc] {
+    let ok = tc_args(ret)[0]
+    let has_code = ast_str_eq(ok.as_str(), "i32") || ast_str_eq(ok.as_str(), "i64")
+    let ok_arm = if has_code { "Ok(v) => return v as i32" } else { "Ok(_) => return 0" }
+    let src = tc_cat("fn @() -> i32 uses [Alloc, Io] {\nmatch main() {\n", ok_arm, ",\nErr(e) => {\nIo.eprint(String.concat([e.to_string().as_str(), \"\\n\"]).as_str())\nreturn 1\n},\n}\n}", "", "")
+    let f = tc_make_fn(inout prog, inout cx, "main", src.as_str())
+    let _ = prog.op_fns.insert("main", f)
+}
+
 fn tc_run(inout prog: Program, look: str, look_file: str, look_line: i64) -> TcCx uses [Alloc] {
     let sigs = tc_sig_map()
     let early = el_prepare(inout prog, sigs)
@@ -4501,6 +4644,9 @@ fn tc_run(inout prog: Program, look: str, look_file: str, look_line: i64) -> TcC
                 let body = p_append_stmt_ids(inout prog, ids)
                 prog.fns[i].body_stmt_start = body.start
                 prog.fns[i].body_stmt_len = body.len
+            }
+            if ast_str_eq(f.name.as_str(), "main") && f.param_len == 0 && ast_str_eq(tc_head(ret.as_str()), "Result") {
+                tc_main_fn(inout prog, inout cx, ret.as_str())
             }
             tc_stmts(inout prog, inout cx, prog.fns[i].body_stmt_start + olds, prog.fns[i].body_stmt_len - olds)
             if tc_eq(ret, "!") && !chk_stmt_range_always_returns(prog, prog.fns[i].body_stmt_start, prog.fns[i].body_stmt_len) {

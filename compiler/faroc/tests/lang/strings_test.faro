@@ -1,0 +1,168 @@
+// Multiline strings, raw strings, string interpolation, and automatic debug `to_string()`.
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+struct User {
+    name: String,
+    age: i64,
+}
+
+struct Boxed<T> {
+    value: T,
+}
+
+struct Custom {
+    n: i64,
+}
+
+impl Custom {
+    fn to_string(self) -> String uses [Alloc] {
+        return f"Custom#{self.n}"
+    }
+}
+
+enum Color {
+    Red,
+    Rgb(u8, u8, u8),
+}
+
+enum Maybe<T> {
+    Nothing,
+    Just(T),
+}
+
+@test
+fn multiline_and_raw_strings() {
+    let ml = """
+line 1
+line "2"
+line ""3""
+"""
+    assert(ml == "line 1\nline \"2\"\nline \"\"3\"\"\n")
+
+    let inline_ml = """hello\nworld"""
+    assert(inline_ml == "hello\nworld")
+
+    let r1 = r"a\nb\tc\"
+    assert(r1 == "a\\nb\\tc\\")
+
+    let r2 = r#"say "hi" \n"#
+    assert(r2 == "say \"hi\" \\n")
+
+    let r3 = r##"a "# b"##
+    assert(r3 == "a \"# b")
+
+    let rml = r"""
+first\nline
+second\tline"""
+    assert(rml == "first\\nline\nsecond\\tline")
+}
+
+@test
+fn string_interpolation() uses [Alloc] {
+    // Ordinary strings keep `{n}` literal.
+    let n: i64 = 7
+    let plain = "n = {n}"
+    assert(plain == "n = {n}")
+
+    let s = f"n = {n}, next = {n + 1}"
+    assert(s == "n = 7, next = 8")
+
+    let braces = f"{{n}} = {n}"
+    assert(braces == "{n} = 7")
+
+    let ok = true
+    let nested = f"ans={if ok { "yes" } else { "no" }}"
+    assert(nested == "ans=yes")
+
+    let only = f"{n * 2}"
+    assert(only == "14")
+
+    let empty = f""
+    assert(empty == "")
+
+    let ml = f"""
+x = {n}
+y = {n + 3}"""
+    assert(ml == "x = 7\ny = 10")
+}
+
+@test
+fn debug_to_string_for_structs_and_enums() uses [Alloc] {
+    let p = Point(x: 3, y: 4)
+    assert(p.to_string() == "Point(x: 3, y: 4)")
+    assert(f"pt={p}" == "pt=Point(x: 3, y: 4)")
+
+    let u = User(name: "Ada".to_string(), age: 36)
+    assert(u.to_string() == "User(name: \"Ada\", age: 36)")
+
+    let b = Boxed(value: p)
+    assert(b.to_string() == "Boxed(value: Point(x: 3, y: 4))")
+
+    let c1 = Color.Red
+    let c2 = Color.Rgb(255, 0, 128)
+    assert(c1.to_string() == "Red")
+    assert(c2.to_string() == "Rgb(255, 0, 128)")
+
+    let m1: Maybe<i64> = Maybe.Nothing
+    let m2: Maybe<i64> = Maybe.Just(42)
+    assert(m1.to_string() == "Nothing" && m2.to_string() == "Just(42)")
+
+    let o1: Option<i64> = Some(9)
+    let o2: Option<i64> = None
+    assert(o1.to_string() == "Some(9)" && o2.to_string() == "None")
+
+    let r1: Result<i64, Color> = Ok(5)
+    let r2: Result<i64, Color> = Err(Color.Red)
+    assert(r1.to_string() == "Ok(5)" && r2.to_string() == "Err(Red)")
+
+    let xs = [1, 2, 3]
+    assert(xs.to_string() == "[1, 2, 3]")
+
+    // User-defined `to_string` takes precedence over automatic debug formatting.
+    let cu = Custom(n: 99)
+    assert(cu.to_string() == "Custom#99")
+    assert(f"{cu}" == "Custom#99")
+}
+
+struct Bag {
+    pair: (i64, String),
+    counts: Map<String, i64>,
+    digits: [u8; 2],
+    letter: char,
+    f: fn(i64) -> i64,
+}
+
+fn shown<T>(x: T) -> String {
+    return f"<{x}>"
+}
+
+fn listed<T>(x: T) -> String {
+    return Some([x]).to_string()
+}
+
+@test
+fn debug_to_string_of_everything() {
+    let mut counts: Map<String, i64> = Map.new()
+    let _ = counts.insert("a", 1)
+    let _ = counts.insert("b", 2)
+    let bag = Bag(pair: (1, "x\n"), counts: counts, digits: [3, 4], letter: '\'', f: |n: i64| n)
+    assert(bag.to_string() == "Bag(pair: (1, \"x\\n\"), counts: {\"a\": 1, \"b\": 2}, digits: [3, 4], letter: '\\'', f: fn(i64) -> i64)")
+    assert([1, 2, 3][1..3].to_string() == "[2, 3]")
+}
+
+@test
+fn debug_to_string_in_generic_functions() {
+    assert(shown(Point(x: 1, y: 2)) == "<Point(x: 1, y: 2)>" && shown("s") == "<s>" && shown(1.5) == "<1.5>")
+    assert(shown(Custom(n: 4)) == "<Custom#4>" && shown([Some(1), None]) == "<[Some(1), None]>")
+    assert(listed("s") == "Some([\"s\"])" && listed('c') == "Some(['c'])" && listed(Maybe.Just(2)) == "Some([Just(2)])")
+}
+
+@test
+fn values_in_text_can_hold_text() {
+    let n = 3
+    assert(f"a {f"<{n}>"} {String.concat("}", "{")} {'}'}" == "a <3> }{ }")
+}

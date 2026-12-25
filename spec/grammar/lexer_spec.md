@@ -24,7 +24,7 @@ This document defines the exact lexical rules shared by `tools/grammar_parse_smo
 - `IDENT`: `[A-Za-z_][A-Za-z0-9_]*` excluding the 41 keywords and `true`/`false`.
 - `INT_LIT`: `0x[0-9a-fA-F_]+` | `0b[01_]+` | `0o[0-7_]+` | `[0-9][0-9_]*`.
 - `FLOAT_LIT`: `[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?` (must NOT consume `0..10` as a float: a `.` followed by `.` is tokenized as `INT_LIT` + `..`).
-- `STRING_LIT`: `"([^"\\\n]|\\.)*"`.
+- `STRING_LIT`: `"([^"\\\n]|\\.)*"`, multiline `"""..."""`, raw `r"..."` / `r#"..."#` / `r"""..."""`, and interpolated `f"..."` / `f"""..."""` (where `{expr}` interpolates `expr.to_string()`, and `{{`/`}}` escape literal braces).
 - `CHAR_LIT`: `'([^'\\\n]|\\.)'`.
 - Multi-char punctuation/operators (maximal munch): `->`, `=>`, `..`, `||`, `&&`, `==`, `!=`, `<=`, `>=`, `<<`, `>>`.
 - Single-char punctuation/operators: `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `;` (`SEMI`), `.`, `@`, `?`, `=`, `+`, `-`, `*`, `/`, `%`, `!`, `&`, `|`, `^`, `<`, `>`.

@@ -122,7 +122,7 @@ def renamed(before, word, nth=0, new="zz", text=APP, uri=APP_URI):
         return None
     out = {}
     for u, edits in res["changes"].items():
-        lines = {APP_URI: APP, SHAPES_URI: SHAPES}[u].split("\n")
+        lines = {APP_URI: APP, SHAPES_URI: SHAPES, uri: text}[u].split("\n")
         for e in sorted(edits, key=lambda e: (e["range"]["start"]["line"], -e["range"]["start"]["character"])):
             s, t = e["range"]["start"], e["range"]["end"]
             lines[s["line"]] = lines[s["line"]][:s["character"]] + e["newText"] + lines[s["line"]][t["character"]:]
@@ -225,4 +225,8 @@ res = session([("rename", 1, col("name"), {"newName": "zz"})], wide)
 assert [d["range"]["start"]["character"] for d in res[0]] == [col("q\n") - 1], res[0]
 edits = [(e["range"]["start"]["line"], e["range"]["start"]["character"], e["range"]["end"]["character"]) for e in res[1]["changes"][APP_URI]]
 assert edits == [(0, 5, 9), (1, col("name"), col("name") + 4)], edits
+# A value in a format string is code: a rename reaches it, and an error in it has its place.
+fmt = 'fn main() {\n    let n = 3\n    println(f"n = {n}")\n}\n'
+assert renamed("let n", "n", text=fmt)[APP_URI] == fmt.replace("let n", "let zz").replace("{n}", "{zz}")
+
 print("lsp: members, jumps and renames ok")

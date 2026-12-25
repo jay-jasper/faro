@@ -1918,7 +1918,7 @@ fn lw_wasi_method(inout prog: Program, inout cx: LwCx, e: ExprNode, head: str, i
 }
 
 fn lw_method(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
-    let e = prog.exprs[usize.from_i64(expr_id)]
+    let mut e = prog.exprs[usize.from_i64(expr_id)]
     let mut args: Vec<i64> = Vec.new()
     let recv = prog.exprs[usize.from_i64(e.left)]
     let is_type = recv.kind == ExprKind.ExprIdent && lw_find_var(cx, recv.name.as_str()) < 0 && cg_find_static_idx(prog, recv.name.as_str()) < 0
@@ -1933,6 +1933,24 @@ fn lw_method(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i
     while i < e.arg_len {
         args.push(prog.expr_ids[usize.from_i64(e.arg_start + i)])
         i = i + 1
+    }
+    if is_type && ast_str_eq(e.name.as_str(), "from_bits") && args.len() == 1 {
+        if ast_str_eq(head, "f64") {
+            return lw_one(lw_call(inout prog, "__word_f64", lw_one(lw_scalar(inout prog, inout cx, args[0]))))
+        }
+        if ast_str_eq(head, "f32") {
+            let w = p_make_expr_cast(inout prog, lw_scalar(inout prog, inout cx, args[0]), lw_kind_ty(TypeKind.TyU64))
+            return lw_one(lw_call(inout prog, "__word_f32", lw_one(w)))
+        }
+    }
+    if !is_type && ast_str_eq(e.name.as_str(), "to_bits") && args.len() == 1 {
+        if ast_str_eq(head, "f64") {
+            return lw_one(lw_call(inout prog, "__f64_word", lw_one(lw_scalar(inout prog, inout cx, args[0]))))
+        }
+        if ast_str_eq(head, "f32") {
+            let w = lw_call(inout prog, "__f32_word", lw_one(lw_scalar(inout prog, inout cx, args[0])))
+            return lw_one(p_make_expr_cast(inout prog, w, lw_kind_ty(TypeKind.TyU32)))
+        }
     }
     if is_type && backend_conv_target(prog, e) != TypeKind.TyUnit {
         let a = lw_scalar(inout prog, inout cx, args[0])
@@ -1956,7 +1974,18 @@ fn lw_method(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i
             return lw_enum_value(inout prog, inout cx, t.as_str(), e.name.as_str(), tag, payloads)
         }
     }
-    let fidx = cg_find_fn_idx(prog, tc_cat(head, "__", e.name.as_str(), "", "").as_str())
+    let mut fidx = -1
+    if !is_type && (ast_str_eq(e.name.as_str(), "to_string") || ast_str_eq(e.name.as_str(), "__text")) {
+        // The type checker found a function for it where the type is a parameter.
+        let known = parse_type_text(lw_ty(prog, cx, e.left).as_str(), inout prog)
+        match prog.op_fns.get(tc_cat(e.name.as_str(), ":", ast_type_c_tag(prog, known).as_str(), "", "").as_str()) {
+            Some(f) => { fidx = cg_find_fn_idx(prog, f.as_str()) },
+            None => { e.name = "to_string".to_string() },
+        }
+    }
+    if fidx < 0 {
+        fidx = cg_find_fn_idx(prog, tc_cat(head, "__", e.name.as_str(), "", "").as_str())
+    }
     if fidx >= 0 {
         return lw_call_fn(inout prog, inout cx, expr_id, usize.from_i64(fidx), args, inout buf)
     }
@@ -2828,6 +2857,11 @@ fn lw_callees(prog: Program, at: usize) -> Vec<String> uses [Alloc] {
     return out
 }
 
+// The name of the function that a WASI host calls: one around `main` if that gives an exit code.
+fn lw_entry(prog: Program) -> str {
+    return if cg_find_fn_idx(prog, "__start") >= 0 { "__start" } else { "main" }
+}
+
 // For a WASI program only what `main` reaches is kept, otherwise what any public function does.
 fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Program uses [Alloc] {
     let mut prog = checked
@@ -2884,6 +2918,14 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
     if wasi {
         parse_into_program(lw_wasi_helpers(), inout prog)
         parse_into_program(lw_heap_helpers(), inout prog)
+        let main_idx = cg_find_fn_idx(checked, "main")
+        let coded = match checked.op_fns.get("main") {
+            Some(f) => f,
+            None => if main_idx >= 0 && cg_is_int_kind(checked.fns[usize.from_i64(main_idx)].ret_ty.kind) { "main".to_string() } else { "".to_string() },
+        }
+        if coded.len() > 0 {
+            parse_into_program(tc_cat("fn __start() {\nlet code: i32 = ", coded.as_str(), "() as i32\nif code != 0 { __proc_exit(code) }\n}\n", "", "").as_str(), inout prog)
+        }
     }
     let mut hi = first
     while hi < prog.fns.len() {
@@ -2894,10 +2936,11 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
     let mut by_name: Map<String, i64> = Map.new()
     let mut wanted: Vec<bool> = Vec.new()
     let mut work: Vec<usize> = Vec.new()
+    let entry = lw_entry(prog)
     let mut i: usize = 0
     while i < fns.len() {
         let _ = by_name.insert(fns[i].name.as_str(), i64.from_usize(i))
-        wanted.push(if wasi { ast_str_eq(fns[i].name.as_str(), "main") } else { backend_is_public(fns[i]) })
+        wanted.push(if wasi { ast_str_eq(fns[i].name.as_str(), entry) } else { backend_is_public(fns[i]) })
         if wanted[i] {
             work.push(i)
         }

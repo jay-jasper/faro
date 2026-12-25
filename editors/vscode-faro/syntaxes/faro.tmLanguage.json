@@ -70,13 +70,85 @@
       ]
     },
     "strings": {
-      "name": "string.quoted.double.faro",
-      "begin": "\"",
-      "end": "\"",
       "patterns": [
         {
-          "name": "constant.character.escape.faro",
-          "match": "\\\\."
+          "name": "string.quoted.triple.raw.faro",
+          "begin": "r\"\"\"",
+          "end": "\"\"\""
+        },
+        {
+          "name": "string.quoted.double.raw.faro",
+          "begin": "r(#+)\"",
+          "end": "\"\\1"
+        },
+        {
+          "name": "string.quoted.double.raw.faro",
+          "begin": "r\"",
+          "end": "\""
+        },
+        {
+          "name": "string.interpolated.triple.faro",
+          "begin": "f\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.faro",
+              "match": "\\\\.|\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.interpolation.faro",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.faro" } },
+              "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.faro" } },
+              "patterns": [
+                { "include": "$self" }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.interpolated.double.faro",
+          "begin": "f\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.faro",
+              "match": "\\\\.|\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.interpolation.faro",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.faro" } },
+              "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.faro" } },
+              "patterns": [
+                { "include": "$self" }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.triple.faro",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.faro",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.faro",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.faro",
+              "match": "\\\\."
+            }
+          ]
         }
       ]
     },

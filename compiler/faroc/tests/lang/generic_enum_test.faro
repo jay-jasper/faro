@@ -43,6 +43,22 @@ fn sum(t: Tree<i64>) -> i64 {
         Tree.Empty => return 0,
     }
 }
+fn same<T>(x: T) -> T {
+    return x
+}
+@test
+fn inferred_from_context() uses [Alloc] {
+    let a: Tree<u8> = same(Tree.Leaf(1))
+    match a {
+        Tree.Leaf(v) => assert(v == 1),
+        _ => panic("not leaf"),
+    }
+    let b: Either<u8, f32> = same(Either.Both(7, 1.5))
+    match b {
+        Either.Both(x, y) => assert(x == 7 && y == 1.5),
+        _ => panic("not both"),
+    }
+}
 @test
 fn trees() uses [Alloc] {
     let t: Tree<i64> = Tree.Node([Tree.Leaf(3), Tree.Node([Tree.Leaf(4), Tree.Empty]), Tree.Empty])

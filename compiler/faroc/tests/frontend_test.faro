@@ -1916,6 +1916,7 @@ fn helper_verify(src: str, bitvec: bool) -> String uses [Alloc, Clock, Env, Fs, 
     let mut prog = program_new()
     parse_into_program(src, inout prog)
     assert(prog.error_msg.len() == 0)
+    let _ = check_program_all(inout prog)
     let mut report = "".to_string()
     let _ = verify_program_z3_bitvec_report(prog, bitvec, inout report)
     return report
@@ -2146,7 +2147,12 @@ fn test_verify_looks_at_invariants_without_a_contract() {
     let inner = "fn f(xs: Vec<i64>, on: bool) {\n    let mut s: i64 = 0\n    if on {\n        for x in xs invariant s == 0 { s = s + 1 }\n    }\n}\n"
     assert(helper_verify(inner, false).as_str().contains("verify f ... FAILED (loop invariant is not preserved, line 4)"))
     let inside = "fn f(n: i64) {\n    let run = |k: i64| {\n        for j in 0..k invariant j <= n { }\n    }\n    run(n)\n}\n"
-    assert(helper_verify(inside, false).as_str().contains("verify closure in line 2 ... "))
+    // What the function around it promises is not known inside of a closure: no failure, no proof.
+    assert(helper_verify(inside, false).as_str().contains("verify closure in line 2 ... SKIPPED (not proved for every value from outside of the closure)"))
+    let alone = "fn f() {\n    let run = || {\n        for j in 0..3 invariant j >= 1 { }\n    }\n    run()\n}\n"
+    assert(helper_verify(alone, false).as_str().contains("verify closure in line 2 ... FAILED (loop invariant does not hold on entry, line 3)"))
+    let ok_inside = "fn f(n: i64) {\n    let run = |k: i64| {\n        if n >= 0 {\n            for j in 0..n invariant j >= 0 && j <= n { }\n        }\n    }\n    run(n)\n}\n"
+    assert(helper_verify(ok_inside, false).as_str().contains("verify closure in line 2 ... PROVED (Z3"))
 }
 
 fn helper_audit(old_src: str, new_src: str) -> String uses [Alloc, Clock, Env, Fs, Process] {
@@ -3219,6 +3225,12 @@ fn test_operators_of_generic_functions() {
         ("struct P { x: i64 }\nfn main() { let mut m: Map<P, i64> = Map.new()\n let _ = m.insert(P(x: 1), 1) }", "P cannot be the key of a Map"),
         ("struct P { x: i64 }\nfn put<K>(k: K) { let mut m: Map<K, i64> = Map.new()\n let _ = m.insert(k, 1) }\nfn main() { put(P(x: 1)) }", "'put' uses it as one"),
         ("fn main() { let b = [1] < [2] }", "'<' does not work on Vec<"),
+        ("fn main() {\n    println(f\"ab {1 +}\")\n}", "line 2:22: expected expression"),
+        ("fn main() { println(f\"ab {}\") }", "empty '{}' in format string"),
+        ("fn main() { println(f\"ab }\") }", "unmatched '}' in format string"),
+        ("fn main() { println(f\"ab {1\") }", "unterminated '{' in format string"),
+        ("pub fn f(n: i64) -> String { return f\"{n}\" }\nfn main() { }", "calls 'to_string' without 'uses [Alloc]'"),
+        ("unique struct U { x: i64 }\nfn f(u: U) -> String { return u.to_string() }\nfn main() { }", "U has no method 'to_string'"),
         ("impl Vec<String> { fn all(self) -> str { return self[0] } }\nfn main() { let s = [1].all() }", "'all' is a method of Vec<String>, not of Vec<int>"),
         ("struct Box<T> { v: T }\nimpl Box<i64> { fn get(self) -> i64 { return self.v } }\nfn main() { let n = Box(v: \"a\").get() }", "'get' is a method of Box<i64>, not of Box<"),
         ("impl<T> Vec<T> { fn len(self) -> usize { return 1 } }\nfn main() { }", "a built-in method has the name Vec.len"),

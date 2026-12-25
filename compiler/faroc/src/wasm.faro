@@ -1813,7 +1813,7 @@ fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Stri
     if wasi {
         let mut entry: i64 = -1
         for at in ctx.fns {
-            if ast_str_eq(prog.fns[at].name.as_str(), "main") {
+            if ast_str_eq(prog.fns[at].name.as_str(), lw_entry(prog)) {
                 entry = i64.from_usize(at)
             }
         }
@@ -1909,7 +1909,7 @@ fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Stri
     let mut xi: usize = 0
     while xi < ctx.fns.len() {
         let fdef = prog.fns[ctx.fns[xi]]
-        if if wasi { ast_str_eq(fdef.name.as_str(), "main") } else { backend_is_public(fdef) } {
+        if if wasi { ast_str_eq(fdef.name.as_str(), lw_entry(prog)) } else { backend_is_public(fdef) } {
             wasm_push_name(inout names_sb, if wasi { "_start" } else if fdef.export_name.len() > 0 { fdef.export_name.as_str() } else { fdef.name.as_str() })
             names_sb.push_byte(0x00)
             wasm_push_u32(inout names_sb, u32.from_usize(n_imports + xi))

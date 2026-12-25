@@ -879,15 +879,56 @@ module.exports = grammar({
       token(/[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?/),
 
     string_literal: ($) =>
-      seq(
-        '"',
-        repeat(
-          choice(
-            token.immediate(prec(1, /[^"\\\n]+/)),
-            $.escape_sequence,
-          ),
+      choice(
+        seq(
+          '"""',
+          repeat(choice(token.immediate(prec(1, /[^"\\]+/)), token.immediate(/"{1,2}[^"]/ ), $.escape_sequence)),
+          token.immediate('"""'),
         ),
-        token.immediate('"'),
+        seq(
+          'r"""',
+          repeat(choice(token.immediate(prec(1, /[^"]+/)), token.immediate(/"{1,2}[^"]/))),
+          token.immediate('"""'),
+        ),
+        seq('r#"', repeat(token.immediate(prec(1, /([^"]|"[^#])+/))), token.immediate('"#')),
+        seq('r"', repeat(token.immediate(prec(1, /[^"\n]+/))), token.immediate('"')),
+        seq(
+          'f"""',
+          repeat(
+            choice(
+              token.immediate(prec(1, /[^"\\{}]+/)),
+              token.immediate(/"{1,2}[^"]/),
+              token.immediate('{{'),
+              token.immediate('}}'),
+              $.escape_sequence,
+              seq('{', $.expression, '}'),
+            ),
+          ),
+          token.immediate('"""'),
+        ),
+        seq(
+          'f"',
+          repeat(
+            choice(
+              token.immediate(prec(1, /[^"\\\n{}]+/)),
+              token.immediate('{{'),
+              token.immediate('}}'),
+              $.escape_sequence,
+              seq('{', $.expression, '}'),
+            ),
+          ),
+          token.immediate('"'),
+        ),
+        seq(
+          '"',
+          repeat(
+            choice(
+              token.immediate(prec(1, /[^"\\\n]+/)),
+              $.escape_sequence,
+            ),
+          ),
+          token.immediate('"'),
+        ),
       ),
 
     char_literal: ($) =>

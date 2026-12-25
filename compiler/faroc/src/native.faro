@@ -1415,8 +1415,8 @@ fn nat_op(inout n: Nat, body: str, prog: Program, fns: Vec<usize>, f: FnDef, op:
         nat_float_arith(inout n, body, i64.from_u8(op) - 0x92, false)
     } else if op >= 0xA0 && op <= 0xA3 {
         nat_float_arith(inout n, body, i64.from_u8(op) - 0xA0, true)
-    } else if op == 0xAD {
-        // Registers hold 32-bit values with the upper half zero.
+    } else if op == 0xAD || op == 0xBC || op == 0xBD || op == 0xBE || op == 0xBF {
+        // Registers hold 32-bit values with the upper half zero, and floats as raw bits.
     } else if op == 0xA7 || op == 0xAC || op == 0xC0 || op == 0xC1 {
         let v = nat_pop(inout n)
         let r = nat_use(inout n, v, s0)

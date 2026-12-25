@@ -65,6 +65,27 @@
         return (T)(a % b);                                                                           \
     }
 
+static inline uint64_t faro_f64_to_bits(double x) {
+    union { double d; uint64_t u; } v;
+    v.d = x;
+    return v.u;
+}
+static inline double faro_f64_from_bits(uint64_t u) {
+    union { double d; uint64_t u; } v;
+    v.u = u;
+    return v.d;
+}
+static inline uint32_t faro_f32_to_bits(float x) {
+    union { float f; uint32_t u; } v;
+    v.f = x;
+    return v.u;
+}
+static inline float faro_f32_from_bits(uint32_t u) {
+    union { float f; uint32_t u; } v;
+    v.u = u;
+    return v.f;
+}
+
 FARO_IMPL_SIGNED_ARITH(i8, int8_t, INT8_MIN)
 FARO_IMPL_SIGNED_ARITH(i16, int16_t, INT16_MIN)
 FARO_IMPL_SIGNED_ARITH(i32, int32_t, INT32_MIN)

@@ -1,4 +1,4 @@
-// Methods of text. Positions count bytes. Upper and lower case are those of ASCII letters.
+// Methods of text. Positions count bytes. Upper and lower case follow Unicode 17.0.0.
 
 impl str {
     // Where `what` starts for the first time.
@@ -38,11 +38,326 @@ impl str {
     }
 
     pub fn to_upper(self) -> String uses [Alloc] {
-        return str_to_upper_ascii(self)
+        return str_to_upper(self)
     }
 
     pub fn to_lower(self) -> String uses [Alloc] {
-        return str_to_lower_ascii(self)
+        return str_to_lower(self)
+    }
+
+    // Pads on the left with `fill` until at least `width` characters wide.
+    pub fn pad_left(self, width: usize, fill: char) -> String uses [Alloc] {
+        let count = self.chars().len()
+        if count >= width {
+            return self.to_string()
+        }
+        let mut sb = StringBuilder.new()
+        let pad = fill.to_string()
+        for _ in 0..(width - count) {
+            sb.push_str(pad.as_str())
+        }
+        sb.push_str(self)
+        return sb.finish()
+    }
+
+    // Pads on the right with `fill` until at least `width` characters wide.
+    pub fn pad_right(self, width: usize, fill: char) -> String uses [Alloc] {
+        let count = self.chars().len()
+        if count >= width {
+            return self.to_string()
+        }
+        let mut sb = StringBuilder.new()
+        sb.push_str(self)
+        let pad = fill.to_string()
+        for _ in 0..(width - count) {
+            sb.push_str(pad.as_str())
+        }
+        return sb.finish()
+    }
+}
+
+fn fmt_u64_radix(v: u64, radix: u64) -> String uses [Alloc] {
+    if v == 0 {
+        return "0".to_string()
+    }
+    let hex = "0123456789abcdef"
+    let mut digits: Vec<u8> = Vec.new()
+    let mut n = v
+    while n > 0 {
+        digits.push(hex.byte_at(usize.from_u64(n % radix)))
+        n = n / radix
+    }
+    let mut sb = StringBuilder.new()
+    let mut i = digits.len()
+    while i > 0 {
+        i = i - 1
+        sb.push_byte(digits[i])
+    }
+    return sb.finish()
+}
+
+fn fmt_i64_radix(v: i64, radix: u64) -> String uses [Alloc] {
+    if v < 0 {
+        let mag = u64.from_i64(-(v + 1)) + 1
+        let mut sb = StringBuilder.new()
+        sb.push_byte(0x2D)
+        sb.push_str(fmt_u64_radix(mag, radix).as_str())
+        return sb.finish()
+    }
+    return fmt_u64_radix(u64.from_i64(v), radix)
+}
+
+fn fmt_f64_fixed(v: f64, places: usize) -> String uses [Alloc] {
+    let bits = v.to_bits()
+    let exp_bits = (bits >> 52) & 0x7FF
+    let frac_bits = bits & 0xFFFFFFFFFFFFF
+    if exp_bits == 0x7FF {
+        if frac_bits != 0 {
+            return "NaN".to_string()
+        }
+        return if (bits >> 63) == 1 { "-inf".to_string() } else { "inf".to_string() }
+    }
+    let neg = (bits >> 63) == 1
+    let mut raw = (if neg { -v } else { v }).to_string()
+    // Expand `raw` (which may be in scientific notation like `1.25e-5` or `1e+20`) into digits + e10.
+    let rs = raw.as_str()
+    let mut digits: Vec<u8> = Vec.new()
+    let mut e10: i64 = 0
+    let mut seen_dot = false
+    let mut seen_nz = false
+    let mut i: usize = 0
+    while i < rs.len() && rs.byte_at(i) != 0x65 && rs.byte_at(i) != 0x45 {
+        let b = rs.byte_at(i)
+        if b == 0x2E {
+            seen_dot = true
+        } else if b >= 0x30 && b <= 0x39 {
+            let d = b - 0x30
+            if !seen_nz {
+                if d != 0 {
+                    seen_nz = true
+                    digits.push(d)
+                } else if seen_dot {
+                    e10 = e10 - 1
+                }
+            } else {
+                digits.push(d)
+                if !seen_dot {
+                    e10 = e10 + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    if seen_nz && seen_dot && digits.len() > 0 {
+        // Adjust e10 when first non-zero was after the dot: already decremented for leading zeros, minus 1 more.
+        if rs.starts_with("0.") {
+            e10 = e10 - 1
+        }
+    }
+    if i < rs.len() && (rs.byte_at(i) == 0x65 || rs.byte_at(i) == 0x45) {
+        let mut exp_s = rs.slice(i + 1, rs.len())
+        if exp_s.starts_with("+") {
+            exp_s = exp_s.slice(1, exp_s.len())
+        }
+        match exp_s.parse_i64() {
+            Some(ev) => { e10 = e10 + ev },
+            None => {},
+        }
+    }
+    if !seen_nz {
+        let mut sb = StringBuilder.new()
+        if neg {
+            sb.push_byte(0x2D)
+        }
+        sb.push_byte(0x30)
+        if places > 0 {
+            sb.push_byte(0x2E)
+            for _ in 0..places {
+                sb.push_byte(0x30)
+            }
+        }
+        return sb.finish()
+    }
+    // We want digits up to decimal position `-places` (inclusive), i.e., `keep = e10 + places + 1` digits.
+    let keep = e10 + i64.from_usize(places) + 1
+    if keep < 0 {
+        let mut sb = StringBuilder.new()
+        if neg {
+            sb.push_byte(0x2D)
+        }
+        sb.push_byte(0x30)
+        if places > 0 {
+            sb.push_byte(0x2E)
+            for _ in 0..places {
+                sb.push_byte(0x30)
+            }
+        }
+        return sb.finish()
+    }
+    let keep_u = usize.from_i64(keep)
+    let mut out_d: Vec<u8> = Vec.new()
+    if keep_u < digits.len() {
+        let mut k: usize = 0
+        while k < keep_u {
+            out_d.push(digits[k])
+            k = k + 1
+        }
+        let next = digits[keep_u]
+        let mut rest = false
+        let mut rj = keep_u + 1
+        while rj < digits.len() {
+            if digits[rj] != 0 {
+                rest = true
+            }
+            rj = rj + 1
+        }
+        let round_up = next > 5 || (next == 5 && (rest || (keep_u > 0 && (out_d[keep_u - 1] & 1) == 1) || keep_u == 0))
+        if round_up {
+            let mut carry: u8 = 1
+            let mut ci = out_d.len()
+            while ci > 0 && carry > 0 {
+                ci = ci - 1
+                let sum = out_d[ci] + carry
+                if sum == 10 {
+                    out_d[ci] = 0
+                    carry = 1
+                } else {
+                    out_d[ci] = sum
+                    carry = 0
+                }
+            }
+            if carry > 0 {
+                let mut shifted: Vec<u8> = Vec.new()
+                shifted.push(1)
+                for d in out_d {
+                    shifted.push(d)
+                }
+                out_d = shifted
+                e10 = e10 + 1
+            }
+        }
+    } else {
+        for d in digits {
+            out_d.push(d)
+        }
+        while out_d.len() < keep_u {
+            out_d.push(0)
+        }
+    }
+    let mut sb = StringBuilder.new()
+    if neg {
+        sb.push_byte(0x2D)
+    }
+    if e10 < 0 {
+        sb.push_byte(0x30)
+        if places > 0 {
+            sb.push_byte(0x2E)
+            let zeros = usize.from_i64(-1 - e10)
+            let mut zi: usize = 0
+            while zi < zeros && zi < places {
+                sb.push_byte(0x30)
+                zi = zi + 1
+            }
+            for d in out_d {
+                if zi < places {
+                    sb.push_byte(0x30 + d)
+                    zi = zi + 1
+                }
+            }
+            while zi < places {
+                sb.push_byte(0x30)
+                zi = zi + 1
+            }
+        }
+    } else {
+        let int_digits = usize.from_i64(e10 + 1)
+        let mut idx: usize = 0
+        while idx < int_digits {
+            sb.push_byte(if idx < out_d.len() { 0x30 + out_d[idx] } else { 0x30 })
+            idx = idx + 1
+        }
+        if places > 0 {
+            sb.push_byte(0x2E)
+            let mut pi: usize = 0
+            while pi < places {
+                sb.push_byte(if idx < out_d.len() { 0x30 + out_d[idx] } else { 0x30 })
+                idx = idx + 1
+                pi = pi + 1
+            }
+        }
+    }
+    return sb.finish()
+}
+
+impl i64 {
+    pub fn to_hex(self) -> String uses [Alloc] {
+        return fmt_i64_radix(self, 16)
+    }
+
+    pub fn to_bin(self) -> String uses [Alloc] {
+        return fmt_i64_radix(self, 2)
+    }
+}
+
+impl u64 {
+    pub fn to_hex(self) -> String uses [Alloc] {
+        return fmt_u64_radix(self, 16)
+    }
+
+    pub fn to_bin(self) -> String uses [Alloc] {
+        return fmt_u64_radix(self, 2)
+    }
+}
+
+impl i32 {
+    pub fn to_hex(self) -> String uses [Alloc] {
+        return fmt_i64_radix(i64.from_i32(self), 16)
+    }
+
+    pub fn to_bin(self) -> String uses [Alloc] {
+        return fmt_i64_radix(i64.from_i32(self), 2)
+    }
+}
+
+impl u32 {
+    pub fn to_hex(self) -> String uses [Alloc] {
+        return fmt_u64_radix(u64.from_u32(self), 16)
+    }
+
+    pub fn to_bin(self) -> String uses [Alloc] {
+        return fmt_u64_radix(u64.from_u32(self), 2)
+    }
+}
+
+impl usize {
+    pub fn to_hex(self) -> String uses [Alloc] {
+        return fmt_u64_radix(u64.from_usize(self), 16)
+    }
+
+    pub fn to_bin(self) -> String uses [Alloc] {
+        return fmt_u64_radix(u64.from_usize(self), 2)
+    }
+}
+
+impl u8 {
+    pub fn to_hex(self) -> String uses [Alloc] {
+        return fmt_u64_radix(u64.from_u8(self), 16)
+    }
+
+    pub fn to_bin(self) -> String uses [Alloc] {
+        return fmt_u64_radix(u64.from_u8(self), 2)
+    }
+}
+
+impl f64 {
+    pub fn to_fixed(self, places: usize) -> String uses [Alloc] {
+        return fmt_f64_fixed(self, places)
+    }
+}
+
+impl f32 {
+    pub fn to_fixed(self, places: usize) -> String uses [Alloc] {
+        return fmt_f64_fixed(f64.from_f32(self), places)
     }
 }
 

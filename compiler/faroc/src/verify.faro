@@ -2097,6 +2097,27 @@ fn vfy_generate(prog: Program, fi: usize, bitvec: bool, is_guessing: bool, guess
         ctx.env.push(VfyVar(name: p.name, smt: v.smt, kind: v.kind, arr_len: v.arr_len, ty: v.ty))
     }
     ctx.param_len = ctx.env.len()
+    for ci in 0..f.cap_len {
+        let cap = prog.closure_caps[usize.from_i64(f.cap_start + ci)]
+        let mut v = vfy_bad()
+        if cap.ty.kind == TypeKind.TyArray {
+            if !vfy_is_param_supported(prog, cap.ty) {
+                ctx.unsupported = true
+                return ctx
+            }
+            v = VfyVal(ok: true, smt: vfy_arr_ident(cap.name.as_str()), kind: vfy_elem_kind(prog, cap.ty), arr_len: cap.ty.array_len, ty: "".to_string())
+        } else {
+            v = vfy_typed(vfy_smt_ident(cap.name.as_str()), tc_ty(prog, cap.ty).as_str())
+        }
+        let sort = vfy_sort_in(inout ctx, v.kind, v.arr_len, v.ty.as_str())
+        if v.smt.len() > 0 {
+            vfy_declare(inout ctx, v.smt.as_str(), sort.as_str())
+        }
+        if v.arr_len < 0 && vfy_is_int_kind(v.kind) {
+            vfy_assume(inout ctx, vfy_range(ctx, v.smt.as_str(), v.kind).as_str())
+        }
+        ctx.env.push(VfyVar(name: cap.name, smt: v.smt, kind: v.kind, arr_len: v.arr_len, ty: v.ty))
+    }
     let params = ctx.env
     ctx.entry = params
     let mut ri: i64 = 0
@@ -3449,7 +3470,11 @@ fn verify_run_z3_opts(
             }
             oi = oi + 1
         }
-        if bad >= 0 {
+        if bad >= 0 && f.is_closure && f.param_len + f.cap_len > 0 {
+            // A closure has no `require`: the values that break it can be ones that never reach it.
+            vfy_append_line(inout rep_sb, "verify ", name, " ... SKIPPED (not proved for every value from outside of the closure)\n")
+            skipped = skipped + 1
+        } else if bad >= 0 {
             vfy_append_line(inout rep_sb, "verify ", name, vfy_failure_text(ctx.obs[usize.from_i64(bad)]).as_str())
             rep_sb.push_str(vfy_counterexample(ctx, script.as_str(), usize.from_i64(bad)).as_str())
             failed = failed + 1

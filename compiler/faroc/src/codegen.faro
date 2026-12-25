@@ -2338,6 +2338,14 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
         if ast_str_eq(mname, "to_string") {
             return type_ref_simple(TypeKind.TyString, "String")
         }
+        if ast_str_eq(mname, "to_bits") {
+            if rty.kind == TypeKind.TyF64 {
+                return type_ref_simple(TypeKind.TyU64, "u64")
+            }
+            if rty.kind == TypeKind.TyF32 {
+                return type_ref_simple(TypeKind.TyU32, "u32")
+            }
+        }
         return type_ref_unit()
     }
     return type_ref_unit()
@@ -3199,7 +3207,7 @@ fn cg_is_constant_tree(prog: Program, expr_id: i64) -> bool {
         ExprKind.ExprCast => return cg_is_constant_tree(prog, e.left),
         ExprKind.ExprUnary => return cg_is_constant_tree(prog, e.left),
         ExprKind.ExprBinary => return cg_is_constant_tree(prog, e.left) && cg_is_constant_tree(prog, e.right),
-        ExprKind.ExprMethod => return e.name.as_str().starts_with("from_") && e.arg_len == 1 && cg_is_constant_tree(prog, prog.expr_ids[usize.from_i64(e.arg_start)]),
+        ExprKind.ExprMethod => return e.name.as_str().starts_with("from_") && !ast_str_eq(e.name.as_str(), "from_bits") && e.arg_len == 1 && cg_is_constant_tree(prog, prog.expr_ids[usize.from_i64(e.arg_start)]),
         ExprKind.ExprIdent => {
             let mut i: usize = 0
             while i < prog.statics.len() {
@@ -6166,7 +6174,15 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             let r0 = cg_gen_expr(prog, inout cg, a0, type_ref_unit(), inout out, indent)
             let target_ty = type_ref_simple(to_kind, rname)
             let mut sb = StringBuilder.new()
-            if ast_str_eq(rname, "usize") && r0.ty.kind == TypeKind.TyI64 {
+            if ast_str_eq(mname, "from_bits") && to_kind == TypeKind.TyF64 {
+                sb.push_str("faro_f64_from_bits((uint64_t)(")
+                sb.push_str(r0.c_expr.as_str())
+                sb.push_str("))")
+            } else if ast_str_eq(mname, "from_bits") && to_kind == TypeKind.TyF32 {
+                sb.push_str("faro_f32_from_bits((uint32_t)(")
+                sb.push_str(r0.c_expr.as_str())
+                sb.push_str("))")
+            } else if ast_str_eq(rname, "usize") && r0.ty.kind == TypeKind.TyI64 {
                 sb.push_str("faro_usize_from_i64((int64_t)(")
                 sb.push_str(r0.c_expr.as_str())
                 sb.push_str("))")
@@ -7564,6 +7580,20 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
             out.push_str(");\n")
             return ExprRes(c_expr: tmp, ty: type_ref_simple(TypeKind.TyBool, "bool"))
         }
+    }
+
+    if ast_str_eq(mname, "to_bits") && (rk == TypeKind.TyF64 || rk == TypeKind.TyF32) {
+        let mut sb = StringBuilder.new()
+        if rk == TypeKind.TyF64 {
+            sb.push_str("faro_f64_to_bits((double)(")
+            sb.push_str(recv.c_expr.as_str())
+            sb.push_str("))")
+            return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyU64, "u64"))
+        }
+        sb.push_str("faro_f32_to_bits((float)(")
+        sb.push_str(recv.c_expr.as_str())
+        sb.push_str("))")
+        return ExprRes(c_expr: sb.finish(), ty: type_ref_simple(TypeKind.TyU32, "u32"))
     }
 
     if ast_str_eq(mname, "to_string") {
@@ -12197,6 +12227,18 @@ fn mono_method_base(ms: MonoState, ty: TypeRef) -> str {
     }
 }
 
+// The function that the type checker found for `recv.to_string()` where the type is a parameter, or empty.
+fn mono_text_fn(src: Program, ms: MonoState, cg: Cg, recv: i64, m: str) -> String {
+    if !ast_str_eq(m, "to_string") && !ast_str_eq(m, "__text") {
+        return "".to_string()
+    }
+    let tag = ast_type_c_tag(ms.dst, cg_infer_expr_ty(ms.dst, cg, recv))
+    return match src.op_fns.get(tc_cat(m, ":", tag.as_str(), "", "").as_str()) {
+        Some(f) => f,
+        None => "".to_string(),
+    }
+}
+
 // A method of `T` where `T` is a built-in type or a generic one: the call of its function, or -1.
 fn mono_method_call(src: Program, inout ms: MonoState, cg: Cg, recv: i64, m: str, args: Vec<i64>) -> i64 {
     let base = mono_method_base(ms, cg_infer_expr_ty(ms.dst, cg, recv))
@@ -12241,7 +12283,7 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
     if expr_id < 0 {
         return -1
     }
-    let e = src.exprs[usize.from_i64(expr_id)]
+    let mut e = src.exprs[usize.from_i64(expr_id)]
     if e.kind == ExprKind.ExprIdent && tp_args.len() > 0 && e.name.as_str().starts_with("__closure_") {
         let fidx = cg_find_fn_idx(src, e.name.as_str())
         if fidx >= 0 && src.fns[usize.from_i64(fidx)].is_closure {
@@ -12640,6 +12682,13 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
             }
         }
         if tp_args.len() > 0 {
+            let f = mono_text_fn(src, ms, cg, new_left, e.name.as_str())
+            if f.len() > 0 {
+                return mono_call(inout ms, f.as_str(), [new_left])
+            }
+            if ast_str_eq(e.name.as_str(), "__text") {
+                e.name = "to_string".to_string()
+            }
             let call = mono_method_call(src, inout ms, cg, new_left, e.name.as_str(), ids)
             if call >= 0 {
                 return call
@@ -13333,6 +13382,7 @@ fn cg_monomorphize_program(src: Program) -> Program {
         dbg_vars: Vec.new(),
     )
     ms.dst.traits = src.traits
+    ms.dst.op_fns = src.op_fns
     let mut sti: usize = 0
     while sti < src.statics.len() {
         let sdef = src.statics[sti]
@@ -13971,6 +14021,7 @@ fn cg_emit_c11_impl(
     }
 
     let mut main_idx: i64 = -1
+    let mut shows_main = "".to_string()
     if test_mode {
         sb.push_str("    int64_t _passed = 0;\n")
         sb.push_str("    (void)_passed;\n")
@@ -14061,10 +14112,16 @@ fn cg_emit_c11_impl(
         }
     } else {
         main_idx = cg_find_fn_idx(prog, "main")
+        match prog.op_fns.get("main") {
+            Some(f) => { shows_main = f },
+            None => {},
+        }
         if main_idx >= 0 {
             let mdef = prog.fns[usize.from_i64(main_idx)]
             if mdef.ret_ty.kind == TypeKind.TyI32 || mdef.ret_ty.kind == TypeKind.TyI64 {
                 sb.push_str("    int _exit_code = (int)faro_fn_main();\n")
+            } else if shows_main.len() > 0 {
+                sb.push_str(tc_cat("    int _exit_code = (int)faro_fn_", shows_main.as_str(), "();\n", "", "").as_str())
             } else {
                 sb.push_str("    (void)faro_fn_main();\n")
             }
@@ -14081,7 +14138,7 @@ fn cg_emit_c11_impl(
 
     if !test_mode && !bench_mode && main_idx >= 0 {
         let mdef = prog.fns[usize.from_i64(main_idx)]
-        if mdef.ret_ty.kind == TypeKind.TyI32 || mdef.ret_ty.kind == TypeKind.TyI64 {
+        if mdef.ret_ty.kind == TypeKind.TyI32 || mdef.ret_ty.kind == TypeKind.TyI64 || shows_main.len() > 0 {
             sb.push_str("    return _exit_code;\n")
         } else {
             sb.push_str("    return 0;\n")

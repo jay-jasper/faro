@@ -241,6 +241,7 @@ fn p_starts_expr(k: TokKind) -> bool {
         TokKind.IntLit => return true,
         TokKind.FloatLit => return true,
         TokKind.StrLit => return true,
+        TokKind.FmtStrLit => return true,
         TokKind.CharLit => return true,
         TokKind.KwTrue => return true,
         TokKind.KwFalse => return true,
@@ -1175,6 +1176,66 @@ fn p_mark_pos(inout prog: Program, tok: Token) {
     prog.cur_pos = tok.line * 4096 + (if tok.col < 4096 { tok.col } else { 4095 })
 }
 
+fn p_make_expr_array(inout prog: Program, elems: IdRange, repeat: i64, repeat_name: String) -> i64 {
+    return ast_add_expr(inout prog, ExprNode(
+        kind: ExprKind.ExprArray,
+        int_val: repeat,
+        u64_val: 0,
+        bool_val: false,
+        str_val: "".to_string(),
+        name: repeat_name,
+        op: "".to_string(),
+        left: -1,
+        right: -1,
+        arg_start: elems.start,
+        arg_len: elems.len,
+        field_init_start: 0,
+        field_init_len: 0,
+        cast_ty: type_ref_unit(),
+    ))
+}
+
+// `f"a {b} c"` is `String.concat(["a ", b.to_string().as_str(), " c"])`.
+fn p_parse_fmt_str(inout p: Parser, inout prog: Program) -> i64 {
+    let mut parts: Vec<i64> = Vec.new()
+    let none = p_append_expr_ids(inout prog, Vec.new())
+    let mut has_value = false
+    let mut tok = p_bump(inout p)
+    while true {
+        if tok.text.len() > 0 {
+            parts.push(p_make_expr_str(inout prog, tok.text))
+        }
+        if tok.int_val == 0 {
+            break
+        }
+        has_value = true
+        let value = p_parse_expr(inout p, inout prog, true)
+        parts.push(p_make_expr_call(inout prog, ExprKind.ExprMethod, value, "to_string".to_string(), none))
+        if !p_at(p, TokKind.FmtPart) {
+            p_fail(inout p, p_cur(p), "expected '}' after the value in a format string")
+            break
+        }
+        tok = p_bump(inout p)
+    }
+    if parts.len() == 1 && has_value {
+        return parts[0]
+    }
+    if !has_value {
+        let text = if parts.is_empty() { p_make_expr_str(inout prog, "".to_string()) } else { parts[0] }
+        return p_make_expr_call(inout prog, ExprKind.ExprMethod, text, "to_string".to_string(), none)
+    }
+    for i in 0..parts.len() {
+        if prog.exprs[usize.from_i64(parts[i])].kind == ExprKind.ExprMethod {
+            parts[i] = p_make_expr_call(inout prog, ExprKind.ExprMethod, parts[i], "as_str".to_string(), none)
+        }
+    }
+    let list = p_make_expr_array(inout prog, p_append_expr_ids(inout prog, parts), 0, "".to_string())
+    let mut args: Vec<i64> = Vec.new()
+    args.push(list)
+    let range = p_append_expr_ids(inout prog, args)
+    return p_make_expr_call(inout prog, ExprKind.ExprMethod, p_make_expr_ident(inout prog, "String".to_string()), "concat".to_string(), range)
+}
+
 fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
     let tok = p_cur(p)
     p_mark_pos(inout prog, tok)
@@ -1198,6 +1259,9 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
     if k == TokKind.StrLit {
         let _ = p_bump(inout p)
         return p_make_expr_str(inout prog, tok.text)
+    }
+    if k == TokKind.FmtStrLit {
+        return p_parse_fmt_str(inout p, inout prog)
     }
     if k == TokKind.CharLit {
         let _ = p_bump(inout p)
@@ -1396,22 +1460,7 @@ fn p_parse_primary(inout p: Parser, inout prog: Program) -> i64 {
         }
         let _ = p_expect(inout p, TokKind.RBracket, "']'")
         let erange = p_append_expr_ids(inout prog, elems)
-        return ast_add_expr(inout prog, ExprNode(
-            kind: ExprKind.ExprArray,
-            int_val: repeat_count,
-            u64_val: 0,
-            bool_val: false,
-            str_val: "".to_string(),
-            name: repeat_name,
-            op: "".to_string(),
-            left: -1,
-            right: -1,
-            arg_start: erange.start,
-            arg_len: erange.len,
-            field_init_start: 0,
-            field_init_len: 0,
-            cast_ty: type_ref_unit(),
-        ))
+        return p_make_expr_array(inout prog, erange, repeat_count, repeat_name)
     }
     p_fail(inout p, tok, "expected expression")
     return -1
