@@ -89,7 +89,7 @@ jobs:
   ios:
     if: inputs.only == '' || inputs.only == 'ios'
     name: iOS
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - run: make test-ios
