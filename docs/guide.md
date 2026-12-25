@@ -1043,6 +1043,19 @@ faroc test --target=ios-sim std/text      # in the simulator that is started
 
 See [examples/ios_app/](../examples/ios_app/) for a whole app.
 
+### Android (`--target=android`, `--target=android-x64`)
+
+With the Android NDK, whose directory `ANDROID_NDK_HOME` names, `--target=android` builds for phones with ARM64 and Android 9 or newer, and `--target=android-x64` for the emulator on a PC. An app links the library into its own `.so`:
+
+```bash
+faroc build --target=android --emit=lib --prefix primes --header build/primes_api.h -o build/libprimes.a examples/ios_app
+faroc test --target=android-x64 std/text      # on the phone or emulator that adb finds
+```
+
+An app sets `TMPDIR` to its cache directory before it uses `Env.temp_dir()`. Phones have no `curl`, which `std/tls` needs. `std/ui` opens no windows on Android yet.
+
+See [examples/android_app/](../examples/android_app/) for a whole app.
+
 ### WebAssembly and native objects (`--emit=wasm`, `wasi`, `arm64-obj`, `x64-obj`, `arm64-elf`, `x64-elf`)
 
 These write machine code themselves, without a C compiler:

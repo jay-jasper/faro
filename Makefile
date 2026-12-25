@@ -59,7 +59,7 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: test-ui test-ios test-contracts test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
+.PHONY: test-ui test-ios test-android test-contracts test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
 
 check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-contracts test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-ui test-ios
 
@@ -185,7 +185,11 @@ test-ui: build/faroc
 
 # Builds for iOS where Xcode is, and runs the tests of std in a simulator that is started.
 test-ios: build/faroc
-	@python3 -B tools/ios_test.py ./build/faroc
+	@python3 -B tools/phone_test.py ios ./build/faroc
+
+# The same for Android, where the SDK and the NDK are.
+test-android: build/faroc
+	@python3 -B tools/phone_test.py android ./build/faroc
 
 # Boots the bare-metal example, where QEMU and a cross compiler are.
 test-qemu: build/faroc

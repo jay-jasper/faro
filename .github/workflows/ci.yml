@@ -6,9 +6,14 @@ on:
       - 'v*'
   # From the Actions page or `gh workflow run CI --ref <branch>`; pushes do not start it.
   workflow_dispatch:
+    inputs:
+      only:
+        description: One job, by its key below; empty for all
+        default: ''
 
 jobs:
   bootstrap-and-test:
+    if: inputs.only == '' || inputs.only == 'bootstrap-and-test'
     name: Zero-Rust Self-Host & Stdlib (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -46,6 +51,7 @@ jobs:
           python3 -B -m unittest tools/tests/test_ll1_check.py tools/tests/test_grammar_smoke.py tools/tests/test_primer_budget.py tools/tests/test_bench_report.py tools/tests/test_audit_study.py tools/tests/test_phase0a_checker.py tools/tests/test_phase0a_eval.py tools/tests/test_phase0b.py
 
   sanitizers:
+    if: inputs.only == '' || inputs.only == 'sanitizers'
     name: Sanitizers
     runs-on: ubuntu-latest
     steps:
@@ -53,7 +59,27 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y z3
       - run: make -k -j4 test-sanitizers
 
+  android:
+    if: inputs.only == '' || inputs.only == 'android'
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Start an emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          image='system-images;android-34;default;x86_64'
+          yes | sdkmanager --install "$image" emulator platform-tools > /dev/null
+          echo no | avdmanager create avd -n phone -k "$image"
+          nohup emulator -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          timeout 600 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { cat emulator.log; exit 1; }
+      - run: make test-android
+
   fuzz:
+    if: inputs.only == '' || inputs.only == 'fuzz'
     name: Fuzzing
     runs-on: ubuntu-latest
     steps:

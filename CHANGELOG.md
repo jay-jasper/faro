@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - More for `std/ui`: `text_area`, `select`, `slider`, `progress` and `image`; menus with shortcuts; `ui_alert`, `ui_confirm`, `ui_open_file` and `ui_save_file`; `ui_copy` and `ui_paste`.
 - `ui_spawn` runs a task beside the window, for the network and for times; the tasks end with the window. `list` scrolls through any number of rows and makes only those that show.
 - `faroc build --target=ios` and `--target=ios-sim` make programs and libraries for the iPhone and its simulator, and `faroc test --target=ios-sim` runs tests there. Starting other programs is an error for them. `examples/ios_app` is an app around a Faro library.
+- `--target=android` and `--target=android-x64` do the same for Android with its NDK. `examples/android_app` is an app without Java.
 - Warnings: `faroc check` lists them in `warnings` and still says `ok`, and editors show them. The first one is `W_NO_LABEL`, for a control that a screen reader has no name for.
 - `Signal` and `Ui` work in WASI programs.
 - `for x in it` works for every type with `next(inout self) -> Option<T>`. After `in`, a list or a range in parentheses can have `.enumerate()`, `.rev()`, `.step(n)` and `.zip(other)`; none of them makes a new list.
@@ -133,6 +134,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - A closure with a body in `{ }` that does not return a value on every way is an error (`E_MISSING_RETURN`); it stopped the program when it ran.
+- `std/toml` took `["a.b"]` for `[a.b]`, and lost an empty name at the start of a path. A name that is empty or has a dot in it is now in quotes in `TomlEntry.section` and for `toml_get_*`: `a."b.c"`.
 - WASI programs can keep structs of more than 60 words in a list or map.
 - Several parameters of a function or closure can be `_`; that was broken C.
 - A method of an `impl` with other parameters or another result than its trait is an error (`E_TRAIT_SIGNATURE`). Nothing noticed before.

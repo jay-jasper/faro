@@ -3749,7 +3749,12 @@ FaroStr faro_env_temp_dir(void) {
     if (td != NULL && td[0] != '\0') {
         return faro_str_from_bytes(td, strlen(td));
     }
+#if defined(__ANDROID__)
+    /* For programs of adb; an app has its own place and sets TMPDIR. */
+    return faro_str_static("/data/local/tmp", 15u);
+#else
     return faro_str_static("/tmp", 4u);
+#endif
 }
 
 bool faro_env_current_dir(FaroStr *out, int32_t *err_code) {

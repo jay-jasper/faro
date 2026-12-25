@@ -81,9 +81,9 @@ fn cli_help() -> Vec<CliHelp> uses [Alloc] {
         CliHelp(name: "init", usage: "faroc init [--lib] <dir>", about: "Makes a new package: a program, or with --lib a library."),
         CliHelp(name: "check", usage: "faroc check [--json] [--frozen] <file1.faro|pkg_dir ...>", about: "Looks for errors and prints them as JSON, with the changes that mend them."),
         CliHelp(name: "run", usage: "faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--profile[=<stacks_path>]] [--frozen] <file_or_dir>", about: "Compiles a program and runs it."),
-        CliHelp(name: "test", usage: "faroc test [--target=ios-sim] [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--verify] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --verify also runs the contracts on random inputs and tells which wrong versions of the code nothing would notice. --coverage shows the lines that no test ran. --target=ios-sim runs in the simulator of Xcode that is started."),
+        CliHelp(name: "test", usage: "faroc test [--target=ios-sim|android|android-x64] [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--verify] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --verify also runs the contracts on random inputs and tells which wrong versions of the code nothing would notice. --coverage shows the lines that no test ran. --target runs them in the simulator of iOS that is started, or on the Android phone or emulator that adb finds."),
         CliHelp(name: "bench", usage: "faroc bench [--rt <runtime_dir>] [-o <out_path>] <file_or_dir ...>", about: "Measures the functions marked @bench."),
-        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--target=ios|ios-sim] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
+        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--target=ios|ios-sim|android|android-x64] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
         CliHelp(name: "debug", usage: "faroc debug <file_or_dir> [arguments of the program ...]", about: "Starts lldb or gdb on a program."),
         CliHelp(name: "fmt", usage: "faroc fmt [--check] <file1.faro|pkg_dir ...>", about: "Writes the code in the one style there is. --check only tells whether it is."),
         CliHelp(name: "verify", usage: "faroc verify [--no-cache] [--translation-check] [--bitvec] <file_or_dir ...>", about: "Proves contracts with Z3."),
@@ -593,8 +593,8 @@ fn cli_cc() -> String uses [Alloc, Env] {
     return "cc".to_string()
 }
 
-fn cli_cc_version() -> String uses [Alloc, Env, Process] {
-    match Process.exec(cli_cc().as_str(), ["--version".to_string()]) {
+fn cli_cc_version(cc: str) -> String uses [Alloc, Process] {
+    match Process.exec(cc, ["--version".to_string()]) {
         Ok(out) => { return out.stdout },
         Err(_) => {},
     }
@@ -636,7 +636,7 @@ fn cli_cc_job(c_path: str, part: i64, text: str, header: str, cc_version: str, f
 
 // Runs every fourth job, from `first` on, and stops at an error. Objects are moved into place
 // whole, so parallel builds cannot see each other's half-written ones.
-fn cli_cc_run(jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> CcFail uses [Alloc, Clock, Env, Fs, Process, Io] {
+fn cli_cc_run(cc: str, jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> CcFail uses [Alloc, Clock, Fs, Process, Io] {
     let mut fail = CcFail(code: 0, err: "".to_string())
     let mut i = first
     while i < jobs.len() && fail.code == 0 {
@@ -655,7 +655,7 @@ fn cli_cc_run(jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> CcFail uses
         args.push("-o".to_string())
         args.push(tmp)
         let mut err = "".to_string()
-        fail.code = cli_try_exec(cli_cc().as_str(), args, inout err)
+        fail.code = cli_try_exec(cc, args, inout err)
         fail.err = err
         if fail.code != 0 {
             continue
@@ -669,17 +669,17 @@ fn cli_cc_run(jobs: Vec<CcJob>, flags: Vec<String>, first: usize) -> CcFail uses
 }
 
 // Runs up to four C compilers at the same time.
-fn cli_cc_run_all(jobs: Vec<CcJob>, flags: Vec<String>, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Process, Io] {
+fn cli_cc_run_all(cc: String, jobs: Vec<CcJob>, flags: Vec<String>, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Fs, Process, Io] {
     let none = CcFail(code: 0, err: "".to_string())
     let mut a = none
     let mut b = none
     let mut c = none
     let mut d = none
     task.scope(|s| {
-            s.spawn_parallel(|| { b = cli_cc_run(jobs, flags, 1) })
-            s.spawn_parallel(|| { c = cli_cc_run(jobs, flags, 2) })
-            s.spawn_parallel(|| { d = cli_cc_run(jobs, flags, 3) })
-            a = cli_cc_run(jobs, flags, 0)
+            s.spawn_parallel(|| { b = cli_cc_run(cc, jobs, flags, 1) })
+            s.spawn_parallel(|| { c = cli_cc_run(cc, jobs, flags, 2) })
+            s.spawn_parallel(|| { d = cli_cc_run(cc, jobs, flags, 3) })
+            a = cli_cc_run(cc, jobs, flags, 0)
     })
     for fail in [a, b, c, d] {
         if fail.code != 0 {
@@ -765,7 +765,7 @@ fn cli_cc_build(out_c: str, rt_c: str, more: CcMore, header: str, cc_version: st
             jobs.push(cli_cc_job(file, -1, proj_read_or_empty(file), header, cc_version, flags))
         }
         cli_part_jobs(out_c, header, cc_version, flags, inout jobs)
-        let mut code = cli_cc_run_all(jobs, flags, inout out_err).await
+        let mut code = cli_cc_run_all(more.cc, jobs, flags, inout out_err).await
         if code != 0 {
             return code
         }
@@ -778,7 +778,7 @@ fn cli_cc_build(out_c: str, rt_c: str, more: CcMore, header: str, cc_version: st
         }
         args.push("-o".to_string())
         args.push(out_bin.to_string())
-        code = cli_try_exec(cli_cc().as_str(), args, inout out_err)
+        code = cli_try_exec(more.cc, args, inout out_err)
         for job in jobs {
             all_there = all_there && Fs.exists(job.obj.as_str())
         }
@@ -798,11 +798,13 @@ fn cli_cc_build(out_c: str, rt_c: str, more: CcMore, header: str, cc_version: st
     }
     args.push("-o".to_string())
     args.push(out_bin.to_string())
-    return cli_try_exec(cli_cc().as_str(), args, inout out_err)
+    return cli_try_exec(more.cc, args, inout out_err)
 }
 
-// What a program with a window needs besides its own C code.
+// The tools for a target, and what a program needs besides its own C code.
 struct CcMore {
+    cc: String,
+    ar: String,
     files: Vec<String>,
     flags: Vec<String>,
     libs: Vec<String>,
@@ -822,20 +824,46 @@ fn cli_words(text: str) -> Vec<String> uses [Alloc] {
     return words
 }
 
-// What `--target` names: this computer (empty), an iPhone or its simulator.
+// What `--target` names: this computer (empty), a phone or its simulator.
 fn cli_read_target(arg: str) -> String uses [Alloc, Io] {
     let target = cli_opt_value(arg)
-    if target != "ios" && target != "ios-sim" {
-        cli_eprint_err(f"unknown target '{target}'; there are 'ios' and 'ios-sim'")
+    if ast_index_of(["ios", "ios-sim", "android", "android-x64"], target) < 0 {
+        cli_eprint_err(f"unknown target '{target}'; there are 'ios', 'ios-sim', 'android' and 'android-x64'")
         Io.exit(1)
     }
     return target
 }
 
-// The flags of the C compiler for a target, where the runtime is the one for macOS.
-fn cli_target_flags(target: str) -> Vec<String> uses [Alloc, Io, Process] {
+// Where the C compiler of the Android NDK is.
+fn cli_ndk_bin() -> String uses [Alloc, Env, Fs, Io] {
+    for name in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+        let hosts = cli_join_path(match Env.var(name) { Some(dir) => dir, None => "" }, "toolchains/llvm/prebuilt")
+        match Fs.read_dir(hosts) {
+            Ok(found) => {
+                for host in found {
+                    let bin = f"{hosts}/{host}/bin"
+                    if Fs.exists(f"{bin}/clang") {
+                        return bin
+                    }
+                }
+            },
+            Err(_) => {},
+        }
+    }
+    cli_eprint_err("a program for Android needs the Android NDK; ANDROID_NDK_HOME says where it is")
+    Io.exit(1)
+}
+
+// The runtime is the one for macOS on iOS, and the one for Linux on Android.
+fn cli_target_tools(target: str) -> CcMore uses [Alloc, Env, Fs, Io, Process] {
     if target.len() == 0 {
-        return []
+        return CcMore(cc: cli_cc(), ar: "ar", files: [], flags: [], libs: [])
+    }
+    if target.starts_with("android") {
+        let bin = cli_ndk_bin()
+        let cpu = if target == "android" { "aarch64" } else { "x86_64" }
+        // Code for an app ends up in a shared library. Newer phones have pages of 16 KB.
+        return CcMore(cc: f"{bin}/clang", ar: f"{bin}/llvm-ar", files: [], flags: [f"--target={cpu}-linux-android28", "-fPIC"], libs: ["-Wl,-z,max-page-size=16384"])
     }
     let sdk = if target == "ios" { "iphoneos" } else { "iphonesimulator" }
     let root = match Process.exec("xcrun", ["--sdk", sdk, "--show-sdk-path"]) {
@@ -843,15 +871,16 @@ fn cli_target_flags(target: str) -> Vec<String> uses [Alloc, Io, Process] {
         Err(_) => "",
     }
     if root.is_empty() {
-        cli_eprint_err(f"--target={target} needs a Mac with Xcode and its iOS part (xcodebuild -downloadPlatform iOS)")
+        cli_eprint_err(f"a program for iOS needs a Mac with Xcode and its iOS part (xcodebuild -downloadPlatform iOS)")
         Io.exit(1)
     }
-    return ["-target", if target == "ios" { "arm64-apple-ios15.0" } else { "arm64-apple-ios15.0-simulator" }, "-isysroot", root]
+    let cpu = if target == "ios" { "arm64-apple-ios15.0" } else { "arm64-apple-ios15.0-simulator" }
+    return CcMore(cc: cli_cc(), ar: "ar", files: [], flags: ["-target", cpu, "-isysroot", root], libs: [])
 }
 
-// The systems of phones let no program start another.
+// iOS lets no program start another.
 fn cli_refuse_spawns(prog: Program, target: str) uses [Alloc, Io] {
-    if target.len() == 0 || prog.spawns.is_empty() {
+    if !target.starts_with("ios") || prog.spawns.is_empty() {
         return
     }
     for s in prog.spawns {
@@ -860,9 +889,10 @@ fn cli_refuse_spawns(prog: Program, target: str) uses [Alloc, Io] {
     Io.exit(1)
 }
 
-fn cli_ui_parts(rt_dir: str, target: str) -> CcMore uses [Alloc, Env, Io, Process] {
+// Adds what a program with a window needs.
+fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, Io, Process] {
     if target.len() > 0 {
-        cli_eprint_err("'ui_run' and 'ui_test' do not work on iOS yet; 'ui_render_html' and 'ui_render_ansi' do")
+        cli_eprint_err(f"'ui_run' and 'ui_test' do not work on {if target.starts_with("ios") { "iOS" } else { "Android" }} yet; 'ui_render_html' and 'ui_render_ansi' do")
         Io.exit(1)
     }
     let system = match Process.exec("uname", ["-s"]) {
@@ -870,13 +900,16 @@ fn cli_ui_parts(rt_dir: str, target: str) -> CcMore uses [Alloc, Env, Io, Proces
         Err(_) => "this system",
     }
     if system == "Darwin" {
-        return CcMore(files: [cli_join_path(rt_dir, "faro_ui_macos.c")], flags: [], libs: ["-framework", "Cocoa"])
+        more.files.push(cli_join_path(rt_dir, "faro_ui_macos.c"))
+        more.libs.push("-framework")
+        more.libs.push("Cocoa")
+        return
     }
     if system == "Linux" {
         match Process.exec("pkg-config", ["--cflags", "--libs", "gtk4 >= 4.8"]) {
             Ok(out) => {
                 if out.code == 0 {
-                    let mut more = CcMore(files: [cli_join_path(rt_dir, "faro_ui_gtk.c")], flags: [], libs: [])
+                    more.files.push(cli_join_path(rt_dir, "faro_ui_gtk.c"))
                     for word in cli_words(out.stdout) {
                         if word.starts_with("-I") {
                             // The headers of others need not be free of warnings.
@@ -888,7 +921,7 @@ fn cli_ui_parts(rt_dir: str, target: str) -> CcMore uses [Alloc, Env, Io, Proces
                             more.flags.push(word)
                         }
                     }
-                    return more
+                    return
                 }
             },
             Err(_) => {},
@@ -920,14 +953,11 @@ fn cli_compile_c11_opts(
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_verify.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui.h").as_str()).as_str())
     let header = hdr_sb.finish()
-    let cc_version = cli_cc_version()
-    let mut more = CcMore(files: [], flags: [], libs: [])
+    let mut more = cli_target_tools(target)
+    let cc_version = cli_cc_version(more.cc)
     let start = proj_read_or_empty(out_c)
     if start.slice(0, if start.len() < 4000 { start.len() } else { 4000 }).contains(CG_HAS_WINDOW) {
-        more = cli_ui_parts(rt_dir, target)
-    }
-    for flag in cli_target_flags(target) {
-        more.flags.push(flag)
+        cli_add_ui_parts(rt_dir, target, inout more)
     }
 
     let mut use_lto = release_mode
@@ -977,7 +1007,8 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str, target: str) uses 
     let rt_obj = rto_sb.finish()
 
     let mut flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", inc_flag]
-    for flag in cli_target_flags(target) {
+    let tools = cli_target_tools(target)
+    for flag in tools.flags {
         flags.push(flag)
     }
     for (from, to) in [(c_path.to_string(), obj_path), (rt_c, rt_obj)] {
@@ -985,12 +1016,12 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str, target: str) uses 
         for arg in ["-c", from, "-o", to] {
             args.push(arg)
         }
-        cli_exec_checked(cli_cc().as_str(), args, "failed to execute cc")
+        cli_exec_checked(tools.cc, args, "failed to execute cc")
     }
 
     let _ = Fs.remove_file(out_path)
 
-    cli_exec_checked("ar", [
+    cli_exec_checked(tools.ar, [
             "rcs".to_string(),
             out_path.to_string(),
             obj_path,
@@ -1357,16 +1388,40 @@ struct CliRun {
     err: String,
 }
 
-// Compiles `c_src` to `bin_path` and runs it, and removes both unless `keep`. A program for iOS runs
-// in the simulator that is started.
+// How to start a program that is built: here, in the simulator of iOS that is started, or on the
+// Android phone that adb finds.
+fn cli_run_args(bin_path: str, target: str) -> Vec<String> uses [Alloc, Env, Fs, Io, Process] {
+    if target.len() == 0 {
+        return [bin_path.to_string()]
+    }
+    if target.starts_with("ios") {
+        return ["xcrun", "simctl", "spawn", "booted", if bin_path.starts_with("/") { bin_path.to_string() } else { f"./{bin_path}" }]
+    }
+    let sdk_adb = cli_join_path(match Env.var("ANDROID_HOME") { Some(dir) => dir, None => "" }, "platform-tools/adb")
+    let adb = if Fs.exists(sdk_adb) { sdk_adb } else { "adb" }
+    let mut name = bin_path.to_string()
+    for i in 0..bin_path.len() {
+        if bin_path.byte_at(i) == 0x2F {
+            name = bin_path.slice(i + 1, bin_path.len()).to_string()
+        }
+    }
+    cli_exec_checked(adb, ["push", bin_path, f"/data/local/tmp/{name}"], "failed to execute adb")
+    // The program goes away on the phone, and its exit code stays.
+    return [adb, "shell", f"cd /data/local/tmp && TMPDIR=/data/local/tmp './{name}'; code=$?; rm -f './{name}'; exit $code"]
+}
+
+// Compiles `c_src` to `bin_path` and runs it, and removes both unless `keep`.
 fn cli_run_c(c_src: str, rt_dir: str, bin_path: str, keep: bool, target: str) -> CliRun uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
     let out_c = String.concat(bin_path, ".c")
     cli_write_file(out_c.as_str(), c_src)
     cli_compile_c11(out_c.as_str(), rt_dir, bin_path, false, target).await
     let mut run = CliRun(has_run: false, code: 1, out: "".to_string(), err: "".to_string())
-    let in_sim = target.len() > 0
-    let path = if in_sim && !bin_path.starts_with("/") { f"./{bin_path}" } else { bin_path.to_string() }
-    match Process.exec(if in_sim { "xcrun" } else { bin_path }, if in_sim { ["simctl", "spawn", "booted", path] } else { [] }) {
+    let cmd = cli_run_args(bin_path, target)
+    let mut args: Vec<String> = []
+    for i in 1..cmd.len() {
+        args.push(cmd[i])
+    }
+    match Process.exec(cmd[0], args) {
         Ok(out) => {
             run = CliRun(has_run: true, code: out.code, out: out.stdout, err: out.stderr)
         },
@@ -1522,7 +1577,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
         Io.exit(1)
     }
     if target == "ios" {
-        cli_eprint_err("tests run in the simulator only: --target=ios-sim")
+        cli_eprint_err("tests for iOS run in the simulator: --target=ios-sim")
         Io.exit(1)
     }
 
