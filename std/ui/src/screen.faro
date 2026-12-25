@@ -58,7 +58,8 @@ pub trait Backend {
     fn create(inout self, id: i64, control: Control, parent: i64) uses [Alloc, Ui]
     fn set_text(inout self, id: i64, prop: Prop, text: str) uses [Alloc, Ui]
     fn set_num(inout self, id: i64, prop: Prop, value: i64) uses [Alloc, Ui]
-    // The size that shows everything, if it can be no wider than `max_width`.
+    // The size that shows everything, if it can be no wider than `max_width`. Of a scroll, how much of
+    // its width its bar takes; 0 if the bar lies above the inside.
     fn measure(inout self, id: i64, max_width: i64) -> UiSize uses [Alloc, Ui]
     fn place(inout self, id: i64, x: i64, y: i64, w: i64, h: i64) uses [Alloc, Ui]
     fn remove(inout self, id: i64) uses [Alloc, Ui]
@@ -712,6 +713,11 @@ fn ui_scroll<B: Backend>(inout n: UiNode, id: i64, top: i64, turned: bool, inout
     return false
 }
 
+// How much of its width a scroll gives to its bar, which is there when the inside is higher than `room`.
+fn ui_bar<B: Backend>(id: i64, inside: i64, room: i64, inout system: B) -> i64 uses [Alloc, Ui] {
+    return if inside > room { system.measure(id, 0).w } else { 0 }
+}
+
 fn ui_place_rows<B: Backend>(inout n: UiNode, moved: bool, turned: bool, inout last: i64, inout system: B) uses [Alloc, Ui] {
     let v = n.shows
     let (count, high) = match v.kind {
@@ -719,7 +725,7 @@ fn ui_place_rows<B: Backend>(inout n: UiNode, moved: bool, turned: bool, inout l
         _ => return,
     }
     let room = ui_max(n.frame.h - 2 * v.pad_px, 0)
-    let wide = ui_max(n.frame.w - 2 * v.pad_px, 0)
+    let wide = ui_max(n.frame.w - 2 * v.pad_px - ui_bar(n.id, count * high, room, inout system), 0)
     // The system can still show a place that is not there any more.
     let top = ui_max(ui_min(n.rows[0].top, count * high - room), 0)
     let from = ui_max(top / high - 4, 0) / 8 * 8
@@ -799,9 +805,11 @@ fn ui_place<B: Backend>(inout n: UiNode, f: UiFrame, turned: bool, inout last: i
         ViewKind.Scroll => {
             // Inside of the scroll the places start at 0 again.
             for i in 0..n.kids.len() {
-                let h = ui_max(ui_measure(inout n.kids[i], inner.w, inout system).h, inner.h)
+                let bar = ui_bar(n.id, ui_measure(inout n.kids[i], inner.w, inout system).h, inner.h, inout system)
+                let w = ui_max(inner.w - bar, 0)
+                let h = ui_max(ui_measure(inout n.kids[i], w, inout system).h, inner.h)
                 system.set_num(n.id, Prop.Content, h)
-                ui_put(inout n.kids[i], UiFrame(x: 0, y: 0, w: inner.w, h: h), UiFrame(x: 0, y: 0, w: inner.w, h: h), turned, inout last, inout system)
+                ui_put(inout n.kids[i], UiFrame(x: 0, y: 0, w: w, h: h), UiFrame(x: 0, y: 0, w: w, h: h), turned, inout last, inout system)
             }
         },
         _ => {

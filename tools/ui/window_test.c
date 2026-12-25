@@ -2,6 +2,8 @@
  * window that closes. The window shows for a moment only with FARO_UI_SHOW=1. */
 #ifdef __APPLE__
 #include "../../runtime/faro_ui_macos.c"
+#elif defined(_WIN32)
+#include "../../runtime/faro_ui_win32.c"
 #else
 #include "../../runtime/faro_ui_gtk.c"
 #endif
@@ -12,6 +14,7 @@ static int n_text;
 static int n_submitted;
 static int n_again;
 static int n_slept;
+static int n_heard;
 static int64_t scrolled_to = -1;
 static char last[64];
 static bool was_visible;
@@ -51,11 +54,54 @@ static FaroUnit sleeps(void *env, int64_t id, int64_t event, FaroStr text, int64
     return (FaroUnit){0};
 }
 
+/* A task that waits for the network, and one that makes it wait. */
+static int32_t server;
+
+static FaroUnit listens(void *env, int64_t id, int64_t event, FaroStr text, int64_t num) {
+    (void)env;
+    (void)id;
+    (void)event;
+    (void)num;
+    faro_str_drop(text);
+    int32_t peer = -1;
+    int32_t err = 0;
+    if (faro_net_tcp_accept(server, &peer, &err)) {
+        FaroStr got = faro_str_static("", 0);
+        if (faro_net_tcp_read(peer, 64, &got, &err)) {
+            n_heard = (int)got.len;
+        }
+        faro_str_drop(got);
+        faro_net_tcp_close(peer);
+    }
+    return (FaroUnit){0};
+}
+
+static FaroUnit speaks(void *env, int64_t id, int64_t event, FaroStr text, int64_t num) {
+    (void)env;
+    (void)id;
+    (void)event;
+    (void)num;
+    faro_str_drop(text);
+    int32_t peer = -1;
+    int32_t err = 0;
+    int64_t sent = 0;
+    faro_clock_sleep_ms(50);
+    if (faro_net_tcp_connect(faro_str_static("127.0.0.1", 9), faro_net_tcp_local_port(server), &peer, &err)) {
+        faro_clock_sleep_ms(50);
+        (void)faro_net_tcp_write(peer, faro_str_static("hello", 5), &sent, &err);
+        /* Nothing but the network wakes the window until the other task is done. */
+        faro_clock_sleep_ms(3600000);
+        faro_net_tcp_close(peer);
+    }
+    return (FaroUnit){0};
+}
+
+static int n_looks;
+
 /* The first picture of a window can take longer than the task sleeps. A task that never goes on fails after 20 s. */
 static bool can_quit(void) {
-    static int n_looks;
     n_looks++;
-    return n_slept >= 2 || n_looks == 40;
+    return n_slept >= 2 || n_heard > 0 || n_looks == 40;
 }
 
 static void check(bool ok, const char *what) {
@@ -145,6 +191,116 @@ static void quit_soon(void) {
     CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.5, 0.5, 0, 0, quit_now, NULL);
     CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
     CFRelease(timer);
+}
+
+#elif defined(_WIN32)
+
+static bool composing(int64_t id) {
+    return control_of(id)->is_composing;
+}
+
+/* There is no input method in a test, so its messages come from here. */
+static void mark(int64_t id, const char *text) {
+    (void)text;
+    if (!composing(id)) {
+        (void)SendMessageW(control_of(id)->hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    }
+}
+
+static void finish(int64_t id, const char *text) {
+    HWND field = control_of(id)->hwnd;
+    if (text[0] != 0) {
+        wchar_t *s = wide(c(text), PLAIN);
+        (void)SendMessageW(field, EM_REPLACESEL, TRUE, (LPARAM)s);
+        free(s);
+    }
+    (void)SendMessageW(field, WM_IME_ENDCOMPOSITION, 0, 0);
+}
+
+static bool focus(int64_t id) {
+    (void)SetFocus(control_of(id)->hwnd);
+    return GetFocus() == control_of(id)->hwnd;
+}
+
+static void press_enter(int64_t id) {
+    MSG m = {.hwnd = control_of(id)->hwnd, .message = WM_KEYDOWN, .wParam = VK_RETURN};
+    check(take_key(&m), "a field gives Enter to the program");
+}
+
+enum { N = 10000 };
+static HWND seen[N];
+
+static void watch(int64_t id, int i) {
+    seen[i] = control_of(id)->hwnd;
+}
+
+static int count_alive(void) {
+    int alive = 0;
+    for (int i = 0; i < N; i++) {
+        alive += IsWindow(seen[i]) != 0;
+    }
+    return alive;
+}
+
+static void CALLBACK quit_now(HWND hwnd, UINT m, UINT_PTR timer, DWORD now) {
+    (void)m;
+    (void)now;
+    if (can_quit()) {
+        (void)KillTimer(hwnd, timer);
+        was_visible = IsWindowVisible(window) != 0;
+        (void)PostMessageW(window, WM_CLOSE, 0, 0);
+    }
+}
+
+static void quit_soon(void) {
+    (void)SetTimer(NULL, 0, 500, quit_now);
+}
+
+/* Tab goes as a person reads, also into a scroll, which shows what it goes to. */
+static void test_tab(void) {
+    faro_ui_create(40001, FARO_UI_SCROLL, 0);
+    faro_ui_create(40002, FARO_UI_BUTTON, 40001);
+    faro_ui_create(40003, FARO_UI_FIELD, 0);
+    faro_ui_create(40004, FARO_UI_BUTTON, 0);
+    faro_ui_create(40005, FARO_UI_TEXT, 0);
+    faro_ui_place(40001, 0, 100, 200, 100);
+    faro_ui_set_num(40001, FARO_UI_P_CONTENT, 500);
+    faro_ui_place(40002, 0, 400, 100, 26);
+    faro_ui_place(40003, 0, 50, 100, 24);
+    faro_ui_place(40004, 0, 0, 100, 26);
+    faro_ui_place(40005, 0, 26, 100, 20);
+    /* It skips what does not show, and here that is the whole window. */
+    (void)ShowWindow(window, SW_SHOWNOACTIVATE);
+    (void)focus(40004);
+    static const int64_t order[] = {40003, 40002, 40004};
+    for (int i = 0; i < 3; i++) {
+        next_control(false);
+        check(GetFocus() == control_of(order[i])->hwnd, "Tab goes to the next control");
+        if (i == 1) {
+            int top = control_of(40001)->top;
+            check(top <= px(400) && top + px(100) >= px(426), "and that one shows");
+        }
+    }
+    (void)ShowWindow(window, SW_HIDE);
+    for (int64_t id = 40002; id <= 40005; id++) {
+        faro_ui_remove(id);
+    }
+    faro_ui_remove(40001);
+}
+
+/* The marks of menus, and lines. */
+static void test_words(void) {
+    faro_ui_create(41000, FARO_UI_BUTTON, 0);
+    faro_ui_set_text(41000, FARO_UI_P_TEXT, c("Save & close && more"));
+    check(shows(41000, "Save & close && more"), "a button shows an ampersand");
+    check(faro_ui_measure(41000, 1000) >> 32 > 100, "and has a size");
+    faro_ui_remove(41000);
+    faro_ui_create(41001, FARO_UI_TEXT, 0);
+    faro_ui_set_text(41001, FARO_UI_P_TEXT, c("some words that need more than one line here"));
+    int64_t one = faro_ui_measure(41001, 1000);
+    int64_t more = faro_ui_measure(41001, 100);
+    check(more >> 32 <= 100 && (more & 0xFFFFFFFF) + 2 >= 2 * (one & 0xFFFFFFFF), "a long text gets more lines");
+    faro_ui_remove(41001);
 }
 
 #else
@@ -312,6 +468,19 @@ static void test_show(void) {
     check(n_again == 2, "and nothing runs without a reason");
 }
 
+static void test_network(void) {
+    int32_t err = 0;
+    n_slept = 0;
+    n_looks = 0;
+    check(faro_net_tcp_listen(faro_str_static("127.0.0.1", 9), 0, &server, &err), "a server begins");
+    faro_ui_spawn(listens, NULL);
+    faro_ui_spawn(speaks, NULL);
+    quit_soon();
+    faro_ui_loop();
+    faro_net_tcp_close(server);
+    check(n_heard == 5, "a task of a window hears the network");
+}
+
 static void test_scroll(void) {
     faro_ui_create(30000, FARO_UI_SCROLL, 0);
     faro_ui_place(30000, 0, 0, 200, 100);
@@ -327,10 +496,19 @@ int main(void) {
     test_composing(FARO_UI_AREA);
     test_many();
     test_scroll();
+#ifdef _WIN32
+    test_tab();
+    test_words();
+#endif
     if (getenv("FARO_UI_SHOW") != NULL) {
         test_show();
     }
     faro_ui_close();
     check(n_slept <= 0, "the tasks end with the window");
+    if (getenv("FARO_UI_SHOW") != NULL) {
+        faro_ui_open(c("Test"), 300, 200, heard, NULL);
+        test_network();
+        faro_ui_close();
+    }
     return 0;
 }

@@ -630,6 +630,10 @@ static ssize_t faro_win_send(int fd, const char *data, size_t len) {
 
 static ssize_t faro_win_recv(int fd, char *data, size_t len) {
     int n = recv((SOCKET)fd, data, len > 0x40000000u ? 0x40000000 : (int)len, 0);
+    if (n < 0 && WSAGetLastError() == WSAESHUTDOWN) {
+        /* The end, as on other systems. */
+        return 0;
+    }
     return n >= 0 ? n : faro_win_net_fail();
 }
 
@@ -648,6 +652,12 @@ static int faro_win_getsockopt(int fd, int level, int name, void *value, socklen
 
 static int faro_win_setsockopt(int fd, int level, int name, const void *value, socklen_t len) {
     return setsockopt((SOCKET)fd, level, name, (const char *)value, len) == 0 ? 0 : faro_win_net_fail();
+}
+
+/* Whether this program said that it reads no more from it, which WSAPoll does not tell. */
+static bool faro_win_is_deaf(int fd) {
+    char c;
+    return recv((SOCKET)fd, &c, 1, MSG_PEEK) < 0 && WSAGetLastError() == WSAESHUTDOWN;
 }
 
 /* A socket that hears itself: other threads send to it to end the waiting of its own. */

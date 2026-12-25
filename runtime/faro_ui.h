@@ -69,7 +69,7 @@ void faro_ui_close(void);
 void faro_ui_create(int64_t id, int64_t control, int64_t parent);
 void faro_ui_set_text(int64_t id, int64_t prop, FaroStr text);
 void faro_ui_set_num(int64_t id, int64_t prop, int64_t value);
-/* The size as `width << 32 | height`. */
+/* The size as `width << 32 | height`. The width of a scroll is that of its bar, or 0 if that takes no room. */
 int64_t faro_ui_measure(int64_t id, int64_t max_width);
 void faro_ui_place(int64_t id, int64_t x, int64_t y, int64_t w, int64_t h);
 void faro_ui_remove(int64_t id);

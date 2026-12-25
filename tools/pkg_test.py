@@ -100,7 +100,7 @@ def editor_says():
     main = WORK / "app" / "src" / "main.faro"
     asks = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-        {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": f"file://{main}", "languageId": "faro", "version": 1, "text": main.read_text()}}},
+        {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": main.as_uri(), "languageId": "faro", "version": 1, "text": main.read_text()}}},
         {"jsonrpc": "2.0", "id": 2, "method": "shutdown"},
         {"jsonrpc": "2.0", "method": "exit"},
     ]

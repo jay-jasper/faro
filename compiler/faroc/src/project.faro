@@ -741,6 +741,15 @@ fn proj_parse_manifest(src: str, inout pkg_name: String, inout pkg_version: Stri
     return deps
 }
 
+// Windows takes both, and `/` is what paths have everywhere else.
+pub fn proj_slashes(path: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for b in path.bytes() {
+        sb.push_byte(if b == 0x5C { 0x2F } else { b })
+    }
+    return sb.finish()
+}
+
 fn proj_is_local_rel_git_url(url: str) -> bool {
     if url.len() == 0 {
         return false

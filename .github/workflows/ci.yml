@@ -81,11 +81,35 @@ jobs:
           failed=
           for toml in std/*/faro.toml; do
             pkg=$(dirname "$toml")
-            if [ "$pkg" = std/ui ]; then continue; fi
             ./build/faroc test --rt runtime "$pkg" || failed="$failed $pkg"
           done
           echo "failed:$failed"; [ -z "$failed" ]
         if: always()
+      - run: mingw32-make test-ui
+        env:
+          FARO_UI_SHOW: 1
+        if: always()
+      - run: ./build/faroc build --rt runtime -o build/window tools/ui/phone
+        if: always()
+      - shell: pwsh
+        run: |
+          $app = Start-Process build\window.exe -PassThru -RedirectStandardOutput build\window.txt
+          Start-Sleep 5
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $all = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $picture = New-Object System.Drawing.Bitmap $all.Width, $all.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($all.Location, [System.Drawing.Point]::Empty, $all.Size)
+          $picture.Save("$pwd\build\window.png")
+          $null = $app.CloseMainWindow()
+          if (-not $app.WaitForExit(10000)) { $app.Kill(); throw "the window does not close" }
+          Get-Content build\window.txt
+          if ($app.ExitCode -ne 0 -or -not (Select-String "its tasks run" build\window.txt)) { throw "the window ended with $($app.ExitCode)" }
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-window
+          path: build/window.png
 
   ios:
     if: inputs.only == '' || inputs.only == 'ios'

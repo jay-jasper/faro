@@ -360,6 +360,11 @@ int faro_loop_hold(void);
 bool faro_loop_turn(int64_t max_ns);
 int64_t faro_loop_next(void);
 void faro_loop_release(void);
+#if defined(_WIN32)
+/* Posts `message` to `window` when a task can go on because of the network or another thread. That also
+ * reaches a window whose menu is open or whose edge somebody drags. Holds until the next call. */
+void faro_loop_watch(void *window, uint32_t message);
+#endif
 
 /* StringBuilder (wraps FaroVec of u8 with FBIP unique-in-place growth) */
 typedef struct FaroStringBuilder {

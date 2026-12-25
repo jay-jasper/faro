@@ -922,8 +922,15 @@ fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, E
         more.libs.push("-lobjc")
         return
     }
-    if target.len() > 0 || proj_on_windows() {
-        cli_eprint_err(f"'ui_run' and 'ui_test' do not work on {if cli_is_windows(target) { "Windows" } else { "Android" }} yet; 'ui_render_html' and 'ui_render_ansi' do")
+    if cli_is_windows(target) {
+        more.files.push(cli_join_path(rt_dir, "faro_ui_win32.c"))
+        for lib in ["-lcomctl32", "-lcomdlg32", "-lole32", "-loleacc", "-lwindowscodecs", "-luuid", "-lgdi32"] {
+            more.libs.push(lib)
+        }
+        return
+    }
+    if target.len() > 0 {
+        cli_eprint_err("'ui_run' and 'ui_test' do not work on Android yet; 'ui_render_html' and 'ui_render_ansi' do")
         Io.exit(1)
     }
     let system = match Process.exec("uname", ["-s"]) {
@@ -2563,11 +2570,7 @@ fn cli_args() -> Vec<String> uses [Alloc, Env] {
     // What follows the file of `debug` is for the program.
     let end = if args.len() > 3 && args[1] == "debug" { 3 } else { args.len() }
     for i in 0..end {
-        let mut sb = StringBuilder.new()
-        for b in args[i].bytes() {
-            sb.push_byte(if b == 0x5C { 0x2F } else { b })
-        }
-        args[i] = sb.finish()
+        args[i] = proj_slashes(args[i])
     }
     return args
 }

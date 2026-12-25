@@ -734,7 +734,9 @@ int64_t faro_ui_measure(int64_t id_, int64_t max_width) {
     CGSize size;
     CGSize room = {max_width > 0 ? (double)max_width : 1, 1e6};
     int64_t kind = faro_ui_slot(&table, id_)->kind;
-    if (kind == FARO_UI_AREA) {
+    if (kind == FARO_UI_SCROLL) {
+        size = CGSizeMake(0, 0);
+    } else if (kind == FARO_UI_AREA) {
         /* An area has no size of its own; this one shows about four lines. */
         size = CGSizeMake(200, 104);
     } else if (kind == FARO_UI_IMAGE) {

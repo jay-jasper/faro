@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def run(faroc: str, package: Path) -> int:
     manifest = (package / "faro.toml").read_text()
-    manifest = re.sub(r'path = "([^"]+)"', lambda m: f'path = "{(package / m[1]).resolve()}"', manifest)
+    manifest = re.sub(r'path = "([^"]+)"', lambda m: f'path = "{(package / m[1]).resolve().as_posix()}"', manifest)
     manifest = manifest.replace('kind = "lib"', 'kind = "bin"')
     source = "\n".join(p.read_text() for d in ("src", "tests") for p in sorted((package / d).glob("*.faro")))
     tests = re.findall(r"^@test\nfn (\w+)\(", source, re.M)

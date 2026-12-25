@@ -179,6 +179,7 @@ test-ui: build/faroc
 	@mkdir -p build
 	@set -e; run=; \
 	if [ "$$(uname -s)" = Darwin ]; then flags="-framework Cocoa"; \
+	elif [ "$$OS" = Windows_NT ]; then flags="$(LDLIBS) -lcomctl32 -lcomdlg32 -lole32 -loleacc -lwindowscodecs -luuid -lgdi32"; \
 	elif ! pkg-config --exists 'gtk4 >= 4.8'; then echo "test-ui: skipped, GTK 4 is not installed"; exit 0; \
 	else \
 		flags=$$(pkg-config --cflags --libs gtk4 | sed 's/-I/-isystem /g'); \
@@ -222,7 +223,7 @@ test-verify-doc: build/faroc
 	./build/faroc bench --rt runtime std/core | tee build/bench_core.out
 	grep -q "bench bench_clamp_and_gcd ... " build/bench_core.out
 	./build/faroc test --rt runtime --filter math --json -o build/test_core_math_json std/core | tee build/test_math.json
-	grep -q '"ok":true,"passed":3,"failed":0' build/test_math.json
+	grep -q '.ok.:true,.passed.:3,.failed.:0' build/test_math.json
 
 test-rattle-verify: build/faroc
 	@mkdir -p build
@@ -260,7 +261,7 @@ test-rattle-verify: build/faroc
 			exit 1; \
 		fi; \
 		grep -q "64-bit overflow" build/verify_bv_bad.out; \
-		printf '@total\npub fn tail_acc(n: i64, acc: i64) -> i64\ncontract {\n    require n >= 0 && acc >= 0\n    decreases n\n    ensure result >= 0\n} {\n    if n <= 0 {\n        return acc\n    }\n    return tail_acc(n - 1, acc + n)\n}\npub fn main() uses [Alloc, Io] {\n    Io.print(tail_acc(10, 0).to_string().as_str())\n    Io.print("\\n")\n}\n' > build/tco_smoke.faro; \
+		printf '@total\npub fn tail_acc(n: i64, acc: i64) -> i64\ncontract {\n    require n >= 0 && acc >= 0\n    decreases n\n    ensure result >= 0\n} {\n    if n <= 0 {\n        return acc\n    }\n    return tail_acc(n - 1, acc + n)\n}\npub fn main() uses [Alloc, Io] {\n    println(tail_acc(10, 0).to_string().as_str())\n}\n' > build/tco_smoke.faro; \
 		./build/faroc build --release --hardened --check-leaks --rt runtime -o build/tco_smoke_bin build/tco_smoke.faro; \
 		grep -q "goto faro_tco_start;" build/tco_smoke_bin.c; \
 		grep -q "arith elided: Z3 PROVED" build/tco_smoke_bin.c; \

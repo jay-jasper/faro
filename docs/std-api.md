@@ -1392,6 +1392,9 @@ a read here that waits sees it.
 
 #### `pub fn path_safe_join(base_dir: str, user_rel: str) -> Option<String>`
 
+`None` if `user_rel` would lead out of `base_dir`, on any system: a drive or a backslash does so on
+Windows, so both are refused everywhere.
+
 - Effects: `uses [Alloc]`
 
 ## std/regex

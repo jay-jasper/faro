@@ -17,10 +17,12 @@ struct Fake {
     calls: i64,
     measured: i64,
     bar: String,
+    // What a scroll gives to its bar.
+    bar_width: i64,
 }
 
 fn fake_new() -> Fake uses [Alloc] {
-    return Fake(controls: Map.new(), calls: 0, measured: 0, bar: "")
+    return Fake(controls: Map.new(), calls: 0, measured: 0, bar: "", bar_width: 0)
 }
 
 impl Backend for Fake {
@@ -61,6 +63,9 @@ impl Backend for Fake {
         self.measured = self.measured + 1
         let c = self.controls[id]
         let wide = i64.from_usize(c.words.len()) * 8
+        if c.control == Control.Scroll {
+            return UiSize(w: self.bar_width, h: 0)
+        }
         if c.control == Control.Field {
             return UiSize(w: ui_min(100, max_width), h: 24)
         }
@@ -280,6 +285,19 @@ fn test_layout() {
     system = fake_new()
     small.show(row([text("a long text here"), button("ok", || nothing())]), inout system)
     assert(place_of(system, "ok") == (84, 40, 16, 20) && place_of(system, "a long text here") == (0, 30, 84, 40))
+
+    // What is higher than its scroll leaves room for the bar, and only that.
+    let mut barred = Screen.new(100, 40)
+    system = fake_new()
+    system.bar_width = 20
+    barred.show(scroll(text("ten long words")), inout system)
+    assert(place_of(system, "ten long words") == (0, 0, 100, 40))
+    barred.resize(100, 30, inout system)
+    assert(place_of(system, "ten long words") == (0, 0, 80, 40))
+    barred.show(list(2, 15, |i| text(f"row {i}")), inout system)
+    assert(place_of(system, "row 1") == (0, 15, 100, 15))
+    barred.show(list(3, 15, |i| text(f"row {i}")), inout system)
+    assert(place_of(system, "row 1") == (0, 15, 80, 15))
 
     let mut turned = Screen.new(100, 20).right_to_left()
     system = fake_new()

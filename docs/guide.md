@@ -856,7 +856,7 @@ remove. A control stays as long as its kind does, with its focus and cursor; in 
 is which. `ui_render_html` and `ui_render_ansi` give a view as text, and `view.press("key")` presses a button in a test.
 [examples/gui_demo](../examples/gui_demo) shows its view in a browser.
 
-`ui_run` opens a window with the controls of the system, and comes back when a person closes it. It works on macOS and iOS and,
+`ui_run` opens a window with the controls of the system, and comes back when a person closes it. It works on macOS, Windows and iOS and,
 with GTK 4, on Linux (`libgtk-4-dev` on Debian and Ubuntu, `gtk4-devel` on Fedora, `gtk4` on Arch); elsewhere the build stops
 with a message. Only a program that calls it is linked with the window system.
 
@@ -1066,7 +1066,7 @@ See [examples/android_app/](../examples/android_app/) for a whole app.
 faroc build --target=windows -o app.exe examples/csv_cli
 ```
 
-The programs need nothing but Windows. Texts are UTF-8 there too, and paths from `Env.current_dir()` and `Env.temp_dir()` have `/` between their parts, which Windows takes. `Process.exec` starts no `.bat` and `.cmd` files, because their arguments cannot be quoted safely. `--profile` does not work there, and `std/ui` opens no windows yet.
+The programs need nothing but Windows. Texts are UTF-8 there too, and paths from `Env.current_dir()` and `Env.temp_dir()` have `/` between their parts, which Windows takes. `Process.exec` starts no `.bat` and `.cmd` files, because their arguments cannot be quoted safely. `--profile` does not work there. The windows of `std/ui` have the light look of Windows, also when the system is dark, and a dangerous button looks like the others.
 
 ### WebAssembly and native objects (`--emit=wasm`, `wasi`, `arm64-obj`, `x64-obj`, `arm64-elf`, `x64-elf`)
 

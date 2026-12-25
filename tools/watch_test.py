@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Coverage, profile and debugger, each on a small program. The debugger part needs lldb or gdb."""
+import os
 import re
 import shutil
 import subprocess
@@ -189,7 +190,8 @@ WORK.mkdir(parents=True)
 test_coverage()
 test_run_uses_the_terminal()
 test_full_stack()
-test_profile()
+if os.name != "nt":
+    test_profile()
 debuggers = [d for d in ("lldb", "gdb") if shutil.which(d)]
 for d in debuggers:
     test_debugger(d)

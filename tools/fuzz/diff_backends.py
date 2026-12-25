@@ -8,6 +8,7 @@ Rosetta; the last line names what ran.
 """
 import argparse
 import json
+import os
 import math
 import platform
 import random
@@ -665,25 +666,76 @@ def c_lit(ty, v):
 
 
 # A trap kills the child; the parent records it and carries on after that case.
-HOST = """#include <signal.h>
+HOST = """#ifdef _WIN32
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
-#include <unistd.h>
 %(decls)s
 typedef struct { int64_t v; int done; } Res;
 static inline double from_bits(uint64_t b) { double d; memcpy(&d, &b, sizeof(d)); return d; }
 /* Every NaN counts as the same. */
 static inline int64_t bits_of(double d) { int64_t b = 0; if (d == d) { memcpy(&b, &d, sizeof(b)); } else { b = 1; } return b; }
+enum { N = %(n)d };
+static void run_cases(Res *res, volatile int *pos) {
+            while (*pos < N) {
+                int i = *pos;
+                switch (i) {
+%(cases)s
+                }
+                res[i].done = 1;
+                *pos = i + 1;
+            }
+}
+#ifdef _WIN32
+/* Windows has no fork: the program starts itself again, with the name of the memory that both see. */
+static LONG WINAPI on_fault(EXCEPTION_POINTERS *e) {
+    DWORD what = e->ExceptionRecord->ExceptionCode;
+    bool is_trap = what == EXCEPTION_ILLEGAL_INSTRUCTION || what == EXCEPTION_BREAKPOINT || what == EXCEPTION_INT_DIVIDE_BY_ZERO || what == EXCEPTION_INT_OVERFLOW;
+    ExitProcess(is_trap ? 101 : 11);
+}
+int main(int argc, char **argv) {
+    char name[64], line[400] = "\\"", *end = line + 1;
+    snprintf(name, sizeof(name), "faro-host-%%lu", argc > 1 ? strtoul(argv[1], NULL, 10) : GetCurrentProcessId());
+    HANDLE both = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(int64_t) + sizeof(Res) * N, name);
+    volatile int *pos = both == NULL ? NULL : MapViewOfFile(both, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (pos == NULL) { fprintf(stderr, "no shared memory\\n"); return 1; }
+    Res *res = (Res *)((char *)pos + sizeof(int64_t));
+    if (argc > 1) {
+        (void)!freopen("NUL", "w", stderr);
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        SetUnhandledExceptionFilter(on_fault);
+        run_cases(res, pos);
+        return 0;
+    }
+    end += GetModuleFileNameA(NULL, end, 300);
+    snprintf(end, 60, "\\" %%lu", GetCurrentProcessId());
+    while (*pos < N) {
+        STARTUPINFOA si = {.cb = sizeof(si)};
+        PROCESS_INFORMATION child;
+        DWORD code = 1;
+        if (!CreateProcessA(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &child)) { fprintf(stderr, "no process\\n"); return 1; }
+        if (WaitForSingleObject(child.hProcess, 20000) != WAIT_OBJECT_0) { fprintf(stderr, "case %%d timed out\\n", *pos); return 1; }
+        GetExitCodeProcess(child.hProcess, &code);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        if (code != 0 && code != 101) { res[*pos].done = -(int)code; }
+        if (code != 0) { *pos = *pos + 1; }
+    }
+#else
 /* Exit instead of crashing: a crash report per trap would take most of the run time. */
 static void on_trap(int sig) { _exit(100 + sig); }
 %(loader)s
 int main(void) {
-    enum { N = %(n)d };
     %(load)s
     Res *res = mmap(NULL, sizeof(Res) * N, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     volatile int *pos = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
@@ -697,14 +749,7 @@ int main(void) {
             signal(SIGTRAP, on_trap);
             signal(SIGILL, on_trap);
             signal(SIGFPE, on_trap); /* x86-64 divides trap by themselves */
-            while (*pos < N) {
-                int i = *pos;
-                switch (i) {
-%(cases)s
-                }
-                res[i].done = 1;
-                *pos = i + 1;
-            }
+            run_cases(res, pos);
             _exit(0);
         }
         /* No process to be had right now: that says nothing about the case. */
@@ -722,6 +767,7 @@ int main(void) {
         crashes = 0;
         if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) { *pos = *pos + 1; }
     }
+#endif
     for (int i = 0; i < N; i++) {
         if (res[i].done < 0) { printf("signal%%d\\n", -res[i].done); } else if (res[i].done) { printf("%%lld\\n", (long long)res[i].v); } else { puts("trap"); }
     }
@@ -820,7 +866,7 @@ def host(cc, work, tag, prefix, sigs, cases, link, flags=(), elf=None):
     src.write_text(HOST % {"decls": decls, "n": len(cases), "cases": body, "loader": LOADER if elf else "", "load": load})
     exe = work / f"host_{tag}"
     # -O0 for this harness only: one huge switch takes the optimizer most of a minute.
-    run([cc, "-std=gnu11", "-O0", *flags, "-I", work, src, *link, "-pthread", "-o", exe])
+    run([cc, "-std=gnu11", "-O0", *flags, "-I", work, src, *link, "-pthread", *(["-static", "-lws2_32", "-lbcrypt", "-lshell32"] if os.name == "nt" else []), "-o", exe])
     p = run([exe])
     if p.stderr:
         print(f"{tag}: {p.stderr.strip()}")
@@ -871,7 +917,7 @@ def main():
         got = dict(zip(mine, out))
         results[kind] = [got.get(i) for i in range(len(cases))]
 
-    machine = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "AMD64": "x64"}.get(platform.machine())
+    machine = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64"}.get(platform.machine())
     if platform.system() == "Darwin":
         native(f"{machine}-obj")
         native(f"{machine}-elf", elf=True)
@@ -881,7 +927,8 @@ def main():
     elif machine:
         native(f"{machine}-elf")
     else:
-        print("skipping native objects (requires arm64 or x86-64)")
+        # On Windows, whose name for x86-64 is AMD64, functions get their arguments elsewhere.
+        print("skipping native objects (requires arm64 or x86-64, and not Windows)")
     if shutil.which("node"):
         p = run([a.faroc, "build", "--emit=wasm", "-o", work / "gen.wasm", src])
         if p.stderr:

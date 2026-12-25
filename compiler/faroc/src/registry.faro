@@ -511,7 +511,11 @@ pub fn reg_publish(registry: str, dir: str, inout err_msg: String) -> String use
         err_msg = "the repository of the package has no remote 'origin', where others can get it".to_string()
         return none
     }
-    let url = out.as_str().trim().to_string()
+    let mut url = out.as_str().trim().to_string()
+    if url.len() > 2 && url.byte_at(1) == 0x3A && url.byte_at(2) == 0x5C {
+        // `C:\` is a place and no server with the name `C`.
+        url = proj_slashes(url)
+    }
     if url.as_str().contains(" ") || sub.as_str().contains(" ") {
         err_msg = "the address and the directory of the package can hold no space".to_string()
         return none

@@ -734,6 +734,9 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
 int64_t faro_ui_measure(int64_t id, int64_t max_width) {
     GtkWidget *v = control_of(id);
     int64_t kind = faro_ui_slot(&table, id)->kind;
+    if (kind == FARO_UI_SCROLL) {
+        return 0;
+    }
     if (kind == FARO_UI_AREA) {
         /* An area has no size of its own; this one shows about four lines. */
         return pack(200, 88);
