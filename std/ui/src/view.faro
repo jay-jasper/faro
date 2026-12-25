@@ -195,7 +195,7 @@ pub fn progress(done: i64, total: i64) -> View uses [Alloc] {
     return ui_node(ViewKind.Progress(part), [])
 }
 
-// The picture in the file `path`. `description` says what it shows, for people who do not see it.
+// The picture in the file `path`, a PNG or JPEG. `description` says what it shows, for people who do not see it.
 pub fn image(path: str, description: str) -> View uses [Alloc] {
     return image_decorative(path).label(description)
 }

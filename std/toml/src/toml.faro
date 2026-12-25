@@ -5,6 +5,8 @@ pub enum TomlKind {
 }
 
 pub struct TomlEntry {
+    // The names of the table with dots between them, as in `a.b`. A name that is empty or has a dot or
+    // quotes in it is in quotes, as in `a."b.c"`.
     pub section: String,
     pub key: String,
     pub kind: TomlKind,
@@ -306,20 +308,44 @@ fn toml_parse_key_path(src: str, inout p: TomlParser) -> Vec<String> {
     return segs
 }
 
+fn toml_push_path(inout sb: StringBuilder, seg: str) {
+    if sb.len() > 0 {
+        sb.push_byte(0x2E)
+    }
+    let mut is_plain = !seg.is_empty()
+    for i in 0..seg.len() {
+        let b = seg.byte_at(i)
+        is_plain = is_plain && b != 0x2E && b != 0x22 && b != 0x5C
+    }
+    if is_plain {
+        sb.push_str(seg)
+    } else {
+        toml_push_quoted_str(inout sb, seg)
+    }
+}
+
 fn toml_join_path(prefix: str, segs: Vec<String>, count: usize) -> String {
     let mut sb = StringBuilder.new()
-    if !prefix.is_empty() {
-        sb.push_str(prefix)
-    }
-    let mut i: usize = 0
-    while i < count {
-        if sb.len() > 0 {
-            sb.push_byte(0x2E)
-        }
-        sb.push_str(segs[i].as_str())
-        i = i + 1
+    sb.push_str(prefix)
+    for i in 0..count {
+        toml_push_path(inout sb, segs[i].as_str())
     }
     return sb.finish()
+}
+
+// Where the name that starts at `start` of a section ends.
+fn toml_path_end(section: str, start: usize) -> usize {
+    let mut at = start
+    let mut in_quotes = false
+    while at < section.len() && (in_quotes || section.byte_at(at) != 0x2E) {
+        if section.byte_at(at) == 0x5C {
+            at = at + 1
+        } else if section.byte_at(at) == 0x22 {
+            in_quotes = !in_quotes
+        }
+        at = at + 1
+    }
+    return at
 }
 
 fn toml_has_entry(doc: TomlDoc, section: str, key: str) -> bool {
@@ -340,10 +366,10 @@ fn toml_add_entry(inout p: TomlParser, section: str, key: str, kind: TomlKind, s
     }
     // Tables in tables can add up to more than one header may hold.
     let mut segments: i64 = 1
-    for i in 0..section.len() {
-        if section.byte_at(i) == 0x2E {
-            segments = segments + 1
-        }
+    let mut at = toml_path_end(section, 0)
+    while at < section.len() {
+        segments = segments + 1
+        at = toml_path_end(section, at + 1)
     }
     if segments >= 32 {
         toml_fail(inout p, "key path depth exceeded")
@@ -354,12 +380,12 @@ fn toml_add_entry(inout p: TomlParser, section: str, key: str, kind: TomlKind, s
         return
     }
     p.doc.entries.push(TomlEntry(
-        section: section.to_string(),
-        key: key.to_string(),
-        kind: kind,
-        str_val: str_val,
-        int_val: int_val,
-        bool_val: bool_val,
+            section: section.to_string(),
+            key: key.to_string(),
+            kind: kind,
+            str_val: str_val,
+            int_val: int_val,
+            bool_val: bool_val,
     ))
 }
 
@@ -517,15 +543,7 @@ fn toml_parse_inline_table(src: str, inout p: TomlParser, parent_section: str, t
         p.depth = p.depth - 1
         return
     }
-    let sub_section = if parent_section.is_empty() {
-        table_key.to_string()
-    } else {
-        let mut sb = StringBuilder.new()
-        sb.push_str(parent_section)
-        sb.push_byte(0x2E)
-        sb.push_str(table_key)
-        sb.finish()
-    }
+    let sub_section = toml_join_path(parent_section, [table_key.to_string()], 1)
 
     toml_skip_hws(src, inout p)
     if p.pos < n && src.byte_at(p.pos) == 0x7D {
@@ -827,23 +845,19 @@ fn toml_push_key(inout sb: StringBuilder, k: str) {
 
 fn toml_push_section_header(inout sb: StringBuilder, sec: str) {
     sb.push_byte(0x5B)
-    let n = sec.len()
     let mut start: usize = 0
-    let mut first = true
-    while start <= n {
-        let mut dot = start
-        while dot < n && sec.byte_at(dot) != 0x2E {
-            dot = dot + 1
-        }
-        if !first {
+    while start < sec.len() {
+        let end = toml_path_end(sec, start)
+        let name = sec.slice(start, end)
+        if start > 0 {
             sb.push_byte(0x2E)
         }
-        first = false
-        toml_push_key(inout sb, sec.slice(start, dot))
-        if dot >= n {
-            break
+        if name.starts_with("\"") {
+            sb.push_str(name)
+        } else {
+            toml_push_key(inout sb, name)
         }
-        start = dot + 1
+        start = end + 1
     }
     sb.push_byte(0x5D)
     sb.push_byte(0x0A)

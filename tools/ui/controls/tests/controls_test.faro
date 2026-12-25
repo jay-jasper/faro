@@ -63,16 +63,13 @@ fn test_menus_questions_and_clipboard() {
 
 @test
 fn test_picture() {
-    // Gray, 4 by 2, as BMP: 14 bytes of file header, 40 of picture header, and the pixels.
+    // Gray, 4 by 2, as PNG, which every system reads by itself.
+    let bytes: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 2, 8, 0, 0, 0, 0, 90, 195, 34, 191, 0, 0, 0, 14, 73, 68, 65, 84, 120, 218, 99, 112, 0, 2, 6, 16, 1, 0, 10, 10, 2, 1, 7, 79, 111, 53, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
     let mut b = StringBuilder.new()
-    for n in [0x4D42, 78, 0, 0, 0, 54, 0, 40, 0, 4, 0, 2, 0, 1, 24, 0, 0, 24, 0, 2835, 0, 2835, 0, 0, 0, 0, 0] {
-        b.push_byte(u8.from_i64(n % 256))
-        b.push_byte(u8.from_i64(n / 256))
+    for n in bytes {
+        b.push_byte(n)
     }
-    for _ in 0..24 {
-        b.push_byte(0x40)
-    }
-    let path = f"{Env.temp_dir()}/faro_ui_picture_{Clock.monotonic_ns()}.bmp"
+    let path = f"{Env.temp_dir()}/faro_ui_picture_{Clock.monotonic_ns()}.png"
     match Fs.write(path, b.finish()) {
         Ok(_) => {},
         Err(_) => panic("no picture"),

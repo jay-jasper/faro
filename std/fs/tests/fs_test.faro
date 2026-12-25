@@ -7,10 +7,6 @@ fn fs_test_join(base: str, name: str) -> String uses [Alloc] {
 
 @test
 fn test_fs_tree_lines_copy_list_and_walk() {
-    assert(fs_exists("Makefile"))
-    assert(!fs_is_dir("Makefile"))
-    assert(fs_is_dir("runtime"))
-
     let tmp_base = Env.temp_dir()
     assert(tmp_base.len() > 0)
     let rid = Rand.u64()
@@ -49,6 +45,9 @@ fn test_fs_tree_lines_copy_list_and_walk() {
         Ok(_) => {},
         Err(_) => assert(false),
     }
+
+    assert(fs_exists(lines_file) && !fs_is_dir(lines_file))
+    assert(fs_is_dir(".") && !fs_exists(copied_file))
 
     match fs_read_lines(lines_file.as_str()) {
         Ok(got) => {

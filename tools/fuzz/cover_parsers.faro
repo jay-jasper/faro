@@ -8,7 +8,7 @@ static SEEDS: static Slice<(static str, static str)> = [
     ("http_response", "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno"),
     ("url", "/a%20b/%C3%A9?q=1&r=a+b&q=%zz#x"),
     ("json", "{\"a\":[1,true,false,null,\"hi\\n\\u0041\\ud83d\\ude00\"],\"b\":{\"c\":-42.5e+2}}"),
-    ("toml", "[package]\nname = \"fa\\u00e9ro\"\nport = 8_080\non = true\nd = { path = '../x', n = -1 }\n[a.\"b c\"]\nx = 0x1F # no\n"),
+    ("toml", "[package]\nname = \"fa\\u00e9ro\"\nport = 8_080\non = true\n\".b\".\"\".c = 1\nd = { path = '../x', n = -1 }\n[a.\"b c\"]\nx = 0x1F # no\n"),
     ("csv", "name,note\r\n\"Doe, Jane\",\"uses \"\"Faro\"\"\"\r\n,\n"),
     ("regex", "^(a|b[0-9_]+?)*\\d{2,3}[^x-z]$\nab12a34b567c"),
     ("lz77", "hello hello hello hello"),

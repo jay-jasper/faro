@@ -2378,7 +2378,7 @@ How much of the work is done. With a `total` of 0 nobody knows.
 
 #### `pub fn image(path: str, description: str) -> View`
 
-The picture in the file `path`. `description` says what it shows, for people who do not see it.
+The picture in the file `path`, a PNG or JPEG. `description` says what it shows, for people who do not see it.
 
 - Effects: `uses [Alloc]`
 

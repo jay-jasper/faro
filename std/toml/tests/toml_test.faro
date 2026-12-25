@@ -206,3 +206,18 @@ fn test_toml_long_paths() {
         }
     }
 }
+
+// A dot inside of a name is no dot between names, and a name can be empty.
+@test
+fn test_toml_names_in_quotes() {
+    let doc = toml_parse("[a.b]\nx = 1\n[\"a.b\"]\nx = 2\n[\".b\"]\nx = 3\n[\"\"]\nx = 4\n[\"q\\\"\\\\.\"]\n\".\".\"\" = 5\nt = { \"u.v\" = { x = 6 } }\n")
+    assert(doc.ok && doc.entries.len() == 6)
+    for (section, x) in [("a.b", 1), ("\"a.b\"", 2), ("\".b\"", 3), ("\"\"", 4)] {
+        assert(toml_get_int(doc, section, "x") == Some(x))
+    }
+    assert(toml_get_int(doc, "\"q\\\"\\\\.\".t.\"u.v\"", "x") == Some(6))
+    assert(toml_get_int(doc, "", "x") == None)
+    let text = toml_stringify(doc)
+    let again = toml_parse(text)
+    assert(again.ok && again.entries.len() == 6 && toml_stringify(again) == text)
+}
