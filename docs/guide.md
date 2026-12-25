@@ -879,7 +879,8 @@ t.close()
 
 On Linux a test needs a screen; without one, run it with `xvfb-run -a`.
 `press`, `type_text`, `submit`, `text`, `is_enabled` and `is_checked` find a control by its text, its label or its key.
-`pick`, `value`, `choose`, `asked` and `answer` do the same for the controls, menus and questions below.
+`pick`, `value`, `choose`, `asked` and `answer` do the same for the controls, menus and questions below, `scroll_to` scrolls, and `wait_for("Done")` lets the tasks run until the
+window has such a control.
 [examples/todo](../examples/todo) is a whole program, and [tools/ui/controls](../tools/ui/controls) has every control in
 one window. While an input method puts letters together, the program hears
 nothing and cannot change the field; the finished word is one change.
@@ -915,7 +916,31 @@ Command with the letter on macOS and Control on Linux; a capital letter adds Shi
 
 `ui_alert`, `ui_confirm`, `ui_open_file` and `ui_save_file` ask in a window of the system. They come back at once, and the
 closure runs when the person has answered, or never if they say no. `ui_save_file` gives only the path; the program writes
-the file. `ui_copy(text)` and `ui_paste(|text| ...)` use the clipboard. In `ui_test`, no question shows and the clipboard of the
+the file.
+
+`ui_spawn` runs a closure as a task. It waits for the network or a time with `.await`, and the window goes on meanwhile. What
+the task changes shows when it waits again or ends:
+
+```text
+button("Refresh", || ui_spawn(|| {
+    Ui.set(state, "Loading…")
+    Ui.set(state, load(address).await)
+}))
+```
+
+A task that goes on for as long as the window asks `while ui_is_open()`. When the window closes, sleeping ends at once,
+connections count as closed and channels as empty, and `ui_run` comes back when all tasks have ended. Work that keeps the
+processor busy stops the window, so it belongs in `s.spawn_parallel` inside of the task, which hands its result over by a
+channel.
+
+`list(count, row_height, |i| ...)` scrolls through any number of rows. Only the rows that show exist, so keep what a person
+types into one in the state. A hundred thousand rows are fine:
+
+```text
+list(i64.from_usize(files.len()), 24, |i| row([text(name_of(files, i)).grow(1), button("Open", || open(i))])).grow(1)
+```
+
+`ui_copy(text)` and `ui_paste(|text| ...)` use the clipboard. In `ui_test`, no question shows and the clipboard of the
 person stays as it is.
 
 ### HTTP servers

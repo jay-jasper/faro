@@ -3623,6 +3623,9 @@ fn tc_closure(inout prog: Program, inout cx: TcCx, expr_id: i64, fidx: i64, expe
     cx.ret_ty = saved_ret
     cx.ret_seen = saved_seen
     cx.ret_open = saved_open
+    if ret != "()" && ret != "Never" && tc_is_known(ret) && !chk_stmt_range_always_returns(prog, f.body_stmt_start, f.body_stmt_len) {
+        tc_err(prog, inout cx, expr_id, f"E_MISSING_RETURN: this closure gives '{ret}', so every way through it must end with 'return'")
+    }
     let mut args = tc_args(tc_fn_ty(prog, f.param_start, f.param_len, type_ref_unit()).as_str())
     let last = args.len() - 1
     args[last] = ret

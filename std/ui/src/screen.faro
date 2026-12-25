@@ -30,6 +30,8 @@ pub enum Prop {
     Value,
     Low,
     High,
+    // Only 0: takes the keyboard away from the control, if it has it.
+    Focus,
 }
 
 pub enum UiEvent {
@@ -39,6 +41,8 @@ pub enum UiEvent {
     Submitted,
     // The number of the option, or where the slider is.
     Picked(i64),
+    // How much of the inside of a `Scroll` is above what shows.
+    Scrolled(i64),
     // The number of the menu item, counted through all menus. It has the control 0.
     Chosen(i64),
 }
@@ -73,15 +77,24 @@ struct UiFrame {
 // One part of the screen. Rows, columns and stacks have no control, and the id 0.
 struct UiNode {
     id: i64,
+    kids: Vec<UiNode>,
+    // One for a list and none for others.
+    rows: Vec<UiRows>,
     // What it shows now, without children.
     shows: View,
-    kids: Vec<UiNode>,
     frame: UiFrame,
     // Whether it or something in it is not laid out yet.
     is_stale: bool,
     // The size for the widths from `size.w` to `asked`; -1 if nobody asked.
     asked: i64,
     size: UiSize,
+}
+
+// How far a list is scrolled, and the rows that exist, from `from` to before `to`.
+struct UiRows {
+    top: i64,
+    from: i64,
+    to: i64,
 }
 
 pub struct Screen {
@@ -113,14 +126,14 @@ impl Screen {
             Some(old) => ui_patch(old, wanted, 0, inout last, inout system),
             None => ui_mount(wanted, 0, inout last, inout system),
         }
-        self.last_id = last
         let lines = ui_menu_lines(wanted.bar)
         if lines != self.menu_lines {
             system.menus(lines)
             self.menu_lines = lines
         }
         let _ = ui_measure(inout root, self.width, inout system)
-        ui_place(inout root, UiFrame(x: 0, y: 0, w: self.width, h: self.height), self.is_right_to_left, inout system)
+        ui_place(inout root, UiFrame(x: 0, y: 0, w: self.width, h: self.height), self.is_right_to_left, inout last, inout system)
+        self.last_id = last
         self.root = Some(root)
     }
 
@@ -128,17 +141,35 @@ impl Screen {
     pub fn resize<B: Backend>(inout self, width: i64, height: i64, inout system: B) uses [Alloc, Ui] {
         self.width = width
         self.height = height
+        let mut last = self.last_id
         let was = self.root
         self.root = None
         match was {
             Some(old) => {
                 let mut root = old
                 let _ = ui_measure(inout root, width, inout system)
-                ui_place(inout root, UiFrame(x: 0, y: 0, w: width, h: height), self.is_right_to_left, inout system)
+                ui_place(inout root, UiFrame(x: 0, y: 0, w: width, h: height), self.is_right_to_left, inout last, inout system)
                 self.root = Some(root)
             },
             None => {},
         }
+        self.last_id = last
+    }
+
+    // Somebody scrolled: makes the rows of a list that show now. The rest of the screen stays.
+    pub fn scrolled<B: Backend>(inout self, id: i64, top: i64, inout system: B) uses [Alloc, Ui] {
+        let mut last = self.last_id
+        let was = self.root
+        self.root = None
+        match was {
+            Some(old) => {
+                let mut root = old
+                let _ = ui_scroll(inout root, id, top, self.is_right_to_left, inout last, inout system)
+                self.root = Some(root)
+            },
+            None => {},
+        }
+        self.last_id = last
     }
 
     // Runs what the program wants to happen. False if the control is gone, or nothing waits for this.
@@ -223,6 +254,7 @@ fn ui_control(v: View) -> Option<Control> {
         ViewKind.Field(_, _) => Some(Control.Field),
         ViewKind.Checkbox(_, _, _) => Some(Control.Checkbox),
         ViewKind.Scroll => Some(Control.Scroll),
+        ViewKind.List(_, _, _) => Some(Control.Scroll),
         ViewKind.Area(_, _) => Some(Control.Area),
         ViewKind.Select(_, _, _) => Some(Control.Select),
         ViewKind.Slider(_, _, _, _) => Some(Control.Slider),
@@ -372,6 +404,7 @@ fn ui_same_layout(a: View, b: View) -> bool {
         (ViewKind.Column, ViewKind.Column) => true,
         (ViewKind.Stack, ViewKind.Stack) => true,
         (ViewKind.Spacer, ViewKind.Spacer) => true,
+        (ViewKind.List(n, h, _), ViewKind.List(m, k, _)) => n == m && h == k,
         _ => ui_control(a).is_some(),
     }
     return same_way && a.gap_px == b.gap_px && a.pad_px == b.pad_px && a.share == b.share && a.min_w == b.min_w && a.min_h == b.min_h && a.max_w == b.max_w && a.across == b.across
@@ -406,7 +439,15 @@ fn ui_mount<B: Backend>(v: View, parent: i64, inout last: i64, inout system: B) 
         is_stale: true,
         asked: -1,
         size: UiSize(w: 0, h: 0),
+        rows: if ui_is_list(v) { [UiRows(top: 0, from: 0, to: 0)] } else { [] },
     )
+}
+
+fn ui_is_list(v: View) -> bool {
+    return match v.kind {
+        ViewKind.List(_, _, _) => true,
+        _ => false,
+    }
 }
 
 fn ui_unmount<B: Backend>(n: UiNode, inout system: B) uses [Alloc, Ui] {
@@ -433,9 +474,32 @@ fn ui_check_keys(children: Vec<View>) uses [Alloc] {
     }
 }
 
+// Whether a person can be in the middle of writing in it.
+fn ui_has_editor(n: UiNode) -> bool {
+    if ui_is_edited(n.shows) {
+        return true
+    }
+    for k in n.kids {
+        if ui_has_editor(k) {
+            return true
+        }
+    }
+    return false
+}
+
+// Without this, a key that a person meant for one row would go to another.
+fn ui_blur<B: Backend>(n: UiNode, inout system: B) uses [Alloc, Ui] {
+    if n.id > 0 && ui_control(n.shows) != Some(Control.Text) {
+        system.set_num(n.id, Prop.Focus, 0)
+    }
+    for k in n.kids {
+        ui_blur(k, inout system)
+    }
+}
+
 // Turns `old` into what `v` says. A control stays if its kind does, with its focus and cursor.
 fn ui_patch<B: Backend>(old: UiNode, v: View, parent: i64, inout last: i64, inout system: B) -> UiNode uses [Alloc, Ui] {
-    if ui_control(old.shows) != ui_control(v) {
+    if ui_control(old.shows) != ui_control(v) || ui_is_list(old.shows) != ui_is_list(v) {
         ui_unmount(old, inout system)
         return ui_mount(v, parent, inout last, inout system)
     }
@@ -445,7 +509,12 @@ fn ui_patch<B: Backend>(old: UiNode, v: View, parent: i64, inout last: i64, inou
     if old.id > 0 && ui_sync(old.id, old.shows, v, inout system) {
         stale = true
     }
-    ui_check_keys(v.children)
+    // The rows that were there; `ui_place` finds out whether others show now.
+    let children = match v.kind {
+        ViewKind.List(count, _, _) => ui_rows(v, old.rows[0].from, ui_min(old.rows[0].to, count)),
+        _ => v.children,
+    }
+    ui_check_keys(children)
     let mut by_key: Map<String, usize> = Map.new()
     let mut loose: Vec<usize> = Vec.new()
     for (i, k) in old.kids.enumerate() {
@@ -455,13 +524,38 @@ fn ui_patch<B: Backend>(old: UiNode, v: View, parent: i64, inout last: i64, inou
         }
     }
     let inside = if old.id > 0 { old.id } else { parent }
+    // Rows that do not show any more become other ones, since new controls take long.
+    let mut spare: Vec<usize> = Vec.new()
+    if ui_is_list(v) {
+        let mut wanted: Map<String, bool> = Map.new()
+        for c in children {
+            match c.id_key {
+                Some(name) => { wanted[name] = true },
+                None => {},
+            }
+        }
+        for (name, i) in by_key {
+            if !wanted.contains(name) && !ui_has_editor(old.kids[i]) {
+                spare.push(i)
+            }
+        }
+    }
     let mut stays: Vec<bool> = ui_times(false, old.kids.len())
     let mut kids: Vec<UiNode> = Vec.new()
     let mut next_loose: usize = 0
-    for (i, c) in v.children.enumerate() {
+    for (i, c) in children.enumerate() {
         let mut from: Option<usize> = None
         match c.id_key {
-            Some(name) => { from = by_key.get(name) },
+            Some(name) => {
+                from = by_key.get(name)
+                if from.is_none() {
+                    from = spare.pop()
+                    match from {
+                        Some(at) => ui_blur(old.kids[at], inout system),
+                        None => {},
+                    }
+                }
+            },
             None => {
                 if next_loose < loose.len() {
                     from = Some(loose[next_loose])
@@ -571,6 +665,9 @@ fn ui_measure<B: Backend>(inout n: UiNode, max_width: i64, inout system: B) -> U
             }
             h = h + ui_gaps(n)
         },
+        ViewKind.List(count, high, _) => {
+            h = count * high
+        },
         _ if n.id == 0 || n.kids.len() > 0 => {
             for i in 0..n.kids.len() {
                 let s = ui_measure(inout n.kids[i], inner, inout system)
@@ -597,7 +694,52 @@ fn ui_offset(across: Align, room: i64, size: i64) -> i64 {
     }
 }
 
-fn ui_place<B: Backend>(inout n: UiNode, f: UiFrame, turned: bool, inout system: B) uses [Alloc, Ui] {
+// Finds the list `id` and places the rows that show now. A few more are there on each side, and they
+// change in groups, so that most moves change nothing.
+fn ui_scroll<B: Backend>(inout n: UiNode, id: i64, top: i64, turned: bool, inout last: i64, inout system: B) -> bool uses [Alloc, Ui] {
+    if n.id == id {
+        if ui_is_list(n.shows) {
+            n.rows[0].top = top
+            ui_place_rows(inout n, false, turned, inout last, inout system)
+        }
+        return true
+    }
+    for i in 0..n.kids.len() {
+        if ui_scroll(inout n.kids[i], id, top, turned, inout last, inout system) {
+            return true
+        }
+    }
+    return false
+}
+
+fn ui_place_rows<B: Backend>(inout n: UiNode, moved: bool, turned: bool, inout last: i64, inout system: B) uses [Alloc, Ui] {
+    let v = n.shows
+    let (count, high) = match v.kind {
+        ViewKind.List(count, high, _) => (count, high),
+        _ => return,
+    }
+    let room = ui_max(n.frame.h - 2 * v.pad_px, 0)
+    let wide = ui_max(n.frame.w - 2 * v.pad_px, 0)
+    // The system can still show a place that is not there any more.
+    let top = ui_max(ui_min(n.rows[0].top, count * high - room), 0)
+    let from = ui_max(top / high - 4, 0) / 8 * 8
+    let to = ui_min(((top + room) / high + 12) / 8 * 8, count)
+    let is_same = from == n.rows[0].from && to == n.rows[0].to
+    if is_same && !moved {
+        return
+    }
+    n.rows = [UiRows(top: n.rows[0].top, from: from, to: to)]
+    if !is_same {
+        // Other rows, but the list itself stays where it is.
+        let was = n
+        n = UiNode(..ui_patch(was, v, 0, inout last, inout system), frame: was.frame, is_stale: false, asked: was.asked)
+    }
+    for i in 0..n.kids.len() {
+        ui_put(inout n.kids[i], UiFrame(x: 0, y: 0, w: wide, h: count * high), UiFrame(x: 0, y: (from + i64.from_usize(i)) * high, w: wide, h: high), turned, inout last, inout system)
+    }
+}
+
+fn ui_place<B: Backend>(inout n: UiNode, f: UiFrame, turned: bool, inout last: i64, inout system: B) uses [Alloc, Ui] {
     let moved = n.frame != f
     if !moved && !n.is_stale {
         return
@@ -617,7 +759,7 @@ fn ui_place<B: Backend>(inout n: UiNode, f: UiFrame, turned: bool, inout system:
                 let kind = ui_control(n.kids[i].shows)
                 let fills = v.across == Align.Fill || kind == None || kind == Some(Control.Scroll)
                 let h = if fills { inner.h } else { ui_min(natural, inner.h) }
-                ui_put(inout n.kids[i], inner, UiFrame(x: x, y: ui_offset(v.across, inner.h, h), w: w, h: h), turned, inout system)
+                ui_put(inout n.kids[i], inner, UiFrame(x: x, y: ui_offset(v.across, inner.h, h), w: w, h: h), turned, inout last, inout system)
                 x = x + w + v.gap_px
             }
         },
@@ -646,30 +788,34 @@ fn ui_place<B: Backend>(inout n: UiNode, f: UiFrame, turned: bool, inout system:
                     heights[i] = left * given / shares - taken
                     taken = taken + heights[i]
                 }
-                ui_put(inout n.kids[i], inner, UiFrame(x: ui_offset(v.across, inner.w, widths[i]), y: y, w: widths[i], h: heights[i]), turned, inout system)
+                ui_put(inout n.kids[i], inner, UiFrame(x: ui_offset(v.across, inner.w, widths[i]), y: y, w: widths[i], h: heights[i]), turned, inout last, inout system)
                 y = y + heights[i] + v.gap_px
             }
+        },
+        ViewKind.List(count, high, _) => {
+            system.set_num(n.id, Prop.Content, ui_max(count * high, inner.h))
+            ui_place_rows(inout n, true, turned, inout last, inout system)
         },
         ViewKind.Scroll => {
             // Inside of the scroll the places start at 0 again.
             for i in 0..n.kids.len() {
                 let h = ui_max(ui_measure(inout n.kids[i], inner.w, inout system).h, inner.h)
                 system.set_num(n.id, Prop.Content, h)
-                ui_put(inout n.kids[i], UiFrame(x: 0, y: 0, w: inner.w, h: h), UiFrame(x: 0, y: 0, w: inner.w, h: h), turned, inout system)
+                ui_put(inout n.kids[i], UiFrame(x: 0, y: 0, w: inner.w, h: h), UiFrame(x: 0, y: 0, w: inner.w, h: h), turned, inout last, inout system)
             }
         },
         _ => {
             for i in 0..n.kids.len() {
-                ui_put(inout n.kids[i], inner, UiFrame(x: 0, y: 0, w: inner.w, h: inner.h), turned, inout system)
+                ui_put(inout n.kids[i], inner, UiFrame(x: 0, y: 0, w: inner.w, h: inner.h), turned, inout last, inout system)
             }
         },
     }
 }
 
 // Places a child, whose frame `f` starts at the corner of `room`.
-fn ui_put<B: Backend>(inout n: UiNode, room: UiFrame, f: UiFrame, turned: bool, inout system: B) uses [Alloc, Ui] {
+fn ui_put<B: Backend>(inout n: UiNode, room: UiFrame, f: UiFrame, turned: bool, inout last: i64, inout system: B) uses [Alloc, Ui] {
     let x = if turned { room.w - f.x - f.w } else { f.x }
-    ui_place(inout n, UiFrame(x: room.x + x, y: room.y + f.y, w: f.w, h: f.h), turned, inout system)
+    ui_place(inout n, UiFrame(x: room.x + x, y: room.y + f.y, w: f.w, h: f.h), turned, inout last, inout system)
 }
 
 // ---------------------------------------------------------------- what happened

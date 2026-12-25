@@ -2019,6 +2019,7 @@ A menu of the window, and what is in it.
 - `Value`
 - `Low`
 - `High`
+- `Focus`
 
 #### `pub enum UiEvent`
 
@@ -2027,6 +2028,7 @@ A menu of the window, and what is in it.
 - `Toggled(bool)`
 - `Submitted`
 - `Picked(i64)`
+- `Scrolled(i64)`
 - `Chosen(i64)`
 
 #### `pub enum TextStyle`
@@ -2062,6 +2064,20 @@ Opens a window with what `make` gives, and comes back when a person closes it. `
 after everything that happens.
 
 - Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_spawn(f: fn())`
+
+Runs `f` as a task: it can wait for the network or a time with `.await`, and the window goes on
+meanwhile. What it changes shows when it waits again or ends. When the window closes, sleeping ends
+at once, connections are closed and channels empty, and `ui_run` comes back when all tasks are done.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_is_open() -> bool`
+
+Whether the window is still open. A task that goes on for as long as the window asks this.
+
+- Effects: `uses [Ui]`
 
 #### `pub fn ui_alert(title: str, detail: str)`
 
@@ -2146,6 +2162,18 @@ Answers it. `path` is the file, for `ui_open_file` and `ui_save_file`.
 
 - Effects: `uses [Alloc, Ui]`
 
+#### `pub fn UiTester.wait_for(self, name: str)`
+
+Lets the tasks run until a control has this text, label or key; it has five seconds for that.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.scroll_to(self, name: str, top: i64)`
+
+Scrolls so that `top` pixels of the inside are above what shows.
+
+- Effects: `uses [Alloc, Ui]`
+
 #### `pub fn UiTester.resize(self, width: i64, height: i64)`
 
 - Effects: `uses [Alloc, Ui]`
@@ -2227,6 +2255,12 @@ The window has another size.
 
 - Effects: `uses [Alloc, Ui]`
 
+#### `pub fn Screen<B: Backend>.scrolled(inout self, id: i64, top: i64, inout system: B)`
+
+Somebody scrolled: makes the rows of a list that show now. The rest of the screen stays.
+
+- Effects: `uses [Alloc, Ui]`
+
 #### `pub fn Screen.event(inout self, id: i64, event: UiEvent) -> bool`
 
 Runs what the program wants to happen. False if the control is gone, or nothing waits for this.
@@ -2289,6 +2323,14 @@ Takes the room that is left in a row or column.
 #### `pub fn scroll(child: View) -> View`
 
 Shows a part of `child`, which can be higher than the room for it.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn list(count: i64, row_height: i64, row: fn(i64) -> View) -> View`
+
+Rows below each other to scroll through, all of them `row_height` high. Only those that show exist, so
+there can be very many: `row` makes the one with a number from 0. What a person has typed into a row
+has to be in the state, since the row goes when it does not show.
 
 - Effects: `uses [Alloc]`
 
@@ -2417,7 +2459,7 @@ Runs when Enter is pressed in a text field.
 
 Presses the button with this key, for tests and servers. False if there is none that is enabled.
 
-- Effects: `pure`
+- Effects: `uses [Alloc]`
 
 ## std/uuid
 

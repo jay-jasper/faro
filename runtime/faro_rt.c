@@ -1648,10 +1648,16 @@ typedef struct FaroFiber {
     /* The mapping with the guard page at its start; NULL for the stack of the thread. */
     char *map;
     struct FaroFiber *next;
+    /* All tasks of the thread that have not ended. */
+    struct FaroFiber *live_next;
+    struct FaroFiber **live_at;
     FaroTaskScope *scope;
     FaroTaskFn fn;
     void *env;
     FaroProfFrame *prof;
+    /* The channel that it waits for. */
+    struct FaroWaiter **queue;
+    pthread_mutex_t *queue_mu;
     int fd;
     bool is_write;
     FaroWake wake;
@@ -1677,6 +1683,9 @@ typedef struct FaroLoop {
     FaroFiber *spare;
     size_t spare_len;
     size_t live;
+    FaroFiber *live_first;
+    /* How often a task ended or began to wait, not counting looks at what another thread does. */
+    uint64_t steps;
     /* A heap with the earliest first. */
     FaroFiber **timers;
     size_t timer_len;
@@ -1937,7 +1946,7 @@ static void faro_loop_wake(FaroLoop *l, int fd, bool is_read, bool is_write, Far
     }
 }
 
-static void faro_loop_poll(FaroLoop *l) {
+static void faro_loop_poll(FaroLoop *l, int64_t max_ns) {
     int64_t wait = -1;
     faro_loop_take_inbox(l);
     if (l->ready != NULL) {
@@ -1945,6 +1954,9 @@ static void faro_loop_poll(FaroLoop *l) {
     } else if (l->timer_len > 0u) {
         wait = l->timers[0]->until - faro_now_ns();
         wait = wait < 0 ? 0 : wait;
+    }
+    if (max_ns >= 0 && (wait < 0 || wait > max_ns)) {
+        wait = max_ns;
     }
 #if defined(FARO_REACTOR_KQUEUE)
     struct kevent evs[64];
@@ -2058,7 +2070,7 @@ static void faro_loop_park(FaroLoop *l) {
         l->turns += 1u;
         /* Tasks that are always ready must not keep the others from their events. */
         if (l->ready == NULL || l->turns % 64u == 0u) {
-            faro_loop_poll(l);
+            faro_loop_poll(l, -1);
         }
         if (l->ready != NULL) {
             FaroFiber *to = l->ready;
@@ -2069,9 +2081,46 @@ static void faro_loop_park(FaroLoop *l) {
     }
 }
 
+struct FaroTaskScope {
+    pthread_mutex_t mu;
+    pthread_t owner;
+    /* The scope of the task that made this one. */
+    struct FaroTaskScope *outer;
+    /* Whether its tasks may not wait any more. */
+    bool is_over;
+    /* Tasks on the thread that made the scope, and who waits for them. */
+    size_t live;
+    FaroFiber *waiter;
+    struct FaroParallelArg **threads;
+    size_t thread_head;
+    size_t thread_len;
+    size_t thread_cap;
+    _Atomic bool cancelled;
+};
+
+static bool faro_fiber_is_over(const FaroFiber *f) {
+    const FaroTaskScope *s = f->scope;
+    while (s != NULL && !s->is_over) {
+        s = s->outer;
+    }
+    return s != NULL;
+}
+
+static void faro_loop_sleep(FaroLoop *l, int64_t ns) {
+    l->cur->fd = -1;
+    /* A loop that does not know that it is over must not keep the processor busy. */
+    faro_timer_add(l, l->cur, faro_fiber_is_over(l->cur) && ns > 1000000 ? 1000000 : ns);
+    faro_loop_park(l);
+}
+
 /* Waits until `fd` can be used, at most `ms` milliseconds if that is not negative. */
 static FaroWake faro_loop_wait(FaroLoop *l, int fd, bool is_write, int64_t ms) {
     FaroFiber *f = l->cur;
+    l->steps += 1u;
+    if (faro_fiber_is_over(f)) {
+        faro_loop_sleep(l, 1000000);
+        return FARO_WAKE_CLOSED;
+    }
     if ((size_t)fd >= l->waits_len) {
         size_t len = l->waits_len == 0u ? 64u : l->waits_len;
         while (len <= (size_t)fd) {
@@ -2097,12 +2146,6 @@ static FaroWake faro_loop_wait(FaroLoop *l, int fd, bool is_write, int64_t ms) {
     return f->wake;
 }
 
-static void faro_loop_sleep(FaroLoop *l, int64_t ns) {
-    l->cur->fd = -1;
-    faro_timer_add(l, l->cur, ns);
-    faro_loop_park(l);
-}
-
 /* For waiting on what another thread or task does, such as leaving a lock. */
 void faro_rt_yield(void) {
     FaroLoop *l = faro_loop;
@@ -2121,19 +2164,6 @@ void faro_rt_yield(void) {
         (void)sched_yield();
     }
 }
-
-struct FaroTaskScope {
-    pthread_mutex_t mu;
-    pthread_t owner;
-    /* Tasks on the thread that made the scope, and who waits for them. */
-    size_t live;
-    FaroFiber *waiter;
-    struct FaroParallelArg **threads;
-    size_t thread_head;
-    size_t thread_len;
-    size_t thread_cap;
-    _Atomic bool cancelled;
-};
 
 #if FARO_FIBERS
 static void faro_fiber_main(void) {
@@ -2156,6 +2186,11 @@ static void faro_fiber_main(void) {
         faro_rc_dec(f->env);
     }
     l->live -= 1u;
+    l->steps += 1u;
+    *f->live_at = f->live_next;
+    if (f->live_next != NULL) {
+        f->live_next->live_at = f->live_at;
+    }
     if (f->scope != NULL) {
         f->scope->live -= 1u;
         if (f->scope->live == 0u && f->scope->waiter != NULL) {
@@ -2397,6 +2432,8 @@ FaroTaskScope *faro_task_scope_begin(void) {
         faro_trap("thread", "pthread_mutex_init failed", __FILE__, (uint32_t)__LINE__);
     }
     scope->owner = pthread_self();
+    scope->outer = faro_loop == NULL ? NULL : faro_loop->cur->scope;
+    scope->is_over = false;
     scope->live = 0u;
     scope->waiter = NULL;
     scope->threads = NULL;
@@ -2430,6 +2467,12 @@ void faro_task_scope_spawn(FaroTaskScope *scope, FaroTaskFn fn, void *env) {
         scope->live += 1u;
     }
     l->live += 1u;
+    f->live_next = l->live_first;
+    f->live_at = &l->live_first;
+    if (f->live_next != NULL) {
+        f->live_next->live_at = &f->live_next;
+    }
+    l->live_first = f;
     /* The task runs until it waits, and then this one goes on. */
     l->cur->next = l->ready;
     if (l->ready == NULL) {
@@ -2536,6 +2579,92 @@ void faro_task_scope_end(FaroTaskScope *scope) {
     faro_rt_free(scope->threads);
     faro_rt_free(scope);
     faro_loop_close();
+}
+
+/* Ends the waiting of a task, if it waits. */
+static void faro_fiber_rouse(FaroLoop *l, FaroFiber *f) {
+    bool is_waiting = f->timer != FARO_NO_TIMER;
+    faro_timer_drop(l, f);
+    if (f->fd >= 0 && (size_t)f->fd < l->waits_len) {
+        FaroFiber **at = &l->waits[f->fd];
+        while (*at != NULL && *at != f) {
+            at = &(*at)->next;
+        }
+        if (*at != NULL) {
+            *at = f->next;
+            is_waiting = true;
+        }
+    }
+    if (f->queue != NULL) {
+        pthread_mutex_lock(f->queue_mu);
+        FaroWaiter **at = f->queue;
+        while (*at != NULL && (*at)->fiber != f) {
+            at = &(*at)->next;
+        }
+        if (*at != NULL) {
+            *at = (*at)->next;
+            is_waiting = true;
+        }
+        pthread_mutex_unlock(f->queue_mu);
+    }
+    if (is_waiting) {
+        f->wake = FARO_WAKE_CLOSED;
+        faro_loop_ready(l, f);
+    }
+}
+
+void faro_task_scope_finish(FaroTaskScope *scope) {
+    faro_task_scope_cancel(scope);
+    scope->is_over = true;
+    if (faro_loop != NULL) {
+        for (FaroFiber *f = faro_loop->live_first; f != NULL; f = f->live_next) {
+            if (faro_fiber_is_over(f)) {
+                faro_fiber_rouse(faro_loop, f);
+            }
+        }
+    }
+    faro_task_scope_end(scope);
+}
+
+int faro_loop_hold(void) {
+#if FARO_FIBERS
+    FaroLoop *l = faro_loop_open();
+    faro_loop_open_pipe(l);
+    l->live += 1u;
+    return l->poller;
+#else
+    return -1;
+#endif
+}
+
+void faro_loop_release(void) {
+    if (faro_loop != NULL) {
+        faro_loop->live -= 1u;
+        faro_loop_close();
+    }
+}
+
+bool faro_loop_turn(int64_t max_ns) {
+    FaroLoop *l = faro_loop;
+    if (l == NULL) {
+        return false;
+    }
+    uint64_t before = l->steps;
+    faro_loop_poll(l, max_ns);
+    if (l->ready != NULL) {
+        faro_loop_ready(l, l->cur);
+        faro_loop_park(l);
+    }
+    return l->steps != before;
+}
+
+int64_t faro_loop_next(void) {
+    FaroLoop *l = faro_loop;
+    if (l == NULL || (l->ready == NULL && l->timer_len == 0u)) {
+        return -1;
+    }
+    int64_t ns = l->ready != NULL ? 0 : l->timers[0]->until - faro_now_ns();
+    return ns < 0 ? 0 : ns;
 }
 
 #else /* !FARO_HOST_POSIX (e.g. wasm32 -nostdlib) */
@@ -2757,14 +2886,21 @@ int64_t faro_mutex_i64_add(FaroMutexI64 m, int64_t delta) {
     return next;
 }
 
-/* Waits for a message; other tasks of the thread go on meanwhile. The caller holds `mu`. */
-static void faro_chan_wait(pthread_cond_t *cond, pthread_mutex_t *mu, FaroWaiter **queue) {
+/* Waits for a message; other tasks of the thread go on meanwhile. The caller holds `mu`. False if the
+ * task may not wait any more. */
+static bool faro_chan_wait(pthread_cond_t *cond, pthread_mutex_t *mu, FaroWaiter **queue) {
     FaroLoop *l = faro_loop;
     if (l == NULL) {
         pthread_cond_wait(cond, mu);
-        return;
+        return true;
+    }
+    l->steps += 1u;
+    if (faro_fiber_is_over(l->cur)) {
+        return false;
     }
     faro_loop_open_pipe(l);
+    l->cur->queue = queue;
+    l->cur->queue_mu = mu;
     FaroWaiter self = { l, l->cur, NULL };
     while (*queue != NULL) {
         queue = &(*queue)->next;
@@ -2773,7 +2909,9 @@ static void faro_chan_wait(pthread_cond_t *cond, pthread_mutex_t *mu, FaroWaiter
     l->cur->fd = -1;
     pthread_mutex_unlock(mu);
     faro_loop_park(l);
+    l->cur->queue = NULL;
     pthread_mutex_lock(mu);
+    return true;
 }
 
 /* Wakes the first waiting task, or all. The caller holds the lock of the channel. */
@@ -2925,7 +3063,9 @@ bool faro_chan_i64_recv(FaroChanI64 c, int64_t *out) {
     }
     pthread_mutex_lock(&c.inner->mu);
     while (c.inner->len == 0u && !c.inner->closed) {
-        faro_chan_wait(&c.inner->not_empty, &c.inner->mu, &c.inner->waiting);
+        if (!faro_chan_wait(&c.inner->not_empty, &c.inner->mu, &c.inner->waiting)) {
+            break;
+        }
     }
     if (c.inner->len == 0u) {
         pthread_mutex_unlock(&c.inner->mu);
@@ -3095,7 +3235,9 @@ bool faro_chan_str_recv(FaroChanStr c, FaroStr *out) {
     }
     pthread_mutex_lock(&c.inner->mu);
     while (c.inner->len == 0u && !c.inner->closed) {
-        faro_chan_wait(&c.inner->not_empty, &c.inner->mu, &c.inner->waiting);
+        if (!faro_chan_wait(&c.inner->not_empty, &c.inner->mu, &c.inner->waiting)) {
+            break;
+        }
     }
     if (c.inner->len == 0u) {
         pthread_mutex_unlock(&c.inner->mu);
@@ -4865,6 +5007,7 @@ void faro_clock_sleep_ms(int64_t ms) {
         return;
     }
     if (faro_loop != NULL) {
+        faro_loop->steps += 1u;
         faro_loop_sleep(faro_loop, ms > INT64_MAX / 1000000 ? INT64_MAX : ms * 1000000);
         return;
     }
@@ -4974,7 +5117,7 @@ static void faro_net_share(int fd) {
     l->busy += 1u;
     if (l->busy >= 8u) {
         faro_loop_ready(l, l->cur);
-        faro_loop_poll(l);
+        faro_loop_poll(l, 0);
         faro_loop_park(l);
     }
 }

@@ -146,7 +146,7 @@ fn lw_add_kinds(prog: Program, inout cx: LwCx, t: str, depth: i64, inout out: Ve
         out.push(if ast_str_eq(t, "int") { TypeKind.TyI64 } else { TypeKind.TyF64 })
         return
     }
-    if depth > 8 || out.len() > 64 {
+    if depth > 8 || out.len() > (if cx.wasi { 250 } else { 64 }) {
         lw_fail(inout cx, tc_cat("uses `", t, "`, which has too many parts for this backend", "", "").as_str())
         return
     }
@@ -220,13 +220,16 @@ fn lw_elem(prog: Program, inout cx: LwCx, t: str) -> LwElem uses [Alloc] {
     let marks = cx.marks
     let mut inner: u64 = 0
     let mut i: usize = 0
-    while i < marks.len() && i < 64 {
+    let mut fits = true
+    while i < marks.len() {
         if marks[i] {
-            inner = inner | (1 << u64.from_usize(i))
+            // A map puts two more words before these, and the sign stays free.
+            fits = fits && i <= 60
+            inner = inner | (1 << u64.from_usize(if fits { i } else { 0 }))
         }
         i = i + 1
     }
-    if kinds.len() > 60 {
+    if !fits {
         lw_fail(inout cx, tc_cat("keeps `", t, "` in a collection, which has too many parts for this backend", "", "").as_str())
     }
     let is_byte = kinds.len() == 1 && kinds[0] == TypeKind.TyU8

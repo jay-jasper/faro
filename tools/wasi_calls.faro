@@ -285,7 +285,39 @@ fn main() uses [Alloc, Io] {
     let mut by_name: Map<String, i64> = Map.new()
     by_name["odd"] = halves(7).1.0
     by_name["odd"] = by_name["odd"] + 1
+    // More words than there are bits that say which of them are lists.
+    let four = Four(a: 1, b: 2, c: 3, d: 4)
+    let many = Sixteen(a: four, b: four, c: four, d: four)
+    let line = Wide(tags: ["a"], a: many, b: many, c: many, d: many, e: many)
+    let mut wide = [line, Wide(..line, tags: ["b", "c"])]
+    let was = wide
+    wide[0].tags.push("d")
+    wide[1].e.d.d = 7
+    println(f"{was[0].tags} {wide[0].tags} {wide[1].tags} {was[1].e.d.d} {wide[1].e.d.d} {wide[0].a.b.c}")
     println(f"{by_name["odd"]} {halves(8).1.1} {Money(..tea, cents: 5)}")
+}
+
+struct Wide {
+    tags: Vec<String>,
+    a: Sixteen,
+    b: Sixteen,
+    c: Sixteen,
+    d: Sixteen,
+    e: Sixteen,
+}
+
+struct Sixteen {
+    a: Four,
+    b: Four,
+    c: Four,
+    d: Four,
+}
+
+struct Four {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
 }
 
 struct Fade {

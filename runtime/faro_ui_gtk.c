@@ -4,6 +4,7 @@
 #define GDK_VERSION_MIN_REQUIRED GDK_VERSION_4_8
 #include "faro_ui.h"
 
+#include <glib-unix.h>
 #include <gtk/gtk.h>
 
 static FaroUiTable table;
@@ -23,6 +24,23 @@ static char *own_board;
 static int64_t size_told;
 /* Whether the program itself changes a control, which is no event. */
 static bool is_writing;
+static FaroUiTasks tasks;
+/* Rings when a task has slept enough; only while the window shows. */
+static guint alarm_clock;
+
+static gboolean alarm_rings(gpointer data);
+
+/* A task can have begun to sleep. */
+static void set_alarm(void) {
+    if (alarm_clock != 0) {
+        g_source_remove(alarm_clock);
+        alarm_clock = 0;
+    }
+    int64_t ns = loop == NULL ? -1 : faro_loop_next();
+    if (ns >= 0) {
+        alarm_clock = g_timeout_add((guint)MIN((ns + 999999) / 1000000, 1000000000), alarm_rings, NULL);
+    }
+}
 
 static void tell(int64_t id, int64_t event, FaroStr text, int64_t num) {
     if (on_event != NULL) {
@@ -30,6 +48,30 @@ static void tell(int64_t id, int64_t event, FaroStr text, int64_t num) {
     } else {
         faro_str_drop(text);
     }
+    set_alarm();
+}
+
+static void run_tasks(void) {
+    if (faro_loop_turn(0)) {
+        tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
+    } else {
+        set_alarm();
+    }
+}
+
+static gboolean alarm_rings(gpointer data) {
+    (void)data;
+    alarm_clock = 0;
+    run_tasks();
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean poller_ready(gint poller, GIOCondition what, gpointer data) {
+    (void)poller;
+    (void)what;
+    (void)data;
+    run_tasks();
+    return G_SOURCE_CONTINUE;
 }
 
 static int64_t pack(int width, int height) {
@@ -130,9 +172,61 @@ static void picked(GtkWidget *v, gpointer id) {
     }
 }
 
+/* Since GTK 4.22 a list always has a chosen option, so nothing chosen is an empty one before the others. */
+static int blanks(GtkWidget *list) {
+    return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(list), "faro-blanks"));
+}
+
+static void set_blanks(GtkWidget *list, int want) {
+    static const char *const blank[] = {"", NULL};
+    GListModel *all = gtk_drop_down_get_model(GTK_DROP_DOWN(list));
+    if (all != NULL && blanks(list) != want) {
+        gtk_string_list_splice(GTK_STRING_LIST(all), 0, (guint)blanks(list), want == 0 ? NULL : blank);
+        g_object_set_data(G_OBJECT(list), "faro-blanks", GINT_TO_POINTER(want));
+    }
+}
+
+static gboolean drop_blank(gpointer id) {
+    FaroUiSlot *slot = faro_ui_slot(&table, id_of(id));
+    if (slot != NULL && gtk_drop_down_get_selected(GTK_DROP_DOWN(slot->control)) > 0) {
+        is_writing = true;
+        set_blanks(slot->control, 0);
+        is_writing = false;
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void picked_option(GtkWidget *v, GParamSpec *what, gpointer id) {
     (void)what;
-    picked(v, id);
+    if (is_writing) {
+        return;
+    }
+    if (blanks(v) > 0) {
+        /* The list is still at work with the choice. */
+        g_idle_add_full(G_PRIORITY_HIGH, drop_blank, id, NULL);
+    }
+    if (faro_ui_num_of(id_of(id), FARO_UI_P_VALUE) >= 0) {
+        picked(v, id);
+    }
+}
+
+static gboolean tell_moved(gpointer id) {
+    FaroUiSlot *slot = faro_ui_slot(&table, id_of(id));
+    if (slot != NULL) {
+        GtkAdjustment *at = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(slot->control));
+        tell(id_of(id), FARO_UI_E_SCROLLED, faro_str_static("", 0), (int64_t)gtk_adjustment_get_value(at));
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void moved(GtkAdjustment *at, gpointer id) {
+    (void)at;
+    if (loop == NULL) {
+        (void)tell_moved(id);
+    } else {
+        /* It can be GTK that places things now, and nothing may change meanwhile. */
+        g_idle_add_full(G_PRIORITY_HIGH, tell_moved, id, NULL);
+    }
 }
 
 /* What an input method does with a field: nobody may disturb it while it puts letters together. */
@@ -226,14 +320,21 @@ void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler ha
     size_told = pack((int)width, (int)height);
     on_event = handler;
     event_env = env;
+    faro_ui_tasks_begin(&tasks);
 }
 
 void faro_ui_loop(void) {
     loop = g_main_loop_new(NULL, FALSE);
+    guint poller = tasks.poller < 0 ? 0 : g_unix_fd_add(tasks.poller, G_IO_IN, poller_ready, NULL);
+    set_alarm();
     gtk_window_present(GTK_WINDOW(window));
     g_main_loop_run(loop);
     g_main_loop_unref(loop);
     loop = NULL;
+    set_alarm();
+    if (poller != 0) {
+        g_source_remove(poller);
+    }
 }
 
 void faro_ui_close(void) {
@@ -244,6 +345,7 @@ void faro_ui_close(void) {
     content = NULL;
     menu_bar = NULL;
     keys = NULL;
+    faro_ui_tasks_end(&tasks);
     g_clear_object(&actions);
     g_clear_pointer(&own_board, g_free);
     faro_ui_ask_free(waiting);
@@ -495,6 +597,7 @@ void faro_ui_create(int64_t id, int64_t kind, int64_t parent) {
         gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(v), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(v), inside);
         g_object_set_data(G_OBJECT(v), "faro-inside", inside);
+        g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v)), "value-changed", G_CALLBACK(moved), data);
     }
     GtkWidget *box = parent == 0 ? content : g_object_get_data(G_OBJECT(control_of(parent)), "faro-inside");
     gtk_box_append(GTK_BOX(box), v);
@@ -526,6 +629,7 @@ void faro_ui_set_text(int64_t id, int64_t prop, FaroStr text) {
         }
         is_writing = true;
         gtk_drop_down_set_model(GTK_DROP_DOWN(v), G_LIST_MODEL(all));
+        g_object_set_data(G_OBJECT(v), "faro-blanks", NULL);
         is_writing = false;
         g_object_unref(all);
     } else if (kind == FARO_UI_IMAGE) {
@@ -585,7 +689,12 @@ static void set_tone(GtkWidget *v, int64_t kind, int64_t tone) {
 void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
     GtkWidget *v = control_of(id);
     int64_t kind = faro_ui_slot(&table, id)->kind;
-    if (prop == FARO_UI_P_CONTENT) {
+    if (prop == FARO_UI_P_FOCUS) {
+        GtkWidget *has_it = gtk_window_get_focus(GTK_WINDOW(window));
+        if (has_it != NULL && (has_it == v || gtk_widget_is_ancestor(has_it, v))) {
+            gtk_window_set_focus(GTK_WINDOW(window), NULL);
+        }
+    } else if (prop == FARO_UI_P_CONTENT) {
         GtkWidget *inside = g_object_get_data(G_OBJECT(v), "faro-inside");
         g_object_set_qdata(G_OBJECT(inside), height_key(), GINT_TO_POINTER((int)value));
         gtk_widget_queue_resize(inside);
@@ -598,7 +707,8 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
     } else if (prop == FARO_UI_P_VALUE) {
         is_writing = true;
         if (kind == FARO_UI_SELECT) {
-            gtk_drop_down_set_selected(GTK_DROP_DOWN(v), value < 0 ? GTK_INVALID_LIST_POSITION : (guint)value);
+            set_blanks(v, value < 0);
+            gtk_drop_down_set_selected(GTK_DROP_DOWN(v), value < 0 ? 0 : (guint)value);
         } else if (kind == FARO_UI_SLIDER) {
             gtk_range_set_value(GTK_RANGE(v), (double)value);
         } else {
@@ -662,6 +772,10 @@ void faro_ui_remove(int64_t id) {
     gtk_box_remove(GTK_BOX(gtk_widget_get_parent(v)), v);
 }
 
+void faro_ui_spawn(FaroUiHandler handler, void *env) {
+    faro_ui_tasks_spawn(&tasks, handler, env);
+}
+
 /* ---- For tests. */
 
 void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {
@@ -686,13 +800,31 @@ void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {
         g_free(name);
         return;
     }
+    if (event == FARO_UI_E_WAIT) {
+        int64_t end = faro_clock_monotonic_ns() + num * 1000000;
+        for (int64_t left = num * 1000000; left > 0; left = end - faro_clock_monotonic_ns()) {
+            if (faro_loop_turn(left)) {
+                tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
+            }
+        }
+        return;
+    }
     GtkWidget *v = control_of(id);
+    if (event == FARO_UI_E_SCROLLED) {
+        /* A window that nobody sees does not tell the bar how much there is. */
+        GtkAllocation *frame = g_object_get_qdata(G_OBJECT(v), frame_key());
+        double page = frame == NULL ? 0 : frame->height;
+        gtk_adjustment_configure(
+            gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v)), (double)num, 0,
+            (double)faro_ui_num_of(id, FARO_UI_P_CONTENT), 1, page, page);
+        return;
+    }
     if (!gtk_widget_get_sensitive(v)) {
         return;
     }
     int64_t kind = faro_ui_slot(&table, id)->kind;
     if (event == FARO_UI_E_PICKED && kind == FARO_UI_SELECT) {
-        gtk_drop_down_set_selected(GTK_DROP_DOWN(v), (guint)num);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(v), (guint)(num + blanks(v)));
     } else if (event == FARO_UI_E_PICKED) {
         gtk_range_set_value(GTK_RANGE(v), (double)num);
     } else if (event == FARO_UI_E_TEXT && kind == FARO_UI_AREA) {
@@ -754,6 +886,9 @@ FaroStr faro_ui_text_of(int64_t id, int64_t prop) {
 }
 
 int64_t faro_ui_num_of(int64_t id, int64_t prop) {
+    if (id == 0) {
+        return tasks.scope != NULL && !faro_task_scope_is_cancelled(tasks.scope);
+    }
     GtkWidget *v = control_of(id);
     if (prop == FARO_UI_P_ENABLED) {
         return gtk_widget_get_sensitive(v);
@@ -761,7 +896,7 @@ int64_t faro_ui_num_of(int64_t id, int64_t prop) {
     int64_t kind = faro_ui_slot(&table, id)->kind;
     if (prop == FARO_UI_P_VALUE && kind == FARO_UI_SELECT) {
         guint at = gtk_drop_down_get_selected(GTK_DROP_DOWN(v));
-        return at == GTK_INVALID_LIST_POSITION ? -1 : (int64_t)at;
+        return at == GTK_INVALID_LIST_POSITION ? -1 : (int64_t)at - blanks(v);
     }
     if (prop == FARO_UI_P_VALUE && kind == FARO_UI_SLIDER) {
         double value = gtk_range_get_value(GTK_RANGE(v));

@@ -1,0 +1,122 @@
+fn slow_double(n: i64) -> i64 uses [Async, Clock] {
+    Clock.sleep_ms(20).await
+    return n * 2
+}
+
+@test
+fn test_tasks_wait_while_the_window_goes_on() {
+    let state = Ui.signal("idle")
+    let clicks = Ui.signal(0)
+    let t = ui_test(App(title: "Tasks", width: 300, height: 200), || column([
+                text(Ui.read(state)),
+                text(f"Clicks {Ui.read(clicks)}"),
+                button("Click", || Ui.update(clicks, |n| n + 1)),
+                button("Load", || ui_spawn(|| {
+                            Ui.set(state, "loading")
+                            let n = slow_double(21).await
+                            Ui.set(state, f"got {n}")
+                })),
+                button("Count", || ui_spawn(|| {
+                            let c = ChanI64.new()
+                            // Another thread counts, and the window hears of it.
+                            task.scope(|s| {
+                                    s.spawn_parallel(|| {
+                                            let mut sum: i64 = 0
+                                            for i in 0..1000 {
+                                                sum = sum + i
+                                            }
+                                            let _ = c.send(sum)
+                                    })
+                                    s.spawn(|| {
+                                            match c.recv().await {
+                                                Some(sum) => Ui.set(state, f"sum {sum}"),
+                                                None => Ui.set(state, "nothing"),
+                                            }
+                                    })
+                            }).await
+                })),
+    ]))
+    t.press("Load")
+    assert(t.has("loading"))
+    t.press("Click")
+    assert(t.has("Clicks 1"))
+    t.wait_for("got 42")
+    t.press("Count")
+    t.wait_for("sum 499500")
+    t.close()
+    Ui.dispose(state)
+    Ui.dispose(clicks)
+}
+
+@test
+fn test_tasks_end_with_the_window() {
+    let ended = Ui.signal("")
+    let never = ChanI64.new()
+    let t = ui_test(App(title: "Tasks", width: 300, height: 200), || text(Ui.read(ended)))
+    ui_spawn(|| {
+            while ui_is_open() {
+                Clock.sleep_ms(3600000).await
+            }
+            Ui.update(ended, |s| f"{s} clock")
+    })
+    ui_spawn(|| {
+            match never.recv().await {
+                Some(_) => {},
+                None => Ui.update(ended, |s| f"{s} channel"),
+            }
+            // Too late for others.
+            ui_spawn(|| Ui.set(ended, "wrong"))
+    })
+    ui_spawn(|| {
+            // A task inside of a task.
+            task.scope(|s| {
+                    s.spawn(|| Clock.sleep_ms(3600000).await)
+            }).await
+            Ui.update(ended, |s| f"{s} scope")
+    })
+    match Net.tcp_listen("127.0.0.1", 0) {
+        Ok(socket) => {
+            ui_spawn(|| {
+                    match Net.tcp_accept(socket) {
+                        Ok(_) => {},
+                        Err(_) => Ui.update(ended, |s| f"{s} network"),
+                    }
+                    Net.tcp_close(socket)
+            })
+        },
+        Err(_) => panic("no port"),
+    }
+    let start = Clock.monotonic_ns()
+    t.close()
+    assert(Clock.monotonic_ns() - start < 2000000000)
+    for part in ["clock", "channel", "scope", "network"] {
+        assert(Ui.read(ended).contains(part))
+    }
+    Ui.dispose(ended)
+}
+
+@test
+fn test_a_long_list_makes_only_what_shows() {
+    let marked = Ui.signal(-1)
+    let t = ui_test(App(title: "List", width: 300, height: 400), || list(100000, 24, |i| row([
+                    text(if Ui.read(marked) == i { f"Row {i} marked" } else { f"Row {i}" }).grow(1),
+                    button(f"Mark {i}", || Ui.set(marked, i)),
+        ])).label("Rows"))
+    assert(t.has("Row 0") && t.count() < 100)
+    t.scroll_to("Rows", 1200000)
+    assert(t.has("Row 50000") && !t.has("Row 0") && t.count() < 100)
+    t.press("Mark 50003")
+    assert(t.has("Row 50003 marked") && t.has("Row 50000"))
+    // A person who scrolls through all of it.
+    let start = Clock.monotonic_ns()
+    let mut top: i64 = 0
+    for _ in 0..200 {
+        top = top + 12000
+        t.scroll_to("Rows", top)
+    }
+    let each_us = (Clock.monotonic_ns() - start) / 200000
+    println(f"{each_us} us for a jump to other rows")
+    assert(t.has("Row 99999") && t.count() < 100)
+    t.close()
+    Ui.dispose(marked)
+}

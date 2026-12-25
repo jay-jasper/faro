@@ -19,7 +19,7 @@ fn ui_push_box(inout out: StringBuilder, v: View, name: str) uses [Alloc] {
         out.push_str(f" style=\"gap:{v.gap_px}px;padding:{v.pad_px}px;flex-grow:{v.share}\"")
     }
     out.push_str(">")
-    for c in v.children {
+    for c in ui_all_children(v) {
         ui_push_html(inout out, c)
     }
     out.push_str("</div>")
@@ -45,6 +45,7 @@ fn ui_push_html(inout out: StringBuilder, v: View) uses [Alloc] {
         ViewKind.Stack => ui_push_box(inout out, v, "stack"),
         ViewKind.Spacer => ui_push_box(inout out, v, "spacer"),
         ViewKind.Scroll => ui_push_box(inout out, v, "scroll"),
+        ViewKind.List(_, _, _) => ui_push_box(inout out, v, "scroll"),
         ViewKind.Text(s) => {
             let tag = match v.text_style {
                 TextStyle.Body => "p",

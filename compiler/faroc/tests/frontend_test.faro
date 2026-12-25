@@ -3280,6 +3280,8 @@ fn test_arms_and_values_without_use() {
         ("fn f(n: i64) { n == 5 }", "E_UNUSED_VALUE: nothing uses"),
         ("fn f(n: i64) { n }", "E_UNUSED_VALUE: nothing uses"),
         ("fn f(a: i64, a: i64) { }", "E_DUPLICATE_DEF: duplicate parameter a"),
+        ("fn g(f: fn(i64) -> i64) -> i64 { return f(1) }\nfn h(n: i64) -> i64 { return n }\nfn f() -> i64 { return g(|i| { h(i) }) }", "E_MISSING_RETURN: this closure"),
+        ("fn g(f: fn(i64) -> i64) -> i64 { return f(1) }\nfn f() -> i64 { return g(|i| { if i > 0 { return i } }) }", "E_MISSING_RETURN: this closure"),
     ]
     for (code, want) in wrong {
         let json = helper_check_json(code)

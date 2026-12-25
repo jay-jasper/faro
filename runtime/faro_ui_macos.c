@@ -12,6 +12,7 @@ extern id const NSFontTextStyleTitle1;
 extern id const NSFontTextStyleHeadline;
 extern id const NSFontTextStyleCaption1;
 extern id const NSPasteboardTypeString;
+extern id const NSViewBoundsDidChangeNotification;
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
@@ -32,6 +33,9 @@ static id menu_items;
 static id own_board;
 static FaroUiAsk *waiting;
 static bool is_shown;
+static FaroUiTasks tasks;
+/* Rings when a task has slept enough; only while the window shows. */
+static CFRunLoopTimerRef alarm_clock;
 
 /* ---- Messages. A call needs the exact C types of the method, so there is one function for each. */
 
@@ -90,12 +94,43 @@ static FaroStr from_ns(id s) {
     return bytes == NULL ? faro_str_static("", 0) : faro_str_from_bytes(bytes, strlen(bytes));
 }
 
+/* A task can have begun to sleep. */
+static void set_alarm(void) {
+    if (alarm_clock != NULL) {
+        int64_t ns = faro_loop_next();
+        CFRunLoopTimerSetNextFireDate(alarm_clock, CFAbsoluteTimeGetCurrent() + (ns < 0 ? 1e9 : (double)ns / 1e9));
+    }
+}
+
 static void tell(int64_t id, int64_t event, FaroStr text, int64_t num) {
     if (on_event != NULL) {
         (void)on_event(event_env, id, event, text, num);
     } else {
         faro_str_drop(text);
     }
+    set_alarm();
+}
+
+static void run_tasks(void) {
+    void *pool = objc_autoreleasePoolPush();
+    if (faro_loop_turn(0)) {
+        tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
+    } else {
+        set_alarm();
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+static void alarm_rings(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    run_tasks();
+}
+
+static void poller_ready(CFFileDescriptorRef poller, CFOptionFlags what, void *info) {
+    (void)info;
+    run_tasks();
+    CFFileDescriptorEnableCallBacks(poller, what);
 }
 
 static int64_t pack(CGSize s) {
@@ -159,6 +194,20 @@ static void area_changed(id self, SEL cmd, id note) {
         FaroUiSlot slot = table.slots[i];
         if (slot.kind == FARO_UI_AREA && slot.control != NULL && msg(slot.control, "documentView") == editor) {
             tell(slot.id, FARO_UI_E_TEXT, from_ns(msg(editor, "string")), 0);
+            return;
+        }
+    }
+}
+
+static void inside_moved(id self, SEL cmd, id note) {
+    (void)self;
+    (void)cmd;
+    id clip = msg(note, "object");
+    id v = msg(clip, "superview");
+    for (size_t i = 0; i < table.len; i++) {
+        FaroUiSlot slot = table.slots[i];
+        if (slot.control != NULL && slot.control == (void *)v) {
+            tell(slot.id, FARO_UI_E_SCROLLED, faro_str_static("", 0), (int64_t)msg_get_rect(clip, "bounds").origin.y);
             return;
         }
     }
@@ -260,6 +309,7 @@ static void make_classes(void) {
     add_method(t, "textDidChange:", (IMP)area_changed, "v@:@");
     add_method(t, "controlTextDidChange:", (IMP)text_changed, "v@:@");
     add_method(t, "control:textView:doCommandBySelector:", (IMP)field_command, "c@:@@:");
+    add_method(t, "moved:", (IMP)inside_moved, "v@:@");
     add_method(t, "windowDidResize:", (IMP)window_resized, "v@:@");
     add_method(t, "windowWillClose:", (IMP)window_closes, "v@:@");
     add_method(t, "applicationShouldTerminate:", (IMP)wants_to_quit, "Q@:@");
@@ -356,6 +406,7 @@ void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler ha
     msg_id(window, "setDelegate:", target);
     on_event = handler;
     event_env = env;
+    faro_ui_tasks_begin(&tasks);
     faro_ui_menus(faro_str_static("", 0));
     objc_autoreleasePoolPop(pool);
 }
@@ -368,7 +419,26 @@ void faro_ui_loop(void) {
     msg_id(window, "makeKeyAndOrderFront:", NULL);
     msg_bool(app, "activateIgnoringOtherApps:", true);
     is_shown = true;
+    /* Repeats, so that it stays good after it rings; set_alarm says when. */
+    alarm_clock = CFRunLoopTimerCreate(NULL, 0, 1e9, 0, 0, alarm_rings, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), alarm_clock, kCFRunLoopCommonModes);
+    set_alarm();
+    CFFileDescriptorRef poller = NULL;
+    if (tasks.poller >= 0) {
+        poller = CFFileDescriptorCreate(NULL, tasks.poller, false, poller_ready, NULL);
+        CFRunLoopSourceRef source = CFFileDescriptorCreateRunLoopSource(NULL, poller, 0);
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+        CFRelease(source);
+        CFFileDescriptorEnableCallBacks(poller, kCFFileDescriptorReadCallBack);
+    }
     msg(app, "run");
+    if (poller != NULL) {
+        CFFileDescriptorInvalidate(poller);
+        CFRelease(poller);
+    }
+    CFRunLoopTimerInvalidate(alarm_clock);
+    CFRelease(alarm_clock);
+    alarm_clock = NULL;
     is_shown = false;
     objc_autoreleasePoolPop(pool);
 }
@@ -380,6 +450,8 @@ void faro_ui_close(void) {
     msg_id(window, "setDelegate:", NULL);
     msg_id(msg(cls("NSApplication"), "sharedApplication"), "setDelegate:", NULL);
     msg(window, "close");
+    faro_ui_tasks_end(&tasks);
+    msg_id(msg(cls("NSNotificationCenter"), "defaultCenter"), "removeObserver:", target);
     msg(content, "release");
     msg(window, "release");
     msg(target, "release");
@@ -436,9 +508,11 @@ void faro_ui_copy(FaroStr text) {
 void faro_ui_paste(FaroUiHandler handler, void *env) {
     void *pool = objc_autoreleasePoolPush();
     id s = msg_id(board(), "stringForType:", NSPasteboardTypeString);
-    (void)handler(env, 0, 0, s == NULL ? faro_str_static("", 0) : from_ns(s), 1);
-    tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
+    FaroStr text = s == NULL ? faro_str_static("", 0) : from_ns(s);
+    /* A handler that waits must not do it inside of the pool, which belongs to the thread. */
     objc_autoreleasePoolPop(pool);
+    (void)handler(env, 0, 0, text, 1);
+    tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
 }
 
 /* ---- The controls. */
@@ -476,6 +550,9 @@ void faro_ui_create(int64_t id_, int64_t kind, int64_t parent) {
         msg_id(v, "setDelegate:", target);
     } else if (kind == FARO_UI_SCROLL) {
         v = make_scroll();
+        CALL(void, id, SEL, id, id)(
+            msg(cls("NSNotificationCenter"), "defaultCenter"), sel_registerName("addObserver:selector:name:object:"), target,
+            sel_registerName("moved:"), NSViewBoundsDidChangeNotification, msg(v, "contentView"));
     } else if (kind == FARO_UI_AREA) {
         v = msg(cls("NSTextView"), "scrollableTextView");
         id editor = msg(v, "documentView");
@@ -500,8 +577,15 @@ void faro_ui_create(int64_t id_, int64_t kind, int64_t parent) {
         msg_int(v, "setImageScaling:", 3);
         msg_bool(v, "setAccessibilityElement:", false);
     } else {
-        const char *name = kind == FARO_UI_BUTTON ? "buttonWithTitle:target:action:" : "checkboxWithTitle:target:action:";
-        v = CALL(id, id, id, SEL)(cls("NSButton"), sel_registerName(name), none, target, sel_registerName("used:"));
+        /* `buttonWithTitle:target:action:` does the same, but also measures the button, which takes long. */
+        v = msg(CALL(id, CGRect)(msg(cls("NSButton"), "alloc"), sel_registerName("initWithFrame:"), CGRectMake(0, 0, 0, 0)), "autorelease");
+        msg_int(v, "setButtonType:", kind == FARO_UI_BUTTON ? 7 : 3);
+        if (kind == FARO_UI_BUTTON) {
+            msg_int(v, "setBezelStyle:", 1);
+        }
+        msg_id(v, "setTitle:", none);
+        msg_id(v, "setTarget:", target);
+        CALL(void, SEL)(v, sel_registerName("setAction:"), sel_registerName("used:"));
     }
     if (kind != FARO_UI_SCROLL && kind != FARO_UI_AREA && kind != FARO_UI_PROGRESS) {
         msg_int(v, "setTag:", (long)id_);
@@ -555,7 +639,11 @@ void faro_ui_set_num(int64_t id_, int64_t prop, int64_t value) {
     void *pool = objc_autoreleasePoolPush();
     id v = control_of(id_);
     int64_t kind = faro_ui_slot(&table, id_)->kind;
-    if (prop == FARO_UI_P_CONTENT) {
+    if (prop == FARO_UI_P_FOCUS) {
+        if (msg(window, "firstResponder") == v) {
+            msg_id(window, "makeFirstResponder:", NULL);
+        }
+    } else if (prop == FARO_UI_P_CONTENT) {
         id inside = msg(v, "documentView");
         CGSize size = {msg_get_rect(v, "frame").size.width, (double)value};
         CALL(void, CGSize)(inside, sel_registerName("setFrameSize:"), size);
@@ -641,6 +729,10 @@ void faro_ui_remove(int64_t id_) {
     objc_autoreleasePoolPop(pool);
 }
 
+void faro_ui_spawn(FaroUiHandler handler, void *env) {
+    faro_ui_tasks_spawn(&tasks, handler, env);
+}
+
 /* ---- For tests. */
 
 void faro_ui_poke(int64_t id_, int64_t event, FaroStr text, int64_t num) {
@@ -666,9 +758,21 @@ void faro_ui_poke(int64_t id_, int64_t event, FaroStr text, int64_t num) {
         objc_autoreleasePoolPop(pool);
         return;
     }
+    if (event == FARO_UI_E_WAIT) {
+        int64_t end = faro_clock_monotonic_ns() + num * 1000000;
+        for (int64_t left = num * 1000000; left > 0; left = end - faro_clock_monotonic_ns()) {
+            if (faro_loop_turn(left)) {
+                tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
     id v = control_of(id_);
     int64_t kind = faro_ui_slot(&table, id_)->kind;
-    if (event == FARO_UI_E_TEXT && kind == FARO_UI_AREA) {
+    if (event == FARO_UI_E_SCROLLED) {
+        CALL(void, CGPoint)(msg(v, "documentView"), sel_registerName("scrollPoint:"), CGPointMake(0, (double)num));
+    } else if (event == FARO_UI_E_TEXT && kind == FARO_UI_AREA) {
         id editor = msg(v, "documentView");
         Range all = {0, (unsigned long)msg_get(msg(editor, "string"), "length")};
         CALL(void, id, Range)(editor, sel_registerName("insertText:replacementRange:"), to_ns(text), all);
@@ -712,6 +816,9 @@ FaroStr faro_ui_text_of(int64_t id_, int64_t prop) {
 }
 
 int64_t faro_ui_num_of(int64_t id_, int64_t prop) {
+    if (id_ == 0) {
+        return tasks.scope != NULL && !faro_task_scope_is_cancelled(tasks.scope);
+    }
     void *pool = objc_autoreleasePoolPush();
     id v = control_of(id_);
     int64_t out = 0;

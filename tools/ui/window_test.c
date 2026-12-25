@@ -10,13 +10,15 @@
 
 static int n_text;
 static int n_submitted;
+static int n_again;
+static int n_slept;
+static int64_t scrolled_to = -1;
 static char last[64];
 static bool was_visible;
 
 static FaroUnit heard(void *env, int64_t id, int64_t event, FaroStr text, int64_t num) {
     (void)env;
     (void)id;
-    (void)num;
     if (event == FARO_UI_E_TEXT) {
         n_text++;
         size_t n = text.len < sizeof(last) - 1 ? text.len : sizeof(last) - 1;
@@ -24,8 +26,28 @@ static FaroUnit heard(void *env, int64_t id, int64_t event, FaroStr text, int64_
         last[n] = 0;
     } else if (event == FARO_UI_E_SUBMITTED) {
         n_submitted++;
+    } else if (event == FARO_UI_E_AGAIN) {
+        n_again++;
+    } else if (event == FARO_UI_E_SCROLLED) {
+        scrolled_to = num;
     }
     faro_str_drop(text);
+    return (FaroUnit){0};
+}
+
+/* A task that waits twice for a short time, and then for longer than the window is there. */
+static FaroUnit sleeps(void *env, int64_t id, int64_t event, FaroStr text, int64_t num) {
+    (void)env;
+    (void)id;
+    (void)event;
+    (void)num;
+    faro_str_drop(text);
+    for (int i = 0; i < 2; i++) {
+        faro_clock_sleep_ms(50);
+        n_slept++;
+    }
+    faro_clock_sleep_ms(3600000);
+    n_slept = -n_slept;
     return (FaroUnit){0};
 }
 
@@ -268,9 +290,21 @@ static void test_show(void) {
     faro_ui_set_num(20000 + FARO_UI_SCROLL, FARO_UI_P_CONTENT, 500);
     faro_ui_place(20010, 0, 0, 100, 500);
     faro_ui_menus(c("File\n\tOpen\to\t1\n\t\t\t0\n\tClose\tW\t0\nView\n\tLarger\t+\t1"));
+    faro_ui_spawn(sleeps, NULL);
     quit_soon();
     faro_ui_loop();
     check(was_visible, "a window shows, and the program goes on after it closes");
+    check(n_slept == 2, "a task goes on while the system waits for events");
+    check(n_again == 2, "and nothing runs without a reason");
+}
+
+static void test_scroll(void) {
+    faro_ui_create(30000, FARO_UI_SCROLL, 0);
+    faro_ui_place(30000, 0, 0, 200, 100);
+    faro_ui_set_num(30000, FARO_UI_P_CONTENT, 2400000);
+    faro_ui_poke(30000, FARO_UI_E_SCROLLED, c(""), 1200000);
+    check(scrolled_to == 1200000, "scrolling is an event");
+    faro_ui_remove(30000);
 }
 
 int main(void) {
@@ -278,9 +312,11 @@ int main(void) {
     test_composing(FARO_UI_FIELD);
     test_composing(FARO_UI_AREA);
     test_many();
+    test_scroll();
     if (getenv("FARO_UI_SHOW") != NULL) {
         test_show();
     }
     faro_ui_close();
+    check(n_slept <= 0, "the tasks end with the window");
     return 0;
 }

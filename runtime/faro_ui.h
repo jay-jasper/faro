@@ -31,7 +31,9 @@ enum {
     FARO_UI_P_ITEMS,
     FARO_UI_P_VALUE,
     FARO_UI_P_LOW,
-    FARO_UI_P_HIGH
+    FARO_UI_P_HIGH,
+    /* Only 0: takes the keyboard away from the control, if it has it. */
+    FARO_UI_P_FOCUS
 };
 enum {
     FARO_UI_E_PRESSED,
@@ -44,7 +46,11 @@ enum {
     /* The state can be another one, so show it again. */
     FARO_UI_E_AGAIN,
     /* Only for faro_ui_poke. */
-    FARO_UI_E_ANSWER
+    FARO_UI_E_ANSWER,
+    /* `num` is how much of the inside is above what shows. */
+    FARO_UI_E_SCROLLED,
+    /* Only for faro_ui_poke: lets the tasks run for `num` milliseconds. */
+    FARO_UI_E_WAIT
 };
 enum { FARO_UI_ALERT, FARO_UI_CONFIRM, FARO_UI_OPEN, FARO_UI_SAVE };
 
@@ -75,9 +81,12 @@ void faro_ui_ask(int64_t kind, FaroStr title, FaroStr detail, FaroStr yes, FaroS
 /* While the window does not show, the clipboard is one of this program only. */
 void faro_ui_copy(FaroStr text);
 void faro_ui_paste(FaroUiHandler handler, void *env);
+/* Runs `handler` as a task of the window, which ends with it. */
+void faro_ui_spawn(FaroUiHandler handler, void *env);
 /* For tests: does what a person would do, and says what the control shows. */
 void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num);
 FaroStr faro_ui_text_of(int64_t id, int64_t prop);
+/* The number 0 is the window: 1 while it is open. */
 int64_t faro_ui_num_of(int64_t id, int64_t prop);
 /* How many controls there are. */
 int64_t faro_ui_count(void);
@@ -182,6 +191,48 @@ static inline void faro_ui_ask_free(FaroUiAsk *a) {
     }
 }
 
+/* ---- The tasks of the window. */
+typedef struct {
+    FaroTaskScope *scope;
+    /* Can be read when a task can go on; -1 if there is no such thing. */
+    int poller;
+} FaroUiTasks;
+
+typedef struct {
+    FaroUiHandler handler;
+    void *env;
+} FaroUiJob;
+
+static inline void faro_ui_job_drop(void *job) {
+    faro_rc_dec(((FaroUiJob *)job)->env);
+}
+
+static inline void faro_ui_job_run(void *raw) {
+    FaroUiJob *job = raw;
+    (void)job->handler(job->env, 0, 0, faro_str_static("", 0), 1);
+}
+
+static inline void faro_ui_tasks_begin(FaroUiTasks *t) {
+    t->scope = faro_task_scope_begin();
+    t->poller = faro_loop_hold();
+}
+
+static inline void faro_ui_tasks_spawn(FaroUiTasks *t, FaroUiHandler handler, void *env) {
+    if (t->scope == NULL) {
+        faro_trap("ui", "ui_spawn needs an open window", __FILE__, (uint32_t)__LINE__);
+    }
+    FaroUiJob *job = faro_rc_alloc(sizeof(FaroUiJob), FARO_TAG_CLOSURE, faro_ui_job_drop);
+    faro_rc_inc(env);
+    *job = (FaroUiJob){handler, env};
+    faro_task_scope_spawn(t->scope, faro_ui_job_run, job);
+}
+
+static inline void faro_ui_tasks_end(FaroUiTasks *t) {
+    faro_task_scope_finish(t->scope);
+    t->scope = NULL;
+    faro_loop_release();
+}
+
 /* The next part of `*rest` up to `end`, which goes. */
 static inline FaroStr faro_ui_cut(FaroStr *rest, char end) {
     const char *at = rest->len == 0 ? NULL : memchr(rest->data, end, rest->len);
@@ -272,6 +323,11 @@ static inline void faro_ui_copy(FaroStr text) {
     faro_ui_none();
 }
 static inline void faro_ui_paste(FaroUiHandler handler, void *env) {
+    (void)handler;
+    (void)env;
+    faro_ui_none();
+}
+static inline void faro_ui_spawn(FaroUiHandler handler, void *env) {
     (void)handler;
     (void)env;
     faro_ui_none();

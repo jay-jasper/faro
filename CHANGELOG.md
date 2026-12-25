@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `std/ui` has a new model: a function gives a `View`, buttons and fields have closures, and the state is in `Signal`s. `Screen` compares two views and tells a `Backend` only what changed. It replaces `UiTree`, `SignalI64` and `SignalStr`. HTML and terminal output work with it; windows come next.
 - `ui_run` opens a window with the controls of the system, on macOS and (with GTK 4) on Linux: text, buttons, text fields, checkboxes and scrolling, with input methods, menus for copy and paste, and labels for screen readers. `ui_test` uses the same controls in a test without showing them. Other programs are not linked with the window system. `examples/todo` is a program with a window.
 - More for `std/ui`: `text_area`, `select`, `slider`, `progress` and `image`; menus with shortcuts; `ui_alert`, `ui_confirm`, `ui_open_file` and `ui_save_file`; `ui_copy` and `ui_paste`.
+- `ui_spawn` runs a task beside the window, for the network and for times; the tasks end with the window. `list` scrolls through any number of rows and makes only those that show.
 - Warnings: `faroc check` lists them in `warnings` and still says `ok`, and editors show them. The first one is `W_NO_LABEL`, for a control that a screen reader has no name for.
 - `Signal` and `Ui` work in WASI programs.
 - `for x in it` works for every type with `next(inout self) -> Option<T>`. After `in`, a list or a range in parentheses can have `.enumerate()`, `.rev()`, `.step(n)` and `.zip(other)`; none of them makes a new list.
@@ -130,6 +131,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` reports `SKIPPED` instead of `FAILED` when the counterexample depends on something it does not model.
 
 ### Fixed
+- A closure with a body in `{ }` that does not return a value on every way is an error (`E_MISSING_RETURN`); it stopped the program when it ran.
+- WASI programs can keep structs of more than 60 words in a list or map.
 - Several parameters of a function or closure can be `_`; that was broken C.
 - A method of an `impl` with other parameters or another result than its trait is an error (`E_TRAIT_SIGNATURE`). Nothing noticed before.
 - `faroc verify` called values a counterexample that cannot occur, when a contract compared lists or used a function with a loop. It knows what `==` of lists means now, and skips the other case.

@@ -149,7 +149,10 @@ fn some_view(inout d: Dice, depth: i64) -> View uses [Alloc] {
         6 => slider(d.roll(20), d.roll(5), d.roll(20), |_| nothing()),
         7 => progress(d.roll(9), d.roll(9)),
         8 => image(word, word),
-        9 => scroll(some_view(inout d, depth - 1)),
+        9 => {
+            let parts: Vec<View> = [some_view(inout d, depth - 1), some_view(inout d, depth - 1)]
+            if d.roll(2) == 0 { scroll(parts[0]) } else { list(d.roll(40), 10 + d.roll(20), |i| parts[usize.from_i64(i % 2)].key(i)) }
+        },
         10 => spacer(),
         _ => {
             let mut kids: Vec<View> = Vec.new()
@@ -372,6 +375,45 @@ fn test_values_and_menus() {
     assert(html.contains("<textarea name=\"\" aria-label=\"\">\na&lt;b\nc</textarea>") && html.contains("<select name=\"s\" aria-label=\"\"><option value=\"0\">x</option><option value=\"1\" selected>y</option></select>"))
     assert(html.contains("type=\"range\" min=\"0\" max=\"5\" value=\"3\">") && html.contains("max=\"1000\" value=\"500\"></progress>") && html.contains("<img src=\"p.png\" alt=\"a &quot;p&quot;\">"))
     assert(ui_render_ansi(shown) == "| a<b\n| c\n[y v]\n0 <3> 5\n[#####     ] 50%\n[...]\n(a \"p\")")
+}
+
+@test
+fn test_only_rows_that_show_exist() {
+    let made = Ui.signal(0)
+    let page = |n: i64| column([
+            text("Top"),
+            list(n, 20, |i| {
+                    Ui.update(made, |k| k + 1)
+                    return row([text(f"Row {i}").grow(1), button("Delete", || nothing())])
+            }).grow(1),
+    ])
+    let mut system = fake_new()
+    let mut s = Screen.new(300, 320)
+    s.show(page(100000), inout system)
+    let list_id: i64 = 2
+    assert(system.controls[list_id].nums["Content"] == 2000000 && system.controls.len() < 70)
+    // A small move changes nothing, a page only the rows at the ends.
+    let calls = system.calls
+    s.scrolled(list_id, 20, inout system)
+    assert(system.calls == calls)
+    s.scrolled(list_id, 1000000, inout system)
+    let shown = seen(s, system).join(" ")
+    assert(shown.contains("Row 50000'") && shown.contains("Row 50014'") && !shown.contains("Row 3'"))
+    let before = system.calls
+    s.scrolled(list_id, 1000160, inout system)
+    assert(system.calls - before < 100 && system.controls.len() < 70)
+    // The same list again: the rows stay.
+    let quiet = system.calls
+    s.show(page(100000), inout system)
+    assert(system.calls == quiet)
+    // Most rows go, and the last ones are at the bottom.
+    s.show(page(60), inout system)
+    assert(seen(s, system).join(" ").contains("Row 59'") && system.controls[list_id].nums["Content"] == 1200)
+    s.scrolled(list_id, 0, inout system)
+    assert(seen(s, system).join(" ").contains("Row 0'") && Ui.read(made) < 1000)
+    s.show(page(0), inout system)
+    assert(system.controls.len() == 2)
+    Ui.dispose(made)
 }
 
 @test

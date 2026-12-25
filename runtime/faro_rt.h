@@ -345,6 +345,21 @@ void faro_task_scope_cancel(FaroTaskScope *scope);
 bool faro_task_scope_is_cancelled(const FaroTaskScope *scope);
 /* Waits for the tasks and the threads of `scope`, and frees it. */
 void faro_task_scope_end(FaroTaskScope *scope);
+/*
+ * Like cancel and end, but the tasks do not get to wait any more: sleeping ends, the network says
+ * that the connection is closed, and a channel that there is no message.
+ */
+void faro_task_scope_finish(FaroTaskScope *scope);
+/*
+ * For a thread that waits in the loop of a window system. `hold` gives a descriptor that can be read
+ * when a task can go on, or -1 if tasks never wait here. `turn` lets every task that can go on run
+ * once, waits for one at most `max_ns`, and says whether any did something. `next` says in how many
+ * nanoseconds `turn` has to run even if the descriptor says nothing; -1 for never.
+ */
+int faro_loop_hold(void);
+bool faro_loop_turn(int64_t max_ns);
+int64_t faro_loop_next(void);
+void faro_loop_release(void);
 
 /* StringBuilder (wraps FaroVec of u8 with FBIP unique-in-place growth) */
 typedef struct FaroStringBuilder {

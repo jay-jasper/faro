@@ -29,6 +29,8 @@ enum ViewKind {
     Stack,
     Spacer,
     Scroll,
+    // How many rows, how high one is, and what makes it.
+    List(i64, i64, fn(i64) -> View),
     Text(String),
     Button(String, fn()),
     Field(String, fn(String)),
@@ -146,6 +148,13 @@ pub fn scroll(child: View) -> View uses [Alloc] {
     return ui_node(ViewKind.Scroll, [child])
 }
 
+// Rows below each other to scroll through, all of them `row_height` high. Only those that show exist, so
+// there can be very many: `row` makes the one with a number from 0. What a person has typed into a row
+// has to be in the state, since the row goes when it does not show.
+pub fn list(count: i64, row_height: i64, row: fn(i64) -> View) -> View uses [Alloc] {
+    return ui_node(ViewKind.List(ui_max(count, 0), ui_max(row_height, 1), row), [])
+}
+
 pub fn text(content: str) -> View uses [Alloc] {
     return ui_node(ViewKind.Text(content.to_string()), [])
 }
@@ -258,7 +267,7 @@ impl View {
     }
 
     // Presses the button with this key, for tests and servers. False if there is none that is enabled.
-    pub fn press(self, key: str) -> bool {
+    pub fn press(self, key: str) -> bool uses [Alloc] {
         match self.kind {
             ViewKind.Button(_, f) if self.is_on && ui_has_key(self, key) => {
                 f()
@@ -266,7 +275,7 @@ impl View {
             },
             _ => {},
         }
-        for c in self.children {
+        for c in ui_all_children(self) {
             if c.press(key) {
                 return true
             }
@@ -279,6 +288,28 @@ fn ui_has_key(v: View, key: str) -> bool {
     return match v.id_key {
         Some(k) => k == key,
         None => false,
+    }
+}
+
+fn ui_rows(v: View, from: i64, to: i64) -> Vec<View> uses [Alloc] {
+    let mut out: Vec<View> = Vec.new()
+    match v.kind {
+        ViewKind.List(_, _, row) => {
+            for i in from..to {
+                let r = row(i)
+                out.push(if r.id_key.is_some() { r } else { r.key(i) })
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
+// Also the rows of a list that do not show.
+fn ui_all_children(v: View) -> Vec<View> uses [Alloc] {
+    return match v.kind {
+        ViewKind.List(count, _, _) => ui_rows(v, 0, count),
+        _ => v.children,
     }
 }
 

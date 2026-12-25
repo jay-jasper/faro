@@ -64,6 +64,7 @@ fn ui_prop_num(p: Prop) -> i64 {
         Prop.Value => 8,
         Prop.Low => 9,
         Prop.High => 10,
+        Prop.Focus => 11,
     }
 }
 
@@ -142,6 +143,10 @@ fn ui_catch_up(make: fn() -> View, screen: Signal<Option<Screen>>, news: Signal<
                 },
                 5 => s.event(n.id, UiEvent.Picked(n.num)),
                 6 => s.event(0, UiEvent.Chosen(n.num)),
+                9 => {
+                    s.scrolled(n.id, n.num, inout system)
+                    false
+                },
                 // Somebody else changed the state, such as the answer to a question.
                 _ => true,
             }
@@ -180,6 +185,18 @@ pub fn ui_run(app: App, make: fn() -> View) uses [Alloc, Ui] {
 // What runs when the system has an answer.
 fn ui_when(f: fn(bool, String)) -> fn(i64, i64, String, i64) uses [Alloc] {
     return |_, _, text, is_yes| f(is_yes != 0, text)
+}
+
+// Runs `f` as a task: it can wait for the network or a time with `.await`, and the window goes on
+// meanwhile. What it changes shows when it waits again or ends. When the window closes, sleeping ends
+// at once, connections are closed and channels empty, and `ui_run` comes back when all tasks are done.
+pub fn ui_spawn(f: fn()) uses [Alloc, Ui] {
+    __ui_spawn(ui_when(|_, _| f()))
+}
+
+// Whether the window is still open. A task that goes on for as long as the window asks this.
+pub fn ui_is_open() -> bool uses [Ui] {
+    return __ui_num_of(0, 0) != 0
 }
 
 // Tells a person something in a window of its own.
@@ -289,6 +306,22 @@ impl UiTester {
     pub fn answer(self, is_yes: bool, path: str) uses [Alloc, Ui] {
         assert(self.asked() != "")
         __ui_poke(0, 8, path, if is_yes { 1 } else { 0 })
+    }
+
+    // Lets the tasks run until a control has this text, label or key; it has five seconds for that.
+    pub fn wait_for(self, name: str) uses [Alloc, Ui] {
+        for _ in 0..500 {
+            if self.has(name) {
+                return
+            }
+            __ui_poke(0, 10, "", 10)
+        }
+        panic(f"no control got the text, label or key '{name}'")
+    }
+
+    // Scrolls so that `top` pixels of the inside are above what shows.
+    pub fn scroll_to(self, name: str, top: i64) uses [Alloc, Ui] {
+        __ui_poke(self.find(name), 9, "", top)
     }
 
     pub fn resize(self, width: i64, height: i64) uses [Alloc, Ui] {

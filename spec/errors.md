@@ -377,7 +377,7 @@ fn main() {
 
 ## E_MISSING_RETURN
 
-Every way through the function must end with `return`. The last expression of a body is not its result.
+Every way through the function must end with `return`. The last expression of a body is not its result. The same goes for a closure with a body in `{ }`; `|n| n * 2` needs no `return`.
 
 Wrong:
 
