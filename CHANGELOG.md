@@ -27,6 +27,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `std/regex` gives the groups of a match (`regex_captures`), replaces with them (`regex_replace_all`, `$1`) and splits (`regex_split`), all in linear time. `(?:...)` is a group that is not noted.
 - The HTTP/2 server packs its headers with the Huffman code and a table of earlier ones.
 - The language server helps with the arguments of a call, finds symbols in all packages, and tells editors what each name is, for its color. A rename works for the methods of a trait and for names that two packages define.
+- Native ARM64 and x86-64 code keeps floats in float registers: loops over them run about three times as fast.
+- `--verify-elide` asks the solver far less, keeps its answers for the next build, and now drops checks in large functions too. Invariants that `faroc verify` found by itself are kept as well.
+- A `faro.toml` more than six directories above a file is found.
+- Fixed: `path_safe_join("/srv", "a/../C:/x")` led to the drive `C:`, and `path_normalize("a/../C:/x")` turned a relative path into an absolute one.
 - A full cache of compiled parts loses only its oldest ones.
 - Fixed: the language server got lost in directories with spaces and other special characters in their names.
 - Fixed: two builds at the same time could stop with "failed to write .faro-cache/obj".

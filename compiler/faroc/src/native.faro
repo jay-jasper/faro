@@ -1,6 +1,6 @@
 // Machine code for ARM64 and x86-64 from the function bodies that wasm.faro produces. Values keep
 // to registers: locals that loops use most live in registers that calls preserve, the values of
-// an expression in the others.
+// an expression in the others. Registers from NAT_FLOAT on are those for floats.
 
 // Instructions that Wasm lacks and the emitter uses when `native` is set.
 // Checked arithmetic: the operator as wasm_arith_offset numbers it, then the width in bits plus 128 when signed.
@@ -11,6 +11,8 @@ const NATIVE_TEXT: u8 = 0xE1
 const NATIVE_LOAD8: u8 = 0xE2
 // Whether the 16 bytes at two addresses differ.
 const NATIVE_DIFF16: u8 = 0xE3
+
+const NAT_FLOAT: i64 = 32
 
 struct NatTarget {
     is_arm: bool,
@@ -60,6 +62,7 @@ struct Nat {
     cond: i64,
     local_regs: Vec<i64>,
     local_slots: Vec<i64>,
+    local_floats: Vec<bool>,
     saved: Vec<i64>,
     home: i64,
     out_size: i64,
@@ -75,13 +78,19 @@ struct Nat {
     texts: Vec<NatSite>,
 }
 
-// Registers that calls preserve, for locals.
-fn nat_saved_regs(t: NatTarget) -> Vec<i64> uses [Alloc] {
+// Registers that calls preserve, for locals. x86-64 has none for floats.
+fn nat_saved_regs(t: NatTarget, is_float: bool) -> Vec<i64> uses [Alloc] {
+    if is_float {
+        return if t.is_arm { [40, 41, 42, 43, 44, 45, 46, 47] } else { Vec.new() }
+    }
     return if t.is_arm { [19, 20, 21, 22, 23, 24, 25, 26, 27, 28] } else { [3, 12, 13, 14, 15] }
 }
 
 // Registers for the values of an expression.
-fn nat_pool(t: NatTarget) -> Vec<i64> uses [Alloc] {
+fn nat_pool(t: NatTarget, is_float: bool) -> Vec<i64> uses [Alloc] {
+    if is_float {
+        return if t.is_arm { [48, 49, 50, 51, 52, 53, 54, 55] } else { [40, 41, 42, 43, 44, 45] }
+    }
     return if t.is_arm { [9, 10, 11, 12, 13, 14, 15] } else { [6, 7, 8, 9, 10, 11] }
 }
 
@@ -99,6 +108,11 @@ fn nat_scratch(t: NatTarget, i: i64) -> i64 {
         return i
     }
     return if i == 2 { 8 } else { 16 + i }
+}
+
+// Two more for floats: d30 and d31, or xmm14 and xmm15.
+fn nat_float_scratch(t: NatTarget, i: i64) -> i64 {
+    return NAT_FLOAT + i + (if t.is_arm { 30 } else { 14 })
 }
 
 fn nat_fail(inout n: Nat, why: str) uses [Alloc] {
@@ -163,11 +177,36 @@ fn nat_mov(inout n: Nat, d: i64, s: i64) uses [Alloc] {
     if d == s {
         return
     }
+    // The bits of a float stay as they are on the way to a general register and back.
+    let fd = d - NAT_FLOAT
+    let fs = s - NAT_FLOAT
     if n.target.is_arm {
-        arm_op(inout n, 0x2A0003E0, true, d, 0, s)
+        if fd >= 0 {
+            nat_word(inout n, if fs >= 0 { 0x1E604000 | (fs << 5) | fd } else { 0x9E670000 | (s << 5) | fd }) // FMOV
+        } else if fs >= 0 {
+            nat_word(inout n, 0x9E660000 | (fs << 5) | d) // FMOV
+        } else {
+            arm_op(inout n, 0x2A0003E0, true, d, 0, s)
+        }
+    } else if fd >= 0 && fs >= 0 {
+        x64_rr(inout n, 0, 0x280F, false, fd, fs) // MOVAPS
+    } else if fd >= 0 {
+        x64_rr(inout n, 0x66, 0x6E0F, true, fd, s) // MOVQ
+    } else if fs >= 0 {
+        x64_rr(inout n, 0x66, 0x7E0F, true, fs, d) // MOVQ
     } else {
         x64_rr(inout n, 0, 0x89, true, s, d)
     }
+}
+
+// A constant for a float register goes through the general register `via`.
+fn nat_float_const(inout n: Nat, d: i64, v: u64, via: i64) uses [Alloc] {
+    if n.target.is_arm && v == 0 {
+        nat_mov(inout n, d, 31)
+        return
+    }
+    nat_const(inout n, via, v)
+    nat_mov(inout n, d, via)
 }
 
 // Leaves the flags alone.
@@ -209,11 +248,19 @@ fn nat_stack_mem(inout n: Nat, is_load: bool, of_caller: bool, size: i64, reg: i
         } else if size == 8 {
             w = 0xF9000000
         }
+        if reg >= NAT_FLOAT {
+            // STR s, STR d
+            w = w | 0x04000000
+        }
         if offset / size > 4095 {
             nat_fail(inout n, "needs too large a stack frame")
             return
         }
-        nat_word(inout n, w | (if is_load { 0x400000 } else { 0 }) | ((offset / size) << 10) | ((if of_caller { 29 } else { 31 }) << 5) | reg)
+        nat_word(inout n, w | (if is_load { 0x400000 } else { 0 }) | ((offset / size) << 10) | ((if of_caller { 29 } else { 31 }) << 5) | (reg & 31))
+        return
+    }
+    if reg >= NAT_FLOAT {
+        x64_mem(inout n, 0xF2, if is_load { 0x100F } else { 0x110F }, false, reg - NAT_FLOAT, if of_caller { 5 } else { 4 }, offset) // MOVSD
         return
     }
     x64_mem(inout n, 0, if is_load { 0x8B } else { 0x89 }, true, reg, if of_caller { 5 } else { 4 }, offset)
@@ -321,8 +368,8 @@ fn nat_unreachable(inout n: Nat) uses [Alloc] {
 }
 
 // A register that no value is in. Puts a value into the frame when all of them are taken.
-fn nat_alloc(inout n: Nat) -> i64 uses [Alloc] {
-    let pool = nat_pool(n.target)
+fn nat_alloc(inout n: Nat, is_float: bool) -> i64 uses [Alloc] {
+    let pool = nat_pool(n.target, is_float)
     for r in pool {
         let mut free = true
         for h in n.held {
@@ -337,7 +384,7 @@ fn nat_alloc(inout n: Nat) -> i64 uses [Alloc] {
     }
     let mut i: usize = 0
     while i < n.stack.len() {
-        if n.stack[i].at == NatAt.Reg {
+        if n.stack[i].at == NatAt.Reg && (n.stack[i].v >= 32) == is_float {
             let r = i64.from_u64(n.stack[i].v)
             nat_send_home(inout n, i)
             return r
@@ -386,6 +433,8 @@ fn nat_load(inout n: Nat, d: i64, v: NatVal) uses [Alloc] {
     let r = nat_reg_of(n, v)
     if r >= 0 {
         nat_mov(inout n, d, r)
+    } else if v.at == NatAt.Const && d >= NAT_FLOAT {
+        nat_float_const(inout n, d, v.v, nat_scratch(n.target, 0))
     } else if v.at == NatAt.Const {
         nat_const(inout n, d, v.v)
     } else if v.at == NatAt.Local {
@@ -395,8 +444,19 @@ fn nat_load(inout n: Nat, d: i64, v: NatVal) uses [Alloc] {
     }
 }
 
-// The register that holds the value, which is `scratch` unless it has one.
+// The register that holds the value, which is `scratch` unless it has one of the same sort.
 fn nat_use(inout n: Nat, v: NatVal, scratch: i64) -> i64 uses [Alloc] {
+    let r = nat_reg_of(n, v)
+    if r >= 0 && (r >= NAT_FLOAT) == (scratch >= NAT_FLOAT) {
+        return r
+    }
+    nat_load(inout n, scratch, v)
+    return scratch
+}
+
+// The same for a value that only gets stored, where any sort will do.
+fn nat_hold(inout n: Nat, v: NatVal) -> i64 uses [Alloc] {
+    let scratch = nat_scratch(n.target, 0)
     let r = nat_reg_of(n, v)
     if r >= 0 {
         return r
@@ -406,7 +466,7 @@ fn nat_use(inout n: Nat, v: NatVal, scratch: i64) -> i64 uses [Alloc] {
 }
 
 fn nat_send_home(inout n: Nat, i: usize) uses [Alloc] {
-    let r = nat_use(inout n, n.stack[i], nat_scratch(n.target, 0))
+    let r = nat_hold(inout n, n.stack[i])
     nat_store_home(inout n, r, i)
     n.stack[i] = NatVal(at: NatAt.Home, v: u64.from_usize(i))
 }
@@ -494,7 +554,7 @@ fn nat_keep_local(inout n: Nat, local: i64) uses [Alloc] {
     let mut i: usize = 0
     while i < n.stack.len() {
         if n.stack[i].at == NatAt.Local && i64.from_u64(n.stack[i].v) == local {
-            let r = nat_alloc(inout n)
+            let r = nat_alloc(inout n, n.local_floats[usize.from_i64(local)])
             nat_load(inout n, r, n.stack[i])
             n.stack[i] = NatVal(at: NatAt.Reg, v: u64.from_i64(r))
         }
@@ -504,6 +564,10 @@ fn nat_keep_local(inout n: Nat, local: i64) uses [Alloc] {
 
 // The register for a result: that of the local which the next instruction sets, if it has one.
 fn nat_dest(inout n: Nat, body: str) -> i64 uses [Alloc] {
+    return nat_dest_for(inout n, body, false)
+}
+
+fn nat_dest_for(inout n: Nat, body: str, is_float: bool) -> i64 uses [Alloc] {
     if body.byte_at(n.pos) == 0x21 {
         let back = n.pos
         n.pos = n.pos + 1
@@ -516,7 +580,7 @@ fn nat_dest(inout n: Nat, body: str) -> i64 uses [Alloc] {
     }
     // The operands have been read when the result is written.
     n.held = Vec.new()
-    let r = nat_alloc(inout n)
+    let r = nat_alloc(inout n, is_float)
     nat_push(inout n, NatAt.Reg, u64.from_i64(r))
     return r
 }
@@ -529,7 +593,7 @@ fn nat_set_local(inout n: Nat, local: i64) uses [Alloc] {
         nat_load(inout n, to, v)
         return
     }
-    let r = nat_use(inout n, v, nat_scratch(n.target, 0))
+    let r = nat_hold(inout n, v)
     nat_slot(inout n, false, r, n.local_slots[usize.from_i64(local)])
 }
 
@@ -870,56 +934,51 @@ fn nat_shift(inout n: Nat, body: str, off: i64, is_64: bool) uses [Alloc] {
     x64_rr(inout n, 0, 0xD3, is_64, digit, d)
 }
 
-// Moves the bits of a float into float register `f`, or back. Floats wait in general registers.
-// shortcut: that costs two moves for each operation; keep them in float registers when float loops matter.
-fn nat_to_float(inout n: Nat, is_64: bool, f: i64, r: i64) uses [Alloc] {
-    if n.target.is_arm {
-        nat_word(inout n, (if is_64 { 0x9E670000 } else { 0x1E270000 }) | (r << 5) | f)
-    } else {
-        x64_rr(inout n, 0x66, 0x6E0F, is_64, f, r)
-    }
-}
-
-fn nat_from_float(inout n: Nat, is_64: bool, r: i64, f: i64) uses [Alloc] {
-    if n.target.is_arm {
-        nat_word(inout n, (if is_64 { 0x9E660000 } else { 0x1E260000 }) | (f << 5) | r)
-    } else {
-        x64_rr(inout n, 0x66, 0x7E0F, is_64, f, r)
-    }
-}
-
-fn nat_float_operands(inout n: Nat, is_64: bool) uses [Alloc] {
+fn nat_float_arith(inout n: Nat, body: str, off: i64, is_64: bool) uses [Alloc] {
     let vb = nat_pop(inout n)
     let va = nat_pop(inout n)
-    let a = nat_use(inout n, va, nat_scratch(n.target, 0))
-    nat_to_float(inout n, is_64, 0, a)
-    let b = nat_use(inout n, vb, nat_scratch(n.target, 1))
-    nat_to_float(inout n, is_64, 1, b)
+    let a = nat_use(inout n, va, nat_float_scratch(n.target, 0)) - NAT_FLOAT
+    let b = nat_use(inout n, vb, nat_float_scratch(n.target, 1)) - NAT_FLOAT
+    let d = nat_dest_for(inout n, body, true) - NAT_FLOAT
+    if n.target.is_arm {
+        let w = if off == 0 { 0x1E202800 } else if off == 1 { 0x1E203800 } else if off == 2 { 0x1E200800 } else { 0x1E201800 }
+        nat_word(inout n, w | (if is_64 { 0x400000 } else { 0 }) | (b << 16) | (a << 5) | d)
+        return
+    }
+    let op: i64 = if off == 0 { 0x580F } else if off == 1 { 0x5C0F } else if off == 2 { 0x590F } else { 0x5E0F }
+    // The first operand is the target too, which can be the register of the second.
+    let to = if d == b && d != a { nat_float_scratch(n.target, 0) - NAT_FLOAT } else { d }
+    nat_mov(inout n, NAT_FLOAT + to, NAT_FLOAT + a)
+    x64_rr(inout n, if is_64 { 0xF2 } else { 0xF3 }, op, false, to, b)
+    nat_mov(inout n, NAT_FLOAT + d, NAT_FLOAT + to)
 }
 
-fn nat_float_arith(inout n: Nat, body: str, off: i64, is_64: bool) uses [Alloc] {
-    nat_float_operands(inout n, is_64)
+fn nat_float_neg(inout n: Nat, body: str, is_64: bool) uses [Alloc] {
+    let v = nat_pop(inout n)
+    let a = nat_use(inout n, v, nat_float_scratch(n.target, 0)) - NAT_FLOAT
+    let d = nat_dest_for(inout n, body, true) - NAT_FLOAT
     if n.target.is_arm {
-        let w = if off == 0 { 0x1E212800 } else if off == 1 { 0x1E213800 } else if off == 2 { 0x1E210800 } else { 0x1E211800 }
-        nat_word(inout n, if is_64 { w | 0x400000 } else { w })
-    } else {
-        let op: i64 = if off == 0 { 0x580F } else if off == 1 { 0x5C0F } else if off == 2 { 0x590F } else { 0x5E0F }
-        x64_rr(inout n, if is_64 { 0xF2 } else { 0xF3 }, op, false, 0, 1)
+        nat_word(inout n, (if is_64 { 0x1E614000 } else { 0x1E214000 }) | (a << 5) | d) // FNEG
+        return
     }
-    let d = nat_dest(inout n, body)
-    nat_from_float(inout n, is_64, d, 0)
+    nat_float_const(inout n, NAT_FLOAT + 15, if is_64 { 0x8000000000000000 } else { 0x80000000 }, 0)
+    nat_mov(inout n, NAT_FLOAT + d, NAT_FLOAT + a)
+    x64_rr(inout n, 0, 0x570F, false, d, 15) // XORPS
 }
 
 // `which` counts ==, !=, <, >, <=, >=.
 fn nat_float_compare(inout n: Nat, body: str, which: i64, is_64: bool) uses [Alloc] {
-    nat_float_operands(inout n, is_64)
+    let vb = nat_pop(inout n)
+    let va = nat_pop(inout n)
+    let a = nat_use(inout n, va, nat_float_scratch(n.target, 0)) - NAT_FLOAT
+    let b = nat_use(inout n, vb, nat_float_scratch(n.target, 1)) - NAT_FLOAT
     let cond = if which == 0 { NAT_F_EQ } else if which == 1 { NAT_F_EQ + 1 } else { NAT_F_LT + (which - 2) * 2 }
     if n.target.is_arm {
-        nat_word(inout n, if is_64 { 0x1E612000 } else { 0x1E212000 }) // FCMP d0, d1
+        nat_word(inout n, (if is_64 { 0x1E602000 } else { 0x1E202000 }) | (b << 16) | (a << 5)) // FCMP a, b
     } else {
         // Only `a > b` and `a >= b` come out false for NaN, so the others swap their sides.
         let is_less = which == 2 || which == 4
-        x64_rr(inout n, if is_64 { 0x66 } else { 0 }, 0x2E0F, false, if is_less { 1 } else { 0 }, if is_less { 0 } else { 1 })
+        x64_rr(inout n, if is_64 { 0x66 } else { 0 }, 0x2E0F, false, if is_less { b } else { a }, if is_less { a } else { b })
         if which < 2 {
             x64_rr(inout n, 0, 0x9B0F, false, 0, 0) // SETNP al
             x64_rr(inout n, 0, 0x940F, false, 0, 1) // SETE cl
@@ -934,66 +993,62 @@ fn nat_float_compare(inout n: Nat, body: str, which: i64, is_64: bool) uses [All
 // Conversions between floats and integers, numbered as Wasm does.
 fn nat_convert(inout n: Nat, body: str, op: u8) uses [Alloc] {
     let v = nat_pop(inout n)
-    let s = nat_use(inout n, v, nat_scratch(n.target, 0))
     let arm = n.target.is_arm
     if op == 0xB6 || op == 0xBB {
-        let to_64 = op == 0xBB
-        nat_to_float(inout n, !to_64, 0, s)
+        let s = nat_use(inout n, v, nat_float_scratch(n.target, 0)) - NAT_FLOAT
+        let d = nat_dest_for(inout n, body, true) - NAT_FLOAT
         if arm {
-            nat_word(inout n, if to_64 { 0x1E22C000 } else { 0x1E624000 })
+            nat_word(inout n, (if op == 0xBB { 0x1E22C000 } else { 0x1E624000 }) | (s << 5) | d) // FCVT
         } else {
-            x64_rr(inout n, if to_64 { 0xF3 } else { 0xF2 }, 0x5A0F, false, 0, 0)
+            x64_rr(inout n, if op == 0xBB { 0xF3 } else { 0xF2 }, 0x5A0F, false, d, s)
         }
-        let d = nat_dest(inout n, body)
-        nat_from_float(inout n, to_64, d, 0)
         return
     }
     if op == 0xB0 || op == 0xB1 {
-        nat_to_float(inout n, true, 0, s)
+        let s = nat_use(inout n, v, nat_float_scratch(n.target, 0)) - NAT_FLOAT
+        let d = nat_dest(inout n, body)
         if arm {
-            let d = nat_dest(inout n, body)
-            nat_word(inout n, (if op == 0xB1 { 0x9E790000 } else { 0x9E780000 }) | d)
+            nat_word(inout n, (if op == 0xB1 { 0x9E790000 } else { 0x9E780000 }) | (s << 5) | d) // FCVTZU, FCVTZS
             return
         }
         if op == 0xB0 {
-            let d = nat_dest(inout n, body)
-            x64_rr(inout n, 0xF2, 0x2C0F, true, d, 0)
+            x64_rr(inout n, 0xF2, 0x2C0F, true, d, s)
             return
         }
         // From 2^63 on: convert the rest above it and add the top bit.
-        nat_const(inout n, 1, 0x43E0000000000000)
-        nat_to_float(inout n, true, 1, 1)
-        x64_rr(inout n, 0x66, 0x2E0F, false, 0, 1)
+        nat_float_const(inout n, NAT_FLOAT + 15, 0x43E0000000000000, 0)
+        x64_rr(inout n, 0x66, 0x2E0F, false, s, 15)
         let big = nat_jump(inout n, NAT_LT_U + 1)
-        x64_rr(inout n, 0xF2, 0x2C0F, true, 0, 0)
+        x64_rr(inout n, 0xF2, 0x2C0F, true, d, s)
         let done = nat_jump(inout n, -1)
         nat_patch(inout n, big, n.code.len())
-        x64_rr(inout n, 0xF2, 0x5C0F, false, 0, 1)
-        x64_rr(inout n, 0xF2, 0x2C0F, true, 0, 0)
-        x64_rr(inout n, 0, 0xBA0F, true, 7, 0) // BTC rax, 63
+        nat_mov(inout n, NAT_FLOAT + 14, NAT_FLOAT + s)
+        x64_rr(inout n, 0xF2, 0x5C0F, false, 14, 15)
+        x64_rr(inout n, 0xF2, 0x2C0F, true, d, 14)
+        x64_rr(inout n, 0, 0xBA0F, true, 7, d) // BTC d, 63
         nat_byte(inout n, 63)
         nat_patch(inout n, done, n.code.len())
-        let d = nat_dest(inout n, body)
-        nat_mov(inout n, d, 0)
         return
     }
+    let s = nat_use(inout n, v, nat_scratch(n.target, 0))
+    let d = nat_dest_for(inout n, body, true) - NAT_FLOAT
     let to_64 = op >= 0xB7
     let which = i64.from_u8(op) - (if to_64 { 0xB7 } else { 0xB2 })
     let from_64 = which >= 2
     let is_unsigned = (which & 1) == 1
     if arm {
         let w: i64 = 0x1E220000 | (if to_64 { 0x400000 } else { 0 }) | (if from_64 { 0x80000000 } else { 0 }) | (if is_unsigned { 0x10000 } else { 0 })
-        nat_word(inout n, w | (s << 5))
-        let d = nat_dest(inout n, body)
-        nat_from_float(inout n, to_64, d, 0)
+        nat_word(inout n, w | (s << 5) | d)
         return
     }
     let prefix: i64 = if to_64 { 0xF2 } else { 0xF3 }
+    // The conversion keeps the upper half of its target, and so waits for whatever wrote it.
+    x64_rr(inout n, 0, 0x570F, false, d, d) // XORPS
     if from_64 && is_unsigned {
         // From 2^63 on: convert half, keeping the last bit so that it still rounds, and double it.
         nat_compare(inout n, true, s, NatVal(at: NatAt.Const, v: 0))
         let big = nat_jump(inout n, NAT_LT)
-        x64_rr(inout n, prefix, 0x2A0F, true, 0, s)
+        x64_rr(inout n, prefix, 0x2A0F, true, d, s)
         let done = nat_jump(inout n, -1)
         nat_patch(inout n, big, n.code.len())
         nat_mov(inout n, 1, s)
@@ -1002,15 +1057,13 @@ fn nat_convert(inout n: Nat, body: str, op: u8) uses [Alloc] {
         x64_rr(inout n, 0, 0x83, false, 4, 2) // AND edx, 1
         nat_byte(inout n, 1)
         x64_rr(inout n, 0, 0x09, true, 2, 1) // OR rcx, rdx
-        x64_rr(inout n, prefix, 0x2A0F, true, 0, 1)
-        x64_rr(inout n, prefix, 0x580F, false, 0, 0)
+        x64_rr(inout n, prefix, 0x2A0F, true, d, 1)
+        x64_rr(inout n, prefix, 0x580F, false, d, d)
         nat_patch(inout n, done, n.code.len())
     } else {
         // A 32-bit value is zero-extended, so an unsigned one is right in 64 bits.
-        x64_rr(inout n, prefix, 0x2A0F, from_64 || is_unsigned, 0, s)
+        x64_rr(inout n, prefix, 0x2A0F, from_64 || is_unsigned, d, s)
     }
-    let d = nat_dest(inout n, body)
-    nat_from_float(inout n, to_64, d, 0)
 }
 
 // Where values travel.
@@ -1039,7 +1092,7 @@ fn nat_seats(t: NatTarget, kinds: Vec<TypeKind>, ints: Vec<i64>, from: i64, is_p
         let is_float = wasm_is_float(k)
         let mut reg: i64 = -1
         if is_float && n_float < 8 {
-            reg = n_float
+            reg = NAT_FLOAT + n_float
             n_float = n_float + 1
         } else if !is_float && n_int < ints.len() {
             reg = ints[n_int]
@@ -1084,11 +1137,8 @@ fn nat_seat_values(inout n: Nat, vals: Vec<NatVal>, kinds: Vec<TypeKind>, seats:
     let mut i: usize = 0
     while i < vals.len() {
         if seats.regs[i] < 0 {
-            let r = nat_use(inout n, vals[i], s0)
+            let r = nat_hold(inout n, vals[i])
             nat_stack_mem(inout n, false, is_return, if is_packed { nat_size(kinds[i]) } else { 8 }, r, seats.offsets[i] + if is_return { 16 } else { 0 })
-        } else if wasm_is_float(kinds[i]) {
-            let r = nat_use(inout n, vals[i], s0)
-            nat_to_float(inout n, kinds[i] == TypeKind.TyF64, seats.regs[i], r)
         }
         i = i + 1
     }
@@ -1098,7 +1148,7 @@ fn nat_seat_values(inout n: Nat, vals: Vec<NatVal>, kinds: Vec<TypeKind>, seats:
     i = 0
     while i < vals.len() {
         let r = nat_reg_of(n, vals[i])
-        if seats.regs[i] >= 0 && !wasm_is_float(kinds[i]) && r >= 0 && r != seats.regs[i] {
+        if seats.regs[i] >= 0 && r >= 0 && r != seats.regs[i] {
             to.push(seats.regs[i])
             from.push(r)
         }
@@ -1140,7 +1190,10 @@ fn nat_seat_values(inout n: Nat, vals: Vec<NatVal>, kinds: Vec<TypeKind>, seats:
     }
     i = 0
     while i < vals.len() {
-        if seats.regs[i] >= 0 && !wasm_is_float(kinds[i]) && nat_reg_of(n, vals[i]) < 0 {
+        if seats.regs[i] >= NAT_FLOAT && vals[i].at == NatAt.Const {
+            // rax can hold a result already, and r11 never does.
+            nat_float_const(inout n, seats.regs[i], vals[i].v, if n.target.is_arm { s0 } else { 11 })
+        } else if seats.regs[i] >= 0 && nat_reg_of(n, vals[i]) < 0 {
             nat_load(inout n, seats.regs[i], vals[i])
         }
         i = i + 1
@@ -1185,36 +1238,28 @@ fn nat_call(inout n: Nat, body: str, prog: Program, f: FnDef, callee: i64) uses 
     let seats = nat_result_seats(n.target, prog, f)
     n.held = Vec.new()
     if rets.len() == 1 {
-        let d = nat_dest(inout n, body)
-        if wasm_is_float(rets[0]) {
-            nat_from_float(inout n, rets[0] == TypeKind.TyF64, d, seats.regs[0])
-        } else {
-            nat_mov(inout n, d, seats.regs[0])
-        }
+        let d = nat_dest_for(inout n, body, wasm_is_float(rets[0]))
+        nat_mov(inout n, d, seats.regs[0])
         return
     }
-    let pool = nat_pool(n.target)
+    let pool = nat_pool(n.target, false)
     i = 0
     while i < rets.len() {
-        if !wasm_is_float(rets[i]) {
-            n.held.push(seats.regs[i])
-        }
+        n.held.push(seats.regs[i])
         i = i + 1
     }
     i = 0
     while i < rets.len() {
         let mut stays = false
         for r in pool {
-            stays = stays || (!wasm_is_float(rets[i]) && r == seats.regs[i])
+            stays = stays || r == seats.regs[i]
         }
         if stays {
             nat_push(inout n, NatAt.Reg, u64.from_i64(seats.regs[i]))
         } else {
-            let r = nat_alloc(inout n)
+            let r = nat_alloc(inout n, wasm_is_float(rets[i]))
             if seats.regs[i] < 0 {
                 nat_stack_mem(inout n, true, false, 8, r, seats.offsets[i])
-            } else if wasm_is_float(rets[i]) {
-                nat_from_float(inout n, rets[i] == TypeKind.TyF64, r, seats.regs[i])
             } else {
                 nat_mov(inout n, r, seats.regs[i])
             }
@@ -1237,7 +1282,7 @@ fn nat_return(inout n: Nat, prog: Program, f: FnDef) uses [Alloc] {
 fn nat_leave_value(inout n: Nat, b: NatBlock) uses [Alloc] {
     if b.has_value {
         let v = nat_pop(inout n)
-        let r = nat_use(inout n, v, nat_scratch(n.target, 0))
+        let r = nat_hold(inout n, v)
         nat_store_home(inout n, r, b.height)
     }
 }
@@ -1401,28 +1446,20 @@ fn nat_op(inout n: Nat, body: str, prog: Program, fns: Vec<usize>, f: FnDef, op:
         let d = nat_dest(inout n, body)
         nat_alu(inout n, off, is_64, false, d, a, vb)
     } else if op == 0x8C || op == 0x9A {
-        let v = nat_pop(inout n)
-        let r = nat_use(inout n, v, s0)
-        let d = nat_dest(inout n, body)
-        if n.target.is_arm {
-            nat_word(inout n, (if op == 0x9A { 0xD2410000 } else { 0x52010000 }) | (r << 5) | d) // EOR d, r, #sign
-        } else {
-            nat_mov(inout n, d, r)
-            x64_rr(inout n, 0, 0xBA0F, op == 0x9A, 7, d) // BTC
-            nat_byte(inout n, if op == 0x9A { 63 } else { 31 })
-        }
+        nat_float_neg(inout n, body, op == 0x9A)
     } else if op >= 0x92 && op <= 0x95 {
         nat_float_arith(inout n, body, i64.from_u8(op) - 0x92, false)
     } else if op >= 0xA0 && op <= 0xA3 {
         nat_float_arith(inout n, body, i64.from_u8(op) - 0xA0, true)
-    } else if op == 0xAD || op == 0xBC || op == 0xBD || op == 0xBE || op == 0xBF {
-        // Registers hold 32-bit values with the upper half zero, and floats as raw bits.
-    } else if op == 0xA7 || op == 0xAC || op == 0xC0 || op == 0xC1 {
+    } else if op == 0xAD || op == 0xBD || op == 0xBE || op == 0xBF {
+        // General registers hold 32-bit values with the upper half zero, and what uses the bits of
+        // a float moves them.
+    } else if op == 0xBC || op == 0xA7 || op == 0xAC || op == 0xC0 || op == 0xC1 {
         let v = nat_pop(inout n)
         let r = nat_use(inout n, v, s0)
         let d = nat_dest(inout n, body)
         if op != 0xAC {
-            nat_narrow(inout n, d, r, if op == 0xA7 { 32 } else if op == 0xC0 { 8 } else { 16 }, op != 0xA7)
+            nat_narrow(inout n, d, r, if op == 0xA7 || op == 0xBC { 32 } else if op == 0xC0 { 8 } else { 16 }, op >= 0xC0)
         } else if n.target.is_arm {
             nat_word(inout n, 0x93407C00 | (r << 5) | d) // SXTW
         } else {
@@ -1449,18 +1486,18 @@ fn nat_op(inout n: Nat, body: str, prog: Program, fns: Vec<usize>, f: FnDef, op:
         let a = nat_use(inout n, va, s0)
         let b = nat_use(inout n, vb, nat_scratch(n.target, 1))
         if n.target.is_arm {
-            nat_word(inout n, 0x3DC00010 | (a << 5)) // LDR q16
-            nat_word(inout n, 0x3DC00011 | (b << 5)) // LDR q17
-            nat_word(inout n, 0x6E318E10) // CMEQ v16.16b, v16.16b, v17.16b
-            nat_word(inout n, 0x6E31AA10) // UMINV b16, v16.16b
-            nat_word(inout n, 0x0E013E11) // UMOV w17, v16.b[0]
+            nat_word(inout n, 0x3DC0001E | (a << 5)) // LDR q30
+            nat_word(inout n, 0x3DC0001F | (b << 5)) // LDR q31
+            nat_word(inout n, 0x6E3F8FDE) // CMEQ v30.16b, v30.16b, v31.16b
+            nat_word(inout n, 0x6E31ABDE) // UMINV b30, v30.16b
+            nat_word(inout n, 0x0E013FD1) // UMOV w17, v30.b[0]
             nat_word(inout n, 0x7100023F) // CMP w17, #0
             nat_outcome(inout n, body, NAT_EQ)
         } else {
-            x64_mem(inout n, 0xF3, 0x6F0F, false, 0, a, 0) // MOVDQU xmm0
-            x64_mem(inout n, 0xF3, 0x6F0F, false, 1, b, 0) // MOVDQU xmm1
-            x64_rr(inout n, 0x66, 0x740F, false, 0, 1) // PCMPEQB xmm0, xmm1
-            x64_rr(inout n, 0x66, 0xD70F, false, 0, 0) // PMOVMSKB eax, xmm0
+            x64_mem(inout n, 0xF3, 0x6F0F, false, 14, a, 0) // MOVDQU xmm14
+            x64_mem(inout n, 0xF3, 0x6F0F, false, 15, b, 0) // MOVDQU xmm15
+            x64_rr(inout n, 0x66, 0x740F, false, 14, 15) // PCMPEQB xmm14, xmm15
+            x64_rr(inout n, 0x66, 0xD70F, false, 0, 14) // PMOVMSKB eax, xmm14
             nat_byte(inout n, 0x3D) // CMP eax, 0xFFFF
             nat_byte(inout n, 0xFF)
             nat_byte(inout n, 0xFF)
@@ -1477,8 +1514,59 @@ fn i64_bits(v: i64) -> u64 {
     return if v < 0 { u64.from_i64(v ^ -1) ^ 0xFFFFFFFFFFFFFFFF } else { u64.from_i64(v) }
 }
 
+// Gives the hottest locals of one sort the registers for it.
+fn nat_give_regs(inout n: Nat, inout heat: Vec<i64>, prog: Program, f: FnDef, is_float: bool) uses [Alloc] {
+    let mut regs = nat_saved_regs(n.target, is_float)
+    let mut n_free: usize = 0
+    // shortcut: on x86-64 floats stay in the frame in a function with calls, which save no register
+    // for them; spill around the calls when such loops matter.
+    if n.is_leaf && (n.target.is_arm || is_float) {
+        // Without calls the parameters can stay where they come in, and other locals next to them.
+        let seats = nat_arg_seats(n.target, prog, f)
+        let first = if is_float { NAT_FLOAT } else { 0 }
+        let mut next = first
+        for i in 0..seats.regs.len() {
+            if seats.regs[i] >= 0 && n.local_floats[i] == is_float {
+                n.local_regs[i] = seats.regs[i]
+                heat[i] = 0
+                next = next + 1
+            }
+        }
+        let mut all: Vec<i64> = Vec.new()
+        while next < first + 8 {
+            all.push(next)
+            next = next + 1
+        }
+        n_free = all.len()
+        for r in regs {
+            all.push(r)
+        }
+        regs = all
+    }
+    let mut tried: usize = 0
+    for r in regs {
+        let mut best: i64 = -1
+        for i in 0..heat.len() {
+            if n.local_floats[i] == is_float && (best < 0 || heat[i] > heat[usize.from_i64(best)]) {
+                best = i64.from_usize(i)
+            }
+        }
+        // A saved register costs a store and a load around the function.
+        if best < 0 || heat[usize.from_i64(best)] < (if tried < n_free { 1 } else { 3 }) {
+            break
+        }
+        n.local_regs[usize.from_i64(best)] = r
+        if tried >= n_free {
+            n.saved.push(r)
+        }
+        tried = tried + 1
+        heat[usize.from_i64(best)] = 0
+    }
+}
+
 // Gives the locals that are used most, counting a loop as eight passes, the registers.
-fn nat_place_locals(inout n: Nat, body: str, prog: Program, f: FnDef, count: usize) -> i64 uses [Alloc] {
+fn nat_place_locals(inout n: Nat, body: str, prog: Program, f: FnDef) -> i64 uses [Alloc] {
+    let count = n.local_floats.len()
     let mut heat: Vec<i64> = Vec.new()
     n.local_regs = Vec.new()
     n.local_slots = Vec.new()
@@ -1515,54 +1603,8 @@ fn nat_place_locals(inout n: Nat, body: str, prog: Program, f: FnDef, count: usi
         }
         nat_skip(inout n, body, op)
     }
-    let mut regs = nat_saved_regs(n.target)
-    let mut n_free: usize = 0
-    if n.is_leaf && n.target.is_arm {
-        // Without calls the parameters can stay where they come in, and other locals next to them.
-        let kinds = nat_param_kinds(prog, f)
-        let seats = nat_arg_seats(n.target, prog, f)
-        let mut next: i64 = 0
-        i = 0
-        while i < kinds.len() {
-            if seats.regs[i] >= 0 && !wasm_is_float(kinds[i]) {
-                n.local_regs[i] = seats.regs[i]
-                heat[i] = 0
-                next = next + 1
-            }
-            i = i + 1
-        }
-        let mut all: Vec<i64> = Vec.new()
-        while next < 8 {
-            all.push(next)
-            next = next + 1
-        }
-        n_free = all.len()
-        for r in regs {
-            all.push(r)
-        }
-        regs = all
-    }
-    let mut tried: usize = 0
-    for r in regs {
-        let mut best: usize = 0
-        i = 0
-        while i < count {
-            if heat[i] > heat[best] {
-                best = i
-            }
-            i = i + 1
-        }
-        // A saved register costs a store and a load around the function.
-        if count == 0 || heat[best] < (if tried < n_free { 1 } else { 3 }) {
-            break
-        }
-        n.local_regs[best] = r
-        if tried >= n_free {
-            n.saved.push(r)
-        }
-        tried = tried + 1
-        heat[best] = 0
-    }
+    nat_give_regs(inout n, inout heat, prog, f, false)
+    nat_give_regs(inout n, inout heat, prog, f, true)
     let mut slot = i64.from_usize(n.saved.len())
     i = 0
     while i < count {
@@ -1606,17 +1648,14 @@ fn nat_take_params(inout n: Nat, prog: Program, f: FnDef) uses [Alloc] {
     while i < kinds.len() {
         let k = kinds[i]
         let own = n.local_regs[i]
-        let d = if own >= 0 { own } else { s0 }
         let mut from = seats.regs[i]
+        let d = if own >= 0 { own } else if from >= NAT_FLOAT { from } else { s0 }
         if from < 0 {
             nat_stack_mem(inout n, true, true, if n.target.is_apple { nat_size(k) } else { 8 }, d, seats.offsets[i] + 16)
             from = d
-        } else if wasm_is_float(k) {
-            nat_from_float(inout n, k == TypeKind.TyF64, d, from)
-            from = d
         }
         // The upper bits of a narrow argument may be anything.
-        if nat_size(k) < 8 {
+        if nat_size(k) < 8 && !wasm_is_float(k) {
             nat_narrow(inout n, d, from, nat_size(k) * 8, cg_is_signed_kind(k))
         } else {
             nat_mov(inout n, d, from)
@@ -1643,7 +1682,8 @@ fn nat_adjust_sp(inout n: Nat, bytes: i64) uses [Alloc] {
     nat_word(inout n, 0xD10003FF | ((bytes % 4096) << 10))
 }
 
-fn nat_fn(inout n: Nat, prog: Program, fns: Vec<usize>, f: FnDef, body: str, n_locals: usize) uses [Alloc] {
+// `locals` has the types of the locals behind the parameters, as Wasm writes them.
+fn nat_fn(inout n: Nat, prog: Program, fns: Vec<usize>, f: FnDef, body: str, locals: Vec<u8>) uses [Alloc] {
     let before = n.code
     let n_calls = n.calls.len()
     let n_texts = n.texts.len()
@@ -1658,7 +1698,14 @@ fn nat_fn(inout n: Nat, prog: Program, fns: Vec<usize>, f: FnDef, body: str, n_l
     n.cond = -1
     n.why = "".to_string()
     n.out_size = nat_out_size(inout n, body, prog, fns)
-    n.home = nat_place_locals(inout n, body, prog, f, usize.from_i64(f.param_len) + n_locals)
+    n.local_floats = Vec.new()
+    for k in nat_param_kinds(prog, f) {
+        n.local_floats.push(wasm_is_float(k))
+    }
+    for t in locals {
+        n.local_floats.push(t == 0x7C || t == 0x7D)
+    }
+    n.home = nat_place_locals(inout n, body, prog, f)
 
     nat_take_params(inout n, prog, f)
     n.pos = 0
@@ -1783,6 +1830,7 @@ pub fn emit_native_obj(checked: Program, kind: str, inout skipped: Vec<String>) 
         cond: -1,
         local_regs: Vec.new(),
         local_slots: Vec.new(),
+        local_floats: Vec.new(),
         saved: Vec.new(),
         home: 0,
         out_size: 0,
@@ -1818,7 +1866,7 @@ pub fn emit_native_obj(checked: Program, kind: str, inout skipped: Vec<String>) 
                 n.code.push(if target.is_arm { 0 } else { 0xCC })
             }
             symbols.push(NatSymbol(name: if f.export_name.len() > 0 { f.export_name } else { f.name }, at: n.code.len(), is_public: backend_is_public(f)))
-            nat_fn(inout n, prog, out.fns, f, out.bodies[i].as_str(), out.locals[i].len())
+            nat_fn(inout n, prog, out.fns, f, out.bodies[i].as_str(), out.locals[i])
             if n.why.len() > 0 {
                 backend_note_skipped(f, n.why.as_str(), inout skipped)
                 banned.push(f.name)

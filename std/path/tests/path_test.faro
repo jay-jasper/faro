@@ -137,3 +137,21 @@ fn test_path_safe_join() {
         None => {},
     }
 }
+
+@test
+fn test_normalize_keeps_relative_paths_relative() {
+    assert(path_normalize("a/../F:/x").eq("./F:/x"))
+    assert(path_normalize("./c:/../c:/x").eq("./c:/x"))
+    assert(path_normalize("./F:/x").eq("./F:/x"))
+    assert(!path_is_abs(path_normalize("a/../F:/x").as_str()))
+    assert(path_normalize("F:/a/../x").eq("F:/x"))
+    assert(path_normalize("a/../F:").eq("F:"))
+}
+
+@test
+fn test_safe_join_refuses_a_drive_behind_dots() {
+    assert(path_safe_join("/srv/www", "a/../x:/b").is_none())
+    assert(path_safe_join("/srv/www", "./x:/b").is_none())
+    assert(path_safe_join("", "a/../x:/b").is_none())
+    assert(path_safe_join("/srv/www", "a/../b/x").is_some())
+}

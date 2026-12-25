@@ -222,6 +222,9 @@ struct VfyOb {
     // The guess that it is about, or -1.
     guess: i64,
     env: Vec<VfyVar>,
+    // The place of its question in the script.
+    from: usize,
+    to: usize,
 }
 
 // An invariant that nobody wrote, for the loop whose body starts at `key`.
@@ -472,6 +475,7 @@ fn vfy_ob(inout ctx: VfyCtx, kind: i64, bad: str, expr: i64, stmt: i64) uses [Al
     if ctx.in_spec || !ctx.live {
         return
     }
+    let from = ctx.script.len()
     ctx.script.push_str("(push)\n(assert ")
     if ctx.pc.len() == 0 {
         ctx.script.push_str(bad)
@@ -479,7 +483,7 @@ fn vfy_ob(inout ctx: VfyCtx, kind: i64, bad: str, expr: i64, stmt: i64) uses [Al
         ctx.script.push_str(vfy_wrap_binary("and", vfy_conj(ctx.pc, 0).as_str(), bad).as_str())
     }
     ctx.script.push_str(")\n(check-sat)\n(pop)\n")
-    ctx.obs.push(VfyOb(kind: kind, line: ctx.line, expr: if is_here { expr } else { -1 }, stmt: if is_here { stmt } else { -1 }, imprecise: ctx.imprecise, guess: ctx.at_guess, env: ctx.env))
+    ctx.obs.push(VfyOb(kind: kind, line: ctx.line, expr: if is_here { expr } else { -1 }, stmt: if is_here { stmt } else { -1 }, imprecise: ctx.imprecise, guess: ctx.at_guess, env: ctx.env, from: from, to: ctx.script.len()))
 }
 
 fn vfy_sort_in(inout ctx: VfyCtx, kind: TypeKind, arr_len: i64, ty: str) -> String uses [Alloc] {
@@ -3199,6 +3203,28 @@ fn vfy_solve(script: str, expected: usize) -> String uses [Alloc, Clock, Env, Fs
     return sb.finish()
 }
 
+// The answers that a run kept, or those of the solver, which `asked` then holds with the name for them.
+fn vfy_solve_kept(fn_name: str, script: str, expected: usize, use_cache: bool, inout asked: Vec<(String, String)>) -> String uses [Alloc, Clock, Env, Fs, Process, Rand] {
+    let path = vfy_cache_of(fn_name, script)
+    if use_cache {
+        let kept = vfy_read_cache(path.as_str())
+        if kept.len() == expected {
+            return kept
+        }
+    }
+    let res = vfy_solve(script, expected)
+    if res.len() == expected {
+        asked.push((path, res))
+    }
+    return res
+}
+
+fn vfy_keep(asked: Vec<(String, String)>) uses [Alloc, Fs] {
+    for a in asked {
+        vfy_write_cache(a.0.as_str(), a.1.as_str())
+    }
+}
+
 // Without --bitvec the overflow checks stay in the program, so an unproved one is no failure.
 fn vfy_ob_is_required(o: VfyOb, bitvec: bool) -> bool {
     return o.kind != 2 || bitvec
@@ -3331,20 +3357,21 @@ fn vfy_mark_rest(prog: Program, proved: Vec<String>, first: usize) -> Vec<i64> u
         for o in ctx.obs {
             has_check = has_check || o.expr >= 0 || o.stmt >= 0
         }
-        // shortcut: large functions keep all their checks; ask only about the checks to raise this limit.
-        if ctx.unsupported || !has_check || ctx.obs.len() > 150 {
+        if ctx.unsupported || !has_check {
             continue
         }
         let mut res = "".to_string()
+        let mut asked: Vec<(String, String)> = Vec.new()
         if ctx.has_loop {
-            ctx = vfy_with_guesses(prog, fi, false, VFY_LIMIT, true, inout res)
+            ctx = vfy_with_guesses(prog, fi, false, VFY_LIMIT, true, true, inout res)
             for i in 0..ctx.obs.len() {
                 if i < res.len() && ctx.obs[i].guess >= 0 && res.as_str().byte_at(i) != 0x31 {
                     ctx.unsupported = true
                 }
             }
         } else {
-            res = vfy_solve(String.concat(VFY_LIMIT, vfy_script_of(ctx).as_str()).as_str(), ctx.obs.len())
+            res = vfy_solve_kept(f.name.as_str(), String.concat(VFY_LIMIT, vfy_script_of(ctx).as_str()).as_str(), ctx.obs.len(), true, inout asked)
+            vfy_keep(asked)
         }
         if !ctx.unsupported && res.len() == ctx.obs.len() {
             vfy_push_marks(ctx.obs, res.as_str(), inout out_marks)
@@ -3401,8 +3428,7 @@ fn verify_run_z3_opts(
         let mut is_found = false
         let mut res = "".to_string()
         if lost && ctx.no_measure && ctx.has_loop {
-            // shortcut: found invariants are not cached; keep them once proofs with them take long.
-            let ctx2 = vfy_with_guesses(prog, this, bitvec_mode, VFY_SHORT, false, inout res)
+            let ctx2 = vfy_with_guesses(prog, this, bitvec_mode, VFY_SHORT, false, use_cache, inout res)
             if !ctx2.unsupported && vfy_all_required_proved(ctx2.obs, res.as_str(), bitvec_mode) && !vfy_in_call_cycle(prog, this, ctx2.called_fns, bitvec_mode) {
                 ctx = ctx2
                 lost = false
@@ -3437,7 +3463,7 @@ fn verify_run_z3_opts(
         }
         if ctx.has_loop && !cached && !is_found && !vfy_all_required_proved(ctx.obs, res.as_str(), bitvec_mode) {
             let mut res2 = "".to_string()
-            let ctx2 = vfy_with_guesses(prog, this, bitvec_mode, VFY_SHORT, false, inout res2)
+            let ctx2 = vfy_with_guesses(prog, this, bitvec_mode, VFY_SHORT, false, use_cache, inout res2)
             if !ctx2.unsupported && vfy_all_required_proved(ctx2.obs, res2.as_str(), bitvec_mode) {
                 ctx = ctx2
                 res = res2

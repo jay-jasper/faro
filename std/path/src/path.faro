@@ -112,7 +112,9 @@ pub fn path_normalize(p: str) -> String uses [Alloc] {
         sb.push_str(segs[k].as_str())
         k = k + 1
     }
-    return sb.finish()
+    // `a/../C:/x` stays a path below the current directory, and does not become the drive.
+    let out = sb.finish()
+    return if !is_abs && path_is_abs(out.as_str()) { String.concat("./", out.as_str()) } else { out }
 }
 
 pub fn path_parent(p: str) -> String uses [Alloc] {
@@ -272,6 +274,10 @@ pub fn path_safe_join(base_dir: str, user_rel: str) -> Option<String> uses [Allo
         k = k + 1
     }
     let rel_clean = sb.finish()
+    // `a/../C:/x` names the drive only now that the rest is gone.
+    if rel_clean.len() > 1 && rel_clean.as_str().byte_at(1) == 0x3A {
+        return None
+    }
     if norm_base.is_empty() {
         return Some(rel_clean)
     }

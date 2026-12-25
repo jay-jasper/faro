@@ -1667,8 +1667,8 @@ pub fn proj_package_of(path: str, inout dirs: Vec<String>, inout names: Vec<Stri
     let start = if dir.len() == 0 { "." } else { dir.as_str() }
     let mut name = "".to_string()
     let mut here = start.to_string()
-    // shortcut: a manifest more than six directories up is not found, as in the language server.
-    for _ in 0..6 {
+    // A path such as `../..` has no root to stop at.
+    for _ in 0..64 {
         let manifest = proj_join(here.as_str(), "faro.toml")
         if Fs.exists(manifest.as_str()) {
             let mut version = "".to_string()

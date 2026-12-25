@@ -375,7 +375,7 @@ fn lsp_parent_dir(path: str) -> String uses [Alloc] {
 fn lsp_find_pkg_root(file_path: str) -> String uses [Alloc, Fs] {
     let mut dir = lsp_parent_dir(file_path)
     let mut depth: i64 = 0
-    while depth < 6 && dir.len() > 0 {
+    while depth < 64 && dir.len() > 0 {
         let mut toml = StringBuilder.new()
         toml.push_str(dir.as_str())
         if dir.byte_at(dir.len() - 1) != 0x2F {

@@ -1228,32 +1228,53 @@ fn vfy_has_guess(ctx: VfyCtx, key: i64) -> bool {
 // that a loop does not keep are dropped until the rest holds. `res` gets the answers for the
 // obligations of the returned state, which is marked unsupported if nothing came of it.
 // `limit` holds the solver options for the search; `is_quick` keeps them for the answers too.
-fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, limit: str, is_quick: bool, inout res: String) -> VfyCtx uses [Alloc, Clock, Env, Fs, Process, Rand] {
+// Answers that were cut short by the clock are kept only next to a proof.
+fn vfy_with_guesses(prog: Program, this: usize, bitvec: bool, limit: str, is_quick: bool, use_cache: bool, inout res: String) -> VfyCtx uses [Alloc, Clock, Env, Fs, Process, Rand] {
     let mut p = prog
     let mut guesses: Vec<VfyGuess> = Vec.new()
     let mut guessed: Vec<i64> = Vec.new()
+    let mut asked: Vec<(String, String)> = Vec.new()
+    let name = prog.fns[this].name
     let mut ctx = vfy_generate(p, this, bitvec, true, guesses, guessed)
     for _ in 0..12 {
         if ctx.unsupported || ctx.no_measure {
             break
         }
-        let mut sb = StringBuilder.new()
-        sb.push_str(limit)
-        sb.push_str(vfy_script_of(ctx).as_str())
-        let quick = vfy_solve(sb.finish().as_str(), ctx.obs.len())
-        if quick.len() != ctx.obs.len() || ctx.obs.len() == 0 {
+        if ctx.obs.len() == 0 {
             break
         }
         let mut drop = ctx.dropped
+        let n = vfy_count_guesses(ctx)
+        let quick = if n == 0 { "".to_string() } else { vfy_solve_kept(name.as_str(), String.concat(limit, vfy_script_for(ctx, true).as_str()).as_str(), n, use_cache, inout asked) }
+        if quick.len() != n {
+            break
+        }
         let mut i: usize = 0
-        while i < ctx.obs.len() {
-            if ctx.obs[i].guess >= 0 && quick.as_str().byte_at(i) != 0x31 {
-                drop.push(ctx.obs[i].guess)
+        for o in ctx.obs {
+            if o.guess >= 0 {
+                if quick.as_str().byte_at(i) != 0x31 {
+                    drop.push(o.guess)
+                }
+                i = i + 1
             }
-            i = i + 1
         }
         if drop.len() == 0 {
-            res = if is_quick { quick } else { vfy_solve(vfy_script_of(ctx).as_str(), ctx.obs.len()) }
+            let script = String.concat(if is_quick { limit } else { "" }, vfy_script_for(ctx, false).as_str())
+            let n_rest = ctx.obs.len() - n
+            let rest = if n_rest == 0 { "".to_string() } else { vfy_solve_kept(name.as_str(), script.as_str(), n_rest, use_cache, inout asked) }
+            if rest.len() != n_rest {
+                break
+            }
+            let mut sb = StringBuilder.new()
+            i = 0
+            for o in ctx.obs {
+                sb.push_byte(if o.guess >= 0 { 0x31 } else { rest.as_str().byte_at(i) })
+                i = i + (if o.guess >= 0 { 0 } else { 1 })
+            }
+            res = sb.finish()
+            if is_quick || vfy_all_required_proved(ctx.obs, res.as_str(), bitvec) {
+                vfy_keep(asked)
+            }
             return ctx
         }
         guesses = Vec.new()
@@ -1307,6 +1328,30 @@ fn vfy_guess_report(ctx: VfyCtx) -> String uses [Alloc] {
         sb.push_str(if n > 0 { "\n" } else { "" })
     }
     return sb.finish()
+}
+
+fn vfy_count_guesses(ctx: VfyCtx) -> usize {
+    let mut n: usize = 0
+    for o in ctx.obs {
+        n = n + (if o.guess >= 0 { 1 } else { 0 })
+    }
+    return n
+}
+
+// The script with the questions about guesses only, or with the others only.
+fn vfy_script_for(ctx: VfyCtx, is_guess: bool) -> String uses [Alloc] {
+    let all = ctx.script.finish()
+    let mut only = ctx
+    only.script = StringBuilder.new()
+    let mut from: usize = 0
+    for o in ctx.obs {
+        if (o.guess >= 0) != is_guess {
+            only.script.push_str(all.as_str().slice(from, o.from))
+            from = o.to
+        }
+    }
+    only.script.push_str(all.as_str().slice(from, all.len()))
+    return vfy_script_of(only)
 }
 
 fn vfy_script_of(ctx: VfyCtx) -> String uses [Alloc] {

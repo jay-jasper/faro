@@ -252,6 +252,7 @@ test-rattle-verify: build/faroc
 		grep -q "verify result: 5 proved; 0 failed; 0 skipped" build/verify_loops.out; \
 		./build/faroc build --verify-elide --check-leaks --rt runtime -o build/verified_loops_bin examples/verified_loops/verified_loops.faro; \
 		test "$$(./build/verified_loops_bin | tr '\n' ' ')" = "9 3 7 21 1 "; \
+		python3 tools/verify_kept_test.py ./build/faroc; \
 		printf 'pub fn add_small(a: i64, b: i64) -> i64\ncontract {\n    require a >= 0 && a <= 1000 && b >= 0 && b <= 1000\n    ensure result >= 0\n} {\n    return a + b\n}\n' > build/bv_safe.faro; \
 		./build/faroc verify --no-cache --bitvec build/bv_safe.faro | tee build/verify_bv_safe.out; \
 		grep -q "verify add_small ... PROVED (Z3, QF_BV)" build/verify_bv_safe.out; \

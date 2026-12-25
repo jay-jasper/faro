@@ -5,15 +5,19 @@ pub fn fuzz_hpack(data: str) uses [Alloc] {
     match hpack_decode(inout d, data, 16384, inout is_cut) {
         Some(fields) => {
             if is_cut { return }
+            let mut e = hpack_encoder_new()
             let mut again = hpack_decoder_new()
-            match hpack_decode(inout again, hpack_encode(fields).as_str(), 1000000, inout is_cut) {
-                Some(same) => {
-                    assert(same.len() == fields.len())
-                    for i in 0..same.len() {
-                        assert(same[i].name.eq(fields[i].name.as_str()) && same[i].value.eq(fields[i].value.as_str()))
-                    }
-                },
-                None => assert(false),
+            // The second time most fields come from the table.
+            for _ in 0..2 {
+                match hpack_decode(inout again, hpack_encode(inout e, fields).as_str(), 1000000, inout is_cut) {
+                    Some(same) => {
+                        assert(same.len() == fields.len())
+                        for i in 0..same.len() {
+                            assert(same[i].name.eq(fields[i].name.as_str()) && same[i].value.eq(fields[i].value.as_str()))
+                        }
+                    },
+                    None => assert(false),
+                }
             }
         },
         None => {},
@@ -58,13 +62,14 @@ pub fn fuzz_h2_seed(path: str, body: str) -> String uses [Alloc] {
     fields.push(HttpHeader(name: ":scheme".to_string(), value: "http".to_string()))
     fields.push(HttpHeader(name: ":path".to_string(), value: path.to_string()))
     fields.push(HttpHeader(name: "x-a".to_string(), value: "b".to_string()))
+    let mut e = hpack_encoder_new()
     let mut out = StringBuilder.new()
     out.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
     out.push_str(h2_frame(4, 0, 0, "\0\x03\0\0\0\x05").as_str())
-    out.push_str(h2_frame(1, 4, 1, hpack_encode(fields).as_str()).as_str())
+    out.push_str(h2_frame(1, 4, 1, hpack_encode(inout e, fields).as_str()).as_str())
     out.push_str(h2_frame(0, 1, 1, body).as_str())
     out.push_str(h2_number_frame(8, 0, 1000).as_str())
-    out.push_str(h2_frame(1, 5, 3, hpack_encode(fields).as_str()).as_str())
+    out.push_str(h2_frame(1, 5, 3, hpack_encode(inout e, fields).as_str()).as_str())
     out.push_str(h2_frame(6, 0, 0, "12345678").as_str())
     return out.finish()
 }

@@ -257,6 +257,47 @@ pub fn t_float(a: f64, b: f32) -> f64 {
     return if a < 1.5 { a / 3.0 - f64.from_f32(b * c) } else { -a }
 }
 pub fn t_fused(a: f64, b: f64) -> f64 { return a * b + b * 0.1 - a }
+// Floats that live across calls, in loops, in more registers than there are, and that change places.
+fn wave(n: i64, x: f64) -> f64 {
+    let mut a: f64 = x
+    let mut b: f64 = 1.0
+    for i in 0..(n & 15) {
+        let c = a * 0.75 + b
+        a = b - f64.from_i64(i) * 0.125
+        b = c
+    }
+    return a - b
+}
+fn turned(a: f64, b: f64, c: f32) -> (f64, f64, i64, f32) { return (b, a, 7, -c) }
+pub fn t_waves(n: i64, x: f64, y: f32) -> f64 {
+    let mut s: f64 = 0.0
+    let mut t: f64 = x
+    let mut u: f32 = y
+    let mut w: f64 = 3.0
+    for i in 0..(n & 7) {
+        s = s + wave(i, t) * w
+        let (a, b, k, v) = turned(s, t, u)
+        s = b
+        t = a * 0.5 + f64.from_i64(k)
+        u = v + 0.25
+        w = w - wave(i + 3, w)
+        if s > t || u != u {
+            t = t - 1.0
+        }
+    }
+    return s + t * f64.from_f32(u) - w
+}
+pub fn t_crowd(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64, j: f32) -> f64 {
+    let k = a * b
+    let l = c - d
+    let m = e + f
+    let o = g * h
+    let mut p = k - l
+    for q in 0..3 {
+        p = p - (a - (b - (c - (d - (e - (f - (g - (h - (i - (k - (l - (m - (o - p * f64.from_i64(q))))))))))))))
+    }
+    return p + f64.from_f32(j - 1.5) + a + b * c + d * e + f * g + h * i
+}
 pub fn t_literals(n: i64) -> f64 {
     if n == 0 { return 5e-324 }
     if n == 1 { return 1.7976931348623157e308 }
@@ -896,7 +937,7 @@ def main():
             ("eight", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8"], i64)] + [(n, ps, r) for i, (n, ps, r, _) in enumerate(gen.fns) if i % 3 == 2]
     sigs += [(n, [i64], i64) for n in ("t_quarter", "t_generic", "t_inout", "t_order", "t_leave", "t_tuple", "t_contract")]
     sigs += [("t_area", [i64], "f64"), ("t_literals", [i64], "f64"), ("t_line", [i64], "f64"), ("t_sixth", [i64], "bool"), ("t_text", ["usize"], i64), ("t_cut", ["usize", "usize"], "usize"),
-             ("t_float", ["f64", "f32"], "f64"), ("t_fused", ["f64", "f64"], "f64"), ("t_color", ["bool"], "i32"),
+             ("t_float", ["f64", "f32"], "f64"), ("t_fused", ["f64", "f64"], "f64"), ("t_waves", [i64, "f64", "f32"], "f64"), ("t_crowd", ["f64"] * 9 + ["f32"], "f64"), ("t_color", ["bool"], "i32"),
              ("t_many", [i64, "u8", "i32", "u32", "u64", "bool", i64, "u8", "i8", "u16", "bool", i64, "f32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f32", "f64", "i16"], "f64"), ("t_shift", [i64, "u8"], i64), ("t_wide", ["u8"], i64)]
     sigs += [s for t in INTS for f in FLOATS for s in ((f"to_{t}_{f}", [f], t), (f"as_{f}_{t}", [t], f))]
     sigs += [(f"{kind}_{op}_{t}", [t, t], t) for kind in ("chk", "wrap") for op in ARITH for t in INTS]
