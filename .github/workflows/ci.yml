@@ -23,8 +23,8 @@ jobs:
           fetch-depth: 0
 
       # Checks whose tool is missing skip themselves.
-      - name: Install Z3, gdb and QEMU
-        run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3 gdb qemu-system-arm gcc-aarch64-linux-gnu; fi && z3 --version
+      - name: Install Z3, gdb, QEMU and GTK
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3 gdb qemu-system-arm gcc-aarch64-linux-gnu libgtk-4-dev xvfb; fi && z3 --version
 
       - name: Verify C11 runtime (strict ISO C11)
         run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null

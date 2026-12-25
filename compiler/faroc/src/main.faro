@@ -744,8 +744,12 @@ fn cli_trim_objs(limit: usize) uses [Alloc, Fs] {
     }
 }
 
-fn cli_cc_build(out_c: str, rt_c: str, more: (Vec<String>, Vec<String>), header: str, cc_version: str, flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
+fn cli_cc_build(out_c: str, rt_c: str, more: CcMore, header: str, cc_version: str, base_flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
     out_err = "".to_string()
+    let mut flags = base_flags
+    for flag in more.flags {
+        flags.push(flag)
+    }
     let mut args = flags
     let mut cache_ok = false
     cli_trim_objs(400)
@@ -756,8 +760,7 @@ fn cli_cc_build(out_c: str, rt_c: str, more: (Vec<String>, Vec<String>), header:
     if cache_ok {
         let mut jobs: Vec<CcJob> = Vec.new()
         jobs.push(cli_cc_job(rt_c, -1, proj_read_or_empty(rt_c).as_str(), header, cc_version, flags))
-        let (files, _) = more
-        for file in files {
+        for file in more.files {
             jobs.push(cli_cc_job(file, -1, proj_read_or_empty(file), header, cc_version, flags))
         }
         cli_part_jobs(out_c, header, cc_version, flags, inout jobs)
@@ -769,8 +772,7 @@ fn cli_cc_build(out_c: str, rt_c: str, more: (Vec<String>, Vec<String>), header:
         for job in jobs {
             args.push(job.obj)
         }
-        let (_, libs) = more
-        for lib in libs {
+        for lib in more.libs {
             args.push(lib)
         }
         args.push("-o".to_string())
@@ -788,8 +790,7 @@ fn cli_cc_build(out_c: str, rt_c: str, more: (Vec<String>, Vec<String>), header:
     }
     args.push(out_c.to_string())
     args.push(rt_c.to_string())
-    let (files, libs) = more
-    for part in [files, libs] {
+    for part in [more.files, more.libs] {
         for arg in part {
             args.push(arg)
         }
@@ -799,14 +800,58 @@ fn cli_cc_build(out_c: str, rt_c: str, more: (Vec<String>, Vec<String>), header:
     return cli_try_exec(cli_cc().as_str(), args, inout out_err)
 }
 
-// The C file and the libraries for the windows of this system.
-fn cli_ui_parts(rt_dir: str) -> (String, Vec<String>) uses [Alloc, Io, Process] {
+// What a program with a window needs besides its own C code.
+struct CcMore {
+    files: Vec<String>,
+    flags: Vec<String>,
+    libs: Vec<String>,
+}
+
+fn cli_words(text: str) -> Vec<String> uses [Alloc] {
+    let mut words: Vec<String> = Vec.new()
+    let mut start: usize = 0
+    for i in 0..text.len() + 1 {
+        if i == text.len() || text.byte_at(i) <= 0x20 {
+            if i > start {
+                words.push(text.slice(start, i))
+            }
+            start = i + 1
+        }
+    }
+    return words
+}
+
+fn cli_ui_parts(rt_dir: str) -> CcMore uses [Alloc, Env, Io, Process] {
     let system = match Process.exec("uname", ["-s"]) {
         Ok(out) => out.stdout.trim().to_string(),
         Err(_) => "this system",
     }
     if system == "Darwin" {
-        return (cli_join_path(rt_dir, "faro_ui_macos.c"), ["-framework", "Cocoa"])
+        return CcMore(files: [cli_join_path(rt_dir, "faro_ui_macos.c")], flags: [], libs: ["-framework", "Cocoa"])
+    }
+    if system == "Linux" {
+        match Process.exec("pkg-config", ["--cflags", "--libs", "gtk4 >= 4.8"]) {
+            Ok(out) => {
+                if out.code == 0 {
+                    let mut more = CcMore(files: [cli_join_path(rt_dir, "faro_ui_gtk.c")], flags: [], libs: [])
+                    for word in cli_words(out.stdout) {
+                        if word.starts_with("-I") {
+                            // The headers of others need not be free of warnings.
+                            more.flags.push("-isystem")
+                            more.flags.push(word.slice(2, word.len()))
+                        } else if word.starts_with("-l") || word.starts_with("-L") || word.starts_with("-Wl,") {
+                            more.libs.push(word)
+                        } else {
+                            more.flags.push(word)
+                        }
+                    }
+                    return more
+                }
+            },
+            Err(_) => {},
+        }
+        cli_eprint_err("a program with a window needs GTK 4.8 or newer and pkg-config; the packages are libgtk-4-dev and pkg-config on Debian and Ubuntu, gtk4-devel on Fedora, gtk4 on Arch")
+        Io.exit(1)
     }
     cli_eprint_err(f"'ui_run' and 'ui_test' do not work on {system} yet; 'ui_render_html' and 'ui_render_ansi' do")
     Io.exit(1)
@@ -832,12 +877,10 @@ fn cli_compile_c11_opts(
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui.h").as_str()).as_str())
     let header = hdr_sb.finish()
     let cc_version = cli_cc_version()
-    // More C files, and what the linker needs for them.
-    let mut more: (Vec<String>, Vec<String>) = ([], [])
+    let mut more = CcMore(files: [], flags: [], libs: [])
     let start = proj_read_or_empty(out_c)
     if start.slice(0, if start.len() < 4000 { start.len() } else { 4000 }).contains(CG_HAS_WINDOW) {
-        let (file, libs) = cli_ui_parts(rt_dir)
-        more = ([file], libs)
+        more = cli_ui_parts(rt_dir)
     }
 
     let mut use_lto = release_mode

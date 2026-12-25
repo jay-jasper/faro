@@ -91,7 +91,7 @@ make clean              # removes build/
 | `tools/site/` | Generator of the documentation site and its playground ([tools/site/README.md](tools/site/README.md)) |
 | `docs/` | [Tutorial](docs/tutorial.md), Language & Toolchain Guide ([docs/guide.md](docs/guide.md)), auto-generated API Reference ([docs/std-api.md](docs/std-api.md)), and performance benchmarks ([docs/benchmarks/v1_perf_report.md](docs/benchmarks/v1_perf_report.md)) |
 | `spec/` | Language specification, LL(1) EBNF grammar (`spec/grammar/faro.ebnf`), AI primer, prelude, and valid/invalid examples |
-| `examples/` | Full-stack production service (`examples/production_service/`), JSON REST API microservice (`examples/api_server/`), CSV CLI (`examples/csv_cli/`), a to-do list with native controls (`examples/todo/`, macOS), bare-metal QEMU ARM64 PL011 UART kernel (`examples/baremetal_qemu_arm64/`), & `--emit=lib` C ABI embedding host (`examples/c_abi_embed/`) |
+| `examples/` | Full-stack production service (`examples/production_service/`), JSON REST API microservice (`examples/api_server/`), CSV CLI (`examples/csv_cli/`), a to-do list with native controls (`examples/todo/`, macOS and Linux), bare-metal QEMU ARM64 PL011 UART kernel (`examples/baremetal_qemu_arm64/`), & `--emit=lib` C ABI embedding host (`examples/c_abi_embed/`) |
 | `editors/` | VS Code (`editors/vscode-faro/`), Zed (`editors/zed-faro/`), & Tree-sitter grammar (`editors/tree-sitter-faro/`) wired to `faroc lsp` (9 providers) |
 | `bench/` & `tools/` | Phase 0a/0b benchmark suites, Human Audit study kit, LL(1) checker, and baseline report generator (`tools/bench_report.py`) |
 

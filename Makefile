@@ -170,14 +170,16 @@ test-examples: build/faroc
 # Real controls, where std/ui has them. FARO_UI_SHOW=1 also shows a window for a moment.
 test-ui: build/faroc
 	@mkdir -p build
-	@if [ "$$(uname -s)" = Darwin ]; then \
-		set -e; \
-		$(CC) -std=c11 -Wall -Wextra -Werror -Wpedantic -O1 -Iruntime tools/ui/macos_test.c runtime/faro_rt.c -pthread -framework Cocoa -o build/ui_macos_test; \
-		./build/ui_macos_test; \
-		./build/faroc test --rt runtime -o build/test_todo examples/todo; \
+	@set -e; run=; \
+	if [ "$$(uname -s)" = Darwin ]; then flags="-framework Cocoa"; \
+	elif ! pkg-config --exists 'gtk4 >= 4.8'; then echo "test-ui: skipped, GTK 4 is not installed"; exit 0; \
 	else \
-		echo "test-ui: std/ui has no window on this system yet"; \
-	fi
+		flags=$$(pkg-config --cflags --libs gtk4 | sed 's/-I/-isystem /g'); \
+		if [ -z "$$DISPLAY$$WAYLAND_DISPLAY" ]; then run="xvfb-run -a"; fi; \
+	fi; \
+	$(CC) -std=c11 -Wall -Wextra -Werror -Wpedantic -O1 -Iruntime tools/ui/window_test.c runtime/faro_rt.c -pthread $$flags -o build/ui_window_test; \
+	$$run ./build/ui_window_test; \
+	$$run ./build/faroc test --rt runtime -o build/test_todo examples/todo
 
 # Boots the bare-metal example, where QEMU and a cross compiler are.
 test-qemu: build/faroc

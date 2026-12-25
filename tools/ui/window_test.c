@@ -1,0 +1,258 @@
+/* What the part of std/ui for this system does with an input method, with many controls, and with a
+ * window that closes. The window shows for a moment only with FARO_UI_SHOW=1. */
+#ifdef __APPLE__
+#include "../../runtime/faro_ui_macos.c"
+#else
+#include "../../runtime/faro_ui_gtk.c"
+#endif
+
+#include <stdio.h>
+
+static int n_text;
+static int n_submitted;
+static char last[64];
+static bool was_visible;
+
+static FaroUnit heard(void *env, int64_t id, int64_t event, FaroStr text, int64_t num) {
+    (void)env;
+    (void)id;
+    (void)num;
+    if (event == FARO_UI_E_TEXT) {
+        n_text++;
+        size_t n = text.len < sizeof(last) - 1 ? text.len : sizeof(last) - 1;
+        memcpy(last, text.data, n);
+        last[n] = 0;
+    } else if (event == FARO_UI_E_SUBMITTED) {
+        n_submitted++;
+    }
+    faro_str_drop(text);
+    return (FaroUnit){0};
+}
+
+static void check(bool ok, const char *what) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    if (!ok) {
+        exit(1);
+    }
+}
+
+static FaroStr c(const char *s) {
+    return faro_str_static(s, strlen(s));
+}
+
+static bool shows(int64_t id, const char *want) {
+    FaroStr have = faro_ui_text_of(id, FARO_UI_P_TEXT);
+    bool ok = have.len == strlen(want) && memcmp(have.data, want, have.len) == 0;
+    faro_str_drop(have);
+    return ok;
+}
+
+#ifdef __APPLE__
+
+static bool composing(int64_t id_) {
+    return is_composing(control_of(id_));
+}
+
+/* What an input method does with the letters that are not finished yet. */
+static void mark(int64_t id_, const char *text) {
+    id editor = msg(control_of(id_), "currentEditor");
+    Range at = {strlen(text), 0};
+    Range all = {0x7FFFFFFFFFFFFFFF, 0};
+    CALL(void, id, Range, Range)(editor, sel_registerName("setMarkedText:selectedRange:replacementRange:"), c_ns(text), at, all);
+}
+
+static void finish(int64_t id_, const char *text) {
+    id editor = msg(control_of(id_), "currentEditor");
+    Range all = {0x7FFFFFFFFFFFFFFF, 0};
+    CALL(void, id, Range)(editor, sel_registerName("insertText:replacementRange:"), c_ns(text), all);
+}
+
+static bool focus(int64_t id_) {
+    id v = control_of(id_);
+    CALL(BOOL, id)(window, sel_registerName("makeFirstResponder:"), v);
+    return msg(v, "currentEditor") != NULL;
+}
+
+static void press_enter(int64_t id_) {
+    CALL(void, SEL)(msg(control_of(id_), "currentEditor"), sel_registerName("doCommandBySelector:"), sel_registerName("insertNewline:"));
+}
+
+enum { N = 10000 };
+extern id objc_initWeak(id *place, id object);
+extern id objc_loadWeak(id *place);
+static id seen[N];
+
+/* The memory in use says less: AppKit keeps notes of its own about each control in the parent view,
+ * about 500 bytes, until that view goes. A plain `addSubview:` and `removeFromSuperview` do the same. */
+static void watch(int64_t id_, int i) {
+    objc_initWeak(&seen[i], control_of(id_));
+}
+
+static int count_alive(void) {
+    /* What waits for the end of an event. */
+    (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
+    void *pool = objc_autoreleasePoolPush();
+    int alive = 0;
+    for (int i = 0; i < N; i++) {
+        alive += objc_loadWeak(&seen[i]) != NULL;
+    }
+    objc_autoreleasePoolPop(pool);
+    return alive;
+}
+
+static void quit_now(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    was_visible = msg_is(window, "isVisible");
+    msg_id(msg(cls("NSApplication"), "sharedApplication"), "terminate:", NULL);
+}
+
+static void quit_soon(void) {
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.5, 0, 0, 0, quit_now, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    CFRelease(timer);
+}
+
+#else
+
+static bool composing(int64_t id) {
+    return composing_of(control_of(id))->is_composing;
+}
+
+/* There is no input method in a test, so its signals come from here. */
+static void mark(int64_t id, const char *text) {
+    g_signal_emit_by_name(gtk_editable_get_delegate(GTK_EDITABLE(control_of(id))), "preedit-changed", text);
+}
+
+static void finish(int64_t id, const char *text) {
+    mark(id, "");
+    GtkEditable *field = GTK_EDITABLE(control_of(id));
+    int at = gtk_editable_get_position(field);
+    gtk_editable_insert_text(field, text, -1, &at);
+    while (g_main_context_iteration(NULL, FALSE)) {
+    }
+}
+
+static bool focus(int64_t id) {
+    return gtk_widget_grab_focus(control_of(id));
+}
+
+static void press_enter(int64_t id) {
+    g_signal_emit_by_name(gtk_editable_get_delegate(GTK_EDITABLE(control_of(id))), "activate");
+}
+
+enum { N = 10000 };
+static int alive;
+
+static void gone(gpointer data, GObject *control) {
+    (void)data;
+    (void)control;
+    alive--;
+}
+
+static void watch(int64_t id, int i) {
+    (void)i;
+    alive++;
+    g_object_weak_ref(G_OBJECT(control_of(id)), gone, NULL);
+}
+
+static int count_alive(void) {
+    while (g_main_context_iteration(NULL, FALSE)) {
+    }
+    return alive;
+}
+
+static gboolean quit_now(gpointer data) {
+    (void)data;
+    was_visible = gtk_widget_get_mapped(window);
+    gtk_window_close(GTK_WINDOW(window));
+    return G_SOURCE_REMOVE;
+}
+
+static void quit_soon(void) {
+    g_timeout_add(500, quit_now, NULL);
+}
+
+#endif
+
+static void test_composing(void) {
+    faro_ui_create(1, FARO_UI_FIELD, 0);
+    faro_ui_create(2, FARO_UI_FIELD, 0);
+    faro_ui_place(1, 10, 10, 200, 24);
+    faro_ui_place(2, 10, 50, 200, 24);
+    check(focus(1), "a field gets the keyboard");
+    mark(1, "ni");
+    mark(1, "nihao");
+    check(composing(1) && n_text == 0, "unfinished letters are no event");
+    faro_ui_set_text(1, FARO_UI_P_TEXT, c("other"));
+    check(composing(1) && !shows(1, "other"), "the program cannot break them off");
+    finish(1, "你好");
+    check(!composing(1) && n_text == 1 && strcmp(last, "你好") == 0, "the finished word is one event");
+    faro_ui_set_text(1, FARO_UI_P_TEXT, c("你好吗"));
+    check(shows(1, "你好吗") && n_text == 1, "after that the program can write again, which is no event");
+    mark(1, "a");
+    faro_ui_set_text(1, FARO_UI_P_TEXT, c("other"));
+#ifdef __APPLE__
+    /* This system keeps the letters when the field loses the keyboard. */
+    check(focus(2) && !composing(1) && n_text == 2 && !shows(1, "other"), "leaving the field finishes the word");
+#else
+    finish(1, "");
+    check(!composing(1) && n_text == 2 && strcmp(last, "你好吗") == 0, "letters that are given up leave the old text");
+#endif
+    check(focus(2), "another field gets the keyboard");
+    press_enter(2);
+    check(n_submitted == 1, "Enter in a field is an event");
+    faro_ui_remove(1);
+    faro_ui_remove(2);
+}
+
+static void test_many(void) {
+    for (int i = 0; i < N; i++) {
+#ifdef __APPLE__
+        void *pool = objc_autoreleasePoolPush();
+#endif
+        int64_t id_ = i + 100;
+        int kind = i % 5;
+        faro_ui_create(id_, kind, 0);
+        watch(id_, i);
+        faro_ui_set_text(id_, kind == FARO_UI_SCROLL ? FARO_UI_P_LABEL : FARO_UI_P_TEXT, c("text"));
+        faro_ui_set_num(id_, FARO_UI_P_TONE, i % 4);
+        faro_ui_set_num(id_, FARO_UI_P_STYLE, i % 4);
+        (void)faro_ui_measure(id_, 100);
+        faro_ui_place(id_, 0, 0, 100, 20);
+        faro_ui_remove(id_);
+#ifdef __APPLE__
+        objc_autoreleasePoolPop(pool);
+#endif
+    }
+    check(faro_ui_count() == 0 && count_alive() == 0, "10000 controls that are removed are gone");
+}
+
+/* A window with one of each, so that everything is drawn once. */
+static void test_show(void) {
+    for (int kind = 0; kind < 5; kind++) {
+        faro_ui_create(20000 + kind, kind, 0);
+        if (kind != FARO_UI_SCROLL) {
+            faro_ui_set_text(20000 + kind, FARO_UI_P_TEXT, c("Text 文字"));
+        }
+        faro_ui_place(20000 + kind, 10, 10 + kind * 34, 200, 26);
+    }
+    faro_ui_create(20010, FARO_UI_TEXT, 20000 + FARO_UI_SCROLL);
+    faro_ui_set_text(20010, FARO_UI_P_TEXT, c("inside"));
+    faro_ui_set_num(20000 + FARO_UI_SCROLL, FARO_UI_P_CONTENT, 500);
+    faro_ui_place(20010, 0, 0, 100, 500);
+    quit_soon();
+    faro_ui_loop();
+    check(was_visible, "a window shows, and the program goes on after it closes");
+}
+
+int main(void) {
+    faro_ui_open(c("Test"), 300, 200, heard, NULL);
+    test_composing();
+    test_many();
+    if (getenv("FARO_UI_SHOW") != NULL) {
+        test_show();
+    }
+    faro_ui_close();
+    return 0;
+}

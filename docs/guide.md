@@ -856,8 +856,9 @@ remove. A control stays as long as its kind does, with its focus and cursor; in 
 is which. `ui_render_html` and `ui_render_ansi` give a view as text, and `view.press("key")` presses a button in a test.
 [examples/gui_demo](../examples/gui_demo) shows its view in a browser.
 
-`ui_run` opens a window with the controls of the system, and comes back when a person closes it. It works on macOS; on other
-systems the build stops with a message. Only a program that calls it is linked with the window system.
+`ui_run` opens a window with the controls of the system, and comes back when a person closes it. It works on macOS and,
+with GTK 4, on Linux (`libgtk-4-dev` on Debian and Ubuntu, `gtk4-devel` on Fedora, `gtk4` on Arch); elsewhere the build stops
+with a message. Only a program that calls it is linked with the window system.
 
 ```text
 fn main() uses [Alloc, Ui] {
@@ -876,6 +877,7 @@ assert(t.has("Count: 1") && t.is_enabled("Less"))
 t.close()
 ```
 
+On Linux a test needs a screen; without one, run it with `xvfb-run -a`.
 `press`, `type_text`, `submit`, `text`, `is_enabled` and `is_checked` find a control by its text, its label or its key.
 [examples/todo](../examples/todo) is a whole program. While an input method puts letters together, the program hears
 nothing and cannot change the field; the finished word is one change.
