@@ -893,95 +893,6 @@ pub fn lsp_find_hover_sig(prog: Program, word: str) -> String uses [Alloc] {
     return "".to_string()
 }
 
-fn lsp_skip_horiz_ws(s: str, pos: usize, end: usize) -> usize {
-    let mut i = pos
-    while i < end {
-        let b = s.byte_at(i)
-        if b == 0x20 || b == 0x09 {
-            i = i + 1
-        } else {
-            break
-        }
-    }
-    return i
-}
-
-fn lsp_is_def_boundary(b: u8) -> bool {
-    return b == 0x20 || b == 0x09 || b == 0x7B || b == 0x3C || b == 0x28
-}
-
-pub fn lsp_find_def_in_text(text: str, word: str, inout out_line: i64, inout out_char: i64) -> bool {
-    let n = text.len()
-    let wlen = word.len()
-    if wlen == 0 {
-        return false
-    }
-    let mut pos: usize = 0
-    let mut line_num: i64 = 0
-    while pos < n {
-        let line_start = pos
-        let mut line_end = pos
-        while line_end < n && text.byte_at(line_end) != 0x0A {
-            line_end = line_end + 1
-        }
-        if line_end < n {
-            pos = line_end + 1
-        } else {
-            pos = n
-        }
-        if line_end > line_start && text.byte_at(line_end - 1) == 0x0D {
-            line_end = line_end - 1
-        }
-
-        let mut cur = lsp_skip_horiz_ws(text, line_start, line_end)
-        if cur + 1 < line_end && text.byte_at(cur) == 0x2F && text.byte_at(cur + 1) == 0x2F {
-            line_num = line_num + 1
-            continue
-        }
-        if cur + 4 <= line_end && ast_str_eq(text.slice(cur, cur + 3), "pub") && (text.byte_at(cur + 3) == 0x20 || text.byte_at(cur + 3) == 0x09) {
-            cur = lsp_skip_horiz_ws(text, cur + 3, line_end)
-        }
-
-        let mut name_pos: usize = 0
-        let mut matched_fn = false
-        let mut matched_type = false
-        if cur + 3 <= line_end && ast_str_eq(text.slice(cur, cur + 2), "fn") && (text.byte_at(cur + 2) == 0x20 || text.byte_at(cur + 2) == 0x09) {
-            name_pos = lsp_skip_horiz_ws(text, cur + 2, line_end)
-            matched_fn = true
-        } else if cur + 7 <= line_end && ast_str_eq(text.slice(cur, cur + 6), "struct") && (text.byte_at(cur + 6) == 0x20 || text.byte_at(cur + 6) == 0x09) {
-            name_pos = lsp_skip_horiz_ws(text, cur + 6, line_end)
-            matched_type = true
-        } else if cur + 5 <= line_end && ast_str_eq(text.slice(cur, cur + 4), "enum") && (text.byte_at(cur + 4) == 0x20 || text.byte_at(cur + 4) == 0x09) {
-            name_pos = lsp_skip_horiz_ws(text, cur + 4, line_end)
-            matched_type = true
-        }
-
-        if (matched_fn || matched_type) && name_pos + wlen <= line_end {
-            if ast_str_eq(text.slice(name_pos, name_pos + wlen), word) {
-                let after = name_pos + wlen
-                let mut ok = false
-                if matched_fn {
-                    let paren_pos = lsp_skip_horiz_ws(text, after, line_end)
-                    if paren_pos < line_end && text.byte_at(paren_pos) == 0x28 {
-                        ok = true
-                    }
-                } else {
-                    if after == line_end || lsp_is_def_boundary(text.byte_at(after)) {
-                        ok = true
-                    }
-                }
-                if ok {
-                    out_line = line_num
-                    out_char = i64.from_usize(name_pos - line_start)
-                    return true
-                }
-            }
-        }
-        line_num = line_num + 1
-    }
-    return false
-}
-
 fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
     let mut prog = lsp_parse_package(uri, text, docs)
 
@@ -1222,13 +1133,17 @@ struct LspOcc {
     end_char: i64,
 }
 
-// What a name stands for: kind 0 is something at the top level, 1 a local variable, 2 a member of
+// What the name at the cursor stands for: kind 0 is something at the top level, 1 a local variable, 2 a member of
 // the type `owner`, and -1 not known.
 struct LspTarget {
     kind: i64,
+    // As the program has it, so with `_in_package` if two packages define it.
+    name: String,
     owner: String,
     // The whole type of the value before the dot at the cursor, if there is one.
     recv: String,
+    // A method, and not a field of the same name.
+    is_method: bool,
 }
 
 // Token positions: a function starts at `from`, its body at `body`, and `to` is after its end.
@@ -1281,10 +1196,28 @@ fn lsp_reply(id_str: str, result: str) uses [Alloc, Io] {
     lsp_send(String.concat(["{\"jsonrpc\":\"2.0\",\"id\":", id_str, ",\"result\":", result, "}"]).as_str())
 }
 
+// The tokens of the files of the program, in which a name that two packages define has its package.
+// Without it if a name cannot be resolved.
+fn lsp_program_toks(prog: Program) -> Vec<Vec<Token>> uses [Alloc] {
+    let mut scratch = program_new()
+    let all = nm_resolved(prog.sources, inout scratch)
+    return if scratch.error_msg.len() == 0 { all } else { Vec.new() }
+}
+
+fn lsp_toks_of(prog: Program, all: Vec<Vec<Token>>, path: str, text: str) -> Vec<Token> uses [Alloc] {
+    for i in 0..all.len() {
+        if ast_str_eq(prog.sources[i].path.as_str(), path) {
+            return all[i]
+        }
+    }
+    return lex_tokens(text)
+}
+
 // The files of the package as the editor shows them; what is not open comes from the disk.
-fn lsp_files(ask: LspAsk, docs: Map<String, String>) -> Vec<LspFile> uses [Alloc, Fs, Process] {
+fn lsp_files(prog: Program, ask: LspAsk, docs: Map<String, String>) -> Vec<LspFile> uses [Alloc, Fs, Process] {
     let mut out: Vec<LspFile> = Vec.new()
-    out.push(LspFile(uri: ask.uri, path: ask.path, text: ask.text, toks: lex_tokens(ask.text.as_str())))
+    let all = lsp_program_toks(prog)
+    out.push(LspFile(uri: ask.uri, path: ask.path, text: ask.text, toks: lsp_toks_of(prog, all, ask.path.as_str(), ask.text.as_str())))
     let mut dep_err = "".to_string()
     for path in lsp_collect_pkg_files(ask.uri.as_str(), inout dep_err) {
         if ast_str_eq(path.as_str(), ask.path.as_str()) {
@@ -1292,7 +1225,7 @@ fn lsp_files(ask: LspAsk, docs: Map<String, String>) -> Vec<LspFile> uses [Alloc
         }
         let uri = lsp_path_to_uri(path)
         match lsp_read(uri.as_str(), path.as_str(), docs) {
-            Some(text) => { out.push(LspFile(uri: uri, path: path, text: text, toks: lex_tokens(text.as_str()))) },
+            Some(text) => { out.push(LspFile(uri: uri, path: path, text: text, toks: lsp_toks_of(prog, all, path.as_str(), text.as_str()))) },
             None => {},
         }
     }
@@ -1314,8 +1247,9 @@ fn lsp_is_word(toks: Vec<Token>, i: usize, word: str) -> bool {
     return i < toks.len() && toks[i].kind == TokKind.Ident && ast_str_eq(toks[i].text.as_str(), word)
 }
 
-fn lsp_occ(t: Token) -> LspOcc {
-    return LspOcc(line: t.line, start_char: t.col, end_char: t.col + i64.from_usize(t.text.len()))
+// Where `word` stands, whose token may have the name of a package at its end.
+fn lsp_occ(t: Token, word: str) -> LspOcc {
+    return LspOcc(line: t.line, start_char: t.col, end_char: t.col + i64.from_usize(word.len()))
 }
 
 // The function around `line`; `to` is 0 if there is none.
@@ -1433,60 +1367,60 @@ fn lsp_type_before(toks: Vec<Token>, i: usize) -> str {
     return if is_type { toks[i - 2].text.as_str() } else { "" }
 }
 
-// True if the name after a dot stands for something at the top level, as in `text.split(s)`.
-fn lsp_is_named(sights: Vec<TcSight>, path: str, toks: Vec<Token>, i: usize) -> bool {
-    let t = toks[i]
-    for s in sights {
-        if s.line == t.line && (s.col == t.col || (i >= 2 && s.col == toks[i - 2].col)) && s.ty.len() == 0 && ast_str_eq(s.recv.as_str(), "=") && ast_str_eq(s.file.as_str(), path) {
-            return true
+// Position of the word that starts the item or block around token `i`: `impl`, `trait`, `cap`, `struct` or
+// another. -1 at the top level.
+fn lsp_block_head(toks: Vec<Token>, i: usize) -> i64 {
+    let mut open = lsp_opener(toks, i)
+    while open >= 0 && toks[usize.from_i64(open)].kind != TokKind.LBrace {
+        open = lsp_opener(toks, usize.from_i64(open))
+    }
+    let mut j = open
+    while j > 0 {
+        let k = toks[usize.from_i64(j - 1)].kind
+        if k == TokKind.Semi || k == TokKind.LBrace || k == TokKind.RBrace || k == TokKind.KwPub {
+            break
+        }
+        j = if nm_closes(k) { lsp_opener(toks, usize.from_i64(j - 1)) } else { j - 1 }
+    }
+    return j
+}
+
+fn lsp_is_ident(toks: Vec<Token>, i: usize, word: str) -> bool {
+    return nm_is(toks, i, TokKind.Ident) && ast_str_eq(toks[i].text.as_str(), word)
+}
+
+// The trait that the block around token `i` belongs to, or empty.
+fn lsp_trait_around(toks: Vec<Token>, i: usize) -> String {
+    let head = lsp_block_head(toks, i)
+    if head < 0 {
+        return "".to_string()
+    }
+    let at = usize.from_i64(head)
+    let is_trait = toks[at].kind == TokKind.KwTrait || lsp_is_ident(toks, at, "cap")
+    return if is_trait { toks[at + 1].text } else { "".to_string() }
+}
+
+// Where the top level defines `name`, as a position in `toks`, or -1.
+fn lsp_find_def(toks: Vec<Token>, name: str) -> i64 uses [Alloc] {
+    for i in 1..toks.len() {
+        if !lsp_is_ident(toks, i, name) {
+            continue
+        }
+        let before = toks[i - 1].kind
+        if before == TokKind.KwStruct || before == TokKind.KwEnum || before == TokKind.KwTrait || nm_is_static_name(toks, i, 0) {
+            return i64.from_usize(i)
+        }
+        if (lsp_is_ident(toks, i - 1, "cap") || lsp_is_ident(toks, i - 1, "type")) && lsp_opener(toks, i) < 0 && !nm_is(toks, i - 2, TokKind.Colon) {
+            return i64.from_usize(i)
+        }
+        if before == TokKind.KwFn && lsp_trait_around(toks, i).len() == 0 {
+            let head = lsp_block_head(toks, i)
+            if head < 0 || toks[usize.from_i64(head)].kind != TokKind.KwImpl {
+                return i64.from_usize(i)
+            }
         }
     }
-    return p_is_upper_start(t.text.as_str())
-}
-
-fn lsp_pkg_of(prog: Program, path: str) -> str {
-    let i = ast_index_of(prog.src_files, path)
-    return if i < 0 { "" } else { prog.src_pkgs[usize.from_i64(i)].as_str() }
-}
-
-// How the files of the package around `path` write `name`, which may end in `_in_package`.
-fn lsp_name_in(prog: Program, name: str, path: str) -> String uses [Alloc] {
-    let tail = String.concat("_in_", lsp_pkg_of(prog, path))
-    let is_own = tail.len() > 4 && name.len() > tail.len() && name.ends_with(tail.as_str())
-    return name.slice(0, if is_own { name.len() - tail.len() } else { name.len() }).to_string()
-}
-
-// True if more than one package defines `name`.
-fn lsp_is_shared(prog: Program, name: str) -> bool uses [Alloc] {
-    for pkg in prog.src_pkgs {
-        let full = String.concat([name, "_in_", pkg.as_str()])
-        for f in prog.fns {
-            if ast_str_eq(f.name.as_str(), full.as_str()) {
-                return true
-            }
-        }
-        for s in prog.structs {
-            if ast_str_eq(s.name.as_str(), full.as_str()) {
-                return true
-            }
-        }
-        for e in prog.enums {
-            if ast_str_eq(e.name.as_str(), full.as_str()) {
-                return true
-            }
-        }
-        for t in prog.traits {
-            if ast_str_eq(t.name.as_str(), full.as_str()) {
-                return true
-            }
-        }
-        for s in prog.statics {
-            if ast_str_eq(s.name.as_str(), full.as_str()) {
-                return true
-            }
-        }
-    }
-    return false
+    return -1
 }
 
 fn lsp_owner_of(recv: str) -> str {
@@ -1494,33 +1428,45 @@ fn lsp_owner_of(recv: str) -> str {
 }
 
 fn lsp_target(prog: Program, sights: Vec<TcSight>, toks: Vec<Token>, ask: LspAsk) -> LspTarget uses [Alloc] {
-    let word = ask.word.as_str()
     let none = "".to_string()
     let mut at: usize = 0
-    while at < toks.len() && !(lsp_is_word(toks, at, word) && toks[at].line == ask.line && toks[at].col <= ask.character && ask.character <= toks[at].col + i64.from_usize(word.len())) {
+    let long = String.concat(ask.word.as_str(), "_in_")
+    while at < toks.len() {
+        let t = toks[at]
+        let is_word = t.kind == TokKind.Ident && (ast_str_eq(t.text.as_str(), ask.word.as_str()) || t.text.as_str().starts_with(long.as_str()))
+        if is_word && t.line == ask.line && t.col <= ask.character && ask.character <= t.col + i64.from_usize(ask.word.len()) {
+            break
+        }
         at = at + 1
     }
     if at == toks.len() {
-        return LspTarget(kind: -1, owner: none, recv: none)
+        return LspTarget(kind: -1, name: none, owner: none, recv: none, is_method: false)
     }
+    let name = toks[at].text
+    let word = name.as_str()
+    let top = LspTarget(kind: 0, name: name, owner: none, recv: none, is_method: false)
     let sight = lsp_member_sight(sights, ask.path.as_str(), toks[at])
     if sight >= 0 {
         let recv = sights[usize.from_i64(sight)].recv
-        return LspTarget(kind: 2, owner: lsp_owner_of(recv.as_str()).to_string(), recv: recv)
+        return LspTarget(kind: 2, name: name, owner: lsp_owner_of(recv.as_str()).to_string(), recv: recv, is_method: nm_is(toks, at + 1, TokKind.LParen))
     }
     if lsp_type_before(toks, at).len() > 0 {
-        return LspTarget(kind: 2, owner: lsp_type_before(toks, at).to_string(), recv: none)
+        return LspTarget(kind: 2, name: name, owner: lsp_type_before(toks, at).to_string(), recv: none, is_method: false)
     }
-    if at > 0 && toks[at - 1].kind == TokKind.Dot && !lsp_is_named(sights, ask.path.as_str(), toks, at) {
-        return LspTarget(kind: -1, owner: none, recv: none)
+    if at > 0 && toks[at - 1].kind == TokKind.Dot && !p_is_upper_start(word) {
+        return LspTarget(kind: -1, name: name, owner: none, recv: none, is_method: false)
     }
     if at > 0 && toks[at - 1].kind == TokKind.KwFn {
+        let of = lsp_trait_around(toks, at)
+        if of.len() > 0 {
+            return LspTarget(kind: 2, name: name, owner: of, recv: none, is_method: true)
+        }
         for f in prog.fns {
             if f.decl_line == ask.line && ast_str_eq(f.file_name.as_str(), ask.path.as_str()) && f.name.len() > word.len() + 2 && f.name.as_str().ends_with(String.concat("__", word).as_str()) {
-                return LspTarget(kind: 2, owner: f.name.as_str().slice(0, f.name.len() - word.len() - 2).to_string(), recv: none)
+                return LspTarget(kind: 2, name: name, owner: f.name.as_str().slice(0, f.name.len() - word.len() - 2).to_string(), recv: none, is_method: true)
             }
         }
-        return LspTarget(kind: 0, owner: none, recv: none)
+        return top
     }
     let span = lsp_fn_span(toks, ask.line)
     let open = lsp_opener(toks, at)
@@ -1531,30 +1477,125 @@ fn lsp_target(prog: Program, sights: Vec<TcSight>, toks: Vec<Token>, ask: LspAsk
             j = j - 1
             if toks[j].kind == TokKind.KwStruct || toks[j].kind == TokKind.KwEnum {
                 let is_name = toks[j].kind == TokKind.KwEnum || nm_is(toks, at + 1, TokKind.Colon)
-                return if is_name { LspTarget(kind: 2, owner: toks[j + 1].text, recv: none) } else { LspTarget(kind: 0, owner: none, recv: none) }
+                return if is_name { LspTarget(kind: 2, name: name, owner: toks[j + 1].text, recv: none, is_method: false) } else { top }
             }
             if nm_closes(toks[j].kind) && toks[j].kind == TokKind.RBrace {
                 break
             }
         }
-        return LspTarget(kind: 0, owner: none, recv: none)
+        return top
     }
     if lsp_is_label(toks, span, at) {
-        return LspTarget(kind: 2, owner: toks[usize.from_i64(open) - 1].text, recv: none)
+        return LspTarget(kind: 2, name: name, owner: toks[usize.from_i64(open) - 1].text, recv: none, is_method: false)
     }
     let mut i = span.from
     while i < span.to {
         if lsp_is_word(toks, i, word) && lsp_is_decl(toks, span, i) {
-            return LspTarget(kind: 1, owner: none, recv: none)
+            return LspTarget(kind: 1, name: name, owner: none, recv: none, is_method: false)
         }
         i = i + 1
     }
     for s in sights {
         if s.ty.len() > 0 && s.line >= toks[span.from].line && s.line <= toks[span.to - 1].line && ast_str_eq(s.file.as_str(), ask.path.as_str()) {
-            return LspTarget(kind: 1, owner: none, recv: none)
+            return LspTarget(kind: 1, name: name, owner: none, recv: none, is_method: false)
         }
     }
-    return LspTarget(kind: 0, owner: none, recv: none)
+    return top
+}
+
+fn lsp_has_field(prog: Program, owner: str, word: str) -> bool {
+    for s in prog.structs {
+        for i in 0..s.field_len {
+            if ast_str_eq(s.name.as_str(), owner) && ast_str_eq(prog.fields[usize.from_i64(s.field_start + i)].name.as_str(), word) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn lsp_has_both(prog: Program, owner: str, word: str) -> bool uses [Alloc] {
+    let full = f"{owner}__{word}"
+    for f in prog.fns {
+        if ast_str_eq(f.name.as_str(), full.as_str()) {
+            return lsp_has_field(prog, owner, word)
+        }
+    }
+    return false
+}
+
+fn lsp_implements(prog: Program, ty: str, of: str) -> bool {
+    for r in prog.impl_traits {
+        if ast_str_eq(r.trait_name.as_str(), of) && ast_str_eq(tc_head(r.type_name.as_str()), ty) {
+            return true
+        }
+    }
+    return false
+}
+
+// True if the type parameter `name` of some function has the trait `of` as a bound.
+fn lsp_is_bound(prog: Program, name: str, of: str) -> bool uses [Alloc] {
+    for i in 0..prog.type_params.len() {
+        if ast_str_eq(prog.type_params[i].as_str(), name) && ast_index_of(tc_split(prog.type_bounds[i].as_str()), of) >= 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// All types whose member `target` is one thing: the trait that asks for the method and those that
+// implement it. Empty if the method belongs to two traits, or to one that is not in `files`.
+fn lsp_owners(prog: Program, files: Vec<LspFile>, target: LspTarget) -> Vec<String> uses [Alloc] {
+    let owner = target.owner.as_str()
+    let word = target.name.as_str()
+    let mut out: Vec<String> = Vec.new()
+    let mut n_traits: usize = 0
+    let mut known = false
+    if !target.is_method && lsp_has_field(prog, owner, word) {
+        return [target.owner]
+    }
+    // A type parameter stands for the traits of its bounds.
+    for t in prog.traits {
+        let mut has = false
+        for i in 0..t.method_len {
+            has = has || ast_str_eq(prog.trait_methods[usize.from_i64(t.method_start + i)].name.as_str(), word)
+        }
+        let name = t.name.as_str()
+        if !has || !(ast_str_eq(name, owner) || lsp_implements(prog, owner, name) || lsp_is_bound(prog, owner, name)) {
+            continue
+        }
+        n_traits = n_traits + 1
+        out.push(t.name)
+        for f in files {
+            known = known || ast_str_eq(f.path.as_str(), t.file_name.as_str())
+        }
+        for r in prog.impl_traits {
+            if ast_str_eq(r.trait_name.as_str(), name) {
+                out.push(tc_head(r.type_name.as_str()).to_string())
+            }
+        }
+    }
+    if n_traits == 0 {
+        // The language itself asks for the methods of `Add` and the others.
+        for r in prog.impl_traits {
+            for i in 0..r.fn_len {
+                if ast_str_eq(tc_head(r.type_name.as_str()), owner) && prog.fns[usize.from_i64(r.fn_start + i)].name.as_str().ends_with(String.concat("__", word).as_str()) {
+                    return out
+                }
+            }
+        }
+        return [target.owner]
+    }
+    for t in prog.traits {
+        for i in 0..t.method_len {
+            if ast_str_eq(prog.trait_methods[usize.from_i64(t.method_start + i)].name.as_str(), word) && !ast_str_eq(t.name.as_str(), out[0].as_str()) {
+                for ty in out {
+                    known = known && !lsp_implements(prog, ty.as_str(), t.name.as_str())
+                }
+            }
+        }
+    }
+    return if n_traits > 1 || !known { Vec.new() } else { out }
 }
 
 // The uses of a local variable in its function.
@@ -1563,7 +1604,7 @@ fn lsp_local_uses(toks: Vec<Token>, span: LspSpan, word: str) -> Vec<LspOcc> use
     let mut i = span.from + 2
     while i < span.to {
         if lsp_is_word(toks, i, word) && toks[i - 1].kind != TokKind.Dot && !lsp_is_label(toks, span, i) {
-            out.push(lsp_occ(toks[i]))
+            out.push(lsp_occ(toks[i], word))
         }
         i = i + 1
     }
@@ -1594,13 +1635,14 @@ fn lsp_find_member(toks: Vec<Token>, owner: str, word: str) -> i64 {
     return -1
 }
 
-// The uses of what `target` names in one file. `is_unsure` is set if the type of some value before
-// a `.word` is not known.
-fn lsp_uses(prog: Program, sights: Vec<TcSight>, file: LspFile, target: LspTarget, word: str, inout is_unsure: bool) -> Vec<LspOcc> uses [Alloc] {
+// The uses of what `target` names in one file; `owners` are the types that have it, for a member, and
+// `written` is how files write its name. `is_unsure` is set if the type of some value before a `.word`
+// is not known.
+fn lsp_uses(prog: Program, sights: Vec<TcSight>, file: LspFile, target: LspTarget, owners: Vec<String>, written: str, inout is_unsure: bool) -> Vec<LspOcc> uses [Alloc] {
     let toks = file.toks
-    let own = lsp_name_in(prog, target.owner.as_str(), file.path.as_str())
+    let word = target.name.as_str()
     let mut out: Vec<LspOcc> = Vec.new()
-    let member = if target.kind == 2 { lsp_find_member(toks, own.as_str(), word) } else { -1 }
+    let member = if target.kind == 2 && !target.is_method { lsp_find_member(toks, target.owner.as_str(), word) } else { -1 }
     let mut span = LspSpan(from: 0, body: 0, to: 0)
     let mut is_shadowed = false
     for i in 0..toks.len() {
@@ -1618,27 +1660,34 @@ fn lsp_uses(prog: Program, sights: Vec<TcSight>, file: LspFile, target: LspTarge
         let sight = lsp_member_sight(sights, file.path.as_str(), toks[i])
         let is_member = i > 0 && toks[i - 1].kind == TokKind.Dot
         let before = lsp_type_before(toks, i)
-        if is_member && (if sight >= 0 { ast_str_eq(sights[usize.from_i64(sight)].recv.as_str(), "?") } else { before.len() == 0 && in_fn && !lsp_is_named(sights, file.path.as_str(), toks, i) }) {
+        if is_member && (if sight >= 0 { ast_str_eq(sights[usize.from_i64(sight)].recv.as_str(), "?") } else { before.len() == 0 && in_fn && !p_is_upper_start(word) }) {
             is_unsure = true
             continue
         }
         let mut is_use = false
         if target.kind == 2 {
-            let owner = target.owner.as_str()
             if sight >= 0 {
-                is_use = ast_str_eq(lsp_owner_of(sights[usize.from_i64(sight)].recv.as_str()), owner)
+                let of = lsp_owner_of(sights[usize.from_i64(sight)].recv.as_str())
+                is_use = ast_index_of(owners, of) >= 0
+                for t in prog.traits {
+                    // `x.area()` for an `x: T` with `T: Shape`.
+                    is_use = is_use || (ast_index_of(owners, t.name.as_str()) >= 0 && lsp_is_bound(prog, of, t.name.as_str()))
+                }
+                is_use = is_use && (nm_is(toks, i + 1, TokKind.LParen) == target.is_method || !lsp_has_both(prog, of, word))
             } else if i64.from_usize(i) == member {
                 is_use = true
             } else if before.len() > 0 {
-                is_use = ast_str_eq(before, own.as_str())
-            } else if in_fn && lsp_is_label(toks, span, i) {
-                is_use = lsp_is_word(toks, usize.from_i64(lsp_opener(toks, i)) - 1, own.as_str())
-            } else if in_fn && lsp_is_short(toks, i) {
-                is_use = lsp_is_word(toks, usize.from_i64(lsp_opener(toks, i)) - 1, own.as_str())
-            } else if i > 0 && toks[i - 1].kind == TokKind.KwFn {
-                let full = String.concat([owner, "__", word])
+                is_use = ast_index_of(owners, before) >= 0
+            } else if in_fn && (lsp_is_label(toks, span, i) || lsp_is_short(toks, i)) {
+                is_use = lsp_is_word(toks, usize.from_i64(lsp_opener(toks, i)) - 1, target.owner.as_str()) && !(target.is_method && lsp_has_both(prog, target.owner.as_str(), word))
+            } else if i > 0 && toks[i - 1].kind == TokKind.KwFn && (target.is_method || !lsp_has_both(prog, target.owner.as_str(), word)) {
+                is_use = ast_index_of(owners, lsp_trait_around(toks, i).as_str()) >= 0
                 for f in prog.fns {
-                    is_use = is_use || (f.decl_line == toks[i].line && ast_str_eq(f.name.as_str(), full.as_str()) && ast_str_eq(f.file_name.as_str(), file.path.as_str()))
+                    if f.decl_line == toks[i].line && ast_str_eq(f.file_name.as_str(), file.path.as_str()) {
+                        for owner in owners {
+                            is_use = is_use || ast_str_eq(f.name.as_str(), f"{owner}__{word}".as_str())
+                        }
+                    }
                 }
             }
         } else {
@@ -1646,7 +1695,7 @@ fn lsp_uses(prog: Program, sights: Vec<TcSight>, file: LspFile, target: LspTarge
             is_use = sight < 0 && !is_local && before.len() == 0
         }
         if is_use {
-            out.push(lsp_occ(toks[i]))
+            out.push(lsp_occ(toks[i], written))
         }
     }
     return out
@@ -1674,8 +1723,8 @@ fn lsp_handle_definition(id_str: str, body: str, docs: Map<String, String>) uses
         return
     }
     let word = ask.word.as_str()
-    let files = lsp_files(ask, docs)
     let mut prog = lsp_parse_package(ask.uri.as_str(), ask.text.as_str(), docs)
+    let files = lsp_files(prog, ask, docs)
     let sights = if prog.error_msg.len() == 0 { tc_look(inout prog, word, ask.path.as_str(), ask.line) } else { Vec.new() }
     let target = lsp_target(prog, sights, files[0].toks, ask)
     if target.kind == 1 {
@@ -1690,7 +1739,7 @@ fn lsp_handle_definition(id_str: str, body: str, docs: Map<String, String>) uses
             }
             i = i + 1
         }
-        lsp_reply(id_str, lsp_location(files[0], lsp_occ(toks[usize.from_i64(found)])).as_str())
+        lsp_reply(id_str, lsp_location(files[0], lsp_occ(toks[usize.from_i64(found)], word)).as_str())
         return
     }
     if target.kind == 2 {
@@ -1700,42 +1749,30 @@ fn lsp_handle_definition(id_str: str, body: str, docs: Map<String, String>) uses
                 if ast_str_eq(f.name.as_str(), full.as_str()) && ast_str_eq(f.file_name.as_str(), file.path.as_str()) {
                     for t in file.toks {
                         if t.line == f.decl_line && t.kind == TokKind.Ident && ast_str_eq(t.text.as_str(), word) {
-                            lsp_reply(id_str, lsp_location(file, lsp_occ(t)).as_str())
+                            lsp_reply(id_str, lsp_location(file, lsp_occ(t, word)).as_str())
                             return
                         }
                     }
                 }
             }
-            let at = lsp_find_member(file.toks, lsp_name_in(prog, target.owner.as_str(), file.path.as_str()).as_str(), word)
+            let mut at = lsp_find_member(file.toks, target.owner.as_str(), word)
+            for i in 1..file.toks.len() {
+                if at < 0 && lsp_is_word(file.toks, i, word) && file.toks[i - 1].kind == TokKind.KwFn && ast_str_eq(lsp_trait_around(file.toks, i).as_str(), target.owner.as_str()) {
+                    at = i64.from_usize(i)
+                }
+            }
             if at >= 0 {
-                lsp_reply(id_str, lsp_location(file, lsp_occ(file.toks[usize.from_i64(at)])).as_str())
+                lsp_reply(id_str, lsp_location(file, lsp_occ(file.toks[usize.from_i64(at)], word)).as_str())
                 return
             }
         }
         lsp_reply(id_str, "null")
         return
     }
-    let mut line: i64 = 0
-    let mut col: i64 = 0
-    // If two packages define the name, the use at the cursor tells which one it is.
-    let mut full = ""
-    let mut col_before: i64 = -1
-    for s in sights {
-        if s.line == ask.line && s.col <= ask.character && s.col > col_before {
-            col_before = s.col
-            full = s.name.as_str()
-        }
-    }
-    if full.len() == word.len() {
-        full = ""
-    }
     for file in files {
-        if full.len() > 0 && !ast_str_eq(lsp_name_in(prog, full, file.path.as_str()).as_str(), word) {
-            continue
-        }
-        if lsp_find_def_in_text(file.text.as_str(), word, inout line, inout col) {
-            let occ = LspOcc(line: line, start_char: col, end_char: col + i64.from_usize(word.len()))
-            lsp_reply(id_str, lsp_location(file, occ).as_str())
+        let at = if target.kind == 0 { lsp_find_def(file.toks, target.name.as_str()) } else { -1 }
+        if at >= 0 {
+            lsp_reply(id_str, lsp_location(file, lsp_occ(file.toks[usize.from_i64(at)], word)).as_str())
             return
         }
     }
@@ -1748,10 +1785,12 @@ fn lsp_handle_references(id_str: str, body: str, docs: Map<String, String>) uses
         lsp_reply(id_str, "[]")
         return
     }
-    let files = lsp_files(ask, docs)
     let mut prog = lsp_parse_package(ask.uri.as_str(), ask.text.as_str(), docs)
+    let files = lsp_files(prog, ask, docs)
     let sights = if prog.error_msg.len() == 0 { tc_look(inout prog, ask.word.as_str(), "", -1) } else { Vec.new() }
     let target = lsp_target(prog, sights, files[0].toks, ask)
+    let found = lsp_owners(prog, files, target)
+    let owners = if found.len() == 0 { [target.owner] } else { found }
     let mut is_unsure = false
     let mut sb = StringBuilder.new()
     let mut count: i64 = 0
@@ -1760,7 +1799,7 @@ fn lsp_handle_references(id_str: str, body: str, docs: Map<String, String>) uses
         if target.kind < 0 || (target.kind == 1 && !is_here) {
             continue
         }
-        let occs = if target.kind == 1 { lsp_local_uses(file.toks, lsp_fn_span(file.toks, ask.line), ask.word.as_str()) } else { lsp_uses(prog, sights, file, target, ask.word.as_str(), inout is_unsure) }
+        let occs = if target.kind == 1 { lsp_local_uses(file.toks, lsp_fn_span(file.toks, ask.line), ask.word.as_str()) } else { lsp_uses(prog, sights, file, target, owners, ask.word.as_str(), inout is_unsure) }
         for occ in occs {
             sb.push_str(if count > 0 { "," } else { "" })
             sb.push_str(lsp_location(file, occ).as_str())
@@ -1768,15 +1807,6 @@ fn lsp_handle_references(id_str: str, body: str, docs: Map<String, String>) uses
         }
     }
     lsp_reply(id_str, String.concat(["[", sb.finish().as_str(), "]"]).as_str())
-}
-
-fn lsp_is_trait_method(prog: Program, name: str) -> bool {
-    for m in prog.trait_methods {
-        if ast_str_eq(m.name.as_str(), name) {
-            return true
-        }
-    }
-    return false
 }
 
 // Renames only what surely is the same thing, and nothing while the program has a syntax error.
@@ -1788,14 +1818,13 @@ fn lsp_handle_rename(id_str: str, body: str, docs: Map<String, String>) uses [Al
         lsp_reply(id_str, "null")
         return
     }
-    let files = lsp_files(ask, docs)
     let mut prog = lsp_parse_package(ask.uri.as_str(), ask.text.as_str(), docs)
+    let files = lsp_files(prog, ask, docs)
     let is_broken = prog.error_msg.len() > 0
     let sights = if is_broken { Vec.new() } else { tc_look(inout prog, ask.word.as_str(), "", -1) }
     let target = lsp_target(prog, sights, files[0].toks, ask)
-    // shortcut: the methods of a trait and names that two packages define keep their names; rename them when asked for.
-    let is_shared = target.kind != 1 && !is_broken && lsp_is_shared(prog, if target.kind == 2 { target.owner.as_str() } else { ask.word.as_str() })
-    if is_broken || is_shared || target.kind < 0 || (target.kind == 2 && (target.owner.as_str().contains("_in_") || lsp_is_trait_method(prog, ask.word.as_str()))) {
+    let owners = lsp_owners(prog, files, target)
+    if is_broken || target.kind < 0 || (target.kind == 2 && owners.len() == 0) {
         lsp_reply(id_str, "null")
         return
     }
@@ -1807,7 +1836,7 @@ fn lsp_handle_rename(id_str: str, body: str, docs: Map<String, String>) uses [Al
         if target.kind == 1 && !is_here {
             continue
         }
-        let occs = if target.kind == 1 { lsp_local_uses(file.toks, lsp_fn_span(file.toks, ask.line), ask.word.as_str()) } else { lsp_uses(prog, sights, file, target, ask.word.as_str(), inout is_unsure) }
+        let occs = if target.kind == 1 { lsp_local_uses(file.toks, lsp_fn_span(file.toks, ask.line), ask.word.as_str()) } else { lsp_uses(prog, sights, file, target, owners, ask.word.as_str(), inout is_unsure) }
         if occs.len() == 0 {
             continue
         }
@@ -1930,6 +1959,22 @@ fn lsp_push_members(prog: Program, inout sb: StringBuilder, inout seen: Vec<Stri
     } else if cg_is_int_kind(cg_type_kind_from_name(owner)) || ast_str_eq(owner, "f32") || ast_str_eq(owner, "f64") || ast_str_eq(owner, "char") {
         lsp_push_comp_item(inout sb, inout seen, inout count, "to_string", 2, "() -> String")
     }
+}
+
+// The type of a member of `recv`, or `(i64) -> str` for a method; empty if there is none.
+fn lsp_member_detail(prog: Program, recv: str, word: str) -> String uses [Alloc] {
+    // The list for the completion holds every member with its type.
+    let mut sb = StringBuilder.new()
+    let mut seen: Vec<String> = Vec.new()
+    let mut count: i64 = 0
+    lsp_push_members(prog, inout sb, inout seen, inout count, recv)
+    let items = sb.finish()
+    let at = lsp_find_substr(items.as_str(), String.concat(["{\"label\":\"", word, "\","]).as_str(), 0)
+    if at < 0 {
+        return "".to_string()
+    }
+    let rest = items.as_str().slice(usize.from_i64(at), items.len())
+    return lsp_extract_str(rest.slice(0, tc_find_byte(rest, 0x7D, 0)), "detail")
 }
 
 fn lsp_offset(text: str, line: i64, character: i64) -> usize {
@@ -2063,7 +2108,7 @@ fn lsp_handle_hover(id_str: str, body: str, docs: Map<String, String>) uses [All
     let sights = if prog.error_msg.len() == 0 { tc_look(inout prog, word, ask.path.as_str(), ask.line) } else { Vec.new() }
     let mut name = ask.word
     let mut sig = "".to_string()
-    let toks = lex_tokens(ask.text.as_str())
+    let toks = lsp_toks_of(prog, lsp_program_toks(prog), ask.path.as_str(), ask.text.as_str())
     let target = lsp_target(prog, sights, toks, ask)
     if target.kind == 1 {
         for s in sights {
@@ -2075,23 +2120,15 @@ fn lsp_handle_hover(id_str: str, body: str, docs: Map<String, String>) uses [All
         name = String.concat([target.owner.as_str(), "__", word])
         sig = lsp_find_hover_sig(prog, name.as_str())
         if sig.len() == 0 {
-            // The list for the completion holds every member with its type.
             let recv = if target.recv.len() > 0 { target.recv } else { target.owner }
-            let mut sb = StringBuilder.new()
-            let mut seen: Vec<String> = Vec.new()
-            let mut count: i64 = 0
-            lsp_push_members(prog, inout sb, inout seen, inout count, recv.as_str())
-            let items = sb.finish()
-            let key = String.concat(["{\"label\":\"", word, "\","])
-            let at = lsp_find_substr(items.as_str(), key.as_str(), 0)
-            if at >= 0 {
-                let rest = items.as_str().slice(usize.from_i64(at), items.len())
-                let detail = lsp_extract_str(rest.slice(0, tc_find_byte(rest, 0x7D, 0)), "detail")
+            let detail = lsp_member_detail(prog, recv.as_str(), word)
+            if detail.len() > 0 {
                 sig = String.concat([recv.as_str(), ".", word, if detail.as_str().starts_with("(") { "" } else { ": " }, detail.as_str()])
             }
         }
     } else {
-        sig = lsp_find_hover_sig(prog, word)
+        name = target.name
+        sig = lsp_find_hover_sig(prog, name.as_str())
     }
     if sig.len() == 0 {
         lsp_reply(id_str, "null")
@@ -2238,87 +2275,454 @@ fn lsp_find_substr(hay: str, needle: str, start: usize) -> i64 {
     return -1
 }
 
-fn lsp_push_doc_symbol(
-    inout sb: StringBuilder,
-    inout count: i64,
-    text: str,
-    name: str,
+struct LspSymbol {
+    // `Point.norm` for a method.
+    name: String,
+    // As it stands in the file.
+    word: String,
     kind: i64,
-    decl_line: i64,
-    decl_col: i64,
-) uses [Alloc] {
-    if name.len() == 0 {
-        return
+    line: i64,
+    col: i64,
+}
+
+fn lsp_symbols(text: str) -> Vec<LspSymbol> uses [Alloc] {
+    let mut prog = program_new()
+    parse_into_program(text, inout prog)
+    let mut out: Vec<LspSymbol> = Vec.new()
+    for s in prog.structs {
+        if !doc_is_made(s) {
+            out.push(LspSymbol(name: s.name, word: s.name, kind: 23, line: s.decl_line, col: s.decl_col))
+        }
     }
-    let line = if decl_line < 0 { 0 } else { decl_line }
-    let line_len = lsp_line_len(text, line)
-    let mut sel_start = if decl_col < 0 { 0 } else { decl_col }
-    if sel_start > line_len {
-        sel_start = line_len
+    for e in prog.enums {
+        out.push(LspSymbol(name: e.name, word: e.name, kind: 10, line: e.decl_line, col: e.decl_col))
     }
-    let mut sel_end = sel_start + i64.from_usize(name.len())
-    if sel_end > line_len {
-        sel_end = line_len
+    for t in prog.traits {
+        out.push(LspSymbol(name: t.name, word: t.name, kind: 11, line: t.decl_line, col: t.decl_col))
     }
-    if count > 0 {
-        sb.push_str(",")
+    for f in prog.fns {
+        if !f.is_closure {
+            let word = lsp_word_at(text, f.decl_line, f.decl_col)
+            let owner = ast_method_owner(prog, f.name.as_str())
+            let name = if owner > 0 { String.concat([f.name.as_str().slice(0, owner), ".", word.as_str()]) } else { word }
+            out.push(LspSymbol(name: name, word: word, kind: if owner > 0 { 6 } else { 12 }, line: f.decl_line, col: f.decl_col))
+        }
     }
-    sb.push_str("{\"name\":")
-    lsp_push_json_str(inout sb, name)
-    sb.push_str(",\"kind\":")
-    sb.push_str(kind.to_string().as_str())
-    sb.push_str(",\"range\":")
-    lsp_push_range_json(inout sb, line, 0, line, line_len)
-    sb.push_str(",\"selectionRange\":")
-    lsp_push_range_json(inout sb, line, sel_start, line, sel_end)
-    sb.push_str("}")
-    count = count + 1
+    return out
 }
 
 pub fn lsp_document_symbols_json(text: str) -> String uses [Alloc] {
-    let mut prog = program_new()
-    parse_into_program(text, inout prog)
     let mut sb = StringBuilder.new()
-    sb.push_str("[")
-    let mut count: i64 = 0
-
-    let mut si: usize = 0
-    while si < prog.structs.len() {
-        let s = prog.structs[si]
-        si = si + 1
-        if doc_is_made(s) {
+    for m in lsp_symbols(text) {
+        if m.line < 0 || m.word.is_empty() {
             continue
         }
-        lsp_push_doc_symbol(inout sb, inout count, text, s.name.as_str(), 23, s.decl_line, s.decl_col)
+        let end = m.col + i64.from_usize(m.word.len())
+        sb.push_str(if sb.len() > 0 { ",{\"name\":" } else { "{\"name\":" })
+        lsp_push_json_str(inout sb, m.name.as_str())
+        sb.push_str(f",\"kind\":{m.kind},\"range\":")
+        lsp_push_range_json(inout sb, m.line, 0, m.line, lsp_line_len(text, m.line))
+        sb.push_str(",\"selectionRange\":")
+        lsp_push_range_json(inout sb, m.line, m.col, m.line, end)
+        sb.push_str("}")
     }
+    return String.concat(["[", sb.finish().as_str(), "]"])
+}
 
-    let mut ei: usize = 0
-    while ei < prog.enums.len() {
-        let e = prog.enums[ei]
-        lsp_push_doc_symbol(inout sb, inout count, text, e.name.as_str(), 10, e.decl_line, e.decl_col)
-        ei = ei + 1
-    }
-
-    let mut ti: usize = 0
-    while ti < prog.traits.len() {
-        let t = prog.traits[ti]
-        lsp_push_doc_symbol(inout sb, inout count, text, t.name.as_str(), 11, t.decl_line, t.decl_col)
-        ti = ti + 1
-    }
-
-    let mut fi: usize = 0
-    while fi < prog.fns.len() {
-        let f = prog.fns[fi]
-        if !f.is_closure {
-            let written = lsp_word_at(text, f.decl_line, f.decl_col)
-            let name = if f.name.starts_with(f"{written}_in_") { written } else { f.name }
-            lsp_push_doc_symbol(inout sb, inout count, text, name, 12, f.decl_line, f.decl_col)
+// True if the letters of `query` come in `name` in this order: `ptn` finds `Point.norm`.
+fn lsp_matches(name: str, query: str) -> bool {
+    let mut at: usize = 0
+    for b in name.bytes() {
+        if at < query.len() && (b | 0x20) == (query.byte_at(at) | 0x20) {
+            at = at + 1
         }
-        fi = fi + 1
     }
+    return at == query.len()
+}
 
-    sb.push_str("]")
-    return sb.finish()
+// What the packages of the open files define, and that of the directory `root`, with those they use.
+fn lsp_workspace_symbols_json(query: str, root: str, docs: Map<String, String>) -> String uses [Alloc, Fs, Process] {
+    let mut seen: Map<String, i64> = Map.new()
+    let mut sb = StringBuilder.new()
+    let mut n: i64 = 0
+    let mut starts = docs.keys()
+    if root.len() > 0 {
+        starts.push(String.concat(root, "/src/lib.faro"))
+    }
+    for start in starts {
+        let mut dep_err = "".to_string()
+        for path in lsp_collect_pkg_files(start.as_str(), inout dep_err) {
+            if !seen.insert(path.as_str(), 1) {
+                continue
+            }
+            let uri = lsp_path_to_uri(path.as_str())
+            let text = match lsp_read(uri.as_str(), path.as_str(), docs) {
+                Some(t) => t,
+                None => "".to_string(),
+            }
+            for m in lsp_symbols(text.as_str()) {
+                // Nobody reads more of them; the next letter asks again.
+                if n == 500 || m.line < 0 || m.word.is_empty() || !lsp_matches(m.name.as_str(), query) {
+                    continue
+                }
+                sb.push_str(if n > 0 { ",{\"name\":" } else { "{\"name\":" })
+                n = n + 1
+                lsp_push_json_str(inout sb, m.name.as_str())
+                sb.push_str(f",\"kind\":{m.kind},\"location\":{{\"uri\":")
+                lsp_push_json_str(inout sb, uri.as_str())
+                sb.push_str(",\"range\":")
+                lsp_push_range_json(inout sb, m.line, m.col, m.line, m.col + i64.from_usize(m.word.len()))
+                sb.push_str("}}")
+            }
+        }
+    }
+    return String.concat(["[", sb.finish().as_str(), "]"])
+}
+
+// ---- Help with the arguments of a call
+
+// The parts between the commas of the first bracket of `sig`, such as `a: i64` and `f: fn(i64, str) -> bool`.
+fn lsp_params(sig: str) -> Vec<String> uses [Alloc] {
+    let mut out: Vec<String> = Vec.new()
+    let mut depth: i64 = 0
+    // A name can have type parameters: `Ring<T, U>.put(x: T)`.
+    let mut from: usize = 0
+    for i in 0..sig.len() {
+        let b = sig.byte_at(i)
+        let is_arrow = b == 0x3E && i > 0 && sig.byte_at(i - 1) == 0x2D
+        if b == 0x28 && depth == 0 {
+            from = i + 1
+        }
+        let is_end = b == 0x29 && depth == 1
+        if from > 0 && (is_end || (b == 0x2C && depth == 1)) {
+            let part = sig.slice(from, i).trim()
+            if part.len() > 0 {
+                out.push(part.to_string())
+            }
+            from = i + 1
+        }
+        if is_end {
+            return out
+        }
+        if b == 0x28 || b == 0x5B || b == 0x3C {
+            depth = depth + 1
+        } else if b == 0x29 || b == 0x5D || (b == 0x3E && !is_arrow) {
+            depth = depth - 1
+        }
+    }
+    return out
+}
+
+// The signature of what the call at the cursor calls, or empty: `name` is before the bracket, and `s` is
+// what the checker saw there.
+fn lsp_call_sig(prog: Program, name: str, path: str, seen: Option<TcSight>) -> String uses [Alloc] {
+    match seen {
+        Some(s) => {
+            let recv = s.recv.as_str()
+            let owner = lsp_owner_of(recv)
+            for v in s.vars {
+                if ast_str_eq(recv, "=") && ast_str_eq(v.name.as_str(), name) && v.ty.as_str().starts_with("fn") {
+                    return String.concat(name, tc_show(v.ty.as_str()).as_str().slice(2, tc_show(v.ty.as_str()).len()))
+                }
+            }
+            if !ast_str_eq(recv, "=") {
+                for f in prog.fns {
+                    if ast_str_eq(f.name.as_str(), f"{owner}__{name}".as_str()) {
+                        return ast_fn_shown(prog, f)
+                    }
+                }
+                for e in prog.enums {
+                    for i in 0..e.var_len {
+                        let v = prog.enum_variants[usize.from_i64(e.var_start + i)]
+                        if ast_str_eq(e.name.as_str(), owner) && ast_str_eq(v.name.as_str(), name) {
+                            let mut parts = StringBuilder.new()
+                            for k in 0..v.field_len {
+                                parts.push_str(if k > 0 { ", " } else { "" })
+                                parts.push_str(ast_type_human_name(prog, prog.fields[usize.from_i64(v.field_start + k)].ty).as_str())
+                            }
+                            return String.concat([owner, ".", name, "(", parts.finish().as_str(), ")"])
+                        }
+                    }
+                }
+                let detail = lsp_member_detail(prog, recv, name)
+                return if detail.as_str().starts_with("(") { String.concat(name, detail.as_str()) } else { "".to_string() }
+            }
+        },
+        None => {},
+    }
+    let own = f"{name}_in_{lsp_pkg_of(prog, path)}"
+    for full in [own.as_str(), name] {
+        for f in prog.fns {
+            if ast_str_eq(f.name.as_str(), full) {
+                return ast_fn_shown(prog, f)
+            }
+        }
+        for s in prog.structs {
+            if ast_str_eq(s.name.as_str(), full) {
+                let mut parts = StringBuilder.new()
+                for i in 0..s.field_len {
+                    let f = prog.fields[usize.from_i64(s.field_start + i)]
+                    parts.push_str(if i > 0 { ", " } else { "" })
+                    parts.push_str(f"{f.name}: {ast_type_human_name(prog, f.ty)}".as_str())
+                }
+                return String.concat([name, "(", parts.finish().as_str(), ")"])
+            }
+        }
+    }
+    return "".to_string()
+}
+
+fn lsp_pkg_of(prog: Program, path: str) -> str {
+    let i = ast_index_of(prog.src_files, path)
+    return if i < 0 { "" } else { prog.src_pkgs[usize.from_i64(i)].as_str() }
+}
+
+fn lsp_handle_signature_help(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
+    let ask = lsp_ask(body, docs)
+    if !ask.ok {
+        lsp_reply(id_str, "null")
+        return
+    }
+    let toks = lex_tokens(ask.text.as_str().slice(0, lsp_offset(ask.text.as_str(), ask.line, ask.character)))
+    let mut open = lsp_opener(toks, toks.len())
+    while open > 0 && toks[usize.from_i64(open)].kind == TokKind.LBracket {
+        open = lsp_opener(toks, usize.from_i64(open))
+    }
+    let at = usize.from_i64(if open > 0 { open } else { 0 })
+    if at == 0 || toks[at].kind != TokKind.LParen || toks[at - 1].kind != TokKind.Ident || (at > 1 && toks[at - 2].kind == TokKind.KwFn) {
+        lsp_reply(id_str, "null")
+        return
+    }
+    let name = toks[at - 1]
+    let mut prog = program_new()
+    let seen = lsp_probe(ask.uri.as_str(), ask.text.as_str(), name.line, name.col, docs, inout prog)
+    let sig = lsp_call_sig(prog, name.text.as_str(), ask.path.as_str(), seen)
+    if sig.len() == 0 {
+        lsp_reply(id_str, "null")
+        return
+    }
+    let mut nth: i64 = 0
+    let mut i = at + 1
+    while i < toks.len() {
+        nth = nth + (if toks[i].kind == TokKind.Comma { 1 } else { 0 })
+        // The last bracket can be open: `f(a, [1, 2`.
+        let next = if nm_opens(toks[i].kind) { nm_skip(toks, i) } else { i + 1 }
+        i = next
+    }
+    let mut sb = StringBuilder.new()
+    sb.push_str("{\"signatures\":[{\"label\":")
+    lsp_push_json_str(inout sb, sig.as_str())
+    sb.push_str(",\"parameters\":[")
+    let params = lsp_params(sig.as_str())
+    let mut n: i64 = 0
+    for p in params {
+        if ast_str_eq(p.as_str(), "self") || ast_str_eq(p.as_str(), "inout self") {
+            continue
+        }
+        sb.push_str(if n > 0 { ",{\"label\":" } else { "{\"label\":" })
+        lsp_push_json_str(inout sb, p.as_str())
+        sb.push_str("}")
+        n = n + 1
+    }
+    sb.push_str(String.concat(["]}],\"activeSignature\":0,\"activeParameter\":", nth.to_string().as_str(), "}"]).as_str())
+    lsp_reply(id_str, sb.finish().as_str())
+}
+
+// ---- What each name is, for its color
+
+// The order of the names in the answer to `initialize`.
+const LSP_TYPE: i64 = 0
+const LSP_ENUM: i64 = 1
+const LSP_TRAIT: i64 = 2
+const LSP_STRUCT: i64 = 3
+const LSP_TYPE_PARAM: i64 = 4
+const LSP_PARAM: i64 = 5
+const LSP_VAR: i64 = 6
+const LSP_FIELD: i64 = 7
+const LSP_VARIANT: i64 = 8
+const LSP_FN: i64 = 9
+const LSP_METHOD: i64 = 10
+const LSP_PACKAGE: i64 = 11
+const LSP_TOKEN_TYPES: static str = "[\"type\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"enumMember\",\"function\",\"method\",\"namespace\"]"
+
+// What the names of the top level are.
+fn lsp_top_kinds(prog: Program) -> Map<String, i64> uses [Alloc] {
+    let mut out: Map<String, i64> = Map.new()
+    for name in ["Vec", "Map", "Option", "Result", "String", "StringBuilder", "Slice", "Ptr", "MutPtr"] {
+        let _ = out.insert(name, LSP_TYPE)
+    }
+    for name in ["Some", "None", "Ok", "Err"] {
+        let _ = out.insert(name, LSP_VARIANT)
+    }
+    for name in ["Alloc", "Fs", "Env", "Io", "Process", "Clock", "Rand", "Net", "Async", "Hardware"] {
+        let _ = out.insert(name, LSP_TRAIT)
+    }
+    for t in prog.type_params {
+        let _ = out.insert(t.as_str(), LSP_TYPE_PARAM)
+    }
+    for a in prog.aliases {
+        let _ = out.insert(a.name.as_str(), if a.is_cap { LSP_TRAIT } else { LSP_TYPE })
+    }
+    for s in prog.structs {
+        let _ = out.insert(s.name.as_str(), LSP_STRUCT)
+    }
+    for e in prog.enums {
+        let _ = out.insert(e.name.as_str(), LSP_ENUM)
+    }
+    for t in prog.traits {
+        let _ = out.insert(t.name.as_str(), LSP_TRAIT)
+    }
+    for s in prog.statics {
+        let _ = out.insert(s.name.as_str(), LSP_VAR)
+    }
+    for f in prog.fns {
+        let _ = out.insert(f.name.as_str(), LSP_FN)
+    }
+    for f in prog.extern_fns {
+        let _ = out.insert(f.name.as_str(), LSP_FN)
+    }
+    for i in 0..prog.src_pkgs.len() {
+        // `use std.text` names the package `std_text`.
+        let mut last: usize = 0
+        let pkg = prog.src_pkgs[i].as_str()
+        for k in 0..pkg.len() {
+            last = if pkg.byte_at(k) == 0x5F { k + 1 } else { last }
+        }
+        let short = pkg.slice(last, pkg.len())
+        if tc_lookup(out, short) < 0 && short.len() > 0 {
+            let _ = out.insert(short, LSP_PACKAGE)
+        }
+    }
+    return out
+}
+
+// The kind of the name at token `i`, or -1 if only the grammar knows it. `locals` are the names that the
+// function around it gives.
+fn lsp_token_kind(toks: Vec<Token>, i: usize, span: LspSpan, tops: Map<String, i64>, locals: Map<String, i64>) -> i64 uses [Alloc] {
+    let name = toks[i].text.as_str()
+    let before = if i > 0 { toks[i - 1].kind } else { TokKind.Semi }
+    let is_call = nm_is(toks, i + 1, TokKind.LParen)
+    let in_fn = i > span.from && i < span.to
+    let top = tc_lookup(tops, name)
+    if before == TokKind.At {
+        return -1
+    }
+    if before == TokKind.Dot {
+        let of = lsp_type_before(toks, i)
+        if i >= 2 && toks[i - 2].kind == TokKind.Ident && tc_lookup(tops, toks[i - 2].text.as_str()) == LSP_PACKAGE && tc_lookup(locals, toks[i - 2].text.as_str()) < 0 {
+            return top
+        }
+        if p_is_upper_start(name) && of.len() > 0 && tc_lookup(tops, of) == LSP_ENUM {
+            return LSP_VARIANT
+        }
+        return if is_call { LSP_METHOD } else { LSP_FIELD }
+    }
+    if before == TokKind.KwFn {
+        let head = lsp_block_head(toks, i)
+        let is_method = head >= 0 && (toks[usize.from_i64(head)].kind == TokKind.KwImpl || lsp_trait_around(toks, i).len() > 0)
+        return if is_method { LSP_METHOD } else { LSP_FN }
+    }
+    if in_fn && lsp_is_label(toks, span, i) {
+        return LSP_FIELD
+    }
+    if in_fn && tc_lookup(locals, name) >= 0 {
+        return tc_lookup(locals, name)
+    }
+    if !in_fn {
+        let head = lsp_block_head(toks, i)
+        if head >= 0 && toks[usize.from_i64(head)].kind == TokKind.KwStruct && nm_is(toks, i + 1, TokKind.Colon) {
+            return LSP_FIELD
+        }
+        if head >= 0 && toks[usize.from_i64(head)].kind == TokKind.KwEnum && p_is_upper_start(name) && toks[usize.from_i64(lsp_opener(toks, i))].kind == TokKind.LBrace {
+            return LSP_VARIANT
+        }
+    }
+    if ast_str_eq(name, "self") || ast_str_eq(name, "Self") {
+        // The grammar has a color of its own for them.
+        return -1
+    }
+    return if top == LSP_PACKAGE && !nm_is(toks, i + 1, TokKind.Dot) { -1 } else { top }
+}
+
+fn lsp_semantic_tokens_json(prog: Program, path: str, text: str) -> String uses [Alloc] {
+    // As they stand in the file: an editor wants to color `shapes` of `shapes.make` too.
+    let toks = lex_tokens(text)
+    let mut tops = lsp_top_kinds(prog)
+    // The other names that got a package at their end.
+    let tail = f"_in_{lsp_pkg_of(prog, path)}"
+    for full in tops.keys() {
+        if full.as_str().ends_with(tail.as_str()) {
+            let _ = tops.insert(full.as_str().slice(0, full.len() - tail.len()), tc_lookup(tops, full.as_str()))
+        }
+    }
+    let mut span = LspSpan(from: 0, body: 0, to: 0)
+    let mut locals: Map<String, i64> = Map.new()
+    let mut out = StringBuilder.new()
+    // How far the text is read: its line, the start of that line, and the units in it so far.
+    let mut at: usize = 0
+    let mut line: i64 = 0
+    let mut units: i64 = 0
+    let mut last_line: i64 = 0
+    let mut last_units: i64 = 0
+    let mut bytes: i64 = 0
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if i >= span.to && t.kind == TokKind.KwFn {
+            span = lsp_fn_span(toks, t.line)
+            locals = Map.new()
+            for j in span.from..span.to {
+                if toks[j].kind == TokKind.Ident && lsp_is_decl(toks, span, j) {
+                    let _ = locals.insert(toks[j].text.as_str(), if j < span.body && tc_lookup(locals, toks[j].text.as_str()) < 0 { LSP_PARAM } else { LSP_VAR })
+                }
+            }
+            // Those of patterns too.
+            for name in nm_bound(toks, span.from, span.to).keys() {
+                if tc_lookup(locals, name.as_str()) < 0 && !p_is_upper_start(name.as_str()) {
+                    let _ = locals.insert(name.as_str(), LSP_VAR)
+                }
+            }
+        }
+        if t.kind != TokKind.Ident {
+            continue
+        }
+        let kind = lsp_token_kind(toks, i, span, tops, locals)
+        if kind < 0 {
+            continue
+        }
+        while at < text.len() && (line < t.line || (line == t.line && bytes < t.col)) {
+            let b = text.byte_at(at)
+            at = at + 1
+            if b == 0x0A {
+                line = line + 1
+                units = 0
+                bytes = 0
+            } else {
+                bytes = bytes + 1
+                units = units + (if b >= 0xF0 { 2 } else if b & 0xC0 == 0x80 { 0 } else { 1 })
+            }
+        }
+        // `P(a, ..)`, or a name that the lexer made: it has no place of its own.
+        if line != t.line || bytes != t.col {
+            continue
+        }
+        let step = line - last_line
+        out.push_str(if out.len() > 0 { "," } else { "" })
+        out.push_str(f"{step},{if step == 0 { units - last_units } else { units }},{t.text.len()},{kind},0")
+        last_line = line
+        last_units = units
+    }
+    return String.concat(["{\"data\":[", out.finish().as_str(), "]}"])
+}
+
+fn lsp_handle_semantic_tokens(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
+    let uri = lsp_uri_of(body)
+    match docs.get(uri.as_str()) {
+        Some(text) => {
+            let prog = lsp_parse_package(uri.as_str(), text.as_str(), docs)
+            lsp_reply(id_str, lsp_semantic_tokens_json(prog, lsp_uri_to_path(uri.as_str()).as_str(), text.as_str()).as_str())
+        },
+        None => lsp_reply(id_str, "null"),
+    }
 }
 
 fn lsp_handle_document_symbol(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Io] {
@@ -2597,6 +3001,7 @@ fn lsp_handle_code_action(id_str: str, body: str, docs: Map<String, String>) use
 
 pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
     let mut docs: Map<String, String> = Map.new()
+    let mut root = "".to_string()
     let mut running = true
     while running {
         let mut content_length: i64 = -1
@@ -2643,6 +3048,7 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
         let id_str = lsp_extract_id(body.as_str())
 
         if ast_str_eq(method.as_str(), "initialize") {
+            root = lsp_extract_str(body.as_str(), "rootUri")
             let mut rid = "null".to_string()
             if id_str.len() > 0 {
                 rid = id_str
@@ -2650,7 +3056,9 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
             let mut sb = StringBuilder.new()
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             sb.push_str(rid.as_str())
-            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"")
+            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"workspaceSymbolProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenModifiers\":[],\"tokenTypes\":")
+            sb.push_str(LSP_TOKEN_TYPES)
+            sb.push_str("}},\"codeActionProvider\":true},\"serverInfo\":{\"name\":\"faroc-lsp\",\"version\":\"")
             sb.push_str(FAROC_VERSION)
             sb.push_str("\"}}}")
             let resp = sb.finish()
@@ -2700,6 +3108,19 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
         } else if ast_str_eq(method.as_str(), "textDocument/rename") {
             if id_str.len() > 0 {
                 lsp_handle_rename(id_str.as_str(), body.as_str(), docs)
+            }
+        } else if ast_str_eq(method.as_str(), "textDocument/signatureHelp") {
+            if id_str.len() > 0 {
+                lsp_handle_signature_help(id_str.as_str(), body.as_str(), docs)
+            }
+        } else if ast_str_eq(method.as_str(), "textDocument/semanticTokens/full") {
+            if id_str.len() > 0 {
+                lsp_handle_semantic_tokens(id_str.as_str(), body.as_str(), docs)
+            }
+        } else if ast_str_eq(method.as_str(), "workspace/symbol") {
+            if id_str.len() > 0 {
+                let query = lsp_extract_str(body.as_str(), "query")
+                lsp_reply(id_str.as_str(), lsp_workspace_symbols_json(query.as_str(), root.as_str(), docs).as_str())
             }
         } else if ast_str_eq(method.as_str(), "textDocument/codeAction") {
             if id_str.len() > 0 {

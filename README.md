@@ -7,7 +7,7 @@
 - **Strict LL(1) grammar** (`spec/grammar/faro.ebnf`, 0 conflicts) with a compact AI primer (`spec/ai-primer.md`, ≤ 6k tokens) + std card (`spec/ai-std-card.md`, ≤ 1.5k tokens).
 - **Static Type, Capability & Exhaustiveness Checking**: `faroc` enforces types, immutability, exhaustive `match`, and explicit capability boundaries (`uses [Alloc, Clock, Env, Fs, Io, Net, Process, Rand]`) at compile time; `--freestanding` emits zero heap allocations, zero libc imports, and zero reference counting.
 - **Perceus Exact Reference Counting + FBIP** (`runtime/faro_rt.{h,c}`) with automatic `--check-leaks` (`faro_rt_live_allocs() == 0`) verification across the compiler, the standard library, and all examples.
-- **Native WebAssembly, Z3 Verification & AI/IDE Tooling**: Pure-Faro `.wasm` emitter (`faroc build --emit=wasm`), Tier 3 Z3 contract proving & runtime elision (`faroc verify`, `--verify-elide`), microbenchmark runner (`faroc bench`), 9-provider LSP (`faroc lsp`), and stdio MCP server (`faroc mcp`).
+- **Native WebAssembly, Z3 Verification & AI/IDE Tooling**: Pure-Faro `.wasm` emitter (`faroc build --emit=wasm`), Tier 3 Z3 contract proving & runtime elision (`faroc verify`, `--verify-elide`), microbenchmark runner (`faroc bench`), LSP server (`faroc lsp`), and stdio MCP server (`faroc mcp`).
 
 ---
 
@@ -103,7 +103,7 @@ make clean              # removes build/
 # Strict pedantic C11 runtime check
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
 
-# Full zero-Rust bootstrap, 3-stage fixed point, all std/* packages, freestanding std/core, compiler, C ABI, LSP (9 providers), MCP, verify/doc, Wasm, and example tests
+# Full zero-Rust bootstrap, 3-stage fixed point, all std/* packages, freestanding std/core, compiler, C ABI, LSP, MCP, verify/doc, Wasm, and example tests
 make clean && make check-all && make dist && sh scripts/install.sh && make clean
 
 # Grammar LL(1), primer budget, and Python tool tests

@@ -803,14 +803,12 @@ fn test_env_var_and_lsp_helpers() {
     assert(ssig.as_str().contains("struct Pt"))
     assert(ssig.as_str().contains("x: i64"))
 
-    let mut dl: i64 = 0
-    let mut dc: i64 = 0
-    assert(lsp_find_def_in_text(src, "add_pt", inout dl, inout dc))
-    assert(dl == 3)
-    assert(dc == 7)
-    assert(lsp_find_def_in_text(src, "Pt", inout dl, inout dc))
-    assert(dl == 0)
-    assert(dc == 11)
+    let toks = lex_tokens("impl Pt { fn go() {} }\npub fn go() {}\ntrait Go { fn went() }\nconst N: i64 = 1\nfn went() { let N = 2 }\n")
+    let mut lines: Vec<i64> = Vec.new()
+    for name in ["go", "went", "N", "Go"] {
+        lines.push(toks[usize.from_i64(lsp_find_def(toks, name))].line)
+    }
+    assert(lines == [1, 4, 3, 2] && lsp_find_def(toks, "Pt") < 0)
 
     let unfmt = "fn foo() {\nlet x = 1\n}\n"
     let fmt = cli_format_faro_source(unfmt)

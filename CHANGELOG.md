@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `std/time` reads ISO 8601, knows the local time zone, and adds days and months.
 - `std/regex` gives the groups of a match (`regex_captures`), replaces with them (`regex_replace_all`, `$1`) and splits (`regex_split`), all in linear time. `(?:...)` is a group that is not noted.
 - The HTTP/2 server packs its headers with the Huffman code and a table of earlier ones.
+- The language server helps with the arguments of a call, finds symbols in all packages, and tells editors what each name is, for its color. A rename works for the methods of a trait and for names that two packages define.
 - A full cache of compiled parts loses only its oldest ones.
 - Fixed: the language server got lost in directories with spaces and other special characters in their names.
 - Fixed: two builds at the same time could stop with "failed to write .faro-cache/obj".

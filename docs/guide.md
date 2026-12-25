@@ -1139,7 +1139,7 @@ faroc doc --title "My Package API" -o docs/api.md my_pkg
 
 ## 8. Editor Setup (`faroc lsp`)
 
-Both editor extensions connect directly to `faroc lsp` over stdio JSON-RPC (diagnostics, hover, go-to-definition, references, rename, quick fixes, formatting, completion by type, and capability inlay hints):
+Both editor extensions connect directly to `faroc lsp` over stdio JSON-RPC (diagnostics, hover, go-to-definition, references, rename, quick fixes, formatting, completion by type, help with arguments, symbols of all packages, colors by what a name is, and capability inlay hints):
 
 - **Zed** ([editors/zed-faro/README.md](../editors/zed-faro/README.md)):
   1. Run `make install PREFIX="$HOME/.local"`.

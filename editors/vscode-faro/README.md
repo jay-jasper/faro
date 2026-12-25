@@ -12,6 +12,8 @@ Syntax highlighting and Language Server Protocol (`faroc lsp`) integration for `
   - Go to definition (`textDocument/definition`)
   - Canonical document formatting (`textDocument/formatting`)
   - Quick-fix code actions (`textDocument/codeAction`)
+  - References and rename, also of the methods of a trait
+  - Help with the arguments of a call, symbols of all packages (`Cmd+T` / `Ctrl+T`), and colors by what a name is
 
 ## Prerequisites
 

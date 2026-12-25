@@ -449,7 +449,11 @@ fn nm_resolve(toks: Vec<Token>, pkg: str, table: NmTable, inout prog: Program) -
         }
         if k == TokKind.KwUse || k == TokKind.KwImport {
             while i < toks.len() && toks[i].kind != TokKind.Semi {
-                out.push(toks[i])
+                let name = toks[i].text.as_str()
+                match if toks[i].kind == TokKind.Ident { f.picked.get(name) } else { None } {
+                    Some(target) => out.push(nm_renamed(toks[i], nm_full(nm_defs(table, name), name, target.as_str()))),
+                    None => out.push(toks[i]),
+                }
                 i = i + 1
             }
             start = i
@@ -471,8 +475,9 @@ fn nm_resolve(toks: Vec<Token>, pkg: str, table: NmTable, inout prog: Program) -
     return out
 }
 
-// Parses the files as one program.
-pub fn parse_sources(files: Vec<SourceFile>, inout prog: Program) uses [Alloc] {
+// The tokens of each file, in which every name says which package it is of if two define it. A token
+// keeps its place in the file.
+pub fn nm_resolved(files: Vec<SourceFile>, inout prog: Program) -> Vec<Vec<Token>> uses [Alloc] {
     let mut table = NmTable(defs: Map.new(), pkgs: Vec.new(), mods: Vec.new())
     let mut lexed: Vec<Vec<Token>> = Vec.new()
     prog.sources = files
@@ -480,7 +485,7 @@ pub fn parse_sources(files: Vec<SourceFile>, inout prog: Program) uses [Alloc] {
         prog.cur_file = file.path
         let toks = parse_lex(file.src.as_str(), inout prog)
         if prog.error_msg.len() > 0 {
-            return
+            return lexed
         }
         if ast_index_of(table.pkgs, file.pkg.as_str()) < 0 {
             table.pkgs.push(file.pkg)
@@ -497,9 +502,18 @@ pub fn parse_sources(files: Vec<SourceFile>, inout prog: Program) uses [Alloc] {
             lexed[i] = nm_resolve(lexed[i], files[i].pkg.as_str(), table, inout prog)
         }
         if prog.error_msg.len() > 0 {
-            return
+            return lexed
         }
         note_defaults(lexed[i], inout prog)
+    }
+    return lexed
+}
+
+// Parses the files as one program.
+pub fn parse_sources(files: Vec<SourceFile>, inout prog: Program) uses [Alloc] {
+    let lexed = nm_resolved(files, inout prog)
+    if prog.error_msg.len() > 0 {
+        return
     }
     let mut i: usize = 0
     while i < files.len() {

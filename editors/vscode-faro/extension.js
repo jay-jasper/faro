@@ -39,11 +39,13 @@ class FaroLspClient {
       this.ready = false;
     });
 
-    await this.request("initialize", {
+    const folder = (vscode.workspace.workspaceFolders || [])[0];
+    const server = await this.request("initialize", {
       processId: process.pid,
-      rootUri: null,
+      rootUri: folder ? folder.uri.toString() : null,
       capabilities: {},
     });
+    this.tokenTypes = server.capabilities.semanticTokensProvider.legend.tokenTypes;
     this.notify("initialized", {});
     this.ready = true;
   }
@@ -190,6 +192,8 @@ function toVscodeSymbolKind(kind) {
       return vscode.SymbolKind.Interface;
     case 12:
       return vscode.SymbolKind.Function;
+    case 6:
+      return vscode.SymbolKind.Method;
     default:
       return vscode.SymbolKind.Variable;
   }
@@ -435,6 +439,55 @@ async function activate(context) {
         },
       },
       "."
+    ),
+    vscode.languages.registerWorkspaceSymbolProvider({
+      async provideWorkspaceSymbols(query) {
+        const symbols = await client.request("workspace/symbol", { query });
+        return (symbols || []).map(
+          (s) =>
+            new vscode.SymbolInformation(
+              s.name,
+              toVscodeSymbolKind(s.kind),
+              "",
+              new vscode.Location(vscode.Uri.parse(s.location.uri), toVscodeRange(s.location.range))
+            )
+        );
+      },
+    }),
+    vscode.languages.registerSignatureHelpProvider(
+      "faro",
+      {
+        async provideSignatureHelp(doc, position) {
+          const res = await client.request("textDocument/signatureHelp", {
+            textDocument: { uri: doc.uri.toString() },
+            position: toLspPos(position),
+          });
+          if (!res) return null;
+          const help = new vscode.SignatureHelp();
+          help.signatures = res.signatures.map((s) => {
+            const sig = new vscode.SignatureInformation(s.label);
+            sig.parameters = s.parameters.map((p) => new vscode.ParameterInformation(p.label));
+            return sig;
+          });
+          help.activeSignature = res.activeSignature;
+          help.activeParameter = res.activeParameter;
+          return help;
+        },
+      },
+      "(",
+      ","
+    ),
+    vscode.languages.registerDocumentSemanticTokensProvider(
+      "faro",
+      {
+        async provideDocumentSemanticTokens(doc) {
+          const res = await client.request("textDocument/semanticTokens/full", {
+            textDocument: { uri: doc.uri.toString() },
+          });
+          return res && new vscode.SemanticTokens(new Uint32Array(res.data));
+        },
+      },
+      new vscode.SemanticTokensLegend(client.tokenTypes)
     ),
     vscode.languages.registerInlayHintsProvider("faro", {
       async provideInlayHints(doc, range) {

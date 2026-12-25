@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Talks to `faroc lsp` as an editor does: members by type, jumps into another package, and renames that
-leave other things of the same name alone."""
+leave other things of the same name alone, help with arguments, symbols, and what each name is."""
 import json
 import shutil
 import subprocess
@@ -70,7 +70,7 @@ def session(requests, text=APP, uri=APP_URI):
     msgs = [{"id": 0, "method": "initialize", "params": {}},
             {"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "faro", "version": 1, "text": text}}}]
     for i, (method, line, col, extra) in enumerate(requests):
-        msgs.append({"id": i + 1, "method": f"textDocument/{method}",
+        msgs.append({"id": i + 1, "method": method if "/" in method and "semantic" not in method else f"textDocument/{method}",
                      "params": {"textDocument": {"uri": uri}, "position": {"line": line, "character": col}, **extra}})
     msgs += [{"id": 999, "method": "shutdown"}, {"method": "exit"}]
     data = b""
@@ -211,14 +211,111 @@ for good, bad in (("p.norm()", "p.nrom()"), ("Shape.Empty)", "Shape.Emtpy)"), ("
     lines[n] = lines[n][:a] + e["newText"] + lines[n][b:]
     assert "\n".join(lines) == APP, (bad, got)
 
-# Two packages with a `Point` and a `make`: jumps go to the right one, and a rename does not guess.
+# Help with the arguments of a call that is being written.
+def call_help(line, text=APP):
+    lines = text.split("\n")
+    n = next(i for i, t in enumerate(lines) if "return p.x" in t)
+    lines[n] = line
+    got = session([("signatureHelp", n, len(line), {})], "\n".join(lines))[1]
+    if got is None:
+        return None
+    sig, = got["signatures"]
+    return sig["label"], [p["label"] for p in sig["parameters"]], got["activeParameter"]
+
+
+assert call_help("    let a = far(") == ("far(p: Point, x: i64) -> i64", ["p: Point", "x: i64"], 0), call_help("    let a = far(")
+assert call_help("    let a = far(Point(x: 1, y: 2), ")[2] == 1
+assert call_help("    let a = far(q, [names[0], ")[::2] == ("far(p: Point, x: i64) -> i64", 1)
+assert call_help("    let a = far(Point(x: 1, ") == ("Point(x: i64, y: i64)", ["x: i64", "y: i64"], 1)
+assert call_help("    let a = q.norm(") == ("Point.norm(self) -> i64", [], 0)
+assert call_help("    let a = first.slice(1, ") == ("slice(usize, usize) -> str", ["usize", "usize"], 1), call_help("    let a = first.slice(1, ")
+assert call_help("    let a = Shape.Dot(") == ("Shape.Dot(Point)", ["Point"], 0)
+assert call_help("    let a = (1, ") is None
+closure = APP.replace("    let q = Point", "    let add = |a: i64, b: i64| a + b\n    let q = Point")
+assert call_help("    let a = add(1, ", closure)[1:] == (["i64", "i64"], 1), call_help("    let a = add(1, ", closure)
+
+# Symbols of all packages, by letters in their order.
+syms = session([("workspace/symbol", 0, 0, {"query": "ptno"}), ("workspace/symbol", 0, 0, {"query": "OTHER"}), ("workspace/symbol", 0, 0, {"query": "zz"})])[1:]
+assert [(s["name"], s["location"]["uri"], s["location"]["range"]["start"]) for s in syms[0]] == [("Point.norm", SHAPES_URI, dict(zip(("line", "character"), at(SHAPES, "fn norm", "norm"))))], syms[0]
+assert [s["name"] for s in syms[1]] == ["other"] and syms[2] == [], syms
+
+
+def colors(text, broken=False):
+    """`word:kind` for every name that the server tells the kind of."""
+    msgs = session([("semanticTokens/full", 0, 0, {})], text)
+    assert broken or msgs[0] == [], msgs[0]
+    kinds = "type enum interface struct typeParameter parameter variable property enumMember function method namespace".split()
+    data, line, col, out = msgs[1]["data"], 0, 0, []
+    for i in range(0, len(data), 5):
+        line, col = line + data[i], data[i + 1] + (0 if data[i] else col)
+        unit = text.split("\n")[line].encode("utf-16-le")[col * 2:(col + data[i + 2]) * 2].decode("utf-16-le")
+        out.append(f"{unit}:{kinds[data[i + 3]]}")
+    return " ".join(out)
+
+
+got = colors("""use shapes
+
+trait Named { fn name(self) -> str }
+struct Tag<T> { id: T }
+const TOP: i64 = 3
+fn mix<T>(p: Point, n: i64) -> Option<i64> {
+    let 你 = "x"; let s = "你好😀"; let q = n + TOP
+    match Shape.Dot(p) { Shape.Dot(d) => return Some(d.x + d.norm() + q), Shape.Empty => return None }
+}
+fn go() -> i64 { return shapes.Point(x: 1, y: 2).x }
+""".replace("你 =", "w ="))
+assert got == ("Named:interface name:method Tag:struct T:typeParameter id:property T:typeParameter TOP:variable mix:function T:typeParameter "
+               "p:parameter Point:struct n:parameter Option:type w:variable s:variable q:variable n:parameter TOP:variable "
+               "Shape:enum Dot:enumMember p:parameter Shape:enum Dot:enumMember d:variable Some:enumMember d:variable x:property d:variable norm:method q:variable "
+               "Shape:enum Empty:enumMember None:enumMember go:function shapes:namespace Point:struct x:property y:property x:property"), got
+assert "far:function" in colors(APP.replace("let q = Point", "let = Point"), True)
+
+# A method of a trait is one name for all types that have it, and for `T: Area`.
+traits = """trait Area {
+    fn size(self) -> i64
+    fn twice(self) -> i64 { return self.size() * 2 }
+}
+struct Sq { a: i64 }
+struct Ci { size: i64 }
+struct Al { a: i64 }
+impl Area for Sq { fn size(self) -> i64 { return self.a * self.a } }
+impl Area for Ci { fn size(self) -> i64 { return self.size * 3 } }
+impl Al { fn size(self) -> i64 { return self.a } }
+fn sum<T: Area>(x: T, y: Sq) -> i64 { return x.size() + y.size() + Al(a: 1).size() }
+fn main() { println((sum(Ci(size: 2), Sq(a: 1)) + Sq(a: 2).twice()).to_string().as_str()) }
+"""
+want = traits.replace("fn size(self) -> i64\n", "fn zz(self) -> i64\n").replace("self.size()", "self.zz()").replace("Sq { fn size", "Sq { fn zz").replace("Ci { fn size", "Ci { fn zz").replace("x.size() + y.size()", "x.zz() + y.zz()")
+for before, nth in (("fn size(self) -> i64", 0), ("impl Area for Ci", 0), ("fn sum", 0), ("fn sum", 1)):
+    got = renamed(before, "size", nth, text=traits)
+    assert got == {APP_URI: want}, (before, nth, got)
+# The field of the same name.
+assert renamed("struct Ci", "size", text=traits)[APP_URI] == traits.replace("Ci { size:", "Ci { zz:").replace("self.size *", "self.zz *").replace("Ci(size:", "Ci(zz:")
+assert renamed("impl Al", "size", text=traits)[APP_URI] == traits.replace("Al { fn size", "Al { fn zz").replace("Al(a: 1).size", "Al(a: 1).zz")
+# Two traits ask for the same method of one type, or the language does.
+assert renamed("impl Area for Ci", "size", text=traits + "trait Big { fn size(self) -> i64 }\nimpl Big for Al { fn size(self) -> i64 { return 1 } }\n") == {APP_URI: want + "trait Big { fn size(self) -> i64 }\nimpl Big for Al { fn size(self) -> i64 { return 1 } }\n"}
+adds = "struct M { a: i64 }\nimpl Add for M { fn add(self, b: M) -> M { return M(a: self.a + b.a) } }\nfn main() { println((M(a: 1) + M(a: 2)).a.to_string().as_str()) }\n"
+assert renamed("impl Add", "add", text=adds) is None
+
+# Two packages with a `Point` and a `make`: jumps and renames go to the right one.
 (WORK / "app" / "src" / "main.faro").write_text("")
 (WORK / "app" / "src" / "more.faro").write_text("struct Own { v: i64 }\npub fn make() -> i64 { return 1 }\n")
 (WORK / "shapes" / "src" / "lib.faro").write_text("pub fn make() -> i64 { return 2 }\n")
 two = "use shapes\n\nfn go() -> i64 {\n    return make() + shapes.make()\n}\n"
-res = session([("definition", 3, 12, {}), ("definition", 3, 28, {}), ("rename", 3, 12, {"newName": "zz"})], two)
+res = session([("definition", 3, 12, {}), ("definition", 3, 28, {}), ("rename", 3, 12, {"newName": "zz"}), ("rename", 3, 28, {"newName": "zz"})], two)
 assert res[0] == [], res[0]
-assert res[1]["uri"].endswith("/app/src/more.faro") and res[2]["uri"] == SHAPES_URI and res[3] is None, res
+MORE_URI = (WORK / "app/src/more.faro").as_uri()
+assert res[1]["uri"] == MORE_URI and res[2]["uri"] == SHAPES_URI, res
+spots = [{u: [tuple(e["range"][k][p] for k, p in (("start", "line"), ("start", "character"), ("end", "character"))) for e in edits] for u, edits in r["changes"].items()} for r in res[3:]]
+assert spots == [{APP_URI: [(3, 11, 15)], MORE_URI: [(1, 7, 11)]}, {APP_URI: [(3, 27, 31)], SHAPES_URI: [(0, 7, 11)]}], spots
+# The same for a type, its fields and its methods, and for a name in `use`.
+(WORK / "app" / "src" / "more.faro").write_text("pub struct Point { v: i64 }\nimpl Point { pub fn get(self) -> i64 { return self.v } }\n")
+(WORK / "shapes" / "src" / "lib.faro").write_text("pub struct Point { pub v: i64 }\nimpl Point { pub fn get(self) -> i64 { return self.v } }\npub fn side() -> i64 { return 1 }\n")
+two = "use shapes\nuse shapes.{side}\n\nfn go(a: Point, b: shapes.Point) -> i64 {\n    return a.get() + b.get() + a.v + b.v + side()\n}\n"
+res = session([("rename", 4, 24, {"newName": "zz"}), ("rename", 4, 39, {"newName": "zz"}), ("rename", 3, 27, {"newName": "zz"}), ("rename", 1, 13, {"newName": "zz"})], two)
+assert res[0] == [], res[0]
+spots = [{u: [(e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in edits] for u, edits in r["changes"].items()} for r in res[1:]]
+assert spots == [{APP_URI: [(4, 23)], SHAPES_URI: [(1, 20)]}, {APP_URI: [(4, 39)], SHAPES_URI: [(0, 23), (1, 51)]},
+                 {APP_URI: [(3, 26)], SHAPES_URI: [(0, 11), (1, 5)]}, {APP_URI: [(1, 12), (4, 43)], SHAPES_URI: [(2, 7)]}], spots
 # Columns count UTF-16 units, also after text that needs more than one byte or unit.
 wide = 'fn f(name: str) -> i64 {\n    let q: str = "你好😀"; let k = name; let z: i64 = q\n    return i64.from_usize(k.len())\n}\n'
 col = lambda word: len(wide.split("\n")[1].split(word)[0].encode("utf-16-le")) // 2
@@ -245,4 +342,4 @@ assert renamed("struct P", "a:", text=pat)[APP_URI] == field, renamed("struct P"
 got = renamed("a > 5", "a >", text=pat)[APP_URI]
 assert "P(a: zz, ..) if zz > 5 => zz + 1" in got, got
 
-print("lsp: members, jumps and renames ok")
+print("lsp: members, jumps, renames, arguments, symbols and colors ok")
