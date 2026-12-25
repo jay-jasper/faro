@@ -1,0 +1,53 @@
+// These use the real controls of the system, in a window that nobody sees.
+
+fn todo_open(state: TodoState) -> UiTester uses [Alloc, Ui] {
+    return ui_test(App(title: "To do", width: 380, height: 480), || todo_view(state))
+}
+
+@test
+fn test_add_check_delete() uses [Alloc, Ui] {
+    let state = todo_new()
+    let t = todo_open(state)
+    assert(!t.is_enabled("Add") && t.has("0 left"))
+    t.type_text("New item", "买牛奶")
+    assert(t.is_enabled("Add"))
+    t.press("Add")
+    assert_eq(t.text("New item"), "")
+    t.type_text("New item", "Call home")
+    t.submit("New item")
+    assert(t.has("买牛奶") && t.has("Call home") && t.has("2 left"))
+    t.press("买牛奶")
+    assert(t.is_checked("买牛奶") && !t.is_checked("Call home") && t.has("1 left"))
+    t.press("Delete 买牛奶")
+    assert(!t.has("买牛奶") && t.has("Call home") && !t.is_checked("Call home"))
+    assert_eq(Ui.read(state.items).len(), 1)
+    t.close()
+    todo_free(state)
+}
+
+@test
+fn test_blank_items_are_not_added() uses [Alloc, Ui] {
+    let state = todo_new()
+    let t = todo_open(state)
+    t.type_text("New item", "   ")
+    t.submit("New item")
+    assert(!t.is_enabled("Add") && Ui.read(state.items).is_empty())
+    t.close()
+    todo_free(state)
+}
+
+@test
+fn test_controls_do_not_pile_up() uses [Alloc, Ui] {
+    let state = todo_new()
+    let t = todo_open(state)
+    let before = t.count()
+    for i in 0..200 {
+        t.type_text("New item", f"item {i}")
+        t.press("Add")
+        t.press(f"Delete item {i}")
+    }
+    assert_eq(t.count(), before)
+    t.resize(500, 300)
+    t.close()
+    todo_free(state)
+}

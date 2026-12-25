@@ -274,3 +274,33 @@ fn maps_with_brackets() {
     all[0][Color.Red] = 5
     assert(all[0].len() == 2 && colors.len() == 1 && at(colors, Color.Blue) == 4)
 }
+
+struct Item {
+    id: i64,
+    name: String,
+}
+
+fn same<T>(x: T) -> T {
+    return x
+}
+
+@test
+fn test_closures_keep_what_a_generic_call_gave() {
+    let items = [Item(id: 1, name: "a"), Item(id: 2, name: "b")]
+    let mut all: Vec<fn() -> String> = Vec.new()
+    for t in same(items) {
+        all.push(|| f"{t.id}{t.name}")
+    }
+    match same(Some(items[1])) {
+        Some(t) => all.push(|| f"{t.name}{t.id}"),
+        None => {},
+    }
+    let n = match same(Some(items[0])) {
+        Some(t) => {
+            let id = || t.id
+            id()
+        },
+        None => 0,
+    }
+    assert(all[0]() == "1a" && all[1]() == "2b" && all[2]() == "b2" && n == 1)
+}

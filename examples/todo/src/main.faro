@@ -1,0 +1,5 @@
+fn main() uses [Alloc, Ui] {
+    let state = todo_new()
+    ui_run(App(title: "To do", width: 380, height: 480), || todo_view(state))
+    todo_free(state)
+}

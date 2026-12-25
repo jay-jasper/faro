@@ -31,6 +31,8 @@ jobs:
 
       - name: Bootstrap faroc, verify 3-stage fixed point, and run all std + compiler tests
         run: make -k check-all && make clean
+        env:
+          FARO_UI_SHOW: 1
 
       - name: Programs are not slower than with the last release
         run: |

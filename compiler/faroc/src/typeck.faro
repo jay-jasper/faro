@@ -3843,6 +3843,11 @@ fn tc_call(inout prog: Program, inout cx: TcCx, expr_id: i64, expected: str) -> 
             tc_visit_args(inout prog, inout cx, e)
             return if e.arg_len == 0 || name.starts_with("__atomic_store") { "()".to_string() } else { tc_expr(inout prog, inout cx, first, "?") }
         }
+        if name.starts_with("__ui_") {
+            tc_need_cap(prog, inout cx, expr_id, "Ui", name)
+            tc_visit_args(inout prog, inout cx, e)
+            return cg_ui_result(name)
+        }
         if ast_str_eq(name, "__cell_set") {
             let cell = tc_expr(inout prog, inout cx, first, "?")
             if e.arg_len > 1 {

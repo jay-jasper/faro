@@ -1,0 +1,184 @@
+/* What std/ui needs from an operating system. Each system has a file faro_ui_<name>.c; `faroc build`
+ * adds it when a program calls `ui_run` or `ui_test`, and defines FARO_UI. All calls come from the
+ * main thread. */
+#ifndef FARO_UI_H
+#define FARO_UI_H
+
+#include "faro_rt.h"
+
+/* The order is that of the enums in std/ui/src/screen.faro and native.faro. */
+enum { FARO_UI_TEXT, FARO_UI_BUTTON, FARO_UI_FIELD, FARO_UI_CHECKBOX, FARO_UI_SCROLL };
+enum { FARO_UI_P_TEXT, FARO_UI_P_LABEL, FARO_UI_P_ENABLED, FARO_UI_P_CHECKED, FARO_UI_P_STYLE, FARO_UI_P_TONE, FARO_UI_P_CONTENT };
+enum { FARO_UI_E_PRESSED, FARO_UI_E_TEXT, FARO_UI_E_TOGGLED, FARO_UI_E_SUBMITTED, FARO_UI_E_RESIZED };
+
+/* Hears of everything that happens; takes over `text`. A size is `width << 32 | height`. */
+typedef FaroUnit (*FaroUiHandler)(void *env, int64_t id, int64_t event, FaroStr text, int64_t num);
+
+#ifdef FARO_UI
+#include <stdlib.h>
+#include <string.h>
+
+/* Makes the window, but shows nothing yet. `env` lives until faro_ui_close. */
+void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env);
+/* Shows the window and comes back when it is closed. */
+void faro_ui_loop(void);
+void faro_ui_close(void);
+void faro_ui_create(int64_t id, int64_t control, int64_t parent);
+void faro_ui_set_text(int64_t id, int64_t prop, FaroStr text);
+void faro_ui_set_num(int64_t id, int64_t prop, int64_t value);
+/* The size as `width << 32 | height`. */
+int64_t faro_ui_measure(int64_t id, int64_t max_width);
+void faro_ui_place(int64_t id, int64_t x, int64_t y, int64_t w, int64_t h);
+void faro_ui_remove(int64_t id);
+/* For tests: does what a person would do, and says what the control shows. */
+void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num);
+FaroStr faro_ui_text_of(int64_t id, int64_t prop);
+int64_t faro_ui_num_of(int64_t id, int64_t prop);
+/* How many controls there are. */
+int64_t faro_ui_count(void);
+
+/* ---- What the backends share: the controls by number. New numbers are always larger, so the table
+ * is sorted; a removed control leaves an empty place until half of them are empty. */
+typedef struct {
+    int64_t id;
+    int64_t kind;
+    void *control;
+} FaroUiSlot;
+
+typedef struct {
+    FaroUiSlot *slots;
+    size_t len;
+    size_t cap;
+    size_t live;
+} FaroUiTable;
+
+static inline FaroUiSlot *faro_ui_slot(FaroUiTable *t, int64_t id) {
+    size_t lo = 0;
+    size_t hi = t->len;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (t->slots[mid].id < id) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < t->len && t->slots[lo].id == id && t->slots[lo].control != NULL ? &t->slots[lo] : NULL;
+}
+
+static inline void faro_ui_table_add(FaroUiTable *t, int64_t id, int64_t kind, void *control) {
+    if (t->len == t->cap) {
+        size_t cap = t->cap == 0 ? 64 : t->cap * 2;
+        FaroUiSlot *slots = realloc(t->slots, cap * sizeof(FaroUiSlot));
+        if (slots == NULL) {
+            faro_trap("alloc", "out of memory", __FILE__, (uint32_t)__LINE__);
+        }
+        t->slots = slots;
+        t->cap = cap;
+    }
+    t->slots[t->len].id = id;
+    t->slots[t->len].kind = kind;
+    t->slots[t->len].control = control;
+    t->len++;
+    t->live++;
+}
+
+static inline void faro_ui_table_remove(FaroUiTable *t, FaroUiSlot *slot) {
+    slot->control = NULL;
+    t->live--;
+    if (t->live * 2 < t->len) {
+        size_t n = 0;
+        for (size_t i = 0; i < t->len; i++) {
+            if (t->slots[i].control != NULL) {
+                t->slots[n++] = t->slots[i];
+            }
+        }
+        t->len = n;
+    }
+}
+
+static inline void faro_ui_table_free(FaroUiTable *t) {
+    free(t->slots);
+    t->slots = NULL;
+    t->len = 0;
+    t->cap = 0;
+    t->live = 0;
+}
+
+#else /* A program that uses std/ui, but opens no window. */
+
+static inline _Noreturn void faro_ui_none(void) {
+    faro_trap("ui", "this program has no window", __FILE__, (uint32_t)__LINE__);
+}
+static inline void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
+    (void)title;
+    (void)width;
+    (void)height;
+    (void)handler;
+    (void)env;
+    faro_ui_none();
+}
+static inline void faro_ui_loop(void) {
+    faro_ui_none();
+}
+static inline void faro_ui_close(void) {
+    faro_ui_none();
+}
+static inline void faro_ui_create(int64_t id, int64_t control, int64_t parent) {
+    (void)id;
+    (void)control;
+    (void)parent;
+    faro_ui_none();
+}
+static inline void faro_ui_set_text(int64_t id, int64_t prop, FaroStr text) {
+    (void)id;
+    (void)prop;
+    (void)text;
+    faro_ui_none();
+}
+static inline void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
+    (void)id;
+    (void)prop;
+    (void)value;
+    faro_ui_none();
+}
+static inline int64_t faro_ui_measure(int64_t id, int64_t max_width) {
+    (void)id;
+    (void)max_width;
+    faro_ui_none();
+}
+static inline void faro_ui_place(int64_t id, int64_t x, int64_t y, int64_t w, int64_t h) {
+    (void)id;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    faro_ui_none();
+}
+static inline void faro_ui_remove(int64_t id) {
+    (void)id;
+    faro_ui_none();
+}
+static inline void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {
+    (void)id;
+    (void)event;
+    (void)text;
+    (void)num;
+    faro_ui_none();
+}
+static inline FaroStr faro_ui_text_of(int64_t id, int64_t prop) {
+    (void)id;
+    (void)prop;
+    faro_ui_none();
+}
+static inline int64_t faro_ui_num_of(int64_t id, int64_t prop) {
+    (void)id;
+    (void)prop;
+    faro_ui_none();
+}
+static inline int64_t faro_ui_count(void) {
+    faro_ui_none();
+}
+
+#endif
+#endif

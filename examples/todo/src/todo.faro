@@ -1,0 +1,80 @@
+// A list of things to do: the state, and the function that turns it into a view.
+
+pub struct Todo {
+    pub id: i64,
+    pub title: String,
+    pub is_done: bool,
+}
+
+pub struct TodoState {
+    pub items: Signal<Vec<Todo>>,
+    // What the field shows.
+    pub draft: Signal<String>,
+    pub next_id: Signal<i64>,
+}
+
+pub fn todo_new() -> TodoState uses [Alloc, Ui] {
+    return TodoState(items: Ui.signal([]), draft: Ui.signal(""), next_id: Ui.signal(1))
+}
+
+pub fn todo_free(state: TodoState) uses [Ui] {
+    Ui.dispose(state.items)
+    Ui.dispose(state.draft)
+    Ui.dispose(state.next_id)
+}
+
+fn todo_add(state: TodoState) uses [Alloc, Ui] {
+    let title = Ui.read(state.draft).trim()
+    if title == "" {
+        return
+    }
+    let id = Ui.read(state.next_id)
+    let mut items = Ui.read(state.items)
+    items.push(Todo(id: id, title: title.to_string(), is_done: false))
+    Ui.set(state.items, items)
+    Ui.set(state.next_id, id + 1)
+    Ui.set(state.draft, "")
+}
+
+fn todo_check(state: TodoState, id: i64, is_done: bool) uses [Alloc, Ui] {
+    let mut items = Ui.read(state.items)
+    for inout t in items {
+        if t.id == id {
+            t.is_done = is_done
+        }
+    }
+    Ui.set(state.items, items)
+}
+
+fn todo_remove(state: TodoState, id: i64) uses [Alloc, Ui] {
+    let mut left: Vec<Todo> = Vec.new()
+    for t in Ui.read(state.items) {
+        if t.id != id {
+            left.push(t)
+        }
+    }
+    Ui.set(state.items, left)
+}
+
+pub fn todo_view(state: TodoState) -> View uses [Alloc, Ui] {
+    let mut rows: Vec<View> = Vec.new()
+    let mut open: i64 = 0
+    for t in Ui.read(state.items) {
+        if !t.is_done {
+            open = open + 1
+        }
+        rows.push(row([
+            checkbox(t.title, t.is_done, |on| todo_check(state, t.id, on)).grow(1),
+            button("Delete", || todo_remove(state, t.id)).label(f"Delete {t.title}"),
+        ]).gap(8).align(Align.Center).key(t.id))
+    }
+    return column([
+        text("To do").style(TextStyle.Title),
+        row([
+            text_field(Ui.read(state.draft), |s| Ui.set(state.draft, s)).label("New item").grow(1).on_submit(|| todo_add(state)),
+            button("Add", || todo_add(state)).enabled(Ui.read(state.draft).trim() != ""),
+        ]).gap(8),
+        scroll(column(rows).gap(6)).grow(1),
+        text(f"{open} left").style(TextStyle.Caption).tone(Tone.Secondary),
+    ]).gap(12).padding(16)
+}

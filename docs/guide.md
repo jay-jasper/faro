@@ -854,7 +854,31 @@ fn counter(count: Signal<i64>) -> View uses [Alloc, Ui] {
 `Screen.show` compares the new view with the last one and tells a `Backend` which controls to make, change, place and
 remove. A control stays as long as its kind does, with its focus and cursor; in a list that changes, `.key(id)` says which
 is which. `ui_render_html` and `ui_render_ansi` give a view as text, and `view.press("key")` presses a button in a test.
-There is no backend that opens a window yet. [examples/gui_demo](../examples/gui_demo) shows its view in a browser.
+[examples/gui_demo](../examples/gui_demo) shows its view in a browser.
+
+`ui_run` opens a window with the controls of the system, and comes back when a person closes it. It works on macOS; on other
+systems the build stops with a message. Only a program that calls it is linked with the window system.
+
+```text
+fn main() uses [Alloc, Ui] {
+    let count = Ui.signal(0)
+    ui_run(App(title: "Counter", width: 320, height: 200), || counter(count))
+    Ui.dispose(count)
+}
+```
+
+`ui_test` takes the same arguments and makes the same controls, but shows nothing. A test uses them like a person:
+
+```text
+let t = ui_test(App(title: "Counter", width: 320, height: 200), || counter(count))
+t.press("More")
+assert(t.has("Count: 1") && t.is_enabled("Less"))
+t.close()
+```
+
+`press`, `type_text`, `submit`, `text`, `is_enabled` and `is_checked` find a control by its text, its label or its key.
+[examples/todo](../examples/todo) is a whole program. While an input method puts letters together, the program hears
+nothing and cannot change the field; the finished word is one change.
 
 ### HTTP servers
 

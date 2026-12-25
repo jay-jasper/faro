@@ -1966,6 +1966,16 @@ Other users of this computer can see the URL while the request runs, but not the
 
 ### Structs
 
+#### `pub struct App`
+
+- `title: String`
+- `width: i64`
+- `height: i64`
+
+#### `pub struct UiTester`
+
+A window that nobody sees, for tests: its controls are real ones.
+
 #### `pub struct UiSize`
 
 - `w: i64`
@@ -2028,6 +2038,69 @@ Where a child stands across the direction of its row or column.
 - `Fill`
 
 ### Functions
+
+#### `pub fn ui_run(app: App, make: fn() -> View)`
+
+Opens a window with what `make` gives, and comes back when a person closes it. `make` runs again
+after everything that happens.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_test(app: App, make: fn() -> View) -> UiTester`
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.press(self, name: str)`
+
+Uses the control with this text, label or key like a person: presses a button or checkbox.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.type_text(self, name: str, text: str)`
+
+Puts other text in a field.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.submit(self, name: str)`
+
+Presses Enter in a field.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.resize(self, width: i64, height: i64)`
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.has(self, name: str) -> bool`
+
+Whether a control has this text, label or key.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.text(self, name: str) -> String`
+
+What the control shows.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.is_enabled(self, name: str) -> bool`
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.is_checked(self, name: str) -> bool`
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn UiTester.count(self) -> i64`
+
+How many controls the system has for this window.
+
+- Effects: `uses [Ui]`
+
+#### `pub fn UiTester.close(self)`
+
+- Effects: `uses [Alloc, Ui]`
 
 #### `pub fn ui_render_html(v: View) -> String`
 

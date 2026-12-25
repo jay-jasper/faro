@@ -744,7 +744,7 @@ fn cli_trim_objs(limit: usize) uses [Alloc, Fs] {
     }
 }
 
-fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
+fn cli_cc_build(out_c: str, rt_c: str, more: (Vec<String>, Vec<String>), header: str, cc_version: str, flags: Vec<String>, out_bin: str, inout out_err: String) -> i32 uses [Alloc, Async, Clock, Env, Fs, Io, Process] {
     out_err = "".to_string()
     let mut args = flags
     let mut cache_ok = false
@@ -756,6 +756,10 @@ fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<
     if cache_ok {
         let mut jobs: Vec<CcJob> = Vec.new()
         jobs.push(cli_cc_job(rt_c, -1, proj_read_or_empty(rt_c).as_str(), header, cc_version, flags))
+        let (files, _) = more
+        for file in files {
+            jobs.push(cli_cc_job(file, -1, proj_read_or_empty(file), header, cc_version, flags))
+        }
         cli_part_jobs(out_c, header, cc_version, flags, inout jobs)
         let mut code = cli_cc_run_all(jobs, flags, inout out_err).await
         if code != 0 {
@@ -764,6 +768,10 @@ fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<
         let mut all_there = true
         for job in jobs {
             args.push(job.obj)
+        }
+        let (_, libs) = more
+        for lib in libs {
+            args.push(lib)
         }
         args.push("-o".to_string())
         args.push(out_bin.to_string())
@@ -780,9 +788,28 @@ fn cli_cc_build(out_c: str, rt_c: str, header: str, cc_version: str, flags: Vec<
     }
     args.push(out_c.to_string())
     args.push(rt_c.to_string())
+    let (files, libs) = more
+    for part in [files, libs] {
+        for arg in part {
+            args.push(arg)
+        }
+    }
     args.push("-o".to_string())
     args.push(out_bin.to_string())
     return cli_try_exec(cli_cc().as_str(), args, inout out_err)
+}
+
+// The C file and the libraries for the windows of this system.
+fn cli_ui_parts(rt_dir: str) -> (String, Vec<String>) uses [Alloc, Io, Process] {
+    let system = match Process.exec("uname", ["-s"]) {
+        Ok(out) => out.stdout.trim().to_string(),
+        Err(_) => "this system",
+    }
+    if system == "Darwin" {
+        return (cli_join_path(rt_dir, "faro_ui_macos.c"), ["-framework", "Cocoa"])
+    }
+    cli_eprint_err(f"'ui_run' and 'ui_test' do not work on {system} yet; 'ui_render_html' and 'ui_render_ansi' do")
+    Io.exit(1)
 }
 
 fn cli_compile_c11_opts(
@@ -802,20 +829,28 @@ fn cli_compile_c11_opts(
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_rt.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_arith.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_verify.h").as_str()).as_str())
+    hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui.h").as_str()).as_str())
     let header = hdr_sb.finish()
     let cc_version = cli_cc_version()
+    // More C files, and what the linker needs for them.
+    let mut more: (Vec<String>, Vec<String>) = ([], [])
+    let start = proj_read_or_empty(out_c)
+    if start.slice(0, if start.len() < 4000 { start.len() } else { 4000 }).contains(CG_HAS_WINDOW) {
+        let (file, libs) = cli_ui_parts(rt_dir)
+        more = ([file], libs)
+    }
 
     let mut use_lto = release_mode
     let mut use_pie = hardened_mode
     let mut err_out = "".to_string()
-    let mut code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
+    let mut code = cli_cc_build(out_c, rt_c.as_str(), more, header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
     if code != 0 && use_lto {
         use_lto = false
-        code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
+        code = cli_cc_build(out_c, rt_c.as_str(), more, header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
     }
     if code != 0 && use_pie {
         use_pie = false
-        code = cli_cc_build(out_c, rt_c.as_str(), header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
+        code = cli_cc_build(out_c, rt_c.as_str(), more, header.as_str(), cc_version.as_str(), cli_cc_flags(inc_flag.as_str(), debug_lines, release_mode, use_lto, hardened_mode, use_pie), out_bin, inout err_out).await
     }
     if code != 0 {
         if out_c.starts_with(cli_join_path(Env.temp_dir().as_str(), "faroc_").as_str()) {
