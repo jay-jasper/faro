@@ -2,7 +2,7 @@
 """Random programs on lists, maps and text, through C and through WASI: both have to print the same.
 
 Values are copied, changed and nested all the time, which is what a backend that shares memory
-between copies gets wrong. usage: wasi_heap_test.py [seed] [programs] [compiler]
+between copies gets wrong. In most of them memory is collected all the time. usage: wasi_heap_test.py [seed] [programs] [compiler]
 """
 import os
 import random
@@ -304,8 +304,8 @@ class Gen:
         return HEAD + "pub fn main() uses [Alloc, Io] {\n" + "".join("    " + s + "\n" for s in body) + "}\n"
 
 
-def run(cmd):
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
+def run(cmd, **env):
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=60, env={**os.environ, **env})
     return p.returncode, p.stdout, p.stderr
 
 
@@ -318,7 +318,7 @@ def one(seed, faroc):
         if code != 0:
             return f"{base}.faro: does not build: {(out + err).strip()[:400]}"
     c = run([base])
-    w = run(["node", "--no-warnings", "examples/wasi_text/run.mjs", base + ".wasm"])
+    w = run(["node", "--no-warnings", "tools/wasi_stress.mjs", base + ".wasm"], FARO_STRESS=str(seed % 4))
     if c[:2] == w[:2]:
         return ""
     a, b = c[1].split("\n"), w[1].split("\n")

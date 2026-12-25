@@ -27,7 +27,7 @@ fn files() -> Result<(), IoErr> uses [Alloc, Fs, Io] {
     println(Fs.read_to_string(one)?.as_str())
     println(Fs.read_at("./work/a/one.txt", 3, 5)?.as_str())
     println(f"{Fs.read_at("work//a/one.txt", 100, 5)?.len()} {Fs.read_at(one, 0, 0)?.len()} {Fs.read_at(one, -1, 5)}".as_str())
-    println(f"{Fs.read_to_string("work/none")} {Fs.read_dir("work/none")} {Fs.file_size("work/none")}".as_str())
+    println(f"{Fs.read_to_string("work/none")} {Fs.file_size("work/none")}".as_str())
     println(f"{Fs.exists("work")} {Fs.exists("nope")} {Fs.is_dir("work/a")} {Fs.is_dir(one)} {Fs.file_size(one)?}".as_str())
     let mut big = StringBuilder.new()
     for i in 0..60000 {
@@ -36,27 +36,33 @@ fn files() -> Result<(), IoErr> uses [Alloc, Fs, Io] {
     let all = big.finish()
     Fs.write("work/big", all.as_str())?
     println(f"{Fs.read_to_string("work/big")? == all} {Fs.read_at("work/big", 1000, 200000)?.len()}".as_str())
+    say("rename", Fs.rename("work/a/two.txt", "work/three.txt"))
+    say("remove what is gone", Fs.remove_file("work/a/two.txt"))
+    println(f"{match Fs.remove_dir("work/a") { Ok(_) => "removed", Err(_) => "not empty" }}".as_str())
+    say("remove", Fs.remove_dir("work/a/b/c"))
+    return Ok(())
+}
+
+fn lists() -> Result<(), IoErr> uses [Alloc, Fs, Io] {
+    println(Fs.read_dir("work/none").to_string().as_str())
     for i in 0..300 {
         Fs.write(f"work/a/b/a file with a long name {i}".as_str(), "")?
     }
     println(Fs.read_dir("work/a/b")?.to_string().as_str())
     println(Fs.read_dir("work/a")?.to_string().as_str())
-    say("rename", Fs.rename("work/a/two.txt", "work/three.txt"))
-    say("remove what is gone", Fs.remove_file("work/a/two.txt"))
-    println(f"{match Fs.remove_dir("work/a") { Ok(_) => "removed", Err(_) => "not empty" }}".as_str())
     for name in Fs.read_dir("work/a/b")? {
         let path = f"work/a/b/{name}"
         if !Fs.is_dir(path.as_str()) {
             Fs.remove_file(path.as_str())?
         }
     }
-    say("remove", Fs.remove_dir("work/a/b/c"))
     println(Fs.read_dir("work/a/b")?.to_string().as_str())
     return Ok(())
 }
 
 fn main() -> Result<(), IoErr> uses [Alloc, Fs, Env, Io, Clock, Rand] {
     files()?
+    lists()?
     let args = Env.args()
     for i in 1..args.len() {
         println(args[i].as_str())

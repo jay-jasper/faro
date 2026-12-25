@@ -1,0 +1,121 @@
+// Takes memory again and again. `make test-wasi` compares it with its C build, and looks at how much
+// memory it has in the end. The argument is how much it does.
+enum Tail { End, Node(Tail, String) }
+
+struct Item { name: String, parts: Vec<String> }
+
+fn garbage(n: i64) -> usize uses [Alloc] {
+    let mut total: usize = 0
+    for i in 0..n {
+        total = total + f"{i} is garbage".len()
+    }
+    return total
+}
+
+// Values of one word, which are nowhere but on the way to a function or back.
+fn table(n: i64) -> Map<i64, String> uses [Alloc] {
+    let mut m: Map<i64, String> = Map.new()
+    for i in 0..n {
+        let _ = m.insert(i, (i * n).to_string())
+    }
+    return m
+}
+
+fn sum(m: Map<i64, String>) -> usize uses [Alloc] {
+    let extra = garbage(20)
+    let mut total: usize = 0
+    for (_, v) in m {
+        total = total + v.len()
+    }
+    return total * 1000 + extra
+}
+
+fn both(a: Map<i64, String>, b: Map<i64, String>) -> usize uses [Alloc] {
+    return sum(b) * 7 + sum(a)
+}
+
+fn tables() -> (Map<i64, String>, Map<i64, String>, fn(i64) -> i64) uses [Alloc] {
+    let by = i64.from_usize(garbage(3))
+    return (table(5), table(50), |n: i64| n + by)
+}
+
+fn later(by: i64) -> fn(i64) -> i64 uses [Alloc] {
+    return |n: i64| n * by
+}
+
+fn apply(f: fn(i64) -> i64, g: fn(i64) -> i64) -> i64 uses [Alloc] {
+    let _ = garbage(20)
+    return f(3) + g(5)
+}
+
+// The next link is the first word, so that all links are open at once while memory is collected.
+fn chain(n: i64) -> Tail uses [Alloc] {
+    let mut t = Tail.End
+    for i in 0..n {
+        t = Tail.Node(t, i.to_string())
+    }
+    return t
+}
+
+fn chain_len(t: Tail) -> usize {
+    let mut total: usize = 0
+    let mut at = t
+    let mut is_end = false
+    while !is_end {
+        match at {
+            Tail.Node(next, s) => {
+                total = total + s.len()
+                at = next
+            },
+            Tail.End => { is_end = true },
+        }
+    }
+    return total
+}
+
+fn deep(n: i64) -> String uses [Alloc] {
+    if n == 0 {
+        return "".to_string()
+    }
+    let me = n.to_string()
+    let rest = deep(n - 1)
+    return if n % 10 == 0 { String.concat(me.as_str(), rest.as_str()) } else { rest }
+}
+
+fn items(n: i64) -> usize uses [Alloc] {
+    let mut m: Map<String, Vec<i64>> = Map.new()
+    let mut all: Vec<Item> = Vec.new()
+    for i in 0..200 {
+        let k = f"key {i * n}"
+        let _ = m.insert(k, [i, n, i + n])
+        all.push(Item(name: k, parts: [k, k.as_str().to_string()]))
+    }
+    let mut total = m.len()
+    for it in all {
+        total = total + it.name.len() + it.parts.len()
+    }
+    return total
+}
+
+fn main() uses [Alloc, Env, Io] {
+    let args = Env.args()
+    let size = i64.from_usize(args[1].len())
+    let kept = chain(size * 1000)
+    let mut big: Vec<u8> = Vec.new()
+    for i in 0..size * 20000 {
+        big.push(u8.from_i64(i % 251))
+    }
+    println(f"{both(table(30), table(9))} {sum(table(12))} {apply(later(4), later(9))}".as_str())
+    let (a, b, f) = tables()
+    println(f"{garbage(30)} {sum(a)} {sum(b)} {f(1)}".as_str())
+    let mut total: usize = 0
+    for i in 0..size * 100 {
+        total = (total + items(i)) % 1000007
+    }
+    println(f"{total} {garbage(size * 20000)} {deep(size * 20)}".as_str())
+    let mut last: i64 = 0
+    for b in big {
+        last = last * 3 % 1000003 + i64.from_u8(b)
+    }
+    println(f"{last} {chain_len(kept)}".as_str())
+}

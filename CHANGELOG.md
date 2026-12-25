@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The language server helps with the arguments of a call, finds symbols in all packages, and tells editors what each name is, for its color. A rename works for the methods of a trait and for names that two packages define.
 - Native ARM64 and x86-64 code keeps floats in float registers: loops over them run about three times as fast.
 - `--emit=wasi` compiles programs that use files, directories, arguments, the environment, clocks, random numbers and standard input. A program sees the directories that its host opened for it.
+- WASI programs give memory back: a program that takes memory again and again no longer grows. They collect what nothing refers to when twice as much is in use as after the last time.
 - `--verify-elide` asks the solver far less, keeps its answers for the next build, and now drops checks in large functions too. Invariants that `faroc verify` found by itself are kept as well.
 - A `faro.toml` more than six directories above a file is found.
 - Fixed: `path_safe_join("/srv", "a/../C:/x")` led to the drive `C:`, and `path_normalize("a/../C:/x")` turned a relative path into an absolute one.

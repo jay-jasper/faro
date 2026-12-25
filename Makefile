@@ -344,6 +344,12 @@ test-wasi: build/faroc
 	./build/faroc build --emit=wasi -o build/wasi_calls.wasm tools/wasi_calls.faro
 	./build/wasi_calls > build/wasi_calls.c.out
 	node --no-warnings examples/wasi_text/run.mjs build/wasi_calls.wasm | cmp - build/wasi_calls.c.out
+	./build/faroc build --check-leaks -o build/wasi_memory tools/wasi_memory.faro
+	./build/faroc build --emit=wasi -o build/wasi_memory.wasm tools/wasi_memory.faro
+	./build/wasi_memory 123456789012345678901234567890123456789012345678901234567890 > build/wasi_memory.c.out
+	FARO_STRESS=0 FARO_MIB=40 node --no-warnings tools/wasi_stress.mjs build/wasi_memory.wasm 123456789012345678901234567890123456789012345678901234567890 | cmp - build/wasi_memory.c.out
+	./build/wasi_memory 1 > build/wasi_memory.c.out
+	FARO_STRESS=3 node --no-warnings tools/wasi_stress.mjs build/wasi_memory.wasm 1 | cmp - build/wasi_memory.c.out
 	python3 tools/wasi_files_test.py ./build/faroc
 	python3 tools/wasi_pkg_test.py ./build/faroc std/ui std/text std/time std/kv std/crypto
 	python3 tools/wasi_heap_test.py 1 120 ./build/faroc

@@ -45,6 +45,9 @@ def host(wasm: str, dirs: str, *args: str) -> list[str]:
 
 with tempfile.TemporaryDirectory() as tmp:
     source = (ROOT / "tools/wasi_files.faro").read_text()
+    if os.name == "nt":
+        # Node.js cannot list a directory for WASI there.
+        source = source.replace("    lists()?\n", "")
     through_c = run([build(tmp, "files", source), "x", "y z", ""], f"{tmp}/c")
     through_wasi = run(host(build(tmp, "files", source, "--emit=wasi"), '{".": "."}', "x", "y z", ""), f"{tmp}/w")
     assert through_c[0] == 1 and through_c == through_wasi, (through_c, through_wasi)

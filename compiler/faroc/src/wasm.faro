@@ -17,14 +17,24 @@ struct WasmCtx {
     data: BackendData,
     // The bodies are for native.faro, which has instructions of its own.
     native: bool,
-    // Imported functions come before those of the program.
-    // What the program calls of its host, before its own functions.
+    // What the program calls of its host; these functions come before its own.
     imports: Vec<String>,
+    // For every function of the program: 0, or 1 if memory may be collected while it runs. 2 stands for
+    // the functions that take memory, which hold no address of any other.
+    takes: Vec<u8>,
+    // In a function with a 1: the local with the place of its addresses on the stack for `__collect`, and
+    // which word there each local has.
+    frame: i64,
+    roots: Vec<i64>,
+    n_roots: i64,
     unsupported: String,
 }
 
-// No text lies at address 0, and a WASI program has words of its own below 32.
-const WASM_DATA_AT: i64 = 512
+// No text lies at address 0, and a WASI program has words of its own before the first text.
+const WASM_DATA_AT: i64 = 1024
+// The stack for `__collect`, and what `lw_heap` has between that and its pages.
+const WASM_ROOTS: i64 = 1048576
+const WASM_HEAP_TABLES: i64 = 131072
 
 // The bytes of all string literals, each kept once.
 struct BackendData {
@@ -504,6 +514,7 @@ fn wasm_raw_op(name: str) -> static str {
         "__f32_word" => return "s:BCAD:w",
         "__word_f32" => return "w:A7BE:s",
         "__heap_base" => return ":2300AD:w",
+        "__stack" => return ":2301AD:w",
         "__pages" => return ":3F00AD:w",
         "__grow" => return "a:4000417F47:t",
         "__fd_write" => return "iaia:@:i",
@@ -549,9 +560,11 @@ fn wasm_raw_kind(c: u8) -> TypeKind {
 
 fn wasm_emit_raw(prog: Program, inout ctx: WasmCtx, e: ExprNode, raw: str, inout out: StringBuilder) -> TypeKind uses [Alloc] {
     let mut i: usize = 0
+    let saved = ctx.local_names.len()
     while raw.byte_at(i) != 0x3A {
         let id = prog.expr_ids[usize.from_i64(e.arg_start) + i]
         let _ = wasm_emit_expr(prog, inout ctx, id, wasm_raw_kind(raw.byte_at(i)), inout out)
+        wasm_keep_operand(prog, inout ctx, wasm_raw_kind(raw.byte_at(i)), e.arg_start + i64.from_usize(i) + 1, e.arg_start + e.arg_len, inout out)
         if (raw.byte_at(i) == 0x61 || raw.byte_at(i) == 0x76) && !ctx.native {
             out.push_byte(0xA7) // i32.wrap_i64
         }
@@ -563,6 +576,7 @@ fn wasm_emit_raw(prog: Program, inout ctx: WasmCtx, e: ExprNode, raw: str, inout
         }
         i = i + 1
     }
+    wasm_pop_locals_to(inout ctx, saved)
     i = i + 1
     if ctx.native {
         // Only these two are used outside of WASI programs.
@@ -1019,6 +1033,156 @@ fn wasm_trap_if_negative(inout ctx: WasmCtx, inout out: StringBuilder) uses [All
     wasm_pop_locals_to(inout ctx, saved)
 }
 
+// Sets a local to what is on top. `__collect` finds addresses only in memory, not in locals.
+fn wasm_set_kept(inout ctx: WasmCtx, idx: u32, k: TypeKind, inout out: StringBuilder) uses [Alloc] {
+    wasm_set(idx, inout out)
+    if ctx.frame >= 0 && k == TypeKind.TyU64 {
+        wasm_keep_root(inout ctx, idx, inout out)
+    }
+}
+
+fn wasm_keep_root(inout ctx: WasmCtx, idx: u32, inout out: StringBuilder) uses [Alloc] {
+    let at = usize.from_u32(idx)
+    while ctx.roots.len() <= at {
+        ctx.roots.push(-1)
+    }
+    if ctx.roots[at] < 0 {
+        ctx.roots[at] = ctx.n_roots
+        ctx.n_roots = ctx.n_roots + 1
+    }
+    wasm_get(u32.from_i64(ctx.frame), inout out)
+    wasm_get(idx, inout out)
+    out.push_byte(0x37) // i64.store
+    out.push_byte(0x03)
+    wasm_push_u32(inout out, u32.from_i64(ctx.roots[at] * 8))
+}
+
+// The same for the value on top, which stays there while memory may be collected.
+fn wasm_keep_top(inout ctx: WasmCtx, inout out: StringBuilder) uses [Alloc] {
+    let idx = wasm_alloc_local(inout ctx, "", TypeKind.TyU64)
+    wasm_set_kept(inout ctx, idx, TypeKind.TyU64, inout out)
+    wasm_get(idx, inout out)
+}
+
+fn wasm_keep_operand(prog: Program, inout ctx: WasmCtx, k: TypeKind, next: i64, end: i64, inout out: StringBuilder) uses [Alloc] {
+    if ctx.frame < 0 || k != TypeKind.TyU64 {
+        return
+    }
+    for i in next..end {
+        if !wasm_is_quiet(prog, ctx, prog.expr_ids[usize.from_i64(i)]) {
+            wasm_keep_top(inout ctx, inout out)
+            return
+        }
+    }
+}
+
+fn wasm_leave_frame(ctx: WasmCtx, inout out: StringBuilder) {
+    if ctx.frame >= 0 {
+        wasm_get(u32.from_i64(ctx.frame), inout out)
+        out.push_byte(0x24) // global.set
+        out.push_byte(0x01)
+    }
+}
+
+// The start of a function with a frame, once its size is known.
+fn wasm_enter_frame(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [Alloc] {
+    let mut stores = StringBuilder.new()
+    for i in 0..fdef.param_len {
+        if prog.params[usize.from_i64(fdef.param_start + i)].ty.kind == TypeKind.TyU64 {
+            wasm_keep_root(inout ctx, u32.from_i64(i), inout stores)
+        }
+    }
+    let fp = u32.from_i64(ctx.frame)
+    let size = ctx.n_roots * 8
+    let mut out = StringBuilder.new()
+    out.push_byte(0x23) // global.get
+    out.push_byte(0x01)
+    out.push_byte(0x22) // local.tee
+    wasm_push_u32(inout out, fp)
+    out.push_byte(0x23)
+    out.push_byte(0x00)
+    out.push_byte(0x6B)
+    out.push_byte(0x41)
+    wasm_push_i32(inout out, i32.from_i64(if size < WASM_ROOTS { WASM_ROOTS - size } else { 0 }))
+    out.push_byte(0x4B) // i32.gt_u
+    wasm_trap_if(inout out)
+    wasm_get(fp, inout out)
+    out.push_byte(0x41)
+    wasm_push_i32(inout out, i32.from_i64(size))
+    out.push_byte(0x6A)
+    out.push_byte(0x24)
+    out.push_byte(0x01)
+    out.push_str(stores.finish().as_str())
+    return out.finish()
+}
+
+// Whether no memory is taken while the expression is computed. A `false` costs only time.
+fn wasm_is_quiet(prog: Program, ctx: WasmCtx, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return true
+    }
+    let e = prog.exprs[usize.from_i64(expr_id)]
+    match e.kind {
+        ExprKind.ExprUnit | ExprKind.ExprInt | ExprKind.ExprFloat | ExprKind.ExprBool | ExprKind.ExprStr | ExprKind.ExprIdent => return true,
+        ExprKind.ExprUnary | ExprKind.ExprCast => return wasm_is_quiet(prog, ctx, e.left),
+        ExprKind.ExprBinary => return wasm_is_quiet(prog, ctx, e.left) && wasm_is_quiet(prog, ctx, e.right),
+        ExprKind.ExprCall | ExprKind.ExprMethod => {},
+        _ => return false,
+    }
+    let wi = if e.kind == ExprKind.ExprCall { wasm_find_fn_idx(prog, ctx, e.name.as_str()) } else { -1 }
+    if wi >= 0 && ctx.takes[ctx.fn_prog_idxs[usize.from_i64(wi)]] != 0 {
+        return false
+    }
+    for i in 0..e.arg_len {
+        if !wasm_is_quiet(prog, ctx, prog.expr_ids[usize.from_i64(e.arg_start + i)]) {
+            return false
+        }
+    }
+    return true
+}
+
+// `WasmCtx.takes` for a program.
+fn wasm_takes(prog: Program) -> Vec<u8> uses [Alloc] {
+    let mut out: Vec<u8> = Vec.new()
+    let mut callees: Vec<Vec<String>> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    for i in 0..prog.fns.len() {
+        let name = prog.fns[i].name
+        let is_source = name == "__alloc" || name == "__bytes"
+        out.push(if is_source { 2 } else { 0 })
+        callees.push(lw_callees(prog, i))
+        if is_source {
+            names.push(name)
+        }
+    }
+    let mut callers: Map<String, Vec<usize>> = Map.new()
+    for i in 0..callees.len() {
+        for c in callees[i] {
+            let mut all = match callers.get(c.as_str()) {
+                Some(list) => list,
+                None => Vec.new(),
+            }
+            all.push(i)
+            let _ = callers.insert(c, all)
+        }
+    }
+    let mut at: usize = 0
+    while at < names.len() {
+        let list = match callers.get(names[at].as_str()) {
+            Some(all) => all,
+            None => Vec.new(),
+        }
+        for i in list {
+            if out[i] == 0 {
+                out[i] = 1
+                names.push(prog.fns[i].name)
+            }
+        }
+        at = at + 1
+    }
+    return out
+}
+
 fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind: TypeKind, inout out: StringBuilder) -> TypeKind uses [Alloc] {
     if expr_id < 0 {
         return TypeKind.TyUnit
@@ -1178,6 +1342,7 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
         }
 
         let left_node = prog.exprs[usize.from_i64(e.left)]
+        let saved = ctx.local_names.len()
         let mut lhs_k = TypeKind.TyI64
         if ast_str_eq(op, "<<") || ast_str_eq(op, ">>") {
             lhs_k = wasm_emit_expr(prog, inout ctx, e.left, op_exp, inout out)
@@ -1190,8 +1355,12 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
             let _ = wasm_emit_expr(prog, inout ctx, e.right, lhs_k, inout out)
         } else {
             lhs_k = wasm_emit_expr(prog, inout ctx, e.left, op_exp, inout out)
+            if lhs_k == TypeKind.TyU64 && ctx.frame >= 0 && !wasm_is_quiet(prog, ctx, e.right) {
+                wasm_keep_top(inout ctx, inout out)
+            }
             let _ = wasm_emit_expr(prog, inout ctx, e.right, lhs_k, inout out)
         }
+        wasm_pop_locals_to(inout ctx, saved)
 
         if is_cmp {
             // eq, ne, then lt/gt/le/ge, which come in signed/unsigned pairs for integers.
@@ -1247,6 +1416,7 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
         let wi = wasm_find_fn_idx(prog, ctx, e.name.as_str())
         if wi >= 0 {
             let fdef = prog.fns[ctx.fn_prog_idxs[usize.from_i64(wi)]]
+            let saved = ctx.local_names.len()
             let mut ai: i64 = 0
             while ai < e.arg_len {
                 let aid = prog.expr_ids[usize.from_i64(e.arg_start + ai)]
@@ -1256,7 +1426,9 @@ fn wasm_emit_expr(prog: Program, inout ctx: WasmCtx, expr_id: i64, expected_kind
                 }
                 let _ = wasm_emit_expr(prog, inout ctx, aid, exp_k, inout out)
                 ai = ai + 1
+                wasm_keep_operand(prog, inout ctx, exp_k, e.arg_start + ai, e.arg_start + e.arg_len, inout out)
             }
+            wasm_pop_locals_to(inout ctx, saved)
             out.push_byte(0x10)
             wasm_push_u32(inout out, u32.from_i64(i64.from_usize(ctx.imports.len()) + wi))
             return fdef.ret_ty.kind
@@ -1353,7 +1525,7 @@ fn wasm_emit_ensures(prog: Program, inout ctx: WasmCtx, inout out: StringBuilder
     }
     while i > 0 {
         i = i - 1
-        wasm_set(idxs[i], inout out)
+        wasm_set_kept(inout ctx, idxs[i], ctx.ret_kinds[i], inout out)
     }
     let mut ei: i64 = 0
     while ei < ctx.ens_len {
@@ -1500,7 +1672,8 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         }
         while i > 0 {
             i = i - 1
-            wasm_set(idxs[usize.from_i64(i)], inout out)
+            let target = prog.exprs[usize.from_i64(prog.expr_ids[usize.from_i64(s.arm_start + i)])]
+            wasm_set_kept(inout ctx, idxs[usize.from_i64(i)], target.cast_ty.kind, inout out)
         }
         return
     }
@@ -1522,8 +1695,7 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         if var_k != TypeKind.TyUnit {
             wasm_emit_conv(inout ctx, vk, var_k, inout out)
             let lidx = wasm_alloc_local(inout ctx, s.name.as_str(), var_k)
-            out.push_byte(0x21)
-            wasm_push_u32(inout out, lidx)
+            wasm_set_kept(inout ctx, lidx, var_k, inout out)
         }
         return
     }
@@ -1538,8 +1710,7 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         let lidx = ctx.local_idxs[usize.from_i64(li)]
         let vk = wasm_emit_expr(prog, inout ctx, s.expr, lty, inout out)
         wasm_emit_conv(inout ctx, vk, lty, inout out)
-        out.push_byte(0x21)
-        wasm_push_u32(inout out, lidx)
+        wasm_set_kept(inout ctx, lidx, lty, inout out)
         return
     }
 
@@ -1555,14 +1726,28 @@ fn wasm_emit_stmt(prog: Program, inout ctx: WasmCtx, stmt_id: i64, inout out: St
         } else if s.expr >= 0 {
             vals.push(s.expr)
         }
-        let mut vi: usize = 0
+        let saved = ctx.local_names.len()
+        let mut is_quiet = true
+        let mut vi = vals.len()
+        while vi > 0 && is_quiet {
+            is_quiet = wasm_is_quiet(prog, ctx, vals[vi - 1])
+            vi = vi - 1
+        }
+        // The last value that takes memory while those before it are on the stack.
+        let loud = if is_quiet { 0 } else { vi }
+        vi = 0
         while vi < vals.len() {
             let want = if vi < ctx.ret_kinds.len() { ctx.ret_kinds[vi] } else { TypeKind.TyUnit }
             let vk = wasm_emit_expr(prog, inout ctx, vals[vi], want, inout out)
             wasm_emit_conv(inout ctx, vk, want, inout out)
+            if vi < loud && want == TypeKind.TyU64 && ctx.frame >= 0 {
+                wasm_keep_top(inout ctx, inout out)
+            }
             vi = vi + 1
         }
+        wasm_pop_locals_to(inout ctx, saved)
         wasm_emit_ensures(prog, inout ctx, inout out)
+        wasm_leave_frame(ctx, inout out)
         out.push_byte(0x0F)
         return
     }
@@ -1681,7 +1866,8 @@ fn wasm_emit_stmt_range(prog: Program, inout ctx: WasmCtx, start: i64, len: i64,
     }
 }
 
-fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [Alloc] {
+fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, at: usize) -> String uses [Alloc] {
+    let fdef = prog.fns[at]
     ctx.local_names = Vec.new()
     ctx.local_idxs = Vec.new()
     ctx.local_tys = Vec.new()
@@ -1706,6 +1892,13 @@ fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [
         pi = pi + 1
     }
 
+    ctx.frame = -1
+    ctx.roots = Vec.new()
+    ctx.n_roots = 0
+    if ctx.takes[at] == 1 {
+        ctx.frame = i64.from_u32(wasm_alloc_local(inout ctx, "", TypeKind.TyI32))
+    }
+
     let mut body_sb = StringBuilder.new()
     let mut ri: i64 = 0
     while ri < fdef.req_len {
@@ -1720,9 +1913,11 @@ fn wasm_emit_fn(prog: Program, inout ctx: WasmCtx, fdef: FnDef) -> String uses [
         body_sb.push_byte(0x00)
     } else {
         wasm_emit_ensures(prog, inout ctx, inout body_sb)
+        wasm_leave_frame(ctx, inout body_sb)
     }
     body_sb.push_byte(0x0B)
-    return body_sb.finish()
+    let body = body_sb.finish()
+    return if ctx.frame < 0 { body } else { String.concat(wasm_enter_frame(prog, inout ctx, fdef).as_str(), body.as_str()) }
 }
 
 // The body as the code section holds it: its size, its locals and its instructions.
@@ -1799,6 +1994,10 @@ fn wasm_compile(prog: Program, native: bool, imports: Vec<String>, banned: Vec<S
         data: backend_no_data(),
         native: native,
         imports: imports,
+        takes: wasm_takes(prog),
+        frame: -1,
+        roots: Vec.new(),
+        n_roots: 0,
         unsupported: "".to_string(),
     )
 
@@ -1813,7 +2012,7 @@ fn wasm_compile(prog: Program, native: bool, imports: Vec<String>, banned: Vec<S
         let mut ki: usize = 0
         while ki < ctx.fn_prog_idxs.len() {
             let idx = ctx.fn_prog_idxs[ki]
-            let body = wasm_emit_fn(prog, inout ctx, prog.fns[idx])
+            let body = wasm_emit_fn(prog, inout ctx, idx)
             if ctx.unsupported.len() == 0 {
                 kept.push(idx)
                 bodies.push(body)
@@ -1941,16 +2140,21 @@ fn wasm_module(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Stri
     let data_end = WASM_DATA_AT + i64.from_usize(ctx.data.bytes.len())
     memory_sb.push_byte(0x01)
     memory_sb.push_byte(0x00)
-    wasm_push_u32(inout memory_sb, u32.from_i64(data_end / 65536 + 2))
+    let has_heap = wasi && cg_find_fn_idx(prog, "__take") >= 0
+    wasm_push_u32(inout memory_sb, u32.from_i64((data_end + if has_heap { WASM_ROOTS + WASM_HEAP_TABLES } else { 0 }) / 65536 + 2))
 
-    // Section 6: Global section: `__heap_base`, the first address that is free.
+    // Section 6: Global section: `__heap_base`, the first address that is free, and the end of the
+    // stack for `__collect`, which starts there.
     let mut global_sb = StringBuilder.new()
-    global_sb.push_byte(0x01)
-    global_sb.push_byte(0x7F)
-    global_sb.push_byte(0x00)
-    global_sb.push_byte(0x41)
-    wasm_push_i32(inout global_sb, i32.from_i64((data_end + 15) / 16 * 16))
-    global_sb.push_byte(0x0B)
+    let n_globals: u8 = if has_heap { 2 } else { 1 }
+    global_sb.push_byte(n_globals)
+    for i in 0..n_globals {
+        global_sb.push_byte(0x7F)
+        global_sb.push_byte(i)
+        global_sb.push_byte(0x41)
+        wasm_push_i32(inout global_sb, i32.from_i64((data_end + 15) / 16 * 16))
+        global_sb.push_byte(0x0B)
+    }
 
     // Section 7: Export section
     let mut names_sb = StringBuilder.new()

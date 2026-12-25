@@ -2836,15 +2836,295 @@ fn lw_helpers() -> str {
 // address and number of the cells that lead from a hash to an entry, counted from 1. An entry is a
 // key in two words (a number and nothing, or a text) and the value.
 fn lw_heap_helpers() -> str {
-    return "fn __share(a: u64) {\nif a != 0 { __store64(a - 16, 1) }\n}\nfn __list_new(cap: usize, stride: u64) -> u64 {\nlet a: u64 = __alloc(usize.from_u64(u64.from_usize(cap) * stride + 16)) + 16\n__store64(a - 16, 0)\n__store64(a - 8, u64.from_usize(cap))\nreturn a\n}\nfn __list_share(a: u64, n: usize, stride: u64, inner: u64) {\nif inner == 0 { return }\nlet end: u64 = a + u64.from_usize(n) * stride\nlet mut at: u64 = a\nwhile at < end {\nlet mut left: u64 = inner\nlet mut w: u64 = at\nwhile left != 0 {\nif (left & 1) == 1 { __share(__load64(w)) }\nleft = left >> 1\nw = w + 8\n}\nat = at + stride\n}\n}\nfn __list_copy(a: u64, n: usize, cap: usize, stride: u64, inner: u64) -> u64 {\nlet to: u64 = __list_new(cap, stride)\nif a == 0 { return to }\n__copy(to, a, u64.from_usize(n) * stride)\nif __load64(a - 16) != 0 { __list_share(to, n, stride, inner) }\nreturn to\n}\nfn __list_own(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nif a == 0 || __load64(a - 16) == 0 { return a }\nreturn __list_copy(a, n, n, stride, inner)\n}\nfn __list_room(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nif a != 0 && __load64(a - 16) == 0 && __load64(a - 8) > u64.from_usize(n) { return a }\nreturn __list_copy(a, n, n * 2 + 4, stride, inner)\n}\nfn __list_at(a: u64, n: usize, i: usize, stride: u64) -> u64 {\nif i >= n { __list_bad() }\nreturn a + u64.from_usize(i) * stride\n}\nfn __list_bad() {\n__wasi_line(2, \"faro trap [bounds]: slice index out of bounds\", 45)\n__proc_exit(101)\n}\nfn __list_last(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nlet at: u64 = a + u64.from_usize(n - 1) * stride\nif __load64(a - 16) != 0 { __list_share(at, 1, stride, inner) }\nreturn at\n}\nfn __list_close(at: u64, a: u64, n: usize, stride: u64) {\n__copy(at, at + stride, a + u64.from_usize(n) * stride - at - stride)\n}\nfn __list_fill(a: u64, n: usize, stride: u64, inner: u64) {\nif n > 1 { __list_share(a, 1, stride, inner) }\nlet all: u64 = u64.from_usize(n) * stride\nlet mut done: u64 = stride\nwhile done < all {\nlet more: u64 = if done < all - done { done } else { all - done }\n__copy(a + done, a, more)\ndone = done + more\n}\n}\nfn __list_swap(x: u64, y: u64, stride: u64) {\nlet mut i: u64 = 0\nif stride == 1 {\nlet b: u8 = __load8(x)\n__store8(x, __load8(y))\n__store8(y, b)\nreturn\n}\nwhile i < stride {\nlet w: u64 = __load64(x + i)\n__store64(x + i, __load64(y + i))\n__store64(y + i, w)\ni = i + 8\n}\n}\nfn __list_cut(n: usize, from: usize, to: usize) {\nif from > to || to > n { __list_bad() }\n}\nfn __text_join(a: u64, n: usize) -> u64 {\nlet mut out: u64 = 0\nlet mut all: usize = 0\nfor i in 0..n {\nlet at: u64 = a + u64.from_usize(i) * 16\nlet len: usize = usize.from_u64(__load64(at + 8))\nout = __text_add(out, all, __load64(at), len)\nall = all + len\n}\nlet end: u64 = __alloc(16)\n__store64(end, out)\n__store64(end + 8, u64.from_usize(all))\nreturn end\n}\nfn __map_hash(is_text: bool, a: u64, n: u64) -> u64 {\nlet mut h: u64 = 2166136261\nif is_text {\nlet mut i: u64 = 0\nwhile i < n {\nh = ((h ^ u64.from_u8(__load8(a + i))) * 16777619) & 4294967295\ni = i + 1\n}\n} else {\nlet mut v: u64 = a\nwhile v != 0 {\nh = ((h ^ (v & 65535)) * 16777619) & 4294967295\nv = v >> 16\n}\n}\nreturn h ^ (h >> 15)\n}\nfn __map_same(is_text: bool, a: u64, n: u64, at: u64) -> bool {\nif !is_text { return __load64(at) == a }\nreturn __str_eq(a, usize.from_u64(n), __load64(at), usize.from_u64(__load64(at + 8)))\n}\nfn __map_cell(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nlet cells: u64 = __load64(m + 24)\nlet last: u64 = __load64(m + 32) - 1\nlet mut i: u64 = __map_hash(is_text, a, n) & last\nwhile true {\nlet e: u64 = __load64(cells + i * 8)\nif e == 0 || __map_same(is_text, a, n, __load64(m + 8) + (e - 1) * stride) { return cells + i * 8 }\ni = (i + 1) & last\n}\nreturn 0\n}\nfn __map_find(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nif m == 0 { return 0 }\nlet e: u64 = __load64(__map_cell(m, is_text, a, n, stride))\nif e == 0 { return 0 }\nreturn __load64(m + 8) + (e - 1) * stride\n}\nfn __map_len(m: u64) -> usize {\nif m == 0 { return 0 }\nreturn usize.from_u64(__load64(m))\n}\nfn __map_cells(m: u64, is_text: bool, stride: u64, size: u64) {\nlet cells: u64 = __alloc(usize.from_u64(size * 8))\n__fill(cells, 0, size * 8)\n__store64(m + 24, cells)\n__store64(m + 32, size)\nlet n: u64 = __load64(m)\nfor i in 0..n {\nlet at: u64 = __load64(m + 8) + i * stride\nlet mut c: u64 = __map_hash(is_text, __load64(at), __load64(at + 8)) & (size - 1)\nwhile __load64(cells + c * 8) != 0 { c = (c + 1) & (size - 1) }\n__store64(cells + c * 8, i + 1)\n}\n}\nfn __map_own(m: u64, is_text: bool, stride: u64, inner: u64) -> u64 {\nif m != 0 && __load64(m - 16) == 0 { return m }\nlet to: u64 = __alloc(56) + 16\n__store64(to - 16, 0)\nlet n: u64 = if m == 0 { 0 } else { __load64(m) }\nlet cap: u64 = if n < 8 { 8 } else { n * 2 }\nlet list: u64 = __alloc(usize.from_u64(cap * stride))\n__store64(to, n)\n__store64(to + 8, list)\n__store64(to + 16, cap)\nif m == 0 {\n__map_cells(to, is_text, stride, 16)\nreturn to\n}\n__copy(list, __load64(m + 8), n * stride)\n__list_share(list, usize.from_u64(n), stride, inner)\nlet size: u64 = __load64(m + 32)\nlet cells: u64 = __alloc(usize.from_u64(size * 8))\n__copy(cells, __load64(m + 24), size * 8)\n__store64(to + 24, cells)\n__store64(to + 32, size)\nreturn to\n}\nfn __map_put(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nlet count: u64 = __load64(m)\nif count == __load64(m + 16) {\nlet list: u64 = __alloc(usize.from_u64(count * 2 * stride))\n__copy(list, __load64(m + 8), count * stride)\n__store64(m + 8, list)\n__store64(m + 16, count * 2)\n}\nif (count + 1) * 2 > __load64(m + 32) { __map_cells(m, is_text, stride, __load64(m + 32) * 2) }\n__store64(__map_cell(m, is_text, a, n, stride), count + 1)\nlet at: u64 = __load64(m + 8) + count * stride\n__store64(at, a)\n__store64(at + 8, n)\n__store64(m, count + 1)\nreturn at\n}\nfn __map_remove(m: u64, is_text: bool, a: u64, n: u64, stride: u64) {\nlet list: u64 = __load64(m + 8)\nlet cells: u64 = __load64(m + 24)\nlet size: u64 = __load64(m + 32)\nlet count: u64 = __load64(m)\nlet gone: u64 = __map_cell(m, is_text, a, n, stride)\nlet e: u64 = __load64(gone)\nlet tail: u64 = list + (count - 1) * stride\nif e != count {\n__store64(__map_cell(m, is_text, __load64(tail), __load64(tail + 8), stride), e)\n__copy(list + (e - 1) * stride, tail, stride)\n}\n__store64(m, count - 1)\nlet mut hole: u64 = (gone - cells) / 8\nlet mut i: u64 = (hole + 1) & (size - 1)\nwhile __load64(cells + i * 8) != 0 {\nlet c: u64 = __load64(cells + i * 8)\nlet at: u64 = list + (c - 1) * stride\nlet home: u64 = __map_hash(is_text, __load64(at), __load64(at + 8)) & (size - 1)\nif ((i + size - home) & (size - 1)) >= ((i + size - hole) & (size - 1)) {\n__store64(cells + hole * 8, c)\nhole = i\n}\ni = (i + 1) & (size - 1)\n}\n__store64(cells + hole * 8, 0)\n}\nfn __words_mul(at: u64, n: u64, by: u64, add: u64) -> u64 {\nlet mut carry: u64 = add\nlet mut i: u64 = 0\nwhile i < n || carry != 0 {\nlet old: u64 = if i < n { __load64(at + i * 8) } else { 0 }\nlet v: u64 = old * by + carry\n__store64(at + i * 8, v % 1000000000)\ncarry = v / 1000000000\ni = i + 1\n}\nreturn i\n}\nfn __float_list(part: u64, more: u64, less: u64) -> u64 {\nlet big: u64 = __alloc(1200)\nlet mut n: u64 = __words_mul(big, 0, 0, part)\nlet mut up: u64 = more\nlet mut down: u64 = less\nwhile up > 0 {\nlet k: u64 = if up > 29 { 29 } else { up }\nn = __words_mul(big, n, 1 << k, 0)\nup = up - k\n}\nwhile down > 0 {\nlet k: u64 = if down > 12 { 12 } else { down }\nlet mut five: u64 = 1\nfor i in 0..k { five = five * 5 }\nn = __words_mul(big, n, five, 0)\ndown = down - k\n}\nlet list: u64 = __alloc(1408)\nlet mut at: u64 = list + 8\nfor i in 0..n {\nlet mut w: u64 = __load64(big + (n - 1 - i) * 8)\nlet mut j: u64 = 9\nwhile j > 0 {\nj = j - 1\n__store8(at + j, u8.from_u64(w % 10))\nw = w / 10\n}\nat = at + 9\n}\n__store64(list, at)\nreturn list\n}\nfn __float_side(from: u64, len: u64, zeros: u64, list: u64, above: bool, even: bool) -> bool {\nlet size: u64 = __load64(list) - list - 8\nlet mut k: u64 = if size > zeros + len { size } else { zeros + len }\nwhile k > 0 {\nk = k - 1\nlet a: u8 = if k >= zeros && k < zeros + len { __load8(from + zeros + len - 1 - k) } else { 0 }\nlet b: u8 = if k < size { __load8(list + 7 + size - k) } else { 0 }\nif a != b { return (b > a) == above }\n}\nreturn even\n}\nfn __float_text(v: f64, least: u64) -> u64 {\nlet bits: u64 = __f64_word(v)\nlet minus: bool = (bits >> 63) == 1\nlet size: u64 = (bits >> 52) & 2047\nlet part: u64 = bits & 4503599627370495\nlet text: u64 = __alloc(48) + 8\nlet mut to: u64 = text\nif size == 2047 && part != 0 {\n__copy(text, \"NaN\", 3)\n__store64(text - 8, 3)\nreturn text - 8\n}\nif minus {\n__store8(to, 45)\nto = to + 1\n}\nif size == 2047 || (size == 0 && part == 0) {\nlet word: u64 = if size == 0 { \"0\" } else { \"inf\" }\nlet len: u64 = if size == 0 { 1 } else { 3 }\n__copy(to, word, len)\n__store64(text - 8, to + len - text)\nreturn text - 8\n}\nlet m: u64 = if size == 0 { part } else { part + 4503599627370496 }\nlet up: u64 = if size > 1077 { size - 1077 } else { 0 }\nlet down: u64 = if size > 1077 { 0 } else if size == 0 { 1076 } else { 1077 - size }\nlet scale: i64 = i64.from_u64(down)\nlet copy: u64 = __alloc(1408)\nlet list: u64 = __float_list(m * 4, up, down)\nlet mut start: u64 = list + 8\nwhile __load8(start) == 0 { start = start + 1 }\nlet all: u64 = __load64(list) - start\nlet small: bool = least == 7\nlet most: u64 = if small { 9 } else { 17 }\nlet low: u64 = if small { 897 } else { 1 }\nlet gap: u64 = if !small { 1 } else if size < low { 1 << (29 + low - size) } else { 536870912 }\nlet even: bool = ((m / gap) & 1) == 0\nlet mut above: u64 = 0\nlet mut below: u64 = 0\nif all > least {\nabove = __float_list(m * 4 + gap * 2, up, down)\nbelow = __float_list(m * 4 - (if part == 0 && size > low { gap } else { gap * 2 }), up, down)\n}\nlet mut digits: u64 = least\nlet mut from: u64 = 0\nlet mut len: u64 = 0\nlet mut e: i64 = 0\nlet mut done: bool = false\nwhile !done {\nfrom = copy + 1\n__copy(from, start, all)\nlen = all\ne = i64.from_u64(all) - 1 - scale\nif len > digits {\nlet next: u8 = __load8(from + digits)\nlet mut rest: bool = false\nfor i in digits + 1..len { rest = rest || __load8(from + i) != 0 }\nlet odd: bool = (__load8(from + digits - 1) & 1) == 1\nlen = digits\nif next > 5 || (next == 5 && (rest || odd)) {\nlet mut i: u64 = from + digits - 1\n__store8(from - 1, 0)\nwhile __load8(i) == 9 {\n__store8(i, 0)\ni = i - 1\n}\n__store8(i, __load8(i) + 1)\nif i < from {\nfrom = i\ne = e + 1\n}\n}\n}\nlet zeros: u64 = u64.from_i64(e + scale + 1) - len\ndone = all <= digits || digits == most || (__float_side(from, len, zeros, above, true, even) && __float_side(from, len, zeros, below, false, even))\nif !done { digits = digits + 1 }\n}\nwhile len > 1 && __load8(from + len - 1) == 0 { len = len - 1 }\nlet is_wide: bool = e < -4 || e >= i64.from_u64(digits)\nlet mut before: i64 = if is_wide { 1 } else { e + 1 }\nif before <= 0 {\n__store8(to, 48)\n__store8(to + 1, 46)\nto = to + 2\nwhile before < 0 {\n__store8(to, 48)\nto = to + 1\nbefore = before + 1\n}\nbefore = -1\n}\nlet mut i: u64 = 0\nwhile i < len || i64.from_u64(i) < before {\nif i64.from_u64(i) == before {\n__store8(to, 46)\nto = to + 1\n}\n__store8(to, if i < len { __load8(from + i) + 48 } else { 48 })\nto = to + 1\ni = i + 1\n}\nif is_wide {\n__store8(to, 101)\n__store8(to + 1, if e < 0 { 45 } else { 43 })\nto = to + 2\nlet mut x: u64 = u64.from_i64(if e < 0 { -e } else { e })\nif x >= 100 {\n__store8(to, u8.from_u64(48 + x / 100))\nto = to + 1\nx = x % 100\n}\n__store8(to, u8.from_u64(48 + x / 10))\n__store8(to + 1, u8.from_u64(48 + x % 10))\nto = to + 2\n}\n__store64(text - 8, to - text)\n__store64(8, copy)\nreturn text - 8\n}\n"
+    return "fn __share(a: u64) {\nif a != 0 { __store64(a - 16, 1) }\n}\nfn __list_new(cap: usize, stride: u64) -> u64 {\nlet room: usize = usize.from_u64(u64.from_usize(cap) * stride + 16)\nlet a: u64 = (if stride == 1 { __bytes(room) } else { __alloc(room) }) + 16\n__store64(a - 16, 0)\n__store64(a - 8, u64.from_usize(cap))\nreturn a\n}\nfn __list_share(a: u64, n: usize, stride: u64, inner: u64) {\nif inner == 0 { return }\nlet end: u64 = a + u64.from_usize(n) * stride\nlet mut at: u64 = a\nwhile at < end {\nlet mut left: u64 = inner\nlet mut w: u64 = at\nwhile left != 0 {\nif (left & 1) == 1 { __share(__load64(w)) }\nleft = left >> 1\nw = w + 8\n}\nat = at + stride\n}\n}\nfn __list_copy(a: u64, n: usize, cap: usize, stride: u64, inner: u64) -> u64 {\nlet to: u64 = __list_new(cap, stride)\nif a == 0 { return to }\n__copy(to, a, u64.from_usize(n) * stride)\nif __load64(a - 16) != 0 { __list_share(to, n, stride, inner) }\nreturn to\n}\nfn __list_own(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nif a == 0 || __load64(a - 16) == 0 { return a }\nreturn __list_copy(a, n, n, stride, inner)\n}\nfn __list_room(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nif a != 0 && __load64(a - 16) == 0 && __load64(a - 8) > u64.from_usize(n) { return a }\nreturn __list_copy(a, n, n * 2 + 4, stride, inner)\n}\nfn __list_at(a: u64, n: usize, i: usize, stride: u64) -> u64 {\nif i >= n { __list_bad() }\nreturn a + u64.from_usize(i) * stride\n}\nfn __list_bad() {\n__wasi_line(2, \"faro trap [bounds]: slice index out of bounds\", 45)\n__proc_exit(101)\n}\nfn __list_last(a: u64, n: usize, stride: u64, inner: u64) -> u64 {\nlet at: u64 = a + u64.from_usize(n - 1) * stride\nif __load64(a - 16) != 0 { __list_share(at, 1, stride, inner) }\nreturn at\n}\nfn __list_close(at: u64, a: u64, n: usize, stride: u64) {\n__copy(at, at + stride, a + u64.from_usize(n) * stride - at - stride)\n}\nfn __list_fill(a: u64, n: usize, stride: u64, inner: u64) {\nif n > 1 { __list_share(a, 1, stride, inner) }\nlet all: u64 = u64.from_usize(n) * stride\nlet mut done: u64 = stride\nwhile done < all {\nlet more: u64 = if done < all - done { done } else { all - done }\n__copy(a + done, a, more)\ndone = done + more\n}\n}\nfn __list_swap(x: u64, y: u64, stride: u64) {\nlet mut i: u64 = 0\nif stride == 1 {\nlet b: u8 = __load8(x)\n__store8(x, __load8(y))\n__store8(y, b)\nreturn\n}\nwhile i < stride {\nlet w: u64 = __load64(x + i)\n__store64(x + i, __load64(y + i))\n__store64(y + i, w)\ni = i + 8\n}\n}\nfn __list_cut(n: usize, from: usize, to: usize) {\nif from > to || to > n { __list_bad() }\n}\nfn __text_join(a: u64, n: usize) -> u64 {\nlet mut out: u64 = 0\nlet mut all: usize = 0\nfor i in 0..n {\nlet at: u64 = a + u64.from_usize(i) * 16\nlet len: usize = usize.from_u64(__load64(at + 8))\nout = __text_add(out, all, __load64(at), len)\nall = all + len\n}\nlet end: u64 = __alloc(16)\n__store64(end, out)\n__store64(end + 8, u64.from_usize(all))\nreturn end\n}\nfn __map_hash(is_text: bool, a: u64, n: u64) -> u64 {\nlet mut h: u64 = 2166136261\nif is_text {\nlet mut i: u64 = 0\nwhile i < n {\nh = ((h ^ u64.from_u8(__load8(a + i))) * 16777619) & 4294967295\ni = i + 1\n}\n} else {\nlet mut v: u64 = a\nwhile v != 0 {\nh = ((h ^ (v & 65535)) * 16777619) & 4294967295\nv = v >> 16\n}\n}\nreturn h ^ (h >> 15)\n}\nfn __map_same(is_text: bool, a: u64, n: u64, at: u64) -> bool {\nif !is_text { return __load64(at) == a }\nreturn __str_eq(a, usize.from_u64(n), __load64(at), usize.from_u64(__load64(at + 8)))\n}\nfn __map_cell(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nlet cells: u64 = __load64(m + 24)\nlet last: u64 = __load64(m + 32) - 1\nlet mut i: u64 = __map_hash(is_text, a, n) & last\nwhile true {\nlet e: u64 = __load64(cells + i * 8)\nif e == 0 || __map_same(is_text, a, n, __load64(m + 8) + (e - 1) * stride) { return cells + i * 8 }\ni = (i + 1) & last\n}\nreturn 0\n}\nfn __map_find(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nif m == 0 { return 0 }\nlet e: u64 = __load64(__map_cell(m, is_text, a, n, stride))\nif e == 0 { return 0 }\nreturn __load64(m + 8) + (e - 1) * stride\n}\nfn __map_len(m: u64) -> usize {\nif m == 0 { return 0 }\nreturn usize.from_u64(__load64(m))\n}\nfn __map_cells(m: u64, is_text: bool, stride: u64, size: u64) {\nlet cells: u64 = __bytes(usize.from_u64(size * 8))\n__fill(cells, 0, size * 8)\n__store64(m + 24, cells)\n__store64(m + 32, size)\nlet n: u64 = __load64(m)\nfor i in 0..n {\nlet at: u64 = __load64(m + 8) + i * stride\nlet mut c: u64 = __map_hash(is_text, __load64(at), __load64(at + 8)) & (size - 1)\nwhile __load64(cells + c * 8) != 0 { c = (c + 1) & (size - 1) }\n__store64(cells + c * 8, i + 1)\n}\n}\nfn __map_own(m: u64, is_text: bool, stride: u64, inner: u64) -> u64 {\nif m != 0 && __load64(m - 16) == 0 { return m }\nlet to: u64 = __alloc(56) + 16\n__store64(to - 16, 0)\nlet n: u64 = if m == 0 { 0 } else { __load64(m) }\nlet cap: u64 = if n < 8 { 8 } else { n * 2 }\nlet list: u64 = __alloc(usize.from_u64(cap * stride))\n__store64(to, n)\n__store64(to + 8, list)\n__store64(to + 16, cap)\nif m == 0 {\n__map_cells(to, is_text, stride, 16)\nreturn to\n}\n__copy(list, __load64(m + 8), n * stride)\n__list_share(list, usize.from_u64(n), stride, inner)\nlet size: u64 = __load64(m + 32)\nlet cells: u64 = __bytes(usize.from_u64(size * 8))\n__copy(cells, __load64(m + 24), size * 8)\n__store64(to + 24, cells)\n__store64(to + 32, size)\nreturn to\n}\nfn __map_put(m: u64, is_text: bool, a: u64, n: u64, stride: u64) -> u64 {\nlet count: u64 = __load64(m)\nif count == __load64(m + 16) {\nlet list: u64 = __alloc(usize.from_u64(count * 2 * stride))\n__copy(list, __load64(m + 8), count * stride)\n__store64(m + 8, list)\n__store64(m + 16, count * 2)\n}\nif (count + 1) * 2 > __load64(m + 32) { __map_cells(m, is_text, stride, __load64(m + 32) * 2) }\n__store64(__map_cell(m, is_text, a, n, stride), count + 1)\nlet at: u64 = __load64(m + 8) + count * stride\n__store64(at, a)\n__store64(at + 8, n)\n__store64(m, count + 1)\nreturn at\n}\nfn __map_remove(m: u64, is_text: bool, a: u64, n: u64, stride: u64) {\nlet list: u64 = __load64(m + 8)\nlet cells: u64 = __load64(m + 24)\nlet size: u64 = __load64(m + 32)\nlet count: u64 = __load64(m)\nlet gone: u64 = __map_cell(m, is_text, a, n, stride)\nlet e: u64 = __load64(gone)\nlet tail: u64 = list + (count - 1) * stride\nif e != count {\n__store64(__map_cell(m, is_text, __load64(tail), __load64(tail + 8), stride), e)\n__copy(list + (e - 1) * stride, tail, stride)\n}\n__store64(m, count - 1)\nlet mut hole: u64 = (gone - cells) / 8\nlet mut i: u64 = (hole + 1) & (size - 1)\nwhile __load64(cells + i * 8) != 0 {\nlet c: u64 = __load64(cells + i * 8)\nlet at: u64 = list + (c - 1) * stride\nlet home: u64 = __map_hash(is_text, __load64(at), __load64(at + 8)) & (size - 1)\nif ((i + size - home) & (size - 1)) >= ((i + size - hole) & (size - 1)) {\n__store64(cells + hole * 8, c)\nhole = i\n}\ni = (i + 1) & (size - 1)\n}\n__store64(cells + hole * 8, 0)\n}\nfn __words_mul(at: u64, n: u64, by: u64, add: u64) -> u64 {\nlet mut carry: u64 = add\nlet mut i: u64 = 0\nwhile i < n || carry != 0 {\nlet old: u64 = if i < n { __load64(at + i * 8) } else { 0 }\nlet v: u64 = old * by + carry\n__store64(at + i * 8, v % 1000000000)\ncarry = v / 1000000000\ni = i + 1\n}\nreturn i\n}\nfn __float_list(part: u64, more: u64, less: u64) -> u64 {\nlet big: u64 = __bytes(1200)\nlet mut n: u64 = __words_mul(big, 0, 0, part)\nlet mut up: u64 = more\nlet mut down: u64 = less\nwhile up > 0 {\nlet k: u64 = if up > 29 { 29 } else { up }\nn = __words_mul(big, n, 1 << k, 0)\nup = up - k\n}\nwhile down > 0 {\nlet k: u64 = if down > 12 { 12 } else { down }\nlet mut five: u64 = 1\nfor i in 0..k { five = five * 5 }\nn = __words_mul(big, n, five, 0)\ndown = down - k\n}\nlet list: u64 = __bytes(1408)\nlet mut at: u64 = list + 8\nfor i in 0..n {\nlet mut w: u64 = __load64(big + (n - 1 - i) * 8)\nlet mut j: u64 = 9\nwhile j > 0 {\nj = j - 1\n__store8(at + j, u8.from_u64(w % 10))\nw = w / 10\n}\nat = at + 9\n}\n__store64(list, at)\nreturn list\n}\nfn __float_side(from: u64, len: u64, zeros: u64, list: u64, above: bool, even: bool) -> bool {\nlet size: u64 = __load64(list) - list - 8\nlet mut k: u64 = if size > zeros + len { size } else { zeros + len }\nwhile k > 0 {\nk = k - 1\nlet a: u8 = if k >= zeros && k < zeros + len { __load8(from + zeros + len - 1 - k) } else { 0 }\nlet b: u8 = if k < size { __load8(list + 7 + size - k) } else { 0 }\nif a != b { return (b > a) == above }\n}\nreturn even\n}\nfn __float_text(v: f64, least: u64) -> u64 {\nlet bits: u64 = __f64_word(v)\nlet minus: bool = (bits >> 63) == 1\nlet size: u64 = (bits >> 52) & 2047\nlet part: u64 = bits & 4503599627370495\nlet text: u64 = __bytes(48) + 8\nlet mut to: u64 = text\nif size == 2047 && part != 0 {\n__copy(text, \"NaN\", 3)\n__store64(text - 8, 3)\nreturn text - 8\n}\nif minus {\n__store8(to, 45)\nto = to + 1\n}\nif size == 2047 || (size == 0 && part == 0) {\nlet word: u64 = if size == 0 { \"0\" } else { \"inf\" }\nlet len: u64 = if size == 0 { 1 } else { 3 }\n__copy(to, word, len)\n__store64(text - 8, to + len - text)\nreturn text - 8\n}\nlet m: u64 = if size == 0 { part } else { part + 4503599627370496 }\nlet up: u64 = if size > 1077 { size - 1077 } else { 0 }\nlet down: u64 = if size > 1077 { 0 } else if size == 0 { 1076 } else { 1077 - size }\nlet scale: i64 = i64.from_u64(down)\nlet copy: u64 = __bytes(1408)\nlet list: u64 = __float_list(m * 4, up, down)\nlet mut start: u64 = list + 8\nwhile __load8(start) == 0 { start = start + 1 }\nlet all: u64 = __load64(list) - start\nlet small: bool = least == 7\nlet most: u64 = if small { 9 } else { 17 }\nlet low: u64 = if small { 897 } else { 1 }\nlet gap: u64 = if !small { 1 } else if size < low { 1 << (29 + low - size) } else { 536870912 }\nlet even: bool = ((m / gap) & 1) == 0\nlet mut above: u64 = 0\nlet mut below: u64 = 0\nif all > least {\nabove = __float_list(m * 4 + gap * 2, up, down)\nbelow = __float_list(m * 4 - (if part == 0 && size > low { gap } else { gap * 2 }), up, down)\n}\nlet mut digits: u64 = least\nlet mut from: u64 = 0\nlet mut len: u64 = 0\nlet mut e: i64 = 0\nlet mut done: bool = false\nwhile !done {\nfrom = copy + 1\n__copy(from, start, all)\nlen = all\ne = i64.from_u64(all) - 1 - scale\nif len > digits {\nlet next: u8 = __load8(from + digits)\nlet mut rest: bool = false\nfor i in digits + 1..len { rest = rest || __load8(from + i) != 0 }\nlet odd: bool = (__load8(from + digits - 1) & 1) == 1\nlen = digits\nif next > 5 || (next == 5 && (rest || odd)) {\nlet mut i: u64 = from + digits - 1\n__store8(from - 1, 0)\nwhile __load8(i) == 9 {\n__store8(i, 0)\ni = i - 1\n}\n__store8(i, __load8(i) + 1)\nif i < from {\nfrom = i\ne = e + 1\n}\n}\n}\nlet zeros: u64 = u64.from_i64(e + scale + 1) - len\ndone = all <= digits || digits == most || (__float_side(from, len, zeros, above, true, even) && __float_side(from, len, zeros, below, false, even))\nif !done { digits = digits + 1 }\n}\nwhile len > 1 && __load8(from + len - 1) == 0 { len = len - 1 }\nlet is_wide: bool = e < -4 || e >= i64.from_u64(digits)\nlet mut before: i64 = if is_wide { 1 } else { e + 1 }\nif before <= 0 {\n__store8(to, 48)\n__store8(to + 1, 46)\nto = to + 2\nwhile before < 0 {\n__store8(to, 48)\nto = to + 1\nbefore = before + 1\n}\nbefore = -1\n}\nlet mut i: u64 = 0\nwhile i < len || i64.from_u64(i) < before {\nif i64.from_u64(i) == before {\n__store8(to, 46)\nto = to + 1\n}\n__store8(to, if i < len { __load8(from + i) + 48 } else { 48 })\nto = to + 1\ni = i + 1\n}\nif is_wide {\n__store8(to, 101)\n__store8(to + 1, if e < 0 { 45 } else { 43 })\nto = to + 2\nlet mut x: u64 = u64.from_i64(if e < 0 { -e } else { e })\nif x >= 100 {\n__store8(to, u8.from_u64(48 + x / 100))\nto = to + 1\nx = x % 100\n}\n__store8(to, u8.from_u64(48 + x / 10))\n__store8(to + 1, u8.from_u64(48 + x % 10))\nto = to + 2\n}\n__store64(text - 8, to - text)\nreturn text - 8\n}\n"
 }
 
-// Text and the console of a WASI program. Address 8 holds where free memory starts, 16 to 27 are
-// for `fd_write`, and those up to WASM_DATA_AT for the library in wasi.faro. A text that can grow has its length and its room before its first byte, so that
-// of two copies only the first to grow does so in place.
-// shortcut: memory is never given back; needs reference counts once programs run for long.
+// The memory of a WASI program. It lies in pages of 64 KiB: each has blocks of one size, or belongs to
+// a block of whole pages. A byte tells what is at a page (in a table for all of them) or at a block (at
+// the start of its page, one for 16 bytes of the page): 0 free, 1 used, 3 used without addresses in it,
+// 4 more reached, 16 more reached but not looked into; and 8 a page of blocks, 9 one that is not the
+// first of its block. When twice as many pages are in use as were after the last time, `__collect`
+// marks what can be reached from the addresses on the stack of `wasm_keep_root`, and frees the rest.
+// Any word that looks like the address of a block, or into it, keeps the block.
+//
+// Behind the texts of the program come 1 MiB for that stack, the table, 64 KiB for `__mark` and the
+// pages. 512 to 815 hold the first free block of each size, 816 the end of the pages, 824 how many are in
+// use, 832 how many may be, 840 where a free one may be, 864 the first, 872 whether blocks with 16 are
+// left. A test sets 848: to collect whenever so many blocks were taken, and to overwrite what is freed.
+fn lw_heap() -> static str {
+    return """
+fn __table() -> u64 {
+return __heap_base() + 1048576
+}
+fn __alloc(n: usize) -> u64 {
+return __take(u64.from_usize(n), 1)
+}
+fn __bytes(n: usize) -> u64 {
+return __take(u64.from_usize(n), 3)
+}
+fn __take(want: u64, kind: u8) -> u64 {
+let n: u64 = want + 1
+if __load64(848) != 0 { __tick() }
+if n > 14336 { return __take_pages(n, kind) }
+let mut size: u64 = (n + 15) & 65520
+let mut head: u64 = 512 + size / 2
+if n > 128 {
+let mut step: u64 = 32
+head = 576
+while n > step * 8 {
+step = step * 2
+head = head + 32
+}
+let parts: u64 = (n + step - 1) / step
+size = parts * step
+head = head + (parts - 4) * 8
+}
+let mut at: u64 = __load64(head)
+if at == 0 { at = __new_page(head, size) }
+__store64(head, __load64(at))
+__store8((at & 4294901760) + ((at & 65535) >> 4), kind)
+if kind == 1 || size <= 128 { __fill(at, 0, size) } else { __fill(at, 0, 16) }
+return at
+}
+fn __tick() {
+let left: u64 = __load64(856)
+if left > 0 {
+__store64(856, left - 1)
+return
+}
+__store64(856, __load64(848) - 1)
+__collect()
+}
+fn __need(k: u64) {
+if __load64(816) == 0 {
+let first: u64 = (__table() + 196607) / 65536
+__store64(816, first)
+__store64(840, first)
+__store64(864, first)
+__store64(832, 32)
+}
+if __load64(824) + k > __load64(832) {
+__collect()
+let used: u64 = __load64(824)
+__store64(832, used + k + (if used < 32 { 32 } else { used }))
+}
+}
+fn __new_page(head: u64, size: u64) -> u64 {
+__need(1)
+if __load64(head) != 0 { return __load64(head) }
+let page: u64 = __run(1)
+let base: u64 = page * 65536
+__store8(__table() + page, 8)
+__fill(base, 0, 4096)
+__store64(base, size)
+__store64(base + 8, head)
+let mut at: u64 = base + 4096
+while at + size * 2 <= base + 65536 {
+__store64(at, at + size)
+at = at + size
+}
+__store64(at, 0)
+__store64(head, base + 4096)
+return base + 4096
+}
+fn __take_pages(n: u64, kind: u8) -> u64 {
+let k: u64 = (n + 65535) / 65536
+__need(k)
+let page: u64 = __run(k)
+__store8(__table() + page, kind)
+__fill(__table() + page + 1, 9, k - 1)
+__fill(page * 65536, 0, if kind == 1 { k * 65536 } else { 16 })
+return page * 65536
+}
+fn __run(k: u64) -> u64 {
+let mut page: u64 = __find_run(k)
+if page == 0 {
+__collect()
+page = __find_run(k)
+}
+assert(page != 0)
+if k == 1 { __store64(840, page + 1) }
+__store64(824, __load64(824) + k)
+return page
+}
+fn __find_run(k: u64) -> u64 {
+let table: u64 = __table()
+let last: u64 = __load64(816)
+let mut page: u64 = __load64(840)
+let mut run: u64 = 0
+while page < last {
+run = if __load8(table + page) == 0 { run + 1 } else { 0 }
+page = page + 1
+if run == k { return page - k }
+}
+let end: u64 = last - run + k
+if end > 65536 { return 0 }
+let have: u64 = __pages()
+if end > have && !__grow(end - have + 16) && !__grow(end - have) { return 0 }
+__store64(816, end)
+return end - k
+}
+fn __collect() {
+if __load64(816) == 0 { return }
+__mark(32, 40)
+__mark(__heap_base(), __stack())
+while __load64(872) != 0 {
+__store64(872, 0)
+__each_page(true)
+}
+__fill(512, 0, 304)
+__store64(824, 0)
+__store64(840, __load64(864))
+__each_page(false)
+}
+fn __mark(from: u64, to: u64) {
+let table: u64 = __table()
+let low: u64 = __load64(864) * 65536
+let high: u64 = __load64(816) * 65536
+let stack: u64 = table + 65536
+let mut top: u64 = stack
+let mut at: u64 = from
+let mut end: u64 = to
+while true {
+if at >= end {
+if top == stack { return }
+top = top - 16
+at = __load64(top)
+end = __load64(top + 8)
+}
+let v: u64 = __load64(at)
+at = at + 8
+if v >= low && v < high {
+let mut page: u64 = v >> 16
+let mut state: u64 = table + page
+let mut start: u64 = page << 16
+let mut size: u64 = 65536
+let mut kind: u8 = __load8(state)
+if kind == 8 {
+size = __load64(start)
+let off: u64 = v & 65535
+if off >= 4096 {
+let nth: u64 = (off - 4096) / size * size + 4096
+state = start + (nth >> 4)
+start = start + nth
+kind = __load8(state)
+} else { kind = 0 }
+} else {
+while kind == 9 {
+page = page - 1
+kind = __load8(table + page)
+}
+if page != v >> 16 {
+state = table + page
+start = page << 16
+}
+}
+if kind == 1 {
+if size == 65536 { size = __run_len(page, high >> 16) * 65536 }
+if top - stack > 65504 {
+__store8(state, 21)
+__store64(872, 1)
+} else {
+__store8(state, 5)
+if at < end {
+__store64(top, at)
+__store64(top + 8, end)
+top = top + 16
+}
+at = start
+end = start + size
+}
+} else if kind == 3 { __store8(state, 7) }
+}
+}
+}
+fn __run_len(page: u64, last: u64) -> u64 {
+let table: u64 = __table()
+let mut k: u64 = 1
+while page + k < last && __load8(table + page + k) == 9 { k = k + 1 }
+return k
+}
+fn __each_page(late: bool) {
+let table: u64 = __table()
+let last: u64 = __load64(816)
+let mut page: u64 = __load64(864)
+while page < last {
+let kind: u8 = __load8(table + page)
+let base: u64 = page * 65536
+let mut k: u64 = 1
+if kind == 8 {
+if late { __late_blocks(base) } else { __sweep_blocks(base, table + page) }
+} else if kind != 0 {
+k = __run_len(page, last)
+if late {
+if kind == 21 {
+__store8(table + page, 5)
+__mark(base, base + k * 65536)
+}
+} else if (kind & 4) != 0 {
+__store8(table + page, kind & 3)
+__store64(824, __load64(824) + k)
+} else {
+if __load64(848) != 0 { __fill(base, 221, k * 65536) }
+__fill(table + page, 0, k)
+}
+}
+page = page + k
+}
+}
+fn __late_blocks(base: u64) {
+let size: u64 = __load64(base)
+let mut at: u64 = base + 4096
+while at + size <= base + 65536 {
+let state: u64 = base + ((at - base) >> 4)
+if __load8(state) == 21 {
+__store8(state, 5)
+__mark(at, at + size)
+}
+at = at + size
+}
+}
+fn __sweep_blocks(base: u64, entry: u64) {
+let size: u64 = __load64(base)
+let head: u64 = __load64(base + 8)
+let mut list: u64 = __load64(head)
+let mut any: bool = false
+let mut at: u64 = base + 4096
+while at + size <= base + 65536 {
+let state: u64 = base + ((at - base) >> 4)
+let kind: u8 = __load8(state)
+if (kind & 4) != 0 {
+__store8(state, kind & 3)
+any = true
+} else {
+if kind != 0 {
+__store8(state, 0)
+if __load64(848) != 0 { __fill(at, 221, size) }
+}
+__store64(at, list)
+list = at
+}
+at = at + size
+}
+if any {
+__store64(head, list)
+__store64(824, __load64(824) + 1)
+} else { __store8(entry, 0) }
+}
+fn __is_growing(a: u64) -> bool {
+if a < __load64(864) * 65536 || a >= __load64(816) * 65536 || (a & 15) != 0 { return false }
+let kind: u8 = __load8(__table() + (a >> 16))
+if kind == 8 { return (a & 65535) >= 4112 && __load8((a & 4294901760) + (((a & 65535) - 16) >> 4)) == 3 }
+return kind == 3 && (a & 65535) == 16
+}
+"""
+}
+
+// Text and the console of a WASI program. The addresses 16 to 27 are for `fd_write`, and those up to
+// 511 for the library in wasi.faro. A text that can grow is a block without addresses, with its length
+// and its room before its first byte, so that of two copies only the first to grow does so in place.
 fn lw_wasi_helpers() -> str {
-    return "fn __alloc(n: usize) -> u64 {\nlet mut at: u64 = __load64(8)\nif at == 0 { at = __heap_base() }\nlet end: u64 = at + (u64.from_usize(n) + 7) / 8 * 8\nlet have: u64 = __pages() * 65536\nif end > have {\nlet need: u64 = (end - have + 65535) / 65536\nassert(need < 65536)\nassert(__grow(need + 16) || __grow(need))\n}\n__store64(8, end)\nreturn at\n}\nfn __text_room(a: u64, n: usize, more: usize) -> u64 {\nlet all: usize = n + more\nif a != 0 && __load64(a - 16) == u64.from_usize(n) && __load64(a - 8) >= u64.from_usize(all) {\n__store64(a - 16, u64.from_usize(all))\nreturn a\n}\nlet to: u64 = __alloc(all * 2 + 40) + 16\n__store64(to - 16, u64.from_usize(all))\n__store64(to - 8, u64.from_usize(all * 2 + 24))\n__copy(to, a, u64.from_usize(n))\nreturn to\n}\nfn __text_add(a: u64, n: usize, b: u64, bn: usize) -> u64 {\nif bn == 0 { return a }\nlet to: u64 = __text_room(a, n, bn)\n__copy(to + u64.from_usize(n), b, u64.from_usize(bn))\nreturn to\n}\nfn __text_byte(a: u64, n: usize, b: u8) -> u64 {\nlet to: u64 = __text_room(a, n, 1)\n__store8(to + u64.from_usize(n), b)\nreturn to\n}\nfn __u64_text(v: u64, minus: bool) -> u64 {\nlet end: u64 = __alloc(40) + 32\nlet mut rest: u64 = v / 10\nlet mut at: u64 = end - 1\n__store8(at, u8.from_u64(48 + v % 10))\nwhile rest != 0 {\nat = at - 1\n__store8(at, u8.from_u64(48 + rest % 10))\nrest = rest / 10\n}\nif minus {\nat = at - 1\n__store8(at, 45)\n}\n__store64(at - 8, end - at)\nreturn at - 8\n}\nfn __i64_text(v: i64) -> u64 {\nif v < 0 { return __u64_text(u64.from_i64(-(v + 1)) + 1, true) }\nreturn __u64_text(u64.from_i64(v), false)\n}\nfn __bool_text(b: bool) -> u64 {\nif b { return \"true\" }\nreturn \"false\"\n}\nfn __bool_len(b: bool) -> usize {\nif b { return 4 }\nreturn 5\n}\nfn __wasi_write(fd: i32, a: u64, n: usize) {\nlet mut at: u64 = a\nlet mut left: u64 = u64.from_usize(n)\nwhile left > 0 {\n__store64(16, at | (left << 32))\nif __fd_write(fd, 16, 1, 24) != 0 { return }\nlet done: u64 = __load64(24) & 4294967295\nif done == 0 { return }\nat = at + done\nleft = left - done\n}\n}\nfn __wasi_line(fd: i32, a: u64, n: usize) {\n__wasi_write(fd, a, n)\n__wasi_write(fd, \"\\n\", 1)\n}\n"
+    return "fn __text_room(a: u64, n: usize, more: usize) -> u64 {\nlet all: usize = n + more\nif __is_growing(a) && __load64(a - 16) == u64.from_usize(n) && __load64(a - 8) >= u64.from_usize(all) {\n__store64(a - 16, u64.from_usize(all))\nreturn a\n}\nlet to: u64 = __bytes(all * 2 + 40) + 16\n__store64(to - 16, u64.from_usize(all))\n__store64(to - 8, u64.from_usize(all * 2 + 24))\n__copy(to, a, u64.from_usize(n))\nreturn to\n}\nfn __text_add(a: u64, n: usize, b: u64, bn: usize) -> u64 {\nif bn == 0 { return a }\nlet to: u64 = __text_room(a, n, bn)\n__copy(to + u64.from_usize(n), b, u64.from_usize(bn))\nreturn to\n}\nfn __text_byte(a: u64, n: usize, b: u8) -> u64 {\nlet to: u64 = __text_room(a, n, 1)\n__store8(to + u64.from_usize(n), b)\nreturn to\n}\nfn __u64_text(v: u64, minus: bool) -> u64 {\nlet end: u64 = __bytes(40) + 32\nlet mut rest: u64 = v / 10\nlet mut at: u64 = end - 1\n__store8(at, u8.from_u64(48 + v % 10))\nwhile rest != 0 {\nat = at - 1\n__store8(at, u8.from_u64(48 + rest % 10))\nrest = rest / 10\n}\nif minus {\nat = at - 1\n__store8(at, 45)\n}\n__store64(at - 8, end - at)\nreturn at - 8\n}\nfn __i64_text(v: i64) -> u64 {\nif v < 0 { return __u64_text(u64.from_i64(-(v + 1)) + 1, true) }\nreturn __u64_text(u64.from_i64(v), false)\n}\nfn __bool_text(b: bool) -> u64 {\nif b { return \"true\" }\nreturn \"false\"\n}\nfn __bool_len(b: bool) -> usize {\nif b { return 4 }\nreturn 5\n}\nfn __wasi_write(fd: i32, a: u64, n: usize) {\nlet mut at: u64 = a\nlet mut left: u64 = u64.from_usize(n)\nwhile left > 0 {\n__store64(16, at | (left << 32))\nif __fd_write(fd, 16, 1, 24) != 0 { return }\nlet done: u64 = __load64(24) & 4294967295\nif done == 0 { return }\nat = at + done\nleft = left - done\n}\n}\nfn __wasi_line(fd: i32, a: u64, n: usize) {\n__wasi_write(fd, a, n)\n__wasi_write(fd, \"\\n\", 1)\n}\n"
 }
 
 fn lw_calls_in_expr(prog: Program, expr_id: i64, inout out: Vec<String>) uses [Alloc] {
@@ -2973,6 +3253,7 @@ fn low_program(checked: Program, wasi: bool, inout skipped: Vec<String>) -> Prog
     let first = prog.fns.len()
     parse_into_program(lw_helpers(), inout prog)
     if wasi {
+        parse_into_program(lw_heap(), inout prog)
         parse_into_program(lw_wasi_helpers(), inout prog)
         parse_into_program(lw_heap_helpers(), inout prog)
         let main_idx = cg_find_fn_idx(checked, "main")

@@ -76,6 +76,10 @@ static int faro_win_errno(DWORD err) {
 /* ---- Files. */
 
 static FILE *faro_win_fopen(const char *path, const char *mode) {
+    if (path[0] == '\0') {
+        errno = ENOENT; /* as on other systems */
+        return NULL;
+    }
     wchar_t *w = faro_win_wide(path);
     FILE *f = w == NULL ? NULL : _wfopen(w, mode[0] == 'r' ? L"rb" : L"wb");
     int err = errno;

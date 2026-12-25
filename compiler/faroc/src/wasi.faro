@@ -1,8 +1,8 @@
 // What a WASI program has in place of the operating system: files, arguments, clocks and random
 // numbers, on the functions of `wasi_snapshot_preview1`. This text is compiled with the program, and
 // `Fs.write(..)` calls its `Fs__write`. Only here the checker lets a function use the raw operations
-// of `wasm_raw_op`, and these three: `__alloc` gives zeroed memory, `__text` makes a text of bytes in
-// memory, and `__text_at` is the address of a text.
+// of `wasm_raw_op`, and these three: `__bytes` gives memory in which no address may lie, with 16 zeros
+// at its start; `__text` makes a text of bytes in memory, and `__text_at` is the address of a text.
 
 const WASI_FILE: static str = "the library for WASI"
 
@@ -13,7 +13,7 @@ pub fn wasi_source() -> SourceFile uses [Alloc] {
 // `u64,u8|i32` for a raw operation, or "".
 fn wasi_raw_sig(name: str) -> String uses [Alloc] {
     match name {
-        "__alloc" => return "usize|u64".to_string(),
+        "__bytes" => return "usize|u64".to_string(),
         "__text" => return "u64,usize|String".to_string(),
         "__text_at" => return "str|u64".to_string(),
         _ => {},
@@ -89,7 +89,7 @@ fn __fit(name: str, path: str) -> usize {
 fn __opened(fd: i32) -> Option<String> uses [Alloc] {
     if __fd_prestat_get(fd, 64) != 0 { return None }
     let n = usize.from_u64(__low32(68))
-    let at = __alloc(n + 16) + 16
+    let at = __bytes(n + 16) + 16
     if __fd_prestat_dir_name(fd, at, u64.from_usize(n)) != 0 { return None }
     let all = __text(at, n)
     let mut name = __skip_dots(all.as_str())
@@ -154,7 +154,7 @@ fn __read_all(fd: i32, from: Option<i64>, most: usize) -> Result<String, IoErr> 
     let mut out = StringBuilder.new()
     let mut room: usize = 65536
     if __fd_filestat_get(fd, 64) == 0 && __load64(96) < 65535 { room = usize.from_u64(__load64(96)) + 1 }
-    let at = __alloc(room + 16) + 16
+    let at = __bytes(room + 16) + 16
     while out.len() < most {
         let want = if most - out.len() < room { most - out.len() } else { room }
         __store64(16, at | (u64.from_usize(want) << 32))
@@ -312,7 +312,7 @@ fn Fs__read_dir(path: str) -> Result<Vec<String>, IoErr> uses [Alloc] {
     let fd = __open(path, 2, 16384, 0)?
     let mut names: Vec<String> = Vec.new()
     let mut room: u64 = 4096
-    let mut at = __alloc(usize.from_u64(room))
+    let mut at = __bytes(usize.from_u64(room))
     let mut next: u64 = 0
     while true {
         let code = __fd_readdir(fd, at, room, next, 24)
@@ -339,7 +339,7 @@ fn Fs__read_dir(path: str) -> Result<Vec<String>, IoErr> uses [Alloc] {
         if got < room { break }
         if n_whole == 0 {
             room = room * 2
-            at = __alloc(usize.from_u64(room))
+            at = __bytes(usize.from_u64(room))
         }
     }
     __close(fd)
@@ -351,8 +351,8 @@ fn __host_texts(is_args: bool) -> Vec<String> uses [Alloc] {
     let mut out: Vec<String> = Vec.new()
     if (if is_args { __args_sizes_get(64, 72) } else { __environ_sizes_get(64, 72) }) != 0 { return out }
     let n = __low32(64)
-    let list = __alloc(usize.from_u64(n * 4 + 8))
-    let bytes = __alloc(usize.from_u64(__low32(72) + 8))
+    let list = __bytes(usize.from_u64(n * 4 + 8))
+    let bytes = __bytes(usize.from_u64(__low32(72) + 8))
     if (if is_args { __args_get(list, bytes) } else { __environ_get(list, bytes) }) != 0 { return out }
     for i in 0..n {
         let at = __low32(list + i * 4)
@@ -416,7 +416,7 @@ fn Rand__u64() -> u64 {
 
 fn Rand__bytes(n: usize) -> Vec<u8> uses [Alloc] {
     let mut out: Vec<u8> = Vec.new()
-    let at = __alloc(n + 8)
+    let at = __bytes(n + 8)
     assert(__random_get(at, u64.from_usize(n)) == 0)
     for i in 0..n { out.push(__load8(at + u64.from_usize(i))) }
     return out
@@ -425,7 +425,7 @@ fn Rand__bytes(n: usize) -> Vec<u8> uses [Alloc] {
 // Makes sure that there is a byte of standard input to take; false at its end.
 fn __more_input() -> bool uses [Alloc] {
     if __load64(40) < __load64(48) { return true }
-    if __load64(32) == 0 { __store64(32, __alloc(4096)) }
+    if __load64(32) == 0 { __store64(32, __bytes(4096)) }
     __store64(16, __load64(32) | (4096 << 32))
     if __fd_read(0, 16, 1, 24) != 0 { return false }
     __store64(40, 0)

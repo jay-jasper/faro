@@ -27,11 +27,11 @@ def run(faroc: str, package: Path) -> int:
         built = subprocess.run([faroc, "build", "--emit=wasi", "-o", f"{tmp}/out.wasm", tmp], capture_output=True, text=True)
         assert built.returncode == 0, built.stderr
         ran = subprocess.run(
-            ["node", "--no-warnings", str(ROOT / "examples/wasi_text/run.mjs"), f"{tmp}/out.wasm"],
+            ["node", "--no-warnings", str(ROOT / "tools/wasi_stress.mjs"), f"{tmp}/out.wasm"],
             capture_output=True,
             text=True,
             cwd=tmp,
-            env={**os.environ, "TMPDIR": "."},
+            env={**os.environ, "TMPDIR": ".", "FARO_STRESS": "50"},
         )
     assert ran.returncode == 0 and ran.stdout.split() == tests, ran.stdout + ran.stderr
     return len(tests)
