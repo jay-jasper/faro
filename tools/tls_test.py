@@ -33,6 +33,8 @@ copy_extensions = copy
 unique_subject = no
 [p]
 commonName = supplied
+[req]
+distinguished_name = p
 """
 failed = []
 
@@ -52,7 +54,7 @@ def openssl(*args):
 def make(name, issuer, san="IP:127.0.0.1,DNS:localhost", usage="serverAuth", dates=(), key=("-newkey", "rsa:2048")):
     """name.crt and name.key, from `issuer`. A CA if there is no `san`."""
     more = ["-addext", f"subjectAltName={san}", "-addext", f"extendedKeyUsage={usage}"] if san else ["-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign"]
-    base = ["req", "-nodes", *key, "-keyout", f"{name}.key", "-subj", f"/CN={name}", *more]
+    base = ["req", "-config", "ca.conf", "-nodes", *key, "-keyout", f"{name}.key", "-subj", f"/CN={name}", *more]
     if issuer is None:
         openssl(*base, "-x509", "-days", "2", "-out", f"{name}.crt")
         return
@@ -178,11 +180,20 @@ def client_tests():
 class Server:
     def __init__(self, *args):
         self.p = subprocess.Popen([*PEER, *map(str, args)], stdout=subprocess.PIPE, encoding="utf-8")
+        timer = threading.Timer(60, self.hangs)
+        timer.start()
         line = self.p.stdout.readline().strip()
+        timer.cancel()
         self.port = int(line) if line.isdigit() else 0
         if ADB and self.port:
             self.port = int(adb("forward", "tcp:0", f"tcp:{self.port}"))
         self.said = line
+
+    def hangs(self):
+        if sys.platform == "darwin":
+            pid = subprocess.run(["pgrep", "-n", "tls_peer"], capture_output=True, text=True).stdout.strip()
+            print(subprocess.run(["sample", pid, "1"], capture_output=True, text=True).stdout[:12000], flush=True)
+        self.p.kill()
 
     def end(self):
         try:

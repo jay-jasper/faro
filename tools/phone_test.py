@@ -135,9 +135,9 @@ def ios():
     phone = started_iphone()
     if phone is None:
         skip("no simulator of an iPhone is started")
-    test_all("ios-sim", ["examples/todo", "tools/ui/controls"])
     if subprocess.run([sys.executable, "tools/tls_test.py", "xcrun", "simctl", "spawn", phone, OUT / "tls_peer"], cwd=ROOT, timeout=600).returncode != 0:
         sys.exit("ios: TLS")
+    test_all("ios-sim", ["examples/todo", "tools/ui/controls"])
     ios_start(phone, app, "org.example.faro-primes", HELLO).kill()
     run = ios_start(phone, window, "org.example.faro-phone", WINDOW)
     need("xcrun", "simctl", "io", phone, "screenshot", OUT / "window.png")

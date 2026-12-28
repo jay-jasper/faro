@@ -749,13 +749,16 @@ int64_t faro_tls_listen(FaroStr host, int64_t port, FaroStr certs, FaroStr key, 
     nw_listener_set_state_changed_handler(from, (nw_listener_state_changed_handler_t)(void *)BLOCK(listener_changed, l));
     nw_listener_set_new_connection_handler(from, (nw_listener_new_connection_handler_t)(void *)BLOCK(came, l));
     nw_listener_start(from);
-    (void)dispatch_semaphore_wait(l->started, DISPATCH_TIME_FOREVER);
+    bool has_answer = dispatch_semaphore_wait(l->started, dispatch_time(DISPATCH_TIME_NOW, (int64_t)SHAKE_MS * 1000000)) == 0;
+    if (!has_answer) {
+        nw_listener_cancel(from);
+    }
     int64_t made = -1;
-    if (l->is_up) {
+    if (has_answer && l->is_up) {
         faro_net_put_layer(fds[1], &l->layer);
         made = fds[1];
     } else {
-        say("cannot listen on %s:%s: %s", name, number, l->why);
+        say("cannot listen on %s:%s: %s", name, number, has_answer ? l->why : "the system does not answer");
         (void)close(fds[1]);
         listener_drop(l);
     }
