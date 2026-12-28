@@ -106,7 +106,7 @@ def print_stacks():
         print(f"process {pid or 'not there'}", subprocess.run(["sample", pid, "1"], capture_output=True, text=True).stdout[:12000], flush=True)
 
 
-def peer(*args, timeout=40):
+def peer(*args, timeout=120):
     p = subprocess.Popen([*PEER, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
     try:
         out, err = p.communicate(timeout=timeout)
@@ -159,6 +159,13 @@ def ask(cert, roots="root.crt", host="127.0.0.1", version=None, end=True, key=No
     t.join()
     listener.close()
     return said
+
+
+def warm_up():
+    """The first TLS after a simulator starts can take longer than a program waits."""
+    for _ in range(5):
+        if ask(cert="good.pem") == "ok got hello end":
+            return
 
 
 def client_tests():
@@ -308,6 +315,8 @@ try:
     make_all()
     if ADB:
         adb("push", DIR, "/data/local/tmp/tls")
+    if "simctl" in PEER:
+        warm_up()
     client_tests()
     server_tests()
     https_tests()

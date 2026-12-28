@@ -754,8 +754,8 @@ typedef struct FaroAfdWait {
     } io;
     FaroAfdInfo info;
     HANDLE device;
-    /* Who waits; NULL if nobody does any more. */
-    void *who;
+    /* Negative if the answer is for nobody any more. */
+    int fd;
     struct FaroAfdWait *next;
 } FaroAfdWait;
 
@@ -822,8 +822,10 @@ static HANDLE faro_afd_open(HANDLE port) {
     return device;
 }
 
-/* False if the driver takes no such wait. Otherwise the port gives `w` back once, also after faro_afd_cancel. */
-static bool faro_afd_wait(FaroAfdWait *w, int fd, bool is_write) {
+/* False if the driver takes no such wait. Otherwise the port gives `w` back once, also after faro_afd_cancel.
+ * Of several waits for one socket the driver answers the first only, whatever that asked for. An exclusive
+ * one ends the one before it, also that of another port, which then comes back with a count of 0. */
+static bool faro_afd_wait(FaroAfdWait *w, int fd, ULONG events) {
     SOCKET base = (SOCKET)fd;
     DWORD got = 0;
     if (WSAIoctl((SOCKET)fd, SIO_BASE_HANDLE, NULL, 0, &base, sizeof(base), &got, NULL, NULL) != 0) {
@@ -831,9 +833,9 @@ static bool faro_afd_wait(FaroAfdWait *w, int fd, bool is_write) {
     }
     w->info.timeout.QuadPart = INT64_MAX;
     w->info.count = 1;
-    w->info.exclusive = 0;
+    w->info.exclusive = 1;
     w->info.socket = (HANDLE)base;
-    w->info.events = is_write ? FARO_AFD_WRITE : FARO_AFD_READ;
+    w->info.events = events;
     w->info.status = 0;
     w->io.u.status = 0x103; /* pending */
     LONG status = faro_nt_control(w->device, NULL, NULL, w, &w->io, 0x00012024 /* poll */, &w->info, sizeof(w->info), &w->info, sizeof(w->info));
@@ -842,7 +844,7 @@ static bool faro_afd_wait(FaroAfdWait *w, int fd, bool is_write) {
 
 static void faro_afd_cancel(FaroAfdWait *w) {
     FaroAfdWait done;
-    w->who = NULL;
+    w->fd = -1;
     if (*(volatile LONG *)&w->io.u.status == 0x103) {
         (void)faro_nt_cancel(w->device, &w->io, &done.io);
     }

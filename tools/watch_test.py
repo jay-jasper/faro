@@ -174,7 +174,12 @@ def test_debugger(name):
     load = f"source {ROOT.as_posix()}/runtime/faro_gdb.py" if is_gdb else f"command script import {ROOT.as_posix()}/runtime/faro_lldb.py"
     # In a file, since a gdb for Windows can lose the quotes of its arguments.
     (WORK / "steps").write_text("\n".join([load, f"b buggy.faro:{line}", "run", "locals", "locals words", "bt", "kill"]) + "\n")
-    p = run(name, *(["-q", "-batch", "-x"] if is_gdb else ["-b", "-s"]), "steps", "./buggy")
+    cmd = [name, *(["-q", "-batch", "-x"] if is_gdb else ["-b", "-s"]), "steps", "./buggy"]
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=WORK)
+    if "not in executable format" in p.stderr:
+        print(f"watch: {name} is for another processor; not tested")
+        return
+    assert p.returncode == 0, p
     got = dict(r.split(": ", 1) for r in p.stdout.split("\n") if ": " in r and " = " in r and r.split(": ")[0] in WANT)
     if not re.search(r"^Breakpoint 1(\.\d+)?, " if is_gdb else "stop reason = breakpoint", p.stdout, re.M):
         assert "breakpoint" in p.stdout.lower(), p

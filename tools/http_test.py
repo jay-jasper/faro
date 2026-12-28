@@ -302,7 +302,12 @@ def http2(port):
     c.send(frame(PING, 0, 0, bytes(8)))
     assert got == 65535 and c.next()[0] == PING
     c.send(frame(WINDOW, 0, 0, struct.pack(">I", 2**30)))
-    assert len(c.body(1)) == 100000000 - 65535
+    # A client that says nothing for longer than the server waits, but takes what comes.
+    begin = time.time()
+    while got < 100000000:
+        got += len(c.until(DATA, 1)[3])
+        time.sleep(max(0, begin + 3 * got / 100000000 - time.time()))
+    assert c.until(DATA, 1)[1] == END_STREAM
 
     # Neither does the client: the server gives new room only for what the handler took.
     c = H2(port)

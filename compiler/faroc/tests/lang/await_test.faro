@@ -242,6 +242,67 @@ fn sockets_do_not_stop_other_tasks() {
     assert(sum.load() == 50 * 5 * 4)
 }
 
+fn write_all(fd: i32, n: usize) -> bool uses [Alloc, Net] {
+    let mut part = StringBuilder.new()
+    for _ in 0..n / 10 { part.push_str("0123456789") }
+    match Net.tcp_write(fd, part.finish().as_str()) {
+        Ok(_) => return true,
+        Err(_) => return false,
+    }
+}
+fn read_all(fd: i32, n: usize) -> usize uses [Alloc, Net] {
+    let mut got: usize = 0
+    while got < n {
+        match Net.tcp_read(fd, 65536) {
+            Ok(part) => {
+                if part.len() == 0 { return got }
+                got = got + part.len()
+            },
+            Err(_) => return got,
+        }
+    }
+    return got
+}
+
+// One task waits to read from a socket and another one to write to it, on this thread and on two.
+@test
+fn a_socket_is_read_and_written_at_once() {
+    let listener = fd_of(Net.tcp_listen("127.0.0.1", 0))
+    for is_apart in [false, true] {
+        let fd = fd_of(Net.tcp_connect("127.0.0.1", Net.tcp_local_port(listener)))
+        let peer = fd_of(Net.tcp_accept(listener))
+        let _ = Net.tcp_set_timeout_ms(fd, 3000)
+        let size: usize = 8000000
+        let good = AtomicI64.new(0)
+        task.scope(|s| {
+            s.spawn(|| {
+                nap(0).await
+                if read_all(fd, 10) == 10 { let _ = good.fetch_add(1) }
+            })
+            if is_apart {
+                s.spawn_parallel(|| task.scope(|t| {
+                    t.spawn(|| {
+                        nap(0).await
+                        if write_all(fd, size) { let _ = good.fetch_add(1) }
+                    })
+                }))
+            } else {
+                s.spawn(|| {
+                    nap(0).await
+                    if write_all(fd, size) { let _ = good.fetch_add(1) }
+                })
+            }
+            nap(50).await
+            assert(read_all(peer, size) == size)
+            assert(write_all(peer, 10))
+        })
+        assert(good.load() == 2)
+        Net.tcp_close(fd)
+        Net.tcp_close(peer)
+    }
+    Net.tcp_close(listener)
+}
+
 @test
 fn timeouts_and_closed_sockets_end_the_wait() {
     let listener = fd_of(Net.tcp_listen("127.0.0.1", 0))

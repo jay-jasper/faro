@@ -42,6 +42,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc` and its programs run on Windows with an ARM64 processor, built with llvm-mingw; `--target=windows-arm64` makes them on other systems.
 - Fixed: where the system allows a stack of more than 64 MiB, as FreeBSD does, a program with too many calls inside of each other ended without a message.
 - `ui_run` works on FreeBSD, with GTK 4.
+- Fixed: with a recent Clang (seen with version 23), threads could change what a `SpinLock` or `Mutex` in a `static` guards at the same time, because the C code told the compiler that nobody else reaches it.
+- Fixed: on Windows, a task that waited to send could sleep until its time limit when another task or thread waited to read from the same socket, which cut slow downloads over HTTP/2.
 - `faroc run --profile` works on Windows too.
 - A server on Windows can have thousands of open connections; those that say nothing no longer slow down the others.
 - TLS on Android uses several threads, so one slow handshake does not hold up the other connections.

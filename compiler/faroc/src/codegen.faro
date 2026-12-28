@@ -10638,10 +10638,13 @@ fn cg_fn_c_name(fdef: FnDef, freestanding: bool) -> String {
 fn cg_emit_param_decl(prog: Program, p: ParamDef, inout sb: StringBuilder) {
     let pc = cg_c_type(prog, p.ty)
     sb.push_str(pc.as_str())
-    if p.is_inout {
-        sb.push_str(" * restrict v_")
-    } else {
+    if !p.is_inout {
         sb.push_str(" v_")
+    } else if pc.as_str().starts_with("Faro_SpinLock__") || pc.as_str().starts_with("Faro_Mutex__") {
+        // Other threads change a lock, and `restrict` would let the C compiler move the value out of it.
+        sb.push_str(" * v_")
+    } else {
+        sb.push_str(" * restrict v_")
     }
     sb.push_str(p.name.as_str())
 }

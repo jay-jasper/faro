@@ -1826,6 +1826,13 @@ fn test_phase1b_unsafe_constfold_tco_restrict_recursion_and_mcp() {
     assert(opt_c.as_str().contains("goto faro_tco_start;"))
     assert(opt_c.as_str().contains("faro_tco_start:;"))
     assert(opt_c.as_str().contains("int64_t * restrict v_x"))
+    // Other threads change a lock, so the C compiler must not take it for the only way to the value.
+    let mut lock = program_new()
+    parse_into_program("static L: SpinLock<i64> = SpinLock.new(0)\npub fn f() uses [Global] {\n    L.with(|inout n| { n = n + 1 })\n}\n", inout lock)
+    assert(check_types(inout lock).len() == 0)
+    let lock_c = emit_c11_program(lock, false)
+    assert(lock_c.as_str().contains("Faro_SpinLock__i64 * v_l"))
+    assert(!lock_c.as_str().contains("Faro_SpinLock__i64 * restrict"))
     // `pure` would let the C compiler delete a call whose trap is its only effect.
     assert(!opt_c.as_str().contains("PURE"))
     assert(opt_c.as_str().contains("faro_add_i64("))
