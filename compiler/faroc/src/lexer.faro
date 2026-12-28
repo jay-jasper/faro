@@ -448,7 +448,7 @@ fn lex_push_delim(inout stack: Vec<TokKind>, inout len: usize, k: TokKind) {
 }
 
 // Adds what the escape at `i` stands for to `sb`, and tells how many bytes it has. One at the end of
-// a line joins that line and the next.
+// a line joins that line and the next. 0: there is no such escape.
 fn lex_escape(src: str, i: usize, inout sb: StringBuilder) -> usize uses [Alloc] {
     let esc = src.byte_at(i + 1)
     if esc == 0x78 && i + 3 < src.len() {
@@ -471,10 +471,30 @@ fn lex_escape(src: str, i: usize, inout sb: StringBuilder) -> usize uses [Alloc]
             return at + 1 - i
         }
     }
-    if esc != 0x0A {
-        sb.push_byte(if esc == 0x6E { 0x0A } else if esc == 0x72 { 0x0D } else if esc == 0x74 { 0x09 } else if esc == 0x30 { 0 } else { esc })
+    if esc == 0x0A {
+        return 2
+    }
+    if esc == 0x5C || esc == 0x22 || esc == 0x27 {
+        sb.push_byte(esc)
+    } else if esc == 0x6E || esc == 0x72 || esc == 0x74 || esc == 0x30 {
+        sb.push_byte(if esc == 0x6E { 0x0A } else if esc == 0x72 { 0x0D } else if esc == 0x74 { 0x09 } else { 0 })
+    } else {
+        return 0
     }
     return 2
+}
+
+// The error for the escape at `i`, which `lex_escape` does not know.
+fn lex_bad_escape(src: str, i: usize, line: i64, col: i64) -> Token uses [Alloc] {
+    let esc = src.byte_at(i + 1)
+    let msg = if esc == 0x78 {
+        "'\\x' needs two hexadecimal digits, as in \"\\x41\""
+    } else if esc == 0x75 {
+        "'\\u' needs the number of a character in braces, as in \"\\u{1F600}\""
+    } else {
+        "a text has no such escape; write '\\\\' for a backslash, or r\"...\" for a text without escapes"
+    }
+    return lex_tok(TokKind.Error, msg, 0, line, col)
 }
 
 // Where the `}` is that ends the value which begins at `from` in a format string, or `src.len()`.
@@ -681,7 +701,11 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
                     break
                 }
                 if ch == 0x5C && i + 1 < n && (is_triple || src.byte_at(i + 1) != 0x0A) {
-                    let used = lex_escape(src, i, inout sb)
+                    let mut used = lex_escape(src, i, inout sb)
+                    if used == 0 {
+                        raw.push(RawLexItem(is_newline: false, line: line, col: col, tok: lex_bad_escape(src, i, line, col)))
+                        used = 2
+                    }
                     if src.byte_at(i + 1) == 0x0A {
                         line = line + 1
                         col = 0
@@ -772,7 +796,11 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
             while i < n {
                 let sb_byte = src.byte_at(i)
                 if sb_byte == 0x5C && i + 1 < n {
-                    let used = lex_escape(src, i, inout sb)
+                    let mut used = lex_escape(src, i, inout sb)
+                    if used == 0 {
+                        raw.push(RawLexItem(is_newline: false, line: line, col: col, tok: lex_bad_escape(src, i, line, col)))
+                        used = 2
+                    }
                     if src.byte_at(i + 1) == 0x0A {
                         line = line + 1
                         col = 0
@@ -818,7 +846,11 @@ pub fn lex_tokens(src: str) -> Vec<Token> uses [Alloc] {
             while i < n && src.byte_at(i) != 0x0A {
                 let sb_byte = src.byte_at(i)
                 if sb_byte == 0x5C && i + 1 < n && src.byte_at(i + 1) != 0x0A {
-                    let used = lex_escape(src, i, inout sb)
+                    let mut used = lex_escape(src, i, inout sb)
+                    if used == 0 {
+                        raw.push(RawLexItem(is_newline: false, line: line, col: col, tok: lex_bad_escape(src, i, line, col)))
+                        used = 2
+                    }
                     i = i + used
                     col = col + i64.from_usize(used)
                 } else if sb_byte == 0x22 {

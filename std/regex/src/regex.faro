@@ -1,5 +1,6 @@
-// shortcut: `.` and `[...]` match one byte, so half of a letter such as `é`; make states for whole
-// characters when patterns are for other texts than ASCII.
+// A pattern works on characters: `.` is one letter such as `é` or `你`, not one byte of it. A byte that is
+// no part of a character counts as one of its own. `\d`, `\w` and `\s` know ASCII only. Places in the
+// text are in bytes.
 
 pub struct RegexMatch {
     pub matched: bool,
@@ -22,15 +23,51 @@ enum NfaOp {
 }
 
 struct CharClass {
+    // The characters below 128.
     w0: u64,
     w1: u64,
-    w2: u64,
-    w3: u64,
+    // The first and the last of each range of others.
+    more: Vec<(i64, i64)>,
+    is_negated: bool,
+}
+
+// Above all characters: `REGEX_RAW + b` stands for the byte `b` that is no part of a character.
+const REGEX_RAW: i64 = 0x110000
+const REGEX_LAST: i64 = 0x1100FF
+
+struct RegexChar {
+    code: i64,
+    len: usize,
+}
+
+fn regex_char(text: str, at: usize) -> RegexChar {
+    let b = i64.from_u8(text.byte_at(at))
+    if b < 0x80 {
+        return RegexChar(code: b, len: 1)
+    }
+    let len: usize = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+    let raw = RegexChar(code: REGEX_RAW + b, len: 1)
+    if b < 0xC2 || b > 0xF4 || at + len > text.len() {
+        return raw
+    }
+    let mut code = b & (if len == 2 { 0x1F } else if len == 3 { 0x0F } else { 0x07 })
+    for k in 1..len {
+        let next = i64.from_u8(text.byte_at(at + k))
+        if next & 0xC0 != 0x80 {
+            return raw
+        }
+        code = code * 64 + (next & 0x3F)
+    }
+    let is_long = (len == 3 && code < 0x800) || (len == 4 && code < 0x10000)
+    if is_long || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+        return raw
+    }
+    return RegexChar(code: code, len: len)
 }
 
 struct NfaState {
     op: NfaOp,
-    lit: u8,
+    lit: i64,
     class_idx: i64,
     out1: i64,
     out2: i64,
@@ -59,82 +96,93 @@ struct RegexParser {
 }
 
 fn cc_empty() -> CharClass {
-    return CharClass(w0: 0, w1: 0, w2: 0, w3: 0)
+    return CharClass(w0: 0, w1: 0, more: [], is_negated: false)
 }
 
-fn cc_set_byte(inout cc: CharClass, b: u8) {
+fn cc_add(inout cc: CharClass, lo: i64, hi: i64) {
     let one: u64 = 1
-    let idx = b / 64
-    let mask = one << u64.from_u8(b % 64)
-    if idx == 0 {
-        cc.w0 = cc.w0 | mask
-    } else if idx == 1 {
-        cc.w1 = cc.w1 | mask
-    } else if idx == 2 {
-        cc.w2 = cc.w2 | mask
-    } else {
-        cc.w3 = cc.w3 | mask
-    }
-}
-
-fn cc_set_range(inout cc: CharClass, lo: u8, hi: u8) {
     let mut c = lo
-    while true {
-        cc_set_byte(inout cc, c)
-        if c == hi {
-            break
+    while c <= hi && c < 128 {
+        let mask = one << u64.from_i64(c % 64)
+        if c < 64 {
+            cc.w0 = cc.w0 | mask
+        } else {
+            cc.w1 = cc.w1 | mask
         }
         c = c + 1
     }
+    if hi >= 128 {
+        cc.more.push((if lo > 128 { lo } else { 128 }, hi))
+    }
 }
 
-fn cc_add_digits(inout cc: CharClass) {
-    cc_set_range(inout cc, 0x30, 0x39)
+// Adds what `\d`, `\w`, `\s`, or one of them as a capital letter, stands for; false for other letters.
+fn cc_add_named(inout cc: CharClass, name: u8) -> bool {
+    let ranges: Vec<(i64, i64)> = match name | 0x20 {
+        0x64 => [(0x30, 0x39)],
+        0x77 => [(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
+        0x73 => [(0x09, 0x0D), (0x20, 0x20)],
+        _ => [],
+    }
+    let mut from: i64 = 0
+    for range in ranges {
+        let (lo, hi) = range
+        if name & 0x20 != 0 {
+            cc_add(inout cc, lo, hi)
+        } else {
+            cc_add(inout cc, from, lo - 1)
+            from = hi + 1
+        }
+    }
+    if from > 0 {
+        cc_add(inout cc, from, REGEX_LAST)
+    }
+    return ranges.len() > 0
 }
 
-fn cc_add_word(inout cc: CharClass) {
-    cc_set_range(inout cc, 0x30, 0x39)
-    cc_set_range(inout cc, 0x41, 0x5A)
-    cc_set_range(inout cc, 0x61, 0x7A)
-    cc_set_byte(inout cc, 0x5F)
-}
-
-fn cc_add_space(inout cc: CharClass) {
-    cc_set_byte(inout cc, 0x20)
-    cc_set_byte(inout cc, 0x09)
-    cc_set_byte(inout cc, 0x0A)
-    cc_set_byte(inout cc, 0x0D)
-    cc_set_byte(inout cc, 0x0B)
-    cc_set_byte(inout cc, 0x0C)
-}
-
-fn cc_negate(cc: CharClass) -> CharClass {
-    let all: u64 = 0xFFFFFFFFFFFFFFFF
-    return CharClass(
-        w0: cc.w0 ^ all,
-        w1: cc.w1 ^ all,
-        w2: cc.w2 ^ all,
-        w3: cc.w3 ^ all,
-    )
-}
-
-fn cc_contains(cc: CharClass, b: u8) -> bool {
+fn cc_contains(cc: CharClass, c: i64) -> bool {
     let one: u64 = 1
-    let idx = b / 64
-    let mask = one << u64.from_u8(b % 64)
-    if idx == 0 {
-        return (cc.w0 & mask) != 0
+    if c < 128 {
+        let word = if c < 64 { cc.w0 } else { cc.w1 }
+        return (word & (one << u64.from_i64(c % 64)) != 0) != cc.is_negated
     }
-    if idx == 1 {
-        return (cc.w1 & mask) != 0
+    for range in cc.more {
+        let (lo, hi) = range
+        if c >= lo && c <= hi {
+            return !cc.is_negated
+        }
     }
-    if idx == 2 {
-        return (cc.w2 & mask) != 0
-    }
-    return (cc.w3 & mask) != 0
+    return cc.is_negated
 }
 
-fn nfa_add_state(inout p: RegexParser, op: NfaOp, lit: u8, class_idx: i64, out1: i64, out2: i64) -> i64 {
+// The character that the escape with `c` stands for, or -1 for a letter or digit without a meaning.
+fn regex_escaped(c: i64) -> i64 {
+    return match c {
+        0x6E => 0x0A,
+        0x72 => 0x0D,
+        0x74 => 0x09,
+        _ => if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) { -1 } else { c },
+    }
+}
+
+// Reads a character of a class, which may be an escape, but not one for several characters.
+fn parse_class_char(pat: str, inout p: RegexParser) -> i64 {
+    let is_escape = pat.byte_at(p.pos) == 0x5C
+    if is_escape {
+        p.pos = p.pos + 1
+    }
+    if p.pos >= pat.len() {
+        p.ok = false
+        return -1
+    }
+    let c = regex_char(pat, p.pos)
+    p.pos = p.pos + c.len
+    let code = if is_escape { regex_escaped(c.code) } else { c.code }
+    p.ok = p.ok && code >= 0
+    return code
+}
+
+fn nfa_add_state(inout p: RegexParser, op: NfaOp, lit: i64, class_idx: i64, out1: i64, out2: i64) -> i64 {
     let id = i64.from_usize(p.states.len())
     p.states.push(NfaState(op: op, lit: lit, class_idx: class_idx, out1: out1, out2: out2))
     return id
@@ -157,7 +205,7 @@ fn nfa_frag_empty(inout p: RegexParser) -> Frag {
     return Frag(start: s, end: s)
 }
 
-fn nfa_frag_single(inout p: RegexParser, op: NfaOp, lit: u8, class_idx: i64) -> Frag {
+fn nfa_frag_single(inout p: RegexParser, op: NfaOp, lit: i64, class_idx: i64) -> Frag {
     let e = nfa_add_state(inout p, NfaOp.Jump, 0, -1, -1, -1)
     let s = nfa_add_state(inout p, op, lit, class_idx, e, -1)
     return Frag(start: s, end: e)
@@ -208,10 +256,11 @@ fn parse_class(pat: str, inout p: RegexParser) -> Frag {
     }
 
     let mut cc = cc_empty()
+    cc.is_negated = negated
     let mut first = true
     let mut closed = false
 
-    while p.pos < n {
+    while p.pos < n && p.ok {
         let b = pat.byte_at(p.pos)
         if b == 0x5D && !first {
             p.pos = p.pos + 1
@@ -219,76 +268,19 @@ fn parse_class(pat: str, inout p: RegexParser) -> Frag {
             break
         }
         first = false
-
-        let mut is_single = true
-        let mut ch: u8 = 0
-
-        if b == 0x5C {
-            p.pos = p.pos + 1
-            if p.pos >= n {
-                p.ok = false
-                return nfa_frag_empty(inout p)
-            }
-            let esc = pat.byte_at(p.pos)
-            p.pos = p.pos + 1
-            if esc == 0x64 {
-                cc_add_digits(inout cc)
-                is_single = false
-            } else if esc == 0x77 {
-                cc_add_word(inout cc)
-                is_single = false
-            } else if esc == 0x73 {
-                cc_add_space(inout cc)
-                is_single = false
-            } else if esc == 0x6E {
-                ch = 0x0A
-            } else if esc == 0x72 {
-                ch = 0x0D
-            } else if esc == 0x74 {
-                ch = 0x09
-            } else {
-                ch = esc
-            }
-        } else {
-            ch = b
-            p.pos = p.pos + 1
+        if b == 0x5C && p.pos + 1 < n && cc_add_named(inout cc, pat.byte_at(p.pos + 1)) {
+            p.pos = p.pos + 2
+            continue
         }
-
-        if is_single && p.pos + 1 < n && pat.byte_at(p.pos) == 0x2D && pat.byte_at(p.pos + 1) != 0x5D {
+        let lo = parse_class_char(pat, inout p)
+        let mut hi = lo
+        if p.pos + 1 < n && pat.byte_at(p.pos) == 0x2D && pat.byte_at(p.pos + 1) != 0x5D {
             p.pos = p.pos + 1
-            let rb = pat.byte_at(p.pos)
-            let mut end_ch: u8 = 0
-            if rb == 0x5C {
-                p.pos = p.pos + 1
-                if p.pos >= n {
-                    p.ok = false
-                    return nfa_frag_empty(inout p)
-                }
-                let resc = pat.byte_at(p.pos)
-                p.pos = p.pos + 1
-                if resc == 0x64 || resc == 0x77 || resc == 0x73 {
-                    p.ok = false
-                    return nfa_frag_empty(inout p)
-                } else if resc == 0x6E {
-                    end_ch = 0x0A
-                } else if resc == 0x72 {
-                    end_ch = 0x0D
-                } else if resc == 0x74 {
-                    end_ch = 0x09
-                } else {
-                    end_ch = resc
-                }
-            } else {
-                end_ch = rb
-                p.pos = p.pos + 1
-            }
-            if ch > end_ch {
-                p.ok = false
-                return nfa_frag_empty(inout p)
-            }
-            cc_set_range(inout cc, ch, end_ch)
-        } else if is_single {
-            cc_set_byte(inout cc, ch)
+            hi = parse_class_char(pat, inout p)
+            p.ok = p.ok && lo <= hi
+        }
+        if p.ok {
+            cc_add(inout cc, lo, hi)
         }
     }
 
@@ -297,9 +289,6 @@ fn parse_class(pat: str, inout p: RegexParser) -> Frag {
         return nfa_frag_empty(inout p)
     }
 
-    if negated {
-        cc = cc_negate(cc)
-    }
     let cid = nfa_add_class(inout p, cc)
     return nfa_frag_single(inout p, NfaOp.Class, 0, cid)
 }
@@ -361,39 +350,24 @@ fn parse_atom(pat: str, inout p: RegexParser) -> Frag {
             p.ok = false
             return nfa_frag_empty(inout p)
         }
-        let esc = pat.byte_at(p.pos)
-        p.pos = p.pos + 1
-        if esc == 0x64 {
-            let mut cc = cc_empty()
-            cc_add_digits(inout cc)
+        let mut cc = cc_empty()
+        if cc_add_named(inout cc, pat.byte_at(p.pos)) {
+            p.pos = p.pos + 1
             let cid = nfa_add_class(inout p, cc)
             return nfa_frag_single(inout p, NfaOp.Class, 0, cid)
         }
-        if esc == 0x77 {
-            let mut cc = cc_empty()
-            cc_add_word(inout cc)
-            let cid = nfa_add_class(inout p, cc)
-            return nfa_frag_single(inout p, NfaOp.Class, 0, cid)
+        let esc = regex_char(pat, p.pos)
+        p.pos = p.pos + esc.len
+        let code = regex_escaped(esc.code)
+        if code < 0 {
+            p.ok = false
+            return nfa_frag_empty(inout p)
         }
-        if esc == 0x73 {
-            let mut cc = cc_empty()
-            cc_add_space(inout cc)
-            let cid = nfa_add_class(inout p, cc)
-            return nfa_frag_single(inout p, NfaOp.Class, 0, cid)
-        }
-        if esc == 0x6E {
-            return nfa_frag_single(inout p, NfaOp.Literal, 0x0A, -1)
-        }
-        if esc == 0x72 {
-            return nfa_frag_single(inout p, NfaOp.Literal, 0x0D, -1)
-        }
-        if esc == 0x74 {
-            return nfa_frag_single(inout p, NfaOp.Literal, 0x09, -1)
-        }
-        return nfa_frag_single(inout p, NfaOp.Literal, esc, -1)
+        return nfa_frag_single(inout p, NfaOp.Literal, code, -1)
     }
-    p.pos = p.pos + 1
-    return nfa_frag_single(inout p, NfaOp.Literal, b, -1)
+    let c = regex_char(pat, p.pos)
+    p.pos = p.pos + c.len
+    return nfa_frag_single(inout p, NfaOp.Literal, c.code, -1)
 }
 
 fn parse_piece(pat: str, inout p: RegexParser) -> Frag {
@@ -671,8 +645,8 @@ fn nfa_find_from(nfa: Nfa, text: str, search_from: usize, stop_on_first: bool) -
             break
         }
 
-        let b = text.byte_at(pos)
-        let next_pos = pos + 1
+        let b = regex_char(text, pos)
+        let next_pos = pos + b.len
         gen_id = gen_id + 1
         next_list.clear()
 
@@ -685,20 +659,20 @@ fn nfa_find_from(nfa: Nfa, text: str, search_from: usize, stop_on_first: bool) -
                 continue
             }
             let st = nfa.states[sid]
-            let mut byte_ok = false
+            let mut is_ok = false
             match st.op {
                 NfaOp.Literal => {
-                    byte_ok = (b == st.lit)
+                    is_ok = (b.code == st.lit)
                 },
                 NfaOp.Any => {
-                    byte_ok = (b != 0x0A)
+                    is_ok = (b.code != 0x0A)
                 },
                 NfaOp.Class => {
-                    byte_ok = cc_contains(nfa.classes[usize.from_i64(st.class_idx)], b)
+                    is_ok = cc_contains(nfa.classes[usize.from_i64(st.class_idx)], b.code)
                 },
                 _ => {},
             }
-            if byte_ok && st.out1 >= 0 {
+            if is_ok && st.out1 >= 0 {
                 nfa_add_epsilon(
                     nfa,
                     usize.from_i64(st.out1),
@@ -828,15 +802,15 @@ fn nfa_groups(nfa: Nfa, text: str, span: MatchSpan) -> Vec<i64> uses [Alloc] {
     let mut now = CapList(sids: [], caps: [])
     nfa_add_caps(nfa, usize.from_i64(nfa.start), pos, text.len(), i64.from_usize(pos), inout gen, inout row, inout now)
     while pos < end {
-        let b = text.byte_at(pos)
-        pos = pos + 1
+        let b = regex_char(text, pos)
+        pos = pos + b.len
         let mut next = CapList(sids: [], caps: [])
         for i in 0..now.sids.len() {
             let st = nfa.states[now.sids[i]]
             let is_ok = match st.op {
-                NfaOp.Literal => b == st.lit,
-                NfaOp.Any => b != 0x0A,
-                NfaOp.Class => cc_contains(nfa.classes[usize.from_i64(st.class_idx)], b),
+                NfaOp.Literal => b.code == st.lit,
+                NfaOp.Any => b.code != 0x0A,
+                NfaOp.Class => cc_contains(nfa.classes[usize.from_i64(st.class_idx)], b.code),
                 _ => false,
             }
             if is_ok {
@@ -878,10 +852,7 @@ fn nfa_spans(nfa: Nfa, text: str) -> Vec<MatchSpan> uses [Alloc] {
         pos = usize.from_i64(span.end)
         if span.end == span.start {
             // Past the next character, not into it.
-            pos = pos + 1
-            while pos < text.len() && text.byte_at(pos) & 0xC0 == 0x80 {
-                pos = pos + 1
-            }
+            pos = pos + (if pos < text.len() { regex_char(text, pos).len } else { 1 })
         }
     }
     return out

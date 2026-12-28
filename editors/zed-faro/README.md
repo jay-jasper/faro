@@ -10,6 +10,8 @@ Official Zed editor extension for the **Faro** programming language:
    ```bash
    make install PREFIX="$HOME/.local"
    ```
+   After an update of the repository, run it again: an older `faroc` shows errors for syntax that it does not know. Then start the language server again (`Cmd+Shift+P`, **`editor: restart language server`**).
+
    `faroc run`, `faroc build`, and `faroc test` automatically discover `~/.local/share/faro/runtime` with zero flags.
 
 2. **Load into Zed**:

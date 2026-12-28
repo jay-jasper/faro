@@ -305,6 +305,14 @@ struct VfyCtx {
     guessed: Vec<i64>,
     dropped: Vec<i64>,
     at_guess: i64,
+    // A closure to find in the body, the state where it is made, and how often the walk came by as an
+    // argument and as a value: what is known there holds in the closure only if there is one such place.
+    sought: String,
+    made_at: Vec<VfyCtx>,
+    seen_args: i64,
+    seen_values: i64,
+    // Goes on from the state where the closure is made.
+    is_inside: bool,
 }
 
 fn vfy_bad() -> VfyVal uses [Alloc] {
@@ -1209,6 +1217,9 @@ fn vfy_expr(inout ctx: VfyCtx, expr_id: i64, want: TypeKind) -> VfyVal uses [All
         return vfy_bad()
     }
     let e = ctx.prog.exprs[usize.from_i64(expr_id)]
+    if ctx.sought.len() > 0 && ctx.stack.len() == 0 {
+        vfy_look_for_closure(inout ctx, e)
+    }
     if e.kind == ExprKind.ExprInt {
         let mut k = TypeKind.TyUnit
         if vfy_is_int_kind(want) {
@@ -1454,7 +1465,7 @@ fn vfy_eval(inout ctx: VfyCtx, expr_id: i64, want: TypeKind) -> VfyVal uses [All
     if v.ok || !ctx.live {
         return v
     }
-    if ctx.is_total || !vfy_is_opaque(ctx, expr_id) {
+    if (ctx.is_total || !vfy_is_opaque(ctx, expr_id)) && ctx.made_at.len() == 0 {
         ctx.unsupported = true
         return v
     }
@@ -2072,62 +2083,183 @@ fn vfy_new_ctx(prog: Program, fi: usize, bitvec: bool) -> VfyCtx uses [Alloc] {
         guessed: Vec.new(),
         dropped: Vec.new(),
         at_guess: -1,
+        sought: "".to_string(),
+        made_at: Vec.new(),
+        seen_args: 0,
+        seen_values: 0,
+        is_inside: false,
     )
 }
 
-// Declares the parameters, assumes `require` and runs the body.
-fn vfy_generate(prog: Program, fi: usize, bitvec: bool, is_guessing: bool, guesses: Vec<VfyGuess>, guessed: Vec<i64>) -> VfyCtx uses [Alloc] {
+// Notes the state when `e` is the sought closure or has it as an argument.
+fn vfy_look_for_closure(inout ctx: VfyCtx, e: ExprNode) uses [Alloc] {
+    let is_it = e.kind == ExprKind.ExprIdent && ast_str_eq(e.name.as_str(), ctx.sought.as_str())
+    let mut has_it = false
+    if e.kind == ExprKind.ExprCall || e.kind == ExprKind.ExprMethod || e.kind == ExprKind.ExprArray || e.kind == ExprKind.ExprEnumLit {
+        for i in 0..e.arg_len {
+            let arg = ctx.prog.exprs[usize.from_i64(ctx.prog.expr_ids[usize.from_i64(e.arg_start + i)])]
+            has_it = has_it || (arg.kind == ExprKind.ExprIdent && ast_str_eq(arg.name.as_str(), ctx.sought.as_str()))
+        }
+    }
+    if !is_it && !has_it {
+        return
+    }
+    ctx.seen_values = ctx.seen_values + (if is_it { 1 } else { 0 })
+    ctx.seen_args = ctx.seen_args + (if has_it { 1 } else { 0 })
+    if ctx.made_at.len() == 0 && ctx.live && !ctx.in_spec && !ctx.in_quant {
+        let now = ctx
+        ctx.made_at.push(now)
+    }
+}
+
+// The function whose body makes the closure `fi`, or -1 unless there is one place that does.
+fn vfy_home(prog: Program, fi: usize) -> i64 uses [Alloc] {
     let f = prog.fns[fi]
+    let mut home: i64 = -1
+    for i in 0..prog.fns.len() {
+        let g = prog.fns[i]
+        if i == fi || !ast_str_eq(g.file_name.as_str(), f.file_name.as_str()) {
+            continue
+        }
+        let mut body = AvBody(exprs: Vec.new(), stmts: Vec.new())
+        av_walk_stmts(prog, Map.new(), g.body_stmt_start, g.body_stmt_len, inout body)
+        for id in body.exprs {
+            let e = prog.exprs[usize.from_i64(id)]
+            if e.kind == ExprKind.ExprIdent && ast_str_eq(e.name.as_str(), f.name.as_str()) {
+                if home >= 0 {
+                    return -1
+                }
+                home = i64.from_usize(i)
+            }
+        }
+    }
+    return home
+}
+
+// The state in which the body of the closure `fi` starts: what is true where the closure is made, and
+// the values that it captures there. A variable that changes somewhere has any value.
+fn vfy_from_home(prog: Program, fi: usize, bitvec: bool) -> Option<VfyCtx> uses [Alloc] {
+    let f = prog.fns[fi]
+    let home = vfy_home(prog, fi)
+    if home < 0 {
+        return None
+    }
+    let mut outer = vfy_start(prog, usize.from_i64(home), bitvec)
+    outer.sought = f.name
+    outer.is_total = false
+    vfy_run_fn(inout outer, usize.from_i64(home))
+    if outer.made_at.len() == 0 || outer.seen_args > 1 || outer.seen_values > 1 {
+        return None
+    }
+    let mut changed: Vec<String> = Vec.new()
+    let mut at = home
+    while at >= 0 {
+        let g = prog.fns[usize.from_i64(at)]
+        cg_scan_mutated_range(prog, 2, g.body_stmt_start, g.body_stmt_len, inout changed)
+        at = if g.is_closure { vfy_home(prog, usize.from_i64(at)) } else { -1 }
+    }
+    for g in prog.fns {
+        if g.is_closure && ast_str_eq(g.file_name.as_str(), f.file_name.as_str()) {
+            cg_scan_mutated_range(prog, 2, g.body_stmt_start, g.body_stmt_len, inout changed)
+        }
+    }
+    let was = outer.made_at[0]
     let mut ctx = vfy_new_ctx(prog, fi, bitvec)
+    ctx.is_inside = true
+    ctx.pc = was.pc
+    ctx.next_id = was.next_id
+    ctx.texts = was.texts
+    ctx.declared = was.declared
+    ctx.rich = was.rich
+    ctx.imprecise = was.imprecise
+    ctx.quants = was.quants
+    let known = was.facts.finish()
+    ctx.script.push_str(known.as_str())
+    ctx.facts.push_str(known.as_str())
+    for ci in 0..f.cap_len {
+        let cap = prog.closure_caps[usize.from_i64(f.cap_start + ci)]
+        let vi = vfy_find_var(was.env, cap.name.as_str())
+        if vi >= 0 && !vfy_has_str(changed, cap.name.as_str()) {
+            ctx.env.push(was.env[usize.from_i64(vi)])
+        } else if !vfy_input(inout ctx, cap.name.as_str(), cap.ty) {
+            return None
+        }
+    }
+    return Some(ctx)
+}
+
+// Declares a value that comes from outside; false if it cannot be modelled.
+fn vfy_input(inout ctx: VfyCtx, name: str, ty: TypeRef) -> bool uses [Alloc] {
+    let mut v = vfy_bad()
+    // The function around a closure can have a parameter of the same name.
+    let shown = if ctx.is_inside { tc_cat(name, "@", ctx.next_id.to_string().as_str(), "", "") } else { name.to_string() }
+    ctx.next_id = ctx.next_id + (if ctx.is_inside { 1 } else { 0 })
+    if ty.kind == TypeKind.TyArray {
+        if !vfy_is_param_supported(ctx.prog, ty) {
+            return false
+        }
+        v = VfyVal(ok: true, smt: vfy_arr_ident(shown.as_str()), kind: vfy_elem_kind(ctx.prog, ty), arr_len: ty.array_len, ty: "".to_string())
+    } else {
+        v = vfy_typed(vfy_smt_ident(shown.as_str()), tc_ty(ctx.prog, ty).as_str())
+    }
+    let sort = vfy_sort_in(inout ctx, v.kind, v.arr_len, v.ty.as_str())
+    if v.smt.len() > 0 {
+        vfy_declare(inout ctx, v.smt.as_str(), sort.as_str())
+    }
+    if v.arr_len < 0 && vfy_is_int_kind(v.kind) {
+        vfy_assume(inout ctx, vfy_range(ctx, v.smt.as_str(), v.kind).as_str())
+    }
+    ctx.env.push(VfyVar(name: name.to_string(), smt: v.smt, kind: v.kind, arr_len: v.arr_len, ty: v.ty))
+    return true
+}
+
+fn vfy_start(prog: Program, fi: usize, bitvec: bool) -> VfyCtx uses [Alloc] {
+    if prog.fns[fi].is_closure && prog.fns[fi].cap_len > 0 {
+        match vfy_from_home(prog, fi, bitvec) {
+            Some(inside) => return inside,
+            None => {},
+        }
+    }
+    return vfy_new_ctx(prog, fi, bitvec)
+}
+
+// Proves nothing yet: writes down what has to hold in the function.
+fn vfy_generate(prog: Program, fi: usize, bitvec: bool, is_guessing: bool, guesses: Vec<VfyGuess>, guessed: Vec<i64>) -> VfyCtx uses [Alloc] {
+    let mut ctx = vfy_start(prog, fi, bitvec)
     ctx.is_guessing = is_guessing
     ctx.guesses = guesses
     ctx.guessed = guessed
+    vfy_run_fn(inout ctx, fi)
+    return ctx
+}
+
+// Declares the parameters, assumes `require` and runs the body.
+fn vfy_run_fn(inout ctx: VfyCtx, fi: usize) uses [Alloc] {
+    let prog = ctx.prog
+    let f = prog.fns[fi]
     if f.ret_ty.kind == TypeKind.TyArray {
         ctx.unsupported = true
-        return ctx
+        return
     }
+    let caps = ctx.env
+    ctx.env = Vec.new()
     for pi in 0..f.param_len {
         let p = prog.params[usize.from_i64(f.param_start + pi)]
-        let mut v = vfy_bad()
-        if p.ty.kind == TypeKind.TyArray {
-            if p.is_inout || !vfy_is_param_supported(prog, p.ty) {
-                ctx.unsupported = true
-                return ctx
-            }
-            v = VfyVal(ok: true, smt: vfy_arr_ident(p.name.as_str()), kind: vfy_elem_kind(prog, p.ty), arr_len: p.ty.array_len, ty: "".to_string())
-        } else {
-            v = vfy_typed(vfy_smt_ident(p.name.as_str()), tc_ty(prog, p.ty).as_str())
+        if (p.ty.kind == TypeKind.TyArray && p.is_inout) || !vfy_input(inout ctx, p.name.as_str(), p.ty) {
+            ctx.unsupported = true
+            return
         }
-        let sort = vfy_sort_in(inout ctx, v.kind, v.arr_len, v.ty.as_str())
-        if v.smt.len() > 0 {
-            vfy_declare(inout ctx, v.smt.as_str(), sort.as_str())
-        }
-        if v.arr_len < 0 && vfy_is_int_kind(v.kind) {
-            vfy_assume(inout ctx, vfy_range(ctx, v.smt.as_str(), v.kind).as_str())
-        }
-        ctx.env.push(VfyVar(name: p.name, smt: v.smt, kind: v.kind, arr_len: v.arr_len, ty: v.ty))
     }
     ctx.param_len = ctx.env.len()
-    for ci in 0..f.cap_len {
+    for cap in caps {
+        ctx.env.push(cap)
+    }
+    for ci in 0..(if ctx.is_inside { 0 } else { f.cap_len }) {
         let cap = prog.closure_caps[usize.from_i64(f.cap_start + ci)]
-        let mut v = vfy_bad()
-        if cap.ty.kind == TypeKind.TyArray {
-            if !vfy_is_param_supported(prog, cap.ty) {
-                ctx.unsupported = true
-                return ctx
-            }
-            v = VfyVal(ok: true, smt: vfy_arr_ident(cap.name.as_str()), kind: vfy_elem_kind(prog, cap.ty), arr_len: cap.ty.array_len, ty: "".to_string())
-        } else {
-            v = vfy_typed(vfy_smt_ident(cap.name.as_str()), tc_ty(prog, cap.ty).as_str())
+        if !vfy_input(inout ctx, cap.name.as_str(), cap.ty) {
+            ctx.unsupported = true
+            return
         }
-        let sort = vfy_sort_in(inout ctx, v.kind, v.arr_len, v.ty.as_str())
-        if v.smt.len() > 0 {
-            vfy_declare(inout ctx, v.smt.as_str(), sort.as_str())
-        }
-        if v.arr_len < 0 && vfy_is_int_kind(v.kind) {
-            vfy_assume(inout ctx, vfy_range(ctx, v.smt.as_str(), v.kind).as_str())
-        }
-        ctx.env.push(VfyVar(name: cap.name, smt: v.smt, kind: v.kind, arr_len: v.arr_len, ty: v.ty))
     }
     let params = ctx.env
     ctx.entry = params
@@ -2136,7 +2268,7 @@ fn vfy_generate(prog: Program, fi: usize, bitvec: bool, is_guessing: bool, guess
         let r = vfy_spec(inout ctx, prog.expr_ids[usize.from_i64(f.req_start + ri)], TypeKind.TyBool, params)
         if !r.ok {
             ctx.unsupported = true
-            return ctx
+            return
         }
         vfy_assume(inout ctx, r.smt.as_str())
         ri = ri + 1
@@ -2150,7 +2282,6 @@ fn vfy_generate(prog: Program, fi: usize, bitvec: bool, is_guessing: bool, guess
             ctx.unsupported = true
         }
     }
-    return ctx
 }
 
 // The returned value as one term, for translation validation of loop-free bodies.
@@ -3481,7 +3612,7 @@ fn verify_run_z3_opts(
             out_proved.push(f.name)
             proved = proved + 1
             vfy_push_marks(ctx.obs, res.as_str(), inout out_marks)
-            if translation_check && !bitvec_mode && vfy_is_smt_type(f.ret_ty) {
+            if translation_check && !bitvec_mode && !ctx.is_inside && vfy_is_smt_type(f.ret_ty) {
                 let verdict = vfy_translation_check(prog, f, ctx, facts.as_str(), c11_src.as_str())
                 vfy_append_line(inout rep_sb, "translation-check ", name, verdict)
                 if verdict.contains("MISMATCH") {

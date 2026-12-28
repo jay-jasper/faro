@@ -66,7 +66,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `faroc verify` understands structs, enums, tuples, `Option`, `Result`, lists, text, integers of every width, `match`, `?`, `defer`, `old`, `forall`, `exists`, methods and `inout` parameters. It used to skip functions with any of them.
 - `faroc verify` shows the inputs that break a contract, and finds simple loop invariants that nobody wrote down.
 - `invariant` on `for i in a..=b`, `for x in list` and `for inout x in list`.
-- `faroc verify` proves invariants inside closures that use variables from outside. A closure has no `require`, so one that does not hold for every such value is skipped, not failed.
+- `faroc verify` proves invariants inside closures. What holds where the closure is made holds in it too, for variables that nothing changes: a `require`, the `if` around it, an invariant. One that is not proved this way is skipped, not failed.
+- A backslash in a text before a sign that it does not belong to is an error (`"\d"`); it used to get lost. `r"\d"` has no escapes.
+- `std/regex` works on characters: `.`, `[à-ü]` and `[^a]` stand for whole ones, and `\D`, `\W` and `\S` are new. A pattern with an escape that it does not know matches nothing.
+- `faroc run`, `check` and `test` with one file from `src/` or `tests/` of a package take the rest of the package along. `faroc test` runs the tests of that file only.
+- The language server checks a package once for many changes that come together, and tells editors about the other open files too. It no longer shows errors for files that lie beside a package or have none.
+- `Io.has_input()` says whether `Io.read_line` and `Io.read_exact` have something to read without waiting.
 - Every error of `faroc check` and `faro_check` has a `code` (`E_TYPE_MISMATCH`), which stays the same when its text changes. Errors of the parser have `E_SYNTAX`.
 - Rust written out of habit (`&x`, `Vec::new()`, `println!`, `.clone()`, `if let`, `a += 1`, lifetimes and 14 more) gets an error of its own, `E_RUSTISM_*`, that says what Faro has instead.
 - `faroc check` and `faro_check` say with an error which edit mends it (`verified_patches`), and whether the whole program is correct after it. Editors offer the same edits, now for syntax errors too.

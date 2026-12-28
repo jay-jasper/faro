@@ -53,6 +53,8 @@ faroc run src/main.faro        # compile and run a file or package directory
 faroc test .                   # compile and run all @test functions (with leak checking)
 faroc fmt src/main.faro        # format in-place (--check to verify without modifying)
 faroc check .                  # every error as JSON, with the edits that mend it
+faroc check src/main.faro      # the same with one file: the rest of its package comes along
+faroc test tests/basic_test.faro   # the tests of one file
 faroc explain E_AWAIT          # what an error means, with a wrong and a right example
 faroc audit .                  # what a reviewer needs to see: everything but the bodies
 ```
@@ -81,7 +83,7 @@ The profile takes samples of CPU time, so waiting does not show, and very small 
 - **Bindings**: `let x = 10` (immutable, with its fields and elements), `let mut y = 20` (mutable). No implicit numeric conversions (`i64.from_usize(n)`).
 - **Integer overflow** traps for `+`, `-`, `*` and unary `-`, signed and unsigned, as do division by zero and shifts by at least the bit width. Where wrap-around is wanted, say so: `u32.wrapping_add(a, b)`, `wrapping_sub`, `wrapping_mul`.
 - **Built-in collections**: `Vec<T>`, `Map<K, V>`, `StringBuilder`, `Option<T>` (`Some(v)` / `None`), `Result<T, E>` (`Ok(v)` / `Err(e)`). `for x in list` and `for (k, v) in map` go over them; a map keeps the order in which its keys came.
-- **Strings**: ordinary `"..."` (no interpolation), multiline `"""..."""`, raw `r"..."` / `r#"..."#` / `r"""..."""`, and interpolated `f"n = {n}"` / `f"""..."""` (`{{`/`}}` for literal braces). Every value but a `unique` one has `.to_string()`: `Point(x: 3, y: 4)`, `[Some(1), None]`. A `to_string` method of your own comes first.
+- **Strings**: ordinary `"..."` (no interpolation), multiline `"""..."""`, raw `r"..."` / `r#"..."#` / `r"""..."""`, and interpolated `f"n = {n}"` / `f"""..."""` (`{{`/`}}` for literal braces). The escapes are `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x41` and `\u{1F600}`; any other is an error, so a pattern is `r"\d+"`. Every value but a `unique` one has `.to_string()`: `Point(x: 3, y: 4)`, `[Some(1), None]`. A `to_string` method of your own comes first.
 - **`std/collections`** adds methods to lists of any type (`xs.filter(|x| x > 1).map(|x| x * 2)`, `fold`, `find`, `sorted`, `sorted_by` and more), `Deque<T>` and `Set<K>`. **`std/text`** adds `split`, `lines`, `find`, `replace` and more to text, and **`std/core`** `abs`, `min` and `max` to numbers.
 
 ### Structs, Enums, and `impl` Methods

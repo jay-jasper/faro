@@ -766,6 +766,11 @@ fn lsp_collect_pkg_files(uri: str, inout err_msg: String) -> Vec<String> uses [A
     return single
 }
 
+struct LspDiags {
+    errors: Vec<CheckDiag>,
+    warnings: Vec<CheckDiag>,
+}
+
 // The package around a file, with the contents that the editor shows.
 fn lsp_parse_package(uri: str, text: str, docs: Map<String, String>) -> Program uses [Alloc, Fs, Process] {
     let file_path = lsp_uri_to_path(uri)
@@ -893,30 +898,114 @@ pub fn lsp_find_hover_sig(prog: Program, word: str) -> String uses [Alloc] {
     return "".to_string()
 }
 
-fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
-    let mut prog = lsp_parse_package(uri, text, docs)
-
-    let mut diags: Vec<CheckDiag> = Vec.new()
+fn lsp_diags(inout prog: Program) -> LspDiags uses [Alloc] {
     if prog.error_msg.len() > 0 {
-        diags.push(CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: prog.cur_file))
-    } else {
-        diags = check_program_all(inout prog)
+        return LspDiags(errors: [CheckDiag(msg: prog.error_msg, line: prog.error_line, col: prog.error_col, file: prog.cur_file)], warnings: Vec.new())
     }
+    let errors = check_program_all(inout prog)
+    return LspDiags(errors: errors, warnings: prog.warnings)
+}
 
+// Files without a package that use the names of others, such as the parts of a kernel: the error is
+// real only if the files beside them do not help.
+fn lsp_diags_beside(uri: str, text: str, docs: Map<String, String>) -> LspDiags uses [Alloc, Fs] {
+    let none = LspDiags(errors: [CheckDiag(msg: "".to_string(), line: 0, col: 0, file: "".to_string())], warnings: Vec.new())
+    let path = lsp_uri_to_path(uri)
+    let dir = lsp_parent_dir(path.as_str())
+    let mut sources: Vec<SourceFile> = [SourceFile(path: path, pkg: "".to_string(), src: text.to_string())]
+    match Fs.read_dir(dir.as_str()) {
+        Ok(names) => {
+            for name in names {
+                let other = f"{dir}/{name}"
+                if name.ends_with(".faro") && other != path && sources.len() < 32 {
+                    match lsp_read(lsp_path_to_uri(other.as_str()).as_str(), other.as_str(), docs) {
+                        Some(src) => { sources.push(SourceFile(path: other, pkg: "".to_string(), src: src)) },
+                        None => {},
+                    }
+                }
+            }
+        },
+        Err(_) => return none,
+    }
+    // Each program in the directory has its own `main`: the others make way for this one.
+    while true {
+        let mut prog = program_new()
+        parse_sources(sources, inout prog)
+        let diags = lsp_diags(inout prog)
+        let mut rest: Vec<SourceFile> = Vec.new()
+        for i in 0..sources.len() {
+            let one = sources[i]
+            if i == 0 || diags.errors.len() == 0 || !diags.errors[0].msg.starts_with("E_DUPLICATE_DEF") || diags.errors[0].file != one.path {
+                rest.push(one)
+            }
+        }
+        if rest.len() == sources.len() {
+            return diags
+        }
+        sources = rest
+    }
+    return none
+}
+
+// Checks each package with changed files once, and tells about all of its files that are open: a
+// change in one of them can make or mend an error in another.
+fn lsp_publish_diagnostics(changed: Vec<String>, docs: Map<String, String>) uses [Alloc, Fs, Io, Process] {
+    let mut done: Vec<String> = Vec.new()
+    for uri in changed {
+        let part = lsp_part_of(uri.as_str())
+        if proj_contains_str(done, part.as_str()) {
+            continue
+        }
+        done.push(part)
+        let text = lsp_text_of(uri.as_str(), docs)
+        let mut prog = lsp_parse_package(uri.as_str(), text.as_str(), docs)
+        let mut diags = lsp_diags(inout prog)
+        if part == uri && diags.errors.len() > 0 && diags.errors[0].msg.starts_with("E_UN") {
+            let more = lsp_diags_beside(uri.as_str(), text.as_str(), docs)
+            if more.errors.len() == 0 {
+                diags = more
+            }
+        }
+        for open in docs.keys() {
+            if lsp_part_of(open.as_str()) == part {
+                lsp_send_diags(open.as_str(), lsp_text_of(open.as_str(), docs).as_str(), diags)
+            }
+        }
+    }
+}
+
+fn lsp_text_of(uri: str, docs: Map<String, String>) -> String uses [Alloc] {
+    return match docs.get(uri) {
+        Some(text) => text,
+        None => "".to_string(),
+    }
+}
+
+// What is checked together with a file: its package, with or without the tests, or only itself.
+fn lsp_part_of(uri: str) -> String uses [Alloc, Fs] {
+    let path = lsp_uri_to_path(uri)
+    let root = lsp_find_pkg_root(path.as_str())
+    if root.len() == 0 {
+        return uri.to_string()
+    }
+    return if lsp_contains_str(path.as_str(), "/tests/") { f"{root}/tests/" } else { root }
+}
+
+fn lsp_send_diags(uri: str, text: str, diags: LspDiags) uses [Alloc, Io] {
+    let path = lsp_uri_to_path(uri)
     let mut sb = StringBuilder.new()
     sb.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
     lsp_push_json_str(inout sb, uri)
     sb.push_str(",\"diagnostics\":[")
     let mut any = false
-    let mut i: usize = 0
-    let n_errors = diags.len()
-    for w in prog.warnings {
-        diags.push(w)
+    let mut all = diags.errors
+    for w in diags.warnings {
+        all.push(w)
     }
-    while i < diags.len() {
-        let d = diags[i]
+    for i in 0..all.len() {
+        let d = all[i]
         // Another file of the package reports its own errors when it is open.
-        if d.file.len() == 0 || lsp_uri_to_path(uri).ends_with(d.file) {
+        if d.file.len() == 0 || path.ends_with(d.file) {
             if any {
                 sb.push_str(",")
             }
@@ -925,16 +1014,14 @@ fn lsp_publish_diagnostics(uri: str, text: str, docs: Map<String, String>) uses 
             let col = if d.col < 0 { 0 } else { lsp_column(text, line, d.col, false) }
             sb.push_str("{\"range\":")
             lsp_push_range_json(inout sb, line, col, line, col + 1)
-            sb.push_str(if i < n_errors { ",\"severity\":1" } else { ",\"severity\":2" })
+            sb.push_str(if i < diags.errors.len() { ",\"severity\":1" } else { ",\"severity\":2" })
             sb.push_str(",\"source\":\"faroc\",\"message\":")
             lsp_push_json_str(inout sb, d.msg.as_str())
             sb.push_str("}")
         }
-        i = i + 1
     }
     sb.push_str("]}}")
-    let body = sb.finish()
-    lsp_send(body.as_str())
+    lsp_send(sb.finish().as_str())
 }
 
 fn lsp_handle_formatting(id_str: str, body: str, docs: Map<String, String>) uses [Alloc, Io] {
@@ -3003,7 +3090,14 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
     let mut docs: Map<String, String> = Map.new()
     let mut root = "".to_string()
     let mut running = true
+    // The files that changed since the last check. While the editor sends more, as when somebody
+    // types or a project opens, a check would be out of date before it ends.
+    let mut changed: Vec<String> = Vec.new()
     while running {
+        if changed.len() > 0 && !Io.has_input() {
+            lsp_publish_diagnostics(changed, docs)
+            changed = Vec.new()
+        }
         let mut content_length: i64 = -1
         let mut got_eof = false
         while true {
@@ -3070,7 +3164,9 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
             let text = lsp_extract_str(body.as_str(), "text")
             if uri.len() > 0 {
                 let _ = docs.insert(uri.as_str().to_string(), text.as_str().to_string())
-                lsp_publish_diagnostics(uri.as_str(), text.as_str(), docs)
+                if !proj_contains_str(changed, uri.as_str()) {
+                    changed.push(uri)
+                }
             }
         } else if ast_str_eq(method.as_str(), "textDocument/didClose") {
             let uri = lsp_uri_of(body.as_str())
@@ -3127,6 +3223,8 @@ pub fn run_lsp_server() -> i32 uses [Alloc, Fs, Io, Process] {
                 lsp_handle_code_action(id_str.as_str(), body.as_str(), docs)
             }
         } else if ast_str_eq(method.as_str(), "shutdown") {
+            lsp_publish_diagnostics(changed, docs)
+            changed = Vec.new()
             let mut rid = "null".to_string()
             if id_str.len() > 0 {
                 rid = id_str

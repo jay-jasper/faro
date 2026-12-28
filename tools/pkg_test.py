@@ -204,4 +204,18 @@ new, old = git(WORK / "plain", "log", "--format=%H").split()
 for rev, value in ((old, 1), (new, 2)):
     app(f'plain = {{ git = "../plain", rev = "{rev}" }}\n', "fn main() uses [Io, Alloc] {\n    println(plain().to_string().as_str())\n}\n")
     assert run_app() == f"{value}\n"
+
+# One file of a package stands for the package: its other files and dependencies come along, its other tests do not.
+one = WORK / "one"
+write(one / "faro.toml", '[package]\nname = "one"\nversion = "0.1.0"\n\n[dependencies]\nplain = { path = "../plain" }\n')
+write(one / "src" / "main.faro", "fn main() uses [Io, Alloc] {\n    println((plain() + more()).to_string().as_str())\n}\n")
+write(one / "src" / "more.faro", "fn more() -> i64 {\n    return 40\n}\n")
+for name, value in (("good", 40), ("bad", 41)):
+    write(one / "tests" / f"{name}_test.faro", f"@test\nfn test_{name}() {{\n    println(\"{name}\")\n    assert(more() == {value})\n}}\n")
+for where, start in ((one, ""), (one / "src", "../"), (WORK, "one/")):
+    assert run(FAROC, "run", "--rt", ROOT / "runtime", f"{start}src/main.faro", cwd=where) == "42\n"
+    assert '"ok":true' in run(FAROC, "check", f"{start}src/more.faro", cwd=where).replace(" ", "")
+    assert '"ok":true' in run(FAROC, "check", f"{start}tests/good_test.faro", cwd=where).replace(" ", "")
+    run(FAROC, "test", "--rt", ROOT / "runtime", f"{start}tests/good_test.faro", cwd=where)
+    run(FAROC, "test", "--rt", ROOT / "runtime", f"{start}tests/bad_test.faro", cwd=where, code=1)
 print("registry: ok")

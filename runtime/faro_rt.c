@@ -4763,31 +4763,86 @@ void faro_io_eprint(FaroStr s) {
     (void)fflush(stderr);
 }
 
+/* The standard input has a buffer of its own: that of `stdin` does not tell whether it is empty. */
+static unsigned char faro_in_buf[65536];
+static size_t faro_in_at;
+static size_t faro_in_len;
+#if FARO_HOST_POSIX
+static pthread_mutex_t faro_in_mu = PTHREAD_MUTEX_INITIALIZER;
+#define FARO_IN_LOCK() (void)pthread_mutex_lock(&faro_in_mu)
+#define FARO_IN_UNLOCK() (void)pthread_mutex_unlock(&faro_in_mu)
+#else
+#define FARO_IN_LOCK() (void)0
+#define FARO_IN_UNLOCK() (void)0
+#endif
+
+static bool faro_in_fill(void) {
+    if (faro_in_at < faro_in_len) {
+        return true;
+    }
+    faro_in_at = 0u;
+    faro_in_len = 0u;
+#if defined(_WIN32)
+    int n = _read(0, faro_in_buf, (unsigned int)sizeof(faro_in_buf));
+#elif FARO_HOST_POSIX
+    ssize_t n;
+    do {
+        n = read(0, faro_in_buf, sizeof(faro_in_buf));
+    } while (n < 0 && errno == EINTR);
+#else
+    size_t n = fread(faro_in_buf, 1u, 1u, stdin);
+#endif
+    if (n <= 0) {
+        return false;
+    }
+    faro_in_len = (size_t)n;
+    return true;
+}
+
+bool faro_io_has_input(void) {
+    FARO_IN_LOCK();
+    bool has_rest = faro_in_at < faro_in_len;
+    FARO_IN_UNLOCK();
+    if (has_rest) {
+        return true;
+    }
+#if defined(_WIN32)
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD ready = 0;
+    if (GetFileType(in) == FILE_TYPE_PIPE) {
+        return !PeekNamedPipe(in, NULL, 0, NULL, &ready, NULL) || ready > 0;
+    }
+    return GetFileType(in) != FILE_TYPE_CHAR || WaitForSingleObject(in, 0) == WAIT_OBJECT_0;
+#elif FARO_HOST_POSIX
+    struct pollfd p = { 0, POLLIN, 0 };
+    return poll(&p, 1, 0) > 0;
+#else
+    return true;
+#endif
+}
+
 bool faro_io_read_line(FaroStr *out) {
     size_t cap = 256u;
     size_t len = 0u;
-    char *buf = (char *)faro_rt_malloc(cap);
-    int ch;
-    for (;;) {
-        ch = fgetc(stdin);
-        if (ch == EOF && ferror(stdin) && errno == EINTR) {
-            clearerr(stdin);
-            continue;
-        }
-        break;
-    }
-    if (ch == EOF) {
-        faro_rt_free(buf);
+    FARO_IN_LOCK();
+    if (!faro_in_fill()) {
+        FARO_IN_UNLOCK();
         if (out != NULL) {
             *out = faro_str_static("", 0u);
         }
         return false;
     }
-    while (ch != EOF) {
-        if (ch == '\n') {
-            break;
+    char *buf = (char *)faro_rt_malloc(cap);
+    bool is_done = false;
+    while (!is_done && faro_in_fill()) {
+        const unsigned char *from = faro_in_buf + faro_in_at;
+        size_t some = faro_in_len - faro_in_at;
+        const unsigned char *end = (const unsigned char *)memchr(from, '\n', some);
+        if (end != NULL) {
+            some = (size_t)(end - from);
+            is_done = true;
         }
-        if (len >= cap) {
+        while (cap - len < some) {
             if (cap > SIZE_MAX / 2u) {
                 faro_rt_free(buf);
                 faro_trap("overflow", "stdin line length overflow", __FILE__, (uint32_t)__LINE__);
@@ -4795,16 +4850,11 @@ bool faro_io_read_line(FaroStr *out) {
             cap *= 2u;
             buf = (char *)faro_rt_realloc(buf, cap);
         }
-        buf[len++] = (char)(unsigned char)ch;
-        for (;;) {
-            ch = fgetc(stdin);
-            if (ch == EOF && ferror(stdin) && errno == EINTR) {
-                clearerr(stdin);
-                continue;
-            }
-            break;
-        }
+        memcpy(buf + len, from, some);
+        len += some;
+        faro_in_at += some + (is_done ? 1u : 0u);
     }
+    FARO_IN_UNLOCK();
     if (len > 0u && buf[len - 1u] == '\r') {
         len -= 1u;
     }
@@ -4816,34 +4866,21 @@ bool faro_io_read_line(FaroStr *out) {
 }
 
 bool faro_io_read_exact(size_t n, FaroStr *out) {
-    if (n == 0u) {
-        if (out != NULL) {
-            *out = faro_str_from_bytes("", 0u);
-        }
-        return true;
-    }
-    char *buf = (char *)faro_rt_malloc(n);
+    char *buf = n > 0u ? (char *)faro_rt_malloc(n) : NULL;
     size_t total = 0u;
-    while (total < n) {
-        size_t got = fread(buf + total, 1u, n - total, stdin);
-        if (got == 0u) {
-            if (ferror(stdin) && errno == EINTR) {
-                clearerr(stdin);
-                continue;
-            }
-            faro_rt_free(buf);
-            if (out != NULL) {
-                *out = faro_str_static("", 0u);
-            }
-            return false;
-        }
-        total += got;
+    FARO_IN_LOCK();
+    while (total < n && faro_in_fill()) {
+        size_t some = faro_in_len - faro_in_at < n - total ? faro_in_len - faro_in_at : n - total;
+        memcpy(buf + total, faro_in_buf + faro_in_at, some);
+        faro_in_at += some;
+        total += some;
     }
+    FARO_IN_UNLOCK();
     if (out != NULL) {
-        *out = faro_str_from_bytes(buf, n);
+        *out = total < n ? faro_str_static("", 0u) : faro_str_from_bytes(n > 0u ? buf : "", n);
     }
     faro_rt_free(buf);
-    return true;
+    return total == n;
 }
 
 _Noreturn void faro_io_exit(int32_t code) {

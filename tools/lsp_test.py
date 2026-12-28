@@ -342,4 +342,38 @@ assert renamed("struct P", "a:", text=pat)[APP_URI] == field, renamed("struct P"
 got = renamed("a > 5", "a >", text=pat)[APP_URI]
 assert "P(a: zz, ..) if zz > 5 => zz + 1" in got, got
 
+# While more input waits there is one check for all changes, and it covers every open file: an error
+# in `more.faro` because of `main.faro` shows up there, and goes away with a change of `main.faro`.
+def flood(*texts):
+    msgs = [{"id": 0, "method": "initialize", "params": {}}]
+    for uri, text in texts:
+        msgs.append({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri}, "contentChanges": [{"text": text}]}})
+    msgs += [{"id": 9, "method": "shutdown"}, {"method": "exit"}]
+    data = b""
+    for m in msgs:
+        body = json.dumps({"jsonrpc": "2.0", **m}).encode()
+        data += b"Content-Length: %d\r\n\r\n" % len(body) + body
+    out = subprocess.run([FAROC, "lsp"], input=data, capture_output=True, cwd=ROOT, check=True).stdout.decode()
+    got = {}
+    for part in out.split("Content-Length: ")[1:]:
+        m = json.loads(part.split("\r\n\r\n", 1)[1])
+        if m.get("method") == "textDocument/publishDiagnostics":
+            got.setdefault(m["params"]["uri"], []).append([d["message"] for d in m["params"]["diagnostics"]])
+    return got
+
+
+(WORK / "app" / "src" / "more.faro").write_text("")
+uses, has, hasnt = "fn more() -> i64 { return main_has() }\n", "fn main_has() -> i64 { return 1 }\n", "fn main_no() -> i64 { return 1 }\n"
+got = flood((MORE_URI, uses), *[(APP_URI, has + "//" * n) for n in range(50)], (APP_URI, hasnt))
+assert len(got[MORE_URI]) == 1 and "main_has" in got[MORE_URI][0][0] and got[APP_URI] == [[]], got
+assert flood((MORE_URI, uses), (APP_URI, hasnt), (APP_URI, has)) == {MORE_URI: [[]], APP_URI: [[]]}
+# Files without a package find what they use in the files beside them, but not in other programs.
+loose = WORK / "loose"
+loose.mkdir()
+(loose / "part.faro").write_text("fn part() -> i64 { return 1 }\n")
+(loose / "two.faro").write_text("fn main() { let _ = part() + 1 }\n")
+one = (loose / "one.faro").as_uri()
+assert flood((one, "fn main() { let _ = part() }\n")) == {one: [[]]}
+assert "nowhere" in flood((one, "fn main() { let _ = nowhere() }\n"))[one][0][0]
+
 print("lsp: members, jumps, renames, arguments, symbols and colors ok")

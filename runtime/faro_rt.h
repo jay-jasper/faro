@@ -473,6 +473,8 @@ void faro_io_print(FaroStr s);
 void faro_io_eprint(FaroStr s);
 bool faro_io_read_line(FaroStr *out);
 bool faro_io_read_exact(size_t n, FaroStr *out);
+/* Whether a read of the standard input would find something, or its end, at once. */
+bool faro_io_has_input(void);
 _Noreturn void faro_io_exit(int32_t code);
 
 /* Synchronization primitives (thread-safe RC + ISO C11 atomics / POSIX pthreads) */

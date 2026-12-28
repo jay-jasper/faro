@@ -2055,6 +2055,9 @@ fn cg_infer_expr_ty(prog: Program, cg: Cg, expr_id: i64) -> TypeRef {
                     }
                 }
                 if ast_str_eq(rname, "Io") {
+                    if ast_str_eq(mname, "has_input") {
+                        return type_ref_simple(TypeKind.TyBool, "bool")
+                    }
                     if ast_str_eq(mname, "read_line") || ast_str_eq(mname, "read_exact") {
                         return TypeRef(
                             kind: TypeKind.TyOption,
@@ -5779,6 +5782,9 @@ fn cg_gen_method_expr(prog: Program, inout cg: Cg, e: ExprNode, expected_ty: Typ
                 out.push_str(r0.c_expr.as_str())
                 out.push_str(");\n")
                 return ExprRes(c_expr: "((FaroUnit){0})".to_string(), ty: type_ref_unit())
+            }
+            if ast_str_eq(mname, "has_input") {
+                return ExprRes(c_expr: "faro_io_has_input()".to_string(), ty: type_ref_simple(TypeKind.TyBool, "bool"))
             }
             if ast_str_eq(mname, "read_line") && e.arg_len == 0 {
                 let opt_ty = TypeRef(

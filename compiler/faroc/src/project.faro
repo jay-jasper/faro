@@ -1162,6 +1162,37 @@ fn proj_expand_pkg_dir(
     }
 }
 
+// A single file of a package stands for the package, whose other files and dependencies it needs.
+pub fn proj_around(raw: Vec<String>) -> Vec<String> uses [Alloc, Fs] {
+    if raw.len() != 1 || !raw[0].ends_with(".faro") || Fs.is_dir(raw[0].as_str()) {
+        return raw
+    }
+    let path = raw[0].as_str()
+    let mut end = path.len()
+    while end > 0 {
+        end = end - 1
+        let c = path.byte_at(end)
+        if c == 0x2F || c == 0x5C || end == 0 {
+            let dir = if end > 0 { path.slice(0, end) } else if c == 0x2F { "/" } else { "." }
+            if Fs.exists(proj_join(dir, "faro.toml").as_str()) {
+                let rest = if ast_str_eq(dir, ".") { path } else { path.slice(end + 1, path.len()) }
+                let start: usize = if rest.starts_with("src/") || rest.starts_with("src\\") { 4 } else if rest.starts_with("tests/") || rest.starts_with("tests\\") { 6 } else { 0 }
+                // A package has the files that lie directly in these two.
+                let is_part = start > 0 && !rest.slice(start, rest.len()).contains("/") && !rest.slice(start, rest.len()).contains("\\")
+                return if is_part { [dir.to_string()] } else { raw }
+            }
+        }
+    }
+    return raw
+}
+
+// Whether `path`, which was found through its package, is the file `given`.
+pub fn proj_is_file(path: str, given: str) -> bool {
+    let a = if path.starts_with("./") { path.slice(2, path.len()) } else { path }
+    let b = if given.starts_with("./") { given.slice(2, given.len()) } else { given }
+    return ast_str_eq(a, b)
+}
+
 pub fn expand_input_paths_opts(
     raw_paths: Vec<String>,
     include_tests: bool,

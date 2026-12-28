@@ -255,6 +255,15 @@ fn cli_verify_frozen_inputs(raw_files: Vec<String>, json_errors: bool) uses [All
     }
 }
 
+fn cli_has_test_file(raw_files: Vec<String>) -> bool {
+    for f in raw_files {
+        if f.starts_with("tests/") || f.contains("/tests/") || f.contains("\\tests\\") {
+            return true
+        }
+    }
+    return false
+}
+
 fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
     let mut frozen_mode = false
     let mut raw_files: Vec<String> = Vec.new()
@@ -287,7 +296,8 @@ fn cli_cmd_check(raw_args: Vec<String>) uses [Alloc, Fs, Process, Io] {
     }
     let mut policies: Vec<DepCapPolicy> = Vec.new()
     let mut exp_err = "".to_string()
-    let files = expand_input_paths_opts(raw_files, false, frozen_mode, inout policies, inout exp_err)
+    let around = proj_around(raw_files)
+    let files = expand_input_paths_opts(around, cli_has_test_file(raw_files), frozen_mode, inout policies, inout exp_err)
     if exp_err.len() > 0 {
         cli_print_error(exp_err.as_str())
         Io.exit(1)
@@ -1715,7 +1725,8 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     }
     let mut policies: Vec<DepCapPolicy> = Vec.new()
     let mut exp_err = "".to_string()
-    let files = expand_input_paths_opts(raw_files, true, frozen_mode, inout policies, inout exp_err)
+    let around = proj_around(raw_files)
+    let files = expand_input_paths_opts(around, true, frozen_mode, inout policies, inout exp_err)
     if exp_err.len() > 0 {
         cli_eprint_err(exp_err.as_str())
         Io.exit(1)
@@ -1728,6 +1739,16 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     raw.dep_policies = policies
     let mut prog = raw
     cli_require_ok(inout prog, json_out)
+    if files.len() > 1 && raw_files.len() == 1 && raw_files[0].ends_with(".faro") {
+        // The package came along with a file, but not its other tests.
+        for i in 0..prog.fns.len() {
+            if prog.fns[i].is_test && !proj_is_file(prog.fns[i].file_name.as_str(), raw_files[0].as_str()) {
+                let mut other = prog.fns[i]
+                other.is_test = false
+                prog.fns[i] = other
+            }
+        }
+    }
     cli_refuse_spawns(prog, target)
     let cov_path = if coverage { cli_temp_base("coverage") } else { "".to_string() }
     let c_src = emit_c11_watched(prog, check_leaks, true, false, filter_pat.as_str(), json_out, CgWatch(coverage: cov_path, profile: "".to_string(), verify: "".to_string(), heap: 0))
@@ -1764,7 +1785,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     }
     let mut contracts: Vec<CliContracts> = Vec.new()
     if with_contracts && run.code == 0 {
-        contracts.push(cli_run_contracts(raw, prog, raw_files, rt_dir.as_str(), target).await)
+        contracts.push(cli_run_contracts(raw, prog, around, rt_dir.as_str(), target).await)
     }
     if json_out {
         Io.print(cli_test_json(run, contracts, i64.from_u64(Clock.now() - start)).as_str())
@@ -1773,7 +1794,7 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
     }
     Io.eprint(run.err.as_str())
     if coverage {
-        cli_report_coverage(cov_path.as_str(), raw_files, lcov_path.as_str(), json_out)
+        cli_report_coverage(cov_path.as_str(), around, lcov_path.as_str(), json_out)
     }
     let mut code = run.code
     for c in contracts {
@@ -2227,7 +2248,7 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
     }
     let mut policies: Vec<DepCapPolicy> = Vec.new()
     let mut exp_err = "".to_string()
-    let files = expand_input_paths_opts(raw_files, false, frozen_mode, inout policies, inout exp_err)
+    let files = expand_input_paths_opts(proj_around(raw_files), false, frozen_mode, inout policies, inout exp_err)
     if exp_err.len() > 0 {
         cli_eprint_err(exp_err.as_str())
         Io.exit(1)

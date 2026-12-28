@@ -192,3 +192,30 @@ fn test_regex_groups_take_linear_time() {
     assert(regex_captures("^(a+)+b$", all.as_str()).is_empty())
     assert(Clock.monotonic_ns() - begin < 2000000000)
 }
+
+@test
+fn test_regex_works_on_characters() {
+    for c in [
+        ("^.$", "é", true), ("^.$", "你", true), ("^..$", "你", false), ("^a.c$", "a😀c", true),
+        ("^[你好]+$", "好你", true), ("^[你好]$", "佟", false), ("^[一-龥]+$", "汉字", true), ("^[一-龥]+$", "kanji", false),
+        ("^[^你]$", "好", true), ("^[^你]$", "你", false), ("^[^a]$", "é", true), ("^é+$", "ééé", true), ("^你?$", "", true),
+        ("^[а-яё]+$", "ёлка", true), ("^\\D\\W\\S$", "a你好", true), ("^\\D$", "7", false), ("^[\\D]$", "é", true),
+        ("^[\\S1]$", " ", false), ("^\\W$", "_", false), ("^[z-é]$", "à", true), ("^[z-é]$", "a", false), ("^\\é$", "é", true),
+        // Bytes that are no characters: each stands for itself.
+        ("^..$", "\xFF\xC3", true), ("^\xFF$", "\xFF", true), ("^[^a]$", "\x80", true), ("^é$", "\xC3", false), ("^.$", "\xE4\xBD", false),
+        ("^.$", "\xC0\x80", false), ("^.$", "\xED\xA0\x80", false), ("^[\\D]$", "\xFF", true),
+    ] {
+        let (pattern, text, want) = c
+        assert(regex_is_match(pattern, text) == want)
+    }
+    let m = regex_find("[^a]", "a你b")
+    assert(m.start == 1 && m.end == 4 && m.text == "你")
+    assert(regex_replace_all(".", "é你x", "-") == "---")
+    assert(regex_find_all("[^,]", "é,你").len() == 2)
+    assert(regex_captures("(.)=(.)", "键=值")[2].text == "值")
+    // A letter after a backslash that means nothing is a mistake, not the letter.
+    for bad in ["\\b", "\\p", "\\1", "[\\q]", "[a-\\d]", "[你-一]"] {
+        assert(!regex_is_valid(bad))
+    }
+    assert(regex_is_valid("\\.\\[\\]\\$\\-\\/\\\\"))
+}
