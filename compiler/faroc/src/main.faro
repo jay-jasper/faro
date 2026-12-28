@@ -968,9 +968,13 @@ fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, E
         }
         return
     }
-    if target.len() > 0 {
-        cli_eprint_err("'ui_run' and 'ui_test' do not work on Android yet; 'ui_render_html' and 'ui_render_ansi' do")
-        Io.exit(1)
+    if target.starts_with("android") {
+        // An app is no program of its own: the activity in `runtime/android` loads it.
+        more.files.push(cli_join_path(rt_dir, "faro_ui_android.c"))
+        for lib in ["-shared", "-landroid", "-llog", "-lm"] {
+            more.libs.push(lib)
+        }
+        return
     }
     let system = cli_system()
     if system == "Darwin" {
@@ -1015,8 +1019,8 @@ fn cli_head_has(c_code: str, line: str) -> bool {
 // Adds what a program with TLS needs.
 fn cli_add_tls_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, Env, Io, Process] {
     if target.starts_with("android") {
-        cli_eprint_err("std/tls does not work on Android yet")
-        Io.exit(1)
+        more.files.push(cli_join_path(rt_dir, "faro_tls_android.c"))
+        return
     }
     if cli_is_windows(target) {
         more.files.push(cli_join_path(rt_dir, "faro_tls_schannel.c"))
@@ -1071,6 +1075,7 @@ fn cli_compile_c11_opts(
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui_apple.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_tls.h")))
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_tls_core.h")))
+    hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_android.h")))
     let header = hdr_sb.finish()
     let mut more = cli_target_tools(target)
     let cc_version = cli_cc_version(more.cc)
@@ -1744,6 +1749,10 @@ fn cli_cmd_test(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, 
         return
     }
 
+    if target.starts_with("android") && cli_head_has(c_src, CG_HAS_WINDOW) {
+        cli_eprint_err("tests with a window need an app on Android; '--emit-c' writes their C code, and tools/phone_test.py makes such an app")
+        Io.exit(1)
+    }
     let mut bin_path = out_path
     if !has_out {
         bin_path = base

@@ -1086,7 +1086,24 @@ faroc build --target=android --emit=lib --prefix primes --header build/primes_ap
 faroc test --target=android-x64 std/text      # on the phone or emulator that adb finds
 ```
 
-An app sets `TMPDIR` to its cache directory before it uses `Env.temp_dir()`. `std/tls` and windows do not work there yet: `std/ui` opens no windows on Android yet.
+An app sets `TMPDIR` to its cache directory before it uses `Env.temp_dir()`.
+
+`std/ui` works there with the controls of Android. The program is a library that `runtime/android/FaroActivity.java` loads, the only Java that an app needs; `libfaro_app.so` is the name that it looks for:
+
+```bash
+mkdir -p build/apk/lib/arm64-v8a build/classes
+faroc build --target=android -o build/apk/lib/arm64-v8a/libfaro_app.so examples/todo
+javac --release 8 -cp $ANDROID_HOME/platforms/android-35/android.jar -d build/classes runtime/android/FaroActivity.java
+$ANDROID_HOME/build-tools/35.0.0/d8 --min-api 28 --output build/apk build/classes/faro/*.class
+```
+
+Then `aapt2`, `zip`, `zipalign` and `apksigner` make the app as in [examples/android_app/](../examples/android_app/), with `runtime/android/AndroidManifest.xml`. In a project of Android Studio, put the Java file and the library in their directories instead.
+
+- What the program writes goes to the log: `adb logcat -s faro`. `Env.temp_dir()` is the cache directory of the app, and relative paths begin in its directory for files.
+- Pictures with a relative path can also be in the assets of the app.
+- Menus are behind a button at the top, `ui_open_file` gives a copy of the file, `ui_save_file` asks for a name in the directory of the app, and `ui_run` does not come back, since Android ends an app from outside.
+- `std/tls` uses the TLS of Java there, so it works only in an app and not in a program that `adb shell` starts. An app that begins in C itself, as a native activity does, calls `faro_tls_android(vm)` first. Servers offer no HTTP/2 on Android 9.
+- `faroc test` runs no tests with a window there; `tools/phone_test.py` puts them into an app.
 
 See [examples/android_app/](../examples/android_app/) for a whole app.
 

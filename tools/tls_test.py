@@ -18,6 +18,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 PEER = sys.argv[1:]
+# On a phone the files have another place, and the ports of this computer must be led there and back.
+ADB = PEER[0] if os.path.basename(PEER[0]) == "adb" else None
 DIR = pathlib.Path(tempfile.mkdtemp(prefix="faro_tls_"))
 CA_CONFIG = """[ca]
 default_ca = d
@@ -55,13 +57,17 @@ def make(name, issuer, san="IP:127.0.0.1,DNS:localhost", usage="serverAuth", dat
         openssl(*base, "-x509", "-days", "2", "-out", f"{name}.crt")
         return
     openssl(*base, "-new", "-out", f"{name}.csr")
-    openssl("ca", "-batch", "-notext", "-config", "ca.conf", "-rand_serial", "-cert", f"{issuer}.crt", "-keyfile", f"{issuer}.key",
+    openssl("ca", "-batch", "-notext", "-config", "ca.conf", "-cert", f"{issuer}.crt", "-keyfile", f"{issuer}.key",
             "-in", f"{name}.csr", "-out", f"{name}.crt", *(dates or ("-days", "2")))
 
 
 def make_all():
+    if "LibreSSL" in subprocess.run(["openssl", "version"], capture_output=True, text=True).stdout:
+        # The one of macOS drops the names from certificates.
+        sys.exit("tls: needs OpenSSL, not LibreSSL" if "CI" in os.environ else print("tls: needs OpenSSL, not LibreSSL; not tested"))
     (DIR / "ca.conf").write_text(CA_CONFIG)
     (DIR / "index.txt").write_text("")
+    (DIR / "serial").write_text("1000\n")
     make("root", None, san=None)
     make("middle", "root", san=None)
     make("good", "middle")
@@ -74,9 +80,21 @@ def make_all():
     for name in ["good", "curve", "name", "late", "client"]:
         (DIR / f"{name}.pem").write_text((DIR / f"{name}.crt").read_text() + middle)
     shutil.copy(DIR / "alone.crt", DIR / "alone.pem")
-    openssl("rsa", "-in", "good.key", "-traditional", "-out", "good.pkcs1")
+    # Before version 3 `openssl rsa` always wrote the old form and did not know the option.
+    usage = subprocess.run(["openssl", "rsa", "-help"], capture_output=True, text=True)
+    is_new = "-traditional" in usage.stdout + usage.stderr
+    openssl("rsa", "-in", "good.key", *(["-traditional"] if is_new else []), "-out", "good.pkcs1")
     openssl("ec", "-in", "curve.key", "-out", "curve.sec1")
     assert "RSA PRIVATE" in (DIR / "good.pkcs1").read_text() and "EC PRIVATE" in (DIR / "curve.sec1").read_text()
+
+
+def adb(*args):
+    return subprocess.run([ADB, *map(str, args)], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def at(name):
+    """Where the program finds a file."""
+    return f"/data/local/tmp/tls/{name}" if ADB else DIR / name
 
 
 def peer(*args, timeout=40):
@@ -119,7 +137,10 @@ def ask(cert, roots="root.crt", host="127.0.0.1", version=None, end=True, key=No
 
     t = threading.Thread(target=serve)
     t.start()
-    said = peer("talk", host, listener.getsockname()[1], DIR / roots if roots else "none", text)
+    port = listener.getsockname()[1]
+    if ADB:
+        adb("reverse", f"tcp:{port}", f"tcp:{port}")
+    said = peer("talk", host, port, at(roots) if roots else "none", text)
     t.join()
     listener.close()
     return said
@@ -159,6 +180,8 @@ class Server:
         self.p = subprocess.Popen([*PEER, *map(str, args)], stdout=subprocess.PIPE, encoding="utf-8")
         line = self.p.stdout.readline().strip()
         self.port = int(line) if line.isdigit() else 0
+        if ADB and self.port:
+            self.port = int(adb("forward", "tcp:0", f"tcp:{self.port}"))
         self.said = line
 
     def end(self):
@@ -195,14 +218,14 @@ def server_tests():
     print("the program as the server:")
     v2, v3 = ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3
     for cert, key in [("good.pem", "good.key"), ("good.pem", "good.pkcs1"), ("curve.pem", "curve.key"), ("curve.pem", "curve.sec1")]:
-        s = Server("server", DIR / cert, DIR / key, 2)
+        s = Server("server", at(cert), at(key), 2)
         try:
             a, b = talk(s.port, v2), talk(s.port)
         except OSError as e:
             a = b = (repr(e), "")
         check(f"{cert} with {key}", a == ("you said hello!", "TLSv1.2") and b[0] == "you said hello!", (a, b, s.said, s.end()))
         s.end()
-    s = Server("server", DIR / "good.pem", DIR / "good.key", 4)
+    s = Server("server", at("good.pem"), at("good.key"), 4)
     with socket.create_connection(("127.0.0.1", s.port), timeout=20) as raw:
         raw.sendall(b"GET / HTTP/1.1\r\n\r\n")
         while True:
@@ -221,14 +244,14 @@ def server_tests():
     last = talk(s.port)
     said = s.end()
     check("clients that say something else", last[0] == "you said hello!" and said == ["cut", "cut", "cut", "hello"], (last, said))
-    s = Server("server", DIR / "good.pem", DIR / "curve.key", 1)
+    s = Server("server", at("good.pem"), at("curve.key"), 1)
     check("the key of another certificate", s.said.startswith("no "), s.said)
     s.end()
 
 
 def https_tests():
     print("HTTPS:")
-    s = Server("serve", DIR / "good.pem", DIR / "good.key")
+    s = Server("serve", at("good.pem"), at("good.key"))
     c = context(None)
     c.load_verify_locations(DIR / "root.crt")
 
@@ -261,10 +284,14 @@ def https_tests():
 
 try:
     make_all()
+    if ADB:
+        adb("push", DIR, "/data/local/tmp/tls")
     client_tests()
     server_tests()
     https_tests()
 finally:
     shutil.rmtree(DIR, ignore_errors=True)
+    if ADB:
+        adb("shell", "rm", "-rf", "/data/local/tmp/tls")
 print(f"{len(failed)} failed")
 sys.exit(1 if failed else 0)

@@ -7,9 +7,11 @@ missing tool is an error. build/<system>/window.png shows the window of tools/ui
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -141,20 +143,23 @@ def ios():
     run.kill()
 
 
-def android_app(target, abi):
+def android_sdk():
+    """The tools, the classes and the C compiler."""
     sdk = Path(os.environ["ANDROID_HOME"])
     tools = max((sdk / "build-tools").iterdir(), key=lambda d: [int(n) for n in d.name.split("-")[0].split(".")])
     jar = max((sdk / "platforms").glob("android-3[0-9]/android.jar"))
     clang = next(Path(os.environ["ANDROID_NDK_HOME"]).glob("toolchains/llvm/prebuilt/*/bin/clang"))
-    to = build_lib(target)
-    cpu = "aarch64" if target == "android" else "x86_64"
-    lib = to / "apk" / "lib" / abi / "libprimes.so"
-    lib.parent.mkdir(parents=True)
-    need(clang, f"--target={cpu}-linux-android28", *C_FLAGS, "-shared", "-fPIC", f"-I{to}", APP / "app.c", to / "libprimes.a",
-         "-landroid", "-llog", "-Wl,-z,max-page-size=16384", "-o", lib)
-    raw, apk, key = to / "raw.apk", to / "primes.apk", OUT / "debug.keystore"
-    need(tools / "aapt2", "link", "-I", jar, "--manifest", APP / "AndroidManifest.xml", "-o", raw)
-    subprocess.run(["zip", "-q", "-0", "-r", raw, "lib"], cwd=to / "apk", check=True)
+    return tools, jar, clang
+
+
+def android_pack(to, manifest, java=None):
+    """An app of what is in `to`/apk."""
+    tools, jar, _ = android_sdk()
+    raw, apk, key = to / "raw.apk", to / "app.apk", OUT / "debug.keystore"
+    if java:
+        android_dex(java, to / "apk")
+    need(tools / "aapt2", "link", "-I", jar, "--manifest", manifest, "-o", raw)
+    subprocess.run(["zip", "-q", "-0", "-r", raw, "."], cwd=to / "apk", check=True)
     need(tools / "zipalign", "-f", "-p", "4", raw, apk)
     if not key.exists():
         need("keytool", "-genkeypair", "-keystore", key, "-storepass", "android", "-alias", "debug", "-keyalg", "RSA",
@@ -163,18 +168,146 @@ def android_app(target, abi):
     return apk
 
 
+def android_dex(java, to):
+    """Writes classes.dex."""
+    tools, jar, _ = android_sdk()
+    with tempfile.TemporaryDirectory() as classes:
+        need("javac", "-Xlint:-options", "--release", "8", "-cp", jar, "-d", classes, java)
+        need(tools / "d8", "--lib", jar, "--min-api", "28", "--output", to, *Path(classes).rglob("*.class"))
+
+
+def android_app(target, abi):
+    _, _, clang = android_sdk()
+    to = build_lib(target)
+    cpu = "aarch64" if target == "android" else "x86_64"
+    lib = to / "apk" / "lib" / abi / "libprimes.so"
+    lib.parent.mkdir(parents=True)
+    need(clang, f"--target={cpu}-linux-android28", *C_FLAGS, "-shared", "-fPIC", f"-I{to}", APP / "app.c", to / "libprimes.a",
+         "-landroid", "-llog", "-Wl,-z,max-page-size=16384", "-o", lib)
+    return android_pack(to, APP / "AndroidManifest.xml")
+
+
+def android_window(name, target, abi, package, is_test=False):
+    """An app of a program with std/ui, or of its tests."""
+    to = OUT / name
+    shutil.rmtree(to, ignore_errors=True)
+    lib = to / "apk" / "lib" / abi / "libfaro_app.so"
+    lib.parent.mkdir(parents=True)
+    if is_test:
+        need(FAROC, "test", "--emit-c", "-o", to / "test.c", package)
+        android_so(to / "test.c", ["runtime/faro_ui_android.c"], lib)
+    else:
+        need(FAROC, "build", f"--target={target}", "--rt", "runtime", "-o", lib, package)
+        (lib.parent / "libfaro_app.so.c").unlink(missing_ok=True)
+    manifest = to / "AndroidManifest.xml"
+    manifest.write_text((ROOT / "runtime/android/AndroidManifest.xml").read_text().replace("org.example.faro_app", f"org.example.{name}"))
+    return android_pack(to, manifest, ROOT / "runtime/android/FaroActivity.java")
+
+
+def android_so(c, more, lib):
+    """A library for the emulator."""
+    need(android_sdk()[2], "--target=x86_64-linux-android28", *C_FLAGS, "-O1", "-shared", "-fPIC", "-Iruntime", c, "runtime/faro_rt.c", *more,
+         "-landroid", "-llog", "-lm", "-Wl,-z,max-page-size=16384", "-Wl,--no-undefined", "-o", lib)
+
+
+def android_start(adb, apk, name, want):
+    """Starts an app and waits until it writes `want`."""
+    need(adb, "install", "-r", apk)
+    need(adb, "logcat", "-c")
+    need(adb, "shell", "am", "start", "-W", "-n", f"org.example.{name}/faro.FaroActivity")
+    log = ""
+    for _ in range(60):
+        time.sleep(1)
+        log = need(adb, "logcat", "-d", "-v", "raw", "-s", "faro")
+        if want in log:
+            return log
+        if "trap [" in log:
+            break
+    sys.exit(f"android: {name} did not write '{want}'\n{log}\n{out(adb, 'logcat', '-d', '-t', '300').stdout}")
+
+
+def android_tap(adb, words):
+    """Taps what shows these words, once it is there."""
+    screen = ""
+    for _ in range(20):
+        out(adb, "shell", "uiautomator", "dump", "/data/local/tmp/ui.xml")
+        screen = out(adb, "shell", "cat", "/data/local/tmp/ui.xml").stdout
+        found = re.search(rf'(?:text|content-desc)="{re.escape(words)}"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', screen)
+        if found:
+            x1, y1, x2, y2 = map(int, found.groups())
+            need(adb, "shell", "input", "tap", (x1 + x2) // 2, (y1 + y2) // 2)
+            return
+        time.sleep(1)
+    sys.exit(f"android: nothing shows '{words}'\n{screen}\n{out(adb, 'logcat', '-d', '-t', '200').stdout}")
+
+
+# TLS on Android is a matter of Java, so the program for tools/tls_test.py runs in a Java of its own.
+RUN_JAVA = """public class Run {
+    static native int run(String[] args);
+    public static void main(String[] args) {
+        System.load("/data/local/tmp/libtls_peer.so");
+        Runtime.getRuntime().halt(run(args));
+    }
+}
+"""
+RUN_C = """#include <jni.h>
+#include <stdio.h>
+int main(int argc, char **argv);
+JNIEXPORT jint JNICALL Java_Run_run(JNIEnv *env, jclass c, jobjectArray args) {
+    (void)c;
+    static char name[] = "tls_peer";
+    char *argv[10] = {name};
+    int n = (*env)->GetArrayLength(env, args);
+    for (int i = 0; i < n && i < 8; i++) {
+        argv[i + 1] = (char *)(uintptr_t)(*env)->GetStringUTFChars(env, (*env)->GetObjectArrayElement(env, args, i), NULL);
+    }
+    (void)setvbuf(stdout, NULL, _IOLBF, 0);
+    int code = main(n + 1, argv);
+    (void)fflush(stdout);
+    return code;
+}
+"""
+
+
+def android_tls(adb):
+    to = OUT / "tls"
+    shutil.rmtree(to, ignore_errors=True)
+    to.mkdir()
+    (to / "Run.java").write_text(RUN_JAVA)
+    (to / "run.c").write_text(RUN_C)
+    need(FAROC, "emit-c", "-o", to / "peer.c", "tools/tls")
+    android_so(to / "peer.c", ["runtime/faro_tls_android.c", to / "run.c"], to / "libtls_peer.so")
+    android_dex(to / "Run.java", to)
+    need(adb, "push", to / "libtls_peer.so", to / "classes.dex", "/data/local/tmp/")
+    print(need(sys.executable, "tools/tls_test.py", adb, "shell", "CLASSPATH=/data/local/tmp/classes.dex", "app_process", "/", "Run", timeout=600))
+
+
 def android():
     for name in ("ANDROID_HOME", "ANDROID_NDK_HOME"):
         if name not in os.environ:
             skip(f"{name} is not set")
     android_app("android", "arm64-v8a")
     apk = android_app("android-x64", "x86_64")
-    print("android: the app is built", flush=True)
+    android_window("phone", "android", "arm64-v8a", "tools/ui/phone")
+    windows = [("phone", "tools/ui/phone", False, WINDOW), ("controls", "tools/ui/controls", True, "test result: ok"),
+               ("todo", "examples/todo", True, "test result: ok")]
+    apks = [android_window(name, "android-x64", "x86_64", package, is_test) for name, package, is_test, _ in windows]
+    print("android: the apps are built", flush=True)
     adb = Path(os.environ["ANDROID_HOME"]) / "platform-tools" / "adb"
     if out(adb, "get-state").stdout.strip() != "device":
         skip("adb finds no phone or emulator")
     if need(adb, "shell", "getprop", "ro.product.cpu.abi").strip() != "x86_64":
         skip("the phone is no emulator on x86-64")
+    for (name, _, is_test, want), window in zip(windows, apks):
+        log = android_start(adb, window, name, want)
+        print(f"android {name}: {log.strip().splitlines()[-1]}", flush=True)
+        if not is_test:
+            picture = subprocess.run([adb, "exec-out", "screencap", "-p"], stdout=subprocess.PIPE, check=True).stdout
+            (OUT / "window.png").write_bytes(picture)
+            for words in ("Add", "OK", "Menu", "File", "About", "OK", "Green", "Red", "Red"):
+                android_tap(adb, words)
+            need(adb, "shell", "am", "force-stop", f"org.example.{name}")
+    android_tls(adb)
     test_all("android-x64")
     need(adb, "install", "-r", apk)
     need(adb, "logcat", "-c")
