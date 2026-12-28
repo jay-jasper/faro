@@ -601,6 +601,8 @@ module.exports = grammar({
         $.index_expression,
         $.try_expression,
         $.identifier,
+        // Names elsewhere, and also before what cannot follow the keyword: `fail.code`, `fail(x)`.
+        prec(1, alias(choice('fail', 'with'), $.identifier)),
         $.self,
         $.integer_literal,
         $.float_literal,
