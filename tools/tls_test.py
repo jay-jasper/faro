@@ -99,9 +99,22 @@ def at(name):
     return f"/data/local/tmp/tls/{name}" if ADB else DIR / name
 
 
+def print_stacks():
+    """Where the program hangs."""
+    if sys.platform == "darwin":
+        pid = subprocess.run(["pgrep", "-n", "tls_peer"], capture_output=True, text=True).stdout.strip()
+        print(f"process {pid or 'not there'}", subprocess.run(["sample", pid, "1"], capture_output=True, text=True).stdout[:12000], flush=True)
+
+
 def peer(*args, timeout=40):
-    p = subprocess.run([*PEER, *map(str, args)], capture_output=True, encoding="utf-8", timeout=timeout)
-    return p.stdout.strip() + p.stderr
+    p = subprocess.Popen([*PEER, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print_stacks()
+        p.kill()
+        raise
+    return out.strip() + err
 
 
 def context(version, server=False):
@@ -190,9 +203,7 @@ class Server:
         self.said = line
 
     def hangs(self):
-        if sys.platform == "darwin":
-            pid = subprocess.run(["pgrep", "-n", "tls_peer"], capture_output=True, text=True).stdout.strip()
-            print(subprocess.run(["sample", pid, "1"], capture_output=True, text=True).stdout[:12000], flush=True)
+        print_stacks()
         self.p.kill()
 
     def end(self):

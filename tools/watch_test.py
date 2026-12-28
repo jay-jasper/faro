@@ -191,7 +191,9 @@ test_coverage()
 test_run_uses_the_terminal()
 test_full_stack()
 test_profile()
-debuggers = [d for d in ("lldb", "gdb") if shutil.which(d) and subprocess.run([d, "--version"], capture_output=True).returncode == 0]
+# The lldb of FreeBSD knows Lua only.
+PYTHON = {"lldb": ["-b", "-o", "script import sys"], "gdb": ["-batch", "-ex", "python import sys"]}
+debuggers = [d for d in PYTHON if shutil.which(d) and (p := subprocess.run([d, *PYTHON[d]], capture_output=True, text=True)).returncode == 0 and "rror" not in p.stderr]
 for d in debuggers:
     test_debugger(d)
 print(f"watch: debuggers tested: {', '.join(debuggers) or 'none'}")
