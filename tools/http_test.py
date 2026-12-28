@@ -403,11 +403,40 @@ def http2(port):
         assert c.body(1) == b"hello\n"
 
 
+def many(port):
+    """Open connections that say nothing must not cost the others anything."""
+
+    def ask(c, n):
+        begin = time.time()
+        for _ in range(n):
+            c.send(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert c.answer()[2] == b"hello\n"
+        return time.time() - begin
+
+    alone = ask(Client(port), 300)
+    others = []
+    for _ in range(2000):
+        others.append(Client(port))
+        ask(others[-1], 1)
+    beside = ask(Client(port), 300)
+    assert beside < 2 * alone + 0.3, f"300 answers took {alone:.2f} s alone and {beside:.2f} s beside 2000 connections"
+    for c in others:
+        c.sock.close()
+    assert ask(Client(port), 1) < 1
+
+
 def main():
+    try:
+        import resource
+
+        most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        resource.setrlimit(resource.RLIMIT_NOFILE, (5000 if most == resource.RLIM_INFINITY else min(5000, most), most))
+    except ImportError:
+        pass  # Windows has no such limit.
     server = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     port = int(server.stdout.readline())
     try:
-        for part in (http1, slow, http2):
+        for part in (http1, slow, http2, many):
             begin = time.time()
             part(port)
             print(f"{part.__name__}: ok ({time.time() - begin:.1f} s)", flush=True)

@@ -190,8 +190,7 @@ WORK.mkdir(parents=True)
 test_coverage()
 test_run_uses_the_terminal()
 test_full_stack()
-if os.name != "nt":
-    test_profile()
+test_profile()
 debuggers = [d for d in ("lldb", "gdb") if shutil.which(d) and subprocess.run([d, "--version"], capture_output=True).returncode == 0]
 for d in debuggers:
     test_debugger(d)

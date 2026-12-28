@@ -11,7 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-static JNIEnv *env;
+/* A file that uses Java on several threads defines this as `_Thread_local`. */
+#ifndef FARO_JNI_LOCAL
+#define FARO_JNI_LOCAL
+#endif
+static FARO_JNI_LOCAL JNIEnv *env;
 
 /* Java objects that C holds are released together: `JAVA { ... }`, without a jump out of it. */
 static inline bool frame_begin(void) {
@@ -27,7 +31,7 @@ static inline bool frame_end(void) {
 #define JAVA for (bool in_frame = frame_begin(); in_frame; in_frame = frame_end())
 
 /* Unless `may_throw` is on, an exception is a mistake in the file that includes this. */
-static bool may_throw;
+static FARO_JNI_LOCAL bool may_throw;
 
 static inline void check(const char *what) {
     if ((*env)->ExceptionCheck(env) && !may_throw) {

@@ -49,7 +49,7 @@ fn answer(inout x: HttpExchange) uses [Alloc, Async, Clock, Net] {
 }
 
 fn main() uses [Alloc, Async, Clock, Io, Net] {
-    let limits = HttpLimits(head: 8000, idle_ms: 1500, connections: 1000, streams: 100)
+    let limits = HttpLimits(head: 8000, idle_ms: 1500, connections: 3000, streams: 100)
     match http_listen("127.0.0.1", 0, limits) {
         Ok(server) => {
             println(http_port(server).to_string().as_str())

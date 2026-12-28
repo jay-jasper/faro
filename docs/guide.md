@@ -1195,7 +1195,7 @@ See [examples/android_app/](../examples/android_app/) for a whole app.
 faroc build --target=windows -o app.exe examples/csv_cli
 ```
 
-The programs need nothing but Windows. Texts are UTF-8 there too, and paths from `Env.current_dir()` and `Env.temp_dir()` have `/` between their parts, which Windows takes. `Process.exec` starts no `.bat` and `.cmd` files, because their arguments cannot be quoted safely. `--profile` does not work there. The windows of `std/ui` have the light look of Windows, also when the system is dark, and a dangerous button looks like the others.
+The programs need nothing but Windows. Texts are UTF-8 there too, and paths from `Env.current_dir()` and `Env.temp_dir()` have `/` between their parts, which Windows takes. `Process.exec` starts no `.bat` and `.cmd` files, because their arguments cannot be quoted safely. The windows of `std/ui` have the light look of Windows, also when the system is dark, and a dangerous button looks like the others.
 
 ### WebAssembly and native objects (`--emit=wasm`, `wasi`, `arm64-obj`, `x64-obj`, `arm64-elf`, `x64-elf`)
 
@@ -1262,7 +1262,9 @@ aarch64-linux-gnu-gcc -std=c11 -ffreestanding -nostdlib -O2 -mstrict-align -mno-
     -Iruntime/bare -Iruntime -T linker.ld boot.S build/app.c runtime/bare/faro_bare.c -lgcc -o app.elf
 ```
 
-Functions with `@export("name")` or `@interrupt` get a C name, and take and return numbers, `bool`, `char` and raw pointers. They cannot use `Fs`, `Net`, `Io`, `Clock` or another capability that needs an operating system. The boot code has to clear `.bss` and to allow floating-point instructions first. The heap is for one processor, and a function with `@interrupt` cannot use `Alloc`.
+Functions with `@export("name")` or `@interrupt` get a C name, and take and return numbers, `bool`, `char` and raw pointers. They cannot use `Fs`, `Net`, `Io`, `Clock` or another capability that needs an operating system. The boot code has to clear `.bss` and to allow floating-point instructions first. A function with `@interrupt` can use `Alloc`: no interrupt comes while the heap changes. On ARM64, RISC-V in machine mode, Cortex-M and x86-64 the runtime turns them off itself; for others, or with `-DFARO_BARE_OWN`, the program brings `faro_bare_irq_off` and `faro_bare_irq_back` in C.
+
+For several processors, compile the C files and `boot.S` with `-DFARO_BARE_CORES=2`. They share the heap, and the boot code of each one calls `faro_bare_core(n)` first, on ARM64 and RISC-V. The linker script says how much each has for itself, with `__tbss_size = SIZEOF(.tbss);`. On an ARM64 board the MMU and the caches have to be on, or the processors do not see each other's locks. `cores_demo.faro` in the example for ARM64 has it all.
 
 ---
 

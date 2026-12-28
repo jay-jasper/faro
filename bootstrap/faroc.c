@@ -11942,14 +11942,14 @@ FaroStr faro_fn___made_1810(uint32_t v_c);
 bool faro_fn___made_1811(FaroVec v_a, FaroVec v_b);
 FaroVec faro_fn___made_1812(FaroMap v_m);
 FaroVec faro_fn___made_1813(FaroMap v_m);
-FaroUnit faro_fn___task_37003(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all);
-FaroUnit faro_fn___task_37015(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all);
-FaroUnit faro_fn___task_37027(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all);
+FaroUnit faro_fn___task_37002(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all);
+FaroUnit faro_fn___task_37014(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all);
+FaroUnit faro_fn___task_37026(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all);
 FaroOpt_i64 faro_fn___made_1817(FaroStr v_s);
 FaroOpt_u64 faro_fn___made_1818(FaroStr v_s);
-FaroUnit faro_fn___task_37228(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all);
-FaroUnit faro_fn___task_37241(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all);
-FaroUnit faro_fn___task_37254(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all);
+FaroUnit faro_fn___task_37227(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all);
+FaroUnit faro_fn___task_37240(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all);
+FaroUnit faro_fn___task_37253(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all);
 uint64_t faro_fn___made_1822(void);
 bool faro_fn___made_1823(Faro_TcSpan v_a, Faro_TcSpan v_b);
 
@@ -89204,66 +89204,104 @@ FaroStr faro_fn_emit_c11_bare(Faro_Program v_prog, FaroVec v_elide_fns, size_t v
     faro_sb_push_str(&v_sb_4, _t25);
     faro_str_drop(_t25);
     (void)(((FaroUnit){0}));
-    FaroStr _t26 = faro_str_static("extern const size_t faro_heap_size;\nconst size_t faro_heap_size = sizeof(faro_heap);\n\n", (size_t)86);
+    FaroStr _t26 = faro_str_static("extern const size_t faro_heap_size;\nconst size_t faro_heap_size = sizeof(faro_heap);\n", (size_t)85);
     faro_sb_push_str(&v_sb_4, _t26);
     faro_str_drop(_t26);
     (void)(((FaroUnit){0}));
-    FaroVec v_anon_27 = faro_vec_dup(v_prog.f_fns);
-    (void)v_anon_27;
-    for (size_t _t28 = (size_t)0; _t28 < faro_vec_len(v_anon_27); _t28++) {
-        Faro_FnDef v_f_29 = faro_dup_FnDef((*(const Faro_FnDef *)faro_vec_at(v_anon_27, (size_t)(_t28), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14420u)));
-        (void)v_f_29;
-        size_t _t30 = faro_str_len(v_f_29.f_export_name);
-        bool _t31 = ((_t30) == (((size_t)0ULL)));
-        bool _t32 = false;
-        if (_t31) {
-            _t32 = (!(v_f_29.f_is_interrupt));
+    bool v_in_interrupts_27 = false;
+    (void)v_in_interrupts_27;
+    FaroVec v_anon_28 = faro_vec_dup(v_prog.f_fns);
+    (void)v_anon_28;
+    for (size_t _t29 = (size_t)0; _t29 < faro_vec_len(v_anon_28); _t29++) {
+        Faro_FnDef v_f_30 = faro_dup_FnDef((*(const Faro_FnDef *)faro_vec_at(v_anon_28, (size_t)(_t29), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14421u)));
+        (void)v_f_30;
+        bool _t31 = v_in_interrupts_27;
+        bool _t32 = true;
+        if (!_t31) {
+            bool _t33 = v_f_30.f_is_interrupt;
+            bool _t34 = false;
+            if (_t33) {
+                FaroStr _t35 = faro_str_dup(v_f_30.f_uses_caps);
+                FaroStr _t36 = faro_str_static("Alloc", (size_t)5);
+                bool _t37 = faro_fn_chk_has_cap(_t35, _t36);
+                _t34 = _t37;
+            }
+            _t32 = _t34;
         }
-        bool _t33 = _t32;
-        if (_t33) {
-            faro_drop_FnDef(v_f_29);
+        bool _t38 = _t32;
+        v_in_interrupts_27 = _t38;
+        faro_drop_FnDef(v_f_30);
+    }
+    faro_vec_drop(v_anon_28);
+    FaroStr _t40 = faro_str_static("extern const bool faro_heap_in_interrupts;\nconst bool faro_heap_in_interrupts = ", (size_t)80);
+    FaroStr _t41 = ((v_in_interrupts_27) ? faro_str_static("true", 4) : faro_str_static("false", 5));
+    FaroStr _t42 = _t41;
+    FaroStr _t43 = faro_str_static(";\n\n", (size_t)3);
+    FaroVec _t39 = faro_vec_with_capacity(FARO_OPS_str, (size_t)3ULL);
+    faro_vec_add(&_t39, &_t40, sizeof(_t40));
+    faro_vec_add(&_t39, &_t42, sizeof(_t42));
+    faro_vec_add(&_t39, &_t43, sizeof(_t43));
+    FaroStr _t44 = faro_sh_str_concat_vec(_t39);
+    FaroStr _t45 = _t44;
+    faro_sb_push_str(&v_sb_4, _t45);
+    faro_str_drop(_t45);
+    (void)(((FaroUnit){0}));
+    FaroVec v_anon_46 = faro_vec_dup(v_prog.f_fns);
+    (void)v_anon_46;
+    for (size_t _t47 = (size_t)0; _t47 < faro_vec_len(v_anon_46); _t47++) {
+        Faro_FnDef v_f_48 = faro_dup_FnDef((*(const Faro_FnDef *)faro_vec_at(v_anon_46, (size_t)(_t47), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14425u)));
+        (void)v_f_48;
+        size_t _t49 = faro_str_len(v_f_48.f_export_name);
+        bool _t50 = ((_t49) == (((size_t)0ULL)));
+        bool _t51 = false;
+        if (_t50) {
+            _t51 = (!(v_f_48.f_is_interrupt));
+        }
+        bool _t52 = _t51;
+        if (_t52) {
+            faro_drop_FnDef(v_f_48);
             continue;
         }
-        bool _t34 = v_f_29.f_is_interrupt;
-        if (_t34) {
-            FaroStr _t35 = faro_str_static("__attribute__((used)) ", (size_t)22);
-            faro_sb_push_str(&v_sb_4, _t35);
-            faro_str_drop(_t35);
+        bool _t53 = v_f_48.f_is_interrupt;
+        if (_t53) {
+            FaroStr _t54 = faro_str_static("__attribute__((used)) ", (size_t)22);
+            faro_sb_push_str(&v_sb_4, _t54);
+            faro_str_drop(_t54);
             (void)(((FaroUnit){0}));
         }
-        size_t _t36 = faro_str_len(v_f_29.f_section_name);
-        bool _t37 = ((_t36) > (((size_t)0ULL)));
-        if (_t37) {
-            FaroStr _t38 = faro_str_static("__attribute__((section(", (size_t)23);
-            faro_sb_push_str(&v_sb_4, _t38);
-            faro_str_drop(_t38);
+        size_t _t55 = faro_str_len(v_f_48.f_section_name);
+        bool _t56 = ((_t55) > (((size_t)0ULL)));
+        if (_t56) {
+            FaroStr _t57 = faro_str_static("__attribute__((section(", (size_t)23);
+            faro_sb_push_str(&v_sb_4, _t57);
+            faro_str_drop(_t57);
             (void)(((FaroUnit){0}));
-            FaroStr _t39 = faro_str_dup(v_f_29.f_section_name);
-            FaroUnit _t40 = faro_fn_cg_emit_raw_c_str_lit(&v_sb_4, _t39);
-            (void)(_t40);
-            FaroStr _t41 = faro_str_static("))) ", (size_t)4);
-            faro_sb_push_str(&v_sb_4, _t41);
-            faro_str_drop(_t41);
+            FaroStr _t58 = faro_str_dup(v_f_48.f_section_name);
+            FaroUnit _t59 = faro_fn_cg_emit_raw_c_str_lit(&v_sb_4, _t58);
+            (void)(_t59);
+            FaroStr _t60 = faro_str_static("))) ", (size_t)4);
+            faro_sb_push_str(&v_sb_4, _t60);
+            faro_str_drop(_t60);
             (void)(((FaroUnit){0}));
         }
-        Faro_Program _t42 = faro_dup_Program(v_prog);
-        Faro_FnDef _t43 = faro_dup_FnDef(v_f_29);
-        Faro_FnDef _t44 = faro_dup_FnDef(v_f_29);
-        bool _t45 = true;
-        FaroStr _t46 = faro_fn_cg_fn_c_name(_t44, _t45);
-        FaroStr _t47 = _t46;
-        FaroUnit _t48 = faro_fn_cg_emit_c_abi_wrapper(_t42, _t43, _t47, &v_sb_4);
-        (void)(_t48);
-        faro_drop_FnDef(v_f_29);
+        Faro_Program _t61 = faro_dup_Program(v_prog);
+        Faro_FnDef _t62 = faro_dup_FnDef(v_f_48);
+        Faro_FnDef _t63 = faro_dup_FnDef(v_f_48);
+        bool _t64 = true;
+        FaroStr _t65 = faro_fn_cg_fn_c_name(_t63, _t64);
+        FaroStr _t66 = _t65;
+        FaroUnit _t67 = faro_fn_cg_emit_c_abi_wrapper(_t61, _t62, _t66, &v_sb_4);
+        (void)(_t67);
+        faro_drop_FnDef(v_f_48);
     }
-    faro_vec_drop(v_anon_27);
-    FaroStr _t49 = faro_sb_finish(faro_sb_dup(v_sb_4));
-    FaroStr _t50 = _t49;
+    faro_vec_drop(v_anon_46);
+    FaroStr _t68 = faro_sb_finish(faro_sb_dup(v_sb_4));
+    FaroStr _t69 = _t68;
     faro_sb_drop(v_sb_4);
     faro_drop_CgWatch(v_watch_1);
     faro_vec_drop(v_elide_fns);
     faro_drop_Program(v_prog);
-    return _t50;
+    return _t69;
 }
 
 FaroStr faro_fn_cg_bare_problem(Faro_Program v_prog) {
@@ -89279,7 +89317,7 @@ FaroStr faro_fn_cg_bare_problem(Faro_Program v_prog) {
     FaroVec v_anon_4 = faro_vec_dup(v_prog.f_fns);
     (void)v_anon_4;
     for (size_t _t5 = (size_t)0; _t5 < faro_vec_len(v_anon_4); _t5++) {
-        Faro_FnDef v_f_6 = faro_dup_FnDef((*(const Faro_FnDef *)faro_vec_at(v_anon_4, (size_t)(_t5), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14442u)));
+        Faro_FnDef v_f_6 = faro_dup_FnDef((*(const Faro_FnDef *)faro_vec_at(v_anon_4, (size_t)(_t5), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14447u)));
         (void)v_f_6;
         size_t _t7 = faro_str_len(v_f_6.f_export_name);
         bool _t8 = ((_t7) == (((size_t)0ULL)));
@@ -89299,7 +89337,7 @@ FaroStr faro_fn_cg_bare_problem(Faro_Program v_prog) {
         }
         FaroStr _t14 = faro_str_dup(v_f_6.f_file_name);
         FaroStr _t15 = faro_str_static(":", (size_t)1);
-        FaroStr _t16 = faro_str_from_i64((int64_t)(faro_add_i64((v_f_6.f_decl_line), (((int64_t)1LL)), "compiler/faroc/src/codegen.faro", 14446u)));
+        FaroStr _t16 = faro_str_from_i64((int64_t)(faro_add_i64((v_f_6.f_decl_line), (((int64_t)1LL)), "compiler/faroc/src/codegen.faro", 14451u)));
         FaroStr _t17 = _t16;
         FaroStr _t18 = faro_str_static(": `", (size_t)3);
         FaroStr _t19 = faro_str_dup(v_f_6.f_name);
@@ -89342,75 +89380,50 @@ FaroStr faro_fn_cg_bare_problem(Faro_Program v_prog) {
         FaroVec v_anon_36 = _t35;
         (void)v_anon_36;
         for (size_t _t37 = (size_t)0; _t37 < faro_vec_len(v_anon_36); _t37++) {
-            FaroStr v_cap_38 = faro_str_dup((*(const FaroStr *)faro_vec_at(v_anon_36, (size_t)(_t37), sizeof(FaroStr), "compiler/faroc/src/codegen.faro", 14450u)));
+            FaroStr v_cap_38 = faro_str_dup((*(const FaroStr *)faro_vec_at(v_anon_36, (size_t)(_t37), sizeof(FaroStr), "compiler/faroc/src/codegen.faro", 14455u)));
             (void)v_cap_38;
-            bool _t39 = v_f_6.f_is_interrupt;
-            bool _t40 = false;
-            if (_t39) {
-                FaroStr _t41 = faro_str_dup(v_cap_38);
-                FaroStr _t42 = faro_str_static("Alloc", (size_t)5);
-                bool _t43 = faro_fn_ast_str_eq(_t41, _t42);
-                _t40 = _t43;
-            }
-            bool _t44 = _t40;
-            if (_t44) {
-                FaroStr _t46 = faro_str_dup(v_at_22);
-                FaroStr _t47 = faro_str_static(" uses Alloc, but an interrupt can come while the heap is being changed", (size_t)70);
-                FaroVec _t45 = faro_vec_with_capacity(FARO_OPS_str, (size_t)2ULL);
-                faro_vec_add(&_t45, &_t46, sizeof(_t46));
-                faro_vec_add(&_t45, &_t47, sizeof(_t47));
-                FaroStr _t48 = faro_sh_str_concat_vec(_t45);
-                FaroStr _t49 = _t48;
+            FaroStr _t40 = faro_str_static("Async", (size_t)5);
+            FaroStr _t41 = faro_str_static("Clock", (size_t)5);
+            FaroStr _t42 = faro_str_static("Env", (size_t)3);
+            FaroStr _t43 = faro_str_static("Fs", (size_t)2);
+            FaroStr _t44 = faro_str_static("Io", (size_t)2);
+            FaroStr _t45 = faro_str_static("Net", (size_t)3);
+            FaroStr _t46 = faro_str_static("Process", (size_t)7);
+            FaroStr _t47 = faro_str_static("Rand", (size_t)4);
+            FaroStr _t48 = faro_str_static("Ui", (size_t)2);
+            FaroVec _t39 = faro_vec_with_capacity(FARO_OPS_String, (size_t)9ULL);
+            faro_vec_add(&_t39, &_t40, sizeof(_t40));
+            faro_vec_add(&_t39, &_t41, sizeof(_t41));
+            faro_vec_add(&_t39, &_t42, sizeof(_t42));
+            faro_vec_add(&_t39, &_t43, sizeof(_t43));
+            faro_vec_add(&_t39, &_t44, sizeof(_t44));
+            faro_vec_add(&_t39, &_t45, sizeof(_t45));
+            faro_vec_add(&_t39, &_t46, sizeof(_t46));
+            faro_vec_add(&_t39, &_t47, sizeof(_t47));
+            faro_vec_add(&_t39, &_t48, sizeof(_t48));
+            FaroVec _t49 = _t39;
+            FaroStr _t50 = faro_str_dup(v_cap_38);
+            int64_t _t51 = faro_fn_ast_index_of(_t49, _t50);
+            bool _t52 = ((_t51) >= (((int64_t)0LL)));
+            if (_t52) {
+                FaroStr _t54 = faro_str_dup(v_at_22);
+                FaroStr _t55 = faro_str_static(" uses ", (size_t)6);
+                FaroStr _t56 = faro_str_dup(v_cap_38);
+                FaroStr _t57 = faro_str_static(", which needs an operating system", (size_t)33);
+                FaroVec _t53 = faro_vec_with_capacity(FARO_OPS_str, (size_t)4ULL);
+                faro_vec_add(&_t53, &_t54, sizeof(_t54));
+                faro_vec_add(&_t53, &_t55, sizeof(_t55));
+                faro_vec_add(&_t53, &_t56, sizeof(_t56));
+                faro_vec_add(&_t53, &_t57, sizeof(_t57));
+                FaroStr _t58 = faro_sh_str_concat_vec(_t53);
+                FaroStr _t59 = _t58;
                 faro_str_drop(v_cap_38);
                 faro_vec_drop(v_anon_36);
                 faro_str_drop(v_at_22);
                 faro_drop_FnDef(v_f_6);
                 faro_vec_drop(v_anon_4);
                 faro_drop_Program(v_prog);
-                return _t49;
-            }
-            FaroStr _t51 = faro_str_static("Async", (size_t)5);
-            FaroStr _t52 = faro_str_static("Clock", (size_t)5);
-            FaroStr _t53 = faro_str_static("Env", (size_t)3);
-            FaroStr _t54 = faro_str_static("Fs", (size_t)2);
-            FaroStr _t55 = faro_str_static("Io", (size_t)2);
-            FaroStr _t56 = faro_str_static("Net", (size_t)3);
-            FaroStr _t57 = faro_str_static("Process", (size_t)7);
-            FaroStr _t58 = faro_str_static("Rand", (size_t)4);
-            FaroStr _t59 = faro_str_static("Ui", (size_t)2);
-            FaroVec _t50 = faro_vec_with_capacity(FARO_OPS_String, (size_t)9ULL);
-            faro_vec_add(&_t50, &_t51, sizeof(_t51));
-            faro_vec_add(&_t50, &_t52, sizeof(_t52));
-            faro_vec_add(&_t50, &_t53, sizeof(_t53));
-            faro_vec_add(&_t50, &_t54, sizeof(_t54));
-            faro_vec_add(&_t50, &_t55, sizeof(_t55));
-            faro_vec_add(&_t50, &_t56, sizeof(_t56));
-            faro_vec_add(&_t50, &_t57, sizeof(_t57));
-            faro_vec_add(&_t50, &_t58, sizeof(_t58));
-            faro_vec_add(&_t50, &_t59, sizeof(_t59));
-            FaroVec _t60 = _t50;
-            FaroStr _t61 = faro_str_dup(v_cap_38);
-            int64_t _t62 = faro_fn_ast_index_of(_t60, _t61);
-            bool _t63 = ((_t62) >= (((int64_t)0LL)));
-            if (_t63) {
-                FaroStr _t65 = faro_str_dup(v_at_22);
-                FaroStr _t66 = faro_str_static(" uses ", (size_t)6);
-                FaroStr _t67 = faro_str_dup(v_cap_38);
-                FaroStr _t68 = faro_str_static(", which needs an operating system", (size_t)33);
-                FaroVec _t64 = faro_vec_with_capacity(FARO_OPS_str, (size_t)4ULL);
-                faro_vec_add(&_t64, &_t65, sizeof(_t65));
-                faro_vec_add(&_t64, &_t66, sizeof(_t66));
-                faro_vec_add(&_t64, &_t67, sizeof(_t67));
-                faro_vec_add(&_t64, &_t68, sizeof(_t68));
-                FaroStr _t69 = faro_sh_str_concat_vec(_t64);
-                FaroStr _t70 = _t69;
-                faro_str_drop(v_cap_38);
-                faro_vec_drop(v_anon_36);
-                faro_str_drop(v_at_22);
-                faro_drop_FnDef(v_f_6);
-                faro_vec_drop(v_anon_4);
-                faro_drop_Program(v_prog);
-                return _t70;
+                return _t59;
             }
             faro_str_drop(v_cap_38);
         }
@@ -89419,9 +89432,9 @@ FaroStr faro_fn_cg_bare_problem(Faro_Program v_prog) {
         faro_drop_FnDef(v_f_6);
     }
     faro_vec_drop(v_anon_4);
-    FaroStr _t71 = faro_str_static("", (size_t)0);
+    FaroStr _t60 = faro_str_static("", (size_t)0);
     faro_drop_Program(v_prog);
-    return _t71;
+    return _t60;
 }
 
 FaroStr faro_fn_emit_c11_freestanding(Faro_Program v_prog) {
@@ -89645,7 +89658,7 @@ bool faro_fn_cg_c_abi_sig_valid(Faro_Program v_prog, Faro_FnDef v_fdef) {
         if (!_t10) {
             break;
         }
-        const Faro_ParamDef *_t11 = (const Faro_ParamDef *)faro_vec_at(v_prog.f_params, (size_t)(faro_usize_from_i64((int64_t)(faro_add_i64((v_fdef.f_param_start), (v_i_9), "compiler/faroc/src/codegen.faro", 14523u)))), sizeof(Faro_ParamDef), "compiler/faroc/src/codegen.faro", 14523u);
+        const Faro_ParamDef *_t11 = (const Faro_ParamDef *)faro_vec_at(v_prog.f_params, (size_t)(faro_usize_from_i64((int64_t)(faro_add_i64((v_fdef.f_param_start), (v_i_9), "compiler/faroc/src/codegen.faro", 14525u)))), sizeof(Faro_ParamDef), "compiler/faroc/src/codegen.faro", 14525u);
         Faro_ParamDef v_p_12 = (*_t11);
         (void)v_p_12;
         Faro_TypeRef _t13 = faro_dup_TypeRef(v_p_12.f_ty);
@@ -89670,7 +89683,7 @@ bool faro_fn_cg_c_abi_sig_valid(Faro_Program v_prog, Faro_FnDef v_fdef) {
             faro_drop_Program(v_prog);
             return _t23;
         }
-        int64_t _t24 = faro_add_i64((v_i_9), (((int64_t)1LL)), "compiler/faroc/src/codegen.faro", 14527u);
+        int64_t _t24 = faro_add_i64((v_i_9), (((int64_t)1LL)), "compiler/faroc/src/codegen.faro", 14529u);
         v_i_9 = _t24;
     }
     bool _t25 = true;
@@ -89830,7 +89843,7 @@ FaroStr faro_fn_cg_c_abi_header_guard(FaroStr v_prefix) {
         if (!_t8) {
             break;
         }
-        uint8_t _t9 = faro_str_byte_at(v_eff_0, (size_t)(v_i_6), "compiler/faroc/src/codegen.faro", 14574u);
+        uint8_t _t9 = faro_str_byte_at(v_eff_0, (size_t)(v_i_6), "compiler/faroc/src/codegen.faro", 14576u);
         uint8_t v_b_10 = _t9;
         (void)v_b_10;
         bool _t11 = ((v_b_10) >= (((uint8_t)97U)));
@@ -89840,7 +89853,7 @@ FaroStr faro_fn_cg_c_abi_header_guard(FaroStr v_prefix) {
         }
         bool _t13 = _t12;
         if (_t13) {
-            faro_sb_push_byte(&v_sb_5, (uint8_t)(faro_sub_u8((v_b_10), (((uint8_t)32U)), "compiler/faroc/src/codegen.faro", 14576u)));
+            faro_sb_push_byte(&v_sb_5, (uint8_t)(faro_sub_u8((v_b_10), (((uint8_t)32U)), "compiler/faroc/src/codegen.faro", 14578u)));
             (void)(((FaroUnit){0}));
         } else {
             bool _t14 = ((v_b_10) >= (((uint8_t)65U)));
@@ -89872,7 +89885,7 @@ FaroStr faro_fn_cg_c_abi_header_guard(FaroStr v_prefix) {
                 (void)(((FaroUnit){0}));
             }
         }
-        size_t _t23 = faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/codegen.faro", 14582u);
+        size_t _t23 = faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/codegen.faro", 14584u);
         v_i_6 = _t23;
     }
     FaroStr _t24 = faro_str_static("_API_H", (size_t)6);
@@ -89886,13 +89899,13 @@ FaroStr faro_fn_cg_c_abi_header_guard(FaroStr v_prefix) {
     bool _t28 = ((_t27) > (((size_t)0ULL)));
     bool _t29 = false;
     if (_t28) {
-        uint8_t _t30 = faro_str_byte_at(v_raw_26, (size_t)(((size_t)0ULL)), "compiler/faroc/src/codegen.faro", 14586u);
+        uint8_t _t30 = faro_str_byte_at(v_raw_26, (size_t)(((size_t)0ULL)), "compiler/faroc/src/codegen.faro", 14588u);
         _t29 = ((_t30) >= (((uint8_t)48U)));
     }
     bool _t31 = _t29;
     bool _t32 = false;
     if (_t31) {
-        uint8_t _t33 = faro_str_byte_at(v_raw_26, (size_t)(((size_t)0ULL)), "compiler/faroc/src/codegen.faro", 14586u);
+        uint8_t _t33 = faro_str_byte_at(v_raw_26, (size_t)(((size_t)0ULL)), "compiler/faroc/src/codegen.faro", 14588u);
         _t32 = ((_t33) <= (((uint8_t)57U)));
     }
     bool _t34 = _t32;
@@ -90215,7 +90228,7 @@ FaroUnit faro_fn_cg_emit_c_abi_sig(Faro_Program v_prog, Faro_FnDef v_fdef, FaroS
                 faro_str_drop(_t22);
                 (void)(((FaroUnit){0}));
             }
-            const Faro_ParamDef *_t23 = (const Faro_ParamDef *)faro_vec_at(v_prog.f_params, (size_t)(faro_usize_from_i64((int64_t)(faro_add_i64((v_fdef.f_param_start), (v_i_19), "compiler/faroc/src/codegen.faro", 14616u)))), sizeof(Faro_ParamDef), "compiler/faroc/src/codegen.faro", 14616u);
+            const Faro_ParamDef *_t23 = (const Faro_ParamDef *)faro_vec_at(v_prog.f_params, (size_t)(faro_usize_from_i64((int64_t)(faro_add_i64((v_fdef.f_param_start), (v_i_19), "compiler/faroc/src/codegen.faro", 14618u)))), sizeof(Faro_ParamDef), "compiler/faroc/src/codegen.faro", 14618u);
             Faro_ParamDef v_p_24 = (*_t23);
             (void)v_p_24;
             Faro_Program _t25 = faro_dup_Program(v_prog);
@@ -90256,7 +90269,7 @@ FaroUnit faro_fn_cg_emit_c_abi_sig(Faro_Program v_prog, Faro_FnDef v_fdef, FaroS
             FaroStr _t42 = faro_str_dup(v_p_24.f_name);
             FaroUnit _t43 = faro_fn_cg_c_abi_param_safe(_t42, v_sb);
             (void)(_t43);
-            int64_t _t44 = faro_add_i64((v_i_19), (((int64_t)1LL)), "compiler/faroc/src/codegen.faro", 14625u);
+            int64_t _t44 = faro_add_i64((v_i_19), (((int64_t)1LL)), "compiler/faroc/src/codegen.faro", 14627u);
             v_i_19 = _t44;
             faro_str_drop(v_pc_37);
         }
@@ -90346,7 +90359,7 @@ FaroStr faro_fn_emit_c_abi_header(Faro_Program v_prog, FaroStr v_prefix) {
         if (!_t21) {
             break;
         }
-        const Faro_FnDef *_t22 = (const Faro_FnDef *)faro_vec_at(v_prog.f_fns, (size_t)(v_i_19), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14651u);
+        const Faro_FnDef *_t22 = (const Faro_FnDef *)faro_vec_at(v_prog.f_fns, (size_t)(v_i_19), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14653u);
         Faro_FnDef v_fdef_23 = (*_t22);
         (void)v_fdef_23;
         Faro_Program _t24 = faro_dup_Program(v_prog);
@@ -90368,7 +90381,7 @@ FaroStr faro_fn_emit_c_abi_header(Faro_Program v_prog, FaroStr v_prefix) {
             faro_str_drop(_t35);
             (void)(((FaroUnit){0}));
         }
-        size_t _t36 = faro_add_usize((v_i_19), (((size_t)1ULL)), "compiler/faroc/src/codegen.faro", 14657u);
+        size_t _t36 = faro_add_usize((v_i_19), (((size_t)1ULL)), "compiler/faroc/src/codegen.faro", 14659u);
         v_i_19 = _t36;
         faro_str_drop(v_exp_28);
     }
@@ -90495,7 +90508,7 @@ FaroUnit faro_fn_cg_emit_c_abi_wrapper(Faro_Program v_prog, Faro_FnDef v_fdef, F
             faro_str_drop(_t29);
             (void)(((FaroUnit){0}));
         }
-        const Faro_ParamDef *_t30 = (const Faro_ParamDef *)faro_vec_at(v_prog.f_params, (size_t)(faro_usize_from_i64((int64_t)(faro_add_i64((v_fdef.f_param_start), (v_pi_26), "compiler/faroc/src/codegen.faro", 14694u)))), sizeof(Faro_ParamDef), "compiler/faroc/src/codegen.faro", 14694u);
+        const Faro_ParamDef *_t30 = (const Faro_ParamDef *)faro_vec_at(v_prog.f_params, (size_t)(faro_usize_from_i64((int64_t)(faro_add_i64((v_fdef.f_param_start), (v_pi_26), "compiler/faroc/src/codegen.faro", 14696u)))), sizeof(Faro_ParamDef), "compiler/faroc/src/codegen.faro", 14696u);
         Faro_ParamDef v_p_31 = (*_t30);
         (void)v_p_31;
         Faro_Program _t32 = faro_dup_Program(v_prog);
@@ -90534,7 +90547,7 @@ FaroUnit faro_fn_cg_emit_c_abi_wrapper(Faro_Program v_prog, Faro_FnDef v_fdef, F
             faro_str_drop(_t56);
             (void)(((FaroUnit){0}));
         }
-        int64_t _t57 = faro_add_i64((v_pi_26), (((int64_t)1LL)), "compiler/faroc/src/codegen.faro", 14702u);
+        int64_t _t57 = faro_add_i64((v_pi_26), (((int64_t)1LL)), "compiler/faroc/src/codegen.faro", 14704u);
         v_pi_26 = _t57;
     }
     bool _t58 = v_ret_ptr_11;
@@ -90596,7 +90609,7 @@ FaroStr faro_fn_emit_c_abi_library_c(Faro_Program v_prog, FaroStr v_prefix) {
         if (!_t22) {
             break;
         }
-        const Faro_FnDef *_t23 = (const Faro_FnDef *)faro_vec_at(v_prog.f_fns, (size_t)(v_i_20), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14716u);
+        const Faro_FnDef *_t23 = (const Faro_FnDef *)faro_vec_at(v_prog.f_fns, (size_t)(v_i_20), sizeof(Faro_FnDef), "compiler/faroc/src/codegen.faro", 14718u);
         Faro_FnDef v_fdef_24 = (*_t23);
         (void)v_fdef_24;
         Faro_Program _t25 = faro_dup_Program(v_prog);
@@ -90614,7 +90627,7 @@ FaroStr faro_fn_emit_c_abi_library_c(Faro_Program v_prog, FaroStr v_prefix) {
             FaroUnit _t35 = faro_fn_cg_emit_c_abi_wrapper(_t32, _t33, _t34, &v_sb_17);
             (void)(_t35);
         }
-        size_t _t36 = faro_add_usize((v_i_20), (((size_t)1ULL)), "compiler/faroc/src/codegen.faro", 14721u);
+        size_t _t36 = faro_add_usize((v_i_20), (((size_t)1ULL)), "compiler/faroc/src/codegen.faro", 14723u);
         v_i_20 = _t36;
         faro_str_drop(v_exp_29);
     }
@@ -92563,11 +92576,11 @@ FaroVec faro_fn_chk_inside(Faro_Program v_prog, FaroStr v_t, bool v_all) {
     FaroVec v_anon_76 = faro_vec_dup(v_ranges_44);
     (void)v_anon_76;
     for (size_t _t77 = (size_t)0; _t77 < faro_vec_len(v_anon_76); _t77++) {
-        Faro_Tuple2__i64__i64 v___item14153_78 = faro_dup_Tuple2__i64__i64((*(const Faro_Tuple2__i64__i64 *)faro_vec_at(v_anon_76, (size_t)(_t77), sizeof(Faro_Tuple2__i64__i64), "compiler/faroc/src/checker.faro", 552u)));
-        (void)v___item14153_78;
-        int64_t v_start_79 = v___item14153_78.f_f0;
+        Faro_Tuple2__i64__i64 v___item14155_78 = faro_dup_Tuple2__i64__i64((*(const Faro_Tuple2__i64__i64 *)faro_vec_at(v_anon_76, (size_t)(_t77), sizeof(Faro_Tuple2__i64__i64), "compiler/faroc/src/checker.faro", 552u)));
+        (void)v___item14155_78;
+        int64_t v_start_79 = v___item14155_78.f_f0;
         (void)v_start_79;
-        int64_t v_len_80 = v___item14153_78.f_f1;
+        int64_t v_len_80 = v___item14155_78.f_f1;
         (void)v_len_80;
         FaroVec _t81 = faro_vec_new(FARO_OPS_String);
         FaroVec v_tys_82 = _t81;
@@ -92616,7 +92629,7 @@ FaroVec faro_fn_chk_inside(Faro_Program v_prog, FaroStr v_t, bool v_all) {
         faro_vec_add(&v_out_7, &_t106, sizeof(FaroVec));
         (void)(((FaroUnit){0}));
         faro_vec_drop(v_tys_82);
-        faro_drop_Tuple2__i64__i64(v___item14153_78);
+        faro_drop_Tuple2__i64__i64(v___item14155_78);
     }
     faro_vec_drop(v_anon_76);
     FaroVec _t107 = faro_vec_dup(v_out_7);
@@ -94519,20 +94532,20 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
     FaroVec v_anon_16 = faro_vec_dup(v_r.f_types);
     (void)v_anon_16;
     for (size_t _t17 = (size_t)0; _t17 < faro_vec_len(v_anon_16); _t17++) {
-        Faro_Tuple2__str__TypeRef v___item14462_18 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_16, (size_t)(_t17), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/checker.faro", 1057u)));
-        (void)v___item14462_18;
-        FaroStr v_item_19 = v___item14462_18.f_f0;
+        Faro_Tuple2__str__TypeRef v___item14464_18 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_16, (size_t)(_t17), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/checker.faro", 1057u)));
+        (void)v___item14464_18;
+        FaroStr v_item_19 = v___item14464_18.f_f0;
         (void)v_item_19;
-        Faro_TypeRef v_ty_20 = v___item14462_18.f_f1;
+        Faro_TypeRef v_ty_20 = v___item14464_18.f_f1;
         (void)v_ty_20;
         bool v_is_there_21 = false;
         (void)v_is_there_21;
         FaroVec v_anon_22 = faro_vec_dup(v_t.f_types);
         (void)v_anon_22;
         for (size_t _t23 = (size_t)0; _t23 < faro_vec_len(v_anon_22); _t23++) {
-            Faro_Tuple2__str__str v___item14463_24 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_22, (size_t)(_t23), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/checker.faro", 1059u)));
-            (void)v___item14463_24;
-            FaroStr v_name_25 = v___item14463_24.f_f0;
+            Faro_Tuple2__str__str v___item14465_24 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_22, (size_t)(_t23), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/checker.faro", 1059u)));
+            (void)v___item14465_24;
+            FaroStr v_name_25 = v___item14465_24.f_f0;
             (void)v_name_25;
             bool _t26 = v_is_there_21;
             bool _t27 = true;
@@ -94541,7 +94554,7 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
             }
             bool _t28 = _t27;
             v_is_there_21 = _t28;
-            faro_drop_Tuple2__str__str(v___item14463_24);
+            faro_drop_Tuple2__str__str(v___item14465_24);
         }
         faro_vec_drop(v_anon_22);
         bool _t29 = (!(v_is_there_21));
@@ -94559,7 +94572,7 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
             faro_vec_add(&_t30, &_t35, sizeof(_t35));
             FaroStr _t36 = faro_sh_str_concat_vec(_t30);
             FaroStr _t37 = _t36;
-            faro_drop_Tuple2__str__TypeRef(v___item14462_18);
+            faro_drop_Tuple2__str__TypeRef(v___item14464_18);
             faro_vec_drop(v_anon_16);
             faro_vec_drop(v_seen_15);
             faro_vec_drop(v_known_0);
@@ -94588,7 +94601,7 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
             faro_vec_add(&_t42, &_t48, sizeof(_t48));
             FaroStr _t49 = faro_sh_str_concat_vec(_t42);
             FaroStr _t50 = _t49;
-            faro_drop_Tuple2__str__TypeRef(v___item14462_18);
+            faro_drop_Tuple2__str__TypeRef(v___item14464_18);
             faro_vec_drop(v_anon_16);
             faro_vec_drop(v_seen_15);
             faro_vec_drop(v_known_0);
@@ -94610,7 +94623,7 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
         if (_t57) {
             FaroStr _t58 = faro_str_dup(v_bad_56);
             faro_str_drop(v_bad_56);
-            faro_drop_Tuple2__str__TypeRef(v___item14462_18);
+            faro_drop_Tuple2__str__TypeRef(v___item14464_18);
             faro_vec_drop(v_anon_16);
             faro_vec_drop(v_seen_15);
             faro_vec_drop(v_known_0);
@@ -94627,9 +94640,9 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
             FaroVec v_anon_62 = faro_vec_dup(v_other_61.f_types);
             (void)v_anon_62;
             for (size_t _t63 = (size_t)0; _t63 < faro_vec_len(v_anon_62); _t63++) {
-                Faro_Tuple2__str__TypeRef v___item14474_64 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_62, (size_t)(_t63), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/checker.faro", 1074u)));
-                (void)v___item14474_64;
-                FaroStr v_name_65 = v___item14474_64.f_f0;
+                Faro_Tuple2__str__TypeRef v___item14476_64 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_62, (size_t)(_t63), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/checker.faro", 1074u)));
+                (void)v___item14476_64;
+                FaroStr v_name_65 = v___item14476_64.f_f0;
                 (void)v_name_65;
                 bool _t66 = faro_sh_str_eq(faro_str_dup(v_name_65), faro_str_dup(v_item_19));
                 bool _t67 = false;
@@ -94662,12 +94675,12 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
                     faro_vec_add(&_t71, &_t79, sizeof(_t79));
                     FaroStr _t80 = faro_sh_str_concat_vec(_t71);
                     FaroStr _t81 = _t80;
-                    faro_drop_Tuple2__str__TypeRef(v___item14474_64);
+                    faro_drop_Tuple2__str__TypeRef(v___item14476_64);
                     faro_vec_drop(v_anon_62);
                     faro_drop_ImplTraitRecord(v_other_61);
                     faro_vec_drop(v_anon_59);
                     faro_str_drop(v_bad_56);
-                    faro_drop_Tuple2__str__TypeRef(v___item14462_18);
+                    faro_drop_Tuple2__str__TypeRef(v___item14464_18);
                     faro_vec_drop(v_anon_16);
                     faro_vec_drop(v_seen_15);
                     faro_vec_drop(v_known_0);
@@ -94676,22 +94689,22 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
                     faro_drop_Program(v_prog);
                     return _t81;
                 }
-                faro_drop_Tuple2__str__TypeRef(v___item14474_64);
+                faro_drop_Tuple2__str__TypeRef(v___item14476_64);
             }
             faro_vec_drop(v_anon_62);
             faro_drop_ImplTraitRecord(v_other_61);
         }
         faro_vec_drop(v_anon_59);
         faro_str_drop(v_bad_56);
-        faro_drop_Tuple2__str__TypeRef(v___item14462_18);
+        faro_drop_Tuple2__str__TypeRef(v___item14464_18);
     }
     faro_vec_drop(v_anon_16);
     FaroVec v_anon_82 = faro_vec_dup(v_t.f_types);
     (void)v_anon_82;
     for (size_t _t83 = (size_t)0; _t83 < faro_vec_len(v_anon_82); _t83++) {
-        Faro_Tuple2__str__str v___item14482_84 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_82, (size_t)(_t83), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/checker.faro", 1081u)));
-        (void)v___item14482_84;
-        FaroStr v_name_85 = v___item14482_84.f_f0;
+        Faro_Tuple2__str__str v___item14484_84 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_82, (size_t)(_t83), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/checker.faro", 1081u)));
+        (void)v___item14484_84;
+        FaroStr v_name_85 = v___item14484_84.f_f0;
         (void)v_name_85;
         FaroVec _t86 = faro_vec_dup(v_seen_15);
         FaroStr _t87 = faro_str_dup(v_name_85);
@@ -94719,7 +94732,7 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
             faro_vec_add(&_t90, &_t99, sizeof(_t99));
             FaroStr _t100 = faro_sh_str_concat_vec(_t90);
             FaroStr _t101 = _t100;
-            faro_drop_Tuple2__str__str(v___item14482_84);
+            faro_drop_Tuple2__str__str(v___item14484_84);
             faro_vec_drop(v_anon_82);
             faro_vec_drop(v_seen_15);
             faro_vec_drop(v_known_0);
@@ -94728,7 +94741,7 @@ FaroStr faro_fn_chk_types_of_impl(Faro_Program v_prog, Faro_ImplTraitRecord v_r,
             faro_drop_Program(v_prog);
             return _t101;
         }
-        faro_drop_Tuple2__str__str(v___item14482_84);
+        faro_drop_Tuple2__str__str(v___item14484_84);
     }
     faro_vec_drop(v_anon_82);
     FaroStr _t102 = faro_str_static("", (size_t)0);
@@ -94873,11 +94886,11 @@ FaroStr faro_fn_chk_other_signature(Faro_Program v_prog, Faro_ImplTraitRecord v_
     FaroVec v_anon_69 = faro_vec_dup(v_r.f_types);
     (void)v_anon_69;
     for (size_t _t70 = (size_t)0; _t70 < faro_vec_len(v_anon_69); _t70++) {
-        Faro_Tuple2__str__TypeRef v___item14499_71 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_69, (size_t)(_t70), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/checker.faro", 1106u)));
-        (void)v___item14499_71;
-        FaroStr v_item_72 = v___item14499_71.f_f0;
+        Faro_Tuple2__str__TypeRef v___item14501_71 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_69, (size_t)(_t70), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/checker.faro", 1106u)));
+        (void)v___item14501_71;
+        FaroStr v_item_72 = v___item14501_71.f_f0;
         (void)v_item_72;
-        Faro_TypeRef v_ty_73 = v___item14499_71.f_f1;
+        Faro_TypeRef v_ty_73 = v___item14501_71.f_f1;
         (void)v_ty_73;
         FaroStr _t74 = faro_str_static("Self", (size_t)4);
         FaroStr _t75 = faro_str_dup(v_item_72);
@@ -94891,7 +94904,7 @@ FaroStr faro_fn_chk_other_signature(Faro_Program v_prog, Faro_ImplTraitRecord v_
         FaroStr _t81 = _t80;
         faro_vec_add(&v_tys_68, &_t81, sizeof(FaroStr));
         (void)(((FaroUnit){0}));
-        faro_drop_Tuple2__str__TypeRef(v___item14499_71);
+        faro_drop_Tuple2__str__TypeRef(v___item14501_71);
     }
     faro_vec_drop(v_anon_69);
     int64_t _t82 = ((int64_t)0LL);
@@ -107105,11 +107118,11 @@ FaroUnit faro_fn_el_prelude(Faro_Program * restrict v_prog) {
     FaroVec v_anon_12 = _t11;
     (void)v_anon_12;
     for (size_t _t13 = (size_t)0; _t13 < faro_vec_len(v_anon_12); _t13++) {
-        Faro_Tuple3__str__str__str v___item16314_14 = faro_dup_Tuple3__str__str__str((*(const Faro_Tuple3__str__str__str *)faro_vec_at(v_anon_12, (size_t)(_t13), sizeof(Faro_Tuple3__str__str__str), "compiler/faroc/src/elab.faro", 109u)));
-        (void)v___item16314_14;
-        FaroStr v_name_15 = v___item16314_14.f_f0;
+        Faro_Tuple3__str__str__str v___item16316_14 = faro_dup_Tuple3__str__str__str((*(const Faro_Tuple3__str__str__str *)faro_vec_at(v_anon_12, (size_t)(_t13), sizeof(Faro_Tuple3__str__str__str), "compiler/faroc/src/elab.faro", 109u)));
+        (void)v___item16316_14;
+        FaroStr v_name_15 = v___item16316_14.f_f0;
         (void)v_name_15;
-        FaroStr v_method_16 = v___item16314_14.f_f1;
+        FaroStr v_method_16 = v___item16316_14.f_f1;
         (void)v_method_16;
         bool _t17 = faro_sh_str_eq(faro_str_dup(v_name_15), faro_str_static("Eq", (size_t)2));
         FaroStr _t18 = {0};
@@ -107164,7 +107177,7 @@ FaroUnit faro_fn_el_prelude(Faro_Program * restrict v_prog) {
         FaroUnit _t42 = faro_fn_el_add(v_prog, _t25, _t41);
         (void)(_t42);
         faro_str_drop(v_ret_24);
-        faro_drop_Tuple3__str__str__str(v___item16314_14);
+        faro_drop_Tuple3__str__str__str(v___item16316_14);
     }
     faro_vec_drop(v_anon_12);
     FaroStr _t43 = faro_str_static("Signal,Ui", (size_t)9);
@@ -110133,11 +110146,11 @@ FaroUnit faro_fn_el_apply(Faro_Program * restrict v_prog, FaroVec v_names, FaroV
             const Faro_ImplTraitRecord *_t65 = (const Faro_ImplTraitRecord *)faro_vec_at((*v_prog).f_impl_traits, (size_t)(v_ii_51), sizeof(Faro_ImplTraitRecord), "compiler/faroc/src/elab.faro", 803u);
             const Faro_Tuple2__str__TypeRef *_t66 = (const Faro_Tuple2__str__TypeRef *)faro_vec_at((*_t65).f_types, (size_t)(v_k_64), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/elab.faro", 803u);
             Faro_Tuple2__str__TypeRef _t67 = faro_dup_Tuple2__str__TypeRef((*_t66));
-            Faro_Tuple2__str__TypeRef v___tuple16731_68 = _t67;
-            (void)v___tuple16731_68;
-            FaroStr v_item_69 = v___tuple16731_68.f_f0;
+            Faro_Tuple2__str__TypeRef v___tuple16733_68 = _t67;
+            (void)v___tuple16733_68;
+            FaroStr v_item_69 = v___tuple16733_68.f_f0;
             (void)v_item_69;
-            Faro_TypeRef v_old_70 = v___tuple16731_68.f_f1;
+            Faro_TypeRef v_old_70 = v___tuple16733_68.f_f1;
             (void)v_old_70;
             Faro_TypeRef _t71 = faro_dup_TypeRef(v_old_70);
             FaroVec _t72 = faro_vec_dup(v_names);
@@ -110151,7 +110164,7 @@ FaroUnit faro_fn_el_apply(Faro_Program * restrict v_prog, FaroVec v_names, FaroV
             Faro_Tuple2__str__TypeRef _t79 = _t78;
             faro_vec_set(&((((Faro_ImplTraitRecord *)faro_vec_at_mut(&((v_prog)->f_impl_traits), (size_t)(v_ii_51), sizeof(Faro_ImplTraitRecord), "compiler/faroc/src/elab.faro", 805u)))->f_types), (size_t)(v_k_64), &_t79, "compiler/faroc/src/elab.faro", 805u);
             faro_drop_TypeRef(v_t_75);
-            faro_drop_Tuple2__str__TypeRef(v___tuple16731_68);
+            faro_drop_Tuple2__str__TypeRef(v___tuple16733_68);
         }
         faro_drop_TypeRef(v_own_58);
     }
@@ -121165,11 +121178,11 @@ FaroUnit faro_fn_tc_add_types(Faro_Program * restrict v_prog) {
                     FaroVec v_anon_55 = faro_vec_dup(v_t_54.f_types);
                     (void)v_anon_55;
                     for (size_t _t56 = (size_t)0; _t56 < faro_vec_len(v_anon_55); _t56++) {
-                        Faro_Tuple2__str__str v___item18254_57 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_55, (size_t)(_t56), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 2216u)));
-                        (void)v___item18254_57;
-                        FaroStr v_item_58 = v___item18254_57.f_f0;
+                        Faro_Tuple2__str__str v___item18256_57 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_55, (size_t)(_t56), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 2216u)));
+                        (void)v___item18256_57;
+                        FaroStr v_item_58 = v___item18256_57.f_f0;
                         (void)v_item_58;
-                        FaroStr v_more_59 = v___item18254_57.f_f1;
+                        FaroStr v_more_59 = v___item18256_57.f_f1;
                         (void)v_more_59;
                         FaroVec _t60 = faro_vec_dup(v_needs_51);
                         FaroStr _t61 = faro_str_dup(v_t_54.f_name);
@@ -121201,7 +121214,7 @@ FaroUnit faro_fn_tc_add_types(Faro_Program * restrict v_prog) {
                             faro_vec_add(&v_bounds_29, &_t80, sizeof(FaroStr));
                             (void)(((FaroUnit){0}));
                         }
-                        faro_drop_Tuple2__str__str(v___item18254_57);
+                        faro_drop_Tuple2__str__str(v___item18256_57);
                     }
                     faro_vec_drop(v_anon_55);
                     faro_drop_TraitDef(v_t_54);
@@ -121332,11 +121345,11 @@ FaroStr faro_fn_tc_type_of(Faro_Program v_prog, FaroVec v_tparams, FaroStr v_ty,
         FaroVec v_anon_30 = faro_vec_dup(v_r_29.f_types);
         (void)v_anon_30;
         for (size_t _t31 = (size_t)0; _t31 < faro_vec_len(v_anon_30); _t31++) {
-            Faro_Tuple2__str__TypeRef v___item18277_32 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_30, (size_t)(_t31), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/typeck.faro", 2251u)));
-            (void)v___item18277_32;
-            FaroStr v_name_33 = v___item18277_32.f_f0;
+            Faro_Tuple2__str__TypeRef v___item18279_32 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_30, (size_t)(_t31), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/typeck.faro", 2251u)));
+            (void)v___item18279_32;
+            FaroStr v_name_33 = v___item18279_32.f_f0;
             (void)v_name_33;
-            Faro_TypeRef v_t_34 = v___item18277_32.f_f1;
+            Faro_TypeRef v_t_34 = v___item18279_32.f_f1;
             (void)v_t_34;
             bool _t35 = faro_sh_str_ne(faro_str_dup(v_name_33), faro_str_dup(v_item));
             bool _t36 = true;
@@ -121345,7 +121358,7 @@ FaroStr faro_fn_tc_type_of(Faro_Program v_prog, FaroVec v_tparams, FaroStr v_ty,
             }
             bool _t37 = _t36;
             if (_t37) {
-                faro_drop_Tuple2__str__TypeRef(v___item18277_32);
+                faro_drop_Tuple2__str__TypeRef(v___item18279_32);
                 continue;
             }
             FaroVec v_names_38 = faro_vec_dup(v_r_29.f_tparams);
@@ -121381,9 +121394,9 @@ FaroStr faro_fn_tc_type_of(Faro_Program v_prog, FaroVec v_tparams, FaroStr v_ty,
                     FaroVec v_anon_61 = faro_vec_dup(v_of_60.f_types);
                     (void)v_anon_61;
                     for (size_t _t62 = (size_t)0; _t62 < faro_vec_len(v_anon_61); _t62++) {
-                        Faro_Tuple2__str__str v___item18283_63 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_61, (size_t)(_t62), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 2261u)));
-                        (void)v___item18283_63;
-                        FaroStr v_inner_64 = v___item18283_63.f_f0;
+                        Faro_Tuple2__str__str v___item18285_63 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_61, (size_t)(_t62), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 2261u)));
+                        (void)v___item18285_63;
+                        FaroStr v_inner_64 = v___item18285_63.f_f0;
                         (void)v_inner_64;
                         const FaroStr *_t65 = (const FaroStr *)faro_vec_at(v_r_29.f_tparams, (size_t)(v_k_57), sizeof(FaroStr), "compiler/faroc/src/typeck.faro", 2262u);
                         FaroStr _t66 = faro_str_dup((*_t65));
@@ -121412,7 +121425,7 @@ FaroStr faro_fn_tc_type_of(Faro_Program v_prog, FaroVec v_tparams, FaroStr v_ty,
                             faro_vec_add(&v_tys_42, &_t85, sizeof(FaroStr));
                             (void)(((FaroUnit){0}));
                         }
-                        faro_drop_Tuple2__str__str(v___item18283_63);
+                        faro_drop_Tuple2__str__str(v___item18285_63);
                     }
                     faro_vec_drop(v_anon_61);
                     faro_drop_TraitDef(v_of_60);
@@ -121427,7 +121440,7 @@ FaroStr faro_fn_tc_type_of(Faro_Program v_prog, FaroVec v_tparams, FaroStr v_ty,
             faro_str_drop(v_text_53);
             faro_vec_drop(v_tys_42);
             faro_vec_drop(v_names_38);
-            faro_drop_Tuple2__str__TypeRef(v___item18277_32);
+            faro_drop_Tuple2__str__TypeRef(v___item18279_32);
             faro_vec_drop(v_anon_30);
             faro_drop_ImplTraitRecord(v_r_29);
             faro_vec_drop(v_anon_27);
@@ -122067,19 +122080,19 @@ FaroUnit faro_fn_tc_check_decls(Faro_Program v_prog, Faro_TcCx * restrict v_cx) 
     FaroVec v_anon_29 = faro_vec_dup(v_spans_1);
     (void)v_anon_29;
     for (size_t _t30 = (size_t)0; _t30 < faro_vec_len(v_anon_29); _t30++) {
-        Faro_Tuple6__i64__i64__i64__i64__i64__str v___item18356_31 = faro_dup_Tuple6__i64__i64__i64__i64__i64__str((*(const Faro_Tuple6__i64__i64__i64__i64__i64__str *)faro_vec_at(v_anon_29, (size_t)(_t30), sizeof(Faro_Tuple6__i64__i64__i64__i64__i64__str), "compiler/faroc/src/typeck.faro", 2382u)));
-        (void)v___item18356_31;
-        int64_t v_tp_start_32 = v___item18356_31.f_f0;
+        Faro_Tuple6__i64__i64__i64__i64__i64__str v___item18358_31 = faro_dup_Tuple6__i64__i64__i64__i64__i64__str((*(const Faro_Tuple6__i64__i64__i64__i64__i64__str *)faro_vec_at(v_anon_29, (size_t)(_t30), sizeof(Faro_Tuple6__i64__i64__i64__i64__i64__str), "compiler/faroc/src/typeck.faro", 2382u)));
+        (void)v___item18358_31;
+        int64_t v_tp_start_32 = v___item18358_31.f_f0;
         (void)v_tp_start_32;
-        int64_t v_tp_len_33 = v___item18356_31.f_f1;
+        int64_t v_tp_len_33 = v___item18358_31.f_f1;
         (void)v_tp_len_33;
-        int64_t v_start_34 = v___item18356_31.f_f2;
+        int64_t v_start_34 = v___item18358_31.f_f2;
         (void)v_start_34;
-        int64_t v_len_35 = v___item18356_31.f_f3;
+        int64_t v_len_35 = v___item18358_31.f_f3;
         (void)v_len_35;
-        int64_t v_line_36 = v___item18356_31.f_f4;
+        int64_t v_line_36 = v___item18358_31.f_f4;
         (void)v_line_36;
-        FaroStr v_file_37 = v___item18356_31.f_f5;
+        FaroStr v_file_37 = v___item18358_31.f_f5;
         (void)v_file_37;
         Faro_Program _t38 = faro_dup_Program(v_prog);
         int64_t _t39 = v_tp_start_32;
@@ -122103,7 +122116,7 @@ FaroUnit faro_fn_tc_check_decls(Faro_Program v_prog, Faro_TcCx * restrict v_cx) 
             FaroUnit _t55 = faro_fn_tc_check_kind(_t47, v_cx, _t48, _t54);
             (void)(_t55);
         }
-        faro_drop_Tuple6__i64__i64__i64__i64__i64__str(v___item18356_31);
+        faro_drop_Tuple6__i64__i64__i64__i64__i64__str(v___item18358_31);
     }
     faro_vec_drop(v_anon_29);
     FaroVec v_anon_56 = faro_vec_dup(v_prog.f_impl_traits);
@@ -122121,11 +122134,11 @@ FaroUnit faro_fn_tc_check_decls(Faro_Program v_prog, Faro_TcCx * restrict v_cx) 
         FaroVec v_anon_65 = faro_vec_dup(v_r_58.f_types);
         (void)v_anon_65;
         for (size_t _t66 = (size_t)0; _t66 < faro_vec_len(v_anon_65); _t66++) {
-            Faro_Tuple2__str__TypeRef v___item18367_67 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_65, (size_t)(_t66), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/typeck.faro", 2390u)));
-            (void)v___item18367_67;
-            FaroStr v_item_68 = v___item18367_67.f_f0;
+            Faro_Tuple2__str__TypeRef v___item18369_67 = faro_dup_Tuple2__str__TypeRef((*(const Faro_Tuple2__str__TypeRef *)faro_vec_at(v_anon_65, (size_t)(_t66), sizeof(Faro_Tuple2__str__TypeRef), "compiler/faroc/src/typeck.faro", 2390u)));
+            (void)v___item18369_67;
+            FaroStr v_item_68 = v___item18369_67.f_f0;
             (void)v_item_68;
-            Faro_TypeRef v_ty_69 = v___item18367_67.f_f1;
+            Faro_TypeRef v_ty_69 = v___item18369_67.f_f1;
             (void)v_ty_69;
             FaroVec v_anon_70 = faro_vec_dup(v_prog.f_traits);
             (void)v_anon_70;
@@ -122135,11 +122148,11 @@ FaroUnit faro_fn_tc_check_decls(Faro_Program v_prog, Faro_TcCx * restrict v_cx) 
                 FaroVec v_anon_73 = faro_vec_dup(v_t_72.f_types);
                 (void)v_anon_73;
                 for (size_t _t74 = (size_t)0; _t74 < faro_vec_len(v_anon_73); _t74++) {
-                    Faro_Tuple2__str__str v___item18367_75 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_73, (size_t)(_t74), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 2392u)));
-                    (void)v___item18367_75;
-                    FaroStr v_name_76 = v___item18367_75.f_f0;
+                    Faro_Tuple2__str__str v___item18369_75 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_73, (size_t)(_t74), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 2392u)));
+                    (void)v___item18369_75;
+                    FaroStr v_name_76 = v___item18369_75.f_f0;
                     (void)v_name_76;
-                    FaroStr v_needs_77 = v___item18367_75.f_f1;
+                    FaroStr v_needs_77 = v___item18369_75.f_f1;
                     (void)v_needs_77;
                     bool _t78 = faro_sh_str_eq(faro_str_dup(v_name_76), faro_str_dup(v_item_68));
                     bool _t79 = false;
@@ -122173,13 +122186,13 @@ FaroUnit faro_fn_tc_check_decls(Faro_Program v_prog, Faro_TcCx * restrict v_cx) 
                         FaroUnit _t97 = faro_fn_tc_check_bound(_t84, v_cx, _t85, _t86, _t92, _t96);
                         (void)(_t97);
                     }
-                    faro_drop_Tuple2__str__str(v___item18367_75);
+                    faro_drop_Tuple2__str__str(v___item18369_75);
                 }
                 faro_vec_drop(v_anon_73);
                 faro_drop_TraitDef(v_t_72);
             }
             faro_vec_drop(v_anon_70);
-            faro_drop_Tuple2__str__TypeRef(v___item18367_67);
+            faro_drop_Tuple2__str__TypeRef(v___item18369_67);
         }
         faro_vec_drop(v_anon_65);
         faro_drop_ImplTraitRecord(v_r_58);
@@ -122364,11 +122377,11 @@ bool faro_fn_tc_implements(Faro_Program v_prog, Faro_TcCx v_cx, FaroStr v_name, 
     FaroVec v_anon_20 = _t19;
     (void)v_anon_20;
     for (size_t _t21 = (size_t)0; _t21 < faro_vec_len(v_anon_20); _t21++) {
-        Faro_Tuple3__str__str__str v___item18400_22 = faro_dup_Tuple3__str__str__str((*(const Faro_Tuple3__str__str__str *)faro_vec_at(v_anon_20, (size_t)(_t21), sizeof(Faro_Tuple3__str__str__str), "compiler/faroc/src/typeck.faro", 2443u)));
-        (void)v___item18400_22;
-        FaroStr v_t_23 = v___item18400_22.f_f0;
+        Faro_Tuple3__str__str__str v___item18402_22 = faro_dup_Tuple3__str__str__str((*(const Faro_Tuple3__str__str__str *)faro_vec_at(v_anon_20, (size_t)(_t21), sizeof(Faro_Tuple3__str__str__str), "compiler/faroc/src/typeck.faro", 2443u)));
+        (void)v___item18402_22;
+        FaroStr v_t_23 = v___item18402_22.f_f0;
         (void)v_t_23;
-        FaroStr v_ops_24 = v___item18400_22.f_f2;
+        FaroStr v_ops_24 = v___item18402_22.f_f2;
         (void)v_ops_24;
         bool _t25 = faro_sh_str_eq(faro_str_dup(v_t_23), faro_str_dup(v_name));
         bool _t26 = false;
@@ -122437,7 +122450,7 @@ bool faro_fn_tc_implements(Faro_Program v_prog, Faro_TcCx v_cx, FaroStr v_name, 
                 _t47 = _t55;
             }
             bool _t59 = _t47;
-            faro_drop_Tuple3__str__str__str(v___item18400_22);
+            faro_drop_Tuple3__str__str__str(v___item18402_22);
             faro_vec_drop(v_anon_20);
             faro_str_drop(v_known_18);
             faro_str_drop(v_ty);
@@ -122446,7 +122459,7 @@ bool faro_fn_tc_implements(Faro_Program v_prog, Faro_TcCx v_cx, FaroStr v_name, 
             faro_drop_Program(v_prog);
             return _t59;
         }
-        faro_drop_Tuple3__str__str__str(v___item18400_22);
+        faro_drop_Tuple3__str__str__str(v___item18402_22);
     }
     faro_vec_drop(v_anon_20);
     Faro_Program _t60 = faro_dup_Program(v_prog);
@@ -122542,13 +122555,13 @@ FaroStr faro_fn_tc_operator(Faro_Program v_prog, Faro_TcCx v_cx, FaroStr v_op, F
     FaroVec v_anon_10 = _t9;
     (void)v_anon_10;
     for (size_t _t11 = (size_t)0; _t11 < faro_vec_len(v_anon_10); _t11++) {
-        Faro_Tuple3__str__str__str v___item18410_12 = faro_dup_Tuple3__str__str__str((*(const Faro_Tuple3__str__str__str *)faro_vec_at(v_anon_10, (size_t)(_t11), sizeof(Faro_Tuple3__str__str__str), "compiler/faroc/src/typeck.faro", 2462u)));
-        (void)v___item18410_12;
-        FaroStr v_name_13 = v___item18410_12.f_f0;
+        Faro_Tuple3__str__str__str v___item18412_12 = faro_dup_Tuple3__str__str__str((*(const Faro_Tuple3__str__str__str *)faro_vec_at(v_anon_10, (size_t)(_t11), sizeof(Faro_Tuple3__str__str__str), "compiler/faroc/src/typeck.faro", 2462u)));
+        (void)v___item18412_12;
+        FaroStr v_name_13 = v___item18412_12.f_f0;
         (void)v_name_13;
-        FaroStr v_method_14 = v___item18410_12.f_f1;
+        FaroStr v_method_14 = v___item18412_12.f_f1;
         (void)v_method_14;
-        FaroStr v_ops_15 = v___item18410_12.f_f2;
+        FaroStr v_ops_15 = v___item18412_12.f_f2;
         (void)v_ops_15;
         FaroStr _t17 = faro_str_static(",", (size_t)1);
         FaroStr _t18 = faro_str_dup(v_op);
@@ -122581,7 +122594,7 @@ FaroStr faro_fn_tc_operator(Faro_Program v_prog, Faro_TcCx v_cx, FaroStr v_op, F
         bool _t35 = _t31;
         if (_t35) {
             FaroStr _t36 = faro_str_dup(v_method_14);
-            faro_drop_Tuple3__str__str__str(v___item18410_12);
+            faro_drop_Tuple3__str__str__str(v___item18412_12);
             faro_vec_drop(v_anon_10);
             faro_str_drop(v_ty);
             faro_str_drop(v_op);
@@ -122589,7 +122602,7 @@ FaroStr faro_fn_tc_operator(Faro_Program v_prog, Faro_TcCx v_cx, FaroStr v_op, F
             faro_drop_Program(v_prog);
             return _t36;
         }
-        faro_drop_Tuple3__str__str__str(v___item18410_12);
+        faro_drop_Tuple3__str__str__str(v___item18412_12);
     }
     faro_vec_drop(v_anon_10);
     FaroStr _t37 = faro_str_static("", (size_t)0);
@@ -124216,9 +124229,9 @@ FaroStr faro_fn_tc_of_self(Faro_Program v_prog, FaroStr v_t, FaroStr v_ty) {
         FaroVec v_anon_9 = faro_vec_dup(v_of_8.f_types);
         (void)v_anon_9;
         for (size_t _t10 = (size_t)0; _t10 < faro_vec_len(v_anon_9); _t10++) {
-            Faro_Tuple2__str__str v___item18573_11 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_9, (size_t)(_t10), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 2732u)));
-            (void)v___item18573_11;
-            FaroStr v_item_12 = v___item18573_11.f_f0;
+            Faro_Tuple2__str__str v___item18575_11 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_9, (size_t)(_t10), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 2732u)));
+            (void)v___item18575_11;
+            FaroStr v_item_12 = v___item18575_11.f_f0;
             (void)v_item_12;
             FaroStr _t13 = faro_str_static("Self", (size_t)4);
             FaroStr _t14 = faro_str_dup(v_item_12);
@@ -124232,7 +124245,7 @@ FaroStr faro_fn_tc_of_self(Faro_Program v_prog, FaroStr v_t, FaroStr v_ty) {
             FaroStr _t20 = _t19;
             faro_vec_add(&v_tys_5, &_t20, sizeof(FaroStr));
             (void)(((FaroUnit){0}));
-            faro_drop_Tuple2__str__str(v___item18573_11);
+            faro_drop_Tuple2__str__str(v___item18575_11);
         }
         faro_vec_drop(v_anon_9);
         faro_drop_TraitDef(v_of_8);
@@ -130883,11 +130896,11 @@ FaroStr faro_fn_tc_operator_hint(Faro_TcCx v_cx, FaroStr v_op, FaroStr v_ty) {
     FaroVec v_anon_1 = _t0;
     (void)v_anon_1;
     for (size_t _t2 = (size_t)0; _t2 < faro_vec_len(v_anon_1); _t2++) {
-        Faro_Tuple3__str__str__str v___item19473_3 = faro_dup_Tuple3__str__str__str((*(const Faro_Tuple3__str__str__str *)faro_vec_at(v_anon_1, (size_t)(_t2), sizeof(Faro_Tuple3__str__str__str), "compiler/faroc/src/typeck.faro", 4045u)));
-        (void)v___item19473_3;
-        FaroStr v_name_4 = v___item19473_3.f_f0;
+        Faro_Tuple3__str__str__str v___item19475_3 = faro_dup_Tuple3__str__str__str((*(const Faro_Tuple3__str__str__str *)faro_vec_at(v_anon_1, (size_t)(_t2), sizeof(Faro_Tuple3__str__str__str), "compiler/faroc/src/typeck.faro", 4045u)));
+        (void)v___item19475_3;
+        FaroStr v_name_4 = v___item19475_3.f_f0;
         (void)v_name_4;
-        FaroStr v_ops_5 = v___item19473_3.f_f2;
+        FaroStr v_ops_5 = v___item19475_3.f_f2;
         (void)v_ops_5;
         FaroStr _t7 = faro_str_static(",", (size_t)1);
         FaroStr _t8 = faro_str_dup(v_op);
@@ -130935,14 +130948,14 @@ FaroStr faro_fn_tc_operator_hint(Faro_TcCx v_cx, FaroStr v_op, FaroStr v_ty) {
             faro_vec_add(&_t27, &_t34, sizeof(_t34));
             FaroStr _t35 = faro_sh_str_concat_vec(_t27);
             FaroStr _t36 = _t35;
-            faro_drop_Tuple3__str__str__str(v___item19473_3);
+            faro_drop_Tuple3__str__str__str(v___item19475_3);
             faro_vec_drop(v_anon_1);
             faro_str_drop(v_ty);
             faro_str_drop(v_op);
             faro_drop_TcCx(v_cx);
             return _t36;
         }
-        faro_drop_Tuple3__str__str__str(v___item19473_3);
+        faro_drop_Tuple3__str__str__str(v___item19475_3);
     }
     faro_vec_drop(v_anon_1);
     FaroStr _t37 = faro_str_static("", (size_t)0);
@@ -133107,9 +133120,9 @@ FaroStr faro_fn_tc_call_bound(Faro_Program * restrict v_prog, Faro_TcCx * restri
         FaroVec v_anon_9 = faro_vec_dup(v_t_8.f_types);
         (void)v_anon_9;
         for (size_t _t10 = (size_t)0; _t10 < faro_vec_len(v_anon_9); _t10++) {
-            Faro_Tuple2__str__str v___item19725_11 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_9, (size_t)(_t10), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 4378u)));
-            (void)v___item19725_11;
-            FaroStr v_item_12 = v___item19725_11.f_f0;
+            Faro_Tuple2__str__str v___item19727_11 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_9, (size_t)(_t10), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/typeck.faro", 4378u)));
+            (void)v___item19727_11;
+            FaroStr v_item_12 = v___item19727_11.f_f0;
             (void)v_item_12;
             FaroStr _t13 = faro_str_static("Self", (size_t)4);
             FaroStr _t14 = faro_str_dup(v_item_12);
@@ -133123,7 +133136,7 @@ FaroStr faro_fn_tc_call_bound(Faro_Program * restrict v_prog, Faro_TcCx * restri
             FaroStr _t20 = _t19;
             faro_vec_add(&v_tys_5, &_t20, sizeof(FaroStr));
             (void)(((FaroUnit){0}));
-            faro_drop_Tuple2__str__str(v___item19725_11);
+            faro_drop_Tuple2__str__str(v___item19727_11);
         }
         faro_vec_drop(v_anon_9);
         faro_drop_TraitDef(v_t_8);
@@ -136328,11 +136341,11 @@ size_t faro_fn_tc_walk(Faro_Program * restrict v_prog, Faro_TcCx * restrict v_cx
                     Faro_Tuple2__str__str _t164 = _t163;
                     _t144 = (_t164);
                 }
-                Faro_Tuple2__str__str v___tuple20065_165 = _t144;
-                (void)v___tuple20065_165;
-                FaroStr v_na_166 = v___tuple20065_165.f_f0;
+                Faro_Tuple2__str__str v___tuple20067_165 = _t144;
+                (void)v___tuple20067_165;
+                FaroStr v_na_166 = v___tuple20067_165.f_f0;
                 (void)v_na_166;
-                FaroStr v_nb_167 = v___tuple20065_165.f_f1;
+                FaroStr v_nb_167 = v___tuple20067_165.f_f1;
                 (void)v_nb_167;
                 FaroStr _t169 = faro_str_static("count:", (size_t)6);
                 FaroStr _t170 = faro_str_dup(v_t_122);
@@ -136430,7 +136443,7 @@ size_t faro_fn_tc_walk(Faro_Program * restrict v_prog, Faro_TcCx * restrict v_cx
                 (&v_w_11)->f_len = _t224;
                 faro_vec_drop(v_args_215);
                 faro_str_drop(v_count_203);
-                faro_drop_Tuple2__str__str(v___tuple20065_165);
+                faro_drop_Tuple2__str__str(v___tuple20067_165);
                 faro_str_drop(v_wide_142);
             }
             faro_str_drop(v_t_122);
@@ -142191,9 +142204,9 @@ FaroUnit faro_fn_tc_box(Faro_Program * restrict v_prog) {
                     FaroVec v_anon_77 = _t76;
                     (void)v_anon_77;
                     for (size_t _t78 = (size_t)0; _t78 < faro_vec_len(v_anon_77); _t78++) {
-                        Faro_Tuple2__i64__str v___item20865_79 = faro_dup_Tuple2__i64__str((*(const Faro_Tuple2__i64__str *)faro_vec_at(v_anon_77, (size_t)(_t78), sizeof(Faro_Tuple2__i64__str), "compiler/faroc/src/typeck.faro", 6027u)));
-                        (void)v___item20865_79;
-                        int64_t v_at_80 = v___item20865_79.f_f0;
+                        Faro_Tuple2__i64__str v___item20867_79 = faro_dup_Tuple2__i64__str((*(const Faro_Tuple2__i64__str *)faro_vec_at(v_anon_77, (size_t)(_t78), sizeof(Faro_Tuple2__i64__str), "compiler/faroc/src/typeck.faro", 6027u)));
+                        (void)v___item20867_79;
+                        int64_t v_at_80 = v___item20867_79.f_f0;
                         (void)v_at_80;
                         size_t v_arg_81 = faro_usize_from_i64((int64_t)(faro_add_i64((v_e_22.f_arg_start), (v_at_80), "compiler/faroc/src/typeck.faro", 6028u)));
                         (void)v_arg_81;
@@ -142224,7 +142237,7 @@ FaroUnit faro_fn_tc_box(Faro_Program * restrict v_prog) {
                             int64_t _t99 = _t98;
                             *(int64_t *)faro_vec_at_mut(&((v_prog)->f_expr_ids), (size_t)(v_arg_81), sizeof(int64_t), "compiler/faroc/src/typeck.faro", 6030u) = _t99;
                         }
-                        faro_drop_Tuple2__i64__str(v___item20865_79);
+                        faro_drop_Tuple2__i64__str(v___item20867_79);
                     }
                     faro_vec_drop(v_anon_77);
                 }
@@ -142315,11 +142328,11 @@ FaroUnit faro_fn_tc_box(Faro_Program * restrict v_prog) {
         FaroVec v_anon_150 = _t149;
         (void)v_anon_150;
         for (size_t _t151 = (size_t)0; _t151 < faro_vec_len(v_anon_150); _t151++) {
-            Faro_Tuple2__i64__str v___item20889_152 = faro_dup_Tuple2__i64__str((*(const Faro_Tuple2__i64__str *)faro_vec_at(v_anon_150, (size_t)(_t151), sizeof(Faro_Tuple2__i64__str), "compiler/faroc/src/typeck.faro", 6054u)));
-            (void)v___item20889_152;
-            int64_t v_at_153 = v___item20889_152.f_f0;
+            Faro_Tuple2__i64__str v___item20891_152 = faro_dup_Tuple2__i64__str((*(const Faro_Tuple2__i64__str *)faro_vec_at(v_anon_150, (size_t)(_t151), sizeof(Faro_Tuple2__i64__str), "compiler/faroc/src/typeck.faro", 6054u)));
+            (void)v___item20891_152;
+            int64_t v_at_153 = v___item20891_152.f_f0;
             (void)v_at_153;
-            FaroStr v_t_154 = v___item20889_152.f_f1;
+            FaroStr v_t_154 = v___item20891_152.f_f1;
             (void)v_t_154;
             size_t v_slot_155 = faro_usize_from_i64((int64_t)(faro_add_i64((v_arm_140.f_bind_start), (v_at_153), "compiler/faroc/src/typeck.faro", 6055u)));
             (void)v_slot_155;
@@ -142332,7 +142345,7 @@ FaroUnit faro_fn_tc_box(Faro_Program * restrict v_prog) {
             }
             bool _t160 = _t157;
             if (_t160) {
-                faro_drop_Tuple2__i64__str(v___item20889_152);
+                faro_drop_Tuple2__i64__str(v___item20891_152);
                 continue;
             }
             const FaroStr *_t161 = (const FaroStr *)faro_vec_at((*v_prog).f_match_binds, (size_t)(v_slot_155), sizeof(FaroStr), "compiler/faroc/src/typeck.faro", 6059u);
@@ -142380,7 +142393,7 @@ FaroUnit faro_fn_tc_box(Faro_Program * restrict v_prog) {
             (void)(((FaroUnit){0}));
             faro_str_drop(v_boxed_173);
             faro_str_drop(v_name_163);
-            faro_drop_Tuple2__i64__str(v___item20889_152);
+            faro_drop_Tuple2__i64__str(v___item20891_152);
         }
         faro_vec_drop(v_anon_150);
         size_t _t190 = faro_vec_len(v_lets_142);
@@ -181279,7 +181292,7 @@ static void faro_task_tramp_verify_mark_proved_42(void *raw) {
     Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 _raw_v;
     memcpy(&_raw_v, raw, sizeof(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64));
     Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 _arg = faro_dup_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64(_raw_v);
-    (void)faro_fn___task_37003(_arg);
+    (void)faro_fn___task_37002(_arg);
 }
 
 static void faro_task_drop_verify_mark_proved_57(void *raw) {
@@ -181292,7 +181305,7 @@ static void faro_task_tramp_verify_mark_proved_57(void *raw) {
     Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 _raw_v;
     memcpy(&_raw_v, raw, sizeof(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64));
     Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 _arg = faro_dup_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64(_raw_v);
-    (void)faro_fn___task_37015(_arg);
+    (void)faro_fn___task_37014(_arg);
 }
 
 static void faro_task_drop_verify_mark_proved_72(void *raw) {
@@ -181305,7 +181318,7 @@ static void faro_task_tramp_verify_mark_proved_72(void *raw) {
     Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 _raw_v;
     memcpy(&_raw_v, raw, sizeof(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64));
     Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 _arg = faro_dup_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64(_raw_v);
-    (void)faro_fn___task_37027(_arg);
+    (void)faro_fn___task_37026(_arg);
 }
 
 Faro_CTok faro_fn_vfy_c11_cur(Faro_C11Parser v_cp) {
@@ -185841,17 +185854,17 @@ FaroVec faro_fn_verify_mark_proved(Faro_Program * restrict v_prog, bool v_is_all
         FaroVec v_d_20 = _t19;
         (void)v_d_20;
         FaroTaskScope *_t21 = faro_task_scope_begin();
-        FaroTaskScope * v___threads_37003_22 = _t21;
-        (void)v___threads_37003_22;
+        FaroTaskScope * v___threads_37002_22 = _t21;
+        (void)v___threads_37002_22;
         FaroVec _t23 = faro_vec_with_capacity(FARO_OPS_Vec, (size_t)0ULL);
-        FaroVec v___cells_37003_24 = _t23;
-        (void)v___cells_37003_24;
+        FaroVec v___cells_37002_24 = _t23;
+        (void)v___cells_37002_24;
         FaroVec _t25 = faro_vec_with_capacity(FARO_OPS_Vec, (size_t)0ULL);
-        FaroVec v___cells_37015_26 = _t25;
-        (void)v___cells_37015_26;
+        FaroVec v___cells_37014_26 = _t25;
+        (void)v___cells_37014_26;
         FaroVec _t27 = faro_vec_with_capacity(FARO_OPS_Vec, (size_t)0ULL);
-        FaroVec v___cells_37027_28 = _t27;
-        (void)v___cells_37027_28;
+        FaroVec v___cells_37026_28 = _t27;
+        (void)v___cells_37026_28;
         bool _t29 = true;
         if (_t29) {
             FaroOpt_Tuple2__Vec_i64__i64 _t31 = {0};
@@ -185861,9 +185874,9 @@ FaroVec faro_fn_verify_mark_proved(Faro_Program * restrict v_prog, bool v_is_all
             FaroVec v___cell_33 = _t30;
             (void)v___cell_33;
             FaroVec _t34 = faro_vec_dup(v___cell_33);
-            faro_vec_add(&v___cells_37003_24, &_t34, sizeof(FaroVec));
+            faro_vec_add(&v___cells_37002_24, &_t34, sizeof(FaroVec));
             (void)(((FaroUnit){0}));
-            FaroTaskScope *_t35 = v___threads_37003_22;
+            FaroTaskScope *_t35 = v___threads_37002_22;
             FaroVec _t36 = faro_vec_dup(v_b_16);
             Faro_Program _t37 = faro_dup_Program(v_all_12);
             FaroVec _t38 = faro_vec_dup(v_proved_fns_2);
@@ -185929,9 +185942,9 @@ FaroVec faro_fn_verify_mark_proved(Faro_Program * restrict v_prog, bool v_is_all
             FaroVec v___cell_48 = _t45;
             (void)v___cell_48;
             FaroVec _t49 = faro_vec_dup(v___cell_48);
-            faro_vec_add(&v___cells_37015_26, &_t49, sizeof(FaroVec));
+            faro_vec_add(&v___cells_37014_26, &_t49, sizeof(FaroVec));
             (void)(((FaroUnit){0}));
-            FaroTaskScope *_t50 = v___threads_37003_22;
+            FaroTaskScope *_t50 = v___threads_37002_22;
             FaroVec _t51 = faro_vec_dup(v_c_18);
             Faro_Program _t52 = faro_dup_Program(v_all_12);
             FaroVec _t53 = faro_vec_dup(v_proved_fns_2);
@@ -185997,9 +186010,9 @@ FaroVec faro_fn_verify_mark_proved(Faro_Program * restrict v_prog, bool v_is_all
             FaroVec v___cell_63 = _t60;
             (void)v___cell_63;
             FaroVec _t64 = faro_vec_dup(v___cell_63);
-            faro_vec_add(&v___cells_37027_28, &_t64, sizeof(FaroVec));
+            faro_vec_add(&v___cells_37026_28, &_t64, sizeof(FaroVec));
             (void)(((FaroUnit){0}));
-            FaroTaskScope *_t65 = v___threads_37003_22;
+            FaroTaskScope *_t65 = v___threads_37002_22;
             FaroVec _t66 = faro_vec_dup(v_d_20);
             Faro_Program _t67 = faro_dup_Program(v_all_12);
             FaroVec _t68 = faro_vec_dup(v_proved_fns_2);
@@ -186063,9 +186076,9 @@ FaroVec faro_fn_verify_mark_proved(Faro_Program * restrict v_prog, bool v_is_all
         FaroVec _t78 = _t77;
         faro_vec_drop(v_a_14);
         v_a_14 = _t78;
-        faro_task_scope_end(v___threads_37003_22);
+        faro_task_scope_end(v___threads_37002_22);
         (void)(((FaroUnit){0}));
-        FaroVec v_anon_79 = faro_vec_dup(v___cells_37003_24);
+        FaroVec v_anon_79 = faro_vec_dup(v___cells_37002_24);
         (void)v_anon_79;
         for (size_t _t80 = (size_t)0; _t80 < faro_vec_len(v_anon_79); _t80++) {
             FaroVec v___cell_81 = faro_vec_dup((*(const FaroVec *)faro_vec_at(v_anon_79, (size_t)(_t80), sizeof(FaroVec), "compiler/faroc/src/verify.faro", 3u)));
@@ -186075,25 +186088,25 @@ FaroVec faro_fn_verify_mark_proved(Faro_Program * restrict v_prog, bool v_is_all
             FaroOpt_Tuple2__Vec_i64__i64 v_anon_84 = _t83;
             (void)v_anon_84;
             if (v_anon_84.is_some) {
-                Faro_Tuple2__Vec_i64__i64 v___val37053_0_0_85 = faro_dup_Tuple2__Vec_i64__i64(v_anon_84.val);
-                (void)v___val37053_0_0_85;
-                FaroVec v___part37053_0_86 = v___val37053_0_0_85.f_f0;
-                (void)v___part37053_0_86;
-                int64_t v___part37053_1_87 = v___val37053_0_0_85.f_f1;
-                (void)v___part37053_1_87;
-                FaroVec v___out_b_88 = v___part37053_0_86;
+                Faro_Tuple2__Vec_i64__i64 v___val37052_0_0_85 = faro_dup_Tuple2__Vec_i64__i64(v_anon_84.val);
+                (void)v___val37052_0_0_85;
+                FaroVec v___part37052_0_86 = v___val37052_0_0_85.f_f0;
+                (void)v___part37052_0_86;
+                int64_t v___part37052_1_87 = v___val37052_0_0_85.f_f1;
+                (void)v___part37052_1_87;
+                FaroVec v___out_b_88 = v___part37052_0_86;
                 (void)v___out_b_88;
                 FaroVec _t89 = faro_vec_dup(v___out_b_88);
                 faro_vec_drop(v_b_16);
                 v_b_16 = _t89;
-                faro_drop_Tuple2__Vec_i64__i64(v___val37053_0_0_85);
+                faro_drop_Tuple2__Vec_i64__i64(v___val37052_0_0_85);
             } else if (!(v_anon_84.is_some)) {
             }
             faro_drop_opt_Tuple2__Vec_i64__i64(v_anon_84);
             faro_vec_drop(v___cell_81);
         }
         faro_vec_drop(v_anon_79);
-        FaroVec v_anon_90 = faro_vec_dup(v___cells_37015_26);
+        FaroVec v_anon_90 = faro_vec_dup(v___cells_37014_26);
         (void)v_anon_90;
         for (size_t _t91 = (size_t)0; _t91 < faro_vec_len(v_anon_90); _t91++) {
             FaroVec v___cell_92 = faro_vec_dup((*(const FaroVec *)faro_vec_at(v_anon_90, (size_t)(_t91), sizeof(FaroVec), "compiler/faroc/src/verify.faro", 11u)));
@@ -186103,25 +186116,25 @@ FaroVec faro_fn_verify_mark_proved(Faro_Program * restrict v_prog, bool v_is_all
             FaroOpt_Tuple2__Vec_i64__i64 v_anon_95 = _t94;
             (void)v_anon_95;
             if (v_anon_95.is_some) {
-                Faro_Tuple2__Vec_i64__i64 v___val37057_0_0_96 = faro_dup_Tuple2__Vec_i64__i64(v_anon_95.val);
-                (void)v___val37057_0_0_96;
-                FaroVec v___part37057_0_97 = v___val37057_0_0_96.f_f0;
-                (void)v___part37057_0_97;
-                int64_t v___part37057_1_98 = v___val37057_0_0_96.f_f1;
-                (void)v___part37057_1_98;
-                FaroVec v___out_c_99 = v___part37057_0_97;
+                Faro_Tuple2__Vec_i64__i64 v___val37056_0_0_96 = faro_dup_Tuple2__Vec_i64__i64(v_anon_95.val);
+                (void)v___val37056_0_0_96;
+                FaroVec v___part37056_0_97 = v___val37056_0_0_96.f_f0;
+                (void)v___part37056_0_97;
+                int64_t v___part37056_1_98 = v___val37056_0_0_96.f_f1;
+                (void)v___part37056_1_98;
+                FaroVec v___out_c_99 = v___part37056_0_97;
                 (void)v___out_c_99;
                 FaroVec _t100 = faro_vec_dup(v___out_c_99);
                 faro_vec_drop(v_c_18);
                 v_c_18 = _t100;
-                faro_drop_Tuple2__Vec_i64__i64(v___val37057_0_0_96);
+                faro_drop_Tuple2__Vec_i64__i64(v___val37056_0_0_96);
             } else if (!(v_anon_95.is_some)) {
             }
             faro_drop_opt_Tuple2__Vec_i64__i64(v_anon_95);
             faro_vec_drop(v___cell_92);
         }
         faro_vec_drop(v_anon_90);
-        FaroVec v_anon_101 = faro_vec_dup(v___cells_37027_28);
+        FaroVec v_anon_101 = faro_vec_dup(v___cells_37026_28);
         (void)v_anon_101;
         for (size_t _t102 = (size_t)0; _t102 < faro_vec_len(v_anon_101); _t102++) {
             FaroVec v___cell_103 = faro_vec_dup((*(const FaroVec *)faro_vec_at(v_anon_101, (size_t)(_t102), sizeof(FaroVec), "compiler/faroc/src/verify.faro", 19u)));
@@ -186131,27 +186144,27 @@ FaroVec faro_fn_verify_mark_proved(Faro_Program * restrict v_prog, bool v_is_all
             FaroOpt_Tuple2__Vec_i64__i64 v_anon_106 = _t105;
             (void)v_anon_106;
             if (v_anon_106.is_some) {
-                Faro_Tuple2__Vec_i64__i64 v___val37061_0_0_107 = faro_dup_Tuple2__Vec_i64__i64(v_anon_106.val);
-                (void)v___val37061_0_0_107;
-                FaroVec v___part37061_0_108 = v___val37061_0_0_107.f_f0;
-                (void)v___part37061_0_108;
-                int64_t v___part37061_1_109 = v___val37061_0_0_107.f_f1;
-                (void)v___part37061_1_109;
-                FaroVec v___out_d_110 = v___part37061_0_108;
+                Faro_Tuple2__Vec_i64__i64 v___val37060_0_0_107 = faro_dup_Tuple2__Vec_i64__i64(v_anon_106.val);
+                (void)v___val37060_0_0_107;
+                FaroVec v___part37060_0_108 = v___val37060_0_0_107.f_f0;
+                (void)v___part37060_0_108;
+                int64_t v___part37060_1_109 = v___val37060_0_0_107.f_f1;
+                (void)v___part37060_1_109;
+                FaroVec v___out_d_110 = v___part37060_0_108;
                 (void)v___out_d_110;
                 FaroVec _t111 = faro_vec_dup(v___out_d_110);
                 faro_vec_drop(v_d_20);
                 v_d_20 = _t111;
-                faro_drop_Tuple2__Vec_i64__i64(v___val37061_0_0_107);
+                faro_drop_Tuple2__Vec_i64__i64(v___val37060_0_0_107);
             } else if (!(v_anon_106.is_some)) {
             }
             faro_drop_opt_Tuple2__Vec_i64__i64(v_anon_106);
             faro_vec_drop(v___cell_103);
         }
         faro_vec_drop(v_anon_101);
-        faro_vec_drop(v___cells_37027_28);
-        faro_vec_drop(v___cells_37015_26);
-        faro_vec_drop(v___cells_37003_24);
+        faro_vec_drop(v___cells_37026_28);
+        faro_vec_drop(v___cells_37014_26);
+        faro_vec_drop(v___cells_37002_24);
         (void)(((FaroUnit){0}));
         FaroVec _t113 = faro_vec_dup(v_a_14);
         FaroVec _t114 = faro_vec_dup(v_b_16);
@@ -203602,25 +203615,25 @@ FaroStr faro_fn_mcp_warnings_json(Faro_Program v_prog) {
     (void)v_sb_1;
     bool _t2 = true;
     if (_t2) {
-        FaroVec v___list37100_3 = v_prog.f_warnings;
-        (void)v___list37100_3;
-        size_t _t4 = faro_vec_len(v___list37100_3);
-        size_t v___len37101_5 = _t4;
-        (void)v___len37101_5;
+        FaroVec v___list37099_3 = v_prog.f_warnings;
+        (void)v___list37099_3;
+        size_t _t4 = faro_vec_len(v___list37099_3);
+        size_t v___len37100_5 = _t4;
+        (void)v___len37100_5;
         size_t _t6 = ((size_t)0ULL);
-        size_t _t7 = v___len37101_5;
-        for (size_t v___at37102_8 = _t6; v___at37102_8 < _t7; v___at37102_8++) {
-            (void)v___at37102_8;
-            size_t _t9 = v___at37102_8;
-            const Faro_CheckDiag *_t10 = (const Faro_CheckDiag *)faro_vec_at_proved(v___list37100_3, (size_t)(v___at37102_8), sizeof(Faro_CheckDiag));
+        size_t _t7 = v___len37100_5;
+        for (size_t v___at37101_8 = _t6; v___at37101_8 < _t7; v___at37101_8++) {
+            (void)v___at37101_8;
+            size_t _t9 = v___at37101_8;
+            const Faro_CheckDiag *_t10 = (const Faro_CheckDiag *)faro_vec_at_proved(v___list37099_3, (size_t)(v___at37101_8), sizeof(Faro_CheckDiag));
             Faro_CheckDiag _t11 = faro_dup_CheckDiag((*_t10));
             Faro_CheckDiag _t12 = _t11;
             Faro_Tuple2__usize__CheckDiag _t13 = { .f_f0 = _t9, .f_f1 = _t12 };
-            Faro_Tuple2__usize__CheckDiag v___item29969_14 = _t13;
-            (void)v___item29969_14;
-            size_t v_i_15 = v___item29969_14.f_f0;
+            Faro_Tuple2__usize__CheckDiag v___item29971_14 = _t13;
+            (void)v___item29971_14;
+            size_t v_i_15 = v___item29971_14.f_f0;
             (void)v_i_15;
-            Faro_CheckDiag v_w_16 = v___item29969_14.f_f1;
+            Faro_CheckDiag v_w_16 = v___item29971_14.f_f1;
             (void)v_w_16;
             bool _t17 = ((v_i_15) == (((size_t)0ULL)));
             FaroStr _t18 = {0};
@@ -203642,7 +203655,7 @@ FaroStr faro_fn_mcp_warnings_json(Faro_Program v_prog) {
             faro_sb_push_str(&v_sb_1, _t24);
             faro_str_drop(_t24);
             (void)(((FaroUnit){0}));
-            faro_drop_Tuple2__usize__CheckDiag(v___item29969_14);
+            faro_drop_Tuple2__usize__CheckDiag(v___item29971_14);
         }
     }
     size_t _t25 = faro_vec_len(v_prog.f_warnings);
@@ -209849,15 +209862,15 @@ FaroVec faro_fn_lw_fn_value(Faro_Program * restrict v_prog, Faro_LwCx * restrict
     for (size_t _t171 = (size_t)0; _t171 < faro_vec_len(v_anon_170); _t171++) {
         Faro_TcVar v_c_172 = faro_dup_TcVar((*(const Faro_TcVar *)faro_vec_at(v_anon_170, (size_t)(_t171), sizeof(Faro_TcVar), "compiler/faroc/src/lower.faro", 1253u)));
         (void)v_c_172;
-        int64_t v___first182680_173 = v_size_169;
-        (void)v___first182680_173;
+        int64_t v___first182690_173 = v_size_169;
+        (void)v___first182690_173;
         Faro_Program _t174 = faro_dup_Program((*v_prog));
         FaroStr _t175 = faro_str_dup(v_c_172.f_ty);
         Faro_LwElem _t176 = faro_fn_lw_cap_elem(_t174, v_cx, _t175);
         Faro_LwElem _t177 = _t176;
         int64_t _t178 = _t177.f_stride;
         faro_drop_LwElem(_t177);
-        int64_t _t179 = faro_add_i64((v___first182680_173), (_t178), "compiler/faroc/src/lower.faro", 1254u);
+        int64_t _t179 = faro_add_i64((v___first182690_173), (_t178), "compiler/faroc/src/lower.faro", 1254u);
         int64_t _t180 = _t179;
         v_size_169 = _t180;
         faro_drop_TcVar(v_c_172);
@@ -222587,9 +222600,9 @@ faro_tco_start:;
     const Faro_ExprNode *_t2 = (const Faro_ExprNode *)faro_vec_at(v_prog.f_exprs, (size_t)(faro_usize_from_i64((int64_t)(v_expr_id))), sizeof(Faro_ExprNode), "compiler/faroc/src/wasm.faro", 1124u);
     Faro_ExprNode v_e_3 = (*_t2);
     (void)v_e_3;
-    Faro_ExprKind v___match37143_4 = v_e_3.f_kind;
-    (void)v___match37143_4;
-    Faro_ExprKind v_anon_5 = v___match37143_4;
+    Faro_ExprKind v___match37142_4 = v_e_3.f_kind;
+    (void)v___match37142_4;
+    Faro_ExprKind v_anon_5 = v___match37142_4;
     (void)v_anon_5;
     if (v_anon_5 == Faro_ExprKind_ExprUnit) {
         bool _t6 = true;
@@ -222961,11 +222974,11 @@ Faro_TypeKind faro_fn_wasm_emit_expr(Faro_Program v_prog, Faro_WasmCtx * restric
     if (_t27) {
         faro_sb_push_byte(v_out, (uint8_t)(((uint8_t)66U)));
         (void)(((FaroUnit){0}));
-        int64_t v___first195824_28 = faro_stat_WASM_DATA_AT;
-        (void)v___first195824_28;
+        int64_t v___first195834_28 = faro_stat_WASM_DATA_AT;
+        (void)v___first195834_28;
         FaroStr _t29 = faro_str_dup(v_e_3.f_str_val);
         int64_t _t30 = faro_fn_backend_add_text(&((v_ctx)->f_data), _t29);
-        int64_t _t31 = faro_add_i64((v___first195824_28), (_t30), "compiler/faroc/src/wasm.faro", 1213u);
+        int64_t _t31 = faro_add_i64((v___first195834_28), (_t30), "compiler/faroc/src/wasm.faro", 1213u);
         int64_t _t32 = _t31;
         FaroUnit _t33 = faro_fn_wasm_push_i64(v_out, _t32);
         (void)(_t33);
@@ -224864,7 +224877,7 @@ static void faro_task_tramp_cli_cc_run_all_30(void *raw) {
     Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 _raw_v;
     memcpy(&_raw_v, raw, sizeof(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64));
     Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 _arg = faro_dup_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64(_raw_v);
-    (void)faro_fn___task_37228(_arg);
+    (void)faro_fn___task_37227(_arg);
 }
 
 static void faro_task_drop_cli_cc_run_all_46(void *raw) {
@@ -224877,7 +224890,7 @@ static void faro_task_tramp_cli_cc_run_all_46(void *raw) {
     Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 _raw_v;
     memcpy(&_raw_v, raw, sizeof(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64));
     Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 _arg = faro_dup_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64(_raw_v);
-    (void)faro_fn___task_37241(_arg);
+    (void)faro_fn___task_37240(_arg);
 }
 
 static void faro_task_drop_cli_cc_run_all_62(void *raw) {
@@ -224890,7 +224903,7 @@ static void faro_task_tramp_cli_cc_run_all_62(void *raw) {
     Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 _raw_v;
     memcpy(&_raw_v, raw, sizeof(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64));
     Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 _arg = faro_dup_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64(_raw_v);
-    (void)faro_fn___task_37254(_arg);
+    (void)faro_fn___task_37253(_arg);
 }
 
 FaroUnit faro_fn_wasm_emit_stmt_range(Faro_Program v_prog, Faro_WasmCtx * restrict v_ctx, int64_t v_start, int64_t v_len, FaroStringBuilder * restrict v_out) {
@@ -236300,17 +236313,17 @@ int32_t faro_fn_cli_cc_run_all(FaroStr v_cc, FaroVec v_jobs, FaroVec v_flags, Fa
     Faro_CcFail v_d_7 = faro_dup_CcFail(v_none_3);
     (void)v_d_7;
     FaroTaskScope *_t8 = faro_task_scope_begin();
-    FaroTaskScope * v___threads_37228_9 = _t8;
-    (void)v___threads_37228_9;
+    FaroTaskScope * v___threads_37227_9 = _t8;
+    (void)v___threads_37227_9;
     FaroVec _t10 = faro_vec_with_capacity(FARO_OPS_Vec, (size_t)0ULL);
-    FaroVec v___cells_37228_11 = _t10;
-    (void)v___cells_37228_11;
+    FaroVec v___cells_37227_11 = _t10;
+    (void)v___cells_37227_11;
     FaroVec _t12 = faro_vec_with_capacity(FARO_OPS_Vec, (size_t)0ULL);
-    FaroVec v___cells_37241_13 = _t12;
-    (void)v___cells_37241_13;
+    FaroVec v___cells_37240_13 = _t12;
+    (void)v___cells_37240_13;
     FaroVec _t14 = faro_vec_with_capacity(FARO_OPS_Vec, (size_t)0ULL);
-    FaroVec v___cells_37254_15 = _t14;
-    (void)v___cells_37254_15;
+    FaroVec v___cells_37253_15 = _t14;
+    (void)v___cells_37253_15;
     bool _t16 = true;
     if (_t16) {
         FaroOpt_Tuple2__CcFail__i64 _t18 = {0};
@@ -236320,9 +236333,9 @@ int32_t faro_fn_cli_cc_run_all(FaroStr v_cc, FaroVec v_jobs, FaroVec v_flags, Fa
         FaroVec v___cell_20 = _t17;
         (void)v___cell_20;
         FaroVec _t21 = faro_vec_dup(v___cell_20);
-        faro_vec_add(&v___cells_37228_11, &_t21, sizeof(FaroVec));
+        faro_vec_add(&v___cells_37227_11, &_t21, sizeof(FaroVec));
         (void)(((FaroUnit){0}));
-        FaroTaskScope *_t22 = v___threads_37228_9;
+        FaroTaskScope *_t22 = v___threads_37227_9;
         Faro_CcFail _t23 = faro_dup_CcFail(v_b_5);
         FaroStr _t24 = faro_str_dup(v_cc);
         FaroVec _t25 = faro_vec_dup(v_jobs);
@@ -236350,9 +236363,9 @@ int32_t faro_fn_cli_cc_run_all(FaroStr v_cc, FaroVec v_jobs, FaroVec v_flags, Fa
         FaroVec v___cell_36 = _t33;
         (void)v___cell_36;
         FaroVec _t37 = faro_vec_dup(v___cell_36);
-        faro_vec_add(&v___cells_37241_13, &_t37, sizeof(FaroVec));
+        faro_vec_add(&v___cells_37240_13, &_t37, sizeof(FaroVec));
         (void)(((FaroUnit){0}));
-        FaroTaskScope *_t38 = v___threads_37228_9;
+        FaroTaskScope *_t38 = v___threads_37227_9;
         Faro_CcFail _t39 = faro_dup_CcFail(v_c_6);
         FaroStr _t40 = faro_str_dup(v_cc);
         FaroVec _t41 = faro_vec_dup(v_jobs);
@@ -236380,9 +236393,9 @@ int32_t faro_fn_cli_cc_run_all(FaroStr v_cc, FaroVec v_jobs, FaroVec v_flags, Fa
         FaroVec v___cell_52 = _t49;
         (void)v___cell_52;
         FaroVec _t53 = faro_vec_dup(v___cell_52);
-        faro_vec_add(&v___cells_37254_15, &_t53, sizeof(FaroVec));
+        faro_vec_add(&v___cells_37253_15, &_t53, sizeof(FaroVec));
         (void)(((FaroUnit){0}));
-        FaroTaskScope *_t54 = v___threads_37228_9;
+        FaroTaskScope *_t54 = v___threads_37227_9;
         Faro_CcFail _t55 = faro_dup_CcFail(v_d_7);
         FaroStr _t56 = faro_str_dup(v_cc);
         FaroVec _t57 = faro_vec_dup(v_jobs);
@@ -236409,9 +236422,9 @@ int32_t faro_fn_cli_cc_run_all(FaroStr v_cc, FaroVec v_jobs, FaroVec v_flags, Fa
     Faro_CcFail _t69 = _t68;
     faro_drop_CcFail(v_a_4);
     v_a_4 = _t69;
-    faro_task_scope_end(v___threads_37228_9);
+    faro_task_scope_end(v___threads_37227_9);
     (void)(((FaroUnit){0}));
-    FaroVec v_anon_70 = faro_vec_dup(v___cells_37228_11);
+    FaroVec v_anon_70 = faro_vec_dup(v___cells_37227_11);
     (void)v_anon_70;
     for (size_t _t71 = (size_t)0; _t71 < faro_vec_len(v_anon_70); _t71++) {
         FaroVec v___cell_72 = faro_vec_dup((*(const FaroVec *)faro_vec_at(v_anon_70, (size_t)(_t71), sizeof(FaroVec), "compiler/faroc/src/main.faro", 3u)));
@@ -236421,25 +236434,25 @@ int32_t faro_fn_cli_cc_run_all(FaroStr v_cc, FaroVec v_jobs, FaroVec v_flags, Fa
         FaroOpt_Tuple2__CcFail__i64 v_anon_75 = _t74;
         (void)v_anon_75;
         if (v_anon_75.is_some) {
-            Faro_Tuple2__CcFail__i64 v___val37281_0_0_76 = faro_dup_Tuple2__CcFail__i64(v_anon_75.val);
-            (void)v___val37281_0_0_76;
-            Faro_CcFail v___part37281_0_77 = v___val37281_0_0_76.f_f0;
-            (void)v___part37281_0_77;
-            int64_t v___part37281_1_78 = v___val37281_0_0_76.f_f1;
-            (void)v___part37281_1_78;
-            Faro_CcFail v___out_b_79 = v___part37281_0_77;
+            Faro_Tuple2__CcFail__i64 v___val37280_0_0_76 = faro_dup_Tuple2__CcFail__i64(v_anon_75.val);
+            (void)v___val37280_0_0_76;
+            Faro_CcFail v___part37280_0_77 = v___val37280_0_0_76.f_f0;
+            (void)v___part37280_0_77;
+            int64_t v___part37280_1_78 = v___val37280_0_0_76.f_f1;
+            (void)v___part37280_1_78;
+            Faro_CcFail v___out_b_79 = v___part37280_0_77;
             (void)v___out_b_79;
             Faro_CcFail _t80 = faro_dup_CcFail(v___out_b_79);
             faro_drop_CcFail(v_b_5);
             v_b_5 = _t80;
-            faro_drop_Tuple2__CcFail__i64(v___val37281_0_0_76);
+            faro_drop_Tuple2__CcFail__i64(v___val37280_0_0_76);
         } else if (!(v_anon_75.is_some)) {
         }
         faro_drop_opt_Tuple2__CcFail__i64(v_anon_75);
         faro_vec_drop(v___cell_72);
     }
     faro_vec_drop(v_anon_70);
-    FaroVec v_anon_81 = faro_vec_dup(v___cells_37241_13);
+    FaroVec v_anon_81 = faro_vec_dup(v___cells_37240_13);
     (void)v_anon_81;
     for (size_t _t82 = (size_t)0; _t82 < faro_vec_len(v_anon_81); _t82++) {
         FaroVec v___cell_83 = faro_vec_dup((*(const FaroVec *)faro_vec_at(v_anon_81, (size_t)(_t82), sizeof(FaroVec), "compiler/faroc/src/main.faro", 11u)));
@@ -236449,25 +236462,25 @@ int32_t faro_fn_cli_cc_run_all(FaroStr v_cc, FaroVec v_jobs, FaroVec v_flags, Fa
         FaroOpt_Tuple2__CcFail__i64 v_anon_86 = _t85;
         (void)v_anon_86;
         if (v_anon_86.is_some) {
-            Faro_Tuple2__CcFail__i64 v___val37285_0_0_87 = faro_dup_Tuple2__CcFail__i64(v_anon_86.val);
-            (void)v___val37285_0_0_87;
-            Faro_CcFail v___part37285_0_88 = v___val37285_0_0_87.f_f0;
-            (void)v___part37285_0_88;
-            int64_t v___part37285_1_89 = v___val37285_0_0_87.f_f1;
-            (void)v___part37285_1_89;
-            Faro_CcFail v___out_c_90 = v___part37285_0_88;
+            Faro_Tuple2__CcFail__i64 v___val37284_0_0_87 = faro_dup_Tuple2__CcFail__i64(v_anon_86.val);
+            (void)v___val37284_0_0_87;
+            Faro_CcFail v___part37284_0_88 = v___val37284_0_0_87.f_f0;
+            (void)v___part37284_0_88;
+            int64_t v___part37284_1_89 = v___val37284_0_0_87.f_f1;
+            (void)v___part37284_1_89;
+            Faro_CcFail v___out_c_90 = v___part37284_0_88;
             (void)v___out_c_90;
             Faro_CcFail _t91 = faro_dup_CcFail(v___out_c_90);
             faro_drop_CcFail(v_c_6);
             v_c_6 = _t91;
-            faro_drop_Tuple2__CcFail__i64(v___val37285_0_0_87);
+            faro_drop_Tuple2__CcFail__i64(v___val37284_0_0_87);
         } else if (!(v_anon_86.is_some)) {
         }
         faro_drop_opt_Tuple2__CcFail__i64(v_anon_86);
         faro_vec_drop(v___cell_83);
     }
     faro_vec_drop(v_anon_81);
-    FaroVec v_anon_92 = faro_vec_dup(v___cells_37254_15);
+    FaroVec v_anon_92 = faro_vec_dup(v___cells_37253_15);
     (void)v_anon_92;
     for (size_t _t93 = (size_t)0; _t93 < faro_vec_len(v_anon_92); _t93++) {
         FaroVec v___cell_94 = faro_vec_dup((*(const FaroVec *)faro_vec_at(v_anon_92, (size_t)(_t93), sizeof(FaroVec), "compiler/faroc/src/main.faro", 19u)));
@@ -236477,27 +236490,27 @@ int32_t faro_fn_cli_cc_run_all(FaroStr v_cc, FaroVec v_jobs, FaroVec v_flags, Fa
         FaroOpt_Tuple2__CcFail__i64 v_anon_97 = _t96;
         (void)v_anon_97;
         if (v_anon_97.is_some) {
-            Faro_Tuple2__CcFail__i64 v___val37289_0_0_98 = faro_dup_Tuple2__CcFail__i64(v_anon_97.val);
-            (void)v___val37289_0_0_98;
-            Faro_CcFail v___part37289_0_99 = v___val37289_0_0_98.f_f0;
-            (void)v___part37289_0_99;
-            int64_t v___part37289_1_100 = v___val37289_0_0_98.f_f1;
-            (void)v___part37289_1_100;
-            Faro_CcFail v___out_d_101 = v___part37289_0_99;
+            Faro_Tuple2__CcFail__i64 v___val37288_0_0_98 = faro_dup_Tuple2__CcFail__i64(v_anon_97.val);
+            (void)v___val37288_0_0_98;
+            Faro_CcFail v___part37288_0_99 = v___val37288_0_0_98.f_f0;
+            (void)v___part37288_0_99;
+            int64_t v___part37288_1_100 = v___val37288_0_0_98.f_f1;
+            (void)v___part37288_1_100;
+            Faro_CcFail v___out_d_101 = v___part37288_0_99;
             (void)v___out_d_101;
             Faro_CcFail _t102 = faro_dup_CcFail(v___out_d_101);
             faro_drop_CcFail(v_d_7);
             v_d_7 = _t102;
-            faro_drop_Tuple2__CcFail__i64(v___val37289_0_0_98);
+            faro_drop_Tuple2__CcFail__i64(v___val37288_0_0_98);
         } else if (!(v_anon_97.is_some)) {
         }
         faro_drop_opt_Tuple2__CcFail__i64(v_anon_97);
         faro_vec_drop(v___cell_94);
     }
     faro_vec_drop(v_anon_92);
-    faro_vec_drop(v___cells_37254_15);
-    faro_vec_drop(v___cells_37241_13);
-    faro_vec_drop(v___cells_37228_11);
+    faro_vec_drop(v___cells_37253_15);
+    faro_vec_drop(v___cells_37240_13);
+    faro_vec_drop(v___cells_37227_11);
     (void)(((FaroUnit){0}));
     Faro_CcFail _t104 = faro_dup_CcFail(v_a_4);
     Faro_CcFail _t105 = faro_dup_CcFail(v_b_5);
@@ -238398,11 +238411,11 @@ FaroUnit faro_fn_cli_build_c11_lib(FaroStr v_c_path, FaroStr v_rt_dir, FaroStr v
     FaroVec v_anon_73 = faro_vec_dup(v_parts_53);
     (void)v_anon_73;
     for (size_t _t74 = (size_t)0; _t74 < faro_vec_len(v_anon_73); _t74++) {
-        Faro_Tuple2__str__str v___item35783_75 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_73, (size_t)(_t74), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/main.faro", 1150u)));
-        (void)v___item35783_75;
-        FaroStr v_from_76 = v___item35783_75.f_f0;
+        Faro_Tuple2__str__str v___item35785_75 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_73, (size_t)(_t74), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/main.faro", 1150u)));
+        (void)v___item35785_75;
+        FaroStr v_from_76 = v___item35785_75.f_f0;
         (void)v_from_76;
-        FaroStr v_to_77 = v___item35783_75.f_f1;
+        FaroStr v_to_77 = v___item35785_75.f_f1;
         (void)v_to_77;
         FaroStr _t78 = faro_str_dup(v_to_77);
         faro_vec_add(&v_join_72, &_t78, sizeof(FaroStr));
@@ -238435,7 +238448,7 @@ FaroUnit faro_fn_cli_build_c11_lib(FaroStr v_c_path, FaroStr v_rt_dir, FaroStr v
         FaroUnit _t92 = faro_fn_cli_exec_checked(_t89, _t90, _t91);
         (void)(_t92);
         faro_vec_drop(v_args_79);
-        faro_drop_Tuple2__str__str(v___item35783_75);
+        faro_drop_Tuple2__str__str(v___item35785_75);
     }
     faro_vec_drop(v_anon_73);
     FaroRes_Unit _t93 = faro_sh_fs_remove_file(faro_str_dup(v_out_path));
@@ -238449,15 +238462,15 @@ FaroUnit faro_fn_cli_build_c11_lib(FaroStr v_c_path, FaroStr v_rt_dir, FaroStr v
     FaroVec v_anon_99 = faro_vec_dup(v_parts_53);
     (void)v_anon_99;
     for (size_t _t100 = (size_t)0; _t100 < faro_vec_len(v_anon_99); _t100++) {
-        Faro_Tuple2__str__str v___item35793_101 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_99, (size_t)(_t100), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/main.faro", 1163u)));
-        (void)v___item35793_101;
-        FaroStr v_made_102 = v___item35793_101.f_f1;
+        Faro_Tuple2__str__str v___item35795_101 = faro_dup_Tuple2__str__str((*(const Faro_Tuple2__str__str *)faro_vec_at(v_anon_99, (size_t)(_t100), sizeof(Faro_Tuple2__str__str), "compiler/faroc/src/main.faro", 1163u)));
+        (void)v___item35795_101;
+        FaroStr v_made_102 = v___item35795_101.f_f1;
         (void)v_made_102;
         FaroRes_Unit _t103 = faro_sh_fs_remove_file(faro_str_dup(v_made_102));
         FaroRes_Unit v___104 = _t103;
         (void)v___104;
         faro_sh_res_unit_drop(v___104);
-        faro_drop_Tuple2__str__str(v___item35793_101);
+        faro_drop_Tuple2__str__str(v___item35795_101);
     }
     faro_vec_drop(v_anon_99);
     faro_sh_res_unit_drop(v___94);
@@ -242623,51 +242636,46 @@ FaroUnit faro_fn_cli_cmd_run(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
-    bool _t73 = v_profile_3;
-    bool _t74 = false;
+    bool _t73 = v_frozen_mode_2;
     if (_t73) {
-        bool _t75 = faro_fn_proj_on_windows();
-        _t74 = _t75;
+        FaroVec _t74 = faro_vec_dup(v_raw_files_8);
+        bool _t75 = false;
+        FaroUnit _t76 = faro_fn_cli_verify_frozen_inputs(_t74, _t75);
+        (void)(_t76);
     }
-    bool _t76 = _t74;
-    if (_t76) {
-        FaroStr _t77 = faro_str_static("'--profile' does not work on Windows", (size_t)36);
-        FaroUnit _t78 = faro_fn_cli_eprint_err(_t77);
-        (void)(_t78);
+    FaroVec _t77 = faro_vec_new(FARO_OPS_DepCapPolicy);
+    FaroVec v_policies_78 = _t77;
+    (void)v_policies_78;
+    FaroStr v_exp_err_79 = faro_str_static("", (size_t)0);
+    (void)v_exp_err_79;
+    FaroVec _t80 = faro_vec_dup(v_raw_files_8);
+    FaroVec _t81 = faro_fn_proj_around(_t80);
+    FaroVec _t82 = _t81;
+    bool _t83 = false;
+    bool _t84 = v_frozen_mode_2;
+    FaroVec _t85 = faro_fn_expand_input_paths_opts(_t82, _t83, _t84, &v_policies_78, &v_exp_err_79);
+    FaroVec v_files_86 = _t85;
+    (void)v_files_86;
+    size_t _t87 = faro_str_len(v_exp_err_79);
+    bool _t88 = ((_t87) > (((size_t)0ULL)));
+    if (_t88) {
+        FaroStr _t89 = faro_str_dup(v_exp_err_79);
+        FaroUnit _t90 = faro_fn_cli_eprint_err(_t89);
+        (void)(_t90);
         faro_io_exit((int32_t)(((int32_t)1)));
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2243u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2250u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
-    bool _t79 = v_frozen_mode_2;
-    if (_t79) {
-        FaroVec _t80 = faro_vec_dup(v_raw_files_8);
-        bool _t81 = false;
-        FaroUnit _t82 = faro_fn_cli_verify_frozen_inputs(_t80, _t81);
-        (void)(_t82);
-    }
-    FaroVec _t83 = faro_vec_new(FARO_OPS_DepCapPolicy);
-    FaroVec v_policies_84 = _t83;
-    (void)v_policies_84;
-    FaroStr v_exp_err_85 = faro_str_static("", (size_t)0);
-    (void)v_exp_err_85;
-    FaroVec _t86 = faro_vec_dup(v_raw_files_8);
-    FaroVec _t87 = faro_fn_proj_around(_t86);
-    FaroVec _t88 = _t87;
-    bool _t89 = false;
-    bool _t90 = v_frozen_mode_2;
-    FaroVec _t91 = faro_fn_expand_input_paths_opts(_t88, _t89, _t90, &v_policies_84, &v_exp_err_85);
-    FaroVec v_files_92 = _t91;
-    (void)v_files_92;
-    size_t _t93 = faro_str_len(v_exp_err_85);
-    bool _t94 = ((_t93) > (((size_t)0ULL)));
-    if (_t94) {
-        FaroStr _t95 = faro_str_dup(v_exp_err_85);
-        FaroUnit _t96 = faro_fn_cli_eprint_err(_t95);
-        (void)(_t96);
+    size_t _t91 = faro_vec_len(v_files_86);
+    bool _t92 = ((_t91) == (((size_t)0ULL)));
+    if (_t92) {
+        FaroStr _t93 = faro_str_static("no .faro input files found", (size_t)26);
+        FaroUnit _t94 = faro_fn_cli_eprint_err(_t93);
+        (void)(_t94);
         faro_io_exit((int32_t)(((int32_t)1)));
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
@@ -242676,154 +242684,140 @@ FaroUnit faro_fn_cli_cmd_run(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
-    size_t _t97 = faro_vec_len(v_files_92);
-    bool _t98 = ((_t97) == (((size_t)0ULL)));
-    if (_t98) {
-        FaroStr _t99 = faro_str_static("no .faro input files found", (size_t)26);
-        FaroUnit _t100 = faro_fn_cli_eprint_err(_t99);
-        (void)(_t100);
-        faro_io_exit((int32_t)(((int32_t)1)));
-        (void)(((FaroUnit){0}));
-        faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
-        faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2258u);
-        (void)(((FaroUnit){0}));
-        (void)(((FaroUnit){0}));
-    }
-    FaroVec _t101 = faro_vec_dup(v_files_92);
-    bool _t102 = false;
-    Faro_Program _t103 = faro_fn_cli_parse_files(_t101, _t102);
-    Faro_Program v_prog_104 = _t103;
-    (void)v_prog_104;
-    FaroVec _t105 = faro_vec_dup(v_policies_84);
-    faro_vec_drop((&v_prog_104)->f_dep_policies);
-    (&v_prog_104)->f_dep_policies = _t105;
-    bool _t106 = false;
-    FaroUnit _t107 = faro_fn_cli_require_ok(&v_prog_104, _t106);
-    (void)(_t107);
-    bool _t108 = v_profile_3;
-    FaroStr _t109 = {0};
-    if (_t108) {
-        FaroStr _t110 = faro_str_static("profile", (size_t)7);
-        FaroStr _t111 = faro_fn_cli_temp_base(_t110);
-        FaroStr _t112 = _t111;
-        _t109 = (_t112);
+    FaroVec _t95 = faro_vec_dup(v_files_86);
+    bool _t96 = false;
+    Faro_Program _t97 = faro_fn_cli_parse_files(_t95, _t96);
+    Faro_Program v_prog_98 = _t97;
+    (void)v_prog_98;
+    FaroVec _t99 = faro_vec_dup(v_policies_78);
+    faro_vec_drop((&v_prog_98)->f_dep_policies);
+    (&v_prog_98)->f_dep_policies = _t99;
+    bool _t100 = false;
+    FaroUnit _t101 = faro_fn_cli_require_ok(&v_prog_98, _t100);
+    (void)(_t101);
+    bool _t102 = v_profile_3;
+    FaroStr _t103 = {0};
+    if (_t102) {
+        FaroStr _t104 = faro_str_static("profile", (size_t)7);
+        FaroStr _t105 = faro_fn_cli_temp_base(_t104);
+        FaroStr _t106 = _t105;
+        _t103 = (_t106);
     } else {
-        FaroStr _t113 = faro_str_static("", (size_t)0);
-        _t109 = (_t113);
+        FaroStr _t107 = faro_str_static("", (size_t)0);
+        _t103 = (_t107);
     }
-    FaroStr v_prof_path_114 = _t109;
-    (void)v_prof_path_114;
-    Faro_Program _t115 = faro_dup_Program(v_prog_104);
-    bool _t116 = v_check_leaks_0;
-    bool _t117 = false;
-    bool _t118 = v_debug_lines_1;
-    FaroStr _t119 = faro_str_static("", (size_t)0);
-    bool _t120 = false;
-    FaroStr _t121 = faro_str_static("", (size_t)0);
-    FaroStr _t122 = faro_str_dup(v_prof_path_114);
-    FaroStr _t123 = faro_str_static("", (size_t)0);
-    size_t _t124 = ((size_t)0ULL);
-    Faro_CgWatch _t125 = { .f_coverage = _t121, .f_profile = _t122, .f_verify = _t123, .f_heap = _t124 };
-    Faro_CgWatch _t126 = _t125;
-    FaroStr _t127 = faro_fn_emit_c11_watched(_t115, _t116, _t117, _t118, _t119, _t120, _t126);
-    FaroStr v_c_src_128 = _t127;
-    (void)v_c_src_128;
-    FaroStr _t129 = faro_str_static("run", (size_t)3);
-    FaroStr _t130 = faro_fn_cli_temp_base(_t129);
-    FaroStr v_tmp_base_131 = _t130;
-    (void)v_tmp_base_131;
-    FaroStr _t133 = faro_str_dup(v_tmp_base_131);
-    FaroStr _t134 = faro_str_static(".c", (size_t)2);
-    FaroVec _t132 = faro_vec_with_capacity(FARO_OPS_str, (size_t)2ULL);
-    faro_vec_add(&_t132, &_t133, sizeof(_t133));
-    faro_vec_add(&_t132, &_t134, sizeof(_t134));
-    FaroStr _t135 = faro_sh_str_concat_vec(_t132);
-    FaroStr v_tmp_c_136 = _t135;
-    (void)v_tmp_c_136;
-    FaroStr _t137 = faro_str_dup(v_tmp_base_131);
-    FaroStr _t138 = faro_str_static("", (size_t)0);
-    FaroStr _t139 = faro_fn_cli_exe(_t137, _t138);
-    FaroStr v_tmp_bin_140 = _t139;
-    (void)v_tmp_bin_140;
-    FaroStr _t141 = faro_str_dup(v_tmp_c_136);
-    FaroStr _t142 = faro_str_dup(v_c_src_128);
-    FaroUnit _t143 = faro_fn_cli_write_file(_t141, _t142);
+    FaroStr v_prof_path_108 = _t103;
+    (void)v_prof_path_108;
+    Faro_Program _t109 = faro_dup_Program(v_prog_98);
+    bool _t110 = v_check_leaks_0;
+    bool _t111 = false;
+    bool _t112 = v_debug_lines_1;
+    FaroStr _t113 = faro_str_static("", (size_t)0);
+    bool _t114 = false;
+    FaroStr _t115 = faro_str_static("", (size_t)0);
+    FaroStr _t116 = faro_str_dup(v_prof_path_108);
+    FaroStr _t117 = faro_str_static("", (size_t)0);
+    size_t _t118 = ((size_t)0ULL);
+    Faro_CgWatch _t119 = { .f_coverage = _t115, .f_profile = _t116, .f_verify = _t117, .f_heap = _t118 };
+    Faro_CgWatch _t120 = _t119;
+    FaroStr _t121 = faro_fn_emit_c11_watched(_t109, _t110, _t111, _t112, _t113, _t114, _t120);
+    FaroStr v_c_src_122 = _t121;
+    (void)v_c_src_122;
+    FaroStr _t123 = faro_str_static("run", (size_t)3);
+    FaroStr _t124 = faro_fn_cli_temp_base(_t123);
+    FaroStr v_tmp_base_125 = _t124;
+    (void)v_tmp_base_125;
+    FaroStr _t127 = faro_str_dup(v_tmp_base_125);
+    FaroStr _t128 = faro_str_static(".c", (size_t)2);
+    FaroVec _t126 = faro_vec_with_capacity(FARO_OPS_str, (size_t)2ULL);
+    faro_vec_add(&_t126, &_t127, sizeof(_t127));
+    faro_vec_add(&_t126, &_t128, sizeof(_t128));
+    FaroStr _t129 = faro_sh_str_concat_vec(_t126);
+    FaroStr v_tmp_c_130 = _t129;
+    (void)v_tmp_c_130;
+    FaroStr _t131 = faro_str_dup(v_tmp_base_125);
+    FaroStr _t132 = faro_str_static("", (size_t)0);
+    FaroStr _t133 = faro_fn_cli_exe(_t131, _t132);
+    FaroStr v_tmp_bin_134 = _t133;
+    (void)v_tmp_bin_134;
+    FaroStr _t135 = faro_str_dup(v_tmp_c_130);
+    FaroStr _t136 = faro_str_dup(v_c_src_122);
+    FaroUnit _t137 = faro_fn_cli_write_file(_t135, _t136);
+    (void)(_t137);
+    FaroStr _t138 = faro_str_dup(v_tmp_c_130);
+    FaroStr _t139 = faro_str_dup(v_rt_dir_6);
+    FaroStr _t140 = faro_str_dup(v_tmp_bin_134);
+    bool _t141 = v_debug_lines_1;
+    FaroStr _t142 = faro_str_static("", (size_t)0);
+    FaroUnit _t143 = faro_fn_cli_compile_c11(_t138, _t139, _t140, _t141, _t142);
     (void)(_t143);
-    FaroStr _t144 = faro_str_dup(v_tmp_c_136);
-    FaroStr _t145 = faro_str_dup(v_rt_dir_6);
-    FaroStr _t146 = faro_str_dup(v_tmp_bin_140);
-    bool _t147 = v_debug_lines_1;
-    FaroStr _t148 = faro_str_static("", (size_t)0);
-    FaroUnit _t149 = faro_fn_cli_compile_c11(_t144, _t145, _t146, _t147, _t148);
-    (void)(_t149);
-    bool v_run_ok_150 = false;
-    (void)v_run_ok_150;
-    int32_t v_run_code_151 = ((int32_t)1);
-    (void)v_run_code_151;
-    FaroVec _t152 = faro_vec_with_capacity(FARO_OPS_String, (size_t)0ULL);
-    FaroRes_I32 _t153 = faro_sh_process_run(faro_str_dup(v_tmp_bin_140), _t152);
-    FaroRes_I32 v_anon_154 = _t153;
-    (void)v_anon_154;
-    if (v_anon_154.is_ok) {
-        int32_t v_code_155 = v_anon_154.ok;
-        (void)v_code_155;
-        bool _t156 = true;
-        v_run_ok_150 = _t156;
-        int32_t _t157 = v_code_155;
-        v_run_code_151 = _t157;
-    } else if (!(v_anon_154.is_ok)) {
-        bool _t158 = false;
-        v_run_ok_150 = _t158;
+    bool v_run_ok_144 = false;
+    (void)v_run_ok_144;
+    int32_t v_run_code_145 = ((int32_t)1);
+    (void)v_run_code_145;
+    FaroVec _t146 = faro_vec_with_capacity(FARO_OPS_String, (size_t)0ULL);
+    FaroRes_I32 _t147 = faro_sh_process_run(faro_str_dup(v_tmp_bin_134), _t146);
+    FaroRes_I32 v_anon_148 = _t147;
+    (void)v_anon_148;
+    if (v_anon_148.is_ok) {
+        int32_t v_code_149 = v_anon_148.ok;
+        (void)v_code_149;
+        bool _t150 = true;
+        v_run_ok_144 = _t150;
+        int32_t _t151 = v_code_149;
+        v_run_code_145 = _t151;
+    } else if (!(v_anon_148.is_ok)) {
+        bool _t152 = false;
+        v_run_ok_144 = _t152;
     }
-    faro_sh_res_i32_drop(v_anon_154);
-    FaroRes_Unit _t159 = faro_sh_fs_remove_file(faro_str_dup(v_tmp_c_136));
-    FaroRes_Unit v___160 = _t159;
-    (void)v___160;
-    FaroRes_Unit _t161 = faro_sh_fs_remove_file(faro_str_dup(v_tmp_bin_140));
-    FaroRes_Unit v___162 = _t161;
-    (void)v___162;
-    bool _t163 = (!(v_run_ok_150));
-    if (_t163) {
-        FaroStr _t164 = faro_str_static("failed to execute compiled binary", (size_t)33);
-        FaroUnit _t165 = faro_fn_cli_eprint_err(_t164);
-        (void)(_t165);
+    faro_sh_res_i32_drop(v_anon_148);
+    FaroRes_Unit _t153 = faro_sh_fs_remove_file(faro_str_dup(v_tmp_c_130));
+    FaroRes_Unit v___154 = _t153;
+    (void)v___154;
+    FaroRes_Unit _t155 = faro_sh_fs_remove_file(faro_str_dup(v_tmp_bin_134));
+    FaroRes_Unit v___156 = _t155;
+    (void)v___156;
+    bool _t157 = (!(v_run_ok_144));
+    if (_t157) {
+        FaroStr _t158 = faro_str_static("failed to execute compiled binary", (size_t)33);
+        FaroUnit _t159 = faro_fn_cli_eprint_err(_t158);
+        (void)(_t159);
         faro_io_exit((int32_t)(((int32_t)1)));
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2290u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2286u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
-    bool _t166 = v_profile_3;
-    if (_t166) {
-        FaroStr _t167 = faro_str_dup(v_prof_path_114);
-        FaroStr _t168 = faro_str_dup(v_folded_path_4);
-        FaroUnit _t169 = faro_fn_cli_report_profile(_t167, _t168);
-        (void)(_t169);
+    bool _t160 = v_profile_3;
+    if (_t160) {
+        FaroStr _t161 = faro_str_dup(v_prof_path_108);
+        FaroStr _t162 = faro_str_dup(v_folded_path_4);
+        FaroUnit _t163 = faro_fn_cli_report_profile(_t161, _t162);
+        (void)(_t163);
     }
-    bool _t170 = ((v_run_code_151) != (((int32_t)0)));
-    if (_t170) {
-        faro_io_exit((int32_t)(v_run_code_151));
+    bool _t164 = ((v_run_code_145) != (((int32_t)0)));
+    if (_t164) {
+        faro_io_exit((int32_t)(v_run_code_145));
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2296u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2292u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
-    faro_sh_res_unit_drop(v___162);
-    faro_sh_res_unit_drop(v___160);
-    faro_str_drop(v_tmp_bin_140);
-    faro_str_drop(v_tmp_c_136);
-    faro_str_drop(v_tmp_base_131);
-    faro_str_drop(v_c_src_128);
-    faro_str_drop(v_prof_path_114);
-    faro_drop_Program(v_prog_104);
-    faro_vec_drop(v_files_92);
-    faro_str_drop(v_exp_err_85);
-    faro_vec_drop(v_policies_84);
+    faro_sh_res_unit_drop(v___156);
+    faro_sh_res_unit_drop(v___154);
+    faro_str_drop(v_tmp_bin_134);
+    faro_str_drop(v_tmp_c_130);
+    faro_str_drop(v_tmp_base_125);
+    faro_str_drop(v_c_src_122);
+    faro_str_drop(v_prof_path_108);
+    faro_drop_Program(v_prog_98);
+    faro_vec_drop(v_files_86);
+    faro_str_drop(v_exp_err_79);
+    faro_vec_drop(v_policies_78);
     faro_vec_drop(v_raw_files_8);
     faro_str_drop(v_rt_dir_6);
     faro_str_drop(v_folded_path_4);
@@ -242847,7 +242841,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
         if (!_t5) {
             break;
         }
-        const FaroStr *_t6 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_3), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2305u);
+        const FaroStr *_t6 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_3), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2301u);
         FaroStr v_a_7 = (*_t6);
         (void)v_a_7;
         FaroStr _t8 = faro_str_dup(v_a_7);
@@ -242862,7 +242856,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
             bool _t14 = ((_t13) > (((size_t)0ULL)));
             bool _t15 = false;
             if (_t14) {
-                uint8_t _t16 = faro_str_byte_at(v_a_7, (size_t)(((size_t)0ULL)), "compiler/faroc/src/main.faro", 2308u);
+                uint8_t _t16 = faro_str_byte_at(v_a_7, (size_t)(((size_t)0ULL)), "compiler/faroc/src/main.faro", 2304u);
                 _t15 = ((_t16) == (((uint8_t)45U)));
             }
             bool _t17 = _t15;
@@ -242888,7 +242882,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
                 (void)(((FaroUnit){0}));
                 faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
                 faro_io_eprint(faro_str_static("\n", 1));
-                faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2314u);
+                faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2310u);
                 (void)(((FaroUnit){0}));
                 (void)(((FaroUnit){0}));
                 faro_str_drop(v_err_23);
@@ -242899,7 +242893,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
                 (void)(((FaroUnit){0}));
             }
         }
-        size_t _t27 = faro_add_usize((v_i_3), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2318u);
+        size_t _t27 = faro_add_usize((v_i_3), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2314u);
         v_i_3 = _t27;
     }
     size_t _t28 = faro_vec_len(v_raw_files_2);
@@ -242914,7 +242908,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2323u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2319u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -242933,7 +242927,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2329u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2325u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -242947,13 +242941,13 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
         if (!_t45) {
             break;
         }
-        const FaroStr *_t46 = (const FaroStr *)faro_vec_at(v_files_37, (size_t)(v_fi_43), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2335u);
+        const FaroStr *_t46 = (const FaroStr *)faro_vec_at(v_files_37, (size_t)(v_fi_43), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2331u);
         FaroStr v_path_47 = (*_t46);
         (void)v_path_47;
         bool _t48 = faro_sh_str_contains(faro_str_dup(v_path_47), faro_str_static(".faro_cache/", (size_t)12));
         bool _t49 = _t48;
         if (_t49) {
-            size_t _t50 = faro_add_usize((v_fi_43), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2338u);
+            size_t _t50 = faro_add_usize((v_fi_43), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2334u);
             v_fi_43 = _t50;
             continue;
         }
@@ -243001,7 +242995,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
             (void)(((FaroUnit){0}));
             faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
             faro_io_eprint(faro_str_static("\n", 1));
-            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2358u);
+            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2354u);
             (void)(((FaroUnit){0}));
             (void)(((FaroUnit){0}));
             faro_str_drop(v_err_65);
@@ -243049,7 +243043,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
                 (void)(_t86);
             }
         }
-        size_t _t87 = faro_add_usize((v_fi_43), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2374u);
+        size_t _t87 = faro_add_usize((v_fi_43), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2370u);
         v_fi_43 = _t87;
         faro_str_drop(v_formatted_70);
         faro_str_drop(v_src_51);
@@ -243065,7 +243059,7 @@ FaroUnit faro_fn_cli_cmd_fmt(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2377u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2373u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -243095,7 +243089,7 @@ FaroUnit faro_fn_cli_cmd_verify(FaroVec v_args, size_t v_start_idx) {
         if (!_t7) {
             break;
         }
-        const FaroStr *_t8 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_5), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2388u);
+        const FaroStr *_t8 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_5), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2384u);
         FaroStr v_a_9 = (*_t8);
         (void)v_a_9;
         FaroStr _t10 = faro_str_dup(v_a_9);
@@ -243126,7 +243120,7 @@ FaroUnit faro_fn_cli_cmd_verify(FaroVec v_args, size_t v_start_idx) {
                     bool _t26 = ((_t25) > (((size_t)0ULL)));
                     bool _t27 = false;
                     if (_t26) {
-                        uint8_t _t28 = faro_str_byte_at(v_a_9, (size_t)(((size_t)0ULL)), "compiler/faroc/src/main.faro", 2395u);
+                        uint8_t _t28 = faro_str_byte_at(v_a_9, (size_t)(((size_t)0ULL)), "compiler/faroc/src/main.faro", 2391u);
                         _t27 = ((_t28) == (((uint8_t)45U)));
                     }
                     bool _t29 = _t27;
@@ -243152,7 +243146,7 @@ FaroUnit faro_fn_cli_cmd_verify(FaroVec v_args, size_t v_start_idx) {
                         (void)(((FaroUnit){0}));
                         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
                         faro_io_eprint(faro_str_static("\n", 1));
-                        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2401u);
+                        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2397u);
                         (void)(((FaroUnit){0}));
                         (void)(((FaroUnit){0}));
                         faro_str_drop(v_err_35);
@@ -243165,7 +243159,7 @@ FaroUnit faro_fn_cli_cmd_verify(FaroVec v_args, size_t v_start_idx) {
                 }
             }
         }
-        size_t _t39 = faro_add_usize((v_i_5), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2405u);
+        size_t _t39 = faro_add_usize((v_i_5), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2401u);
         v_i_5 = _t39;
     }
     size_t _t40 = faro_vec_len(v_raw_files_4);
@@ -243180,7 +243174,7 @@ FaroUnit faro_fn_cli_cmd_verify(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2410u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2406u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -243199,7 +243193,7 @@ FaroUnit faro_fn_cli_cmd_verify(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2416u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2412u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -243224,7 +243218,7 @@ FaroUnit faro_fn_cli_cmd_verify(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2422u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2418u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -243257,7 +243251,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
         if (!_t8) {
             break;
         }
-        const FaroStr *_t9 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_6), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2435u);
+        const FaroStr *_t9 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_6), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2431u);
         FaroStr v_a_10 = (*_t9);
         (void)v_a_10;
         FaroStr _t11 = faro_str_dup(v_a_10);
@@ -243266,7 +243260,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
         bool _t14 = _t13;
         if (_t14) {
             size_t _t15 = faro_vec_len(v_args);
-            bool _t16 = ((faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2437u)) >= (_t15));
+            bool _t16 = ((faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2433u)) >= (_t15));
             if (_t16) {
                 FaroStr _t17 = faro_str_static("missing output path after -o", (size_t)28);
                 FaroUnit _t18 = faro_fn_cli_eprint_err(_t17);
@@ -243275,13 +243269,13 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
                 (void)(((FaroUnit){0}));
                 faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
                 faro_io_eprint(faro_str_static("\n", 1));
-                faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2439u);
+                faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2435u);
                 (void)(((FaroUnit){0}));
                 (void)(((FaroUnit){0}));
             }
-            size_t _t19 = faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2441u);
+            size_t _t19 = faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2437u);
             v_i_6 = _t19;
-            const FaroStr *_t20 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_6), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2442u);
+            const FaroStr *_t20 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_6), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2438u);
             FaroStr _t21 = faro_str_dup((*_t20));
             FaroStr _t22 = _t21;
             faro_str_drop(v_out_path_0);
@@ -243295,7 +243289,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
             bool _t27 = _t26;
             if (_t27) {
                 size_t _t28 = faro_vec_len(v_args);
-                bool _t29 = ((faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2445u)) >= (_t28));
+                bool _t29 = ((faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2441u)) >= (_t28));
                 if (_t29) {
                     FaroStr _t30 = faro_str_static("missing title after --title", (size_t)27);
                     FaroUnit _t31 = faro_fn_cli_eprint_err(_t30);
@@ -243304,13 +243298,13 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
                     (void)(((FaroUnit){0}));
                     faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
                     faro_io_eprint(faro_str_static("\n", 1));
-                    faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2447u);
+                    faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2443u);
                     (void)(((FaroUnit){0}));
                     (void)(((FaroUnit){0}));
                 }
-                size_t _t32 = faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2449u);
+                size_t _t32 = faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2445u);
                 v_i_6 = _t32;
-                const FaroStr *_t33 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_6), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2450u);
+                const FaroStr *_t33 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_6), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2446u);
                 FaroStr _t34 = faro_str_dup((*_t33));
                 FaroStr _t35 = _t34;
                 faro_str_drop(v_title_2);
@@ -243322,7 +243316,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
                 bool _t38 = ((_t37) > (((size_t)0ULL)));
                 bool _t39 = false;
                 if (_t38) {
-                    uint8_t _t40 = faro_str_byte_at(v_a_10, (size_t)(((size_t)0ULL)), "compiler/faroc/src/main.faro", 2452u);
+                    uint8_t _t40 = faro_str_byte_at(v_a_10, (size_t)(((size_t)0ULL)), "compiler/faroc/src/main.faro", 2448u);
                     _t39 = ((_t40) == (((uint8_t)45U)));
                 }
                 bool _t41 = _t39;
@@ -243348,7 +243342,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
                     (void)(((FaroUnit){0}));
                     faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
                     faro_io_eprint(faro_str_static("\n", 1));
-                    faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2458u);
+                    faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2454u);
                     (void)(((FaroUnit){0}));
                     (void)(((FaroUnit){0}));
                     faro_str_drop(v_err_47);
@@ -243360,7 +243354,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
                 }
             }
         }
-        size_t _t51 = faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2462u);
+        size_t _t51 = faro_add_usize((v_i_6), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2458u);
         v_i_6 = _t51;
     }
     size_t _t52 = faro_vec_len(v_raw_files_5);
@@ -243375,7 +243369,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2467u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2463u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -243394,7 +243388,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2473u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2469u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -243408,7 +243402,7 @@ FaroUnit faro_fn_cli_cmd_doc(FaroVec v_args, size_t v_start_idx) {
         size_t _t71 = faro_vec_len(v_raw_files_5);
         bool _t72 = ((_t71) == (((size_t)1ULL)));
         if (_t72) {
-            const FaroStr *_t73 = (const FaroStr *)faro_vec_at(v_raw_files_5, (size_t)(((size_t)0ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2478u);
+            const FaroStr *_t73 = (const FaroStr *)faro_vec_at(v_raw_files_5, (size_t)(((size_t)0ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2474u);
             FaroStr _t74 = faro_str_dup((*_t73));
             FaroStr _t75 = _t74;
             faro_str_drop(v_title_2);
@@ -243485,7 +243479,7 @@ FaroUnit faro_fn_cli_stop_on(FaroStr v_err_msg) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2503u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2499u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
@@ -243498,7 +243492,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
     (void)v_args;
     (void)v_at;
     size_t _t0 = faro_vec_len(v_args);
-    size_t v_n_1 = faro_sub_usize((_t0), (v_at), "compiler/faroc/src/main.faro", 2509u);
+    size_t v_n_1 = faro_sub_usize((_t0), (v_at), "compiler/faroc/src/main.faro", 2505u);
     (void)v_n_1;
     FaroStr v_err_2 = faro_str_static("", (size_t)0);
     (void)v_err_2;
@@ -243520,7 +243514,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         bool _t11 = ((v_n_1) == (((size_t)2ULL)));
         FaroStr _t12 = {0};
         if (_t11) {
-            const FaroStr *_t13 = (const FaroStr *)faro_vec_at(v_args, (size_t)(faro_add_usize((v_at), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2512u)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2512u);
+            const FaroStr *_t13 = (const FaroStr *)faro_vec_at(v_args, (size_t)(faro_add_usize((v_at), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2508u)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2508u);
             FaroStr _t14 = faro_str_dup((*_t13));
             FaroStr _t15 = _t14;
             _t12 = (_t15);
@@ -243553,7 +243547,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         bool _t33 = false;
         FaroUnit _t34 = faro_fn_cli_require_ok(&v_prog_32, _t33);
         (void)(_t34);
-        const FaroStr *_t35 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2519u);
+        const FaroStr *_t35 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2515u);
         FaroStr _t36 = faro_str_dup((*_t35));
         FaroStr _t37 = _t36;
         FaroStr _t38 = faro_str_dup(v_dir_17);
@@ -243566,7 +243560,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         FaroStr _t44 = faro_str_static("Added ", (size_t)6);
         FaroStr _t45 = faro_str_dup(v_what_40);
         FaroStr _t46 = faro_str_static(" to ", (size_t)4);
-        const FaroStr *_t47 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2521u);
+        const FaroStr *_t47 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2517u);
         FaroStr _t48 = faro_str_dup((*_t47));
         FaroStr _t49 = _t48;
         FaroStr _t50 = faro_str_static(" as a commit. Push it, or open a pull request.\n", (size_t)47);
@@ -243600,13 +243594,13 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
     }
     bool _t58 = _t57;
     if (_t58) {
-        const FaroStr *_t59 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2525u);
+        const FaroStr *_t59 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2521u);
         FaroStr _t60 = faro_str_dup((*_t59));
         FaroStr _t61 = _t60;
-        const FaroStr *_t62 = (const FaroStr *)faro_vec_at(v_args, (size_t)(faro_add_usize((v_at), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2525u)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2525u);
+        const FaroStr *_t62 = (const FaroStr *)faro_vec_at(v_args, (size_t)(faro_add_usize((v_at), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2521u)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2521u);
         FaroStr _t63 = faro_str_dup((*_t62));
         FaroStr _t64 = _t63;
-        const FaroStr *_t65 = (const FaroStr *)faro_vec_at(v_args, (size_t)(faro_add_usize((v_at), (((size_t)2ULL)), "compiler/faroc/src/main.faro", 2525u)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2525u);
+        const FaroStr *_t65 = (const FaroStr *)faro_vec_at(v_args, (size_t)(faro_add_usize((v_at), (((size_t)2ULL)), "compiler/faroc/src/main.faro", 2521u)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2521u);
         FaroStr _t66 = faro_str_dup((*_t65));
         FaroStr _t67 = _t66;
         FaroUnit _t68 = faro_fn_reg_yank(_t61, _t64, _t67, &v_err_2);
@@ -243689,7 +243683,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         FaroVec v_anon_108 = _t107;
         (void)v_anon_108;
         for (size_t _t109 = (size_t)0; _t109 < faro_vec_len(v_anon_108); _t109++) {
-            FaroStr v_name_110 = faro_str_dup((*(const FaroStr *)faro_vec_at(v_anon_108, (size_t)(_t109), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2540u)));
+            FaroStr v_name_110 = faro_str_dup((*(const FaroStr *)faro_vec_at(v_anon_108, (size_t)(_t109), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2536u)));
             (void)v_name_110;
             FaroStr _t111 = faro_str_dup(v_st_98.f_index);
             FaroStr _t112 = faro_str_dup(v_name_110);
@@ -243702,7 +243696,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
             int64_t _t118 = faro_fn_reg_best(_t115, _t116, _t117);
             int64_t v_best_119 = _t118;
             (void)v_best_119;
-            const FaroStr *_t120 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2543u);
+            const FaroStr *_t120 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2539u);
             FaroStr _t121 = faro_str_dup((*_t120));
             bool _t122 = faro_sh_str_contains(faro_str_dup(v_name_110), _t121);
             bool _t123 = _t122;
@@ -243714,7 +243708,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
             if (_t125) {
                 FaroStr _t127 = faro_str_dup(v_name_110);
                 FaroStr _t128 = faro_str_static(" ", (size_t)1);
-                const Faro_RegEntry *_t129 = (const Faro_RegEntry *)faro_vec_at(v_entries_114, (size_t)(faro_usize_from_i64((int64_t)(v_best_119))), sizeof(Faro_RegEntry), "compiler/faroc/src/main.faro", 2544u);
+                const Faro_RegEntry *_t129 = (const Faro_RegEntry *)faro_vec_at(v_entries_114, (size_t)(faro_usize_from_i64((int64_t)(v_best_119))), sizeof(Faro_RegEntry), "compiler/faroc/src/main.faro", 2540u);
                 FaroStr _t130 = faro_str_dup((*_t129).f_version);
                 FaroStr _t131 = _t130;
                 FaroStr _t132 = faro_str_static("\n", (size_t)1);
@@ -243750,7 +243744,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
     (void)v_wants_141;
     bool _t142 = v_is_add_77;
     if (_t142) {
-        const FaroStr *_t143 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2553u);
+        const FaroStr *_t143 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2549u);
         FaroStr _t144 = faro_str_dup((*_t143));
         FaroStr _t145 = _t144;
         uint8_t _t146 = ((uint8_t)64U);
@@ -243758,22 +243752,22 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         size_t _t148 = faro_fn_tc_find_byte(_t145, _t146, _t147);
         size_t v_split_149 = _t148;
         (void)v_split_149;
-        const FaroStr *_t150 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2554u);
+        const FaroStr *_t150 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2550u);
         FaroStr _t151 = faro_str_dup((*_t150));
-        FaroStr _t152 = faro_sh_str_slice(_t151, (size_t)(((size_t)0ULL)), (size_t)(v_split_149), "compiler/faroc/src/main.faro", 2554u);
+        FaroStr _t152 = faro_sh_str_slice(_t151, (size_t)(((size_t)0ULL)), (size_t)(v_split_149), "compiler/faroc/src/main.faro", 2550u);
         FaroStr _t153 = _t152;
         faro_vec_add(&v_names_139, &_t153, sizeof(FaroStr));
         (void)(((FaroUnit){0}));
-        const FaroStr *_t154 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2555u);
+        const FaroStr *_t154 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2551u);
         size_t _t155 = faro_str_len((*_t154));
         bool _t156 = ((v_split_149) < (_t155));
         FaroStr _t157 = {0};
         if (_t156) {
-            const FaroStr *_t158 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2555u);
+            const FaroStr *_t158 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2551u);
             FaroStr _t159 = faro_str_dup((*_t158));
-            const FaroStr *_t160 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2555u);
+            const FaroStr *_t160 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_at), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2551u);
             size_t _t161 = faro_str_len((*_t160));
-            FaroStr _t162 = faro_sh_str_slice(_t159, (size_t)(faro_add_usize((v_split_149), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2555u)), (size_t)(_t161), "compiler/faroc/src/main.faro", 2555u);
+            FaroStr _t162 = faro_sh_str_slice(_t159, (size_t)(faro_add_usize((v_split_149), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2551u)), (size_t)(_t161), "compiler/faroc/src/main.faro", 2551u);
             FaroStr _t163 = _t162;
             _t157 = (_t163);
         } else {
@@ -243783,12 +243777,12 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         FaroStr _t165 = _t157;
         faro_vec_add(&v_wants_141, &_t165, sizeof(FaroStr));
         (void)(((FaroUnit){0}));
-        const FaroStr *_t166 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(((size_t)0ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2556u);
+        const FaroStr *_t166 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(((size_t)0ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2552u);
         size_t _t167 = faro_str_len((*_t166));
         bool _t168 = ((_t167) > (((size_t)0ULL)));
         bool _t169 = false;
         if (_t168) {
-            const FaroStr *_t170 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(((size_t)0ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2556u);
+            const FaroStr *_t170 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(((size_t)0ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2552u);
             FaroStr _t171 = faro_str_dup((*_t170));
             FaroStr _t172 = _t171;
             bool _t173 = faro_fn_reg_is_version(_t172);
@@ -243797,7 +243791,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         bool _t174 = _t169;
         if (_t174) {
             FaroStr _t176 = faro_str_static("'", (size_t)1);
-            const FaroStr *_t177 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(((size_t)0ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2557u);
+            const FaroStr *_t177 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(((size_t)0ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2553u);
             FaroStr _t178 = faro_str_dup((*_t177));
             FaroStr _t179 = _t178;
             FaroStr _t180 = faro_str_static("' is not a version", (size_t)18);
@@ -243820,7 +243814,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         FaroVec v_anon_188 = _t187;
         (void)v_anon_188;
         for (size_t _t189 = (size_t)0; _t189 < faro_vec_len(v_anon_188); _t189++) {
-            Faro_ProjDepSpec v_dep_190 = faro_dup_ProjDepSpec((*(const Faro_ProjDepSpec *)faro_vec_at(v_anon_188, (size_t)(_t189), sizeof(Faro_ProjDepSpec), "compiler/faroc/src/main.faro", 2562u)));
+            Faro_ProjDepSpec v_dep_190 = faro_dup_ProjDepSpec((*(const Faro_ProjDepSpec *)faro_vec_at(v_anon_188, (size_t)(_t189), sizeof(Faro_ProjDepSpec), "compiler/faroc/src/main.faro", 2558u)));
             (void)v_dep_190;
             size_t _t191 = faro_str_len(v_dep_190.f_version);
             bool _t192 = ((_t191) > (((size_t)0ULL)));
@@ -243843,7 +243837,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
     size_t _t197 = _t195;
     for (size_t v_i_198 = _t196; v_i_198 < _t197; v_i_198++) {
         (void)v_i_198;
-        const FaroStr *_t199 = (const FaroStr *)faro_vec_at(v_names_139, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2570u);
+        const FaroStr *_t199 = (const FaroStr *)faro_vec_at(v_names_139, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2566u);
         FaroStr _t200 = faro_str_dup((*_t199));
         FaroStr v_name_201 = _t200;
         (void)v_name_201;
@@ -243853,13 +243847,13 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
         FaroVec v_entries_205 = _t204;
         (void)v_entries_205;
         FaroVec _t206 = faro_vec_dup(v_entries_205);
-        const FaroStr *_t207 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2572u);
+        const FaroStr *_t207 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2568u);
         FaroStr _t208 = faro_str_dup((*_t207));
         FaroStr _t209 = _t208;
         bool _t210 = (!(v_is_add_77));
         bool _t211 = true;
         if (!_t210) {
-            const FaroStr *_t212 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2572u);
+            const FaroStr *_t212 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2568u);
             size_t _t213 = faro_str_len((*_t212));
             _t211 = ((_t213) == (((size_t)0ULL)));
         }
@@ -243872,7 +243866,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
             FaroStr _t219 = faro_str_static("the registry has no version of '", (size_t)32);
             FaroStr _t220 = faro_str_dup(v_name_201);
             FaroStr _t221 = faro_str_static("'", (size_t)1);
-            const FaroStr *_t222 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2574u);
+            const FaroStr *_t222 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2570u);
             size_t _t223 = faro_str_len((*_t222));
             bool _t224 = ((_t223) > (((size_t)0ULL)));
             FaroStr _t225 = {0};
@@ -243884,7 +243878,7 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
                 _t225 = (_t227);
             }
             FaroStr _t228 = _t225;
-            const FaroStr *_t229 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2574u);
+            const FaroStr *_t229 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2570u);
             FaroStr _t230 = faro_str_dup((*_t229));
             FaroStr _t231 = _t230;
             FaroVec _t218 = faro_vec_with_capacity(FARO_OPS_str, (size_t)5ULL);
@@ -243898,13 +243892,13 @@ bool faro_fn_cli_pkg_registry(FaroStr v_sub, FaroVec v_args, size_t v_at) {
             FaroUnit _t234 = faro_fn_cli_stop_on(_t233);
             (void)(_t234);
         }
-        const Faro_RegEntry *_t235 = (const Faro_RegEntry *)faro_vec_at(v_entries_205, (size_t)(faro_usize_from_i64((int64_t)(v_best_216))), sizeof(Faro_RegEntry), "compiler/faroc/src/main.faro", 2576u);
+        const Faro_RegEntry *_t235 = (const Faro_RegEntry *)faro_vec_at(v_entries_205, (size_t)(faro_usize_from_i64((int64_t)(v_best_216))), sizeof(Faro_RegEntry), "compiler/faroc/src/main.faro", 2572u);
         FaroStr v_version_236 = (*_t235).f_version;
         (void)v_version_236;
         bool _t237 = v_is_add_77;
         bool _t238 = true;
         if (!_t237) {
-            const FaroStr *_t239 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2577u);
+            const FaroStr *_t239 = (const FaroStr *)faro_vec_at(v_wants_141, (size_t)(v_i_198), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2573u);
             FaroStr _t240 = faro_str_dup((*_t239));
             FaroStr _t241 = _t240;
             FaroStr _t242 = faro_str_dup(v_version_236);
@@ -243966,16 +243960,16 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2589u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2585u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
-    const FaroStr *_t6 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_start_idx), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2591u);
+    const FaroStr *_t6 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_start_idx), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2587u);
     FaroStr v_sub_7 = (*_t6);
     (void)v_sub_7;
     FaroStr _t8 = faro_str_dup(v_sub_7);
     FaroVec _t9 = faro_vec_dup(v_args);
-    size_t _t10 = faro_add_usize((v_start_idx), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2592u);
+    size_t _t10 = faro_add_usize((v_start_idx), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2588u);
     bool _t11 = faro_fn_cli_pkg_registry(_t8, _t9, _t10);
     bool _t12 = _t11;
     if (_t12) {
@@ -243986,7 +243980,7 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
     (void)v_dir_13;
     bool v_has_dir_14 = false;
     (void)v_has_dir_14;
-    size_t v_i_15 = faro_add_usize((v_start_idx), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2597u);
+    size_t v_i_15 = faro_add_usize((v_start_idx), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2593u);
     (void)v_i_15;
     for (;;) {
         size_t _t16 = faro_vec_len(v_args);
@@ -243994,14 +243988,14 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
         if (!_t17) {
             break;
         }
-        const FaroStr *_t18 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_15), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2599u);
+        const FaroStr *_t18 = (const FaroStr *)faro_vec_at(v_args, (size_t)(v_i_15), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2595u);
         FaroStr v_a_19 = (*_t18);
         (void)v_a_19;
         size_t _t20 = faro_str_len(v_a_19);
         bool _t21 = ((_t20) > (((size_t)0ULL)));
         bool _t22 = false;
         if (_t21) {
-            uint8_t _t23 = faro_str_byte_at(v_a_19, (size_t)(((size_t)0ULL)), "compiler/faroc/src/main.faro", 2600u);
+            uint8_t _t23 = faro_str_byte_at(v_a_19, (size_t)(((size_t)0ULL)), "compiler/faroc/src/main.faro", 2596u);
             _t22 = ((_t23) == (((uint8_t)45U)));
         }
         bool _t24 = _t22;
@@ -244027,7 +244021,7 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
             (void)(((FaroUnit){0}));
             faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
             faro_io_eprint(faro_str_static("\n", 1));
-            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2606u);
+            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2602u);
             (void)(((FaroUnit){0}));
             (void)(((FaroUnit){0}));
             faro_str_drop(v_err_30);
@@ -244050,12 +244044,12 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
                 (void)(((FaroUnit){0}));
                 faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
                 faro_io_eprint(faro_str_static("\n", 1));
-                faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2612u);
+                faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2608u);
                 (void)(((FaroUnit){0}));
                 (void)(((FaroUnit){0}));
             }
         }
-        size_t _t40 = faro_add_usize((v_i_15), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2614u);
+        size_t _t40 = faro_add_usize((v_i_15), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2610u);
         v_i_15 = _t40;
     }
     bool _t41 = faro_sh_fs_is_dir(faro_str_dup(v_dir_13));
@@ -244082,7 +244076,7 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2623u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2619u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
         faro_str_drop(v_err_48);
@@ -244117,7 +244111,7 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2632u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2628u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
         faro_str_drop(v_err_62);
@@ -244151,7 +244145,7 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
             (void)(((FaroUnit){0}));
             faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
             faro_io_eprint(faro_str_static("\n", 1));
-            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2643u);
+            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2639u);
             (void)(((FaroUnit){0}));
             (void)(((FaroUnit){0}));
         }
@@ -244227,7 +244221,7 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2665u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2661u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
         faro_str_drop(v_err_msg_99);
@@ -244241,7 +244235,7 @@ FaroUnit faro_fn_cli_cmd_pkg(FaroVec v_args, size_t v_start_idx) {
     (void)(((FaroUnit){0}));
     faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
     faro_io_eprint(faro_str_static("\n", 1));
-    faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2669u);
+    faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2665u);
     (void)(((FaroUnit){0}));
     (void)(((FaroUnit){0}));
     faro_str_drop(v_lock_path_68);
@@ -244266,7 +244260,7 @@ FaroVec faro_fn_cli_args(void) {
     bool _t6 = ((_t5) > (((size_t)3ULL)));
     bool _t7 = false;
     if (_t6) {
-        const FaroStr *_t8 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)1ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2679u);
+        const FaroStr *_t8 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)1ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2675u);
         FaroStr _t9 = faro_str_dup((*_t8));
         _t7 = faro_sh_str_eq(_t9, faro_str_static("debug", (size_t)5));
     }
@@ -244286,12 +244280,12 @@ FaroVec faro_fn_cli_args(void) {
     size_t _t17 = v_end_15;
     for (size_t v_i_18 = _t16; v_i_18 < _t17; v_i_18++) {
         (void)v_i_18;
-        const FaroStr *_t19 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(v_i_18), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2681u);
+        const FaroStr *_t19 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(v_i_18), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2677u);
         FaroStr _t20 = faro_str_dup((*_t19));
         FaroStr _t21 = _t20;
         FaroStr _t22 = faro_fn_proj_slashes(_t21);
         FaroStr _t23 = _t22;
-        faro_vec_set(&v_args_1, (size_t)(v_i_18), &_t23, "compiler/faroc/src/main.faro", 2681u);
+        faro_vec_set(&v_args_1, (size_t)(v_i_18), &_t23, "compiler/faroc/src/main.faro", 2677u);
     }
     FaroVec _t24 = faro_vec_dup(v_args_1);
     faro_vec_drop(v_args_1);
@@ -244312,11 +244306,11 @@ FaroUnit faro_fn_main(void) {
         (void)(((FaroUnit){0}));
         faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
         faro_io_eprint(faro_str_static("\n", 1));
-        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2690u);
+        faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2686u);
         (void)(((FaroUnit){0}));
         (void)(((FaroUnit){0}));
     }
-    const FaroStr *_t6 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)1ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2693u);
+    const FaroStr *_t6 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)1ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2689u);
     FaroStr v_sub_7 = (*_t6);
     (void)v_sub_7;
     FaroStr _t8 = faro_str_dup(v_sub_7);
@@ -244347,7 +244341,7 @@ FaroUnit faro_fn_main(void) {
         bool _t25 = ((_t24) == (((size_t)3ULL)));
         bool _t26 = false;
         if (_t25) {
-            const FaroStr *_t27 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)2ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2695u);
+            const FaroStr *_t27 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)2ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2691u);
             FaroStr _t28 = faro_str_dup((*_t27));
             FaroStr _t29 = _t28;
             FaroStr _t30 = faro_str_static("--help", (size_t)6);
@@ -244355,7 +244349,7 @@ FaroUnit faro_fn_main(void) {
             bool _t32 = _t31;
             bool _t33 = true;
             if (!_t32) {
-                const FaroStr *_t34 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)2ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2695u);
+                const FaroStr *_t34 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)2ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2691u);
                 FaroStr _t35 = faro_str_dup((*_t34));
                 FaroStr _t36 = _t35;
                 FaroStr _t37 = faro_str_static("-h", (size_t)2);
@@ -244378,7 +244372,7 @@ FaroUnit faro_fn_main(void) {
             bool _t44 = ((_t43) > (((size_t)2ULL)));
             FaroStr _t45 = {0};
             if (_t44) {
-                const FaroStr *_t46 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)2ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2696u);
+                const FaroStr *_t46 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)2ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2692u);
                 FaroStr _t47 = faro_str_dup((*_t46));
                 FaroStr _t48 = _t47;
                 _t45 = (_t48);
@@ -244414,7 +244408,7 @@ FaroUnit faro_fn_main(void) {
         bool _t63 = ((_t62) != (((size_t)3ULL)));
         bool _t64 = true;
         if (!_t63) {
-            const FaroStr *_t65 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)2ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2704u);
+            const FaroStr *_t65 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(((size_t)2ULL)), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2700u);
             FaroStr _t66 = faro_str_dup((*_t65));
             FaroStr _t67 = _t66;
             FaroStr _t68 = faro_str_static("--ai", (size_t)4);
@@ -244432,7 +244426,7 @@ FaroUnit faro_fn_main(void) {
             (void)(((FaroUnit){0}));
             faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
             faro_io_eprint(faro_str_static("\n", 1));
-            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2706u);
+            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2702u);
             (void)(((FaroUnit){0}));
             (void)(((FaroUnit){0}));
         }
@@ -244517,7 +244511,7 @@ FaroUnit faro_fn_main(void) {
             (void)(((FaroUnit){0}));
             faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
             faro_io_eprint(faro_str_static("\n", 1));
-            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2730u);
+            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2726u);
             (void)(((FaroUnit){0}));
             (void)(((FaroUnit){0}));
         }
@@ -244538,7 +244532,7 @@ FaroUnit faro_fn_main(void) {
             (void)(((FaroUnit){0}));
             faro_sh_io_eprint(faro_str_static("a call that returns Never came back", (size_t)35));
             faro_io_eprint(faro_str_static("\n", 1));
-            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2737u);
+            faro_trap("panic", "explicit panic", "compiler/faroc/src/main.faro", 2733u);
             (void)(((FaroUnit){0}));
             (void)(((FaroUnit){0}));
         }
@@ -244561,12 +244555,12 @@ FaroUnit faro_fn_main(void) {
             if (!_t133) {
                 break;
             }
-            const FaroStr *_t134 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(v_i_131), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2745u);
+            const FaroStr *_t134 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(v_i_131), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2741u);
             FaroStr _t135 = faro_str_dup((*_t134));
             FaroStr _t136 = _t135;
             faro_vec_add(&v_files_130, &_t136, sizeof(FaroStr));
             (void)(((FaroUnit){0}));
-            size_t _t137 = faro_add_usize((v_i_131), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2746u);
+            size_t _t137 = faro_add_usize((v_i_131), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2742u);
             v_i_131 = _t137;
         }
         FaroVec _t138 = faro_vec_dup(v_files_130);
@@ -244592,12 +244586,12 @@ FaroUnit faro_fn_main(void) {
             if (!_t148) {
                 break;
             }
-            const FaroStr *_t149 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(v_i_146), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2755u);
+            const FaroStr *_t149 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(v_i_146), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2751u);
             FaroStr _t150 = faro_str_dup((*_t149));
             FaroStr _t151 = _t150;
             faro_vec_add(&v_files_145, &_t151, sizeof(FaroStr));
             (void)(((FaroUnit){0}));
-            size_t _t152 = faro_add_usize((v_i_146), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2756u);
+            size_t _t152 = faro_add_usize((v_i_146), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2752u);
             v_i_146 = _t152;
         }
         FaroVec _t153 = faro_vec_dup(v_files_145);
@@ -244714,12 +244708,12 @@ FaroUnit faro_fn_main(void) {
         if (!_t215) {
             break;
         }
-        const FaroStr *_t216 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(v_i_213), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2798u);
+        const FaroStr *_t216 = (const FaroStr *)faro_vec_at(v_args_1, (size_t)(v_i_213), sizeof(FaroStr), "compiler/faroc/src/main.faro", 2794u);
         FaroStr _t217 = faro_str_dup((*_t216));
         FaroStr _t218 = _t217;
         faro_vec_add(&v_files_212, &_t218, sizeof(FaroStr));
         (void)(((FaroUnit){0}));
-        size_t _t219 = faro_add_usize((v_i_213), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2799u);
+        size_t _t219 = faro_add_usize((v_i_213), (((size_t)1ULL)), "compiler/faroc/src/main.faro", 2795u);
         v_i_213 = _t219;
     }
     FaroVec _t220 = faro_vec_dup(v_files_212);
@@ -244892,8 +244886,8 @@ bool faro_fn___made_1811(FaroVec v_a, FaroVec v_b) {
     bool _t2 = ((_t0) == (_t1));
     bool _t3 = false;
     if (_t2) {
-        bool v___found36989_4 = true;
-        (void)v___found36989_4;
+        bool v___found36988_4 = true;
+        (void)v___found36988_4;
         size_t _t5 = faro_vec_len(v_a);
         size_t _t6 = ((size_t)0ULL);
         size_t _t7 = _t5;
@@ -244909,11 +244903,11 @@ bool faro_fn___made_1811(FaroVec v_a, FaroVec v_b) {
             bool _t16 = (!(_t15));
             if (_t16) {
                 bool _t17 = false;
-                v___found36989_4 = _t17;
+                v___found36988_4 = _t17;
                 break;
             }
         }
-        bool _t18 = v___found36989_4;
+        bool _t18 = v___found36988_4;
         _t3 = _t18;
     }
     bool _t19 = _t3;
@@ -244966,17 +244960,17 @@ FaroVec faro_fn___made_1813(FaroMap v_m) {
     return _t8;
 }
 
-FaroUnit faro_fn___task_37003(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all) {
+FaroUnit faro_fn___task_37002(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all) {
     (void)v___all;
-    Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___tuple37003_0 = v___all;
-    (void)v___tuple37003_0;
-    FaroVec v___in_b_1 = v___tuple37003_0.f_f0;
+    Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___tuple37002_0 = v___all;
+    (void)v___tuple37002_0;
+    FaroVec v___in_b_1 = v___tuple37002_0.f_f0;
     (void)v___in_b_1;
-    Faro_Program v_all_2 = v___tuple37003_0.f_f1;
+    Faro_Program v_all_2 = v___tuple37002_0.f_f1;
     (void)v_all_2;
-    FaroVec v_proved_fns_3 = v___tuple37003_0.f_f2;
+    FaroVec v_proved_fns_3 = v___tuple37002_0.f_f2;
     (void)v_proved_fns_3;
-    FaroVec v___cell_4 = v___tuple37003_0.f_f3;
+    FaroVec v___cell_4 = v___tuple37002_0.f_f3;
     (void)v___cell_4;
     FaroVec v_b_5 = faro_vec_dup(v___in_b_1);
     (void)v_b_5;
@@ -245004,17 +244998,17 @@ FaroUnit faro_fn___task_37003(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option
     return ((FaroUnit){0});
 }
 
-FaroUnit faro_fn___task_37015(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all) {
+FaroUnit faro_fn___task_37014(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all) {
     (void)v___all;
-    Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___tuple37015_0 = v___all;
-    (void)v___tuple37015_0;
-    FaroVec v___in_c_1 = v___tuple37015_0.f_f0;
+    Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___tuple37014_0 = v___all;
+    (void)v___tuple37014_0;
+    FaroVec v___in_c_1 = v___tuple37014_0.f_f0;
     (void)v___in_c_1;
-    Faro_Program v_all_2 = v___tuple37015_0.f_f1;
+    Faro_Program v_all_2 = v___tuple37014_0.f_f1;
     (void)v_all_2;
-    FaroVec v_proved_fns_3 = v___tuple37015_0.f_f2;
+    FaroVec v_proved_fns_3 = v___tuple37014_0.f_f2;
     (void)v_proved_fns_3;
-    FaroVec v___cell_4 = v___tuple37015_0.f_f3;
+    FaroVec v___cell_4 = v___tuple37014_0.f_f3;
     (void)v___cell_4;
     FaroVec v_c_5 = faro_vec_dup(v___in_c_1);
     (void)v_c_5;
@@ -245042,17 +245036,17 @@ FaroUnit faro_fn___task_37015(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option
     return ((FaroUnit){0});
 }
 
-FaroUnit faro_fn___task_37027(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all) {
+FaroUnit faro_fn___task_37026(Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___all) {
     (void)v___all;
-    Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___tuple37027_0 = v___all;
-    (void)v___tuple37027_0;
-    FaroVec v___in_d_1 = v___tuple37027_0.f_f0;
+    Faro_Tuple4__Vec_i64__Program__Vec_str__Vec_Option_Tuple2__Vec_i64__i64 v___tuple37026_0 = v___all;
+    (void)v___tuple37026_0;
+    FaroVec v___in_d_1 = v___tuple37026_0.f_f0;
     (void)v___in_d_1;
-    Faro_Program v_all_2 = v___tuple37027_0.f_f1;
+    Faro_Program v_all_2 = v___tuple37026_0.f_f1;
     (void)v_all_2;
-    FaroVec v_proved_fns_3 = v___tuple37027_0.f_f2;
+    FaroVec v_proved_fns_3 = v___tuple37026_0.f_f2;
     (void)v_proved_fns_3;
-    FaroVec v___cell_4 = v___tuple37027_0.f_f3;
+    FaroVec v___cell_4 = v___tuple37026_0.f_f3;
     (void)v___cell_4;
     FaroVec v_d_5 = faro_vec_dup(v___in_d_1);
     (void)v_d_5;
@@ -245225,19 +245219,19 @@ FaroOpt_u64 faro_fn___made_1818(FaroStr v_s) {
     return _t21;
 }
 
-FaroUnit faro_fn___task_37228(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all) {
+FaroUnit faro_fn___task_37227(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all) {
     (void)v___all;
-    Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___tuple37228_0 = v___all;
-    (void)v___tuple37228_0;
-    Faro_CcFail v___in_b_1 = v___tuple37228_0.f_f0;
+    Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___tuple37227_0 = v___all;
+    (void)v___tuple37227_0;
+    Faro_CcFail v___in_b_1 = v___tuple37227_0.f_f0;
     (void)v___in_b_1;
-    FaroStr v_cc_2 = v___tuple37228_0.f_f1;
+    FaroStr v_cc_2 = v___tuple37227_0.f_f1;
     (void)v_cc_2;
-    FaroVec v_jobs_3 = v___tuple37228_0.f_f2;
+    FaroVec v_jobs_3 = v___tuple37227_0.f_f2;
     (void)v_jobs_3;
-    FaroVec v_flags_4 = v___tuple37228_0.f_f3;
+    FaroVec v_flags_4 = v___tuple37227_0.f_f3;
     (void)v_flags_4;
-    FaroVec v___cell_5 = v___tuple37228_0.f_f4;
+    FaroVec v___cell_5 = v___tuple37227_0.f_f4;
     (void)v___cell_5;
     Faro_CcFail v_b_6 = faro_dup_CcFail(v___in_b_1);
     (void)v_b_6;
@@ -245266,19 +245260,19 @@ FaroUnit faro_fn___task_37228(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_
     return ((FaroUnit){0});
 }
 
-FaroUnit faro_fn___task_37241(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all) {
+FaroUnit faro_fn___task_37240(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all) {
     (void)v___all;
-    Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___tuple37241_0 = v___all;
-    (void)v___tuple37241_0;
-    Faro_CcFail v___in_c_1 = v___tuple37241_0.f_f0;
+    Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___tuple37240_0 = v___all;
+    (void)v___tuple37240_0;
+    Faro_CcFail v___in_c_1 = v___tuple37240_0.f_f0;
     (void)v___in_c_1;
-    FaroStr v_cc_2 = v___tuple37241_0.f_f1;
+    FaroStr v_cc_2 = v___tuple37240_0.f_f1;
     (void)v_cc_2;
-    FaroVec v_jobs_3 = v___tuple37241_0.f_f2;
+    FaroVec v_jobs_3 = v___tuple37240_0.f_f2;
     (void)v_jobs_3;
-    FaroVec v_flags_4 = v___tuple37241_0.f_f3;
+    FaroVec v_flags_4 = v___tuple37240_0.f_f3;
     (void)v_flags_4;
-    FaroVec v___cell_5 = v___tuple37241_0.f_f4;
+    FaroVec v___cell_5 = v___tuple37240_0.f_f4;
     (void)v___cell_5;
     Faro_CcFail v_c_6 = faro_dup_CcFail(v___in_c_1);
     (void)v_c_6;
@@ -245307,19 +245301,19 @@ FaroUnit faro_fn___task_37241(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_
     return ((FaroUnit){0});
 }
 
-FaroUnit faro_fn___task_37254(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all) {
+FaroUnit faro_fn___task_37253(Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___all) {
     (void)v___all;
-    Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___tuple37254_0 = v___all;
-    (void)v___tuple37254_0;
-    Faro_CcFail v___in_d_1 = v___tuple37254_0.f_f0;
+    Faro_Tuple5__CcFail__str__Vec_CcJob__Vec_str__Vec_Option_Tuple2__CcFail__i64 v___tuple37253_0 = v___all;
+    (void)v___tuple37253_0;
+    Faro_CcFail v___in_d_1 = v___tuple37253_0.f_f0;
     (void)v___in_d_1;
-    FaroStr v_cc_2 = v___tuple37254_0.f_f1;
+    FaroStr v_cc_2 = v___tuple37253_0.f_f1;
     (void)v_cc_2;
-    FaroVec v_jobs_3 = v___tuple37254_0.f_f2;
+    FaroVec v_jobs_3 = v___tuple37253_0.f_f2;
     (void)v_jobs_3;
-    FaroVec v_flags_4 = v___tuple37254_0.f_f3;
+    FaroVec v_flags_4 = v___tuple37253_0.f_f3;
     (void)v_flags_4;
-    FaroVec v___cell_5 = v___tuple37254_0.f_f4;
+    FaroVec v___cell_5 = v___tuple37253_0.f_f4;
     (void)v___cell_5;
     Faro_CcFail v_d_6 = faro_dup_CcFail(v___in_d_1);
     (void)v_d_6;

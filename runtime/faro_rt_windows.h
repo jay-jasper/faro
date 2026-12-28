@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <windows.h>
 
 #include <bcrypt.h>
@@ -722,21 +723,121 @@ static bool faro_win_is_deaf(int fd) {
     return recv((SOCKET)fd, &c, 1, MSG_PEEK) < 0 && WSAGetLastError() == WSAESHUTDOWN;
 }
 
-/* A socket that hears itself: other threads send to it to end the waiting of its own. */
-static int faro_win_bell(void) {
-    int fd = faro_win_socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t len = (socklen_t)sizeof(addr);
-    if (fd >= 0 && (bind((SOCKET)fd, (const struct sockaddr *)&addr, len) != 0 ||
-        getsockname((SOCKET)fd, (struct sockaddr *)&addr, &len) != 0 ||
-        connect((SOCKET)fd, (const struct sockaddr *)&addr, len) != 0)) {
-        (void)closesocket((SOCKET)fd);
-        fd = -1;
+/* ---- Waiting for many sockets. The driver below Winsock tells a completion port once when a socket is
+ * ready, as epoll does with EPOLLONESHOT. Its interface has no header; libuv, mio and wepoll use it so. */
+
+typedef struct {
+    LARGE_INTEGER timeout;
+    ULONG count;
+    ULONG exclusive;
+    HANDLE socket;
+    ULONG events;
+    LONG status;
+} FaroAfdInfo;
+
+typedef struct FaroAfdWait {
+    /* First, since the port gives back its address. The status and the length are what the kernel writes. */
+    struct {
+        union {
+            LONG status;
+            void *pointer;
+        } u;
+        ULONG_PTR length;
+    } io;
+    FaroAfdInfo info;
+    HANDLE device;
+    /* Who waits; NULL if nobody does any more. */
+    void *who;
+    struct FaroAfdWait *next;
+} FaroAfdWait;
+
+enum {
+    FARO_AFD_READ = 0x0001 | 0x0008 | 0x0010 | 0x0020 | 0x0080, /* receive, disconnect, abort, close, accept */
+    FARO_AFD_WRITE = 0x0004 | 0x0010 | 0x0020 | 0x0100,         /* send, abort, close, connect failed */
+    /* A device goes through all of its waits to cancel one, so there are several. */
+    FARO_AFD_DEVICES = 32
+};
+
+typedef struct {
+    USHORT len;
+    USHORT max;
+    const wchar_t *text;
+} FaroNtText;
+
+typedef struct {
+    ULONG len;
+    HANDLE root;
+    const FaroNtText *name;
+    ULONG attributes;
+    void *security;
+    void *quality;
+} FaroNtObject;
+
+typedef LONG(NTAPI *FaroNtCreateFile)(HANDLE *, ULONG, const FaroNtObject *, void *, void *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+typedef LONG(NTAPI *FaroNtControl)(HANDLE, HANDLE, void *, void *, void *, ULONG, void *, ULONG, void *, ULONG);
+typedef LONG(NTAPI *FaroNtCancel)(HANDLE, void *, void *);
+
+static FaroNtCreateFile faro_nt_create;
+static FaroNtControl faro_nt_control;
+static FaroNtCancel faro_nt_cancel;
+static pthread_once_t faro_nt_once = PTHREAD_ONCE_INIT;
+
+static void faro_nt_find(void) {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    FARPROC p[3] = { NULL, NULL, NULL };
+    if (nt != NULL) {
+        p[0] = GetProcAddress(nt, "NtCreateFile");
+        p[1] = GetProcAddress(nt, "NtDeviceIoControlFile");
+        p[2] = GetProcAddress(nt, "NtCancelIoEx");
     }
-    return fd;
+    memcpy(&faro_nt_create, &p[0], sizeof(p[0]));
+    memcpy(&faro_nt_control, &p[1], sizeof(p[1]));
+    memcpy(&faro_nt_cancel, &p[2], sizeof(p[2]));
+}
+
+/* A way to the driver whose answers come to `port`, or NULL. */
+static HANDLE faro_afd_open(HANDLE port) {
+    static const wchar_t path[] = L"\\Device\\Afd\\Faro";
+    FaroNtText name = { (USHORT)(sizeof(path) - sizeof(wchar_t)), (USHORT)sizeof(path), path };
+    FaroNtObject object = { (ULONG)sizeof(FaroNtObject), NULL, &name, 0, NULL, NULL };
+    FaroAfdWait none;
+    HANDLE device = NULL;
+    (void)pthread_once(&faro_nt_once, faro_nt_find);
+    if (faro_nt_create == NULL || faro_nt_control == NULL || faro_nt_cancel == NULL ||
+        faro_nt_create(&device, SYNCHRONIZE, &object, &none.io, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, 1 /* open */, 0, NULL, 0) != 0) {
+        return NULL;
+    }
+    if (CreateIoCompletionPort(device, port, 0, 0) == NULL) {
+        (void)CloseHandle(device);
+        return NULL;
+    }
+    return device;
+}
+
+/* False if the driver takes no such wait. Otherwise the port gives `w` back once, also after faro_afd_cancel. */
+static bool faro_afd_wait(FaroAfdWait *w, int fd, bool is_write) {
+    SOCKET base = (SOCKET)fd;
+    DWORD got = 0;
+    if (WSAIoctl((SOCKET)fd, SIO_BASE_HANDLE, NULL, 0, &base, sizeof(base), &got, NULL, NULL) != 0) {
+        base = (SOCKET)fd;
+    }
+    w->info.timeout.QuadPart = INT64_MAX;
+    w->info.count = 1;
+    w->info.exclusive = 0;
+    w->info.socket = (HANDLE)base;
+    w->info.events = is_write ? FARO_AFD_WRITE : FARO_AFD_READ;
+    w->info.status = 0;
+    w->io.u.status = 0x103; /* pending */
+    LONG status = faro_nt_control(w->device, NULL, NULL, w, &w->io, 0x00012024 /* poll */, &w->info, sizeof(w->info), &w->info, sizeof(w->info));
+    return status == 0 || status == 0x103;
+}
+
+static void faro_afd_cancel(FaroAfdWait *w) {
+    FaroAfdWait done;
+    w->who = NULL;
+    if (*(volatile LONG *)&w->io.u.status == 0x103) {
+        (void)faro_nt_cancel(w->device, &w->io, &done.io);
+    }
 }
 
 #define socket faro_win_socket

@@ -19,6 +19,12 @@ SECTIONS {
         *(.data .data.*)
     }
 
+    /* What each processor has for itself; faro_bare.c makes a copy for each. */
+    .tbss : ALIGN(16) {
+        *(.tbss .tbss.*)
+    }
+    __tbss_size = SIZEOF(.tbss);
+
     .bss : ALIGN(8) {
         __bss_start = .;
         *(.bss .bss.* COMMON)
@@ -29,6 +35,8 @@ SECTIONS {
     . = ALIGN(16);
     . += 0x10000; /* 64 KiB kernel stack */
     __stack_top = .;
+    . += 0x10000; /* and one for a second processor */
+    __second_stack_top = .;
 
     /DISCARD/ : {
         *(.comment)

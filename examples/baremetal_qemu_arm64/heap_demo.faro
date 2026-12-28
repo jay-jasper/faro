@@ -8,6 +8,8 @@ fn on_panic(info: PanicInfo) uses [Hardware] {
     halt()
 }
 
+fn on_tick() { }
+
 fn count_words(text: str) -> Map<String, i64> uses [Alloc] {
     let mut counts: Map<String, i64> = Map.new()
     let mut start: usize = 0

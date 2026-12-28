@@ -2,6 +2,7 @@
  * then gives the program, whose heap is runtime/bare/faro_bare.c, some work. It is linked twice: with
  * -DNUMBERS and the renamed functions of libc.c, or with the program, whose library takes the place of the
  * one here, so that only `write` is left for the output. */
+#define _DEFAULT_SOURCE 1
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -62,6 +63,10 @@ int main(void) {
 
 #else
 
+#include <pthread.h>
+#include <signal.h>
+#include <sys/time.h>
+
 void *malloc(size_t n);
 void *realloc(void *p, size_t n);
 void free(void *p);
@@ -72,6 +77,32 @@ uint64_t ticks(void);
 int64_t fill(void);
 void host_put(uint8_t b);
 _Noreturn void host_stop(void);
+unsigned long faro_bare_irq_off(void);
+void faro_bare_irq_back(unsigned long before);
+
+unsigned long faro_bare_irq_off(void) {
+    sigset_t alarm;
+    sigset_t before;
+    sigemptyset(&alarm);
+    sigaddset(&alarm, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &alarm, &before);
+    return (unsigned long)sigismember(&before, SIGALRM);
+}
+void faro_bare_irq_back(unsigned long before) {
+    sigset_t alarm;
+    sigemptyset(&alarm);
+    sigaddset(&alarm, SIGALRM);
+    if (before == 0) { pthread_sigmask(SIG_UNBLOCK, &alarm, NULL); }
+}
+static void on_alarm(int number) { (void)number; tick(); }
+static void every(int us) {
+    struct itimerval t = { { 0, us }, { 0, us } };
+    setitimer(ITIMER_REAL, &t, NULL);
+}
+static void *second(void *result) {
+    *(int64_t *)result = churn(4000);
+    return NULL;
+}
 
 void host_put(uint8_t b) { (void)!write(1, &b, 1); }
 _Noreturn void host_stop(void) { _exit(0); }
@@ -108,8 +139,22 @@ int main(void) {
     if (whole == NULL || malloc(60000) != whole) { say("the heap is in pieces\n"); _exit(1); }
     free(whole);
     words();
-    for (int i = 0; i < 3; i++) { tick(); }
-    say(churn(2000) == 100 && ticks() == 3 ? "churn ok\n" : "churn wrong\n");
+    signal(SIGALRM, on_alarm);
+    every(50);
+    int64_t other = 100;
+#ifdef FARO_BARE_CORES
+    pthread_t thread;
+    pthread_create(&thread, NULL, second, &other);
+#else
+    (void)second;
+#endif
+    int64_t one = churn(4000);
+#ifdef FARO_BARE_CORES
+    pthread_join(thread, NULL);
+#endif
+    every(0);
+    say(one == 100 && other == 100 && ticks() > 3 ? "churn ok\n" : "churn wrong\n");
+    if (malloc(50000) == NULL) { say("the heap is in pieces after the work\n"); _exit(1); }
     (void)fill();
     say("fill came back\n");
     _exit(1);

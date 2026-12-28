@@ -1,0 +1,52 @@
+// Two processors work with one heap at the same time.
+static mut DONE: u64 = 0
+static mut SUM: u64 = 0
+
+extern "C" {
+    // In boot.S: the second processor starts and calls `second_main`.
+    fn start_second();
+}
+
+@panic_handler
+fn on_panic(info: PanicInfo) uses [Hardware] {
+    uart_print("panic: ")
+    uart_print(info.message)
+    uart_print("\n")
+    halt()
+}
+
+fn on_tick() { }
+
+// The bytes of 100 texts, again and again.
+fn work(rounds: i64) -> usize uses [Alloc] {
+    let mut bytes: usize = 0
+    for i in 0..rounds {
+        let mut texts: Vec<String> = []
+        for j in 0..100 {
+            texts.push(f"text {j}")
+        }
+        for t in texts {
+            bytes = bytes + t.len()
+        }
+    }
+    return bytes
+}
+
+@export("second_main")
+pub fn second_main() uses [Alloc, Hardware] {
+    Hardware.atomic_store_u64(Hardware.addr_of(SUM), u64.from_usize(work(2000)))
+    Hardware.atomic_store_u64(Hardware.addr_of(DONE), 1)
+    halt()
+}
+
+@export("kernel_main")
+pub fn kernel_main() uses [Alloc, Ffi, Hardware] {
+    unsafe { start_second() }
+    let mine = work(2000)
+    while Hardware.atomic_load_u64(Hardware.addr_of(DONE)) == 0 {
+        Hardware.pause()
+    }
+    let other = Hardware.atomic_load_u64(Hardware.addr_of(SUM))
+    uart_print(f"first: {mine}, second: {other}\n")
+    halt()
+}

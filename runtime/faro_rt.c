@@ -166,6 +166,15 @@ static inline void faro_rt_ensure_init(void) {
     if (state == 2) {
         return;
     }
+#if defined(FARO_BARE)
+    /* An interrupt here must not wait for what it interrupted. */
+    unsigned long before = heap_enter();
+    if (atomic_load_explicit(&faro_g_rt_init_state, memory_order_relaxed) != 2) {
+        faro_rt_init_once_impl();
+        atomic_store_explicit(&faro_g_rt_init_state, 2, memory_order_release);
+    }
+    heap_leave(before);
+#else
     int expected = 0;
     if (atomic_compare_exchange_strong_explicit(
             &faro_g_rt_init_state, &expected, 1,
@@ -177,6 +186,7 @@ static inline void faro_rt_ensure_init(void) {
             faro_hw_pause();
         }
     }
+#endif
 #endif
 }
 
@@ -412,7 +422,12 @@ static void faro_rc_free(void *payload) {
     faro_block_put(hdr, total);
 }
 
+/* Whether counts change on several threads, or on several processors. */
+#ifdef FARO_BARE_CORES
+_Atomic bool faro_g_threads = true;
+#else
 _Atomic bool faro_g_threads = false;
+#endif
 
 static inline bool faro_rc_is_shared(const FaroRcHeader *hdr) {
     return (hdr->flags & FARO_RC_MT) != 0u || atomic_load_explicit(&faro_g_threads, memory_order_relaxed);
@@ -1672,6 +1687,9 @@ typedef struct FaroFiber {
     pthread_mutex_t *queue_mu;
     int fd;
     bool is_write;
+#if defined(_WIN32)
+    FaroAfdWait *afd;
+#endif
     FaroWake wake;
     unsigned yields;
     int64_t until;
@@ -1706,23 +1724,31 @@ typedef struct FaroLoop {
     FaroFiber **waits;
     size_t waits_len;
 #if defined(_WIN32)
+    HANDLE poller;
+    HANDLE devices[FARO_AFD_DEVICES];
+    /* Waits that the port has not given back, and others for later. */
+    size_t afd_out;
+    FaroAfdWait *afd_free;
+    /* A window that wants to hear about it when a task can go on. */
+    HWND window;
+    UINT message;
     struct pollfd *polls;
     size_t polls_cap;
     /* Whether the thread became a fiber for this. */
     bool is_fiber;
-    /* Somebody shut a socket down, perhaps one of those here. */
-    _Atomic bool is_checking;
     struct FaroLoop *next_bell;
-#endif
+#else
     int poller;
+    int wake_in;
+    int wake_out;
+#endif
     unsigned turns;
     /* Calls to the network since something else ran. */
     unsigned busy;
-    /* Tasks that other threads made ready, and a pipe that ends the waiting then. */
+    /* Tasks that other threads made ready; a pipe or a message to the port ends the waiting then. */
     pthread_mutex_t mu;
     FaroFiber *inbox;
-    int wake_in;
-    int wake_out;
+    bool has_bell;
 } FaroLoop;
 
 /* A task in the queue of a channel. It is on the stack of the task. */
@@ -1852,14 +1878,23 @@ static pthread_mutex_t faro_bells_mu = PTHREAD_MUTEX_INITIALIZER;
 static FaroLoop *faro_bells;
 #endif
 
+#if defined(_WIN32)
+static void faro_loop_open_poller(FaroLoop *l) {
+    if (l->poller != NULL) {
+        return;
+    }
+    l->poller = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    if (l->poller == NULL) {
+        faro_trap("io", "cannot wait for events", __FILE__, (uint32_t)__LINE__);
+    }
+}
+#else
 static void faro_loop_open_poller(FaroLoop *l) {
     if (l->poller >= 0) {
         return;
     }
 #if defined(FARO_REACTOR_KQUEUE)
     l->poller = kqueue();
-#elif defined(_WIN32)
-    l->poller = 0;
 #else
     l->poller = epoll_create1(EPOLL_CLOEXEC);
 #endif
@@ -1870,16 +1905,19 @@ static void faro_loop_open_poller(FaroLoop *l) {
     (void)fcntl(l->poller, F_SETFD, FD_CLOEXEC);
 #endif
 }
+#endif
 
 /* From here on other threads can end the waiting of this one. */
 static void faro_loop_open_pipe(FaroLoop *l) {
-    if (l->wake_in >= 0) {
+    if (l->has_bell) {
         return;
     }
     faro_loop_open_poller(l);
 #if defined(_WIN32)
-    int fds[2] = { faro_win_bell(), -1 };
-    bool is_ok = fds[0] >= 0;
+    pthread_mutex_lock(&faro_bells_mu);
+    l->next_bell = faro_bells;
+    faro_bells = l;
+    pthread_mutex_unlock(&faro_bells_mu);
 #else
     int fds[2] = { -1, -1 };
     bool is_ok = pipe(fds) == 0;
@@ -1897,22 +1935,17 @@ static void faro_loop_open_pipe(FaroLoop *l) {
     ev.data.fd = fds[0];
     is_ok = is_ok && epoll_ctl(l->poller, EPOLL_CTL_ADD, fds[0], &ev) == 0;
 #endif
-#endif
     if (!is_ok) {
         faro_trap("io", "cannot wait for other threads", __FILE__, (uint32_t)__LINE__);
     }
     l->wake_in = fds[0];
     l->wake_out = fds[1];
-#if defined(_WIN32)
-    pthread_mutex_lock(&faro_bells_mu);
-    l->next_bell = faro_bells;
-    faro_bells = l;
-    pthread_mutex_unlock(&faro_bells_mu);
 #endif
+    l->has_bell = true;
 }
 
 static void faro_loop_take_inbox(FaroLoop *l) {
-    if (l->wake_in < 0) {
+    if (!l->has_bell) {
         return;
     }
     pthread_mutex_lock(&l->mu);
@@ -1933,37 +1966,80 @@ static void faro_loop_take_inbox(FaroLoop *l) {
     }
 }
 
+#if defined(_WIN32)
+/* Ends the waiting of the loop of another thread. With `fd`, it looks at this socket too. */
+static void faro_loop_ring_about(FaroLoop *l, int fd) {
+    if (!PostQueuedCompletionStatus(l->poller, 0, (ULONG_PTR)(fd + 1), NULL)) {
+        faro_trap("io", "cannot wake another thread", __FILE__, (uint32_t)__LINE__);
+    }
+    if (l->window != NULL) {
+        (void)PostMessageW(l->window, l->message, 0, 0);
+    }
+}
+
+static void faro_loop_ring(FaroLoop *l) {
+    faro_loop_ring_about(l, -1);
+}
+
+/* The driver tells `f` alone, so that an answer to somebody who left cannot reach the next one. */
+static bool faro_loop_arm(FaroLoop *l, int fd) {
+    FaroFiber *f = l->waits[fd];
+    faro_loop_open_pipe(l);
+    /* Numbers of sockets are multiples of 4. */
+    HANDLE *device = &l->devices[(unsigned)fd / 4u % FARO_AFD_DEVICES];
+    if (*device == NULL) {
+        *device = faro_afd_open(l->poller);
+        if (*device == NULL) {
+            faro_trap("io", "cannot wait for the network", __FILE__, (uint32_t)__LINE__);
+        }
+    }
+    FaroAfdWait *w = l->afd_free;
+    if (w != NULL) {
+        l->afd_free = w->next;
+    } else {
+        w = (FaroAfdWait *)faro_rt_malloc(sizeof(FaroAfdWait));
+    }
+    memset(w, 0, sizeof(*w));
+    w->device = *device;
+    w->who = f;
+    if (!faro_afd_wait(w, fd, f->is_write)) {
+        w->next = l->afd_free;
+        l->afd_free = w;
+        return false;
+    }
+    f->afd = w;
+    l->afd_out += 1u;
+    return true;
+}
+
+/* `f` waits for its socket no more. */
+static void faro_loop_disarm(FaroFiber *f) {
+    if (f->afd != NULL) {
+        faro_afd_cancel(f->afd);
+        f->afd = NULL;
+    }
+}
+#else
 static void faro_loop_empty_pipe(FaroLoop *l) {
     char buf[64];
-#if defined(_WIN32)
-    while (recv(l->wake_in, buf, sizeof(buf), 0) > 0) {
-    }
-#else
     while (read(l->wake_in, buf, sizeof(buf)) > 0) {
     }
-#endif
 }
 
 /* Ends the waiting of the loop of another thread. A full pipe does so too. */
 static void faro_loop_ring(FaroLoop *l) {
-#if defined(_WIN32)
-    bool is_ok = send(l->wake_in, "", 1u, 0) >= 0 || errno == EAGAIN;
-#else
-    bool is_ok = write(l->wake_out, "", 1u) >= 0 || errno == EAGAIN;
-#endif
-    if (!is_ok) {
+    if (write(l->wake_out, "", 1u) < 0 && errno != EAGAIN) {
         faro_trap("io", "cannot wake another thread", __FILE__, (uint32_t)__LINE__);
     }
+}
+
+static void faro_loop_disarm(FaroFiber *f) {
+    (void)f;
 }
 
 /* Lets the kernel tell once when a task can go on. False if it cannot watch this descriptor. */
 static bool faro_loop_arm(FaroLoop *l, int fd) {
     faro_loop_open_poller(l);
-#if defined(_WIN32)
-    (void)fd;
-    faro_loop_open_pipe(l);
-    return true;
-#else
     bool is_read = false;
     bool is_write = false;
     for (const FaroFiber *f = l->waits[fd]; f != NULL; f = f->next) {
@@ -1990,8 +2066,8 @@ static bool faro_loop_arm(FaroLoop *l, int fd) {
     return epoll_ctl(l->poller, EPOLL_CTL_MOD, fd, &ev) == 0 ||
         (errno == ENOENT && epoll_ctl(l->poller, EPOLL_CTL_ADD, fd, &ev) == 0);
 #endif
-#endif
 }
+#endif
 
 /* Takes the tasks that wait for `fd` to read, to write or both, and makes them ready. */
 static void faro_loop_wake(FaroLoop *l, int fd, bool is_read, bool is_write, FaroWake why) {
@@ -2004,6 +2080,7 @@ static void faro_loop_wake(FaroLoop *l, int fd, bool is_read, bool is_write, Far
         if (f->is_write ? is_write : is_read) {
             *at = f->next;
             f->wake = why;
+            faro_loop_disarm(f);
             faro_timer_drop(l, f);
             faro_loop_ready(l, f);
         } else {
@@ -2013,49 +2090,64 @@ static void faro_loop_wake(FaroLoop *l, int fd, bool is_read, bool is_write, Far
 }
 
 #if defined(_WIN32)
-/* shortcut: looks at every socket on each turn; completion ports when a program has thousands of them. */
-static size_t faro_loop_list_sockets(FaroLoop *l) {
-    size_t n = 0u;
-    for (size_t i = 0u; i <= l->waits_len; i += 1u) {
-        int fd = i < l->waits_len ? (int)i : l->wake_in;
-        short what = i < l->waits_len || fd < 0 ? 0 : POLLIN;
-        for (const FaroFiber *f = i < l->waits_len ? l->waits[i] : NULL; f != NULL; f = f->next) {
-            what = (short)(what | (f->is_write ? POLLOUT : POLLIN));
+/* An answer of the driver, or a message of another thread. */
+static void faro_loop_answer(FaroLoop *l, const OVERLAPPED_ENTRY *e) {
+    FaroAfdWait *w = (FaroAfdWait *)(void *)e->lpOverlapped;
+    if (w == NULL) {
+        int fd = (int)e->lpCompletionKey - 1;
+        /* The driver goes on waiting for a socket that another thread shut down. */
+        if (fd >= 0 && (size_t)fd < l->waits_len && l->waits[fd] != NULL && faro_win_is_deaf(fd)) {
+            faro_loop_wake(l, fd, true, false, FARO_WAKE_READY);
         }
-        if (what == 0) {
-            continue;
-        }
-        if (n == l->polls_cap) {
-            l->polls_cap = l->polls_cap == 0u ? 16u : l->polls_cap * 2u;
-            l->polls = (struct pollfd *)faro_rt_realloc(l->polls, faro_rt_mul_size(l->polls_cap, sizeof(struct pollfd)));
-        }
-        l->polls[n].fd = (SOCKET)fd;
-        l->polls[n].events = what;
-        l->polls[n].revents = 0;
-        n += 1u;
-    }
-    return n;
-}
-#endif
-
-#if defined(_WIN32)
-/* WSAPoll goes on waiting for a socket that another thread shuts down. */
-static void faro_loop_check(FaroLoop *l) {
-    if (!atomic_exchange(&l->is_checking, false)) {
         return;
     }
-    for (size_t fd = 0u; fd < l->waits_len; fd += 1u) {
-        if (l->waits[fd] != NULL && faro_win_is_deaf((int)fd)) {
-            faro_loop_wake(l, (int)fd, true, false, FARO_WAKE_READY);
+    FaroFiber *f = (FaroFiber *)w->who;
+    l->afd_out -= 1u;
+    w->next = l->afd_free;
+    l->afd_free = w;
+    if (f == NULL) {
+        return;
+    }
+    f->afd = NULL;
+    FaroFiber **at = &l->waits[f->fd];
+    while (*at != f) {
+        at = &(*at)->next;
+    }
+    *at = f->next;
+    f->wake = FARO_WAKE_READY;
+    faro_timer_drop(l, f);
+    faro_loop_ready(l, f);
+}
+
+/* The kernel writes into every wait until the port has given it back. */
+static void faro_loop_close_port(FaroLoop *l) {
+    if (l->poller == NULL) {
+        return;
+    }
+    while (l->afd_out > 0u) {
+        OVERLAPPED_ENTRY e;
+        ULONG n = 0;
+        if (GetQueuedCompletionStatusEx(l->poller, &e, 1, &n, INFINITE, FALSE) && n == 1) {
+            faro_loop_answer(l, &e);
         }
+    }
+    for (size_t i = 0u; i < FARO_AFD_DEVICES; i += 1u) {
+        if (l->devices[i] != NULL) {
+            (void)CloseHandle(l->devices[i]);
+        }
+    }
+    (void)CloseHandle(l->poller);
+    while (l->afd_free != NULL) {
+        FaroAfdWait *w = l->afd_free;
+        l->afd_free = w->next;
+        faro_rt_free(w);
     }
 }
 
-static void faro_loop_tell_deaf(void) {
+static void faro_loop_tell_deaf(int fd) {
     pthread_mutex_lock(&faro_bells_mu);
     for (FaroLoop *l = faro_bells; l != NULL; l = l->next_bell) {
-        atomic_store(&l->is_checking, true);
-        faro_loop_ring(l);
+        faro_loop_ring_about(l, fd);
     }
     pthread_mutex_unlock(&faro_bells_mu);
 }
@@ -2093,22 +2185,18 @@ static void faro_loop_poll(FaroLoop *l, int64_t max_ns) {
         }
     }
 #elif defined(_WIN32)
-    size_t n = faro_loop_list_sockets(l);
     int64_t ms = wait <= 0 ? wait : (wait + 999999) / 1000000;
-    if (n == 0u) {
+    DWORD most = ms < 0 ? INFINITE : ms > INT_MAX ? (DWORD)INT_MAX : (DWORD)ms;
+    if (l->poller == NULL) {
         if (ms > 0) {
-            Sleep(ms > INT_MAX ? (DWORD)INT_MAX : (DWORD)ms);
+            Sleep(most);
         }
-    } else if (poll(l->polls, (ULONG)n, ms > INT_MAX ? INT_MAX : (int)ms) > 0) {
-        for (size_t i = 0u; i < n; i += 1u) {
-            int fd = (int)l->polls[i].fd;
-            short got = l->polls[i].revents;
-            if (fd == l->wake_in && got != 0) {
-                faro_loop_empty_pipe(l);
-                faro_loop_check(l);
-            } else if (got != 0) {
-                bool is_bad = (got & (POLLERR | POLLHUP | POLLNVAL)) != 0;
-                faro_loop_wake(l, fd, is_bad || (got & POLLIN) != 0, is_bad || (got & POLLOUT) != 0, FARO_WAKE_READY);
+    } else {
+        OVERLAPPED_ENTRY es[64];
+        ULONG n = 0;
+        if (GetQueuedCompletionStatusEx(l->poller, es, 64, &n, most, FALSE)) {
+            for (ULONG i = 0; i < n; i += 1) {
+                faro_loop_answer(l, &es[i]);
             }
         }
     }
@@ -2149,6 +2237,7 @@ static void faro_loop_poll(FaroLoop *l, int64_t max_ns) {
                 at = &(*at)->next;
             }
             *at = f->next;
+            faro_loop_disarm(f);
         }
         f->wake = FARO_WAKE_LATE;
         faro_loop_ready(l, f);
@@ -2439,9 +2528,11 @@ static FaroLoop *faro_loop_open(void) {
         }
 #endif
         l->cur = &l->main;
+#if !defined(_WIN32)
         l->poller = -1;
         l->wake_in = -1;
         l->wake_out = -1;
+#endif
         if (pthread_mutex_init(&l->mu, NULL) != 0) {
             faro_trap("thread", "pthread_mutex_init failed", __FILE__, (uint32_t)__LINE__);
         }
@@ -2485,14 +2576,14 @@ static void faro_loop_close(void) {
     pthread_mutex_lock(&l->mu);
     pthread_mutex_unlock(&l->mu);
     pthread_mutex_destroy(&l->mu);
-    if (l->wake_in >= 0) {
 #if defined(_WIN32)
-        (void)closesocket((SOCKET)l->wake_in);
+    faro_loop_close_port(l);
 #else
+    if (l->wake_in >= 0) {
         (void)close(l->wake_in);
         (void)close(l->wake_out);
-#endif
     }
+#endif
     faro_rt_free(l->timers);
     faro_rt_free(l->waits);
     faro_rt_free(l);
@@ -2546,6 +2637,50 @@ static void faro_prof_watch(bool is_on) {
     if (syscall(SYS_timer_create, CLOCK_THREAD_CPUTIME_ID, &ev, &faro_prof_timer) != 0 || syscall(SYS_timer_settime, faro_prof_timer, 0, &every, NULL) != 0) {
         fprintf(stderr, "faro: no profile of a thread: %s\n", strerror(errno));
     }
+}
+#elif defined(_WIN32)
+/* Windows has no signals; a thread of its own stops each of these for a moment and looks at its frames. */
+typedef struct FaroProfThread {
+    HANDLE handle;
+    FaroProfFrame *volatile *top;
+    /* The work up to the last look, and what is not in a sample yet. */
+    ULONG64 seen;
+    ULONG64 rest;
+    struct FaroProfThread *next;
+} FaroProfThread;
+
+static atomic_bool faro_prof_is_on;
+static pthread_mutex_t faro_prof_mu = PTHREAD_MUTEX_INITIALIZER;
+static FaroProfThread *faro_prof_threads;
+
+static void faro_prof_watch(bool is_on) {
+    if (!atomic_load(&faro_prof_is_on)) {
+        return;
+    }
+    pthread_mutex_lock(&faro_prof_mu);
+    if (is_on) {
+        FaroProfThread *t = (FaroProfThread *)calloc(1u, sizeof(FaroProfThread));
+        if (t != NULL && DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            t->top = &faro_prof_top;
+            (void)QueryThreadCycleTime(t->handle, &t->seen);
+            t->next = faro_prof_threads;
+            faro_prof_threads = t;
+        } else {
+            fprintf(stderr, "faro: no profile of a thread\n");
+            free(t);
+        }
+    } else {
+        for (FaroProfThread **at = &faro_prof_threads; *at != NULL; at = &(*at)->next) {
+            FaroProfThread *t = *at;
+            if (t->top == &faro_prof_top) {
+                *at = t->next;
+                (void)CloseHandle(t->handle);
+                free(t);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&faro_prof_mu);
 }
 #else
 static void faro_prof_watch(bool is_on) {
@@ -2810,6 +2945,7 @@ static void faro_fiber_rouse(FaroLoop *l, FaroFiber *f) {
         }
         if (*at != NULL) {
             *at = f->next;
+            faro_loop_disarm(f);
             is_waiting = true;
         }
     }
@@ -2881,16 +3017,47 @@ bool faro_loop_turn(int64_t max_ns) {
 }
 
 #if defined(_WIN32)
+/* shortcut: goes through all sockets; a thread that waits at the port when a window has thousands of them. */
+static size_t faro_loop_list_sockets(FaroLoop *l) {
+    size_t n = 0u;
+    for (size_t i = 0u; i < l->waits_len; i += 1u) {
+        short what = 0;
+        for (const FaroFiber *f = l->waits[i]; f != NULL; f = f->next) {
+            what = (short)(what | (f->is_write ? POLLOUT : POLLIN));
+        }
+        if (what == 0) {
+            continue;
+        }
+        if (n == l->polls_cap) {
+            l->polls_cap = l->polls_cap == 0u ? 16u : l->polls_cap * 2u;
+            l->polls = (struct pollfd *)faro_rt_realloc(l->polls, faro_rt_mul_size(l->polls_cap, sizeof(struct pollfd)));
+        }
+        l->polls[n].fd = (SOCKET)i;
+        l->polls[n].events = what;
+        l->polls[n].revents = 0;
+        n += 1u;
+    }
+    return n;
+}
+
 void faro_loop_watch(void *window, uint32_t message) {
     FaroLoop *l = faro_loop;
-    size_t n = l == NULL ? 0u : faro_loop_list_sockets(l);
+    if (l == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&l->mu);
+    l->window = (HWND)window;
+    l->message = message;
+    bool has_mail = l->inbox != NULL;
+    pthread_mutex_unlock(&l->mu);
+    size_t n = faro_loop_list_sockets(l);
     for (size_t i = 0u; i < n; i += 1u) {
         long what = FD_CLOSE | ((l->polls[i].events & POLLIN) != 0 ? FD_READ | FD_ACCEPT : 0) |
             ((l->polls[i].events & POLLOUT) != 0 ? FD_WRITE | FD_CONNECT : 0);
         (void)WSAAsyncSelect(l->polls[i].fd, (HWND)window, message, what);
     }
     /* Windows does not tell again what it told before. */
-    if (n > 0u && poll(l->polls, (ULONG)n, 0) > 0) {
+    if (has_mail || (n > 0u && poll(l->polls, (ULONG)n, 0) > 0)) {
         (void)PostMessageW((HWND)window, message, 0, 0);
     }
 }
@@ -5364,7 +5531,7 @@ void faro_cov_start(const char *out, const _Atomic uint64_t *hits, const FaroCov
  * innermost first. */
 FARO_THREAD_LOCAL FaroProfFrame *volatile faro_prof_top = NULL;
 
-#if FARO_HOST_POSIX && !defined(_WIN32)
+#if FARO_HOST_POSIX
 #define FARO_PROF_CAP ((size_t)1u << 24)
 #define FARO_PROF_DEPTH 256u
 static const char *faro_prof_out;
@@ -5373,14 +5540,16 @@ static uint32_t *faro_prof_buf;
 static atomic_size_t faro_prof_used;
 static atomic_size_t faro_prof_lost;
 
-static void faro_prof_tick(int sig) {
-    (void)sig;
+static uint32_t faro_prof_read(const FaroProfFrame *top, uint32_t *ids) {
     uint32_t n = 0u;
-    uint32_t ids[FARO_PROF_DEPTH];
-    for (const FaroProfFrame *f = faro_prof_top; f != NULL && n < FARO_PROF_DEPTH; f = f->prev) {
+    for (const FaroProfFrame *f = top; f != NULL && n < FARO_PROF_DEPTH; f = f->prev) {
         ids[n] = f->id;
         n += 1u;
     }
+    return n;
+}
+
+static void faro_prof_note(const uint32_t *ids, uint32_t n) {
     size_t at = atomic_fetch_add_explicit(&faro_prof_used, (size_t)n + 1u, memory_order_relaxed);
     if (at >= FARO_PROF_CAP || FARO_PROF_CAP - at < (size_t)n + 1u) {
         if (at < FARO_PROF_CAP) {
@@ -5395,6 +5564,72 @@ static void faro_prof_tick(int sig) {
     }
 }
 
+#if defined(_WIN32)
+static pthread_t faro_prof_sampler;
+
+/* What a processor counts in a millisecond. */
+static ULONG64 faro_prof_cycles(void) {
+    DWORD mhz = 0;
+    DWORD len = (DWORD)sizeof(mhz);
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz", RRF_RT_REG_DWORD, NULL, &mhz, &len) != ERROR_SUCCESS || mhz == 0) {
+        mhz = 2000;
+    }
+    return (ULONG64)mhz * 1000u;
+}
+
+static void *faro_prof_sample(void *unused) {
+    (void)unused;
+    const ULONG64 every = faro_prof_cycles();
+    uint32_t ids[FARO_PROF_DEPTH];
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    while (atomic_load(&faro_prof_is_on)) {
+        LARGE_INTEGER due;
+        due.QuadPart = -10000;
+        if (timer == NULL || !SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) || WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0) {
+            Sleep(1);
+        }
+        pthread_mutex_lock(&faro_prof_mu);
+        for (FaroProfThread *t = faro_prof_threads; t != NULL; t = t->next) {
+            ULONG64 now = t->seen;
+            (void)QueryThreadCycleTime(t->handle, &now);
+            t->rest += now - t->seen;
+            t->seen = now;
+            if (t->rest < every || SuspendThread(t->handle) == (DWORD)-1) {
+                continue;
+            }
+            /* It has stopped only when its registers can be read. Nothing here may ask for a lock now:
+             * the thread could have it. */
+            CONTEXT regs;
+            regs.ContextFlags = CONTEXT_CONTROL;
+            uint32_t n = 0u;
+            bool is_ok = GetThreadContext(t->handle, &regs) != 0;
+            if (is_ok) {
+                n = faro_prof_read(*t->top, ids);
+            }
+            (void)ResumeThread(t->handle);
+            while (t->rest >= every) {
+                t->rest -= every;
+                if (is_ok) {
+                    faro_prof_note(ids, n);
+                }
+            }
+        }
+        pthread_mutex_unlock(&faro_prof_mu);
+    }
+    if (timer != NULL) {
+        (void)CloseHandle(timer);
+    }
+    return NULL;
+}
+#else
+static void faro_prof_tick(int sig) {
+    (void)sig;
+    uint32_t ids[FARO_PROF_DEPTH];
+    uint32_t n = faro_prof_read(faro_prof_top, ids);
+    faro_prof_note(ids, n);
+}
+#endif
+
 static int faro_prof_cmp(const void *a, const void *b) {
     const uint32_t *x = &faro_prof_buf[*(const size_t *)a];
     const uint32_t *y = &faro_prof_buf[*(const size_t *)b];
@@ -5406,12 +5641,17 @@ static int faro_prof_cmp(const void *a, const void *b) {
 
 /* Writes `outer;inner count` lines, which flame graph tools read. */
 static void faro_prof_write(void) {
+#if defined(_WIN32)
+    atomic_store(&faro_prof_is_on, false);
+    (void)pthread_join(faro_prof_sampler, NULL);
+#else
 #if !defined(__linux__)
     struct itimerval off;
     memset(&off, 0, sizeof(off));
     (void)setitimer(ITIMER_PROF, &off, NULL);
 #endif
     (void)signal(SIGPROF, SIG_IGN);
+#endif
     size_t used = atomic_load(&faro_prof_used);
     size_t end = used < FARO_PROF_CAP ? used : FARO_PROF_CAP;
     size_t count = 0u;
@@ -5462,6 +5702,14 @@ void faro_prof_start(const char *out, const char *const *names) {
     if (faro_prof_buf == NULL) {
         faro_trap("oom", "no memory for the profile", __FILE__, (uint32_t)__LINE__);
     }
+#if defined(_WIN32)
+    atomic_store(&faro_prof_is_on, true);
+    if (pthread_create(&faro_prof_sampler, NULL, faro_prof_sample, NULL) != 0) {
+        faro_trap("thread", "no thread for the profile", __FILE__, (uint32_t)__LINE__);
+    }
+    (void)atexit(faro_prof_write);
+    faro_prof_watch(true);
+#else
     struct sigaction act;
     memset(&act, 0, sizeof(act));
     act.sa_handler = faro_prof_tick;
@@ -5478,6 +5726,7 @@ void faro_prof_start(const char *out, const char *const *names) {
     every.it_interval.tv_usec = 1000;
     every.it_value = every.it_interval;
     (void)setitimer(ITIMER_PROF, &every, NULL);
+#endif
 #endif
 }
 #else
@@ -6266,7 +6515,7 @@ void faro_net_tcp_shutdown(int32_t fd, bool is_write) {
         (void)shutdown((int)fd, is_write ? SHUT_WR : SHUT_RD);
 #if defined(_WIN32)
         if (!is_write) {
-            faro_loop_tell_deaf();
+            faro_loop_tell_deaf((int)fd);
         }
 #endif
     }

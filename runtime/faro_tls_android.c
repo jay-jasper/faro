@@ -3,9 +3,11 @@
  *
  * The program must run in an app. One that begins in C itself, as a native activity does, calls
  * `faro_tls_android(vm)` first; `System.loadLibrary` does it for all others. */
+#define FARO_JNI_LOCAL _Thread_local
 #include "faro_android.h"
 
 #include <stddef.h>
+#include <unistd.h>
 
 typedef struct {
     jobject engine;
@@ -24,18 +26,25 @@ typedef struct {
 /* More than any record with what is around it. */
 enum { ROOM = 18432 };
 
-/* ---- Tasks have stacks of their own, which Java does not accept, so one thread makes all the calls.
- * shortcut: it is one thread for all connections; make it one for each processor when that is too slow. */
+/* ---- Tasks have stacks of their own, which Java does not accept, so a few threads make all the calls:
+ * as many as there are processors, and no more than are needed at one time. */
+
+enum { MANY = 8 };
 
 typedef void (*JavaCall)(void *arg);
 
+typedef struct {
+    JavaCall call;
+    void *arg;
+    bool is_taken;
+    bool has_thread;
+    pthread_cond_t changed;
+} JavaThread;
+
 static JavaVM *the_vm;
-static pthread_mutex_t one_call = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t call_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t call_changed = PTHREAD_COND_INITIALIZER;
-static JavaCall call_now;
-static void *call_arg;
-static bool has_thread;
+static pthread_cond_t one_is_free = PTHREAD_COND_INITIALIZER;
+static JavaThread threads[MANY];
 
 void faro_tls_android(JavaVM *vm);
 void faro_tls_android(JavaVM *vm) {
@@ -48,46 +57,63 @@ __attribute__((weak)) JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserv
     return JNI_VERSION_1_6;
 }
 
-static void *java_thread(void *none) {
-    (void)none;
+static void *java_thread(void *arg) {
+    JavaThread *me = arg;
     if ((*the_vm)->AttachCurrentThreadAsDaemon(the_vm, (void *)&env, NULL) != JNI_OK) {
         faro_trap("java", "no thread for Java", __FILE__, (uint32_t)__LINE__);
     }
     may_throw = true;
     pthread_mutex_lock(&call_lock);
     while (true) {
-        while (call_now == NULL) {
-            pthread_cond_wait(&call_changed, &call_lock);
+        while (me->call == NULL) {
+            pthread_cond_wait(&me->changed, &call_lock);
         }
+        pthread_mutex_unlock(&call_lock);
         JAVA {
-            call_now(call_arg);
+            me->call(me->arg);
             (*env)->ExceptionClear(env);
         }
-        call_now = NULL;
-        pthread_cond_broadcast(&call_changed);
+        pthread_mutex_lock(&call_lock);
+        me->call = NULL;
+        pthread_cond_broadcast(&me->changed);
     }
     return NULL;
 }
 
+static JavaThread *free_thread(void) {
+    long most = sysconf(_SC_NPROCESSORS_ONLN);
+    most = most < 1 ? 1 : most > MANY ? MANY : most;
+    while (true) {
+        for (long i = 0; i < most; i += 1) {
+            if (!threads[i].is_taken) {
+                return &threads[i];
+            }
+        }
+        pthread_cond_wait(&one_is_free, &call_lock);
+    }
+}
+
 static void in_java(JavaCall f, void *arg) {
-    pthread_mutex_lock(&one_call);
     pthread_mutex_lock(&call_lock);
-    if (!has_thread) {
+    JavaThread *t = free_thread();
+    t->is_taken = true;
+    if (!t->has_thread) {
         pthread_t thread;
-        if (pthread_create(&thread, NULL, java_thread, NULL) != 0) {
+        if (pthread_cond_init(&t->changed, NULL) != 0 || pthread_create(&thread, NULL, java_thread, t) != 0) {
             faro_trap("java", "no thread for Java", __FILE__, (uint32_t)__LINE__);
         }
         (void)pthread_detach(thread);
-        has_thread = true;
+        t->has_thread = true;
     }
-    call_arg = arg;
-    call_now = f;
-    pthread_cond_broadcast(&call_changed);
-    while (call_now != NULL) {
-        pthread_cond_wait(&call_changed, &call_lock);
+    t->arg = arg;
+    t->call = f;
+    pthread_cond_broadcast(&t->changed);
+    while (t->call != NULL) {
+        pthread_cond_wait(&t->changed, &call_lock);
     }
+    t->is_taken = false;
+    pthread_cond_signal(&one_is_free);
     pthread_mutex_unlock(&call_lock);
-    pthread_mutex_unlock(&one_call);
 }
 
 static bool engine_is_there(void) {

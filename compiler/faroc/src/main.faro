@@ -2238,10 +2238,6 @@ fn cli_cmd_run(args: Vec<String>, start_idx: usize) uses [Alloc, Async, Clock, E
         cli_eprint_err(cli_usage("run").as_str())
         Io.exit(1)
     }
-    if profile && proj_on_windows() {
-        cli_eprint_err("'--profile' does not work on Windows")
-        Io.exit(1)
-    }
 
     if frozen_mode {
         cli_verify_frozen_inputs(raw_files, false)

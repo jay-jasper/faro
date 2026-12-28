@@ -77,8 +77,11 @@ pub fn churn(rounds: i64) -> i64 uses [Alloc] {
 }
 
 @interrupt
-fn tick() uses [RawMem] {
-    unsafe { TICKS = TICKS + 1 }
+fn tick() uses [Alloc, Hardware] {
+    let text = f"tick {Hardware.atomic_load_u64(Hardware.addr_of(TICKS))}"
+    if text.starts_with("tick ") {
+        let _ = Hardware.atomic_fetch_add_u64(Hardware.addr_of(TICKS), 1)
+    }
 }
 
 @export("ticks")
@@ -106,7 +109,7 @@ REFUSED = [
     ("pub fn f() { }\n", "--heap=64K", "@panic_handler"),
     (HANDLER + '@export("f")\npub fn f() uses [Alloc, Io] { println("x") }\n', "--heap=64K", "`f` uses Io, which needs an operating system"),
     (HANDLER + '@export("f")\npub fn f(s: String) { }\n', "--heap=64K", "`f` has a C name, so it can only take"),
-    (HANDLER + "@interrupt\nfn f() uses [Alloc] { let _ = 1.to_string() }\n", "--heap=64K", "`f` uses Alloc, but an interrupt"),
+    (HANDLER + '@interrupt\nfn f() uses [Io] { println("x") }\n', "--heap=64K", "`f` uses Io, which needs an operating system"),
     (HANDLER + 'fn f(name: str) uses [Hardware] { unsafe { Hardware.asm(name) } }\n', "--heap=64K", "its text must be a literal"),
     (HANDLER + 'fn f() -> u64 uses [Hardware] { return Hardware.read_reg("mie") }\n', "--heap=64K", "E_UNSAFE_REQUIRED"),
     (HANDLER, "--heap=12", "from 1024 on"),
@@ -136,14 +139,16 @@ print(numbers.stdout.strip())
 
 (OUT / "program.faro").write_text(PROGRAM)
 need(FAROC, "emit-c", "--freestanding", "--heap=64K", "-o", OUT / "program.c", OUT / "program.faro")
-need(*CC, *BARE, "-c", OUT / "program.c", "-o", OUT / "program.o")
-need(*CC, *BARE, "-c", "runtime/bare/faro_bare.c", "-o", OUT / "runtime.o")
-need(*CC, *STRICT, "-O2", "-ffreestanding", "tools/bare_test.c", OUT / "program.o", OUT / "runtime.o", "-o", OUT / "program")
-got = run(OUT / "program").stdout
-want = "task 3 2470 7 0.30000000000000004 -1.25e+301 0.1\nchurn ok\npanic: out of memory\n"
-if got != want:
-    bad = True
-    print(f"the program wrote {got!r}, not {want!r}")
+# Signals stand for interrupts, and threads for processors.
+for cores in ([], ["-DFARO_BARE_CORES=2"]):
+    need(*CC, *BARE, *cores, "-c", OUT / "program.c", "-o", OUT / "program.o")
+    need(*CC, *BARE, *cores, "-DFARO_BARE_OWN", "-c", "runtime/bare/faro_bare.c", "-o", OUT / "runtime.o")
+    need(*CC, *STRICT, *cores, "-O2", "-ffreestanding", "tools/bare_test.c", OUT / "program.o", OUT / "runtime.o", "-pthread", "-o", OUT / "program")
+    got = run(OUT / "program").stdout
+    want = "task 3 2470 7 0.30000000000000004 -1.25e+301 0.1\nchurn ok\npanic: out of memory\n"
+    if got != want:
+        bad = True
+        print(f"the program {' '.join(cores)} wrote {got!r}, not {want!r}")
 
 for source, option, message in REFUSED:
     (OUT / "refused.faro").write_text(source)

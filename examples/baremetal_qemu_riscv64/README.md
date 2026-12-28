@@ -1,6 +1,6 @@
 # Faro on Bare-Metal RISC-V 64
 
-The kernels of [the example for ARM64](../baremetal_qemu_arm64/) with a heap and with a timer, on QEMU's `virt` RISC-V machine.
+The kernels of [the example for ARM64](../baremetal_qemu_arm64/) with a heap, with a timer and with two processors, on QEMU's `virt` RISC-V machine.
 
 - `uart.faro`: Writes to the NS16550 UART at `0x10000000`.
 - `timer.faro`: Sets the timer of the processor and counts its interrupts in a function with `@interrupt`.
@@ -13,6 +13,7 @@ With `riscv64-linux-gnu-gcc` and `qemu-system-riscv64`:
 make build/faroc
 make -C examples/baremetal_qemu_riscv64 run-heap
 make -C examples/baremetal_qemu_riscv64 run-timer
+make -C examples/baremetal_qemu_riscv64 run-cores
 ```
 
 The second one writes:

@@ -23,12 +23,44 @@ _start:
     str xzr, [x1], #8
     b 1b
 2:
+#ifdef FARO_BARE_CORES
+    mov x0, #0
+    bl faro_bare_core
+#endif
     /* Enter Faro freestanding kernel_main() */
     bl kernel_main
 
 halt:
     wfe
     b halt
+
+#ifdef FARO_BARE_CORES
+/* Asks the firmware (PSCI) to start processor 1. Its caches and memory have to be those of the first one,
+ * which QEMU takes care of; on a board the MMU comes first. */
+.text
+.global start_second
+start_second:
+    ldr x0, =0xC4000003
+    mov x1, #1
+    ldr x2, =second_start
+    mov x3, #0
+    hvc #0
+    ret
+
+second_start:
+    ldr x0, =__second_stack_top
+    mov sp, x0
+    mrs x0, cpacr_el1
+    orr x0, x0, #(3 << 20)
+    msr cpacr_el1, x0
+    ldr x0, =vectors
+    msr vbar_el1, x0
+    isb
+    mov x0, #1
+    bl faro_bare_core
+    bl second_main
+    b halt
+#endif
 
 /* What the processor runs for an interrupt or a fault: 16 places of 128 bytes. Only the sixth one is used,
  * for an interrupt in the kernel; the others end the program. */

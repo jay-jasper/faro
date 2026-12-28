@@ -9,10 +9,94 @@
 #endif
 
 #include "libc.c"
-#include "../faro_rt.c"
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 extern unsigned char faro_heap[];
 extern const size_t faro_heap_size;
+/* Whether a function with `@interrupt` uses the heap. */
+extern const bool faro_heap_in_interrupts;
+
+/* Turns interrupts off and tells how they were; turns them on again if they were on. With -DFARO_BARE_OWN, and for
+ * other processors, the program brings these functions, and `faro_bare_core` too. */
+unsigned long faro_bare_irq_off(void);
+void faro_bare_irq_back(unsigned long before);
+#if !defined(FARO_BARE_OWN) && defined(__aarch64__)
+unsigned long faro_bare_irq_off(void) {
+    unsigned long before;
+    __asm__ volatile("mrs %0, daif\n msr daifset, #3" : "=r"(before) : : "memory");
+    return before;
+}
+void faro_bare_irq_back(unsigned long before) { __asm__ volatile("msr daif, %0" : : "r"(before) : "memory"); }
+#elif !defined(FARO_BARE_OWN) && defined(__riscv)
+/* In machine mode. */
+unsigned long faro_bare_irq_off(void) {
+    unsigned long before;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(before) : : "memory");
+    return before & 8u;
+}
+void faro_bare_irq_back(unsigned long before) { __asm__ volatile("csrs mstatus, %0" : : "r"(before) : "memory"); }
+#elif !defined(FARO_BARE_OWN) && defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M'
+unsigned long faro_bare_irq_off(void) {
+    unsigned long before;
+    __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(before) : : "memory");
+    return before;
+}
+void faro_bare_irq_back(unsigned long before) { __asm__ volatile("msr primask, %0" : : "r"(before) : "memory"); }
+#elif !defined(FARO_BARE_OWN) && defined(__x86_64__)
+unsigned long faro_bare_irq_off(void) {
+    unsigned long before;
+    __asm__ volatile("pushfq\n popq %0\n cli" : "=r"(before) : : "memory");
+    return before & 0x200u;
+}
+void faro_bare_irq_back(unsigned long before) {
+    if (before != 0) { __asm__ volatile("sti" : : : "memory"); }
+}
+#endif
+
+/* One at a time changes the heap: no interrupt comes meanwhile, and other processors wait. */
+#ifdef FARO_BARE_CORES
+static atomic_flag heap_is_busy = ATOMIC_FLAG_INIT;
+#endif
+
+static unsigned long heap_enter(void) {
+    unsigned long before = faro_heap_in_interrupts ? faro_bare_irq_off() : 0;
+#ifdef FARO_BARE_CORES
+    while (atomic_flag_test_and_set_explicit(&heap_is_busy, memory_order_acquire)) { }
+#endif
+    return before;
+}
+
+static void heap_leave(unsigned long before) {
+#ifdef FARO_BARE_CORES
+    atomic_flag_clear_explicit(&heap_is_busy, memory_order_release);
+#endif
+    if (faro_heap_in_interrupts) { faro_bare_irq_back(before); }
+}
+
+#include "../faro_rt.c"
+
+#ifdef FARO_BARE_CORES
+/* What belongs to one processor alone. The linker script says how much that is: `__tbss_size = SIZEOF(.tbss);`. */
+#ifndef FARO_BARE_LOCALS
+#define FARO_BARE_LOCALS 1024
+#endif
+void faro_bare_core(unsigned long n);
+#if !defined(FARO_BARE_OWN) && (defined(__aarch64__) || defined(__riscv))
+extern unsigned char __tbss_size[];
+static _Alignas(64) unsigned char locals[FARO_BARE_CORES][FARO_BARE_LOCALS + 64];
+/* The boot code calls this on each processor, with its number from 0 on, before any other C or Faro. */
+void faro_bare_core(unsigned long n) {
+    if (n >= FARO_BARE_CORES || (uintptr_t)__tbss_size > FARO_BARE_LOCALS) { for (;;) { } }
+#if defined(__aarch64__)
+    __asm__ volatile("msr tpidr_el0, %0" : : "r"(locals[n]));
+#else
+    __asm__ volatile("mv tp, %0" : : "r"(locals[n]));
+#endif
+}
+#endif
+#endif
 
 void *memcpy(void *to, const void *from, size_t n) {
     unsigned char *a = to;
@@ -45,7 +129,7 @@ typedef struct Block {
 static Block *free_blocks;
 static bool has_heap;
 
-void *malloc(size_t n) {
+static void *take_block(size_t n) {
     if (!has_heap) {
         has_heap = true;
         if (faro_heap_size >= 2 * sizeof(Block)) {
@@ -80,9 +164,7 @@ static bool join(Block *a, Block *b) {
     return true;
 }
 
-void free(void *p) {
-    if (p == NULL) { return; }
-    Block *b = (Block *)p - 1;
+static void give_block(Block *b) {
     Block *before = NULL;
     Block *after = free_blocks;
     while (after != NULL && (uintptr_t)after < (uintptr_t)b) {
@@ -96,6 +178,20 @@ void free(void *p) {
     } else if (!join(before, b)) {
         before->next = b;
     }
+}
+
+void *malloc(size_t n) {
+    unsigned long before = heap_enter();
+    void *p = take_block(n);
+    heap_leave(before);
+    return p;
+}
+
+void free(void *p) {
+    if (p == NULL) { return; }
+    unsigned long before = heap_enter();
+    give_block((Block *)p - 1);
+    heap_leave(before);
 }
 
 void *realloc(void *p, size_t n) {

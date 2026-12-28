@@ -2,6 +2,10 @@
 .section .text.boot
 .global _start
 _start:
+#ifdef FARO_BARE_CORES
+    csrr t0, mhartid
+    bnez t0, second_wait
+#endif
     la sp, __stack_top
 
     /* Allow floating-point instructions */
@@ -21,11 +25,52 @@ _start:
     addi t0, t0, 8
     j 1b
 2:
+#ifdef FARO_BARE_CORES
+    li a0, 0
+    call faro_bare_core
+#endif
     call kernel_main
 
 halt:
     wfi
     j halt
+
+#ifdef FARO_BARE_CORES
+/* All processors start above. The others wait here until the first one calls start_second. */
+second_wait:
+    li t1, 1
+    bne t0, t1, halt
+    la t2, second_may_go
+1:
+    lw t3, 0(t2)
+    beqz t3, 1b
+    fence
+    la sp, __second_stack_top
+    li t0, 0x2000
+    csrs mstatus, t0
+    csrw fcsr, zero
+    la t0, trap
+    csrw mtvec, t0
+    li a0, 1
+    call faro_bare_core
+    call second_main
+    j halt
+
+.text
+.global start_second
+start_second:
+    la t0, second_may_go
+    li t1, 1
+    fence
+    sw t1, 0(t0)
+    ret
+
+/* Not in .bss, which the first processor clears meanwhile. */
+.data
+.balign 4
+second_may_go:
+    .word 0
+#endif
 
 /* Saves what a C function may change, and calls the @interrupt function. Any other trap ends here. */
 .text

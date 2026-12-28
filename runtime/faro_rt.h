@@ -217,8 +217,12 @@ typedef struct FaroVecInner {
 
 /* Bindings made by `with` belong to the thread that made them. */
 #ifdef FARO_BARE
-/* faro_bare.c: there is one thread. */
+/* faro_bare.c: there is one thread, or with -DFARO_BARE_CORES=2 one for each processor. */
+#ifdef FARO_BARE_CORES
+#define FARO_THREAD_LOCAL _Thread_local
+#else
 #define FARO_THREAD_LOCAL
+#endif
 _Noreturn void faro_user_panic_handler(FaroPanicInfo info);
 #else
 #define FARO_THREAD_LOCAL _Thread_local

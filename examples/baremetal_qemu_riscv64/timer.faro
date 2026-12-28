@@ -7,12 +7,13 @@ static TIMER_CAUSE: u64 = 0x8000000000000007
 static mut TICKS: u64 = 0
 static mut INTERVAL: u64 = 0
 
-// boot.S calls this, with interrupts off.
+// boot.S calls this, with interrupts off. `on_tick` belongs to each program.
 @interrupt
-fn on_interrupt() uses [Hardware] {
+fn on_interrupt() uses [Alloc, Hardware] {
     if unsafe { Hardware.read_reg("mcause") } == TIMER_CAUSE {
         timer_again()
         let _ = Hardware.atomic_fetch_add_u64(Hardware.addr_of(TICKS), 1)
+        on_tick()
     }
 }
 

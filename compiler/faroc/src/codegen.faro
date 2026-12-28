@@ -14416,7 +14416,12 @@ pub fn emit_c11_bare(prog: Program, elide_fns: Vec<String>, heap: usize) -> Stri
     let mut sb = StringBuilder.new()
     sb.push_str(cg_emit_c11_impl(prog, false, false, false, false, true, false, elide_fns, "", false, watch).as_str())
     sb.push_str(tc_cat("_Alignas(16) unsigned char faro_heap[", heap.to_string().as_str(), "u];\n", "", "").as_str())
-    sb.push_str("extern const size_t faro_heap_size;\nconst size_t faro_heap_size = sizeof(faro_heap);\n\n")
+    sb.push_str("extern const size_t faro_heap_size;\nconst size_t faro_heap_size = sizeof(faro_heap);\n")
+    let mut in_interrupts = false
+    for f in prog.fns {
+        in_interrupts = in_interrupts || (f.is_interrupt && chk_has_cap(f.uses_caps, "Alloc"))
+    }
+    sb.push_str(f"extern const bool faro_heap_in_interrupts;\nconst bool faro_heap_in_interrupts = {in_interrupts};\n\n")
     for f in prog.fns {
         if f.export_name.len() == 0 && !f.is_interrupt {
             continue
@@ -14448,9 +14453,6 @@ pub fn cg_bare_problem(prog: Program) -> String uses [Alloc] {
             return String.concat([at.as_str(), " has a C name, so it can only take and return numbers, `bool`, `char` and raw pointers"])
         }
         for cap in tc_split(f.uses_caps.as_str()) {
-            if f.is_interrupt && ast_str_eq(cap.as_str(), "Alloc") {
-                return String.concat([at.as_str(), " uses Alloc, but an interrupt can come while the heap is being changed"])
-            }
             if ast_index_of(["Async", "Clock", "Env", "Fs", "Io", "Net", "Process", "Rand", "Ui"], cap.as_str()) >= 0 {
                 return String.concat([at.as_str(), " uses ", cap.as_str(), ", which needs an operating system"])
             }

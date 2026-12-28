@@ -9,6 +9,14 @@ fn on_panic(info: PanicInfo) uses [Hardware] {
     halt()
 }
 
+static mut WRITTEN: u64 = 0
+
+// In the interrupt, which can come while the program below asks for memory.
+fn on_tick() uses [Alloc, Hardware] {
+    let text = f"tick {ticks()}"
+    let _ = Hardware.atomic_fetch_add_u64(Hardware.addr_of(WRITTEN), u64.from_usize(text.len()))
+}
+
 @export("kernel_main")
 pub fn kernel_main() uses [Alloc, Hardware] {
     timer_start(1000)
@@ -24,6 +32,7 @@ pub fn kernel_main() uses [Alloc, Hardware] {
         assert(bytes == 340)
     }
     uart_print("100 interrupts during the work\n")
+    assert(Hardware.atomic_load_u64(Hardware.addr_of(WRITTEN)) >= 600)
     while ticks() < 200 {
         unsafe { Hardware.asm("wfi") }
     }

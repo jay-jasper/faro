@@ -1,6 +1,6 @@
 # Faro Bare-Metal QEMU ARM64 UART Demo
 
-Three freestanding Faro kernels for QEMU's `virt` AArch64 machine, which write to the PL011 UART at `0x09000000`. The first one has no heap. The second one has `String`, `Vec` and `Map` in a block of 64 KiB, and the third one also a timer. [The example for RISC-V 64](../baremetal_qemu_riscv64/) runs the last two on another board.
+Four freestanding Faro kernels for QEMU's `virt` AArch64 machine, which write to the PL011 UART at `0x09000000`. The first one has no heap. The second one has `String`, `Vec` and `Map` in a block of 64 KiB, the third one also a timer, and the fourth one a second processor. [The example for RISC-V 64](../baremetal_qemu_riscv64/) runs the last three on another board.
 
 ## Files
 
@@ -9,6 +9,7 @@ Three freestanding Faro kernels for QEMU's `virt` AArch64 machine, which write t
 - `heap_demo.faro`: The kernel with a heap. It counts words, builds and drops 100000 strings, and then fills the heap until the `@panic_handler` is called.
 - `timer.faro`: Sets the timer of the processor and counts its interrupts in a function with `@interrupt`.
 - `timer_demo.faro`: The kernel with a timer, which interrupts it while it uses the heap.
+- `cores_demo.faro`: Two processors, which work with one heap at the same time.
 - `boot.S`: Minimal AArch64 `_start` entry point setting up the stack, allowing floating-point instructions, clearing `.bss`, calling `kernel_main`, and halting in `wfe`. For an interrupt it saves the registers and calls the function with `@interrupt`.
 - `linker.ld`: Linker script placing `.text.boot` at QEMU `virt` RAM (`0x40000000`) and reserving a 64 KiB kernel stack.
 - `Makefile`: Build, cross-compile, link, and QEMU run targets.
@@ -54,6 +55,12 @@ And `run-timer`:
 100 interrupts during the work
 100 more while waiting
 the timer stopped
+```
+
+And `run-cores`:
+
+```text
+first: 1380000, second: 1380000
 ```
 
 Exit QEMU with `Ctrl-A` then `X`.
