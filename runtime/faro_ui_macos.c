@@ -22,6 +22,17 @@ static double msg_get_double(id o, const char *name) {
     return ((double (*)(id, SEL))objc_msgSend)(o, sel_registerName(name));
 }
 
+/* The window that the control `id` is in, and what holds the controls there. */
+static id window_of(int64_t id) {
+    FaroUiPane *p = faro_ui_pane(&panes, id >> 32);
+    return p == NULL ? window : p->window;
+}
+
+static id content_of(int64_t id) {
+    FaroUiPane *p = faro_ui_pane(&panes, id >> 32);
+    return p == NULL ? content : p->content;
+}
+
 /* ---- What the system calls. */
 
 static BOOL is_flipped(id self, SEL cmd) {
@@ -112,14 +123,19 @@ static BOOL field_command(id self, SEL cmd, id field, id editor, SEL command) {
 static void window_resized(id self, SEL cmd, id note) {
     (void)self;
     (void)cmd;
-    (void)note;
-    tell(0, FARO_UI_E_RESIZED, faro_str_static("", 0), pack(msg_get_rect(content, "frame").size));
+    FaroUiPane *p = faro_ui_pane_with(&panes, msg(note, "object"));
+    int64_t at = p == NULL ? 0 : p->number << 32;
+    tell(at, FARO_UI_E_RESIZED, faro_str_static("", 0), pack(msg_get_rect(content_of(at), "frame").size));
 }
 
 static void window_closes(id self, SEL cmd, id note) {
     (void)self;
     (void)cmd;
-    (void)note;
+    FaroUiPane *p = faro_ui_pane_with(&panes, msg(note, "object"));
+    if (p != NULL) {
+        tell(p->number << 32, FARO_UI_E_CLOSED, faro_str_static("", 0), 0);
+        return;
+    }
     id app = msg(cls("NSApplication"), "sharedApplication");
     msg_id(app, "stop:", NULL);
     /* `stop:` counts only after the next event, so make one. */
@@ -257,26 +273,82 @@ void faro_ui_menus(FaroStr lines) {
     objc_autoreleasePoolPop(pool);
 }
 
+static id new_window(FaroStr title, int64_t width, int64_t height, id *inside) {
+    CGRect frame = CGRectMake(0, 0, (double)width, (double)height);
+    /* Titled, closable, minimizable, resizable. */
+    id w = CALL(id, CGRect, unsigned long, unsigned long, BOOL)(
+        msg(cls("NSWindow"), "alloc"), sel_registerName("initWithContentRect:styleMask:backing:defer:"), frame, 15, 2, YES);
+    msg_bool(w, "setReleasedWhenClosed:", false);
+    msg_bool(w, "setAutorecalculatesKeyViewLoop:", true);
+    msg_id(w, "setTitle:", to_ns(title));
+    *inside = CALL(id, CGRect)(msg(cls("FaroUiView"), "alloc"), sel_registerName("initWithFrame:"), frame);
+    msg_id(w, "setContentView:", *inside);
+    msg_id(w, "setDelegate:", target);
+    return w;
+}
+
+/* Each one a bit below the one before. */
+static void show_pane(FaroUiPane *p) {
+    CGRect first = msg_get_rect(window, "frame");
+    double by = 24 * (double)((p->number - 1) % 10 + 1);
+    CALL(void, CGPoint)(p->window, sel_registerName("setFrameTopLeftPoint:"), CGPointMake(first.origin.x + by, first.origin.y + first.size.height - by));
+    msg_id(p->window, "makeKeyAndOrderFront:", NULL);
+}
+
+static void drop_pane(FaroUiPane *p) {
+    msg_id(p->window, "setDelegate:", NULL);
+    msg_id(p->window, "orderOut:", NULL);
+    msg(p->content, "release");
+    /* It can be the one that tells of its own end now. */
+    msg(p->window, "autorelease");
+}
+
+int64_t faro_ui_more(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
+    if (window == NULL) {
+        faro_trap("ui", "ui_window needs an open window", __FILE__, (uint32_t)__LINE__);
+    }
+    if (on_event == NULL) {
+        return 0;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    FaroUiPane *p = faro_ui_pane_add(&panes, handler, env);
+    id inside = NULL;
+    p->window = new_window(title, width, height, &inside);
+    p->content = inside;
+    if (is_shown) {
+        show_pane(p);
+    }
+    objc_autoreleasePoolPop(pool);
+    return p->number;
+}
+
+void faro_ui_less(int64_t number) {
+    FaroUiPane *p = faro_ui_pane(&panes, number);
+    if (p != NULL) {
+        p->is_over = true;
+    }
+}
+
+int64_t faro_ui_find(FaroStr name) {
+    return faro_ui_search(&panes, on_event, event_env, name);
+}
+
+void faro_ui_found(int64_t id) {
+    panes.found = panes.found == 0 ? id : panes.found;
+}
+
 void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
     void *pool = objc_autoreleasePoolPush();
     if (window != NULL) {
-        faro_trap("ui", "a program has one window", __FILE__, (uint32_t)__LINE__);
+        faro_trap("ui", "ui_run runs already; ui_window opens another window", __FILE__, (uint32_t)__LINE__);
     }
     make_classes();
     id app = msg(cls("NSApplication"), "sharedApplication");
     target = msg(msg((id)objc_getClass("FaroUiTarget"), "alloc"), "init");
     msg_id(app, "setDelegate:", target);
     menu_items = msg(msg(cls("NSMutableArray"), "alloc"), "init");
-    CGRect frame = CGRectMake(0, 0, (double)width, (double)height);
-    /* Titled, closable, minimizable, resizable. */
-    window = CALL(id, CGRect, unsigned long, unsigned long, BOOL)(
-        msg(cls("NSWindow"), "alloc"), sel_registerName("initWithContentRect:styleMask:backing:defer:"), frame, 15, 2, YES);
-    msg_bool(window, "setReleasedWhenClosed:", false);
-    msg_bool(window, "setAutorecalculatesKeyViewLoop:", true);
-    msg_id(window, "setTitle:", to_ns(title));
-    content = CALL(id, CGRect)(msg(cls("FaroUiView"), "alloc"), sel_registerName("initWithFrame:"), frame);
-    msg_id(window, "setContentView:", content);
-    msg_id(window, "setDelegate:", target);
+    window = new_window(title, width, height, &content);
+    panes = (FaroUiPanes){.drop = drop_pane};
     on_event = handler;
     event_env = env;
     faro_ui_tasks_begin(&tasks);
@@ -292,6 +364,9 @@ void faro_ui_loop(void) {
     msg_id(window, "makeKeyAndOrderFront:", NULL);
     msg_bool(app, "activateIgnoringOtherApps:", true);
     is_shown = true;
+    for (FaroUiPane *p = panes.first; p != NULL; p = p->next) {
+        show_pane(p);
+    }
     CFFileDescriptorRef poller = tasks_in_loop();
     msg(app, "run");
     if (poller != NULL) {
@@ -309,6 +384,7 @@ void faro_ui_close(void) {
     void *pool = objc_autoreleasePoolPush();
     on_event = NULL;
     event_env = NULL;
+    faro_ui_panes_tell(&panes, 0, FARO_UI_E_CLOSED, faro_str_static("", 0));
     msg_id(window, "setDelegate:", NULL);
     msg_id(msg(cls("NSApplication"), "sharedApplication"), "setDelegate:", NULL);
     msg(window, "close");
@@ -444,7 +520,7 @@ void faro_ui_create(int64_t id_, int64_t kind, int64_t parent) {
     if (kind != FARO_UI_SCROLL && kind != FARO_UI_AREA && kind != FARO_UI_PROGRESS) {
         msg_int(v, "setTag:", (long)id_);
     }
-    msg_id(parent == 0 ? content : msg(control_of(parent), "documentView"), "addSubview:", v);
+    msg_id(parent == 0 ? content_of(id_) : msg(control_of(parent), "documentView"), "addSubview:", v);
     faro_ui_table_add(&table, id_, kind, v);
     objc_autoreleasePoolPop(pool);
 }
@@ -494,8 +570,8 @@ void faro_ui_set_num(int64_t id_, int64_t prop, int64_t value) {
     id v = control_of(id_);
     int64_t kind = faro_ui_slot(&table, id_)->kind;
     if (prop == FARO_UI_P_FOCUS) {
-        if (msg(window, "firstResponder") == v) {
-            msg_id(window, "makeFirstResponder:", NULL);
+        if (msg(window_of(id_), "firstResponder") == v) {
+            msg_id(window_of(id_), "makeFirstResponder:", NULL);
         }
     } else if (prop == FARO_UI_P_CONTENT) {
         id inside = msg(v, "documentView");
@@ -596,6 +672,11 @@ void faro_ui_poke(int64_t id_, int64_t event, FaroStr text, int64_t num) {
     if (event == FARO_UI_E_RESIZED) {
         CGSize size = {(double)(num >> 32), (double)(num & 0xFFFFFFFF)};
         CALL(void, CGSize)(window, sel_registerName("setContentSize:"), size);
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+    if (event == FARO_UI_E_CLOSED) {
+        msg(window_of(id_), "close");
         objc_autoreleasePoolPop(pool);
         return;
     }

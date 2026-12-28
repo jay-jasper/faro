@@ -57,9 +57,24 @@ typedef struct {
     int64_t h;
 } Frame;
 
+/* A window, with the scale of the screen that it is on. */
+typedef struct {
+    HWND hwnd;
+    /* The upper half of the numbers of what is in it. */
+    int64_t base;
+    int dpi;
+    /* By style. */
+    HFONT fonts[4];
+    /* The control that had the keyboard before the person went to another window. */
+    HWND left;
+    /* The last size that the program knows. */
+    int64_t size_told;
+} Space;
+
 typedef struct {
     int64_t id;
     int64_t kind;
+    Space *in;
     HWND hwnd;
     Frame frame;
     int64_t style;
@@ -86,9 +101,7 @@ static FaroUiTable table;
 static FaroUiHandler on_event;
 static void *event_env;
 static HWND window;
-static int dpi = 96;
-/* By style. */
-static HFONT fonts[4];
+static Space main_space;
 static HACCEL keys;
 static IWICImagingFactory *images;
 static IAccPropServices *names;
@@ -96,17 +109,14 @@ static FaroUiAsk *waiting;
 /* The clipboard of a window that nobody sees. */
 static char *own_board;
 static size_t own_board_len;
-/* The last size that the program knows. */
-static int64_t size_told;
 /* Whether the program itself changes a control, which is no event. */
 static bool is_writing;
 /* Whether the window shows. */
 static bool is_looping;
 /* The control that tells something now, which has to live until it is done. */
 static HWND speaking;
-/* The control that had the keyboard before the person went to another window. */
-static HWND left;
 static FaroUiTasks tasks;
+static FaroUiPanes panes;
 
 /* A task can have begun to wait. */
 static void set_alarm(void) {
@@ -124,11 +134,7 @@ static void set_alarm(void) {
 }
 
 static void tell(int64_t id, int64_t event, FaroStr text, int64_t num) {
-    if (on_event != NULL) {
-        (void)on_event(event_env, id, event, text, num);
-    } else {
-        faro_str_drop(text);
-    }
+    faro_ui_tell(&panes, on_event, event_env, id, event, text, num);
     set_alarm();
 }
 
@@ -144,16 +150,28 @@ static int64_t pack(int64_t width, int64_t height) {
     return width << 32 | height;
 }
 
+/* The window that the control `id` is in. */
+static Space *space_of(int64_t id) {
+    FaroUiPane *p = faro_ui_pane(&panes, id >> 32);
+    return p == NULL ? &main_space : p->content;
+}
+
+/* NULL for what is no window of the program. */
+static Space *space_at(HWND hwnd) {
+    FaroUiPane *p = hwnd == NULL ? NULL : faro_ui_pane_with(&panes, hwnd);
+    return p != NULL ? p->content : hwnd != NULL && hwnd == window ? &main_space : NULL;
+}
+
 /* ---- The scale of the screen. */
 
-static int px(int64_t n) {
-    int64_t all = n * dpi + (n < 0 ? -48 : 48);
+static int px(const Space *in, int64_t n) {
+    int64_t all = n * in->dpi + (n < 0 ? -48 : 48);
     return (int)(all / 96);
 }
 
 /* Never less than it needs. */
-static int64_t from_px(int64_t n) {
-    return (n * 96 + dpi - 1) / dpi;
+static int64_t from_px(const Space *in, int64_t n) {
+    return (n * 96 + in->dpi - 1) / in->dpi;
 }
 
 /* ---- Texts. */
@@ -248,21 +266,21 @@ static Thing *control_of(int64_t id) {
     return slot->control;
 }
 
-static void make_fonts(void) {
+static void make_fonts(Space *in) {
     NONCLIENTMETRICSW m = {.cbSize = sizeof(m)};
-    (void)SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(m), &m, 0, (UINT)dpi);
+    (void)SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(m), &m, 0, (UINT)in->dpi);
     for (int i = 0; i < 4; i++) {
         LOGFONTW f = m.lfMessageFont;
         f.lfHeight = (LONG)(f.lfHeight * (i == 1 ? 1.7 : i == 3 ? 0.85 : 1.0));
         f.lfWeight = i == 1 || i == 2 ? FW_SEMIBOLD : FW_NORMAL;
-        fonts[i] = CreateFontIndirectW(&f);
+        in->fonts[i] = CreateFontIndirectW(&f);
     }
 }
 
-static void drop_fonts(void) {
+static void drop_fonts(Space *in) {
     for (int i = 0; i < 4; i++) {
-        (void)DeleteObject(fonts[i]);
-        fonts[i] = NULL;
+        (void)DeleteObject(in->fonts[i]);
+        in->fonts[i] = NULL;
     }
 }
 
@@ -270,8 +288,8 @@ static void place(Thing *t) {
     Thing *in = thing_of(GetParent(t->hwnd));
     int up = in == NULL ? 0 : in->top;
     /* The height of a select is the one with its list open. */
-    int h = px(t->frame.h) + (t->kind == FARO_UI_SELECT ? px(300) : 0);
-    (void)SetWindowPos(t->hwnd, NULL, px(t->frame.x), px(t->frame.y) - up, px(t->frame.w), h, SWP_NOZORDER | SWP_NOACTIVATE);
+    int h = px(t->in, t->frame.h) + (t->kind == FARO_UI_SELECT ? px(t->in, 300) : 0);
+    (void)SetWindowPos(t->hwnd, NULL, px(t->in, t->frame.x), px(t->in, t->frame.y) - up, px(t->in, t->frame.w), h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static int height_of(HWND hwnd) {
@@ -282,7 +300,7 @@ static int height_of(HWND hwnd) {
 
 /* `is_later`: from the middle of placing things, when nothing else may change. */
 static void scroll_to(Thing *t, int64_t top, bool is_later) {
-    int all = px(t->content);
+    int all = px(t->in, t->content);
     int room = height_of(t->hwnd);
     top = top > all - room ? all - room : top;
     top = top < 0 ? 0 : top;
@@ -301,7 +319,7 @@ static void scroll_to(Thing *t, int64_t top, bool is_later) {
     if (is_moved && is_later && is_looping) {
         (void)PostMessageW(window, M_MOVED, 0, (LPARAM)t->id);
     } else if (is_moved) {
-        tell(t->id, FARO_UI_E_SCROLLED, faro_str_static("", 0), (int64_t)t->top * 96 / dpi);
+        tell(t->id, FARO_UI_E_SCROLLED, faro_str_static("", 0), (int64_t)t->top * 96 / t->in->dpi);
     }
 }
 
@@ -311,8 +329,8 @@ static void turn_bar(Thing *t, WPARAM what) {
     int page = height_of(t->hwnd);
     int64_t top = t->top;
     switch (LOWORD(what)) {
-        case SB_LINEUP: top -= px(40); break;
-        case SB_LINEDOWN: top += px(40); break;
+        case SB_LINEUP: top -= px(t->in, 40); break;
+        case SB_LINEDOWN: top += px(t->in, 40); break;
         case SB_PAGEUP: top -= page; break;
         case SB_PAGEDOWN: top += page; break;
         case SB_TOP: top = 0; break;
@@ -328,7 +346,7 @@ static void turn_wheel(Thing *t, WPARAM what) {
     static int rest;
     UINT lines = 3;
     (void)SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
-    int step = lines == WHEEL_PAGESCROLL ? height_of(t->hwnd) : (int)lines * px(20);
+    int step = lines == WHEEL_PAGESCROLL ? height_of(t->hwnd) : (int)lines * px(t->in, 20);
     /* A good wheel sends small parts of a notch. */
     rest += (short)HIWORD(what) * step;
     int by = rest / WHEEL_DELTA;
@@ -423,7 +441,7 @@ static LRESULT CALLBACK scroll_proc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
         turn_bar(t, wp);
         return 0;
     }
-    if (m == WM_MOUSEWHEEL && px(t->content) > height_of(hwnd)) {
+    if (m == WM_MOUSEWHEEL && px(t->in, t->content) > height_of(hwnd)) {
         turn_wheel(t, wp);
         return 0;
     }
@@ -553,6 +571,12 @@ static void answer(FaroUiAsk *a, bool is_yes, FaroStr path) {
     tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
 }
 
+/* The window that a person uses. */
+static HWND asker(void) {
+    Space *in = space_at(GetActiveWindow());
+    return in == NULL ? window : in->hwnd;
+}
+
 static void ask_file(FaroUiAsk *a) {
     enum { LONGEST = 32768 };
     wchar_t *title = wide(a->title, PLAIN);
@@ -563,7 +587,7 @@ static void ask_file(FaroUiAsk *a) {
             path[i] = first[i] < 32 || wcschr(L"<>:\"/\\|?*", first[i]) != NULL ? L'_' : first[i];
         }
     }
-    OPENFILENAMEW o = {.lStructSize = sizeof(o), .hwndOwner = window, .lpstrFile = path, .nMaxFile = LONGEST, .lpstrTitle = title};
+    OPENFILENAMEW o = {.lStructSize = sizeof(o), .hwndOwner = asker(), .lpstrFile = path, .nMaxFile = LONGEST, .lpstrTitle = title};
     o.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | (a->kind == FARO_UI_OPEN ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
     bool is_yes = a->kind == FARO_UI_OPEN ? GetOpenFileNameW(&o) : GetSaveFileNameW(&o);
     /* Paths have `/` in Faro, on every system. */
@@ -578,13 +602,14 @@ static void ask_file(FaroUiAsk *a) {
 }
 
 static void ask_words(FaroUiAsk *a) {
-    wchar_t *name = words_of(window);
+    HWND owner = asker();
+    wchar_t *name = words_of(owner);
     wchar_t *title = wide(a->title, PLAIN);
     wchar_t *detail = wide(a->detail, PLAIN);
     wchar_t *yes = wide(a->yes, KEYS);
     wchar_t *no = wide(a->no, KEYS);
     TASKDIALOG_BUTTON buttons[2] = {{IDOK, yes}, {IDCANCEL, no}};
-    TASKDIALOGCONFIG c = {.cbSize = sizeof(c), .hwndParent = window, .pszWindowTitle = name, .pszMainInstruction = title};
+    TASKDIALOGCONFIG c = {.cbSize = sizeof(c), .hwndParent = owner, .pszWindowTitle = name, .pszMainInstruction = title};
     c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
     c.pszContent = detail[0] == 0 ? NULL : detail;
     c.cButtons = a->kind == FARO_UI_CONFIRM ? 2 : 1;
@@ -706,8 +731,8 @@ static void order_children(HWND parent) {
 /* Scrolls so that a person sees the control. */
 static void reveal(Thing *t) {
     for (Thing *in = t == NULL ? NULL : thing_of(GetParent(t->hwnd)); in != NULL; in = thing_of(GetParent(t->hwnd))) {
-        int above = px(t->frame.y);
-        int below = above + px(t->frame.h) - height_of(in->hwnd);
+        int above = px(t->in, t->frame.y);
+        int below = above + px(t->in, t->frame.h) - height_of(in->hwnd);
         if (above < in->top) {
             scroll_to(in, above, false);
         } else if (below > in->top) {
@@ -717,11 +742,11 @@ static void reveal(Thing *t) {
     }
 }
 
-static void next_control(bool is_back) {
-    order_children(window);
-    HWND to = GetNextDlgTabItem(window, GetFocus(), is_back);
+static void next_control(HWND in, bool is_back) {
+    order_children(in);
+    HWND to = GetNextDlgTabItem(in, GetFocus(), is_back);
     /* Shows where the keyboard is, which Windows hides until a person uses it. */
-    (void)SendMessageW(window, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
+    (void)SendMessageW(in, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
     if (to != NULL) {
         (void)SetFocus(to);
         Thing *t = thing_of(to);
@@ -738,8 +763,9 @@ static bool take_key(const MSG *m) {
         return false;
     }
     Thing *t = thing_of(m->hwnd);
-    if (m->wParam == VK_TAB && GetKeyState(VK_CONTROL) >= 0) {
-        next_control(GetKeyState(VK_SHIFT) < 0);
+    Space *in = space_at(GetAncestor(m->hwnd, GA_ROOT));
+    if (in != NULL && m->wParam == VK_TAB && GetKeyState(VK_CONTROL) >= 0) {
+        next_control(in->hwnd, GetKeyState(VK_SHIFT) < 0);
         return true;
     }
     if (t == NULL) {
@@ -781,40 +807,41 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp, UINT_
 
 /* ---- The window. */
 
-static void tell_size(void) {
+static void tell_size(Space *in) {
     RECT r = {0, 0, 0, 0};
-    (void)GetClientRect(window, &r);
-    int64_t size = pack((int64_t)r.right * 96 / dpi, (int64_t)r.bottom * 96 / dpi);
-    if (size != size_told) {
-        size_told = size;
-        tell(0, FARO_UI_E_RESIZED, faro_str_static("", 0), size);
+    (void)GetClientRect(in->hwnd, &r);
+    int64_t size = pack((int64_t)r.right * 96 / in->dpi, (int64_t)r.bottom * 96 / in->dpi);
+    if (size != in->size_told) {
+        in->size_told = size;
+        tell(in->base, FARO_UI_E_RESIZED, faro_str_static("", 0), size);
     }
 }
 
 static void set_font(const Thing *t) {
     if (t->kind != FARO_UI_SCROLL && t->kind != FARO_UI_IMAGE) {
-        (void)SendMessageW(t->hwnd, WM_SETFONT, (WPARAM)fonts[t->style], TRUE);
+        (void)SendMessageW(t->hwnd, WM_SETFONT, (WPARAM)t->in->fonts[t->style], TRUE);
     }
 }
 
 /* The window came to a screen with another scale. */
-static void rescale(int to, const RECT *frame) {
-    dpi = to;
-    drop_fonts();
-    make_fonts();
+static void rescale(Space *in, int to, const RECT *frame) {
+    in->dpi = to;
+    drop_fonts(in);
+    make_fonts(in);
     for (size_t i = 0; i < table.len; i++) {
         Thing *t = table.slots[i].control;
-        if (t != NULL) {
+        if (t != NULL && t->in == in) {
             set_font(t);
             place(t);
         }
     }
-    (void)SetWindowPos(window, NULL, frame->left, frame->top, frame->right - frame->left, frame->bottom - frame->top, SWP_NOZORDER | SWP_NOACTIVATE);
+    (void)SetWindowPos(in->hwnd, NULL, frame->left, frame->top, frame->right - frame->left, frame->bottom - frame->top, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
     LRESULT out = 0;
-    if (hwnd != window) {
+    Space *in = space_at(hwnd);
+    if (in == NULL) {
         return DefWindowProcW(hwnd, m, wp, lp);
     }
     if (from_control(m, wp, lp, &out)) {
@@ -839,7 +866,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
         case M_MOVED: {
             FaroUiSlot *slot = faro_ui_slot(&table, (int64_t)lp);
             if (slot != NULL) {
-                tell(slot->id, FARO_UI_E_SCROLLED, faro_str_static("", 0), (int64_t)((Thing *)slot->control)->top * 96 / dpi);
+                tell(slot->id, FARO_UI_E_SCROLLED, faro_str_static("", 0), (int64_t)((Thing *)slot->control)->top * 96 / ((Thing *)slot->control)->in->dpi);
             }
             return 0;
         }
@@ -853,23 +880,27 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_SIZE:
             if (is_looping && wp != SIZE_MINIMIZED) {
-                tell_size();
+                tell_size(in);
             }
             return 0;
         case WM_DPICHANGED:
-            rescale(LOWORD(wp), (const RECT *)lp);
+            rescale(in, LOWORD(wp), (const RECT *)lp);
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
-                left = GetFocus();
+                in->left = GetFocus();
             }
             break;
         case WM_SETFOCUS:
-            if (left != NULL && IsChild(window, left)) {
-                (void)SetFocus(left);
+            if (in->left != NULL && IsChild(hwnd, in->left)) {
+                (void)SetFocus(in->left);
             }
             return 0;
         case WM_CLOSE:
+            if (in != &main_space) {
+                tell(in->base, FARO_UI_E_CLOSED, faro_str_static("", 0), 0);
+                return 0;
+            }
             is_looping = false;
             /* It can come while the loop waits for a message, and is none itself then. */
             (void)PostMessageW(window, WM_NULL, 0, 0);
@@ -891,9 +922,77 @@ static void add_class(const wchar_t *name, WNDPROC proc) {
     }
 }
 
+static void begin_space(Space *in, FaroStr title, int64_t width, int64_t height) {
+    wchar_t *name = wide(title, PLAIN);
+    in->hwnd = CreateWindowExW(
+        WS_EX_CONTROLPARENT, L"FaroWindow", name, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, (int)width, (int)height, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    free(name);
+    if (in->hwnd == NULL) {
+        faro_trap("ui", "Windows cannot make a window here", __FILE__, (uint32_t)__LINE__);
+    }
+    in->dpi = (int)GetDpiForWindow(in->hwnd);
+    in->left = NULL;
+    in->size_told = pack(width, height);
+    make_fonts(in);
+}
+
+static void show_space(Space *in) {
+    RECT r = {0, 0, px(in, in->size_told >> 32), px(in, in->size_told & 0xFFFFFFFF)};
+    (void)AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, GetMenu(in->hwnd) != NULL, WS_EX_CONTROLPARENT, (UINT)in->dpi);
+    (void)SetWindowPos(in->hwnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    (void)ShowWindow(in->hwnd, SW_SHOWNORMAL);
+}
+
+static void drop_pane(FaroUiPane *p) {
+    Space *in = p->content;
+    if (speaking != NULL) {
+        /* It can be a control in this window. */
+        (void)ShowWindow(in->hwnd, SW_HIDE);
+        (void)PostMessageW(window, M_DROP, 0, (LPARAM)in->hwnd);
+    } else {
+        (void)DestroyWindow(in->hwnd);
+    }
+    drop_fonts(in);
+    free(in);
+}
+
+int64_t faro_ui_more(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
+    if (window == NULL) {
+        faro_trap("ui", "ui_window needs an open window", __FILE__, (uint32_t)__LINE__);
+    }
+    if (on_event == NULL) {
+        return 0;
+    }
+    Space *in = get_memory(sizeof(Space));
+    begin_space(in, title, width, height);
+    FaroUiPane *p = faro_ui_pane_add(&panes, handler, env);
+    in->base = p->number << 32;
+    p->content = in;
+    p->window = in->hwnd;
+    if (is_looping) {
+        show_space(in);
+    }
+    return p->number;
+}
+
+void faro_ui_less(int64_t number) {
+    FaroUiPane *p = faro_ui_pane(&panes, number);
+    if (p != NULL) {
+        p->is_over = true;
+    }
+}
+
+int64_t faro_ui_find(FaroStr name) {
+    return faro_ui_search(&panes, on_event, event_env, name);
+}
+
+void faro_ui_found(int64_t id) {
+    panes.found = panes.found == 0 ? id : panes.found;
+}
+
 void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
     if (window != NULL) {
-        faro_trap("ui", "a program has one window", __FILE__, (uint32_t)__LINE__);
+        faro_trap("ui", "ui_run runs already; ui_window opens another window", __FILE__, (uint32_t)__LINE__);
     }
     static bool has_classes;
     if (!has_classes) {
@@ -906,16 +1005,9 @@ void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler ha
         /* For pictures, names and the dialogs of files; the program keeps it until it ends. */
         (void)CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
-    wchar_t *name = wide(title, PLAIN);
-    window = CreateWindowExW(
-        WS_EX_CONTROLPARENT, L"FaroWindow", name, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, (int)width, (int)height, NULL, NULL, GetModuleHandleW(NULL), NULL);
-    free(name);
-    if (window == NULL) {
-        faro_trap("ui", "Windows cannot make a window here", __FILE__, (uint32_t)__LINE__);
-    }
-    dpi = (int)GetDpiForWindow(window);
-    make_fonts();
-    size_told = pack(width, height);
+    begin_space(&main_space, title, width, height);
+    window = main_space.hwnd;
+    panes = (FaroUiPanes){.drop = drop_pane};
     on_event = handler;
     event_env = env;
     faro_ui_tasks_begin(&tasks);
@@ -938,12 +1030,12 @@ static void leave_console(void) {
 
 void faro_ui_loop(void) {
     leave_console();
-    RECT r = {0, 0, px(size_told >> 32), px(size_told & 0xFFFFFFFF)};
-    (void)AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, GetMenu(window) != NULL, WS_EX_CONTROLPARENT, (UINT)dpi);
-    (void)SetWindowPos(window, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     is_looping = true;
-    (void)ShowWindow(window, SW_SHOWNORMAL);
-    tell_size();
+    show_space(&main_space);
+    for (FaroUiPane *p = panes.first; p != NULL; p = p->next) {
+        show_space(p->content);
+    }
+    tell_size(&main_space);
     set_alarm();
     MSG m;
     while (is_looping && GetMessageW(&m, NULL, 0, 0) > 0) {
@@ -973,9 +1065,13 @@ static void free_thing(Thing *t) {
 void faro_ui_close(void) {
     on_event = NULL;
     event_env = NULL;
+    faro_ui_panes_tell(&panes, 0, FARO_UI_E_CLOSED, faro_str_static("", 0));
     MSG m;
     while (PeekMessageW(&m, window, M_ASK, M_ASK, PM_REMOVE)) {
         faro_ui_ask_free((FaroUiAsk *)m.lParam);
+    }
+    while (PeekMessageW(&m, window, M_DROP, M_DROP, PM_REMOVE)) {
+        (void)DestroyWindow((HWND)m.lParam);
     }
     for (size_t i = 0; i < table.len; i++) {
         if (table.slots[i].control != NULL) {
@@ -985,13 +1081,13 @@ void faro_ui_close(void) {
     faro_ui_table_free(&table);
     HWND old = window;
     window = NULL;
-    left = NULL;
     (void)DestroyWindow(old);
     if (keys != NULL) {
         (void)DestroyAcceleratorTable(keys);
         keys = NULL;
     }
-    drop_fonts();
+    drop_fonts(&main_space);
+    main_space.hwnd = NULL;
     faro_ui_tasks_end(&tasks);
     free(own_board);
     own_board = NULL;
@@ -1083,10 +1179,12 @@ void faro_ui_create(int64_t id, int64_t kind, int64_t parent) {
         [FARO_UI_PROGRESS] = {PROGRESS_CLASSW, 0, 0},
         [FARO_UI_IMAGE] = {L"FaroPicture", 0, 0},
     };
-    HWND in = parent == 0 ? window : control_of(parent)->hwnd;
+    Space *space = space_of(id);
+    HWND in = parent == 0 ? space->hwnd : control_of(parent)->hwnd;
     Thing *t = get_memory(sizeof(Thing));
     t->id = id;
     t->kind = kind;
+    t->in = space;
     t->hwnd = CreateWindowExW(
         by_kind[kind].more, by_kind[kind].name, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | by_kind[kind].style, 0, 0, 0, 0, in, NULL, GetModuleHandleW(NULL), NULL);
     if (t->hwnd == NULL) {
@@ -1178,8 +1276,8 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
     LPARAM small = value > INT32_MAX ? INT32_MAX : value < INT32_MIN ? INT32_MIN : (LPARAM)value;
     if (prop == FARO_UI_P_FOCUS) {
         if (GetFocus() == t->hwnd) {
-            left = NULL;
-            (void)SetFocus(window);
+            t->in->left = NULL;
+            (void)SetFocus(t->in->hwnd);
         }
     } else if (prop == FARO_UI_P_CONTENT) {
         t->content = value;
@@ -1187,8 +1285,8 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
     } else if (prop == FARO_UI_P_ENABLED) {
         if (value == 0 && GetFocus() == t->hwnd) {
             /* A control that is off would keep all keys to itself. */
-            left = NULL;
-            (void)SetFocus(window);
+            t->in->left = NULL;
+            (void)SetFocus(t->in->hwnd);
         }
         (void)EnableWindow(t->hwnd, value != 0);
     } else if (prop == FARO_UI_P_CHECKED) {
@@ -1218,7 +1316,7 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
 /* In pixels, as is_wrapped says in lines of at most `most`. */
 static SIZE text_size(const Thing *t, const wchar_t *s, int most, bool is_wrapped) {
     HDC dc = GetDC(window);
-    HGDIOBJ before = SelectObject(dc, fonts[t->style]);
+    HGDIOBJ before = SelectObject(dc, t->in->fonts[t->style]);
     RECT r = {0, 0, most, 0};
     UINT how = DT_CALCRECT | DT_NOPREFIX | (is_wrapped ? DT_WORDBREAK | DT_EDITCONTROL : 0);
     (void)DrawTextW(dc, s[0] == 0 ? L" " : s, -1, &r, how);
@@ -1241,15 +1339,15 @@ static int64_t measure_select(Thing *t) {
         widest = w > widest ? w : widest;
         free(s);
     }
-    int arrow = GetSystemMetricsForDpi(SM_CXVSCROLL, (UINT)dpi);
+    int arrow = GetSystemMetricsForDpi(SM_CXVSCROLL, (UINT)t->in->dpi);
     int high = (int)SendMessageW(t->hwnd, CB_GETITEMHEIGHT, (WPARAM)-1, 0);
-    return pack(from_px(widest + arrow + px(12)), from_px(high + px(6)));
+    return pack(from_px(t->in, widest + arrow + px(t->in, 12)), from_px(t->in, high + px(t->in, 6)));
 }
 
 int64_t faro_ui_measure(int64_t id, int64_t max_width) {
     Thing *t = control_of(id);
     if (t->kind == FARO_UI_SCROLL) {
-        return pack(from_px(GetSystemMetricsForDpi(SM_CXVSCROLL, (UINT)dpi)), 0);
+        return pack(from_px(t->in, GetSystemMetricsForDpi(SM_CXVSCROLL, (UINT)t->in->dpi)), 0);
     }
     if (t->kind == FARO_UI_AREA) {
         return pack(200, 88);
@@ -1270,7 +1368,7 @@ int64_t faro_ui_measure(int64_t id, int64_t max_width) {
         return w > max_width ? pack(max_width, h * max_width / w) : pack(w, h);
     }
     if (t->kind == FARO_UI_FIELD) {
-        return pack(160, from_px(text_size(t, L"", 0, false).cy) + 8);
+        return pack(160, from_px(t->in, text_size(t, L"", 0, false).cy) + 8);
     }
     wchar_t *s = words_of(t->hwnd);
     if (t->kind != FARO_UI_TEXT) {
@@ -1281,17 +1379,17 @@ int64_t faro_ui_measure(int64_t id, int64_t max_width) {
         faro_str_drop(shown);
     }
     SIZE size = text_size(t, s, 0, false);
-    int64_t w = from_px(size.cx);
-    int64_t h = from_px(size.cy);
+    int64_t w = from_px(t->in, size.cx);
+    int64_t h = from_px(t->in, size.cy);
     if (t->kind == FARO_UI_BUTTON) {
         w += 24;
         h += 10;
     } else if (t->kind == FARO_UI_CHECKBOX) {
-        w += from_px(GetSystemMetricsForDpi(SM_CXMENUCHECK, (UINT)dpi)) + 6;
+        w += from_px(t->in, GetSystemMetricsForDpi(SM_CXMENUCHECK, (UINT)t->in->dpi)) + 6;
         h += 4;
     } else if (w > max_width) {
         w = max_width < 1 ? 1 : max_width;
-        h = from_px(text_size(t, s, px(w), true).cy);
+        h = from_px(t->in, text_size(t, s, px(t->in, w), true).cy);
     }
     free(s);
     return pack(w, h);
@@ -1307,9 +1405,9 @@ void faro_ui_remove(int64_t id) {
     FaroUiSlot *slot = faro_ui_slot(&table, id);
     Thing *t = control_of(id);
     HWND hwnd = t->hwnd;
+    t->in->left = t->in->left == hwnd ? NULL : t->in->left;
     faro_ui_table_remove(&table, slot);
     free_thing(t);
-    left = left == hwnd ? NULL : left;
     if (hwnd == speaking) {
         (void)ShowWindow(hwnd, SW_HIDE);
         (void)PostMessageW(window, M_DROP, 0, (LPARAM)hwnd);
@@ -1327,8 +1425,12 @@ void faro_ui_spawn(FaroUiHandler handler, void *env) {
 void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {
     if (event == FARO_UI_E_RESIZED) {
         /* A window that nobody sees has no size of its own. */
-        size_told = num;
+        main_space.size_told = num;
         tell(0, FARO_UI_E_RESIZED, faro_str_static("", 0), num);
+        return;
+    }
+    if (event == FARO_UI_E_CLOSED) {
+        (void)SendMessageW(space_of(id)->hwnd, WM_CLOSE, 0, 0);
         return;
     }
     if (event == FARO_UI_E_ANSWER) {
@@ -1358,7 +1460,7 @@ void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {
     }
     Thing *t = control_of(id);
     if (event == FARO_UI_E_SCROLLED) {
-        scroll_to(t, px(num), false);
+        scroll_to(t, px(t->in, num), false);
         return;
     }
     if (!IsWindowEnabled(t->hwnd)) {

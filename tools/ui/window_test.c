@@ -19,6 +19,10 @@ static int64_t scrolled_to = -1;
 static char last[64];
 static bool was_visible;
 
+static FaroStr c(const char *s) {
+    return faro_str_static(s, strlen(s));
+}
+
 static FaroUnit heard(void *env, int64_t id, int64_t event, FaroStr text, int64_t num) {
     (void)env;
     (void)id;
@@ -99,7 +103,44 @@ static FaroUnit speaks(void *env, int64_t id, int64_t event, FaroStr text, int64
 static int n_looks;
 
 /* The first picture of a window can take longer than the task sleeps. A task that never goes on fails after 20 s. */
+/* What happens in other windows while the first one shows. */
+static int n_panes;
+static int n_closed;
+static bool has_panes;
+
+static FaroUnit pane_heard(void *env, int64_t id, int64_t event, FaroStr text, int64_t num) {
+    (void)env;
+    (void)num;
+    faro_str_drop(text);
+    int64_t base = id >> 32 << 32;
+    if (event == FARO_UI_E_PRESSED || event == FARO_UI_E_CLOSED) {
+        /* The first one goes with the button that a person presses in it. */
+        faro_ui_remove(base + 1);
+        faro_ui_less(base >> 32);
+        n_closed++;
+    }
+    return (FaroUnit){0};
+}
+
+static int64_t open_pane(void) {
+    int64_t number = faro_ui_more(c("More"), 200, 100, pane_heard, NULL);
+    faro_ui_create((number << 32) + 1, FARO_UI_BUTTON, 0);
+    faro_ui_set_text((number << 32) + 1, FARO_UI_P_TEXT, c("Close"));
+    faro_ui_place((number << 32) + 1, 10, 10, 100, 26);
+    n_panes++;
+    return number;
+}
+
 static bool can_quit(void) {
+    if (has_panes && n_panes < 4) {
+        int64_t number = open_pane();
+        if (n_panes == 3) {
+            faro_ui_poke((number << 32) + 1, FARO_UI_E_PRESSED, c(""), 0);
+        } else if (n_panes == 4) {
+            faro_ui_poke(number << 32, FARO_UI_E_CLOSED, c(""), 0);
+        }
+        return false;
+    }
     n_looks++;
     return n_slept >= 2 || n_heard > 0 || n_looks == 40;
 }
@@ -109,10 +150,6 @@ static void check(bool ok, const char *what) {
     if (!ok) {
         exit(1);
     }
-}
-
-static FaroStr c(const char *s) {
-    return faro_str_static(s, strlen(s));
 }
 
 static bool shows(int64_t id, const char *want) {
@@ -274,11 +311,12 @@ static void test_tab(void) {
     (void)focus(40004);
     static const int64_t order[] = {40003, 40002, 40004};
     for (int i = 0; i < 3; i++) {
-        next_control(false);
+        next_control(window, false);
         check(GetFocus() == control_of(order[i])->hwnd, "Tab goes to the next control");
         if (i == 1) {
             int top = control_of(40001)->top;
-            check(top <= px(400) && top + px(100) >= px(426), "and that one shows");
+            const Space *in = &main_space;
+            check(top <= px(in, 400) && top + px(in, 100) >= px(in, 426), "and that one shows");
         }
     }
     (void)ShowWindow(window, SW_HIDE);
@@ -468,6 +506,22 @@ static void test_show(void) {
     check(n_again == 2, "and nothing runs without a reason");
 }
 
+/* Two are there before the first window shows, and two come later. */
+static void test_panes(void) {
+    has_panes = true;
+    int64_t one = open_pane();
+    (void)open_pane();
+    check(one == 1 && faro_ui_count() == 2, "other windows have controls of their own");
+    faro_ui_poke((one << 32) + 1, FARO_UI_E_PRESSED, c(""), 0);
+    check(faro_ui_count() == 1 && n_closed == 1, "a button closes its own window");
+    if (getenv("FARO_UI_SHOW") != NULL) {
+        quit_soon();
+        faro_ui_loop();
+        check(was_visible && n_closed == 3, "and does so while they show");
+    }
+    has_panes = false;
+}
+
 static void test_network(void) {
     int32_t err = 0;
     n_slept = 0;
@@ -510,5 +564,10 @@ int main(void) {
         test_network();
         faro_ui_close();
     }
+    faro_ui_open(c("Test"), 300, 200, heard, NULL);
+    test_panes();
+    int before = n_closed;
+    faro_ui_close();
+    check(n_closed == before + 1 && faro_ui_count() == 0, "the first window closes the others");
     return 0;
 }

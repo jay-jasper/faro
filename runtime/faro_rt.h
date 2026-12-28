@@ -561,7 +561,8 @@ typedef struct {
 #define FARO_COV(ID) ((void)atomic_fetch_add_explicit(&faro_cov_n[ID], 1u, memory_order_relaxed))
 void faro_cov_start(const char *out, const _Atomic uint64_t *hits, const FaroCovSite *sites, size_t len);
 
-/* `faroc run --profile`: a function that runs. */
+/* `faroc run --profile`: a function that runs. The fences keep the frame in memory, since GCC for Windows
+ * forgets that `faro_prof_top` is volatile. */
 typedef struct FaroProfFrame {
     struct FaroProfFrame *prev;
     uint32_t id;
@@ -573,7 +574,8 @@ static inline void faro_prof_pop(FaroProfFrame *f) {
 #define FARO_PROF(ID)                                                                              \
     __attribute__((cleanup(faro_prof_pop))) FaroProfFrame faro_prof_f = { faro_prof_top, (ID) };   \
     atomic_signal_fence(memory_order_release);                                                     \
-    faro_prof_top = &faro_prof_f
+    faro_prof_top = &faro_prof_f;                                                                  \
+    atomic_signal_fence(memory_order_seq_cst)
 void faro_prof_start(const char *out, const char *const *names);
 
 /* Kernel / hardware MMIO, zero-heap raw atomics, barriers, and CPU pause */

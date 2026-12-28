@@ -2,9 +2,12 @@
 .section .text.boot
 .global _start
 _start:
-#ifdef FARO_BARE_CORES
+    /* All processors start here. */
     csrr t0, mhartid
+#ifdef FARO_BARE_CORES
     bnez t0, second_wait
+#else
+    bnez t0, halt
 #endif
     la sp, __stack_top
 
@@ -36,7 +39,7 @@ halt:
     j halt
 
 #ifdef FARO_BARE_CORES
-/* All processors start above. The others wait here until the first one calls start_second. */
+/* The others wait here until the first one calls start_second. */
 second_wait:
     li t1, 1
     bne t0, t1, halt

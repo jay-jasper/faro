@@ -33,6 +33,7 @@ static double density = 1;
 
 static FaroUiTable table;
 static FaroUiTasks tasks;
+static FaroUiPanes panes;
 static FaroUiHandler on_event;
 static void *event_env;
 /* All controls are in `content`. */
@@ -105,11 +106,7 @@ static void set_alarm(void) {
 }
 
 static void tell(int64_t id, int64_t event, FaroStr text, int64_t num) {
-    if (on_event != NULL) {
-        (void)on_event(event_env, id, event, text, num);
-    } else {
-        faro_str_drop(text);
-    }
+    faro_ui_tell(&panes, on_event, event_env, id, event, text, num);
     set_alarm();
 }
 
@@ -1102,4 +1099,27 @@ JNIEXPORT void JNICALL Java_faro_FaroActivity_begin(JNIEnv *e, jobject self) {
     (void)close(2);
     (void)pthread_join(log, NULL);
     _exit(code);
+}
+
+/* ---- Only computers have several windows for a program. */
+
+int64_t faro_ui_more(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
+    (void)title;
+    (void)width;
+    (void)height;
+    (void)handler;
+    (void)env;
+    faro_trap("ui", "a phone shows one window", __FILE__, (uint32_t)__LINE__);
+}
+
+void faro_ui_less(int64_t number) {
+    (void)number;
+}
+
+int64_t faro_ui_find(FaroStr name) {
+    return faro_ui_search(&panes, on_event, event_env, name);
+}
+
+void faro_ui_found(int64_t id) {
+    panes.found = panes.found == 0 ? id : panes.found;
 }

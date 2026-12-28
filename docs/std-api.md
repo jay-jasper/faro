@@ -2178,7 +2178,8 @@ redirects.
 
 #### `pub struct UiTester`
 
-A window that nobody sees, for tests: its controls are real ones.
+A window that nobody sees, for tests: its controls are real ones. Those of `ui_window` are too, and the
+functions here look for a control in all of them.
 
 #### `pub struct UiSize`
 
@@ -2266,6 +2267,15 @@ Where a child stands across the direction of its row or column.
 
 Opens a window with what `make` gives, and comes back when a person closes it. `make` runs again
 after everything that happens.
+
+- Effects: `uses [Alloc, Ui]`
+
+#### `pub fn ui_window(app: App, open: Signal<bool>, make: fn() -> View)`
+
+Opens another window beside that of `ui_run`, from a handler or a task. It is there for as long as
+`open` is true: this sets it, a person who closes the window clears it, and so can the program. After
+everything that happens in one window, all of them show their state again. When the first window
+closes, the others do too. It does nothing if `open` is true already.
 
 - Effects: `uses [Alloc, Ui]`
 
@@ -2382,6 +2392,12 @@ Scrolls so that `top` pixels of the inside are above what shows.
 
 - Effects: `uses [Alloc, Ui]`
 
+#### `pub fn UiTester.close_window(self, name: str)`
+
+Closes the window that this control is in, like a person. It is not for the first window.
+
+- Effects: `uses [Alloc, Ui]`
+
 #### `pub fn UiTester.has(self, name: str) -> bool`
 
 Whether a control has this text, label or key.
@@ -2416,7 +2432,7 @@ The size that shows all of it, if it can be no wider than `max_width`.
 
 #### `pub fn UiTester.count(self) -> i64`
 
-How many controls the system has for this window.
+How many controls the system has for all windows.
 
 - Effects: `uses [Ui]`
 

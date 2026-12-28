@@ -6,8 +6,11 @@ pub struct App {
     pub height: i64,
 }
 
-// The controls of the system this program runs on.
-struct Native {}
+// The controls of the system this program runs on. All windows have them in one table, so the number of the
+// window is in the upper half of the numbers there.
+struct Native {
+    base: i64,
+}
 
 impl Backend for Native {
     fn create(inout self, id: i64, control: Control, parent: i64) uses [Alloc, Ui] {
@@ -23,31 +26,34 @@ impl Backend for Native {
             Control.Progress => 8,
             Control.Image => 9,
         }
-        __ui_create(id, kind, parent)
+        __ui_create(self.base + id, kind, if parent == 0 { 0 } else { self.base + parent })
     }
 
     fn set_text(inout self, id: i64, prop: Prop, text: str) uses [Alloc, Ui] {
-        __ui_set_text(id, ui_prop_num(prop), text)
+        __ui_set_text(self.base + id, ui_prop_num(prop), text)
     }
 
     fn set_num(inout self, id: i64, prop: Prop, value: i64) uses [Alloc, Ui] {
-        __ui_set_num(id, ui_prop_num(prop), value)
+        __ui_set_num(self.base + id, ui_prop_num(prop), value)
     }
 
     fn measure(inout self, id: i64, max_width: i64) -> UiSize uses [Alloc, Ui] {
-        return ui_unpack(__ui_measure(id, max_width))
+        return ui_unpack(__ui_measure(self.base + id, max_width))
     }
 
     fn place(inout self, id: i64, x: i64, y: i64, w: i64, h: i64) uses [Alloc, Ui] {
-        __ui_place(id, x, y, w, h)
+        __ui_place(self.base + id, x, y, w, h)
     }
 
     fn remove(inout self, id: i64) uses [Alloc, Ui] {
-        __ui_remove(id)
+        __ui_remove(self.base + id)
     }
 
     fn menus(inout self, lines: str) uses [Alloc, Ui] {
-        __ui_menus(lines)
+        // The first window has the menus of the program.
+        if self.base == 0 {
+            __ui_menus(lines)
+        }
     }
 }
 
@@ -86,6 +92,7 @@ struct UiNews {
 
 // An open window. Its state is in signals, since the system calls in at any time.
 struct UiWindow {
+    base: i64,
     make: fn() -> View,
     // Nothing while the tree is in use.
     screen: Signal<Option<Screen>>,
@@ -97,33 +104,44 @@ struct UiWindow {
 fn ui_open(app: App, make: fn() -> View) -> UiWindow uses [Alloc, Ui] {
     let screen: Signal<Option<Screen>> = Ui.signal(None)
     let news: Signal<Vec<UiNews>> = Ui.signal([])
-    let on_event: fn(i64, i64, String, i64) = |id, event, text, num| {
-        ui_happened(make, screen, news, UiNews(id: id, event: event, text: text, num: num))
-    }
+    let on_event: fn(i64, i64, String, i64) = |id, event, text, num| ui_happened(make, screen, news, id, UiNews(id: id & 0xFFFFFFFF, event: event, text: text, num: num))
     __ui_open(app.title, app.width, app.height, on_event)
-    let mut first = Screen.new(app.width, app.height)
-    let mut system = Native()
-    first.show(make(), inout system)
-    Ui.set(screen, Some(first))
-    ui_catch_up(make, screen, news)
-    return UiWindow(make: make, screen: screen, news: news, on_event: on_event)
+    ui_begin(0, app, make, screen, news)
+    return UiWindow(base: 0, make: make, screen: screen, news: news, on_event: on_event)
 }
 
-fn ui_happened(make: fn() -> View, screen: Signal<Option<Screen>>, news: Signal<Vec<UiNews>>, one: UiNews) uses [Alloc, Ui] {
+fn ui_begin(base: i64, app: App, make: fn() -> View, screen: Signal<Option<Screen>>, news: Signal<Vec<UiNews>>) uses [Alloc, Ui] {
+    let mut first = Screen.new(app.width, app.height)
+    let mut system = Native(base: base)
+    first.show(make(), inout system)
+    Ui.set(screen, Some(first))
+    ui_catch_up(base, make, screen, news)
+}
+
+// `id` is the number for the system, with the window in it.
+fn ui_happened(make: fn() -> View, screen: Signal<Option<Screen>>, news: Signal<Vec<UiNews>>, id: i64, one: UiNews) uses [Alloc, Ui] {
+    let base = id - one.id
+    if one.event == 12 {
+        let at = ui_look_up(screen, one.text)
+        if at > 0 {
+            __ui_found(base + at)
+        }
+        return
+    }
     let mut all = Ui.read(news)
     all.push(one)
     Ui.set(news, all)
-    ui_catch_up(make, screen, news)
+    ui_catch_up(base, make, screen, news)
 }
 
 // Handles what happened, in order. What happens in the meantime comes back here and only waits.
-fn ui_catch_up(make: fn() -> View, screen: Signal<Option<Screen>>, news: Signal<Vec<UiNews>>) uses [Alloc, Ui] {
+fn ui_catch_up(base: i64, make: fn() -> View, screen: Signal<Option<Screen>>, news: Signal<Vec<UiNews>>) uses [Alloc, Ui] {
     let mut s = match Ui.read(screen) {
         Some(s) => s,
         None => return,
     }
     Ui.set(screen, None)
-    let mut system = Native()
+    let mut system = Native(base: base)
     while true {
         let all = Ui.read(news)
         if all.is_empty() {
@@ -162,7 +180,7 @@ fn ui_shut(w: UiWindow) uses [Alloc, Ui] {
     match Ui.read(w.screen) {
         Some(s) => {
             let mut last = s
-            let mut system = Native()
+            let mut system = Native(base: 0)
             last.close(inout system)
         },
         None => {},
@@ -178,6 +196,51 @@ pub fn ui_run(app: App, make: fn() -> View) uses [Alloc, Ui] {
     let w = ui_open(app, make)
     __ui_loop()
     ui_shut(w)
+}
+
+// Opens another window beside that of `ui_run`, from a handler or a task. It is there for as long as
+// `open` is true: this sets it, a person who closes the window clears it, and so can the program. After
+// everything that happens in one window, all of them show their state again. When the first window
+// closes, the others do too. It does nothing if `open` is true already.
+pub fn ui_window(app: App, open: Signal<bool>, make: fn() -> View) uses [Alloc, Ui] {
+    if Ui.read(open) {
+        return
+    }
+    let screen: Signal<Option<Screen>> = Ui.signal(None)
+    let news: Signal<Vec<UiNews>> = Ui.signal([])
+    let on_event: fn(i64, i64, String, i64) = |id, event, text, num| {
+        if event == 11 {
+            Ui.set(open, false)
+        } else {
+            ui_happened(make, screen, news, id, UiNews(id: id & 0xFFFFFFFF, event: event, text: text, num: num))
+        }
+        if !Ui.read(open) {
+            ui_end(id >> 32, screen, news)
+        }
+    }
+    let number = __ui_more(app.title, app.width, app.height, on_event)
+    Ui.set(open, number != 0)
+    if number != 0 {
+        ui_begin(number << 32, app, make, screen, news)
+    } else {
+        Ui.dispose(screen)
+        Ui.dispose(news)
+    }
+}
+
+fn ui_end(number: i64, screen: Signal<Option<Screen>>, news: Signal<Vec<UiNews>>) uses [Alloc, Ui] {
+    match Ui.read(screen) {
+        Some(s) => {
+            let mut last = s
+            let mut system = Native(base: number << 32)
+            last.close(inout system)
+            __ui_less(number)
+            Ui.dispose(screen)
+            Ui.dispose(news)
+        },
+        // The tree is in use, and whoever uses it comes here again.
+        None => {},
+    }
 }
 
 // ---------------------------------------------------------------- questions and the clipboard
@@ -242,7 +305,8 @@ pub fn ui_paste(on_text: fn(String)) uses [Alloc, Ui] {
     __ui_paste(ui_when(|_, text| on_text(text)))
 }
 
-// A window that nobody sees, for tests: its controls are real ones.
+// A window that nobody sees, for tests: its controls are real ones. Those of `ui_window` are too, and the
+// functions here look for a control in all of them.
 pub struct UiTester {
     window: UiWindow,
 }
@@ -328,9 +392,14 @@ impl UiTester {
         __ui_poke(0, 4, "", ui_pack(width, height))
     }
 
+    // Closes the window that this control is in, like a person. It is not for the first window.
+    pub fn close_window(self, name: str) uses [Alloc, Ui] {
+        __ui_poke(self.find(name), 11, "", 0)
+    }
+
     // Whether a control has this text, label or key.
     pub fn has(self, name: str) -> bool uses [Alloc, Ui] {
-        return self.lookup(name) > 0
+        return __ui_find(name) > 0
     }
 
     // What the control shows.
@@ -356,7 +425,7 @@ impl UiTester {
         return ui_unpack(__ui_measure(self.find(name), max_width))
     }
 
-    // How many controls the system has for this window.
+    // How many controls the system has for all windows.
     pub fn count(self) -> i64 uses [Ui] {
         return __ui_count()
     }
@@ -366,25 +435,25 @@ impl UiTester {
     }
 
     fn find(self, name: str) -> i64 uses [Alloc, Ui] {
-        let id = self.lookup(name)
+        let id = __ui_find(name)
         if id == 0 {
             panic(f"no control has the text, label or key '{name}'")
         }
         return id
     }
+}
 
-    fn lookup(self, name: str) -> i64 uses [Alloc, Ui] {
-        match Ui.read(self.window.screen) {
-            Some(s) => {
-                match s.root {
-                    Some(root) => return ui_named(root, name),
-                    None => {},
-                }
-            },
-            None => {},
-        }
-        return 0
+fn ui_look_up(screen: Signal<Option<Screen>>, name: str) -> i64 uses [Alloc, Ui] {
+    match Ui.read(screen) {
+        Some(s) => {
+            match s.root {
+                Some(root) => return ui_named(root, name),
+                None => {},
+            }
+        },
+        None => {},
     }
+    return 0
 }
 
 fn ui_named(n: UiNode, name: str) -> i64 uses [Alloc] {

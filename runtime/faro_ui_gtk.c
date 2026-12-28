@@ -25,6 +25,7 @@ static int64_t size_told;
 /* Whether the program itself changes a control, which is no event. */
 static bool is_writing;
 static FaroUiTasks tasks;
+static FaroUiPanes panes;
 /* Rings when a task has slept enough; only while the window shows. */
 static guint alarm_clock;
 
@@ -43,11 +44,7 @@ static void set_alarm(void) {
 }
 
 static void tell(int64_t id, int64_t event, FaroStr text, int64_t num) {
-    if (on_event != NULL) {
-        (void)on_event(event_env, id, event, text, num);
-    } else {
-        faro_str_drop(text);
-    }
+    faro_ui_tell(&panes, on_event, event_env, id, event, text, num);
     set_alarm();
 }
 
@@ -87,6 +84,17 @@ static int64_t id_of(gpointer data) {
     return (int64_t)(intptr_t)data;
 }
 
+/* The window that the control `id` is in, and what holds the controls there. */
+static GtkWidget *window_of(int64_t id) {
+    FaroUiPane *p = faro_ui_pane(&panes, id >> 32);
+    return p == NULL ? window : p->window;
+}
+
+static GtkWidget *content_of(int64_t id) {
+    FaroUiPane *p = faro_ui_pane(&panes, id >> 32);
+    return p == NULL ? content : p->content;
+}
+
 static GtkWidget *control_of(int64_t id) {
     FaroUiSlot *slot = faro_ui_slot(&table, id);
     if (slot == NULL) {
@@ -115,13 +123,16 @@ static void measure_box(GtkWidget *box, GtkOrientation way, int for_size, int *m
     *natural = size;
 }
 
-static gboolean tell_size(gpointer data) {
-    (void)data;
-    if (window != NULL) {
-        int64_t size = pack(gtk_widget_get_width(content), gtk_widget_get_height(content));
-        if (size != size_told) {
-            size_told = size;
-            tell(0, FARO_UI_E_RESIZED, faro_str_static("", 0), size);
+static gboolean tell_size(gpointer number) {
+    int64_t at = id_of(number) << 32;
+    FaroUiPane *p = faro_ui_pane(&panes, id_of(number));
+    /* The window can be gone by now. */
+    if (window != NULL && (at == 0 || p != NULL)) {
+        int64_t *told = p == NULL ? &size_told : &p->size_told;
+        int64_t size = pack(gtk_widget_get_width(content_of(at)), gtk_widget_get_height(content_of(at)));
+        if (size != *told) {
+            *told = size;
+            tell(at, FARO_UI_E_RESIZED, faro_str_static("", 0), size);
         }
     }
     return G_SOURCE_REMOVE;
@@ -139,9 +150,10 @@ static void place_children(GtkWidget *box, int width, int height, int line) {
         r.height = MAX(r.height, min);
         gtk_widget_size_allocate(w, &r, -1);
     }
-    if (box == content && pack(width, height) != size_told) {
+    FaroUiPane *p = faro_ui_pane_with(&panes, box);
+    if ((box == content && pack(width, height) != size_told) || (p != NULL && pack(width, height) != p->size_told)) {
         /* Nothing may change while GTK places things. */
-        g_idle_add_full(G_PRIORITY_HIGH, tell_size, NULL, NULL);
+        g_idle_add_full(G_PRIORITY_HIGH, tell_size, (gpointer)(intptr_t)(p == NULL ? 0 : p->number), NULL);
     }
 }
 
@@ -278,19 +290,92 @@ static void submitted(GtkEntry *field, gpointer id) {
 }
 
 static gboolean window_closes(GtkWindow *w, gpointer data) {
-    (void)w;
     (void)data;
-    if (loop != NULL) {
+    FaroUiPane *p = faro_ui_pane_with(&panes, w);
+    if (p != NULL) {
+        tell(p->number << 32, FARO_UI_E_CLOSED, faro_str_static("", 0), 0);
+    } else if (loop != NULL) {
         g_main_loop_quit(loop);
     }
     return TRUE;
 }
 
-/* ---- The window. */
+/* ---- The windows. */
+
+static GtkWidget *new_window(FaroStr title, int64_t width, int64_t height, GtkWidget *inside) {
+    GtkWidget *w = gtk_window_new();
+    char *name = to_c(title);
+    gtk_window_set_title(GTK_WINDOW(w), name);
+    g_free(name);
+    gtk_window_set_default_size(GTK_WINDOW(w), (int)width, (int)height);
+    gtk_window_set_child(GTK_WINDOW(w), inside);
+    g_signal_connect(w, "close-request", G_CALLBACK(window_closes), NULL);
+    return w;
+}
+
+/* The keys of the menus do the same in every window. */
+static void share_keys(GtkWidget *w) {
+    GtkEventController *old = g_object_get_data(G_OBJECT(w), "faro-keys");
+    if (old != NULL) {
+        gtk_widget_remove_controller(w, old);
+        g_object_set_data(G_OBJECT(w), "faro-keys", NULL);
+    }
+    if (keys == NULL) {
+        return;
+    }
+    GtkEventController *own = GTK_EVENT_CONTROLLER(gtk_shortcut_controller_new());
+    gtk_shortcut_controller_set_scope(GTK_SHORTCUT_CONTROLLER(own), GTK_SHORTCUT_SCOPE_GLOBAL);
+    for (guint i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(keys)); i++) {
+        GtkShortcut *one = g_list_model_get_item(G_LIST_MODEL(keys), i);
+        gtk_shortcut_controller_add_shortcut(
+            GTK_SHORTCUT_CONTROLLER(own), gtk_shortcut_new(g_object_ref(gtk_shortcut_get_trigger(one)), g_object_ref(gtk_shortcut_get_action(one))));
+        g_object_unref(one);
+    }
+    gtk_widget_insert_action_group(w, "faro", G_ACTION_GROUP(actions));
+    gtk_widget_add_controller(w, own);
+    g_object_set_data(G_OBJECT(w), "faro-keys", own);
+}
+
+static void drop_pane(FaroUiPane *p) {
+    gtk_window_destroy(GTK_WINDOW(p->window));
+}
+
+int64_t faro_ui_more(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
+    if (window == NULL) {
+        faro_trap("ui", "ui_window needs an open window", __FILE__, (uint32_t)__LINE__);
+    }
+    if (on_event == NULL) {
+        return 0;
+    }
+    FaroUiPane *p = faro_ui_pane_add(&panes, handler, env);
+    p->content = new_box();
+    p->window = new_window(title, width, height, p->content);
+    p->size_told = pack((int)width, (int)height);
+    share_keys(p->window);
+    if (loop != NULL) {
+        gtk_window_present(GTK_WINDOW(p->window));
+    }
+    return p->number;
+}
+
+void faro_ui_less(int64_t number) {
+    FaroUiPane *p = faro_ui_pane(&panes, number);
+    if (p != NULL) {
+        p->is_over = true;
+    }
+}
+
+int64_t faro_ui_find(FaroStr name) {
+    return faro_ui_search(&panes, on_event, event_env, name);
+}
+
+void faro_ui_found(int64_t id) {
+    panes.found = panes.found == 0 ? id : panes.found;
+}
 
 void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
     if (window != NULL) {
-        faro_trap("ui", "a program has one window", __FILE__, (uint32_t)__LINE__);
+        faro_trap("ui", "ui_run runs already; ui_window opens another window", __FILE__, (uint32_t)__LINE__);
     }
     if (!gtk_init_check()) {
         faro_trap("ui", "GTK finds no screen; is DISPLAY or WAYLAND_DISPLAY set?", __FILE__, (uint32_t)__LINE__);
@@ -303,11 +388,6 @@ void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler ha
         gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
         g_object_unref(css);
     }
-    window = gtk_window_new();
-    char *name = to_c(title);
-    gtk_window_set_title(GTK_WINDOW(window), name);
-    g_free(name);
-    gtk_window_set_default_size(GTK_WINDOW(window), (int)width, (int)height);
     content = new_box();
     gtk_widget_set_vexpand(content, TRUE);
     GtkWidget *all = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -315,8 +395,8 @@ void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler ha
     gtk_widget_set_visible(menu_bar, FALSE);
     gtk_box_append(GTK_BOX(all), menu_bar);
     gtk_box_append(GTK_BOX(all), content);
-    gtk_window_set_child(GTK_WINDOW(window), all);
-    g_signal_connect(window, "close-request", G_CALLBACK(window_closes), NULL);
+    window = new_window(title, width, height, all);
+    panes = (FaroUiPanes){.drop = drop_pane};
     size_told = pack((int)width, (int)height);
     on_event = handler;
     event_env = env;
@@ -328,6 +408,9 @@ void faro_ui_loop(void) {
     guint poller = tasks.poller < 0 ? 0 : g_unix_fd_add(tasks.poller, G_IO_IN, poller_ready, NULL);
     set_alarm();
     gtk_window_present(GTK_WINDOW(window));
+    for (FaroUiPane *p = panes.first; p != NULL; p = p->next) {
+        gtk_window_present(GTK_WINDOW(p->window));
+    }
     g_main_loop_run(loop);
     g_main_loop_unref(loop);
     loop = NULL;
@@ -340,6 +423,7 @@ void faro_ui_loop(void) {
 void faro_ui_close(void) {
     on_event = NULL;
     event_env = NULL;
+    faro_ui_panes_tell(&panes, 0, FARO_UI_E_CLOSED, faro_str_static("", 0));
     gtk_window_destroy(GTK_WINDOW(window));
     window = NULL;
     content = NULL;
@@ -424,6 +508,9 @@ void faro_ui_menus(FaroStr lines) {
     }
     gtk_widget_insert_action_group(window, "faro", G_ACTION_GROUP(actions));
     gtk_widget_add_controller(window, keys);
+    for (FaroUiPane *p = panes.first; p != NULL; p = p->next) {
+        share_keys(p->window);
+    }
     gtk_popover_menu_bar_set_menu_model(GTK_POPOVER_MENU_BAR(menu_bar), G_MENU_MODEL(bar));
     gtk_widget_set_visible(menu_bar, menu != NULL);
     g_object_unref(bar);
@@ -434,6 +521,16 @@ void faro_ui_menus(FaroStr lines) {
 static void answer(FaroUiAsk *a, bool is_yes, FaroStr path) {
     faro_ui_answer(a, is_yes, path);
     tell(0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
+}
+
+/* The window that a person uses. */
+static GtkWindow *asker(void) {
+    for (FaroUiPane *p = panes.first; p != NULL; p = p->next) {
+        if (gtk_window_is_active(GTK_WINDOW(p->window))) {
+            return p->window;
+        }
+    }
+    return GTK_WINDOW(window);
 }
 
 static void answered(GObject *dialog, int response, gpointer data) {
@@ -472,7 +569,7 @@ void faro_ui_ask(int64_t kind, FaroStr title, FaroStr detail, FaroStr yes, FaroS
     /* shortcut: a question that is open when the window closes keeps its few bytes until the program ends. */
     if (kind == FARO_UI_OPEN || kind == FARO_UI_SAVE) {
         GtkFileChooserNative *files = gtk_file_chooser_native_new(
-            title_c, GTK_WINDOW(window), kind == FARO_UI_OPEN ? GTK_FILE_CHOOSER_ACTION_OPEN : GTK_FILE_CHOOSER_ACTION_SAVE, NULL, NULL);
+            title_c, asker(), kind == FARO_UI_OPEN ? GTK_FILE_CHOOSER_ACTION_OPEN : GTK_FILE_CHOOSER_ACTION_SAVE, NULL, NULL);
         gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(files), TRUE);
         if (kind == FARO_UI_SAVE) {
             gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(files), detail_c);
@@ -480,7 +577,7 @@ void faro_ui_ask(int64_t kind, FaroStr title, FaroStr detail, FaroStr yes, FaroS
         g_signal_connect(files, "response", G_CALLBACK(answered), a);
         gtk_native_dialog_show(GTK_NATIVE_DIALOG(files));
     } else {
-        GtkWidget *box = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_OTHER, GTK_BUTTONS_NONE, "%s", title_c);
+        GtkWidget *box = gtk_message_dialog_new(asker(), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_OTHER, GTK_BUTTONS_NONE, "%s", title_c);
         gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(box), "%s", detail_c);
         if (kind == FARO_UI_CONFIRM) {
             gtk_dialog_add_button(GTK_DIALOG(box), no_c, GTK_RESPONSE_CANCEL);
@@ -599,7 +696,7 @@ void faro_ui_create(int64_t id, int64_t kind, int64_t parent) {
         g_object_set_data(G_OBJECT(v), "faro-inside", inside);
         g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v)), "value-changed", G_CALLBACK(moved), data);
     }
-    GtkWidget *box = parent == 0 ? content : g_object_get_data(G_OBJECT(control_of(parent)), "faro-inside");
+    GtkWidget *box = parent == 0 ? content_of(id) : g_object_get_data(G_OBJECT(control_of(parent)), "faro-inside");
     gtk_box_append(GTK_BOX(box), v);
     faro_ui_table_add(&table, id, kind, v);
 }
@@ -690,9 +787,9 @@ void faro_ui_set_num(int64_t id, int64_t prop, int64_t value) {
     GtkWidget *v = control_of(id);
     int64_t kind = faro_ui_slot(&table, id)->kind;
     if (prop == FARO_UI_P_FOCUS) {
-        GtkWidget *has_it = gtk_window_get_focus(GTK_WINDOW(window));
+        GtkWidget *has_it = gtk_window_get_focus(GTK_WINDOW(window_of(id)));
         if (has_it != NULL && (has_it == v || gtk_widget_is_ancestor(has_it, v))) {
-            gtk_window_set_focus(GTK_WINDOW(window), NULL);
+            gtk_window_set_focus(GTK_WINDOW(window_of(id)), NULL);
         }
     } else if (prop == FARO_UI_P_CONTENT) {
         GtkWidget *inside = g_object_get_data(G_OBJECT(v), "faro-inside");
@@ -787,6 +884,11 @@ void faro_ui_poke(int64_t id, int64_t event, FaroStr text, int64_t num) {
         size_told = num;
         gtk_window_set_default_size(GTK_WINDOW(window), (int)(num >> 32), (int)(num & 0xFFFFFFFF));
         tell(0, FARO_UI_E_RESIZED, faro_str_static("", 0), num);
+        return;
+    }
+    if (event == FARO_UI_E_CLOSED) {
+        /* What gtk_window_close does with a window that shows. */
+        (void)window_closes(GTK_WINDOW(window_of(id)), NULL);
         return;
     }
     if (event == FARO_UI_E_ANSWER) {

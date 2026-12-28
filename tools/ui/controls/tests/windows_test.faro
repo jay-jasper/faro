@@ -1,0 +1,92 @@
+struct Shop {
+    name: Signal<String>,
+    is_editing: Signal<bool>,
+    is_helping: Signal<bool>,
+}
+
+impl Shop {
+    fn main_view(self) -> View uses [Alloc, Ui] {
+        return column([
+                text(f"Shop {Ui.read(self.name)}"),
+                button("Edit", || ui_window(App(title: "Edit", width: 200, height: 120), self.is_editing, || self.edit_view())),
+                button("Help", || ui_window(App(title: "Help", width: 300, height: 200), self.is_helping, || self.help_view())),
+                button("Close both", || {
+                        Ui.set(self.is_editing, false)
+                        Ui.set(self.is_helping, false)
+                }),
+        ])
+    }
+
+    fn edit_view(self) -> View uses [Alloc, Ui] {
+        return column([
+                text_field(Ui.read(self.name), |s| Ui.set(self.name, s)).label("Name"),
+                button("Done", || Ui.set(self.is_editing, false)),
+        ])
+    }
+
+    fn help_view(self) -> View uses [Alloc, Ui] {
+        return column([
+                text(f"Help for {Ui.read(self.name)}"),
+                button("Save it", || ui_spawn(|| Ui.set(self.name, "saved"))),
+        ])
+    }
+
+    fn dispose(self) uses [Alloc, Ui] {
+        Ui.dispose(self.name)
+        Ui.dispose(self.is_editing)
+        Ui.dispose(self.is_helping)
+    }
+}
+
+fn new_shop() -> Shop uses [Alloc, Ui] {
+    return Shop(name: Ui.signal("one"), is_editing: Ui.signal(false), is_helping: Ui.signal(false))
+}
+
+@test
+fn test_windows_share_the_state() {
+    let shop = new_shop()
+    let t = ui_test(App(title: "Shop", width: 300, height: 200), || shop.main_view())
+    let alone = t.count()
+    assert(!t.has("Name"))
+    t.press("Edit")
+    t.press("Help")
+    assert(Ui.read(shop.is_editing) && Ui.read(shop.is_helping))
+    assert(t.has("Help for one"))
+    // Typed in the second window, shown in the first and the third.
+    t.type_text("Name", "two")
+    assert(t.has("Shop two") && t.has("Help for two"))
+    assert(t.text("Name") == "two")
+    t.press("Save it")
+    t.wait_for("Shop saved")
+    assert(t.has("Help for saved"))
+    // A window can end itself, and the others stay as they are.
+    t.press("Done")
+    assert(!t.has("Name") && !Ui.read(shop.is_editing))
+    assert(t.has("Help for saved") && t.has("Shop saved"))
+    // A new one starts where the state is.
+    t.press("Edit")
+    assert(t.text("Name") == "saved")
+    t.press("Close both")
+    assert(t.count() == alone && !t.has("Name"))
+    t.close()
+    shop.dispose()
+}
+
+@test
+fn test_a_person_closes_windows() {
+    let shop = new_shop()
+    let t = ui_test(App(title: "Shop", width: 300, height: 200), || shop.main_view())
+    let alone = t.count()
+    t.press("Edit")
+    let both = t.count()
+    t.press("Edit")
+    assert(t.count() == both)
+    t.close_window("Name")
+    assert(!Ui.read(shop.is_editing) && t.count() == alone)
+    // Those that are open when the first window closes go with it.
+    t.press("Edit")
+    t.press("Help")
+    t.close()
+    assert(!Ui.read(shop.is_editing) && !Ui.read(shop.is_helping))
+    shop.dispose()
+}

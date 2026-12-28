@@ -1009,6 +1009,21 @@ types into one in the state. A hundred thousand rows are fine:
 list(i64.from_usize(files.len()), 24, |i| row([text(name_of(files, i)).grow(1), button("Open", || open(i))])).grow(1)
 ```
 
+`ui_window` opens another window, on macOS, Windows and Linux; a phone shows only one. The window is there for as long as
+a `Signal<bool>` is true. A person who closes the window clears it, and so can the program. What happens in one window shows
+in the others too, because they have the same state. When the first window closes, all of them do:
+
+```text
+button("Edit", || ui_window(App(title: "Edit", width: 300, height: 200), is_editing, || column([
+    text_field(Ui.read(name), |s| Ui.set(name, s)).label("Name"),
+    button("Done", || Ui.set(is_editing, false)),
+])))
+```
+
+`ui_window` does nothing while the signal is true. The menus are those of the first window, and their shortcuts work in all
+of them. In a test, `press` and the others look for a control in every window, and `t.close_window("Name")` closes the one
+that has it.
+
 `ui_copy(text)` and `ui_paste(|text| ...)` use the clipboard. In `ui_test`, no question shows and the clipboard of the
 person stays as it is.
 
@@ -1187,13 +1202,15 @@ Then `aapt2`, `zip`, `zipalign` and `apksigner` make the app as in [examples/and
 
 See [examples/android_app/](../examples/android_app/) for a whole app.
 
-### Windows (`--target=windows`)
+### Windows (`--target=windows`, `--target=windows-arm64`)
 
 `faroc` runs on 64-bit Windows 10 and newer with MinGW-w64, whose `gcc` must be in `PATH`. In a shell of Git or MSYS2, `mingw32-make bootstrap` builds it. On other systems with MinGW-w64, `--target=windows` makes programs for Windows:
 
 ```sh
 faroc build --target=windows -o app.exe examples/csv_cli
 ```
+
+On computers with an ARM64 processor, `faroc` needs [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) instead, and `--target=windows-arm64` uses its `aarch64-w64-mingw32-gcc` on every system. The C compiler of Visual Studio does not work, since the runtime needs `__attribute__`, `__builtin_*` and the threads of POSIX that MinGW-w64 has.
 
 The programs need nothing but Windows. Texts are UTF-8 there too, and paths from `Env.current_dir()` and `Env.temp_dir()` have `/` between their parts, which Windows takes. `Process.exec` starts no `.bat` and `.cmd` files, because their arguments cannot be quoted safely. The windows of `std/ui` have the light look of Windows, also when the system is dark, and a dangerous button looks like the others.
 

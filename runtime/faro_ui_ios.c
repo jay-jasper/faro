@@ -890,3 +890,26 @@ int64_t faro_ui_num_of(int64_t id_, int64_t prop) {
 int64_t faro_ui_count(void) {
     return (int64_t)table.live;
 }
+
+/* ---- Only computers have several windows for a program. */
+
+int64_t faro_ui_more(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
+    (void)title;
+    (void)width;
+    (void)height;
+    (void)handler;
+    (void)env;
+    faro_trap("ui", "a phone shows one window", __FILE__, (uint32_t)__LINE__);
+}
+
+void faro_ui_less(int64_t number) {
+    (void)number;
+}
+
+int64_t faro_ui_find(FaroStr name) {
+    return faro_ui_search(&panes, on_event, event_env, name);
+}
+
+void faro_ui_found(int64_t id) {
+    panes.found = panes.found == 0 ? id : panes.found;
+}

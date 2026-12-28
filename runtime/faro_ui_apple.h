@@ -24,6 +24,7 @@ static FaroUiTable table;
 static FaroUiHandler on_event;
 static void *event_env;
 static FaroUiTasks tasks;
+static FaroUiPanes panes;
 /* Rings when a task has slept enough; only while the window shows. */
 static CFRunLoopTimerRef alarm_clock;
 
@@ -90,11 +91,7 @@ static void set_alarm(void) {
 }
 
 static void tell(int64_t id, int64_t event, FaroStr text, int64_t num) {
-    if (on_event != NULL) {
-        (void)on_event(event_env, id, event, text, num);
-    } else {
-        faro_str_drop(text);
-    }
+    faro_ui_tell(&panes, on_event, event_env, id, event, text, num);
     set_alarm();
 }
 

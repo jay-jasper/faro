@@ -111,6 +111,38 @@ jobs:
           name: windows-window
           path: build/window.png
 
+  windows-arm64:
+    if: inputs.only == '' || inputs.only == 'windows-arm64'
+    name: Windows ARM64
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    env:
+      LLVM_MINGW: llvm-mingw-20261215-ucrt-aarch64
+      PYTHONUTF8: 1
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          curl -fsSL -o "$RUNNER_TEMP/mingw.zip" "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$LLVM_MINGW.zip"
+          echo "229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6 *$RUNNER_TEMP/mingw.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/mingw.zip" -d "$RUNNER_TEMP"
+          cygpath -w "$RUNNER_TEMP/$LLVM_MINGW/bin" >> "$GITHUB_PATH"
+      # Z3 and Node are not looked for here; the job for x86-64 runs the rest.
+      - run: mingw32-make -k bootstrap verify-fixed-point test-compiler test-lang test-c-abi test-os-primitives test-lsp test-errors test-unique test-http test-tls test-vectors test-examples test-obj-cache test-watch test-pkg
+      - run: |
+          failed=
+          for toml in std/*/faro.toml; do
+            pkg=$(dirname "$toml")
+            ./build/faroc test --rt runtime "$pkg" || failed="$failed $pkg"
+          done
+          echo "failed:$failed"; [ -z "$failed" ]
+        if: always()
+      - run: mingw32-make test-ui
+        env:
+          FARO_UI_SHOW: 1
+        if: always()
+
   ios:
     if: inputs.only == '' || inputs.only == 'ios'
     name: iOS

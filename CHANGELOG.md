@@ -38,6 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `std/ui` works on Android, with its own controls. `runtime/android` has the one Java file and the manifest that an app needs.
 - A task that looks up the address of a host no longer holds up the other tasks of its thread.
 - `http_tunnel` answers `CONNECT`, over HTTP/1.1 and HTTP/2, so that a server can be a proxy.
+- `ui_window` opens more windows beside that of `ui_run`, on macOS, Windows and Linux. All of them show the same state.
+- `faroc` and its programs run on Windows with an ARM64 processor, built with llvm-mingw; `--target=windows-arm64` makes them on other systems.
 - `faroc run --profile` works on Windows too.
 - A server on Windows can have thousands of open connections; those that say nothing no longer slow down the others.
 - TLS on Android uses several threads, so one slow handshake does not hold up the other connections.

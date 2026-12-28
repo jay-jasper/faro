@@ -788,7 +788,7 @@ static void faro_nt_find(void) {
     if (nt != NULL) {
         p[0] = GetProcAddress(nt, "NtCreateFile");
         p[1] = GetProcAddress(nt, "NtDeviceIoControlFile");
-        p[2] = GetProcAddress(nt, "NtCancelIoEx");
+        p[2] = GetProcAddress(nt, "NtCancelIoFileEx");
     }
     memcpy(&faro_nt_create, &p[0], sizeof(p[0]));
     memcpy(&faro_nt_control, &p[1], sizeof(p[1]));

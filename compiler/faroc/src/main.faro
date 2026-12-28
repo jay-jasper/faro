@@ -81,9 +81,9 @@ fn cli_help() -> Vec<CliHelp> uses [Alloc] {
         CliHelp(name: "init", usage: "faroc init [--lib] <dir>", about: "Makes a new package: a program, or with --lib a library."),
         CliHelp(name: "check", usage: "faroc check [--json] [--frozen] <file1.faro|pkg_dir ...>", about: "Looks for errors and prints them as JSON, with the changes that mend them."),
         CliHelp(name: "run", usage: "faroc run [--rt <runtime_dir>] [--check-leaks] [--debug] [--profile[=<stacks_path>]] [--frozen] <file_or_dir>", about: "Compiles a program and runs it."),
-        CliHelp(name: "test", usage: "faroc test [--target=ios-sim|android|android-x64|windows] [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--verify] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --verify also runs the contracts on random inputs and tells which wrong versions of the code nothing would notice. --coverage shows the lines that no test ran. --target runs them in the simulator of iOS that is started, or on the Android phone or emulator that adb finds."),
+        CliHelp(name: "test", usage: "faroc test [--target=ios-sim|android|android-x64|windows|windows-arm64] [--rt <runtime_dir>] [-o <out_path>] [--emit-c] [--filter <pat>] [--json] [--verify] [--coverage[=<lcov_path>]] [--frozen] <file1.faro|pkg_dir ...>", about: "Runs the functions marked @test. --verify also runs the contracts on random inputs and tells which wrong versions of the code nothing would notice. --coverage shows the lines that no test ran. --target runs them in the simulator of iOS that is started, or on the Android phone or emulator that adb finds."),
         CliHelp(name: "bench", usage: "faroc bench [--rt <runtime_dir>] [-o <out_path>] <file_or_dir ...>", about: "Measures the functions marked @bench."),
-        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--target=ios|ios-sim|android|android-x64|windows] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
+        CliHelp(name: "build", usage: "faroc build [--emit=bin|lib|wasm|wasi|arm64-obj|arm64-elf|x64-obj|x64-elf] [--target=ios|ios-sim|android|android-x64|windows|windows-arm64] [--check-leaks] [--debug] [--verify-elide] [--release] [--hardened] [--frozen] [--rt <runtime_dir>] [--header <out.h>] [--prefix <name>] -o <out> <file1.faro|pkg_dir ...>", about: "Makes a program, a library, WebAssembly, or code for bare metal."),
         CliHelp(name: "debug", usage: "faroc debug <file_or_dir> [arguments of the program ...]", about: "Starts lldb or gdb on a program."),
         CliHelp(name: "fmt", usage: "faroc fmt [--check] <file1.faro|pkg_dir ...>", about: "Writes the code in the one style there is. --check only tells whether it is."),
         CliHelp(name: "verify", usage: "faroc verify [--no-cache] [--translation-check] [--bitvec] <file_or_dir ...>", about: "Proves contracts with Z3."),
@@ -571,7 +571,7 @@ fn cli_try_exec(cmd: str, args: Vec<String>, inout out_stderr: String) -> i32 us
             return i32.from_i64(i64.from_i32(out.code))
         },
         Err(_) => {
-            cli_eprint_err("failed to execute cc")
+            cli_eprint_err(f"failed to execute {cmd}")
             Io.exit(1)
         },
     }
@@ -883,15 +883,15 @@ fn cli_words(text: str) -> Vec<String> uses [Alloc] {
 // What `--target` names: this computer (empty), Windows, a phone or its simulator.
 fn cli_read_target(arg: str) -> String uses [Alloc, Io] {
     let target = cli_opt_value(arg)
-    if ast_index_of(["ios", "ios-sim", "android", "android-x64", "windows"], target) < 0 {
-        cli_eprint_err(f"unknown target '{target}'; there are 'ios', 'ios-sim', 'android', 'android-x64' and 'windows'")
+    if ast_index_of(["ios", "ios-sim", "android", "android-x64", "windows", "windows-arm64"], target) < 0 {
+        cli_eprint_err(f"unknown target '{target}'; there are 'ios', 'ios-sim', 'android', 'android-x64', 'windows' and 'windows-arm64'")
         Io.exit(1)
     }
     return target
 }
 
 fn cli_is_windows(target: str) -> bool uses [Alloc, Env] {
-    return target == "windows" || (target.is_empty() && proj_on_windows())
+    return target.starts_with("windows") || (target.is_empty() && proj_on_windows())
 }
 
 // Windows starts only files with this name.
@@ -924,7 +924,7 @@ fn cli_target_tools(target: str) -> CcMore uses [Alloc, Env, Fs, Io, Process] {
     if cli_is_windows(target) {
         // Programs run without the libraries of MinGW, and deep recursion needs more than 2 MiB.
         let libs = ["-static", "-Wl,--stack,67108864", "-lws2_32", "-lbcrypt", "-lshell32"]
-        let tools = if proj_on_windows() { "" } else { "x86_64-w64-mingw32-" }
+        let tools = if target == "windows-arm64" { "aarch64-w64-mingw32-" } else if proj_on_windows() { "" } else { "x86_64-w64-mingw32-" }
         return CcMore(cc: if tools.is_empty() { cli_cc() } else { f"{tools}gcc" }, ar: f"{tools}ar", files: [], flags: [], libs: libs)
     }
     if target.len() == 0 {
@@ -1153,7 +1153,7 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str, target: str) uses 
         for arg in ["-c", from, "-o", to] {
             args.push(arg)
         }
-        cli_exec_checked(tools.cc, args, "failed to execute cc")
+        cli_exec_checked(tools.cc, args, f"failed to execute {tools.cc}")
     }
 
     let _ = Fs.remove_file(out_path)
@@ -1524,10 +1524,10 @@ struct CliRun {
 // How to start a program that is built: here, in the simulator of iOS that is started, or on the
 // Android phone that adb finds.
 fn cli_run_args(bin_path: str, target: str) -> Vec<String> uses [Alloc, Env, Fs, Io, Process] {
-    if target.len() == 0 || (target == "windows" && proj_on_windows()) {
+    if target.len() == 0 || (target.starts_with("windows") && proj_on_windows()) {
         return [bin_path.to_string()]
     }
-    if target == "windows" {
+    if target.starts_with("windows") {
         cli_eprint_err("tests for Windows run only there; 'faroc test --emit-c' writes their C code")
         Io.exit(1)
     }

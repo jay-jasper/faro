@@ -50,11 +50,17 @@ enum {
     /* `num` is how much of the inside is above what shows. */
     FARO_UI_E_SCROLLED,
     /* Only for faro_ui_poke: lets the tasks run for `num` milliseconds. */
-    FARO_UI_E_WAIT
+    FARO_UI_E_WAIT,
+    /* A person closed this window, which is not the first one. */
+    FARO_UI_E_CLOSED,
+    /* Calls faro_ui_found if a control of this window has the text, label or key `text`. */
+    FARO_UI_E_FIND
 };
 enum { FARO_UI_ALERT, FARO_UI_CONFIRM, FARO_UI_OPEN, FARO_UI_SAVE };
 
-/* Hears of everything that happens; takes over `text`. A size is `width << 32 | height`. */
+/* Hears of everything that happens; takes over `text`. A size is `width << 32 | height`. The upper half
+ * of a number `id` is that of the window, and what is left is 0 for the window itself. The first window
+ * has the number 0. */
 typedef FaroUnit (*FaroUiHandler)(void *env, int64_t id, int64_t event, FaroStr text, int64_t num);
 
 #ifdef FARO_UI
@@ -66,6 +72,11 @@ void faro_ui_open(FaroStr title, int64_t width, int64_t height, FaroUiHandler ha
 /* Shows the window and comes back when it is closed. */
 void faro_ui_loop(void);
 void faro_ui_close(void);
+/* Another window with a handler of its own; gives its number, or 0 if the first one closes just now. It
+ * shows at once if the first one does. */
+int64_t faro_ui_more(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env);
+/* Its own handler closes such a window, after its controls are gone. */
+void faro_ui_less(int64_t window);
 void faro_ui_create(int64_t id, int64_t control, int64_t parent);
 void faro_ui_set_text(int64_t id, int64_t prop, FaroStr text);
 void faro_ui_set_num(int64_t id, int64_t prop, int64_t value);
@@ -90,9 +101,12 @@ FaroStr faro_ui_text_of(int64_t id, int64_t prop);
 int64_t faro_ui_num_of(int64_t id, int64_t prop);
 /* How many controls there are. */
 int64_t faro_ui_count(void);
+/* The first control with this text, label or key in any window, or 0. */
+int64_t faro_ui_find(FaroStr name);
+void faro_ui_found(int64_t id);
 
-/* ---- What the backends share: the controls by number. New numbers are always larger, so the table
- * is sorted; a removed control leaves an empty place until half of them are empty. */
+/* ---- What the backends share: the controls by number. The table is sorted, and new numbers are nearly
+ * always the largest; a removed control leaves an empty place until half of them are empty. */
 typedef struct {
     int64_t id;
     int64_t kind;
@@ -130,9 +144,11 @@ static inline void faro_ui_table_add(FaroUiTable *t, int64_t id, int64_t kind, v
         t->slots = slots;
         t->cap = cap;
     }
-    t->slots[t->len].id = id;
-    t->slots[t->len].kind = kind;
-    t->slots[t->len].control = control;
+    size_t at = t->len;
+    for (; at > 0 && t->slots[at - 1].id > id; at--) {
+        t->slots[at] = t->slots[at - 1];
+    }
+    t->slots[at] = (FaroUiSlot){id, kind, control};
     t->len++;
     t->live++;
 }
@@ -157,6 +173,136 @@ static inline void faro_ui_table_free(FaroUiTable *t) {
     t->len = 0;
     t->cap = 0;
     t->live = 0;
+}
+
+/* ---- The windows after the first one. */
+typedef struct FaroUiPane {
+    int64_t number;
+    FaroUiHandler handler;
+    void *env;
+    /* The window of the system, what its controls are in, and which one had the keyboard. */
+    void *window;
+    void *content;
+    void *focus;
+    int64_t size_told;
+    /* How many calls of the handler run now. */
+    int busy;
+    bool is_over;
+    struct FaroUiPane *next;
+} FaroUiPane;
+
+typedef struct {
+    /* The one with the lowest number. */
+    FaroUiPane *first;
+    /* Frees the window of the system. */
+    void (*drop)(FaroUiPane *pane);
+    int64_t last_number;
+    int64_t found;
+    bool is_sharing;
+} FaroUiPanes;
+
+static inline FaroUiPane *faro_ui_pane(const FaroUiPanes *all, int64_t number) {
+    FaroUiPane *p = all->first;
+    while (p != NULL && p->number != number) {
+        p = p->next;
+    }
+    return p;
+}
+
+/* The one with this window or content. */
+static inline FaroUiPane *faro_ui_pane_with(const FaroUiPanes *all, const void *what) {
+    FaroUiPane *p = all->first;
+    while (p != NULL && p->window != what && p->content != what) {
+        p = p->next;
+    }
+    return p;
+}
+
+static inline FaroUiPane *faro_ui_pane_add(FaroUiPanes *all, FaroUiHandler handler, void *env) {
+    FaroUiPane *p = calloc(1, sizeof(FaroUiPane));
+    if (p == NULL) {
+        faro_trap("alloc", "out of memory", __FILE__, (uint32_t)__LINE__);
+    }
+    faro_rc_inc(env);
+    all->last_number += 1;
+    p->number = all->last_number;
+    p->handler = handler;
+    p->env = env;
+    FaroUiPane **at = &all->first;
+    while (*at != NULL) {
+        at = &(*at)->next;
+    }
+    *at = p;
+    return p;
+}
+
+/* The handler can say that the window is over; it goes when no call of the handler needs it. */
+static inline void faro_ui_pane_tell(FaroUiPanes *all, FaroUiPane *p, int64_t id, int64_t event, FaroStr text, int64_t num) {
+    if (p->is_over) {
+        faro_str_drop(text);
+        return;
+    }
+    p->busy += 1;
+    (void)p->handler(p->env, id, event, text, num);
+    p->busy -= 1;
+    if (p->is_over && p->busy == 0) {
+        FaroUiPane **at = &all->first;
+        while (*at != p) {
+            at = &(*at)->next;
+        }
+        *at = p->next;
+        all->drop(p);
+        faro_rc_dec(p->env);
+        free(p);
+    }
+}
+
+/* What `event` tells every window from the first pane on, in the order of their numbers. */
+static inline void faro_ui_panes_tell(FaroUiPanes *all, int64_t but, int64_t event, FaroStr text) {
+    int64_t done = 0;
+    FaroUiPane *p = all->first;
+    while (p != NULL) {
+        done = p->number;
+        if (done != but) {
+            faro_ui_pane_tell(all, p, done << 32, event, faro_str_dup(text), 0);
+        }
+        p = all->first;
+        while (p != NULL && p->number <= done) {
+            p = p->next;
+        }
+    }
+}
+
+/* All windows show the same state, so what happens in one of them can change the others. `handler` is
+ * that of the first window, or NULL when it closes. */
+static inline void faro_ui_tell(FaroUiPanes *all, FaroUiHandler handler, void *env, int64_t id, int64_t event, FaroStr text, int64_t num) {
+    int64_t number = id >> 32;
+    FaroUiPane *p = number == 0 ? NULL : faro_ui_pane(all, number);
+    if (p != NULL) {
+        faro_ui_pane_tell(all, p, id, event, text, num);
+    } else if (number == 0 && handler != NULL) {
+        (void)handler(env, id, event, text, num);
+    } else {
+        faro_str_drop(text);
+    }
+    if (all->is_sharing || event == FARO_UI_E_RESIZED || event == FARO_UI_E_SCROLLED) {
+        return;
+    }
+    all->is_sharing = true;
+    if (number != 0 && handler != NULL) {
+        (void)handler(env, 0, FARO_UI_E_AGAIN, faro_str_static("", 0), 0);
+    }
+    faro_ui_panes_tell(all, number, FARO_UI_E_AGAIN, faro_str_static("", 0));
+    all->is_sharing = false;
+}
+
+static inline int64_t faro_ui_search(FaroUiPanes *all, FaroUiHandler handler, void *env, FaroStr name) {
+    all->found = 0;
+    if (handler != NULL) {
+        (void)handler(env, 0, FARO_UI_E_FIND, faro_str_dup(name), 0);
+    }
+    faro_ui_panes_tell(all, 0, FARO_UI_E_FIND, name);
+    return all->found;
 }
 
 /* ---- Questions that wait for an answer. */
@@ -267,6 +413,26 @@ static inline void faro_ui_loop(void) {
     faro_ui_none();
 }
 static inline void faro_ui_close(void) {
+    faro_ui_none();
+}
+static inline int64_t faro_ui_more(FaroStr title, int64_t width, int64_t height, FaroUiHandler handler, void *env) {
+    (void)title;
+    (void)width;
+    (void)height;
+    (void)handler;
+    (void)env;
+    faro_ui_none();
+}
+static inline void faro_ui_less(int64_t window) {
+    (void)window;
+    faro_ui_none();
+}
+static inline int64_t faro_ui_find(FaroStr name) {
+    (void)name;
+    faro_ui_none();
+}
+static inline void faro_ui_found(int64_t id) {
+    (void)id;
     faro_ui_none();
 }
 static inline void faro_ui_create(int64_t id, int64_t control, int64_t parent) {
