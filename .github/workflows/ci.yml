@@ -163,3 +163,18 @@ jobs:
       - uses: actions/checkout@v5
       - run: make test-fuzz
       - run: make test-fuzz-cover
+
+  grammar:
+    if: inputs.only == '' || inputs.only == 'grammar'
+    name: Tree-sitter grammar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Every file of the repository parses, and the queries name only what the grammar has.
+      - run: npm install --global tree-sitter-cli@0.25.10
+      - run: python3 tools/grammar_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tree-sitter-faro
+          path: build/tree-sitter-faro

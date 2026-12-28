@@ -3655,3 +3655,77 @@ fn test_errors_that_reached_the_c_compiler() {
         }
     }
 }
+
+@test
+fn test_errors_of_types_in_traits() {
+    let source = "trait Source { type Item\n fn next(inout self) -> Option<Self.Item> }\n"
+    let both = String.concat(source, "struct U { n: i64 }\nimpl Source for U { type Item = i64\n fn next(inout self) -> Option<i64> { return None } }\n")
+    let wrong = [
+        (String.concat(source, "struct U { n: i64 }\nimpl Source for U { fn next(inout self) -> Option<i64> { return None } }\nfn main() { }"), "missing type Item for trait Source on type U"),
+        (String.concat(source, "struct U { n: i64 }\nimpl Source for U { type Item = String\n fn next(inout self) -> Option<i64> { return None } }\nfn main() { }"), "but the trait Source says Option<String>"),
+        (String.concat(source, "struct U { n: i64 }\nimpl Source for U { type Itm = i64\n fn next(inout self) -> Option<i64> { return None } }\nfn main() { }"), "the trait Source has no type 'Itm'"),
+        (String.concat(source, "struct U { n: i64 }\nimpl Source for U { type Item = Nope\n fn next(inout self) -> Option<i64> { return None } }\nfn main() { }"), "unknown type Nope"),
+        (String.concat(source, "struct U { n: i64 }\nimpl Source for U { type Item = i64\ntype Item = u8\n fn next(inout self) -> Option<i64> { return None } }\nfn main() { }"), "duplicate type Item in the 'impl' of Source for U"),
+        (String.concat(source, "struct U { n: i64 }\nimpl Source for U { fn next(inout self) -> Option<Self.Item> { return None } }\nfn main() { }"), "nothing says what 'Self.Item' is"),
+        (String.concat(both, "fn f<S: Source>(s: S, x: S.Item) { }\nfn main() { f(U(n: 1), \"x\") }"), "argument 'x' of 'f' expects i64, found str"),
+        (String.concat(both, "fn f<S: Source>(x: S.Item, s: S) { }\nfn main() { f(\"x\", U(n: 1)) }"), "S.Item of 'f' is i64, not str"),
+        (String.concat(both, "fn f<S>(s: S) -> Option<S.Item> { return None }\nfn main() { }"), "there is no type S.Item"),
+        (String.concat(both, "fn f<S: Source>(s: S) -> Option<S.Thing> { return None }\nfn main() { }"), "there is no type S.Thing"),
+        (String.concat(source, "struct P<S: Source> { s: S, h: S.Item }\nfn main() { }"), "a struct needs a type parameter of its own"),
+        (String.concat(both, "fn f<S: Source>(s: S) -> S.Item { return 1 }\nfn main() { }"), "'return' expects S.Item, found an integer"),
+        (String.concat(both, "fn f<S: Source>(s: S) -> i64 { let mut t = s\n match t.next() { Some(x) => return x, None => return 0 } }\nfn main() { }"), "'return' expects i64, found S.Item"),
+        (String.concat(both, "fn f<S: Source>(s: S) { s.next() }\nfn main() { f(U(n: 1)) }"), "cannot change 's'"),
+        (String.concat(both, "fn f<S: Source>(s: S) { let mut t = s\n let _ = t.next(4) }\nfn main() { f(U(n: 1)) }"), "'next' takes 0 arguments, found 1"),
+        ("trait Show { fn show(self) -> String }\ntrait S2 { type Item: Show\n fn get(self) -> Self.Item }\nstruct U { n: i64 }\nimpl S2 for U { type Item = i64\n fn get(self) -> i64 { return 1 } }\nfn main() { }", "U.Item is i64, which does not implement Show"),
+        ("trait A { type I\n fn a(self) -> Self.I }\ntrait B { type I\n fn b(self) -> Self.I }\nstruct U { n: i64 }\nimpl A for U { type I = i64\n fn a(self) -> i64 { return 1 } }\nimpl B for U { type I = u8\n fn b(self) -> u8 { return 1 } }\nfn main() { }", "U has two types 'I', from A and from B"),
+        ("struct U { n: i64 }\nimpl U { type I = i64 }\nfn main() { }", "only the 'impl' of a trait has types"),
+        ("trait Put { fn put(self, v: i64) -> i64 }\nfn f<S: Put>(s: S) -> i64 { return s.put(\"x\") }\nfn main() { }", "argument 'v' of 'put' expects i64, found str"),
+    ]
+    for (code, want) in wrong {
+        let json = helper_check_json(code)
+        if !json.as_str().contains(want) {
+            println(String.concat([code, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+}
+
+@test
+fn test_errors_of_constant_parameters() {
+    let b = "struct B<const N: usize> { d: [u8; N] }\n"
+    let wrong = [
+        (String.concat(b, "fn f(b: B<i64>) { }\nfn main() { }"), "N of B is a number, not 'i64'"),
+        (String.concat(b, "fn f<T>(b: B<T>) { }\nfn main() { }"), "written 'const T: usize'"),
+        (String.concat(b, "fn f(b: Option<3>) { }\nfn main() { }"), "expected type name, got '3'"),
+        (String.concat(b, "fn f<const N: usize>(b: Vec<N>) { }\nfn main() { }"), "'N' is a number, and here stands a type"),
+        (String.concat(b, "fn f<const N: i64>() { }\nfn main() { }"), "a constant parameter is a 'usize'"),
+        (String.concat(b, "fn f() { let b: B<4> = B(d: [0, 1]) }\nfn main() { f() }"), "field 'd' of B expects [u8; 4], found [u8; 2]"),
+        ("fn f<const N: usize>(a: [u8; N], b: [u8; N]) { }\nfn main() { f([1, 2], [1]) }", "argument 'b' of 'f' expects [u8; 2], found [u8; 1]"),
+        ("fn f<const N: usize>() { }\nfn main() { f() }", "nothing here says what N of 'f' is"),
+        ("fn f<const N: usize>() { }\nfn main() { f<i64>() }", "N is a number here, not i64"),
+        ("fn f<T>(x: T) { }\nfn main() { f<3>(1) }", "T is a type here, not the number 3"),
+        ("const N: usize = 4\nfn f<const N: usize>() { }\nfn main() { f<3>() }", "the parameter 'N' has the name of a constant"),
+        ("struct A { x: [u8; M] }\nfn main() { }", "the length of an array is a number, a constant or a constant parameter, not 'M'"),
+        ("fn f<const N: usize>() { N = 3 }\nfn main() { f<3>() }", "undefined variable 'N'"),
+        (String.concat(b, "fn main() { let b: B = B(d: [1]) }"), "'b' expects B, found B<?>"),
+    ]
+    for (code, want) in wrong {
+        let json = helper_check_json(code)
+        if !json.as_str().contains(want) {
+            println(String.concat([code, "\n", json.as_str()]).as_str())
+            assert(false)
+        }
+    }
+}
+
+// What a method of a type parameter uses gets to the caller, for each type on its own.
+@test
+fn test_capabilities_of_methods_of_type_parameters() {
+    let save = "trait Save { fn save(self) }\nstruct A { n: i64 }\nimpl Save for A { fn save(self) uses [Fs] { let _ = Fs.exists(\"x\") } }\nimpl Save for i64 { fn save(self) { } }\nfn f<S: Save>(s: S) { s.save() }\nfn g<S: Save>(s: S) { f(s) }\n"
+    assert(helper_check_json(String.concat(save, "pub fn h() { g(A(n: 1)) }")).as_str().contains("function 'h' calls 'g' without 'uses [Fs]'"))
+    assert(helper_check_json(String.concat(save, "pub fn h() uses [Fs] { g(A(n: 1)) }\npub fn k() { g(4) }")) == "ok")
+    let decl = "trait Save { fn save(self) uses [Fs] }\npub fn f<S: Save>(s: S) { s.save() }"
+    assert(helper_check_json(decl).as_str().contains("function 'f' calls 'save' without 'uses [Fs]'"))
+    let own = "struct A { n: i64 }\nimpl A { fn save(self) uses [Fs] { let _ = Fs.exists(\"x\") } }\nfn f<S>(s: S) { s.save() }\npub fn h() { f(A(n: 1)) }"
+    assert(helper_check_json(own).as_str().contains("function 'h' calls 'f' without 'uses [Fs]'"))
+}

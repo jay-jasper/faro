@@ -1118,7 +1118,7 @@ fn lsp_push_comp_item(inout sb: StringBuilder, inout seen: Vec<String>, inout co
     sb.push_str(kind.to_string().as_str())
     if detail.len() > 0 {
         sb.push_str(",\"detail\":")
-        lsp_push_json_str(inout sb, detail)
+        lsp_push_json_str(inout sb, ast_show_its(detail))
     }
     sb.push_str("}")
     count = count + 1
@@ -2223,7 +2223,7 @@ fn lsp_handle_hover(id_str: str, body: str, docs: Map<String, String>) uses [All
     }
     let mut md = StringBuilder.new()
     md.push_str("```faro\n")
-    md.push_str(sig.as_str())
+    md.push_str(ast_show_its(sig))
     md.push_str("\n```")
     for f in prog.fns {
         if !ast_str_eq(f.name.as_str(), name.as_str()) || target.kind == 1 {

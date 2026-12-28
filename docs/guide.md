@@ -262,6 +262,38 @@ fn count<T>(t: Tree<T>) -> i64 {
 }
 ```
 
+A type parameter can be a number too. `const N: usize` is one, for the length of an array, and the body
+uses `N` as a value. A call finds it from its arguments, or gets it as in `zeros<8>()`:
+
+```faro
+struct Ring<T, const N: usize> { at: [T; N], n: usize }
+
+impl<T, const N: usize> Ring<T, N> {
+    fn of(empty: T) -> Self { return Self(at: [empty; N], n: 0) }
+    fn push(inout self, x: T) {
+        self.at[self.n % N] = x
+        self.n = self.n + 1
+    }
+}
+
+fn sum<const N: usize>(xs: [i64; N]) -> i64 {
+    let mut s = 0
+    for x in xs { s = s + x }
+    return s
+}
+
+fn zeros<const N: usize>() -> [u8; N] { return [0; N] }
+
+fn main() {
+    let mut last: Ring<i64, 3> = Ring.of(0)
+    for i in 1..=5 { last.push(i) }
+    assert(sum(last.at) == 12 && sum([1, 2]) == 3)
+    assert(zeros<8>().len() == 8)
+}
+```
+
+What stands for `N` is a number, a constant or another such parameter, but no calculation: `[u8; N + 1]` is an error.
+
 A pattern of `match` can stand for several values with `|`, for a range of integers or characters, and
 for the fields of a struct. Fields go by name, and `..` stands for the ones that are left. An arm with
 `if` runs only when its condition holds:
@@ -348,6 +380,41 @@ fn main() {
     assert(Square(side: 2.0).is_larger(Square.unit()))
 }
 ```
+
+A trait can leave a type open with `type`. Each `impl` says what it is, before its functions, and a
+generic function calls it by its type parameter, as in `S.Item`:
+
+```faro
+trait Source {
+    type Item
+    fn next(inout self) -> Option<Self.Item>
+}
+
+struct Upto { at: i64, end: i64 }
+
+impl Source for Upto {
+    type Item = i64
+    fn next(inout self) -> Option<i64> {
+        if self.at >= self.end { return None }
+        self.at = self.at + 1
+        return Some(self.at)
+    }
+}
+
+fn collect<S: Source>(from: S) -> Vec<S.Item> uses [Alloc] {
+    let mut source = from
+    let mut out: Vec<S.Item> = []
+    for x in source { out.push(x) }
+    return out
+}
+
+fn main() {
+    assert(collect(Upto(at: 0, end: 3)) == [1, 2, 3])
+}
+```
+
+`type Item: Show` asks for a type that has the trait `Show`. A field of a struct cannot be an `S.Item`;
+give the struct a type parameter of its own for it.
 
 Eight traits give your structs and enums an operator. You need no `use` for them:
 
@@ -442,7 +509,7 @@ mod limits {
 `use std.text` refers to the package that calls itself `std_text`. Inside a package its own names come first.
 
 ### Explicit Capabilities (`uses [...]`)
-A `pub` function without `uses [...]` is **pure**: it cannot allocate, nor touch files, the network, the clock or the console, and neither can anything that it calls. What a `pub` function or its callees need, it has to declare (`E_MISSING_CAP`):
+A `pub` function without `uses [...]` is **pure**: it cannot allocate, nor touch files, the network, the clock or the console, and neither can anything that it calls. What a `pub` function or its callees need, it has to declare (`E_MISSING_CAP`). That goes for the methods of traits too: a generic function needs what the trait declares, and its caller needs what the methods of its own types use:
 
 - `Alloc` — heap allocations (`String`, `Vec`, `Map`, `Shared`)
 - `Io` — stdout/stderr/stdin/exit (`println`, `Io.print`, `Io.eprint`, `Io.exit`)
@@ -971,6 +1038,17 @@ fn main() uses [Alloc, Async, Clock, Io, Net] {
 - For more processors, call `http_serve` with the same server in several `s.spawn_parallel` tasks. `http_stop(server)` ends them all once their requests are answered.
 - Without TLS, HTTP/2 works for clients that start with it (`curl --http2-prior-knowledge`, or a proxy in front). On open networks use HTTPS.
 - `conn_pool_new(host, port, max)` in `std/net` shares connections between tasks and threads, for any protocol: `conn_pool_take`, then `conn_pool_give`. `http_pool_get` and `http_pool_send` use it to keep connections to a server open.
+
+A proxy answers `CONNECT`, over HTTP/1.1 and HTTP/2, with `http_tunnel`. The path is the address that the client asks for, and the program decides who may go where:
+
+```text
+if x.method == "CONNECT" && x.path == "example.com:443" {
+    match tcp_connect("example.com", 443) {
+        Ok(to) => { let _ = http_tunnel(inout x, to) },
+        Err(_) => { let _ = http_reply(inout x, 502, "text/plain", "") },
+    }
+}
+```
 
 ### HTTPS and TLS
 

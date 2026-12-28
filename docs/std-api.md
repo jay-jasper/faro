@@ -1035,7 +1035,8 @@ the same server.
 #### `pub struct HttpExchange`
 
 One request and its answer. The handler reads the body with `http_next` or `http_body`, and answers
-with `http_reply`, or with `http_start` and `http_write` piece by piece.
+with `http_reply`, or with `http_start` and `http_write` piece by piece. The path of `CONNECT` is the
+address that a client of a proxy wants, as in `example.com:443`; `http_tunnel` leads there.
 
 - `method: String`
 - `path: String`
@@ -1165,6 +1166,14 @@ Starts an answer that goes on with `http_write`. It ends when the handler return
 
 Sends a part of the answer now. Waits if the client does not keep up. After an error the client has
 gone, and the handler can stop.
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_tunnel(inout x: HttpExchange, to: i32) -> Result<(), IoErr>`
+
+Lets a proxy answer `CONNECT`: sends status 200, and passes the bytes of the client on to the connection
+`to`, and back, from the moment the handler returns. It closes `to` at the end, also after an error.
+The program decides which addresses a client may reach.
 
 - Effects: `uses [Alloc, Net]`
 

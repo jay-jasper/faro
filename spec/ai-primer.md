@@ -13,6 +13,8 @@ Faro is a memory-safe, zero-GC, zero-lifetime-annotation systems-to-application 
 
 Primitives: `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` `isize` `f32` `f64` `bool` `char` `Never`, `static str`, `str`, `String`.
 Literals: `true`, `false`, `123`, `0xff`, `"utf8"`, `'a'`.
+Generics: `fn f<T: Show, const N: usize>(xs: [T; N])`; a trait's `type Item` is `Self.Item` inside and `S.Item` for `S: Trait`; an `impl` sets it with `type Item = i64`.
+
 Built-in generics: `Option<T>`, `Shared<T>`, `Slice<T>`, `MutSlice<T>`, `Ref<T>`, `MutRef<T>`, `Vec<T>`, `Map<K, V>`, `Store<T>`, `Handle<T>`, `Signal<T>`, `Mmio<T>`, `Volatile<T>`, `Atomic<T>`, `Ptr<T>`, `MutPtr<T>`.
 Predeclared names (cannot be shadowed): `old`, `forall`, `exists`, `result`, `err`, `Self`, `size_of`, `align_of`, `Some`, `None`, `Ok`, `Err`, `assert`.
 Closed attributes: `@packed`, `@align(N)`, `@repr(C)`, `@section("...")`, `@export("C")`, `@interrupt`, `@panic_handler`, `@verify`, `@total`, `@test`.

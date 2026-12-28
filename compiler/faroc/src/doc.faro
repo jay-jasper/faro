@@ -1,17 +1,5 @@
 fn doc_push_type_params(prog: Program, tp_start: i64, tp_len: i64, inout sb: StringBuilder) {
-    if tp_len <= 0 {
-        return
-    }
-    sb.push_str("<")
-    let mut i: i64 = 0
-    while i < tp_len {
-        if i > 0 {
-            sb.push_str(", ")
-        }
-        sb.push_str(prog.type_params[usize.from_i64(tp_start + i)].as_str())
-        i = i + 1
-    }
-    sb.push_str(">")
+    sb.push_str(ast_tparams_shown(prog, tp_start, tp_len, false))
 }
 
 // The comment that stands right above line `line` of a file, as text.

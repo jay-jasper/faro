@@ -1019,6 +1019,7 @@ fn lw_call_fn(inout prog: Program, inout cx: LwCx, expr_id: i64, fidx: usize, ar
     }
     if names.len() > 0 && !told {
         tc_unify(tc_ty(prog, f.ret_ty).as_str(), lw_ty(prog, cx, expr_id).as_str(), names, inout tys)
+        let _ = tc_fill_types(prog, Vec.new(), names, inout tys)
     }
     let mut callee = f.name
     if names.len() > 0 {
@@ -1748,8 +1749,18 @@ fn lw_map_method(inout prog: Program, inout cx: LwCx, e: ExprNode, args: Vec<i64
 }
 
 // `[a, b]` and `[a; n]`.
+// The number that a constant parameter has in this copy of the function, or 0.
+fn lw_const_param(cx: LwCx, name: str) -> i64 {
+    let at = ast_index_of(cx.names, name)
+    return if at < 0 { 0 } else { el_parse_int(cx.tys[usize.from_i64(at)]) }
+}
+
 fn lw_array(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64>) -> Vec<i64> uses [Alloc] {
-    let e = prog.exprs[usize.from_i64(expr_id)]
+    let mut e = prog.exprs[usize.from_i64(expr_id)]
+    if e.name != "" {
+        e.int_val = lw_const_param(cx, e.name)
+        e.arg_len = if e.int_val == 0 { 0 } else { e.arg_len }
+    }
     let el = lw_elem(prog, inout cx, tc_arg0(lw_ty(prog, cx, expr_id).as_str()).as_str())
     let n = if e.int_val > 0 { e.int_val } else { e.arg_len }
     let count = lw_int(inout prog, n, TypeKind.TyUsize)
@@ -2200,6 +2211,9 @@ fn lw_expr(inout prog: Program, inout cx: LwCx, expr_id: i64, inout buf: Vec<i64
             return lw_two(lw_one(at), lw_one(len))
         },
         ExprKind.ExprIdent => {
+            if e.op == "const" {
+                return lw_one(lw_int(inout prog, lw_const_param(cx, e.name), TypeKind.TyUsize))
+            }
             let real = lw_unalias(inout prog, cx, expr_id)
             if real >= 0 {
                 return lw_expr(inout prog, inout cx, real, inout buf)

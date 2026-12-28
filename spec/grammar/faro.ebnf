@@ -74,6 +74,7 @@ gparam_after_comma = gparam gparam_tail | EMPTY ;
 
 gparam
     = 'cap' IDENT
+    | 'const' IDENT ':' type
     | IDENT bound_opt
     ;
 
@@ -151,7 +152,13 @@ enum_payload_opt = '(' type_list_opt ')' | EMPTY ;
 
 trait_decl = 'trait' IDENT generics_opt '{' semi_opt trait_item_list '}' ;
 
-trait_item_list = fn_sig contract_opt block_opt semi_opt trait_item_list | EMPTY ;
+trait_item_list
+    = 'type' IDENT bound_opt semi_opt trait_item_list
+    | fn_sig contract_opt block_opt semi_opt trait_item_list
+    | EMPTY
+    ;
+
+cap_item_list = fn_sig contract_opt block_opt semi_opt cap_item_list | EMPTY ;
 
 block_opt = block | EMPTY ;
 
@@ -161,12 +168,16 @@ impl_decl = 'impl' generics_opt named_type impl_for_opt uses_opt '{' semi_opt im
 
 impl_for_opt = 'for' non_fn_type | EMPTY ;
 
-impl_item_list = attr_list pub_opt fn_decl semi_opt impl_item_list | EMPTY ;
+impl_item_list
+    = 'type' IDENT '=' type semi_opt impl_item_list
+    | attr_list pub_opt fn_decl semi_opt impl_item_list
+    | EMPTY
+    ;
 
 cap_decl = 'cap' IDENT cap_body ;
 
 cap_body
-    = '{' semi_opt trait_item_list '}'
+    = '{' semi_opt cap_item_list '}'
     | '=' '[' type_path_list_opt ']'
     ;
 
@@ -231,7 +242,15 @@ type_path = IDENT type_path_tail ;
 
 type_path_tail = '.' IDENT type_path_tail | EMPTY ;
 
-type_args_opt = '<' type_list_opt '>' | EMPTY ;
+type_args_opt = '<' type_arg_list_opt '>' | EMPTY ;
+
+type_arg = type | INT_LIT ;
+
+type_arg_list_opt = type_arg type_arg_list_tail | EMPTY ;
+
+type_arg_list_tail = ',' type_arg_after_comma | EMPTY ;
+
+type_arg_after_comma = type_arg type_arg_list_tail | EMPTY ;
 
 type_list_opt = type type_list_tail | EMPTY ;
 

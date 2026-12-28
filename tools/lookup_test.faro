@@ -1,0 +1,27 @@
+// While one task waits for the address of a host, the others go on. `lookup_test.c` makes names slow.
+fn connect_slowly(ticks: AtomicI64, seen: AtomicI64) uses [Alloc, Async, Net] {
+    match Net.tcp_connect("slow.test", 1) {
+        Ok(_) => assert(false),
+        Err(_) => seen.store(ticks.load()),
+    }
+}
+
+fn main() uses [Alloc, Async, Clock, Io, Net] {
+    let ticks = AtomicI64.new(0)
+    let seen = AtomicI64.new(-1)
+    task.scope(|s| {
+        s.spawn(|| connect_slowly(ticks, seen).await)
+        while seen.load() < 0 {
+            Clock.sleep_ms(5)
+            ticks.store(ticks.load() + 1)
+        }
+    })
+    // In place it would be 0.
+    assert(seen.load() > 1)
+    // Without other tasks it is an ordinary call, and an address needs no lookup.
+    assert(Net.tcp_connect("slow.test", 1) == Err(IoErr.InvalidInput))
+    let begin = Clock.monotonic_ns()
+    assert(Net.tcp_connect("127.0.0.1", 1) != Err(IoErr.InvalidInput))
+    assert(Clock.monotonic_ns() - begin < 200000000)
+    println("lookup ok")
+}

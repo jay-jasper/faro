@@ -1,4 +1,12 @@
 fn say(inout x: HttpExchange) uses [Alloc, Net] {
+    if x.method == "CONNECT" {
+        let port = match x.path.slice(10, x.path.len()).parse_i64() { Some(n) => n, None => 1 }
+        match tcp_connect("127.0.0.1", i32.from_i64(port)) {
+            Ok(to) => { let _ = http_tunnel(inout x, to) },
+            Err(_) => { let _ = http_reply(inout x, 502, "text/plain", "gone") },
+        }
+        return
+    }
     if x.path.as_str().eq("/twice") {
         match http_body(inout x, 100000) {
             Ok(body) => {
@@ -60,4 +68,131 @@ fn test_server_and_client_pool() uses [Alloc, Async, Clock, Net] {
         },
         Err(_) => assert(false),
     }
+}
+
+// Reads until `n` bytes are there or the connection ends.
+fn read_bytes(fd: i32, n: usize) -> String uses [Alloc, Net] {
+    let mut out = StringBuilder.new()
+    while out.len() < n {
+        match tcp_read_chunk(fd, i64.from_usize(n - out.len())) {
+            Ok(part) => {
+                if part.len() == 0 {
+                    break
+                }
+                out.push_str(part)
+            },
+            Err(_) => break,
+        }
+    }
+    return out.finish()
+}
+
+// The data of all frames for stream 1 up to its end, with `!` and the code if it was reset.
+fn read_stream(fd: i32) -> String uses [Alloc, Net] {
+    let mut out = StringBuilder.new()
+    while true {
+        let head = read_bytes(fd, 9)
+        if head.len() < 9 {
+            return String.concat(out.finish(), "?")
+        }
+        let data = read_bytes(fd, usize.from_i64(h2_u32(head, 0) / 256))
+        let kind = head.as_str().byte_at(3)
+        if h2_u32(head, 5) == 1 && kind == 0 {
+            out.push_str(data)
+        }
+        if h2_u32(head, 5) == 1 && kind == 3 {
+            return f"{out.finish()}!{h2_u32(data, 0)}"
+        }
+        if h2_u32(head, 5) == 1 && kind < 2 && h2_has(i64.from_u8(head.as_str().byte_at(4)), 1) {
+            return out.finish()
+        }
+    }
+    return ""
+}
+
+fn h2_ask_tunnel(fields: Vec<(str, str)>) -> String uses [Alloc] {
+    let mut e = hpack_encoder_new()
+    let mut all: Vec<HttpHeader> = []
+    for (name, value) in fields {
+        all.push(HttpHeader(name: name, value: value))
+    }
+    return String.concat(["PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", h2_frame(4, 0, 0, ""), h2_frame(1, 4, 1, hpack_encode(inout e, all))])
+}
+
+// Says everything again, and `bye` when the other side has ended.
+fn say_again(echo: i32) uses [Alloc, Async, Net] {
+    for _ in 0..4 {
+        match tcp_accept(echo) {
+            Ok(fd) => {
+                while true {
+                    let part = match tcp_read_chunk(fd, 1000) { Ok(text) => text, Err(_) => "" }
+                    let _ = tcp_write_all(fd, if part == "" { "bye" } else { part })
+                    if part == "" {
+                        break
+                    }
+                }
+                tcp_close(fd)
+            },
+            Err(_) => {},
+        }
+    }
+}
+
+fn open_to(port: i32) -> i32 uses [Net] {
+    return match tcp_connect("127.0.0.1", port) { Ok(fd) => fd, Err(_) => panic("no connection") }
+}
+
+@test
+fn test_tunnel_of_a_proxy() uses [Alloc, Async, Clock, Net] {
+    let echo = match tcp_listen_ephemeral("127.0.0.1") { Ok(fd) => fd, Err(_) => panic("no listener") }
+    let to = f"127.0.0.1:{tcp_local_port(echo)}"
+    let server = match http_listen("127.0.0.1", 0, HttpLimits(head: 4096, idle_ms: 300, connections: 10, streams: 10)) { Ok(s) => s, Err(_) => panic("no server") }
+    task.scope(|s| {
+        s.spawn(|| http_serve(server, |inout x: HttpExchange| say(inout x)).await)
+        s.spawn(|| say_again(echo).await)
+        let ask = f"CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n"
+        let ok = "HTTP/1.1 200 OK\r\n\r\n"
+        // What comes right behind the request belongs to the tunnel.
+        let one = open_to(http_port(server))
+        let _ = tcp_write_all(one, String.concat(ask, "early"))
+        assert_eq(read_bytes(one, ok.len() + 5), String.concat(ok, "early"))
+        let _ = tcp_write_all(one, "more")
+        assert_eq(read_bytes(one, 4), "more")
+        tcp_shutdown(one, true)
+        assert_eq(read_bytes(one, 100), "bye")
+        tcp_close(one)
+        // Silence of both ends it, and not that of one.
+        let two = open_to(http_port(server))
+        let _ = tcp_write_all(two, ask)
+        assert_eq(read_bytes(two, ok.len()), ok)
+        for _ in 0..5 {
+            Clock.sleep_ms(120)
+            let _ = tcp_write_all(two, "x")
+        }
+        assert_eq(read_bytes(two, 5), "xxxxx")
+        assert_eq(read_bytes(two, 100), "")
+        tcp_close(two)
+        // The same over HTTP/2, with an end by the client and one by the silence.
+        for ends in [true, false] {
+            let three = open_to(http_port(server))
+            let _ = tcp_write_all(three, h2_ask_tunnel([(":method", "CONNECT"), (":authority", to)]))
+            let _ = tcp_write_all(three, h2_frame(0, 0, 1, "hello "))
+            let _ = tcp_write_all(three, h2_frame(0, if ends { 1 } else { 0 }, 1, "you"))
+            assert_eq(read_stream(three), if ends { "hello youbye" } else { "hello you!10" })
+            tcp_close(three)
+        }
+        let bad = open_to(http_port(server))
+        let _ = tcp_write_all(bad, h2_ask_tunnel([(":method", "CONNECT"), (":authority", to), (":path", "/"), (":scheme", "http")]))
+        assert_eq(read_stream(bad), "!1")
+        tcp_close(bad)
+        // Nobody listens there, and `CONNECT` has no body.
+        let r = open_to(http_port(server))
+        let _ = tcp_write_all(r, "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: a\r\n\r\nCONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc")
+        let all = read_bytes(r, 2000)
+        assert(all.starts_with("HTTP/1.1 502 ") && all.contains("goneHTTP/1.1 400 "))
+        tcp_close(r)
+        http_stop(server)
+    })
+    http_close(server)
+    tcp_close(echo)
 }

@@ -1,0 +1,79 @@
+const SIZE: usize = 3
+
+struct Ring<T, const N: usize> { data: [T; N], at: usize, len: usize }
+
+impl<T, const N: usize> Ring<T, N> {
+    fn of(zero: T) -> Ring<T, N> { return Ring(data: [zero; N], at: 0, len: 0) }
+    fn cap(self) -> usize { return N }
+    fn push(inout self, v: T) {
+        self.data[(self.at + self.len) % N] = v
+        if self.len == N { self.at = (self.at + 1) % N } else { self.len = self.len + 1 }
+    }
+    fn get(self, i: usize) -> T { return self.data[(self.at + i) % N] }
+}
+
+fn sum<const N: usize>(xs: [i64; N]) -> i64 {
+    let mut s: i64 = 0
+    for i in 0..N { s = s + xs[i] }
+    return s
+}
+
+fn zeros<const N: usize>() -> [u8; N] { return [0; N] }
+fn double<const N: usize>(xs: [i64; N]) -> [i64; N] {
+    let mut out: [i64; N] = [0; N]
+    for i in 0..N { out[i] = xs[i] * 2 }
+    return out
+}
+fn wide<const N: usize>(xs: [i64; N]) -> i64 { return sum(double(xs)) + i64.from_usize(N) }
+fn by<const N: usize>(n: usize) -> usize { let f = |x: usize| x * N; return f(n) }
+
+struct Matrix<const R: usize, const C: usize> { at: [[i64; C]; R] }
+impl<const R: usize, const C: usize> Matrix<R, C> {
+    fn turned(self) -> Matrix<C, R> {
+        let mut out: Matrix<C, R> = Matrix(at: [[0; R]; C])
+        for r in 0..R {
+            for c in 0..C { out.at[c][r] = self.at[r][c] }
+        }
+        return out
+    }
+}
+
+enum Slot<const N: usize> { Free, Full([u8; N]) }
+fn used<const N: usize>(s: Slot<N>) -> usize {
+    return match s { Slot.Free => 0, Slot.Full(_) => N }
+}
+
+@test
+fn test_constant_parameters() {
+    let mut r: Ring<i64, 4> = Ring.of(0)
+    for i in 1..=6 { r.push(i) }
+    assert_eq(r.cap(), 4)
+    assert_eq(r.get(0), 3)
+    assert_eq(r.get(3), 6)
+    let mut s: Ring<String, SIZE> = Ring.of("")
+    s.push("x"); s.push("y")
+    assert_eq(s.cap(), 3)
+    assert_eq(s.get(1), "y")
+    assert_eq(sum([1, 2, 3]), 6)
+    let a: [i64; 5] = [1, 2, 3, 4, 5]
+    assert_eq(wide(a), 35)
+    assert_eq(zeros<7>().len(), 7)
+    assert_eq(zeros<0>().len(), 0)
+    let z: [u8; 2] = zeros()
+    assert_eq(z.len(), 2)
+    assert_eq(by<10>(4), 40)
+    let m: Matrix<2, 3> = Matrix(at: [[1, 2, 3], [4, 5, 6]])
+    assert_eq(m.turned().at[2][1], 6)
+    assert_eq(m.turned().turned().at[0][2], 3)
+    let full: Slot<4> = Slot.Full([1, 2, 3, 4])
+    let free: Slot<4> = Slot.Free
+    assert_eq(used(full) + used(free), 4)
+}
+
+// These have two arguments each, not type arguments.
+@test
+fn test_comparisons_are_no_type_arguments() {
+    let (i, j) = (1, 9)
+    let both = (i < 4, j > (3))
+    assert(both.0 && both.1)
+}

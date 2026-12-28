@@ -19,7 +19,8 @@ pub struct HttpServer {
 }
 
 // One request and its answer. The handler reads the body with `http_next` or `http_body`, and answers
-// with `http_reply`, or with `http_start` and `http_write` piece by piece.
+// with `http_reply`, or with `http_start` and `http_write` piece by piece. The path of `CONNECT` is the
+// address that a client of a proxy wants, as in `example.com:443`; `http_tunnel` leads there.
 pub struct HttpExchange {
     pub method: String,
     pub path: String,
@@ -34,6 +35,8 @@ pub struct HttpExchange {
     keep: bool,
     // The client waits for `100 Continue` before it sends the body.
     is_asking: bool,
+    // The connection that `http_tunnel` was given, or -1.
+    tunnel: i32,
 }
 
 pub fn http_default_limits() -> HttpLimits {
@@ -149,6 +152,7 @@ fn http_connection(server: HttpServer, handler: fn(inout HttpExchange), fd: i32,
             break
         }
         handler(inout x)
+        http_run_tunnel(inout x, server.limits.idle_ms).await
         let is_ok = http_finish(inout x)
         keep = is_ok && x.keep
         b = x.body
@@ -226,6 +230,7 @@ fn http_exchange(req: HttpRequest, b: HttpBody) -> HttpExchange uses [Alloc] {
         is_1_0: false,
         keep: true,
         is_asking: false,
+        tunnel: -1,
     )
 }
 
@@ -252,7 +257,7 @@ fn http_check(req: HttpRequest, inout x: HttpExchange) -> i64 uses [Alloc] {
     if coding.len() > 0 && !http_same_text(coding.as_str(), "chunked") {
         return 501
     }
-    if !http_body_start(inout x.body, req.headers, false) {
+    if !http_body_start(inout x.body, req.headers, false) || (http_is_connect(x) && !x.body.is_done) {
         return 400
     }
     x.keep = if x.is_1_0 { http_list_has(connection.as_str(), "keep-alive") } else { !http_list_has(connection.as_str(), "close") }
@@ -308,6 +313,10 @@ fn http_has_no_body(x: HttpExchange, status: i64) -> bool {
     return x.method.as_str().eq("HEAD") || status == 204 || status == 304
 }
 
+fn http_is_connect(x: HttpExchange) -> bool {
+    return x.method == "CONNECT"
+}
+
 // `length` is -1 if it is not known.
 fn http_head(inout x: HttpExchange, status: i64, content_type: str, length: i64) -> String uses [Alloc] {
     let mut sb = StringBuilder.new()
@@ -317,6 +326,14 @@ fn http_head(inout x: HttpExchange, status: i64, content_type: str, length: i64)
     }
     for h in x.extra {
         sb.push_str(String.concat([h.name.as_str(), ": ", h.value.as_str(), "\r\n"]).as_str())
+    }
+    if http_is_connect(x) && status < 300 {
+        // From here on there are only bytes, until the connection ends.
+        x.keep = false
+        x.body.left = -1
+        x.body.is_done = false
+        sb.push_str("\r\n")
+        return sb.finish()
     }
     if status != 204 && status != 304 {
         if length >= 0 {

@@ -1,0 +1,113 @@
+// Lets a proxy answer `CONNECT`: sends status 200, and passes the bytes of the client on to the connection
+// `to`, and back, from the moment the handler returns. It closes `to` at the end, also after an error.
+// The program decides which addresses a client may reach.
+pub fn http_tunnel(inout x: HttpExchange, to: i32) -> Result<(), IoErr> uses [Alloc, Net] {
+    let answer = if http_is_connect(x) { http_start(inout x, 200, "") } else { Err(IoErr.InvalidInput) }
+    match answer {
+        Ok(_) => { x.tunnel = to },
+        Err(_) => tcp_close(to),
+    }
+    return answer
+}
+
+// Ends when both sides have ended, or after a silence of both.
+fn http_run_tunnel(inout x: HttpExchange, idle_ms: i64) uses [Alloc, Async, Clock, Net] {
+    let to = x.tunnel
+    if to < 0 {
+        return
+    }
+    let _ = Net.tcp_set_timeout_ms(to, idle_ms)
+    // When something came last, and whether the client has ended.
+    let last = AtomicI64.new(Clock.monotonic_ns())
+    let is_over = AtomicI64.new(0)
+    let client = x
+    task.scope(|s| {
+        s.spawn(|| http_tunnel_up(client, to, idle_ms, last, is_over).await)
+        let is_ok = http_tunnel_down(client, to, idle_ms, last)
+        http_tunnel_end(client, is_ok)
+        while is_ok && is_over.load() == 0 && !http_is_silent(last, idle_ms) {
+            Clock.sleep_ms(20)
+        }
+        if is_over.load() == 0 {
+            tcp_shutdown(to, false)
+            match client.stream {
+                Some(stream) => {
+                    stream.is_answered.store(1)
+                    h2_drop_body(stream)
+                },
+                None => tcp_shutdown(client.body.fd, false),
+            }
+        }
+    })
+    x.sent = 2
+    tcp_close(to)
+}
+
+fn http_is_silent(since: AtomicI64, idle_ms: i64) -> bool uses [Clock] {
+    return Clock.monotonic_ns() - since.load() >= idle_ms * 1000000
+}
+
+// From `to` to the client. False if one of them failed, or if both were silent for too long.
+fn http_tunnel_down(client: HttpExchange, to: i32, idle_ms: i64, last: AtomicI64) -> bool uses [Alloc, Clock, Net] {
+    let mut x = client
+    while true {
+        let begin = AtomicI64.new(Clock.monotonic_ns())
+        match tcp_read_chunk(to, 16384) {
+            Ok(part) => {
+                if part.len() == 0 {
+                    return true
+                }
+                last.store(Clock.monotonic_ns())
+                match http_write(inout x, part) {
+                    Ok(_) => {},
+                    Err(_) => return false,
+                }
+            },
+            // The time limit of one side; the other can be at work.
+            Err(_) => if !http_is_silent(begin, idle_ms) || http_is_silent(last, idle_ms) { return false },
+        }
+    }
+    return true
+}
+
+fn http_tunnel_end(client: HttpExchange, is_ok: bool) uses [Alloc, Net] {
+    match client.stream {
+        Some(s) => {
+            if is_ok {
+                let _ = h2_send_data(s, "", true)
+            } else if s.is_dead.load() == 0 {
+                h2_give_up(s)
+                let _ = s.conn.out.send(h2_number_frame(3, s.id, 10).as_str())
+            }
+        },
+        None => tcp_shutdown(client.body.fd, is_ok),
+    }
+}
+
+// From the client to `to`.
+fn http_tunnel_up(client: HttpExchange, to: i32, idle_ms: i64, last: AtomicI64, is_over: AtomicI64) uses [Alloc, Async, Clock, Net] {
+    let mut b = client.body
+    let mut is_open = true
+    while is_open {
+        let begin = AtomicI64.new(Clock.monotonic_ns())
+        // The reader of the connection does not count this as waiting: silence is up to `http_tunnel_down`.
+        let next = match client.stream { Some(s) => h2_use_data(s, s.body.recv()), None => http_body_next(inout b) }
+        match next {
+            Ok(part) => {
+                last.store(Clock.monotonic_ns())
+                is_open = part.len() > 0 && match tcp_write_all(to, part) { Ok(_) => true, Err(_) => false }
+                if !is_open {
+                    tcp_shutdown(to, part.len() == 0)
+                }
+            },
+            Err(_) => {
+                is_open = client.stream.is_none() && http_is_silent(begin, idle_ms)
+                b.left = -1
+                if !is_open {
+                    tcp_shutdown(to, false)
+                }
+            },
+        }
+    }
+    is_over.store(1)
+}

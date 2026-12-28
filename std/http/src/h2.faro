@@ -120,7 +120,7 @@ fn h2_connection(server: HttpServer, handler: fn(inout HttpExchange), inout b: H
                         let _ = conn.running.fetch_add(1)
                         cell.store(-1)
                         s.spawn(|| {
-                            h2_answer(handler, first).await
+                            h2_answer(handler, first, server.limits.idle_ms).await
                             if conn.running.fetch_add(-1) == 1 {
                                 cell.store(i64.from_i32(fd))
                                 if server.stopping.load() != 0 {
@@ -201,9 +201,10 @@ fn h2_write_all(conn: H2Conn, fd: i32) uses [Alloc, Async, Net] {
     }
 }
 
-fn h2_answer(handler: fn(inout HttpExchange), first: HttpExchange) uses [Alloc, Async, Net] {
+fn h2_answer(handler: fn(inout HttpExchange), first: HttpExchange, idle_ms: i64) uses [Alloc, Async, Clock, Net] {
     let mut x = first
     handler(inout x)
+    http_run_tunnel(inout x, idle_ms).await
     match x.stream {
         Some(s) => {
             if x.sent == 0 {
@@ -216,19 +217,23 @@ fn h2_answer(handler: fn(inout HttpExchange), first: HttpExchange) uses [Alloc, 
                 // The answer is complete, and nobody wants the rest of the request.
                 let _ = s.conn.out.send(h2_number_frame(3, s.id, 0).as_str())
             }
-            // What nobody read counts as read for the connection.
-            let mut unread: i64 = 0
-            while true {
-                match s.body.try_recv() {
-                    Some(part) => { unread = unread + i64.from_usize(part.len()) },
-                    None => break,
-                }
-            }
-            s.body.close()
-            h2_give_room(s.conn, unread)
+            h2_drop_body(s)
         },
         None => {},
     }
+}
+
+// What nobody read counts as read for the connection.
+fn h2_drop_body(s: H2Stream) uses [Alloc] {
+    let mut unread: i64 = 0
+    while true {
+        match s.body.try_recv() {
+            Some(part) => { unread = unread + i64.from_usize(part.len()) },
+            None => break,
+        }
+    }
+    s.body.close()
+    h2_give_room(s.conn, unread)
 }
 
 fn h2_give_room(conn: H2Conn, n: i64) uses [Alloc] {
@@ -242,6 +247,10 @@ fn h2_next_data(s: H2Stream) -> Result<String, IoErr> uses [Alloc] {
     s.is_waiting.store(1)
     let next = s.body.recv()
     s.is_waiting.store(0)
+    return h2_use_data(s, next)
+}
+
+fn h2_use_data(s: H2Stream, next: Option<String>) -> Result<String, IoErr> uses [Alloc] {
     match next {
         Some(part) => {
             let n = i64.from_usize(part.len())
@@ -630,7 +639,12 @@ fn h2_exchange(fields: Vec<HttpHeader>, s: H2Stream) -> HttpExchange uses [Alloc
             is_ok = false
         }
     }
-    // shortcut: CONNECT is refused; a proxy needs it.
+    // RFC 9113, 8.5.
+    if method == "CONNECT" {
+        is_ok = is_ok && path.len() == 0 && scheme.len() == 0
+        path = host
+        scheme = "http"
+    }
     is_ok = is_ok && method.len() > 0 && path.len() > 0 && scheme.len() > 0 && !http_client_has_ctl_or_space(method.as_str()) && !http_client_has_ctl_or_space(path.as_str())
     if host.len() > 0 && http_header_or(headers, "host", "").len() == 0 {
         headers.push(HttpHeader(name: "host".to_string(), value: host))

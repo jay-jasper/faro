@@ -25,6 +25,9 @@ struct Parser {
     // What `Self` stands for in an `impl`; no name outside of one.
     self_ty: TypeRef,
     self_name: String,
+    // What `Self.Item` stands for in it, and the names of the type parameters around this point.
+    types: Vec<(String, TypeRef)>,
+    tparams: Vec<String>,
     // The loops around this point, and statements that belong after the one just parsed.
     loops: Vec<ParserLoop>,
     after: Vec<i64>,
@@ -68,6 +71,8 @@ fn p_new(text: str) -> Parser uses [Alloc] {
         awaits: 0,
         self_ty: type_ref_unit(),
         self_name: "",
+        types: Vec.new(),
+        tparams: Vec.new(),
         loops: Vec.new(),
         after: Vec.new(),
         inner: Vec.new(),
@@ -269,6 +274,16 @@ fn p_is_upper_start(s: str) -> bool {
     return b >= 0x41 && b <= 0x5A
 }
 
+// `Buffer`, but not `SIZE`, which is a constant.
+fn p_is_type_name(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte_at(i) >= 0x61 && s.byte_at(i) <= 0x7A {
+            return p_is_upper_start(s)
+        }
+    }
+    return false
+}
+
 fn p_starts_expr(k: TokKind) -> bool {
     match k {
         TokKind.IntLit => return true,
@@ -408,6 +423,18 @@ fn p_parse_type_params(inout p: Parser, inout prog: Program) -> IdRange {
             // A capability parameter only names what `uses` passes on.
             let _ = p_bump(inout p)
             let _ = p_bump(inout p)
+        } else if p_at_word(p, "const") && p_peek(p, 1).kind == TokKind.Ident {
+            let _ = p_bump(inout p)
+            let tname = p_expect_ident(inout p, "name of a constant parameter")
+            let _ = p_expect(inout p, TokKind.Colon, "':'")
+            let at = p_cur(p)
+            if p_parse_type_ref(inout p, inout prog).kind != TypeKind.TyUsize {
+                p_fail(inout p, at, "a constant parameter is a 'usize'")
+            }
+            p.tparams.push(tname)
+            ast_push_type_param(inout prog, tname)
+            prog.type_bounds[prog.type_bounds.len() - 1] = "const usize"
+            count = count + 1
         } else {
             let tname = p_expect_ident(inout p, "type parameter name")
             let mut bounds = StringBuilder.new()
@@ -418,6 +445,7 @@ fn p_parse_type_params(inout p: Parser, inout prog: Program) -> IdRange {
                     bounds.push_str(p_parse_type_ref(inout p, inout prog).name.as_str())
                 }
             }
+            p.tparams.push(tname)
             ast_push_type_param(inout prog, tname)
             prog.type_bounds[prog.type_bounds.len() - 1] = bounds.finish()
             count = count + 1
@@ -444,7 +472,18 @@ fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
     p.keep_uses = false
     if p_at_word(p, "Self") && p.self_name != "" {
         let _ = p_bump(inout p)
-        return p.self_ty
+        if !p_eat(inout p, TokKind.Dot) {
+            return p.self_ty
+        }
+        let at = p_cur(p)
+        let item = p_expect_ident(inout p, "type name")
+        for (name, ty) in p.types {
+            if name == item {
+                return ty
+            }
+        }
+        p_fail(inout p, at, f"nothing says what 'Self.{item}' is; write 'type {item} = ...' before the functions")
+        return type_ref_unit()
     }
     if p_eat(inout p, TokKind.KwStatic) {
         let mut ty = p_parse_type_ref(inout p, inout prog)
@@ -537,9 +576,11 @@ fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
         )
     }
     let mut name = p_expect_ident(inout p, "type name")
+    let is_param = name == "Self" || ast_index_of(p.tparams, name) >= 0
     while !p.has_error && p_eat(inout p, TokKind.Dot) {
         // shortcut: names are global, so only the last part of a path counts, until modules exist.
-        name = p_expect_ident(inout p, "type name")
+        let part = p_expect_ident(inout p, "type name")
+        name = if is_param { ast_its(name, part) } else { part }
     }
     let kind = p_type_kind_from_name(name.as_str())
     if kind == TypeKind.TyVec || kind == TypeKind.TySlice || kind == TypeKind.TyOption {
@@ -596,7 +637,7 @@ fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
     if p_eat(inout p, TokKind.Lt) {
         let mut targs: Vec<TypeRef> = Vec.new()
         while !p.has_error && !p_at(p, TokKind.Gt) && !p_at(p, TokKind.Shr) && !p_at(p, TokKind.Eof) {
-            targs.push(p_parse_type_ref(inout p, inout prog))
+            targs.push(p_parse_type_arg(inout p, inout prog))
             if !p_eat(inout p, TokKind.Comma) {
                 break
             }
@@ -621,6 +662,14 @@ fn p_parse_type_ref_inner(inout p: Parser, inout prog: Program) -> TypeRef {
         }
     }
     return type_ref_simple(kind, name.as_str())
+}
+
+// An argument between `<` and `>`. That of a constant parameter is a type whose name is the number.
+fn p_parse_type_arg(inout p: Parser, inout prog: Program) -> TypeRef {
+    if p_at(p, TokKind.IntLit) {
+        return type_ref_simple(TypeKind.TyNamed, p_bump(inout p).int_val.to_string())
+    }
+    return p_parse_type_ref(inout p, inout prog)
 }
 
 fn p_generic_type(inout prog: Program, name: str, args: Vec<TypeRef>) -> TypeRef {
@@ -1553,6 +1602,10 @@ fn p_looks_like_generic_suffix(p: Parser, allow_struct_lit: bool) -> bool {
     }
     idx = idx + 1
     let mut depth: i64 = 1
+    // `f(a < 4, b > (c))` has two arguments, and `f<4, i64>(c)` one.
+    let mut has_number = false
+    let mut has_comma = false
+    let mut has_type = p.pos > 0 && p_is_type_name(p.tokens[p.pos - 1].text)
     while idx < p.tokens.len() && depth > 0 {
         let tk = p.tokens[idx].kind
         if tk == TokKind.Lt {
@@ -1564,13 +1617,17 @@ fn p_looks_like_generic_suffix(p: Parser, allow_struct_lit: bool) -> bool {
                 return false
             }
             depth = depth - 2
-        } else if tk == TokKind.Ident || tk == TokKind.KwFn || tk == TokKind.LParen || tk == TokKind.RParen || tk == TokKind.Comma || tk == TokKind.Arrow || tk == TokKind.Bang {
+        } else if tk == TokKind.IntLit {
+            has_number = true
+        } else if tk == TokKind.Ident || tk == TokKind.KwFn || tk == TokKind.LParen || tk == TokKind.RParen || tk == TokKind.Comma || tk == TokKind.Arrow || tk == TokKind.Bang || (tk == TokKind.Dot && ast_index_of(p.tparams, p.tokens[idx - 1].text) >= 0) {
+            has_comma = has_comma || tk == TokKind.Comma
+            has_type = has_type || (tk == TokKind.Ident && (p_type_kind_from_name(p.tokens[idx].text) != TypeKind.TyNamed || ast_index_of(p.tparams, p.tokens[idx].text) >= 0))
         } else {
             return false
         }
         idx = idx + 1
     }
-    if depth != 0 || idx >= p.tokens.len() {
+    if depth != 0 || idx >= p.tokens.len() || (has_number && has_comma && !has_type) {
         return false
     }
     let next_k = p.tokens[idx].kind
@@ -1864,7 +1921,7 @@ fn p_parse_postfix(inout p: Parser, inout prog: Program, allow_struct_lit: bool)
             let _ = p_bump(inout p)
             let mut targs: Vec<TypeRef> = Vec.new()
             while !p.has_error && !p_at(p, TokKind.Gt) && !p_at(p, TokKind.Shr) && !p_at(p, TokKind.Eof) {
-                targs.push(p_parse_type_ref(inout p, inout prog))
+                targs.push(p_parse_type_arg(inout p, inout prog))
                 if !p_eat(inout p, TokKind.Comma) {
                     break
                 }
@@ -3615,6 +3672,7 @@ fn p_parse_fn_def_named(inout p: Parser, inout prog: Program, impl_type: str, im
         name_sb.push_str(fname.as_str())
         fname = name_sb.finish()
     }
+    p.tparams = impl_tps
     let fn_tp = p_parse_type_params(inout p, inout prog)
     let mut tp_start = fn_tp.start
     let mut tp_len = fn_tp.len
@@ -4013,7 +4071,20 @@ fn p_parse_trait_def(inout p: Parser, inout prog: Program, is_pub: bool) {
     p_skip_semis(inout p)
     let mstart = i64.from_usize(prog.trait_methods.len())
     let mut mcount: i64 = 0
+    let mut types: Vec<(String, String)> = Vec.new()
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
+        if p_at_word(p, "type") && !is_cap {
+            let _ = p_bump(inout p)
+            let item = p_expect_ident(inout p, "type name")
+            let mut needs = StringBuilder.new()
+            while !p.has_error && p_eat(inout p, if needs.len() == 0 { TokKind.Colon } else { TokKind.Plus }) {
+                needs.push_str(if needs.len() > 0 { "," } else { "" })
+                needs.push_str(p_parse_type_ref(inout p, inout prog).name)
+            }
+            types.push((item, needs.finish()))
+            p_skip_semis(inout p)
+            continue
+        }
         let _ = p_eat(inout p, TokKind.KwPub)
         let start = p.pos
         let _ = p_expect(inout p, TokKind.KwFn, "'fn'")
@@ -4068,6 +4139,7 @@ fn p_parse_trait_def(inout p: Parser, inout prog: Program, is_pub: bool) {
         is_cap: is_cap,
         method_start: mstart,
         method_len: mcount,
+        types: types,
         file_name: prog.cur_file,
         decl_line: name_tok.line,
         decl_col: name_tok.col,
@@ -4106,6 +4178,7 @@ fn p_add_defaults(inout p: Parser, inout prog: Program, trait_name: str, type_na
         q.tokens = d.tokens
         q.self_ty = self_ty
         q.self_name = type_name
+        q.types = p.types
         prog.cur_file = d.file_name
         let attrs = p_parse_attrs(inout q)
         p_parse_fn_def_named(inout q, inout prog, type_name, tps, bounds, self_ty, d.is_pub, attrs)
@@ -4185,6 +4258,9 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
         ast_push_impl_trait(inout prog, ImplTraitRecord(
             trait_name: trait_name,
             type_name: type_name.as_str().to_string(),
+            self_ty: impl_self_ty,
+            tparams: impl_tps,
+            types: Vec.new(),
             fn_start: i64.from_usize(prog.fns.len()),
             fn_len: 0,
             file_name: prog.cur_file,
@@ -4194,11 +4270,26 @@ fn p_parse_impl_def(inout p: Parser, inout prog: Program) {
     }
     p.self_ty = impl_self_ty
     p.self_name = type_name
+    p.types = Vec.new()
     let first_fn = prog.fns.len()
     let uses_caps = p_parse_uses(inout p)
     let _ = p_expect(inout p, TokKind.LBrace, "'{'")
     p_skip_semis(inout p)
     while !p.has_error && !p_at(p, TokKind.RBrace) && !p_at(p, TokKind.Eof) {
+        if p_at_word(p, "type") {
+            if !has_trait {
+                p_fail(inout p, p_cur(p), "only the 'impl' of a trait has types; an alias stands outside of it")
+                break
+            }
+            let _ = p_bump(inout p)
+            let item = p_expect_ident(inout p, "type name")
+            let _ = p_expect(inout p, TokKind.Eq, "'='")
+            p.tparams = impl_tps
+            p.types.push((item, p_parse_type_ref(inout p, inout prog)))
+            prog.impl_traits[prog.impl_traits.len() - 1].types = p.types
+            p_skip_semis(inout p)
+            continue
+        }
         let attrs = p_parse_attrs(inout p)
         if p.has_error || p_at(p, TokKind.RBrace) || p_at(p, TokKind.Eof) {
             break
@@ -4231,6 +4322,7 @@ fn p_parse_item(inout p: Parser, inout prog: Program) {
     if p.has_error || p_at(p, TokKind.Eof) {
         return
     }
+    p.tparams = Vec.new()
     let is_pub = p_eat(inout p, TokKind.KwPub)
     let is_view = p_eat(inout p, TokKind.KwView)
     let mut is_unique = false

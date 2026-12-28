@@ -5954,6 +5954,57 @@ bool faro_net_tcp_accept(int32_t listener_fd, int32_t *out_fd, int32_t *err_code
 #endif
 }
 
+#if FARO_HOST_POSIX
+typedef struct {
+    const char *host;
+    const char *port;
+    struct addrinfo *res;
+    int rc;
+    _Atomic bool is_done;
+} FaroLookup;
+
+static void *faro_lookup_worker(void *raw) {
+    FaroLookup *q = (FaroLookup *)raw;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    q->rc = getaddrinfo(q->host, q->port, &hints, &q->res);
+    atomic_store_explicit(&q->is_done, true, memory_order_release);
+    return NULL;
+}
+
+/* The addresses of a host. The system can take seconds for a name, so other tasks go on meanwhile. */
+static int faro_net_lookup(const char *host, const char *port, struct addrinfo **res) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(host, port, &hints, res) == 0) {
+        return 0;
+    }
+    FaroLookup q = { host, port, NULL, 0, false };
+    pthread_t tid;
+    bool has_thread = false;
+    if (faro_loop != NULL && faro_loop->live > 0u) {
+        faro_prof_allow(false);
+        has_thread = pthread_create(&tid, NULL, faro_lookup_worker, &q) == 0;
+        faro_prof_allow(true);
+    }
+    if (has_thread) {
+        while (!atomic_load_explicit(&q.is_done, memory_order_acquire)) {
+            faro_rt_yield();
+        }
+        (void)pthread_join(tid, NULL);
+    } else {
+        (void)faro_lookup_worker(&q);
+    }
+    *res = q.res;
+    return q.rc;
+}
+#endif
+
 bool faro_net_tcp_connect(FaroStr host, int32_t port, int32_t *out_fd, int32_t *err_code) {
 #if FARO_HOST_POSIX
     if (port < 0 || port > 65535 || host.len == 0u) {
@@ -5975,13 +6026,8 @@ bool faro_net_tcp_connect(FaroStr host, int32_t port, int32_t *out_fd, int32_t *
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", (int)port);
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-
     struct addrinfo *res = NULL;
-    int gai_rc = getaddrinfo(chost, port_str, &hints, &res);
+    int gai_rc = faro_net_lookup(chost, port_str, &res);
     if (is_heap) {
         faro_rt_free(chost);
     }

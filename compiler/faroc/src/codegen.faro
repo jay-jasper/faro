@@ -12074,6 +12074,39 @@ fn mono_ensure_struct(src: Program, inout ms: MonoState, base_name: str, sub_arg
     return mangled
 }
 
+// The number that the constant parameter `name` has in this copy, or -1.
+fn mono_const(name: str, tp_names: Vec<String>, tp_args: Vec<TypeRef>) -> i64 {
+    let at = mono_find_str(tp_names, name)
+    return if at < 0 || usize.from_i64(at) >= tp_args.len() { -1 } else { el_parse_int(tp_args[usize.from_i64(at)].name) }
+}
+
+// `N` of `[T; N]`.
+fn mono_len_name(ty: TypeRef) -> str {
+    let mut at = ty.name.len()
+    while at > 0 && ty.name.byte_at(at - 1) != 0x3B {
+        at = at - 1
+    }
+    return if at == 0 { "" } else { ty.name.slice(at, ty.name.len() - 1).trim() }
+}
+
+// Settles each `T.Item` in `names` that is still open and whose T is known.
+fn mono_fill_types(src: Program, inout ms: MonoState, names: Vec<String>, inout is_bound: Vec<bool>, inout tys: Vec<TypeRef>) {
+    for i in 0..names.len() {
+        let at = tc_owner_of(names, names[i])
+        if at < 0 || is_bound[i] || !is_bound[usize.from_i64(at)] {
+            continue
+        }
+        let item = names[i].slice(names[usize.from_i64(at)].len() + 6, names[i].len())
+        match src.op_fns.get(f"its:{item}:{ast_type_c_tag(ms.dst, tys[usize.from_i64(at)])}") {
+            Some(of) => {
+                tys[i] = mono_subst_type_ref(src, inout ms, src.type_refs[usize.from_i64(el_parse_int(of))], Vec.new(), Vec.new())
+                is_bound[i] = true
+            },
+            None => {},
+        }
+    }
+}
+
 fn mono_subst_type_ref(src: Program, inout ms: MonoState, ty: TypeRef, tp_names: Vec<String>, tp_args: Vec<TypeRef>) -> TypeRef {
     if ty.kind == TypeKind.TyNamed && ty.elem_name.len() == 0 && ty.sig_len == 0 {
         let tidx = mono_find_str(tp_names, ty.name.as_str())
@@ -12096,7 +12129,7 @@ fn mono_subst_type_ref(src: Program, inout ms: MonoState, ty: TypeRef, tp_names:
             elem_kind: sub.kind,
             sig_start: s,
             sig_len: 1,
-            array_len: ty.array_len,
+            array_len: if ty.kind == TypeKind.TyArray && ty.array_len < 0 { mono_const(mono_len_name(ty), tp_names, tp_args) } else { ty.array_len },
         )
     }
     if ty.kind == TypeKind.TyResult || ty.kind == TypeKind.TyMap {
@@ -12196,6 +12229,9 @@ fn mono_unify_type(src: Program, ms: MonoState, pat_ty: TypeRef, conc_ty: TypeRe
         }
         let ce = cg_elem_ty_of(ms.dst, conc_ty)
         mono_unify_type(src, ms, pe, ce, tp_names, inout bound_set, inout bound_tys)
+        if pat_ty.kind == TypeKind.TyArray && pat_ty.array_len < 0 {
+            mono_unify_type(src, ms, type_ref_simple(TypeKind.TyNamed, mono_len_name(pat_ty)), type_ref_simple(TypeKind.TyNamed, conc_ty.array_len.to_string()), tp_names, inout bound_set, inout bound_tys)
+        }
         return
     }
     if (pat_ty.kind == TypeKind.TyResult && conc_ty.kind == TypeKind.TyResult) || (pat_ty.kind == TypeKind.TyMap && conc_ty.kind == TypeKind.TyMap) {
@@ -12433,6 +12469,7 @@ fn mono_method_call(src: Program, inout ms: MonoState, cg: Cg, recv: i64, m: str
                 mono_unify_type(src, ms, src.params[usize.from_i64(f.param_start) + i].ty, cg_infer_expr_ty(ms.dst, cg, ids[i]), names, inout is_bound, inout tys)
             }
         }
+        mono_fill_types(src, inout ms, names, inout is_bound, inout tys)
         for ok in is_bound {
             if !ok {
                 return -1
@@ -12458,6 +12495,10 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
             named.name = mono_ensure_fn(src, inout ms, fidx, tp_args)
             return ast_add_expr(inout ms.dst, named)
         }
+    }
+    if e.kind == ExprKind.ExprIdent && e.op == "const" {
+        let n = mono_const(e.name, tp_names, tp_args)
+        return p_make_expr_int(inout ms.dst, n, u64.from_i64(n), n.to_string())
     }
     if e.kind == ExprKind.ExprEnumLit && mono_is_generic_enum(src, e.op.as_str()) {
         let mut named = e
@@ -12551,7 +12592,8 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
         }
         let mut ids: Vec<i64> = Vec.new()
         let mut i: i64 = 0
-        while i < e.arg_len {
+        let count = if e.name != "" { mono_const(e.name, tp_names, tp_args) } else { e.int_val }
+        while i < e.arg_len && !(e.name != "" && count == 0) {
             let aid = src.expr_ids[usize.from_i64(e.arg_start + i)]
             ids.push(mono_clone_expr(src, inout ms, inout cg, aid, exp_elem, tp_names, tp_args))
             i = i + 1
@@ -12559,7 +12601,7 @@ fn mono_clone_expr(src: Program, inout ms: MonoState, inout cg: Cg, expr_id: i64
         let astart = mono_append_expr_ids(inout ms.dst, ids)
         return ast_add_expr(inout ms.dst, ExprNode(
             kind: ExprKind.ExprArray,
-            int_val: e.int_val,
+            int_val: count,
             u64_val: 0,
             bool_val: false,
             str_val: "".to_string(),

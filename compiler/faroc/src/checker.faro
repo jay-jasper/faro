@@ -110,6 +110,9 @@ fn chk_check_type_ref(prog: Program, ty: TypeRef, tparams: Vec<String>) -> Strin
         if ast_str_eq(ty.name.as_str(), "__infer__") {
             return "".to_string()
         }
+        if ty.name.contains("__its_") && !chk_has_str(tparams, ty.name) {
+            return f"E_UNKNOWN_TYPE: there is no type {ast_show_its(ty.name)}: it needs a function with a type parameter whose trait has that type; a struct needs a type parameter of its own for it"
+        }
         if !chk_has_str(tparams, ty.name.as_str()) && !chk_is_known_named_type(prog, ty.name.as_str()) {
             return chk_err_msg("E_UNKNOWN_TYPE", "unknown type", ty.name.as_str())
         }
@@ -122,7 +125,8 @@ fn chk_check_type_ref(prog: Program, ty: TypeRef, tparams: Vec<String>) -> Strin
             let mut i: i64 = 0
             while i < ty.sig_len {
                 let sub = prog.type_refs[usize.from_i64(ty.sig_start + i)]
-                let serr = chk_check_type_ref(prog, sub, tparams)
+                // `Buf<16>`; the type checker knows whether Buf wants a number there.
+                let serr = if el_parse_int(sub.name) >= 0 { "" } else { chk_check_type_ref(prog, sub, tparams) }
                 if serr.len() > 0 {
                     return serr
                 }
@@ -1039,6 +1043,49 @@ fn chk_unique_types(prog: Program) -> Vec<String> uses [Alloc] {
     return out
 }
 
+// What is wrong with the types that an `impl` names for its trait, or empty.
+fn chk_types_of_impl(prog: Program, r: ImplTraitRecord, t: TraitDef) -> String uses [Alloc] {
+    let mut known = r.tparams
+    for at in 0..r.fn_len {
+        // With the types that the bounds of its parameters bring along.
+        let f = prog.fns[usize.from_i64(r.fn_start + at)]
+        for name in chk_collect_tparams(prog, f.tp_start, f.tp_len) {
+            known.push(name)
+        }
+    }
+    let mut seen: Vec<String> = Vec.new()
+    for (item, ty) in r.types {
+        let mut is_there = false
+        for (name, _) in t.types {
+            is_there = is_there || name == item
+        }
+        if !is_there {
+            return f"E_TRAIT_SIGNATURE: the trait {t.name} has no type '{item}'"
+        }
+        if chk_has_str(seen, item) {
+            return f"E_DUPLICATE_DEF: duplicate type {item} in the 'impl' of {t.name} for {r.type_name}"
+        }
+        seen.push(item)
+        let bad = chk_check_type_ref(prog, ty, known)
+        if bad != "" {
+            return bad
+        }
+        for other in prog.impl_traits {
+            for (name, _) in other.types {
+                if name == item && other.type_name == r.type_name && other.trait_name != r.trait_name {
+                    return f"E_DUPLICATE_DEF: {r.type_name} has two types '{item}', from {t.name} and from {other.trait_name}"
+                }
+            }
+        }
+    }
+    for (name, _) in t.types {
+        if !chk_has_str(seen, name) {
+            return f"E_MISSING_TRAIT_METHOD: missing type {name} for trait {t.name} on type {r.type_name}; write 'type {name} = ...'"
+        }
+    }
+    return ""
+}
+
 // What the method of an `impl` has differently from the trait, or empty.
 fn chk_other_signature(prog: Program, r: ImplTraitRecord, want: TraitMethodDef, fidx: i64) -> String uses [Alloc] {
     if fidx < 0 {
@@ -1049,15 +1096,24 @@ fn chk_other_signature(prog: Program, r: ImplTraitRecord, want: TraitMethodDef, 
     if f.param_len != want.param_len {
         return f"E_TRAIT_SIGNATURE: '{shown}' takes {f.param_len} parameters with self, but the trait {r.trait_name} says {want.param_len}"
     }
+    if chk_has_cap(f.uses_caps, "Async") != chk_has_cap(want.uses_caps, "Async") {
+        return f"E_TRAIT_SIGNATURE: '{shown}' has {if chk_has_cap(f.uses_caps, "Async") { "" } else { "no " }}'uses [Async]', and in the trait {r.trait_name} it is not so"
+    }
     let self_ty = if f.param_len > 0 { tc_ty(prog, prog.params[usize.from_i64(f.param_start)].ty) } else { r.type_name }
     let known = chk_collect_tparams(prog, f.tp_start, f.tp_len)
+    let mut names = ["Self".to_string()]
+    let mut tys = [self_ty]
+    for (item, ty) in r.types {
+        names.push(ast_its("Self", item))
+        tys.push(tc_ty(prog, ty))
+    }
     for i in 0..=want.param_len {
         let is_ret = i == want.param_len
         let declared = if is_ret { want.ret_ty } else { prog.params[usize.from_i64(want.param_start + i)].ty }
         let have = tc_ty(prog, if is_ret { f.ret_ty } else { prog.params[usize.from_i64(f.param_start + i)].ty })
-        let need = tc_subst(tc_ty(prog, declared), ["Self"], [self_ty])
+        let need = tc_subst(tc_ty(prog, declared), names, tys)
         // The type parameters of a trait or of its method have names of their own.
-        let is_open = need != have && chk_check_type_ref(prog, declared, ["Self"]) != ""
+        let is_open = need != have && chk_check_type_ref(prog, declared, names) != ""
         if need != have && !is_open {
             return f"E_TRAIT_SIGNATURE: {if is_ret { "the result" } else { f"parameter '{prog.params[usize.from_i64(f.param_start + i)].name}'" }} of '{shown}' is {tc_show(have)}, but the trait {r.trait_name} says {tc_show(need)}"
         }
@@ -2084,6 +2140,16 @@ fn chk_check_name(prog: Program, inout ctx: ChkCtx, name: str, role: i64, line: 
     }
     if role == 0 && ast_str_eq(name, "None") {
         return
+    }
+    let own = if role == 0 { chk_find_fn_idx(prog, ctx.fn_name.as_str()) } else { -1 }
+    if own >= 0 {
+        // `N` of `const N: usize`.
+        let f = prog.fns[usize.from_i64(own)]
+        for i in 0..f.tp_len {
+            if prog.type_params[usize.from_i64(f.tp_start + i)] == name && ast_is_const_bound(prog.type_bounds[usize.from_i64(f.tp_start + i)]) {
+                return
+            }
+        }
     }
     if role == 1 && (chk_is_known_named_type(prog, name) || chk_is_cap_namespace(name) || ast_str_eq(name, "Task") || cg_type_kind_from_name(name) != TypeKind.TyNamed) {
         return
@@ -3195,6 +3261,10 @@ fn chk_check_program(prog: Program, inout releases: Vec<ChkRelease>, inout errs:
             )
         }
         let tdef = prog.traits[usize.from_i64(tidx)]
+        let wrong = chk_types_of_impl(prog, irec, tdef)
+        if wrong != "" {
+            return CheckDiag(msg: wrong, line: irec.decl_line, col: irec.decl_col, file: irec.file_name)
+        }
         let mut mi: i64 = 0
         while mi < tdef.method_len {
             let tm = prog.trait_methods[usize.from_i64(tdef.method_start + mi)]

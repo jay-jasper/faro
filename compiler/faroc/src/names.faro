@@ -257,7 +257,7 @@ fn nm_bound(toks: Vec<Token>, from: usize, to: usize) -> Map<String, i64> uses [
             }
             if nm_is(toks, j, TokKind.Lt) {
                 while j < to && toks[j].kind != TokKind.Gt {
-                    if toks[j].kind == TokKind.Ident && (toks[j - 1].kind == TokKind.Lt || toks[j - 1].kind == TokKind.Comma) {
+                    if toks[j].kind == TokKind.Ident && (toks[j - 1].kind == TokKind.Lt || toks[j - 1].kind == TokKind.Comma || (toks[j - 1].kind == TokKind.Ident && toks[j - 1].text == "const")) {
                         let _ = bound.insert(toks[j].text.as_str(), 1)
                     }
                     j = j + 1
@@ -361,7 +361,7 @@ fn nm_item(toks: Vec<Token>, from: usize, to: usize, f: NmFile, table: NmTable, 
             has_methods = true
         }
         let is_variant = is_enum && depth == 1 && (prev == TokKind.LBrace || prev == TokKind.Comma || prev == TokKind.Semi)
-        let is_method = has_methods && depth > 0 && prev == TokKind.KwFn
+        let is_method = has_methods && depth > 0 && (prev == TokKind.KwFn || (depth == 1 && prev == TokKind.Ident && toks[i - 1].text == "type"))
         if k != TokKind.Ident || prev == TokKind.Dot || prev == TokKind.At || nm_is(toks, i + 1, TokKind.Colon) && !nm_is_static_name(toks, i, from) || is_variant || is_method || tc_lookup(bound, t.text.as_str()) >= 0 {
             out.push(t)
             i = i + 1

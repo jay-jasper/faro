@@ -176,6 +176,8 @@ pub struct TraitDef {
     pub is_cap: bool,
     pub method_start: i64,
     pub method_len: i64,
+    // Each `type Item: Bound` in it: its name, and the traits that it needs, separated by commas.
+    pub types: Vec<(String, String)>,
     pub file_name: String,
     pub decl_line: i64,
     pub decl_col: i64,
@@ -184,6 +186,11 @@ pub struct TraitDef {
 pub struct ImplTraitRecord {
     pub trait_name: String,
     pub type_name: String,
+    // The type with its parameters, whose names are in `tparams`.
+    pub self_ty: TypeRef,
+    pub tparams: Vec<String>,
+    // Each `type Item = T` in it.
+    pub types: Vec<(String, TypeRef)>,
     pub fn_start: i64,
     pub fn_len: i64,
     pub file_name: String,
@@ -417,6 +424,65 @@ pub fn type_ref_elem(kind: TypeKind, name: str, elem_name: str, elem_kind: TypeK
         sig_len: 0,
         array_len: 0,
     )
+}
+
+// The type parameter that stands for `T.Item`, and between its two names in it.
+pub fn ast_its(owner: str, item: str) -> String uses [Alloc] {
+    return String.concat([owner, "__its_", item])
+}
+
+// `text` as it is written in the source, with `T.Item` for the type parameter that stands for it.
+pub fn ast_show_its(text: str) -> String uses [Alloc] {
+    if !text.contains("__its_") {
+        return text.to_string()
+    }
+    let mut sb = StringBuilder.new()
+    let mut i: usize = 0
+    while i < text.len() {
+        if text.slice(i, text.len()).starts_with("__its_") {
+            sb.push_str(".")
+            i = i + 6
+        } else {
+            sb.push_byte(text.byte_at(i))
+            i = i + 1
+        }
+    }
+    return sb.finish()
+}
+
+// The bound of a type parameter that stands for a number: `const N: usize`.
+pub fn ast_is_const_bound(bound: str) -> bool {
+    return bound.starts_with("const ")
+}
+
+// The type parameters `start..start + len` as they are written, or empty.
+pub fn ast_tparams_shown(prog: Program, start: i64, len: i64, with_bounds: bool) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    for i in 0..len {
+        let name = prog.type_params[usize.from_i64(start + i)]
+        let bound = prog.type_bounds[usize.from_i64(start + i)]
+        if name.contains("__its_") {
+            continue
+        }
+        sb.push_str(if sb.len() == 0 { "<" } else { ", " })
+        if ast_is_const_bound(bound) {
+            sb.push_str(String.concat(["const ", name, ": ", bound.slice(6, bound.len())]))
+        } else {
+            sb.push_str(name)
+            if with_bounds && bound.len() > 0 {
+                sb.push_str(": ")
+                for k in 0..bound.len() {
+                    if bound.byte_at(k) == 0x2C {
+                        sb.push_str(" + ")
+                    } else {
+                        sb.push_byte(bound.byte_at(k))
+                    }
+                }
+            }
+        }
+    }
+    sb.push_str(if sb.len() > 0 { ">" } else { "" })
+    return sb.finish()
 }
 
 // The file name of code that the compiler itself writes.
@@ -977,17 +1043,7 @@ pub fn ast_fn_shown(prog: Program, f: FnDef) -> String uses [Alloc] {
     let owner = ast_method_owner(prog, name)
     let mut sb = StringBuilder.new()
     sb.push_str(if owner > 0 { name.slice(0, owner) } else { name })
-    for i in 0..f.tp_len {
-        sb.push_str(if i == 0 { "<" } else { ", " })
-        sb.push_str(prog.type_params[usize.from_i64(f.tp_start + i)].as_str())
-        let bound = prog.type_bounds[usize.from_i64(f.tp_start + i)]
-        if bound.len() > 0 {
-            sb.push_str(String.concat(": ", bound.as_str()).as_str())
-        }
-    }
-    if f.tp_len > 0 {
-        sb.push_str(">")
-    }
+    sb.push_str(ast_tparams_shown(prog, f.tp_start, f.tp_len, true))
     if owner > 0 {
         sb.push_str(String.concat(".", name.slice(owner + 2, name.len())).as_str())
     }
@@ -1005,5 +1061,5 @@ pub fn ast_fn_shown(prog: Program, f: FnDef) -> String uses [Alloc] {
     if f.ret_ty.kind != TypeKind.TyUnit {
         sb.push_str(String.concat(" -> ", ast_type_human_name(prog, f.ret_ty).as_str()).as_str())
     }
-    return sb.finish()
+    return ast_show_its(sb.finish())
 }

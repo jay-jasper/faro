@@ -401,7 +401,7 @@ fn main() { }
 
 ## E_MISSING_TRAIT_METHOD
 
-An `impl Trait for Type` has all methods of the trait. It can leave out those that the trait writes itself.
+An `impl Trait for Type` has all methods of the trait. It can leave out those that the trait writes itself. It also says what each `type` of the trait is, as in `type Item = i64`.
 
 Wrong:
 
@@ -1146,7 +1146,7 @@ fn main() { }
 
 ## E_TYPE_ARGS
 
-A generic type gets as many types in `<...>` as it has parameters.
+A generic type gets as many types in `<...>` as it has parameters. For `const N: usize` it gets a number, a constant or another constant parameter, and the length of an array is one of these too.
 
 Wrong:
 

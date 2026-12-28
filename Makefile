@@ -490,6 +490,12 @@ test-http: build/faroc
 	@mkdir -p build
 	./build/faroc build --rt runtime -o build/http_server tools/http_server
 	python3 tools/http_test.py ./build/http_server
+ifneq ($(OS),Windows_NT)
+	./build/faroc emit-c -o build/lookup_test.c tools/lookup_test.faro
+	$(CC) $(CFLAGS) -Iruntime -Dgetaddrinfo=faro_test_getaddrinfo -c runtime/faro_rt.c -o build/lookup_rt.o
+	$(CC) $(CFLAGS) -Iruntime build/lookup_test.c build/lookup_rt.o tools/lookup_test.c -pthread $(LDLIBS) -o build/lookup_test
+	./build/lookup_test
+endif
 
 test-tls: build/faroc
 	@mkdir -p build

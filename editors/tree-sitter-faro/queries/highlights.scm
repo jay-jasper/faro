@@ -109,6 +109,8 @@
 (trait_item name: (identifier) @type)
 (cap_item name: (identifier) @type)
 (type_item name: (identifier) @type)
+
+(associated_type name: (identifier) @type)
 (enum_variant name: (identifier) @constant)
 (const_item name: (identifier) @constant)
 (static_item name: (identifier) @constant)

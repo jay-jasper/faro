@@ -149,6 +149,29 @@ assert places == [(SHAPES_URI, *at(SHAPES, "fn norm", "norm")), (APP_URI, *at(AP
                   (SHAPES_URI, *at(SHAPES, "pub struct Point", "x")), (SHAPES_URI, *at(SHAPES, "fn origin", "origin")),
                   (APP_URI, *at(APP, "let mut x", "x"))], places
 
+# The type that a trait leaves open goes by its name in the source.
+OPEN = """trait Source {
+    type Item
+    fn next(inout self) -> Option<Self.Item>
+}
+fn all<S: Source, const N: usize>(s: S, k: [i64; N]) -> Vec<S.Item> uses [Alloc] {
+    let mut from = s
+    let mut out: Vec<S.Item> = []
+    for x in from { out.push(x) }
+    let size = N
+    assert(size == N)
+    return out
+}
+"""
+got = session([("hover", *at(OPEN, "for x", "x"), {}), ("hover", *at(OPEN, "let mut out", "out"), {}),
+               ("hover", *at(OPEN, "let size", "size"), {}), ("hover", *at(OPEN, "fn all", "all"), {}),
+               ("completion", *at(OPEN, "for x", "push"), {})], OPEN)
+assert got[0] == [], got[0]
+texts = [h["contents"]["value"] for h in got[1:5]]
+assert "let x: S.Item" in texts[0] and "let out: Vec<S.Item>" in texts[1] and "let size: usize" in texts[2], texts
+assert "fn all<S: Source, const N: usize>(s: S, k: [i64; N]) -> Vec<S.Item>" in texts[3], texts
+assert labels(got[5])["push"] == "(S.Item)", got[5]
+
 # Lines as they are while someone types them; most break the syntax.
 got = complete("    return p.")
 assert got.keys() == {"x", "y", "norm"} and got["x"] == "i64", got

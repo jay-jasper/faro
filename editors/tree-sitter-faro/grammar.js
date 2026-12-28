@@ -341,6 +341,7 @@ module.exports = grammar({
     type_parameter: ($) =>
       choice(
         seq('cap', field('name', $.identifier)),
+        seq('const', field('name', $.identifier), ':', field('type', $._type)),
         seq(
           field('name', $.identifier),
           optional(field('bounds', $.trait_bounds)),
@@ -464,7 +465,10 @@ module.exports = grammar({
       ),
 
     trait_body: ($) =>
-      seq('{', repeat(choice(seq(choice($.function_signature_item, $.function_item), optional(';')), ';')), '}'),
+      seq('{', repeat(choice(seq(choice($.function_signature_item, $.function_item, $.associated_type), optional(';')), ';')), '}'),
+
+    associated_type: ($) =>
+      seq('type', field('name', $.identifier), optional(field('bounds', $.trait_bounds))),
 
     impl_item: ($) =>
       seq(
@@ -596,7 +600,7 @@ module.exports = grammar({
     generic_type: ($) =>
       seq(field('type', $._type_path), field('type_arguments', $.type_arguments)),
 
-    type_arguments: ($) => seq('<', commaSep1Trailing($._type), '>'),
+    type_arguments: ($) => seq('<', commaSep1Trailing(choice($._type, $.integer_literal)), '>'),
 
     // -------------------------------------------------------------------------
     // Statements & Blocks

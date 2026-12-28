@@ -1,0 +1,165 @@
+trait Source {
+    type Item
+    fn next(inout self) -> Option<Self.Item>
+    fn count(inout self) -> i64 {
+        let mut n: i64 = 0
+        while self.next().is_some() { n = n + 1 }
+        return n
+    }
+}
+
+struct Upto { at: i64, end: i64 }
+impl Source for Upto {
+    type Item = i64
+    fn next(inout self) -> Option<Self.Item> {
+        if self.at >= self.end { return None }
+        self.at = self.at + 1
+        return Some(self.at)
+    }
+}
+
+struct Words { all: Vec<String>, at: usize }
+impl Source for Words {
+    type Item = String
+    fn next(inout self) -> Option<String> {
+        if self.at >= self.all.len() { return None }
+        self.at = self.at + 1
+        return Some(self.all[self.at - 1])
+    }
+}
+
+struct Take<S> { src: S, left: i64 }
+impl<S: Source> Source for Take<S> {
+    type Item = S.Item
+    fn next(inout self) -> Option<S.Item> {
+        if self.left <= 0 { return None }
+        self.left = self.left - 1
+        return self.src.next()
+    }
+}
+
+struct Peek<S, T> { src: S, head: Option<T> }
+fn peek<S: Source>(take s: S) -> Peek<S, S.Item> {
+    let mut src = s
+    let head = src.next()
+    return Peek(src: src, head: head)
+}
+
+fn all<S: Source>(s: S) -> Vec<S.Item> uses [Alloc] {
+    let mut src = s
+    let mut out: Vec<S.Item> = []
+    for x in src { out.push(x) }
+    return out
+}
+
+fn each<S: Source>(s: S, f: fn(S.Item)) {
+    let mut src = s
+    while true {
+        match src.next() {
+            Some(x) => f(x),
+            None => return,
+        }
+    }
+}
+
+fn first_or<S: Source>(s: S, other: S.Item) -> S.Item {
+    let mut src = s
+    return match src.next() { Some(x) => x, None => other }
+}
+
+fn map_all<S: Source, R>(s: S, f: fn(S.Item) -> R) -> Vec<R> uses [Alloc] {
+    let mut out: Vec<R> = []
+    each(s, |x| { let _ = f(x) })
+    for x in all(s) { out.push(f(x)) }
+    return out
+}
+
+@test
+fn test_types_of_traits() {
+    assert_eq(all(Upto(at: 0, end: 5)).to_string(), "[1, 2, 3, 4, 5]")
+    let w = Words(all: ["a", "bc", "d"], at: 0)
+    assert_eq(all(w).to_string(), "[\"a\", \"bc\", \"d\"]")
+    assert_eq(all(Take(src: Take(src: Upto(at: 3, end: 50), left: 9), left: 3)).to_string(), "[4, 5, 6]")
+    assert_eq(peek(Upto(at: 6, end: 9)).head.to_string(), "Some(7)")
+    assert_eq(first_or(Upto(at: 1, end: 1), 77), 77)
+    assert_eq(first_or(w, "zz"), "a")
+    assert_eq(map_all(w, |x| x.len()).to_string(), "[1, 2, 1]")
+    let mut t = Take(src: Upto(at: 0, end: 12), left: 3)
+    assert_eq(t.count(), 3)
+}
+
+trait Show { fn show(self) -> String uses [Alloc] }
+impl Show for i64 { fn show(self) -> String uses [Alloc] { return f"<{self}>" } }
+
+pub trait Shown {
+    type Item: Show
+    fn next(inout self) -> Option<Self.Item>
+    fn rest(inout self) -> Vec<Self.Item> uses [Alloc] {
+        let mut out: Vec<Self.Item> = []
+        while true {
+            match self.next() { Some(x) => out.push(x), None => return out }
+        }
+        return out
+    }
+}
+pub struct Steps { at: i64, end: i64 }
+impl Shown for Steps {
+    type Item = i64
+    fn next(inout self) -> Option<i64> {
+        if self.at >= self.end { return None }
+        self.at = self.at + 1
+        return Some(self.at)
+    }
+}
+struct Holder<S> { src: S, n: i64 }
+impl<S: Shown> Holder<S> {
+    fn one(inout self) -> S.Item {
+        self.n = self.n + 1
+        match self.src.next() { Some(x) => return x, None => panic("empty") }
+    }
+    fn many(inout self, k: i64) -> Vec<S.Item> uses [Alloc] {
+        let mut out: Vec<S.Item> = []
+        for _ in 0..k { out.push(self.one()) }
+        return out
+    }
+}
+fn show_all<S: Shown>(s: S) -> String uses [Alloc] {
+    let mut src = s
+    let mut sb = StringBuilder.new()
+    for x in src { sb.push_str(x.show()) }
+    return sb.finish()
+}
+fn total<S: Shown>(s: S, zero: S.Item) -> S.Item {
+    let mut src = s
+    let mut t = zero
+    for x in src { t = t + x }
+    return t
+}
+fn counts<S: Shown>(s: S) -> Map<S.Item, i64> uses [Alloc] {
+    let mut src = s
+    let mut m: Map<S.Item, i64> = Map.new()
+    for x in src {
+        let old = match m.get(x) { Some(n) => n, None => 0 }
+        let _ = m.insert(x, old + 1)
+    }
+    return m
+}
+fn biggest<S: Shown>(s: S, first: S.Item, less: fn(S.Item, S.Item) -> bool) -> S.Item {
+    let mut src = s
+    let mut best = first
+    for x in src { if less(best, x) { best = x } }
+    return best
+}
+@test
+fn test_types_of_traits_with_bounds() {
+    let u = Steps(at: 0, end: 4)
+    let mut h = Holder(src: u, n: 0)
+    assert_eq(h.one(), 1)
+    assert_eq(h.many(2).to_string(), "[2, 3]")
+    assert_eq(show_all(u), "<1><2><3><4>")
+    assert_eq(total(u, 0), 10)
+    assert_eq(counts(u).len(), 4)
+    assert_eq(biggest(u, 0, |a, b| a < b), 4)
+    let mut v = u
+    assert_eq(v.rest().to_string(), "[1, 2, 3, 4]")
+}
