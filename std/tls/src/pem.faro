@@ -1,0 +1,260 @@
+// Certificates and keys as texts (PEM), and the little of ASN.1 (DER) to put a key into the forms that
+// the systems want.
+struct TlsKey {
+    // PKCS #8.
+    whole: Vec<u8>,
+    // What is inside: PKCS #1 for RSA; for an elliptic curve the point and then the number.
+    inner: Vec<u8>,
+    is_curve: bool,
+}
+
+fn tls_base64_value(b: u8) -> i64 {
+    return match b {
+        0x41..=0x5A => i64.from_u8(b) - 0x41,
+        0x61..=0x7A => i64.from_u8(b) - 0x61 + 26,
+        0x30..=0x39 => i64.from_u8(b) - 0x30 + 52,
+        0x2B => 62,
+        0x2F => 63,
+        _ => -1,
+    }
+}
+
+fn tls_base64(text: str) -> Option<Vec<u8>> uses [Alloc] {
+    let mut out: Vec<u8> = []
+    let mut held: i64 = 0
+    let mut bits: i64 = 0
+    let mut is_over = false
+    for b in text.bytes() {
+        if b == 0x3D {
+            is_over = true
+        } else if b > 0x20 {
+            let value = tls_base64_value(b)
+            if value < 0 || is_over {
+                return None
+            }
+            held = held * 64 + value
+            bits = bits + 6
+            if bits >= 8 {
+                bits = bits - 8
+                let mut unit: i64 = 1
+                for _ in 0..bits {
+                    unit = unit * 2
+                }
+                out.push(u8.from_i64(held / unit))
+                held = held % unit
+            }
+        }
+    }
+    return Some(out)
+}
+
+// The first block with this name at or after `from`, and where the text goes on.
+fn tls_pem_block(text: str, name: str, inout from: usize) -> Option<Vec<u8>> uses [Alloc] {
+    let begin = f"-----BEGIN {name}-----"
+    let end = f"-----END {name}-----"
+    let start = tls_find(text.slice(from, text.len()), begin)
+    if from + start == text.len() {
+        return None
+    }
+    let inside = from + start + begin.len()
+    let len = tls_find(text.slice(inside, text.len()), end)
+    if inside + len == text.len() {
+        return None
+    }
+    from = inside + len + end.len()
+    return tls_base64(text.slice(inside, inside + len))
+}
+
+// Where `word` begins, or the length of the text.
+fn tls_find(text: str, word: str) -> usize {
+    let mut at: usize = 0
+    while at + word.len() <= text.len() {
+        let mut same: usize = 0
+        while same < word.len() && text.byte_at(at + same) == word.byte_at(same) {
+            same = same + 1
+        }
+        if same == word.len() {
+            return at
+        }
+        at = at + 1
+    }
+    return text.len()
+}
+
+// Where the value of the element at `at` is, or None if it does not fit into the bytes.
+fn tls_der_value(der: Vec<u8>, at: usize, tag: u8) -> Option<(usize, usize)> {
+    if at + 2 > der.len() || der[at] != tag {
+        return None
+    }
+    let mut from = at + 2
+    let mut len = usize.from_u8(der[at + 1])
+    if len > 0x84 || len == 0x80 {
+        return None
+    }
+    if len > 0x80 {
+        let count = len - 0x80
+        if from + count > der.len() {
+            return None
+        }
+        len = 0
+        for i in 0..count {
+            len = len * 256 + usize.from_u8(der[from + i])
+        }
+        from = from + count
+    }
+    if len > der.len() - from {
+        return None
+    }
+    return Some((from, from + len))
+}
+
+fn tls_der_wrap(tag: u8, parts: Vec<Vec<u8>>) -> Vec<u8> uses [Alloc] {
+    let mut len: usize = 0
+    for part in parts {
+        len = len + part.len()
+    }
+    let mut out = [tag]
+    if len < 0x80 {
+        out.push(u8.from_usize(len))
+    } else {
+        let mut size: Vec<u8> = []
+        let mut rest = len
+        while rest > 0 {
+            size.push(u8.from_usize(rest % 256))
+            rest = rest / 256
+        }
+        out.push(0x80 + u8.from_usize(size.len()))
+        for i in 0..size.len() {
+            out.push(size[size.len() - 1 - i])
+        }
+    }
+    for part in parts {
+        for b in part {
+            out.push(b)
+        }
+    }
+    return out
+}
+
+fn tls_part(bytes: Vec<u8>, from: usize, to: usize) -> Vec<u8> uses [Alloc] {
+    let mut out: Vec<u8> = []
+    for i in from..to {
+        out.push(bytes[i])
+    }
+    return out
+}
+
+// All certificates in the text, one after the other; empty if there is none or one is broken.
+fn tls_certs(pem: str) -> Vec<u8> uses [Alloc] {
+    let mut out: Vec<u8> = []
+    let mut from: usize = 0
+    let mut last = pem.len()
+    while from != last {
+        last = from
+        match tls_pem_block(pem, "CERTIFICATE", inout from) {
+            Some(der) => {
+                // The end of each has to be clear from its bytes.
+                match tls_der_value(der, 0, 0x30) {
+                    Some((_, end)) => {
+                        if end != der.len() {
+                            return []
+                        }
+                    },
+                    None => return [],
+                }
+                for b in der {
+                    out.push(b)
+                }
+            },
+            None => {
+                if from != last {
+                    return []
+                }
+            },
+        }
+    }
+    return out
+}
+
+// The key of an elliptic curve (RFC 5915) as the point and the number, and the curve if it is there.
+fn tls_curve_key(der: Vec<u8>) -> Option<(Vec<u8>, Vec<u8>)> uses [Alloc] {
+    let (from, end) = tls_der_value(der, 0, 0x30)?
+    let (_, after_version) = tls_der_value(der, from, 0x02)?
+    let (number, after_number) = tls_der_value(der, after_version, 0x04)?
+    let mut inner: Vec<u8> = []
+    let mut curve: Vec<u8> = []
+    let mut at = after_number
+    while at < end {
+        let tag = der[at]
+        let (value, next) = tls_der_value(der, at, tag)?
+        if tag == 0xA0 {
+            curve = tls_part(der, value, next)
+        } else if tag == 0xA1 {
+            let (bits, bits_end) = tls_der_value(der, value, 0x03)?
+            // The first byte counts the bits that are left over.
+            inner = tls_part(der, bits + 1, bits_end)
+        }
+        at = next
+    }
+    if inner.is_empty() {
+        return None
+    }
+    for i in number..after_number {
+        inner.push(der[i])
+    }
+    return Some((inner, curve))
+}
+
+fn tls_key_whole(der: Vec<u8>) -> Option<TlsKey> uses [Alloc] {
+    let curve_id: Vec<u8> = [0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+    let (from, _) = tls_der_value(der, 0, 0x30)?
+    let (_, after_version) = tls_der_value(der, from, 0x02)?
+    let (kind, after_kind) = tls_der_value(der, after_version, 0x30)?
+    let (value, value_end) = tls_der_value(der, after_kind, 0x04)?
+    let held = tls_part(der, value, value_end)
+    let is_curve = after_kind - kind >= curve_id.len() && tls_part(der, kind, kind + curve_id.len()) == curve_id
+    if !is_curve {
+        return Some(TlsKey(whole: der, inner: held, is_curve: false))
+    }
+    let (inner, _) = tls_curve_key(held)?
+    return Some(TlsKey(whole: der, inner: inner, is_curve: true))
+}
+
+fn tls_key(pem: str) -> Result<TlsKey, String> uses [Alloc] {
+    if pem.contains("ENCRYPTED") {
+        return Err("the key has a password; 'openssl pkey' takes it off")
+    }
+    let version: Vec<u8> = [0x02, 0x01, 0x00]
+    let mut from: usize = 0
+    let mut found: Option<TlsKey> = None
+    match tls_pem_block(pem, "PRIVATE KEY", inout from) {
+        Some(der) => { found = tls_key_whole(der) },
+        None => {},
+    }
+    from = 0
+    match tls_pem_block(pem, "RSA PRIVATE KEY", inout from) {
+        Some(der) => {
+            // "RSA", with nothing more to say about it.
+            let kind: Vec<u8> = [0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00]
+            found = tls_key_whole(tls_der_wrap(0x30, [version, kind, tls_der_wrap(0x04, [der])]))
+        },
+        None => {},
+    }
+    from = 0
+    match tls_pem_block(pem, "EC PRIVATE KEY", inout from) {
+        Some(der) => {
+            match tls_curve_key(der) {
+                Some((_, curve)) => {
+                    let kind = tls_der_wrap(0x30, [[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01], curve])
+                    found = tls_key_whole(tls_der_wrap(0x30, [version, kind, tls_der_wrap(0x04, [der])]))
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    return match found {
+        Some(key) => Ok(key),
+        None => Err("there is no key in the PEM text, or it is broken"),
+    }
+}

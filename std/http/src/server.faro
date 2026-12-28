@@ -1,4 +1,4 @@
-// A server for HTTP/1.1 and HTTP/2 (without TLS, "h2c with prior knowledge"). Each connection, and each
+// A server for HTTP/1.1 and HTTP/2; `https_listen` in `std/tls` makes one with TLS. Each connection, and each
 // request of HTTP/2, is a task of one thread. For more threads, give each a call of `http_serve` with
 // the same server.
 pub struct HttpLimits {
@@ -42,10 +42,14 @@ pub fn http_default_limits() -> HttpLimits {
 
 // Listens on an address such as "127.0.0.1" or "0.0.0.0". Port 0 takes a free one.
 pub fn http_listen(host: str, port: i32, limits: HttpLimits) -> Result<HttpServer, IoErr> uses [Alloc, Net] {
-    let fd = Net.tcp_listen(host, port)?
+    return Ok(http_listen_on(Net.tcp_listen(host, port)?, limits))
+}
+
+// A server on a listener that is there already, for example one with TLS. `http_close` closes it.
+pub fn http_listen_on(fd: i32, limits: HttpLimits) -> HttpServer uses [Alloc, Net] {
     // So that `accept` comes back to look at `stopping`.
     let _ = Net.tcp_set_timeout_ms(fd, 200)
-    return Ok(HttpServer(fd: fd, limits: limits, stopping: AtomicI64.new(0)))
+    return HttpServer(fd: fd, limits: limits, stopping: AtomicI64.new(0))
 }
 
 pub fn http_port(server: HttpServer) -> i32 uses [Net] {
@@ -137,7 +141,7 @@ fn http_connection(server: HttpServer, handler: fn(inout HttpExchange), fd: i32,
             h2_connection(server, handler, inout b, cell).await
             break
         }
-        let req = http_parse_request(head.as_str())
+        let req = http_parse_request_head(head.as_str())
         let mut x = http_exchange(req, b)
         status = http_check(req, inout x)
         if status > 0 {

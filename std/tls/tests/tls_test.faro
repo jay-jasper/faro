@@ -33,90 +33,289 @@ fn test_https_rejects_non_https_without_network() {
     assert(resp_empty_host.status == 0)
 }
 
-@test
-fn test_tls_parse_curl_output_unit() {
-    let r1 = tls_parse_curl_output("{\"hello\":\"world\"}\n200")
-    assert(r1.ok)
-    assert(r1.status == 200)
-    assert(r1.body.as_str().eq("{\"hello\":\"world\"}"))
-    assert(r1.error.is_empty())
-
-    let r2 = tls_parse_curl_output("line1\nline2\n201\n")
-    assert(r2.ok)
-    assert(r2.status == 201)
-    assert(r2.body.as_str().eq("line1\nline2"))
-
-    let r3 = tls_parse_curl_output("\n204")
-    assert(r3.ok)
-    assert(r3.status == 204)
-    assert(r3.body.is_empty())
-}
-
-@test
-fn test_tls_live_x509_cert_generation_and_subject_inspection() {
-    let tmp_base = Env.temp_dir()
-    let rid = Rand.u64()
-
-    let mut prefix_sb = StringBuilder.new()
-    prefix_sb.push_str(tmp_base.as_str())
-    if tmp_base.len() > 0 && tmp_base.as_str().byte_at(tmp_base.len() - 1) != 0x2F {
-        prefix_sb.push_byte(0x2F)
+// Makes a certificate that signs itself and is good for one day. `common_name` is a name or an address.
+fn run_openssl(cert_path: str, key_path: str, common_name: str) -> bool uses [Alloc, Process] {
+    let mut is_address = true
+    for b in common_name.bytes() {
+        is_address = is_address && (b == 0x2E || (b >= 0x30 && b <= 0x39))
     }
-    prefix_sb.push_str("faro_tls_test_")
-    prefix_sb.push_str(rid.to_string().as_str())
-    let prefix = prefix_sb.finish()
-
-    let cert_path = String.concat([prefix.as_str(), ".crt"])
-    let key_path = String.concat([prefix.as_str(), ".key"])
-
-    if Fs.exists(cert_path.as_str()) {
-        let _ = Fs.remove_file(cert_path.as_str())
-    }
-    if Fs.exists(key_path.as_str()) {
-        let _ = Fs.remove_file(key_path.as_str())
-    }
-
-    let ok = tls_generate_self_signed_cert(cert_path.as_str(), key_path.as_str(), "faro.local")
-    assert(ok)
-    assert(Fs.exists(cert_path.as_str()))
-    assert(Fs.exists(key_path.as_str()))
-
-    let subj = tls_inspect_cert_subject(cert_path.as_str())
-    assert(subj.as_str().contains("faro.local"))
-
-    match Fs.remove_file(cert_path.as_str()) {
-        Ok(_) => {},
-        Err(_) => assert(false),
-    }
-    match Fs.remove_file(key_path.as_str()) {
-        Ok(_) => {},
-        Err(_) => assert(false),
+    let args = [
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key_path, "-out", cert_path, "-days", "1",
+        "-subj", f"/CN={common_name}", "-addext", f"subjectAltName={if is_address { "IP" } else { "DNS" }}:{common_name}",
+        "-addext", "extendedKeyUsage=serverAuth",
+    ]
+    match Process.exec("openssl", args) {
+        Ok(out) => return out.code == 0,
+        Err(_) => return false,
     }
 }
 
+struct TestCert {
+    cert: String,
+    key: String,
+}
+
+fn make_cert(name: str) -> TestCert uses [Alloc, Env, Fs, Process, Rand] {
+    let base = f"{Env.temp_dir()}/faro_tls_{Rand.u64()}"
+    let (cert, key) = (f"{base}.crt", f"{base}.key")
+    assert(run_openssl(cert, key, name))
+    let mut made = TestCert(cert: "", key: "")
+    match Fs.read_to_string(cert) { Ok(text) => { made.cert = text }, Err(_) => assert(false) }
+    match Fs.read_to_string(key) { Ok(text) => { made.key = text }, Err(_) => assert(false) }
+    let _ = Fs.remove_file(cert)
+    let _ = Fs.remove_file(key)
+    return made
+}
+
+fn read_some(fd: i32, len: usize) -> String uses [Alloc, Async, Net] {
+    let mut out = StringBuilder.new()
+    while out.len() < len {
+        match tcp_read_chunk(fd, 65536) {
+            Ok(part) => {
+                if part.is_empty() {
+                    return "too little"
+                }
+                out.push_str(part)
+            },
+            Err(_) => return "an error",
+        }
+    }
+    return out.finish()
+}
+
+// With `Async`, so that a task with it takes turns with the others.
+fn read_all(fd: i32) -> String uses [Alloc, Async, Net] {
+    let mut out = StringBuilder.new()
+    while true {
+        match tcp_read_chunk(fd, 65536) {
+            Ok(part) => {
+                if part.is_empty() {
+                    return out.finish()
+                }
+                out.push_str(part)
+            },
+            Err(_) => return "an error",
+        }
+    }
+    return ""
+}
+
+fn try_connect(port: i32, roots: str) -> String uses [Alloc, Async, Net] {
+    return why_not(tls_connect("127.0.0.1", port, roots))
+}
+
+// Whether reading from the next connection gives an error.
+fn accept_error(listener: i32) -> bool uses [Alloc, Async, Net] {
+    match tcp_accept(listener) {
+        Ok(fd) => {
+            let is_error = match tcp_read_chunk(fd, 10) { Ok(_) => false, Err(_) => true }
+            tcp_close(fd)
+            return is_error
+        },
+        Err(_) => return false,
+    }
+}
+
+fn why_not(r: Result<i32, String>) -> String {
+    return match r { Ok(_) => "it worked", Err(why) => why }
+}
+
 @test
-fn test_tls_parse_broken_curl_output() {
-    assert(tls_parse_curl_output("301").ok && tls_parse_curl_output("301").status == 301)
-    for bad in ["", "2000", "abc", "body\n", "body\n20x", "body\n099", "body\n600"] {
-        let r = tls_parse_curl_output(bad)
-        assert(!r.ok && r.error.len() > 0)
+fn test_https_split() uses [Alloc] {
+    assert(https_split("https://a.b/c?d=1#e") == Some(("a.b", 443, "/c?d=1")))
+    assert(https_split("https://a.b:8443") == Some(("a.b", 8443, "/")))
+    assert(https_split("https://a.b?x") == Some(("a.b", 443, "/?x")))
+    for bad in ["https://a.b:0/", "https://a.b:65536/", "https://a.b:99999999999999999999/", "https://a.b:8a/", "https://me:pw@a.b/"] {
+        assert(https_split(bad).is_none())
     }
 }
 
 @test
-fn test_https_errors() uses [Alloc, Process] {
+fn test_pem_that_is_no_pem() uses [Alloc, Net] {
+    assert(tls_certs("").is_empty() && tls_certs("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----").is_empty())
+    assert(tls_certs("-----BEGIN CERTIFICATE-----\nMAA=").is_empty())
+    assert(tls_certs("-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----") == [0x30, 0x00])
+    // One byte more than the length says, one less, a sign that is not base64.
+    for bad in ["MAAA", "MAE=", "M*A="] {
+        assert(tls_certs(f"-----BEGIN CERTIFICATE-----\n{bad}\n-----END CERTIFICATE-----").is_empty())
+    }
+    assert(why_not(tls_connect("127.0.0.1", 1, "no PEM")).contains("no certificate to trust"))
+    assert(why_not(tls_listen("127.0.0.1", 0, "", "")).contains("no certificate"))
+    let good = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----"
+    assert(why_not(tls_listen("127.0.0.1", 0, good, "")).contains("no key"))
+    assert(why_not(tls_listen("127.0.0.1", 0, good, "-----BEGIN ENCRYPTED PRIVATE KEY-----")).contains("password"))
+    for name in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+        for bad in ["", "MAA=", "MAMCAQA=", "MIQ=", "MP8="] {
+            assert(why_not(tls_listen("127.0.0.1", 0, good, f"-----BEGIN {name}-----\n{bad}\n-----END {name}-----")) != "it worked")
+        }
+    }
+    // The system does not take a certificate that is only an empty list.
+    assert(why_not(tls_connect("127.0.0.1", 1, good)) != "it worked")
+}
+
+@test
+fn test_tls_both_ways() uses [Alloc, Async, Env, Fs, Net, Process, Rand] {
+    let made = make_cert("127.0.0.1")
+    let mut listener: i32 = -1
+    match tls_listen("127.0.0.1", 0, made.cert, made.key) { Ok(fd) => { listener = fd }, Err(why) => panic(why) }
+    let port = tcp_local_port(listener)
+    assert(port > 0)
+    // More than what fits into the buffers of the system, with every byte.
+    let mut big = StringBuilder.new()
+    for i in 0..300000 {
+        big.push_byte(u8.from_i64(i * 7 % 251))
+        big.push_str("0123456789")
+    }
+    let data = big.finish()
+    let mut got = ""
+    let mut back = ""
+    task.scope(|s| {
+        s.spawn(|| {
+            match tcp_accept(listener) {
+                Ok(fd) => {
+                    got = read_some(fd, data.len()).await
+                    let _ = tcp_write_all(fd, "got it")
+                    tcp_shutdown(fd, true)
+                    let _ = read_all(fd).await
+                    tcp_close(fd)
+                },
+                Err(_) => {},
+            }
+        })
+        s.spawn(|| {
+            match tls_connect("127.0.0.1", port, made.cert) {
+                Ok(fd) => {
+                    let _ = tcp_write_all(fd, data)
+                    back = read_all(fd).await
+                    tcp_close(fd)
+                },
+                Err(why) => { back = why },
+            }
+        })
+    })
+    tcp_close(listener)
+    assert_eq(back, "got it")
+    assert(got == data)
+}
+
+@test
+fn test_tls_checks_the_certificate() uses [Alloc, Async, Env, Fs, Net, Process, Rand] {
+    let made = make_cert("faro.invalid")
+    let other = make_cert("127.0.0.1")
+    let mut listener: i32 = -1
+    match tls_listen("127.0.0.1", 0, made.cert, made.key) { Ok(fd) => { listener = fd }, Err(why) => panic(why) }
+    let port = tcp_local_port(listener)
+    let mut answers: Vec<String> = []
+    let mut errors = 0
+    task.scope(|s| {
+        s.spawn(|| {
+            for _ in 0..3 {
+                if accept_error(listener).await {
+                    errors = errors + 1
+                }
+            }
+        })
+        s.spawn(|| {
+            // Unknown to the system; unknown, although others are trusted; for another name.
+            for roots in ["", other.cert.as_str(), made.cert.as_str()] {
+                answers.push(try_connect(port, roots).await)
+            }
+        })
+    })
+    tcp_close(listener)
+    for why in answers {
+        assert(why.contains("certificate"))
+    }
+    assert_eq(answers.len(), 3)
+    assert_eq(errors, 3)
+    // A key that belongs to another certificate.
+    assert(why_not(tls_listen("127.0.0.1", 0, made.cert, other.key)) != "it worked")
+}
+
+@test
+fn test_tls_with_something_else() uses [Alloc, Async, Net] {
+    // The server speaks no TLS; it ends the connection; nobody is there.
+    let mut plain: i32 = -1
+    match tcp_listen_ephemeral("127.0.0.1") { Ok(fd) => { plain = fd }, Err(_) => assert(false) }
+    let port = tcp_local_port(plain)
+    let mut answers: Vec<String> = []
+    task.scope(|s| {
+        s.spawn(|| {
+            for text in ["220 mail.example at your service\r\n", ""] {
+                match tcp_accept(plain) {
+                    Ok(fd) => {
+                        let _ = tcp_write_all(fd, text)
+                        tcp_shutdown(fd, true)
+                        let _ = read_all(fd).await
+                        tcp_close(fd)
+                    },
+                    Err(_) => {},
+                }
+            }
+        })
+        s.spawn(|| {
+            for _ in 0..2 {
+                answers.push(try_connect(port, "").await)
+            }
+        })
+    })
+    tcp_close(plain)
+    answers.push(why_not(tls_connect("127.0.0.1", port, "")))
+    assert(answers[2].contains("cannot connect"))
+    for why in answers {
+        assert(!why.is_empty() && why != "it worked")
+    }
+}
+
+@test
+fn test_https_server_and_pool() uses [Alloc, Async, Clock, Env, Fs, Net, Process, Rand] {
+    let made = make_cert("127.0.0.1")
+    let limits = http_default_limits()
+    match https_listen("127.0.0.1", 0, made.cert, made.key, limits) {
+        Ok(server) => {
+            let count = AtomicI64.new(0)
+            let mut wrong = 0
+            task.scope(|s| {
+                s.spawn(|| {
+                    http_serve(server, |inout x| {
+                        let body = match http_body(inout x, 10000000) { Ok(text) => text, Err(_) => "" }
+                        let _ = http_reply(inout x, 200, "text/plain", f"{x.method} {x.path} {body}")
+                    }).await
+                })
+                s.spawn(|| {
+                    let pool = https_pool("127.0.0.1", http_port(server), 4, made.cert)
+                    task.scope(|t| {
+                        for i in 0..20 {
+                            t.spawn(|| {
+                                let r = http_pool_send(pool, "POST", f"/{i}", [], f"body {i}", 100000).await
+                                if r.ok && r.body == f"POST /{i} body {i}" {
+                                    count.store(count.load() + 1)
+                                }
+                            })
+                        }
+                    })
+                    // The pool does not know this server.
+                    let stranger = https_pool("127.0.0.1", http_port(server), 1, "")
+                    if http_pool_get(stranger, "/").await.ok {
+                        wrong = wrong + 1
+                    }
+                    conn_pool_close(stranger)
+                    conn_pool_close(pool)
+                    http_stop(server)
+                })
+            })
+            http_close(server)
+            assert_eq(count.load(), 20)
+            assert_eq(wrong, 0)
+        },
+        Err(why) => panic(why),
+    }
+}
+
+@test
+fn test_https_errors() uses [Alloc, Net] {
     // Nothing listens on port 1.
     let refused = https_get("https://127.0.0.1:1/")
-    assert(!refused.ok && refused.error.as_str().contains("curl: (7)"))
-    // Without --globoff, curl would read the brackets as a list of URLs.
-    assert(https_get("https://127.0.0.1:1/[1-2]").error.as_str().contains("curl: (7)"))
-    assert(https_post("https://127.0.0.1:1/", "text/plain", "@/etc/hosts").error.as_str().contains("curl: (7)"))
-    assert(https_post("https://127.0.0.1:1/", "text/plain\r\nX-Other: 1", "").error.as_str().contains("content type"))
-}
-
-@test
-fn test_tls_certificate_errors() uses [Alloc, Process] {
-    assert(!tls_generate_self_signed_cert("", "k", "n") && !tls_generate_self_signed_cert("/no/such/dir/c", "/no/such/dir/k", "n"))
-    assert(!tls_generate_self_signed_cert("c", "k", "a/O=Bank") && tls_inspect_cert_subject("").len() == 0)
-    assert(tls_inspect_cert_subject("/no/such/file").len() == 0)
+    assert(!refused.ok && refused.error.contains("cannot connect to 127.0.0.1:1"))
+    assert(https_post("https://127.0.0.1:1/", "text/plain\r\nX-Other: 1", "").error.contains("content type"))
 }

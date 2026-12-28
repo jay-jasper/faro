@@ -972,10 +972,7 @@ fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, E
         cli_eprint_err("'ui_run' and 'ui_test' do not work on Android yet; 'ui_render_html' and 'ui_render_ansi' do")
         Io.exit(1)
     }
-    let system = match Process.exec("uname", ["-s"]) {
-        Ok(out) => out.stdout.trim().to_string(),
-        Err(_) => "this system",
-    }
+    let system = cli_system()
     if system == "Darwin" {
         more.files.push(cli_join_path(rt_dir, "faro_ui_macos.c"))
         more.libs.push("-framework")
@@ -1010,6 +1007,47 @@ fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, E
     Io.exit(1)
 }
 
+// Whether a line stands near the start of the C code of a program.
+fn cli_head_has(c_code: str, line: str) -> bool {
+    return c_code.slice(0, if c_code.len() < 4000 { c_code.len() } else { 4000 }).contains(line)
+}
+
+// Adds what a program with TLS needs.
+fn cli_add_tls_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, Env, Io, Process] {
+    if target.starts_with("android") {
+        cli_eprint_err("std/tls does not work on Android yet")
+        Io.exit(1)
+    }
+    if cli_is_windows(target) {
+        more.files.push(cli_join_path(rt_dir, "faro_tls_schannel.c"))
+        for lib in ["-lsecur32", "-lcrypt32", "-lncrypt"] {
+            more.libs.push(lib)
+        }
+        return
+    }
+    if target.starts_with("ios") || cli_system() == "Darwin" {
+        more.files.push(cli_join_path(rt_dir, "faro_tls_apple.c"))
+        for lib in ["Network", "Security", "CoreFoundation"] {
+            more.libs.push("-framework")
+            more.libs.push(lib)
+        }
+        return
+    }
+    more.files.push(cli_join_path(rt_dir, "faro_tls_openssl.c"))
+    if cli_system() == "Linux" {
+        // `dlopen` has a library of its own in older ones.
+        more.libs.push("-ldl")
+    }
+}
+
+// What `uname` calls the system that this runs on.
+fn cli_system() -> String uses [Alloc, Process] {
+    return match Process.exec("uname", ["-s"]) {
+        Ok(out) => out.stdout.trim().to_string(),
+        Err(_) => "this system",
+    }
+}
+
 fn cli_compile_c11_opts(
     out_c: str,
     rt_dir: str,
@@ -1031,12 +1069,17 @@ fn cli_compile_c11_opts(
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_verify.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui.h").as_str()).as_str())
     hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_ui_apple.h").as_str()).as_str())
+    hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_tls.h")))
+    hdr_sb.push_str(proj_read_or_empty(cli_join_path(rt_dir, "faro_tls_core.h")))
     let header = hdr_sb.finish()
     let mut more = cli_target_tools(target)
     let cc_version = cli_cc_version(more.cc)
     let start = proj_read_or_empty(out_c)
-    if start.slice(0, if start.len() < 4000 { start.len() } else { 4000 }).contains(CG_HAS_WINDOW) {
+    if cli_head_has(start, CG_HAS_WINDOW) {
         cli_add_ui_parts(rt_dir, target, inout more)
+    }
+    if cli_head_has(start, CG_HAS_TLS) {
+        cli_add_tls_parts(rt_dir, target, inout more)
     }
 
     let mut use_lto = release_mode
@@ -1075,22 +1118,22 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str, target: str) uses 
     rt_sb.push_str("/faro_rt.c")
     let rt_c = rt_sb.finish()
 
-    let mut obj_sb = StringBuilder.new()
-    obj_sb.push_str(out_path)
-    obj_sb.push_str(".o")
-    let obj_path = obj_sb.finish()
-
-    let mut rto_sb = StringBuilder.new()
-    rto_sb.push_str(out_path)
-    rto_sb.push_str("_rt.o")
-    let rt_obj = rto_sb.finish()
-
     let mut flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", inc_flag]
-    let tools = cli_target_tools(target)
+    let mut tools = cli_target_tools(target)
+    // An app that takes the library links what the system brings.
+    if cli_head_has(proj_read_or_empty(c_path), CG_HAS_TLS) {
+        cli_add_tls_parts(rt_dir, target, inout tools)
+    }
     for flag in tools.flags {
         flags.push(flag)
     }
-    for (from, to) in [(c_path.to_string(), obj_path), (rt_c, rt_obj)] {
+    let mut parts = [(c_path.to_string(), f"{out_path}.o"), (rt_c, f"{out_path}_rt.o")]
+    for file in tools.files {
+        parts.push((file, f"{out_path}_{parts.len()}.o"))
+    }
+    let mut join = ["rcs", out_path.to_string()]
+    for (from, to) in parts {
+        join.push(to)
         let mut args = flags
         for arg in ["-c", from, "-o", to] {
             args.push(arg)
@@ -1100,15 +1143,11 @@ fn cli_build_c11_lib(c_path: str, rt_dir: str, out_path: str, target: str) uses 
 
     let _ = Fs.remove_file(out_path)
 
-    cli_exec_checked(tools.ar, [
-            "rcs".to_string(),
-            out_path.to_string(),
-            obj_path,
-            rt_obj,
-        ], "failed to execute ar")
+    cli_exec_checked(tools.ar, join, "failed to execute ar")
 
-    let _ = Fs.remove_file(obj_path.as_str())
-    let _ = Fs.remove_file(rt_obj.as_str())
+    for (_, made) in parts {
+        let _ = Fs.remove_file(made)
+    }
 }
 
 // Functions a scalar-only backend left out: never drop one silently.

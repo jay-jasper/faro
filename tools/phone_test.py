@@ -59,7 +59,7 @@ def test_all(target, more=()):
         print(f"{SYSTEM} {pkg}: {last}" if ok else f"{SYSTEM} {pkg}: FAILED ({p.returncode})\n{p.stdout}{p.stderr}", flush=True)
         return ok
 
-    # std/tls starts curl, which phones do not have.
+    # The tests of std/tls start openssl, which phones do not have; tools/tls_test.py brings its own.
     packages = [p.parent.relative_to(ROOT) for p in sorted((ROOT / "std").glob("*/faro.toml")) if p.parent.name != "tls"]
     with ThreadPoolExecutor(3) as pool:
         if not all(list(pool.map(test, packages + [Path(p) for p in more]))):
@@ -114,8 +114,10 @@ def ios():
         skip("Xcode has no SDK for iOS")
     ios_app("ios", "iphoneos", "arm64-apple-ios15.0")
     app = ios_app("ios-sim", "iphonesimulator", "arm64-apple-ios15.0-simulator")
-    p = out(FAROC, "build", "--target=ios", "--rt", "runtime", "-o", OUT / "tls", "std/tls")
-    if p.returncode == 0 or "tls.faro:" not in p.stderr or "does not work on iOS" not in p.stderr:
+    starts = OUT / "starts.faro"
+    starts.write_text('pub fn main() uses [Alloc, Process] {\n    let _ = Process.exec("ls", [])\n}\n')
+    p = out(FAROC, "build", "--target=ios", "--rt", "runtime", "-o", OUT / "starts", starts)
+    if p.returncode == 0 or "starts.faro:" not in p.stderr or "does not work on iOS" not in p.stderr:
         sys.exit(f"ios: a program that starts others was not refused\n{p.stderr}")
     window = OUT / "Phone.app"
     shutil.rmtree(window, ignore_errors=True)
@@ -125,11 +127,14 @@ def ios():
     info |= {"CFBundleIdentifier": "org.example.faro-phone", "CFBundleName": "Phone", "CFBundleExecutable": "phone",
              "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False}}
     (window / "Info.plist").write_bytes(plistlib.dumps(info))
+    need(FAROC, "build", "--target=ios", "--rt", "runtime", "-o", OUT / "tls_phone", "tools/tls")
+    need(FAROC, "build", "--target=ios-sim", "--rt", "runtime", "-o", OUT / "tls_peer", "tools/tls")
     print("ios: the apps are built", flush=True)
     phone = started_iphone()
     if phone is None:
         skip("no simulator of an iPhone is started")
     test_all("ios-sim", ["examples/todo", "tools/ui/controls"])
+    print(need(sys.executable, "tools/tls_test.py", "xcrun", "simctl", "spawn", phone, OUT / "tls_peer", timeout=300))
     ios_start(phone, app, "org.example.faro-primes", HELLO).kill()
     run = ios_start(phone, window, "org.example.faro-phone", WINDOW)
     need("xcrun", "simctl", "io", phone, "screenshot", OUT / "window.png")

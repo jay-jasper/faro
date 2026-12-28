@@ -1,15 +1,33 @@
 // Requests over connections that stay open. Tasks and threads can share a pool.
 // An answer that is not complete has `ok: false`, as with `http_get`.
 pub fn http_pool_send(p: ConnPool, method: str, path: str, headers: Vec<HttpHeader>, body: str, max: usize) -> HttpResponse uses [Alloc, Async, Net] {
-    let mut sb = StringBuilder.new()
-    let host = conn_pool_host(p)
-    if method.len() == 0 || http_client_has_ctl_or_space(method) || path.len() == 0 || http_client_has_ctl_or_space(path) || http_client_has_bad_ctrl(host.as_str()) {
+    let raw = http_raw_request(conn_pool_host(p), method, path, headers, body)
+    if raw.is_empty() {
         return http_client_err_response()
     }
-    sb.push_str(String.concat([method, " ", path, " HTTP/1.1\r\nHost: ", host.as_str(), "\r\n"]).as_str())
+    // The server may close an idle connection just now. Then the request goes out again on a new one, but
+    // only if it does no harm twice; the others start on a new one.
+    let is_safe = method.eq("GET") || method.eq("HEAD") || method.eq("PUT") || method.eq("DELETE") || method.eq("OPTIONS")
+    let mut is_silent = false
+    if is_safe {
+        let first = http_pool_try(p, false, raw.as_str(), method, max, inout is_silent).await
+        if !is_silent {
+            return first
+        }
+    }
+    return http_pool_try(p, true, raw.as_str(), method, max, inout is_silent).await
+}
+
+// A whole request, or "" if a part of it cannot be in one.
+fn http_raw_request(host: str, method: str, path: str, headers: Vec<HttpHeader>, body: str) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    if method.len() == 0 || http_client_has_ctl_or_space(method) || path.len() == 0 || http_client_has_ctl_or_space(path) || http_client_has_bad_ctrl(host) {
+        return ""
+    }
+    sb.push_str(String.concat([method, " ", path, " HTTP/1.1\r\nHost: ", host, "\r\n"]).as_str())
     for h in headers {
         if h.name.len() == 0 || http_client_has_ctl_or_space(h.name.as_str()) || http_client_has_bad_ctrl(h.value.as_str()) {
-            return http_client_err_response()
+            return ""
         }
         sb.push_str(String.concat([h.name.as_str(), ": ", h.value.as_str(), "\r\n"]).as_str())
     }
@@ -19,18 +37,22 @@ pub fn http_pool_send(p: ConnPool, method: str, path: str, headers: Vec<HttpHead
     }
     sb.push_str("\r\n")
     sb.push_str(body)
-    let raw = sb.finish()
-    // The server may close an idle connection just now. Then the request goes out again on a new one, but
-    // only if it does no harm twice; the others start on a new one.
-    let is_safe = is_plain || method.eq("PUT") || method.eq("DELETE") || method.eq("OPTIONS")
-    let mut is_silent = false
-    if is_safe {
-        let first = http_pool_try(p, false, raw.as_str(), method, max, inout is_silent).await
-        if !is_silent {
-            return first
-        }
+    return sb.finish()
+}
+
+// One request over a connection that is there already, for example one with TLS. The caller closes it.
+pub fn http_ask(fd: i32, host: str, method: str, path: str, headers: Vec<HttpHeader>, body: str, max: usize) -> HttpResponse uses [Alloc, Net] {
+    let raw = http_raw_request(host, method, path, headers, body)
+    if raw.is_empty() {
+        return http_client_err_response()
     }
-    return http_pool_try(p, true, raw.as_str(), method, max, inout is_silent).await
+    let mut b = http_body_on(fd)
+    let mut keep = false
+    let mut is_silent = false
+    match http_pool_talk(inout b, raw, method, max, inout keep, inout is_silent) {
+        Ok(r) => return r,
+        Err(_) => return http_client_err_response(),
+    }
 }
 
 pub fn http_pool_get(p: ConnPool, path: str) -> HttpResponse uses [Alloc, Async, Net] {
@@ -44,7 +66,7 @@ fn http_pool_try(p: ConnPool, is_fresh: bool, raw: str, method: str, max: usize,
         Ok(fd) => {
             let mut b = http_body_on(fd)
             let mut keep = false
-            let res = http_pool_talk(inout b, raw, method, max, inout keep, inout is_silent).await
+            let res = http_pool_talk(inout b, raw, method, max, inout keep, inout is_silent)
             conn_pool_give(p, fd, keep)
             match res {
                 Ok(r) => return r,
@@ -55,7 +77,7 @@ fn http_pool_try(p: ConnPool, is_fresh: bool, raw: str, method: str, max: usize,
     }
 }
 
-fn http_pool_talk(inout b: HttpBody, raw: str, method: str, max: usize, inout keep: bool, inout is_silent: bool) -> Result<HttpResponse, IoErr> uses [Alloc, Async, Net] {
+fn http_pool_talk(inout b: HttpBody, raw: str, method: str, max: usize, inout keep: bool, inout is_silent: bool) -> Result<HttpResponse, IoErr> uses [Alloc, Net] {
     is_silent = true
     let _ = tcp_write_all(b.fd, raw)?
     while true {

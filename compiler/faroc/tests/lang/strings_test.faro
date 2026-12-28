@@ -166,3 +166,11 @@ fn values_in_text_can_hold_text() {
     let n = 3
     assert(f"a {f"<{n}>"} {String.concat("}", "{")} {'}'}" == "a <3> }{ }")
 }
+
+@test
+fn test_unicode_escapes_in_strings() {
+    assert_eq("\u{41}\u{e9}\u{4F60}\u{1F600}|", "Aé你😀|")
+    assert_eq("\u{2}h2", "\x02h2")
+    assert_eq(f"{1}\u{41}{2}", "1A2")
+    assert_eq("""\u{41}""", "A")
+}

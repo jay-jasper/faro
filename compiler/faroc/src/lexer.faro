@@ -459,6 +459,18 @@ fn lex_escape(src: str, i: usize, inout sb: StringBuilder) -> usize uses [Alloc]
             return 4
         }
     }
+    if esc == 0x75 && i + 2 < src.len() && src.byte_at(i + 2) == 0x7B {
+        let mut at = i + 3
+        let mut code: i64 = 0
+        while at < src.len() && at < i + 9 && lex_hex_val(src.byte_at(at)) >= 0 {
+            code = code * 16 + lex_hex_val(src.byte_at(at))
+            at = at + 1
+        }
+        if at > i + 3 && at < src.len() && src.byte_at(at) == 0x7D && code <= 0x10FFFF && (code < 0xD800 || code > 0xDFFF) {
+            sb.push_char(char.from_u32(u32.from_i64(code)))
+            return at + 1 - i
+        }
+    }
     if esc != 0x0A {
         sb.push_byte(if esc == 0x6E { 0x0A } else if esc == 0x72 { 0x0D } else if esc == 0x74 { 0x09 } else if esc == 0x30 { 0 } else { esc })
     }

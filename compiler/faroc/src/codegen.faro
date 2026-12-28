@@ -1428,15 +1428,23 @@ fn cg_extern_c_name(prog: Program, ef: ExternFnDef) -> String {
 }
 
 fn cg_is_intrinsic(name: str) -> bool {
-    return name.starts_with("__cap_") || name.starts_with("__cell_") || name.starts_with("__atomic_") || name.starts_with("__ptr_") || name.starts_with("__ui_")
+    return name.starts_with("__cap_") || name.starts_with("__cell_") || name.starts_with("__atomic_") || name.starts_with("__ptr_") || cg_is_system_call(name)
 }
 
-// What `__ui_measure` and its kind give; the rest gives nothing.
-fn cg_ui_result(name: str) -> str {
-    return if name == "__ui_text_of" { "String" } else if name == "__ui_measure" || name == "__ui_num_of" || name == "__ui_count" { "i64" } else { "()" }
+// `__ui_place` of std/ui and `__tls_listen` of std/tls, which each system has in files of its own.
+fn cg_is_system_call(name: str) -> bool {
+    return name.starts_with("__ui_") || name.starts_with("__tls_")
 }
 
-// Stands near the start of the C code of a program with a window.
+// What these give; the rest gives nothing.
+fn cg_system_result(name: str) -> str {
+    return match name {
+        "__ui_text_of" | "__tls_error" => "String",
+        "__ui_measure" | "__ui_num_of" | "__ui_count" | "__tls_connect" | "__tls_listen" => "i64",
+        _ => "()",
+    }
+}
+
 // The functions of `Fs` that take two texts and give nothing but an error.
 fn cg_fs_takes_two(name: str) -> bool {
     return ast_str_eq(name, "write") || ast_str_eq(name, "append") || ast_str_eq(name, "rename") || ast_str_eq(name, "create_new")
@@ -1447,7 +1455,9 @@ fn cg_fs_gives_i64(name: str) -> bool {
 }
 
 const CG_UI_HEADER: static str = "#include \"faro_ui.h\"\n"
+// These stand near the start of the C code of a program that has them.
 pub const CG_HAS_WINDOW: static str = "#define FARO_UI 1\n"
+pub const CG_HAS_TLS: static str = "#include \"faro_tls.h\"\n"
 
 // Whether the program uses one of these functions.
 fn cg_uses_any(prog: Program, names: Vec<str>) -> bool {
@@ -1503,7 +1513,7 @@ fn cg_gen_intrinsic(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringB
         out.push_str(tc_cat("sizeof(", tmp.as_str(), "));\n", "", "").as_str())
         return if is_read { ExprRes(c_expr: tmp, ty: e.cast_ty) } else { unit }
     }
-    if name.starts_with("__ui_") {
+    if cg_is_system_call(name) {
         // `__ui_place(..)` is `faro_ui_place(..)` of runtime/faro_ui.h, which only looks at what it
         // gets. A closure goes there as its code and what it keeps; the caller holds on to it.
         let mut drops = ""
@@ -1521,7 +1531,7 @@ fn cg_gen_intrinsic(prog: Program, inout cg: Cg, e: ExprNode, inout out: StringB
             }
             call = String.concat([call, if i > 0 { ", " } else { "" }, if arg.ty.kind == TypeKind.TyFn { f"{c}.fn, {c}.env" } else { c }])
         }
-        let ret = cg_ui_result(name)
+        let ret = cg_system_result(name)
         cg_push_indent(inout out, indent)
         if ret == "()" {
             out.push_str(f"{call});\n{drops}")
@@ -13862,8 +13872,9 @@ fn cg_emit_c11_impl(
     // Only a program that opens a window gets linked with the window system.
     let has_window = cg_uses_any(prog, ["ui_run", "ui_test"])
     let ui_head = if !cg_uses_any(prog, ["__ui_open"]) { "" } else if has_window { String.concat(CG_HAS_WINDOW, CG_UI_HEADER) } else { CG_UI_HEADER }
+    let system_head = String.concat(if cg_uses_any(prog, ["__tls_connect"]) { CG_HAS_TLS } else { "" }, ui_head)
     let is_bare = watch.heap > 0
-    cg_emit_prelude(inout sb, freestanding, is_bare, panic_idx >= 0, test_mode, ui_head)
+    cg_emit_prelude(inout sb, freestanding, is_bare, panic_idx >= 0, test_mode, system_head)
     cg_emit_types(prog, opt_inners, res_pairs, fn_tys, freestanding, inout sb)
     cg_emit_closure_envs(prog, freestanding, inout sb)
     let mut cg = Cg(

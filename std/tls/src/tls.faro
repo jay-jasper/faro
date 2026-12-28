@@ -1,3 +1,10 @@
+// TLS as the system brings it: Network.framework on macOS and iOS, OpenSSL on Linux, Schannel on Windows.
+// The connections are descriptors like those of `std/net`: `tcp_read_chunk`, `tcp_write_all`,
+// `tcp_shutdown` and `tcp_close` work on them, and so do the server and the pools of `std/http`.
+//
+// Let the length of a message, not the end of the connection, say where it ends. On macOS and iOS the
+// system ends both directions at once, so `tcp_shutdown(fd, true)` gives up the answer, and it does not
+// tell a connection that someone cut from one that ended. Elsewhere reading gives an error after a cut.
 pub struct HttpsResponse {
     pub ok: bool,
     pub status: i64,
@@ -5,51 +12,143 @@ pub struct HttpsResponse {
     pub error: String,
 }
 
-fn tls_err_response(msg: str) -> HttpsResponse uses [Alloc] {
-    return HttpsResponse(
-        ok: false,
-        status: 0,
-        body: "".to_string(),
-        error: msg.to_string(),
-    )
+fn tls_text(bytes: Vec<u8>) -> String uses [Alloc] {
+    let mut sb = StringBuilder.new()
+    sb.push_bytes(bytes[0..bytes.len()])
+    return sb.finish()
+}
+
+fn tls_open(host: str, port: i32, roots_pem: str, protocols: str) -> Result<i32, String> uses [Alloc, Net] {
+    let roots = tls_certs(roots_pem)
+    if roots.is_empty() && !roots_pem.is_empty() {
+        return Err("there is no certificate to trust in the PEM text, or one is broken")
+    }
+    let fd = __tls_connect(host, i64.from_i32(port), tls_text(roots), protocols)
+    return if fd < 0 { Err(__tls_error()) } else { Ok(i32.from_i64(fd)) }
+}
+
+// Connects to a server and checks that its certificate is good and is for `host`. It has to come from
+// an authority that the system trusts, or from one in `roots_pem`, which is "" or more certificates. An
+// error says what is wrong. There is no way to go without the check: give the certificate of a server
+// that signs its own as `roots_pem`.
+pub fn tls_connect(host: str, port: i32, roots_pem: str) -> Result<i32, String> uses [Alloc, Net] {
+    return tls_open(host, port, roots_pem, "")
+}
+
+fn tls_serve(host: str, port: i32, cert_pem: str, key_pem: str, protocols: str) -> Result<i32, String> uses [Alloc, Net] {
+    let certs = tls_certs(cert_pem)
+    if certs.is_empty() {
+        return Err("there is no certificate in the PEM text, or one is broken")
+    }
+    let key = tls_key(key_pem)?
+    let fd = __tls_listen(host, i64.from_i32(port), tls_text(certs), tls_text(key.whole), tls_text(key.inner), key.is_curve, protocols)
+    return if fd < 0 { Err(__tls_error()) } else { Ok(i32.from_i64(fd)) }
+}
+
+// A listener for `tcp_accept`. `cert_pem` has the certificate of the server first, then those between it
+// and the authority. The handshake of a connection is part of its first read or write, which gives an
+// error if it fails; set a time limit before that with `Net.tcp_set_timeout_ms`.
+pub fn tls_listen(host: str, port: i32, cert_pem: str, key_pem: str) -> Result<i32, String> uses [Alloc, Net] {
+    return tls_serve(host, port, cert_pem, key_pem, "")
+}
+
+// A server for `http_serve` that speaks HTTP/2 or HTTP/1.1, as the client likes.
+pub fn https_listen(host: str, port: i32, cert_pem: str, key_pem: str, limits: HttpLimits) -> Result<HttpServer, String> uses [Alloc, Net] {
+    return Ok(http_listen_on(tls_serve(host, port, cert_pem, key_pem, "\x02h2\x08http/1.1")?, limits))
+}
+
+fn https_host(host: str, port: i32) -> String uses [Alloc] {
+    return if port == 443 { host.to_string() } else { f"{host}:{port}" }
+}
+
+// Connections for `http_pool_get` and `http_pool_send`; `conn_pool_close` ends them. For `roots_pem` see
+// `tls_connect`.
+pub fn https_pool(host: str, port: i32, max: i64, roots_pem: str) -> ConnPool uses [Alloc, Net] {
+    let to = host.to_string()
+    let roots = roots_pem.to_string()
+    return conn_pool_of(https_host(host, port), max, || {
+        match tls_open(to, port, roots, "\x08http/1.1") {
+            Ok(fd) => return Ok(fd),
+            Err(_) => return Err(IoErr.Other),
+        }
+    })
+}
+
+// The host, the port and the rest of a URL, or None.
+fn https_split(url: str) -> Option<(String, i32, String)> uses [Alloc] {
+    if !tls_is_https_url(url) {
+        return None
+    }
+    let rest = url.slice(8, url.len())
+    let mut end: usize = 0
+    while end < rest.len() && !"/?#".contains(rest.slice(end, end + 1)) {
+        end = end + 1
+    }
+    let place = rest.slice(0, end)
+    // What stands before an `@` is a name and a password, which belong into a header.
+    if place.contains("@") {
+        return None
+    }
+    let colon = tls_find(place, ":")
+    let mut port: i64 = 443
+    if colon < end {
+        let digits = place.slice(colon + 1, end)
+        port = 0
+        for b in digits.bytes() {
+            if b < 0x30 || b > 0x39 || port > 65535 {
+                return None
+            }
+            port = port * 10 + i64.from_u8(b - 0x30)
+        }
+        if port < 1 || port > 65535 {
+            return None
+        }
+    }
+    let path = rest.slice(end, tls_find(rest, "#"))
+    return Some((place.slice(0, colon).to_string(), i32.from_i64(port), if path.starts_with("/") { path.to_string() } else { f"/{path}" }))
+}
+
+fn https_error(why: str) -> HttpsResponse uses [Alloc] {
+    return HttpsResponse(ok: false, status: 0, body: "", error: why.to_string())
+}
+
+fn https_ask(method: str, url: str, headers: Vec<HttpHeader>, body: str) -> HttpsResponse uses [Alloc, Net] {
+    match https_split(url) {
+        Some((host, port, path)) => {
+            match tls_open(host, port, "", "\x08http/1.1") {
+                Ok(fd) => {
+                    let r = http_ask(fd, https_host(host, port), method, path, headers, body, 1073741824)
+                    tcp_close(fd)
+                    return if r.ok { HttpsResponse(ok: true, status: r.status, body: r.body, error: "") } else { https_error("the server gave no whole answer") }
+                },
+                Err(why) => return https_error(why),
+            }
+        },
+        None => return https_error("URL must use https:// with a non-empty host"),
+    }
+}
+
+// One request over a connection of its own; `https_pool` keeps them open for more. It follows no
+// redirects.
+pub fn https_get(url: str) -> HttpsResponse uses [Alloc, Net] {
+    return https_ask("GET", url, [HttpHeader(name: "Connection", value: "close")], "")
+}
+
+pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse uses [Alloc, Net] {
+    let mut headers = [HttpHeader(name: "Connection", value: "close")]
+    for b in content_type.bytes() {
+        if b < 0x20 || b == 0x7F {
+            return https_error("the content type cannot be in a header")
+        }
+    }
+    if !content_type.is_empty() {
+        headers.push(HttpHeader(name: "Content-Type", value: content_type.to_string()))
+    }
+    return https_ask("POST", url, headers, body)
 }
 
 fn tls_is_ws_or_ctl(b: u8) -> bool {
     return b <= 0x20 || b == 0x7F
-}
-
-fn tls_trim_ascii(s: str) -> str {
-    let n = s.len()
-    let mut start: usize = 0
-    while start < n && (s.byte_at(start) == 0x20 || s.byte_at(start) == 0x09 || s.byte_at(start) == 0x0D || s.byte_at(start) == 0x0A) {
-        start = start + 1
-    }
-    let mut end = n
-    while end > start && (s.byte_at(end - 1) == 0x20 || s.byte_at(end - 1) == 0x09 || s.byte_at(end - 1) == 0x0D || s.byte_at(end - 1) == 0x0A) {
-        end = end - 1
-    }
-    return s.slice(start, end)
-}
-
-fn tls_parse_http_status(s: str) -> i64 {
-    let trimmed = tls_trim_ascii(s)
-    if trimmed.len() != 3 {
-        return -1
-    }
-    let mut val: i64 = 0
-    let mut i: usize = 0
-    while i < 3 {
-        let b = trimmed.byte_at(i)
-        if b < 0x30 || b > 0x39 {
-            return -1
-        }
-        val = val * 10 + i64.from_u8(b - 0x30)
-        i = i + 1
-    }
-    if val < 100 || val > 599 {
-        return -1
-    }
-    return val
 }
 
 pub fn tls_is_https_url(url: str) -> bool {
@@ -78,165 +177,4 @@ pub fn tls_is_https_url(url: str) -> bool {
         host_end = host_end + 1
     }
     return host_end > plen
-}
-
-fn tls_parse_curl_output(stdout_str: str) -> HttpsResponse uses [Alloc] {
-    let mut end = stdout_str.len()
-    while end > 0 && (stdout_str.byte_at(end - 1) == 0x0A || stdout_str.byte_at(end - 1) == 0x0D) {
-        end = end - 1
-    }
-    let trimmed = stdout_str.slice(0, end)
-    let mut last_nl: i64 = -1
-    let mut i: usize = 0
-    while i < end {
-        if trimmed.byte_at(i) == 0x0A {
-            last_nl = i64.from_usize(i)
-        }
-        i = i + 1
-    }
-    if last_nl < 0 {
-        let st_only = tls_parse_http_status(trimmed)
-        if st_only >= 100 {
-            return HttpsResponse(
-                ok: true,
-                status: st_only,
-                body: "".to_string(),
-                error: "".to_string(),
-            )
-        }
-        return tls_err_response("malformed curl output: missing status separator")
-    }
-    let split_idx = usize.from_i64(last_nl)
-    let body_slice = trimmed.slice(0, split_idx)
-    let code_slice = trimmed.slice(split_idx + 1, end)
-    let status = tls_parse_http_status(code_slice)
-    if status < 0 {
-        return tls_err_response("invalid HTTP status code returned by curl")
-    }
-    return HttpsResponse(
-        ok: true,
-        status: status,
-        body: body_slice.to_string(),
-        error: "".to_string(),
-    )
-}
-
-// Other users of this computer can see the arguments of curl, so the body goes to its input.
-fn tls_exec_curl(more: Vec<String>, body: str) -> HttpsResponse uses [Alloc, Process] {
-    // No settings of the user, such as "insecure"; no patterns in the URL; no endless wait to connect.
-    let mut args: Vec<String> = []
-    for option in ["-q", "-sS", "--globoff", "--proto", "=https", "--connect-timeout", "30"] {
-        args.push(option.to_string())
-    }
-    for arg in more {
-        args.push(arg)
-    }
-    match Process.exec_input("curl", args, body) {
-        Ok(out) => {
-            if out.code != 0 {
-                let err_msg = tls_trim_ascii(out.stderr.as_str())
-                if err_msg.len() > 0 {
-                    return tls_err_response(err_msg)
-                }
-                return tls_err_response("curl exited with non-zero status")
-            }
-            return tls_parse_curl_output(out.stdout.as_str())
-        },
-        Err(_) => return tls_err_response("failed to execute curl"),
-    }
-}
-
-// Other users of this computer can see the URL while the request runs: keep secrets out of it.
-pub fn https_get(url: str) -> HttpsResponse uses [Alloc, Process] {
-    if !tls_is_https_url(url) {
-        return tls_err_response("URL must use https:// with a non-empty host")
-    }
-    let mut args: Vec<String> = Vec.new()
-    args.push("-w".to_string())
-    args.push("\n%{http_code}".to_string())
-    args.push(url.to_string())
-    return tls_exec_curl(args, "")
-}
-
-// Other users of this computer can see the URL while the request runs, but not the body.
-pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse uses [Alloc, Process] {
-    if !tls_is_https_url(url) {
-        return tls_err_response("URL must use https:// with a non-empty host")
-    }
-    for b in content_type.bytes() {
-        if b < 0x20 || b == 0x7F {
-            return tls_err_response("the content type cannot be in a header")
-        }
-    }
-    let mut args: Vec<String> = Vec.new()
-    args.push("-X".to_string())
-    args.push("POST".to_string())
-    if content_type.len() > 0 {
-        let mut hdr = StringBuilder.new()
-        hdr.push_str("Content-Type: ")
-        hdr.push_str(content_type)
-        args.push("-H".to_string())
-        args.push(hdr.finish())
-    }
-    args.push("--data-binary".to_string())
-    args.push("@-".to_string())
-    args.push("-w".to_string())
-    args.push("\n%{http_code}".to_string())
-    args.push(url.to_string())
-    return tls_exec_curl(args, body)
-}
-
-pub fn tls_generate_self_signed_cert(cert_path: str, key_path: str, common_name: str) -> bool uses [Alloc, Process] {
-    if cert_path.len() == 0 || key_path.len() == 0 || common_name.len() == 0 {
-        return false
-    }
-    // openssl would read what follows as another field of the name.
-    if common_name.contains("/") || common_name.contains("+") {
-        return false
-    }
-    let mut subj = StringBuilder.new()
-    subj.push_str("/CN=")
-    subj.push_str(common_name)
-
-    let mut args: Vec<String> = Vec.new()
-    args.push("req".to_string())
-    args.push("-x509".to_string())
-    args.push("-newkey".to_string())
-    args.push("rsa:2048".to_string())
-    args.push("-nodes".to_string())
-    args.push("-keyout".to_string())
-    args.push(key_path.to_string())
-    args.push("-out".to_string())
-    args.push(cert_path.to_string())
-    args.push("-days".to_string())
-    args.push("1".to_string())
-    args.push("-subj".to_string())
-    args.push(subj.finish())
-
-    match Process.exec("openssl", args) {
-        Ok(out) => return out.code == 0,
-        Err(_) => return false,
-    }
-}
-
-pub fn tls_inspect_cert_subject(cert_path: str) -> String uses [Alloc, Process] {
-    if cert_path.len() == 0 {
-        return "".to_string()
-    }
-    let mut args: Vec<String> = Vec.new()
-    args.push("x509".to_string())
-    args.push("-in".to_string())
-    args.push(cert_path.to_string())
-    args.push("-noout".to_string())
-    args.push("-subject".to_string())
-
-    match Process.exec("openssl", args) {
-        Ok(out) => {
-            if out.code != 0 {
-                return "".to_string()
-            }
-            return tls_trim_ascii(out.stdout.as_str()).to_string()
-        },
-        Err(_) => return "".to_string(),
-    }
 }

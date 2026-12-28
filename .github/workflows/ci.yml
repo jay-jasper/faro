@@ -32,7 +32,7 @@ jobs:
         run: if [ "$RUNNER_OS" = macOS ]; then brew install z3; else sudo apt-get update && sudo apt-get install -y z3 gdb qemu-system-arm gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu libgtk-4-dev xvfb && { sudo apt-get install -y qemu-system-riscv || sudo apt-get install -y qemu-system-misc; }; fi && z3 --version
 
       - name: Verify C11 runtime (strict ISO C11)
-        run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null
+        run: cc -std=c11 -Wall -Wextra -Werror -Wpedantic -pthread -c runtime/faro_rt.c -o /dev/null && cc -std=c11 -Wall -Wextra -Werror -Wpedantic -c runtime/faro_tls_$([ "$RUNNER_OS" = macOS ] && echo apple || echo openssl).c -o /dev/null
 
       - name: Bootstrap faroc, verify 3-stage fixed point, and run all std + compiler tests
         run: make -k check-all && make clean
@@ -74,7 +74,7 @@ jobs:
           z3=$(find "$(python -c 'import sys; print(sys.prefix)')" -name z3.exe | head -1)
           "$z3" --version
           cygpath -w "$(dirname "$z3")" >> "$GITHUB_PATH"
-      - run: mingw32-make -k bootstrap verify-fixed-point test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-contracts test-http test-vectors test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
+      - run: mingw32-make -k bootstrap verify-fixed-point test-compiler test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-contracts test-http test-tls test-vectors test-examples test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg
         env:
           PYTHONUTF8: 1
       - run: |

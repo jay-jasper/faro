@@ -1,0 +1,79 @@
+// One side of a TLS connection; tools/tls_test.py is the other.
+fn read_text(path: str) -> String uses [Alloc, Fs] {
+    return match Fs.read_to_string(path) { Ok(text) => text, Err(_) => "" }
+}
+
+// Everything that comes, and how it ended.
+fn read_all(fd: i32) -> String uses [Alloc, Net] {
+    let mut out = StringBuilder.new()
+    while true {
+        match tcp_read_chunk(fd, 65536) {
+            Ok(part) => {
+                if part.is_empty() {
+                    return f"{out.finish()} end"
+                }
+                out.push_str(part)
+            },
+            Err(_) => return f"{out.finish()} cut",
+        }
+    }
+    return ""
+}
+
+// talk <host> <port> <roots> <text>: sends the text, then reads to the end
+// server <certificate> <key> <count>: tells what each connection said
+// serve <certificate> <key>: a server for HTTPS, until GET /stop
+// get <url>
+pub fn main() uses [Alloc, Async, Clock, Env, Fs, Io, Net] {
+    let args = Env.args()
+    let what = args[1]
+    if what == "talk" {
+        let port = i32.from_i64(match args[3].parse_i64() { Some(n) => n, None => 0 })
+        match tls_connect(args[2], port, read_text(args[4])) {
+            Ok(fd) => {
+                let _ = tcp_write_all(fd, args[5])
+                println(f"ok {read_all(fd)}")
+                tcp_close(fd)
+            },
+            Err(why) => println(f"no {why}"),
+        }
+    } else if what == "server" {
+        match tls_listen("127.0.0.1", 0, read_text(args[2]), read_text(args[3])) {
+            Ok(listener) => {
+                println(tcp_local_port(listener).to_string())
+                let count = match args[4].parse_i64() { Some(n) => n, None => 0 }
+                for _ in 0..count {
+                    match tcp_accept(listener) {
+                        Ok(fd) => {
+                            let said = match tcp_read_chunk(fd, 100) { Ok(text) => text, Err(_) => "cut" }
+                            let _ = tcp_write_all(fd, f"you said {said}!")
+                            tcp_close(fd)
+                            println(said)
+                        },
+                        Err(_) => println("accept failed"),
+                    }
+                }
+                tcp_close(listener)
+            },
+            Err(why) => println(f"no {why}"),
+        }
+    } else if what == "serve" {
+        match https_listen("127.0.0.1", 0, read_text(args[2]), read_text(args[3]), http_default_limits()) {
+            Ok(server) => {
+                println(http_port(server).to_string())
+                http_serve(server, |inout x| {
+                    let body = match http_body(inout x, 100000000) { Ok(text) => text, Err(_) => "" }
+                    let _ = http_reply(inout x, 200, "text/plain", if body.is_empty() { x.path } else { body })
+                    if x.path == "/stop" {
+                        http_stop(server)
+                    }
+                }).await
+                http_close(server)
+            },
+            Err(why) => println(f"no {why}"),
+        }
+    } else {
+        let r = https_get(args[2])
+        println(if r.ok { f"{r.status} {r.body.len()}" } else { f"no {r.error}" })
+    }
+}

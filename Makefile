@@ -61,9 +61,9 @@ COMPILER_TEST_SRCS := \
 	compiler/faroc/src/native.faro \
 	compiler/faroc/tests/frontend_test.faro
 
-.PHONY: test-ui test-ios test-android test-contracts test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-bare test-lsp test-mcp test-errors test-unique test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
+.PHONY: test-ui test-ios test-android test-contracts test-perf check-all bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-bare test-lsp test-mcp test-errors test-unique test-http test-tls test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-sanitizers test-fuzz site site-serve test-site install dist clean
 
-check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-bare test-lsp test-mcp test-errors test-unique test-contracts test-http test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-ui
+check-all: bootstrap verify-fixed-point test-std test-compiler test-lang test-c-abi test-os-primitives test-bare test-lsp test-mcp test-errors test-unique test-contracts test-http test-tls test-vectors test-examples test-qemu test-verify-doc test-rattle-verify test-wasm test-wasi test-site test-arm64 test-diff test-verify-sound test-obj-cache test-watch test-properties test-sbom test-pkg test-ui
 
 # MinGW-w64; faroc links the same for the programs that it builds.
 ifeq ($(OS),Windows_NT)
@@ -491,6 +491,11 @@ test-http: build/faroc
 	./build/faroc build --rt runtime -o build/http_server tools/http_server
 	python3 tools/http_test.py ./build/http_server
 
+test-tls: build/faroc
+	@mkdir -p build
+	./build/faroc build --rt runtime -o build/tls_peer tools/tls
+	python3 tools/tls_test.py ./build/tls_peer
+
 test-pkg: build/faroc
 	python3 tools/pkg_test.py ./build/faroc
 	@rm -rf build/pkg_test
@@ -534,11 +539,17 @@ build/faroc_san: bootstrap/faroc.c runtime/faro_rt.c runtime/faro_rt.h runtime/f
 	@mkdir -p build
 	$(CC) $(SAN_CFLAGS) -Iruntime bootstrap/faroc.c runtime/faro_rt.c -pthread -o build/faroc_san
 
+ifeq ($(shell uname -s),Darwin)
+TLS_PARTS := runtime/faro_tls_apple.c -framework Network -framework Security -framework CoreFoundation
+else
+TLS_PARTS := runtime/faro_tls_openssl.c -ldl
+endif
+
 # Independent parts, so `make -j` runs them side by side.
 SAN_STD := $(addprefix san-std-,core collections text http crypto jwt kv compress sync)
 SAN_LANG := $(addprefix san-lang-,arrays await caps generic_enum ints parallel pointers slices static_str statics syntax)
-.PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-races san-http-server san-c-abi san-os-primitives san-compiler
-test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-races san-http-server san-c-abi san-os-primitives san-compiler
+.PHONY: $(SAN_STD) $(SAN_LANG) san-threads san-races san-http-server san-tls san-c-abi san-os-primitives san-compiler
+test-sanitizers: $(SAN_STD) $(SAN_LANG) san-threads san-races san-http-server san-tls san-c-abi san-os-primitives san-compiler
 
 $(SAN_STD): san-std-%: build/faroc_san
 	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_test_$*.c std/$*
@@ -573,6 +584,13 @@ san-races: build/faroc_san
 	$(SAN_ENV) ./build/races_asan $(RACE_SEED) $(RACE_ROUNDS)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Iruntime build/races.c runtime/faro_rt.c -pthread -o build/races_tsan
 	TSAN_OPTIONS=halt_on_error=1:atexit_sleep_ms=0 ./build/races_tsan $(RACE_SEED) $(RACE_ROUNDS)
+
+san-tls: build/faroc_san
+	$(SAN_ENV) ./build/faroc_san test --emit-c -o build/san_tls.c std/tls
+	$(CC) $(SAN_CFLAGS) -Iruntime build/san_tls.c runtime/faro_rt.c $(TLS_PARTS) -pthread -o build/san_tls
+	$(SAN_ENV) ./build/san_tls
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Iruntime build/san_tls.c runtime/faro_rt.c $(TLS_PARTS) -pthread -o build/san_tls_threads
+	./build/san_tls_threads
 
 san-c-abi: build/faroc_san
 	@mkdir -p build/c_abi_san

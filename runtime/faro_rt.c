@@ -5604,7 +5604,7 @@ uint64_t faro_rand_u64(void) {
 }
 
 #if FARO_HOST_POSIX
-static void faro_net_no_block(int fd) {
+void faro_net_no_block(int fd) {
 #if defined(_WIN32)
     (void)fd; /* no socket blocks there */
 #else
@@ -5673,7 +5673,7 @@ static void faro_net_share(int fd) {
 }
 
 /* After EAGAIN: waits as long as the timeout of the socket allows. True to try again; else errno says why. */
-static bool faro_net_wait(int fd, bool is_write) {
+bool faro_net_wait(int fd, bool is_write) {
 #if !defined(_WIN32)
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || (flags & O_NONBLOCK) == 0) {
@@ -5694,6 +5694,83 @@ static bool faro_net_wait(int fd, bool is_write) {
         errno = wake == FARO_WAKE_LATE ? EAGAIN : EBADF;
     }
     return wake == FARO_WAKE_READY;
+}
+
+/* The layers by descriptor. */
+static pthread_mutex_t faro_layers_mu = PTHREAD_MUTEX_INITIALIZER;
+static FaroNetLayer **faro_layers;
+static size_t faro_layers_cap;
+static _Atomic size_t faro_layers_len;
+
+void faro_net_put_layer(int fd, FaroNetLayer *l) {
+    pthread_mutex_lock(&faro_layers_mu);
+    if ((size_t)fd >= faro_layers_cap) {
+        size_t cap = ((size_t)fd + 1u) * 2u;
+        faro_layers = (FaroNetLayer **)faro_rt_realloc(faro_layers, faro_rt_mul_size(cap, sizeof(FaroNetLayer *)));
+        memset(faro_layers + faro_layers_cap, 0, (cap - faro_layers_cap) * sizeof(FaroNetLayer *));
+        faro_layers_cap = cap;
+    }
+    faro_layers[fd] = l;
+    (void)atomic_fetch_add(&faro_layers_len, 1u);
+    pthread_mutex_unlock(&faro_layers_mu);
+}
+
+static void faro_net_drop_layer(FaroNetLayer *l) {
+    if (l != NULL && atomic_fetch_sub(&l->refs, 1) == 1) {
+        l->on_free(l);
+    }
+}
+
+/* The layer of a descriptor, or NULL. The caller drops it; another thread can close the descriptor meanwhile. */
+static FaroNetLayer *faro_net_layer(int fd, bool is_last) {
+    if (atomic_load(&faro_layers_len) == 0u) {
+        return NULL;
+    }
+    FaroNetLayer *l = NULL;
+    pthread_mutex_lock(&faro_layers_mu);
+    if ((size_t)fd < faro_layers_cap) {
+        l = faro_layers[fd];
+    }
+    if (l != NULL && !is_last) {
+        (void)atomic_fetch_add(&l->refs, 1);
+    } else if (l != NULL) {
+        faro_layers[fd] = NULL;
+        if (atomic_fetch_sub(&faro_layers_len, 1u) == 1u) {
+            faro_rt_free(faro_layers);
+            faro_layers = NULL;
+            faro_layers_cap = 0u;
+        }
+    }
+    pthread_mutex_unlock(&faro_layers_mu);
+    return l;
+}
+
+int64_t faro_net_send_some(int fd, const char *buf, size_t len) {
+    ssize_t n = 0;
+    do {
+        n = send(fd, buf, len, FARO_NO_SIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return (int64_t)n;
+}
+
+int64_t faro_net_recv_some(int fd, char *buf, size_t len) {
+    ssize_t n = 0;
+    do {
+        n = recv(fd, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    return (int64_t)n;
+}
+
+int faro_net_accept_one(int fd) {
+    int got = -1;
+    do {
+        got = accept(fd, NULL, NULL);
+    } while (got < 0 && (errno == EINTR || errno == ECONNABORTED ||
+        ((errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait(fd, false))));
+    if (got >= 0) {
+        faro_net_set_up(got);
+    }
+    return got;
 }
 #endif
 
@@ -5782,6 +5859,13 @@ int32_t faro_net_tcp_local_port(int32_t fd) {
     if (fd < 0) {
         return -1;
     }
+    FaroNetLayer *l = faro_net_layer((int)fd, false);
+    if (l != NULL && l->on_port != NULL) {
+        int32_t port = l->on_port(l);
+        faro_net_drop_layer(l);
+        return port;
+    }
+    faro_net_drop_layer(l);
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     socklen_t len = (socklen_t)sizeof(addr);
@@ -5806,23 +5890,21 @@ bool faro_net_tcp_accept(int32_t listener_fd, int32_t *out_fd, int32_t *err_code
         }
         return false;
     }
-    int cfd = -1;
     faro_net_share((int)listener_fd);
-    do {
-        cfd = accept((int)listener_fd, NULL, NULL);
-    } while (cfd < 0 && (errno == EINTR || errno == ECONNABORTED ||
-        ((errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait((int)listener_fd, false))));
+    FaroNetLayer *l = faro_net_layer((int)listener_fd, false);
+    int cfd = l != NULL && l->on_accept != NULL ? l->on_accept(l, (int)listener_fd) : faro_net_accept_one((int)listener_fd);
+    int why = errno;
+    faro_net_drop_layer(l);
     if (cfd < 0) {
         if (err_code != NULL) {
-            *err_code = faro_errno_to_io_err(errno);
+            *err_code = faro_errno_to_io_err(why);
         }
         return false;
     }
-    faro_net_set_up(cfd);
     if (out_fd != NULL) {
         *out_fd = (int32_t)cfd;
     } else {
-        faro_net_close(cfd);
+        faro_net_tcp_close(cfd);
     }
     return true;
 #else
@@ -5990,13 +6072,19 @@ bool faro_net_tcp_read(int32_t fd, size_t max_bytes, FaroStr *out_data, int32_t 
         buf = (char *)faro_rt_malloc(max_bytes);
         heap_buf = true;
     }
-    ssize_t n = 0;
+    int64_t n = 0;
     faro_net_share((int)fd);
-    do {
-        n = recv((int)fd, buf, max_bytes, 0);
-    } while (n < 0 && (errno == EINTR || ((errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait((int)fd, false))));
+    FaroNetLayer *l = faro_net_layer((int)fd, false);
+    if (l != NULL && l->on_read != NULL) {
+        n = l->on_read(l, (int)fd, buf, max_bytes);
+    } else {
+        do {
+            n = faro_net_recv_some((int)fd, buf, max_bytes);
+        } while (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait((int)fd, false));
+    }
+    int saved_errno = errno;
+    faro_net_drop_layer(l);
     if (n < 0) {
-        int saved_errno = errno;
         if (heap_buf) {
             faro_rt_free(buf);
         }
@@ -6042,11 +6130,24 @@ bool faro_net_tcp_write(int32_t fd, FaroStr data, int64_t *out_written, int32_t 
     }
     size_t written = 0u;
     faro_net_share((int)fd);
+    FaroNetLayer *l = faro_net_layer((int)fd, false);
+    if (l != NULL && l->on_write != NULL) {
+        int64_t n = l->on_write(l, (int)fd, data.data, data.len);
+        int why = errno;
+        faro_net_drop_layer(l);
+        if (n >= 0 && out_written != NULL) {
+            *out_written = n;
+        } else if (n < 0 && err_code != NULL) {
+            *err_code = faro_errno_to_io_err(why);
+        }
+        return n >= 0;
+    }
+    faro_net_drop_layer(l);
     while (written < data.len) {
-        ssize_t n = send((int)fd, data.data + written, data.len - written, FARO_NO_SIGNAL);
+        int64_t n = faro_net_send_some((int)fd, data.data + written, data.len - written);
         if (n > 0) {
             written += (size_t)n;
-        } else if (n < 0 && (errno == EINTR || ((errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait((int)fd, true)))) {
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && faro_net_wait((int)fd, true)) {
             continue;
         } else {
             int saved_errno = (n < 0) ? errno : EPIPE;
@@ -6074,6 +6175,11 @@ bool faro_net_tcp_write(int32_t fd, FaroStr data, int64_t *out_written, int32_t 
 void faro_net_tcp_shutdown(int32_t fd, bool is_write) {
 #if FARO_HOST_POSIX
     if (fd >= 0) {
+        FaroNetLayer *l = faro_net_layer((int)fd, false);
+        if (l != NULL && l->on_shutdown != NULL) {
+            l->on_shutdown(l, (int)fd, is_write);
+        }
+        faro_net_drop_layer(l);
         (void)shutdown((int)fd, is_write ? SHUT_WR : SHUT_RD);
 #if defined(_WIN32)
         if (!is_write) {
@@ -6092,6 +6198,11 @@ void faro_net_tcp_close(int32_t fd) {
     if (fd >= 0) {
         if (faro_loop != NULL) {
             faro_loop_wake(faro_loop, (int)fd, true, true, FARO_WAKE_CLOSED);
+        }
+        FaroNetLayer *l = faro_net_layer((int)fd, true);
+        if (l != NULL) {
+            l->on_close(l, (int)fd);
+            faro_net_drop_layer(l);
         }
         faro_net_close((int)fd);
     }

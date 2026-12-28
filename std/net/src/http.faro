@@ -165,7 +165,7 @@ fn http_has_crlf(s: str) -> bool {
 
 fn http_parse_content_length(s: str) -> i64 {
     let n = s.len()
-    if n == 0 || n > 10 {
+    if n == 0 || n > 15 {
         return -1
     }
     let mut val: i64 = 0
@@ -176,9 +176,6 @@ fn http_parse_content_length(s: str) -> i64 {
             return -1
         }
         val = val * 10 + i64.from_u8(b - 0x30)
-        if val > 4194304 {
-            return -1
-        }
         i = i + 1
     }
     return val
@@ -339,7 +336,18 @@ pub fn http_status_reason(status: i64) -> String uses [Alloc] {
     return text.to_string()
 }
 
+// A whole request. Its body, and what it says about the length, is 4 MiB at most.
 pub fn http_parse_request(raw: str) -> HttpRequest uses [Alloc] {
+    let req = http_parse_request_head(raw)
+    match http_get_header(req.headers, "Content-Length") {
+        Some(len) => if http_parse_content_length(len.as_str()) > 4194304 { return http_invalid_request() },
+        None => {},
+    }
+    return req
+}
+
+// For servers that read the body themselves, with a limit of their own: any length is fine.
+pub fn http_parse_request_head(raw: str) -> HttpRequest uses [Alloc] {
     let hdr_end = http_find_sub_bounded(raw, "\r\n\r\n", 0, 8196)
     if hdr_end <= 0 {
         return http_invalid_request()

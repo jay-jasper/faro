@@ -1,18 +1,25 @@
 // Connections to one server that several tasks or threads share, for HTTP, databases and the like.
 pub struct ConnPool {
-    host: String,
-    port: i32,
+    name: String,
+    open: fn() -> Result<i32, IoErr>,
     idle: ChanI64,
     // One message for each connection that may still be opened.
     slots: ChanI64,
 }
 
-pub fn conn_pool_new(host: str, port: i32, max: i64) -> ConnPool uses [Alloc] {
+pub fn conn_pool_new(host: str, port: i32, max: i64) -> ConnPool uses [Alloc, Net] {
+    let name = f"{host}:{port}"
+    let owned = host.to_string()
+    return conn_pool_of(name, max, || tcp_connect(owned, port))
+}
+
+// Like `conn_pool_new`, for connections that `open` makes. `name` is what `conn_pool_host` gives.
+pub fn conn_pool_of(name: str, max: i64, open: fn() -> Result<i32, IoErr>) -> ConnPool uses [Alloc] {
     let slots = ChanI64.new()
     for _ in 0..max {
         let _ = slots.send(0)
     }
-    return ConnPool(host: host.to_string(), port: port, idle: ChanI64.new(), slots: slots)
+    return ConnPool(name: name.to_string(), open: open, idle: ChanI64.new(), slots: slots)
 }
 
 // A connection, which `conn_pool_give` has to get back. Waits while all of them are in use. The server
@@ -31,7 +38,8 @@ pub fn conn_pool_take(p: ConnPool, is_fresh: bool) -> Result<i32, IoErr> uses [A
         },
         None => {},
     }
-    match tcp_connect(p.host.as_str(), p.port) {
+    let open = p.open
+    match open() {
         Ok(fd) => return Ok(fd),
         Err(e) => {
             let _ = p.slots.send(0)
@@ -64,5 +72,5 @@ pub fn conn_pool_close(p: ConnPool) uses [Net] {
 }
 
 pub fn conn_pool_host(p: ConnPool) -> String uses [Alloc] {
-    return String.concat([p.host.as_str(), ":", p.port.to_string().as_str()])
+    return p.name
 }

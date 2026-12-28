@@ -1021,7 +1021,7 @@ Makes a new file with a name nobody can guess, and gives its path. The caller re
 
 #### `pub struct HttpLimits`
 
-A server for HTTP/1.1 and HTTP/2 (without TLS, "h2c with prior knowledge"). Each connection, and each
+A server for HTTP/1.1 and HTTP/2; `https_listen` in `std/tls` makes one with TLS. Each connection, and each
 request of HTTP/2, is a task of one thread. For more threads, give each a call of `http_serve` with
 the same server.
 
@@ -1079,6 +1079,12 @@ An answer that is not complete has `ok: false`, as with `http_get`.
 
 - Effects: `uses [Alloc, Async, Net]`
 
+#### `pub fn http_ask(fd: i32, host: str, method: str, path: str, headers: Vec<HttpHeader>, body: str, max: usize) -> HttpResponse`
+
+One request over a connection that is there already, for example one with TLS. The caller closes it.
+
+- Effects: `uses [Alloc, Net]`
+
 #### `pub fn http_pool_get(p: ConnPool, path: str) -> HttpResponse`
 
 - Effects: `uses [Alloc, Async, Net]`
@@ -1094,6 +1100,12 @@ An answer that is not complete has `ok: false`, as with `http_get`.
 #### `pub fn http_listen(host: str, port: i32, limits: HttpLimits) -> Result<HttpServer, IoErr>`
 
 Listens on an address such as "127.0.0.1" or "0.0.0.0". Port 0 takes a free one.
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn http_listen_on(fd: i32, limits: HttpLimits) -> HttpServer`
+
+A server on a listener that is there already, for example one with TLS. `http_close` closes it.
 
 - Effects: `uses [Alloc, Net]`
 
@@ -1328,6 +1340,14 @@ Connections to one server that several tasks or threads share, for HTTP, databas
 
 #### `pub fn http_parse_request(raw: str) -> HttpRequest`
 
+A whole request. Its body, and what it says about the length, is 4 MiB at most.
+
+- Effects: `uses [Alloc]`
+
+#### `pub fn http_parse_request_head(raw: str) -> HttpRequest`
+
+For servers that read the body themselves, with a limit of their own: any length is fine.
+
 - Effects: `uses [Alloc]`
 
 #### `pub fn http_format_response(status: i64, content_type: str, body: str) -> String`
@@ -1343,6 +1363,12 @@ Connections to one server that several tasks or threads share, for HTTP, databas
 - Effects: `uses [Alloc]`
 
 #### `pub fn conn_pool_new(host: str, port: i32, max: i64) -> ConnPool`
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn conn_pool_of(name: str, max: i64, open: fn() -> Result<i32, IoErr>) -> ConnPool`
+
+Like `conn_pool_new`, for connections that `open` makes. `name` is what `conn_pool_host` gives.
 
 - Effects: `uses [Alloc]`
 
@@ -2022,6 +2048,14 @@ Milliseconds since 1970 of a date such as `2024-02-29`, or of a time such as
 
 #### `pub struct HttpsResponse`
 
+TLS as the system brings it: Network.framework on macOS and iOS, OpenSSL on Linux, Schannel on Windows.
+The connections are descriptors like those of `std/net`: `tcp_read_chunk`, `tcp_write_all`,
+`tcp_shutdown` and `tcp_close` work on them, and so do the server and the pools of `std/http`.
+
+Let the length of a message, not the end of the connection, say where it ends. On macOS and iOS the
+system ends both directions at once, so `tcp_shutdown(fd, true)` gives up the answer, and it does not
+tell a connection that someone cut from one that ended. Elsewhere reading gives an error after a cut.
+
 - `ok: bool`
 - `status: i64`
 - `body: String`
@@ -2029,29 +2063,50 @@ Milliseconds since 1970 of a date such as `2024-02-29`, or of a time such as
 
 ### Functions
 
-#### `pub fn tls_is_https_url(url: str) -> bool`
+#### `pub fn tls_connect(host: str, port: i32, roots_pem: str) -> Result<i32, String>`
 
-- Effects: `pure`
+Connects to a server and checks that its certificate is good and is for `host`. It has to come from
+an authority that the system trusts, or from one in `roots_pem`, which is "" or more certificates. An
+error says what is wrong. There is no way to go without the check: give the certificate of a server
+that signs its own as `roots_pem`.
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn tls_listen(host: str, port: i32, cert_pem: str, key_pem: str) -> Result<i32, String>`
+
+A listener for `tcp_accept`. `cert_pem` has the certificate of the server first, then those between it
+and the authority. The handshake of a connection is part of its first read or write, which gives an
+error if it fails; set a time limit before that with `Net.tcp_set_timeout_ms`.
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn https_listen(host: str, port: i32, cert_pem: str, key_pem: str, limits: HttpLimits) -> Result<HttpServer, String>`
+
+A server for `http_serve` that speaks HTTP/2 or HTTP/1.1, as the client likes.
+
+- Effects: `uses [Alloc, Net]`
+
+#### `pub fn https_pool(host: str, port: i32, max: i64, roots_pem: str) -> ConnPool`
+
+Connections for `http_pool_get` and `http_pool_send`; `conn_pool_close` ends them. For `roots_pem` see
+`tls_connect`.
+
+- Effects: `uses [Alloc, Net]`
 
 #### `pub fn https_get(url: str) -> HttpsResponse`
 
-Other users of this computer can see the URL while the request runs: keep secrets out of it.
+One request over a connection of its own; `https_pool` keeps them open for more. It follows no
+redirects.
 
-- Effects: `uses [Alloc, Process]`
+- Effects: `uses [Alloc, Net]`
 
 #### `pub fn https_post(url: str, content_type: str, body: str) -> HttpsResponse`
 
-Other users of this computer can see the URL while the request runs, but not the body.
+- Effects: `uses [Alloc, Net]`
 
-- Effects: `uses [Alloc, Process]`
+#### `pub fn tls_is_https_url(url: str) -> bool`
 
-#### `pub fn tls_generate_self_signed_cert(cert_path: str, key_path: str, common_name: str) -> bool`
-
-- Effects: `uses [Alloc, Process]`
-
-#### `pub fn tls_inspect_cert_subject(cert_path: str) -> String`
-
-- Effects: `uses [Alloc, Process]`
+- Effects: `pure`
 
 ## std/toml
 

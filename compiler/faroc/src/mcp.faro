@@ -371,7 +371,7 @@ fn mcp_tool_std_list(id_str: str) -> String uses [Alloc] {
     mcp_push_std_pkg(inout sb, "std/kv", "uses [Alloc, Fs], uses [Alloc], uses []", "Embedded persistent/in-memory key-value store with WAL/snapshot", false)
     mcp_push_std_pkg(inout sb, "std/compress", "uses [Alloc], uses []", "Adler-32 checksum and LZ77 compression/decompression", false)
     mcp_push_std_pkg(inout sb, "std/db", "uses [Alloc, Fs], uses [Alloc]", "Embedded document database over std/kv with collections and queries", false)
-    mcp_push_std_pkg(inout sb, "std/tls", "uses [Alloc, Net], uses [Alloc]", "TLS transport wrapper and certificate/socket helpers", false)
+    mcp_push_std_pkg(inout sb, "std/tls", "uses [Alloc, Net], uses []", "TLS of the system: connections, listeners, HTTPS client, server and pool", false)
     mcp_push_std_pkg(inout sb, "std/ui", "uses [Alloc, Ui], uses [Alloc]", "Declarative native GUI widgets, layout, and reactive state", false)
     sb.push_str("]}")
     let payload = sb.finish()

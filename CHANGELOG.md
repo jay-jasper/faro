@@ -31,6 +31,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `--emit=wasi` compiles programs that use files, directories, arguments, the environment, clocks, random numbers and standard input. A program sees the directories that its host opened for it.
 - WASI programs give memory back: a program that takes memory again and again no longer grows. They collect what nothing refers to when twice as much is in use as after the last time.
 - Bare-metal programs can have a heap: `faroc emit-c --freestanding --heap=64K` and `runtime/bare/faro_bare.c` bring `String`, `Vec`, `Map` and closures to them. When the heap is full, the `@panic_handler` is called. `examples/baremetal_qemu_arm64` has a kernel that uses it.
+- `std/tls` uses the TLS of the system instead of `curl`: Network.framework on macOS and iOS, OpenSSL on Linux, Schannel on Windows. `tls_connect` and `tls_listen` give connections that `std/net` and `std/http` use like any other, `https_listen` is a server for HTTPS with HTTP/2, and `https_pool` keeps connections open. Certificates are always checked; more authorities can be trusted for a connection. `https_get` and `https_post` need `Net` now instead of `Process`. `tls_generate_self_signed_cert` and `tls_inspect_cert_subject`, which started `openssl`, are gone.
+- `conn_pool_of` makes a pool of connections of any kind, `http_ask` sends one request over a connection that is there, and `http_listen_on` serves on a listener that is there.
+- `Process.exec_input` gives a program that it starts its input.
+- `"\u{1F600}"` works in texts, as it did in characters; the backslash used to get lost.
+- Fixed: over HTTP/1.1, the server refused uploads and the client pool refused answers of more than 4 MiB if they said their length. The limits that the program sets decide now. `http_parse_request` still takes 4 MiB at most; `http_parse_request_head` is for servers that read the body themselves.
 - `Hardware.read_reg` and `Hardware.write_reg` reach the registers of ARM64 and RISC-V processors. Kernels with timer interrupts run on both (`examples/baremetal_qemu_riscv64`). `Hardware.asm` with a text that is no literal is an error; it used to do nothing.
 - `--verify-elide` asks the solver far less, keeps its answers for the next build, and now drops checks in large functions too. Invariants that `faroc verify` found by itself are kept as well.
 - A `faro.toml` more than six directories above a file is found.
@@ -82,7 +87,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The checker reports undefined names and functions (`E_UNDEFINED_IDENT`) wherever they are read, and `unique` values still unconsumed at a `?` (`E_UNIQUE_NOT_CONSUMED`). The C compiler used to find the first; nothing found the second.
 - A type checker. It reports wrong argument, return, field and element types (`E_TYPE_MISMATCH`, `E_ARG_MISMATCH`, `E_RET_MISMATCH`), missing or unknown fields, methods and enum variants, mixed integer widths, numbers that do not fit their type, conditions that are not `bool`, a missing `inout`, and contracts that are not pure (`E_CONTRACT_IMPURE`). 1.0.0 announced part of this, but the self-hosted compiler never had it: most of these reached the C compiler, and some compiled silently.
 - `.await` and tasks that wait. A function with `uses [Async]` is called with `.await` (`E_AWAIT`), and `s.spawn(|| f().await)` starts a task on the same thread. Others go on while one waits for the network, a channel or `Clock.sleep_ms`.
-- A server in `std/http` for HTTP/1.1 (connections that stay open, several requests in one packet, chunked bodies) and HTTP/2 without TLS: `http_listen`, `http_serve`, `http_stop`, bodies in parts both ways, and limits for size, time and number. `make test-http` sends it slow, broken and hostile requests.
+- A server in `std/http` for HTTP/1.1 (connections that stay open, several requests in one packet, chunked bodies) and HTTP/2: `http_listen`, `http_serve`, `http_stop`, bodies in parts both ways, and limits for size, time and number. `make test-http` sends it slow, broken and hostile requests.
 - `std/crypto` has ChaCha20-Poly1305 (`chacha20_poly1305_seal`, `chacha20_poly1305_open`), Ed25519 signatures, X25519 key exchange, HKDF-SHA-256, SHA-512 and `random_bytes`. `make test-vectors` runs 1313 test vectors of Project Wycheproof. Nobody outside the project has audited this code.
 - `ConnPool` in `std/net`, and `http_pool_get` and `http_pool_send` in `std/http`, which keep connections open.
 - `StringBuilder.push_bytes(Slice<u8>)` and `Net.tcp_shutdown(fd, is_write)`.
@@ -189,7 +194,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - On Linux, `faroc run --profile` could give one of two busy threads three times the samples of the other. Each thread has its own timer now.
 - Errors about what a dependency may use, and about a capability that `discard` needs, named the line after the one they meant, and the first kind no file.
 - `faroc doc` leaves out no comments. It skipped empty lines when it counted, so most functions had no text or that of another one.
-- `https_post` in `std/tls` gave the body to curl as an argument, which other users of the computer can see while it runs, and which ends at a zero byte. It goes through a pipe now (`Process.exec_input`, new).
 - A struct without fields could not be made: `A()` passed the checks and then failed in the C compiler.
 - `Task.spawn_parallel` took a closure from a variable without looking at what it holds, so two threads could share what must not be shared. That is `E_NOT_SENDABLE` now.
 - Leaving a `with` with an error gives up the `unique` values still owed. For one made before the `with`, a missing capability went unnoticed; for one made inside, a capability that the `with` binds was asked for again.
@@ -212,7 +216,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - A character literal could hold broken UTF-8, or a line break after it.
 - `slice` ended the program on a byte that belongs to no character, for example a lone `0x80` after a `?`. Any client could stop a program that splits URLs, routes or tokens this way. It still refuses to cut a character.
 - `std/jwt` read a token header such as `{"a":n\u00e9}` beyond a character and ended the program. It now also reads `\u0065xp` as `exp`, as other readers do, and refuses tokens with a `crit` header, as RFC 7515 demands.
-- `std/tls` ignores `~/.curlrc`, which can turn off the check of certificates, reads no patterns in URLs, and refuses line ends in the content type.
 - Two packages that both have a `static` list no longer get the error `'static' goes with str and Slice only`.
 - `str_split(text, "")` and short flags in `std/cli` work with characters that are not ASCII.
 - A program that writes to a connection the other side has closed gets an error. The signal `SIGPIPE` used to end it.

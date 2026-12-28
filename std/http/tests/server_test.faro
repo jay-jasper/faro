@@ -10,6 +10,14 @@ fn say(inout x: HttpExchange) uses [Alloc, Net] {
         }
         return
     }
+    if x.path.as_str().eq("/large") {
+        let mut sb = StringBuilder.new()
+        for _ in 0..500000 {
+            sb.push_str("0123456789")
+        }
+        let _ = http_reply(inout x, 200, "text/plain", sb.finish().as_str())
+        return
+    }
     assert(!http_put_header(inout x, "X-Bad", "a\r\nb: c") && !http_put_header(inout x, "content-length", "5"))
     let _ = http_reply(inout x, 200, "text/plain", String.concat(x.method.as_str(), x.path.as_str()).as_str())
 }
@@ -40,6 +48,8 @@ fn test_server_and_client_pool() uses [Alloc, Async, Clock, Net] {
                 assert(http_pool_send(pool, "HEAD", "/late", Vec.new(), "", 100).await.body.len() == 0)
                 assert(!http_pool_send(pool, "GET", "/a b", Vec.new(), "", 100).await.ok)
                 assert(!http_pool_send(pool, "GET", "/longer", Vec.new(), "", 4).await.ok)
+                let large = http_pool_send(pool, "GET", "/large", Vec.new(), "", 6000000).await
+                assert(large.ok && large.body.len() == 5000000)
                 assert(http_pool_get(pool, "/after").await.ok)
                 conn_pool_close(pool)
                 assert(!http_pool_get(pool, "/closed").await.ok)

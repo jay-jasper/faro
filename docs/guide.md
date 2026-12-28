@@ -967,8 +967,40 @@ fn main() uses [Alloc, Async, Clock, Io, Net] {
 - `http_body(inout x, max)` reads the whole request body, and `http_next(inout x)` the next part of it. `http_start` and `http_write` send an answer in parts. Both wait when the other side does not keep up, so neither large uploads nor large downloads fill the memory.
 - `HttpLimits` bounds the size of the headers, the time a client may stay silent, and how many connections and requests run at one time. A client that breaks the protocol gets an error and is cut off.
 - For more processors, call `http_serve` with the same server in several `s.spawn_parallel` tasks. `http_stop(server)` ends them all once their requests are answered.
-- HTTP/2 works for clients that start with it (`curl --http2-prior-knowledge`, or a proxy in front). The server has no TLS: put a proxy before it on open networks.
+- Without TLS, HTTP/2 works for clients that start with it (`curl --http2-prior-knowledge`, or a proxy in front). On open networks use HTTPS.
 - `conn_pool_new(host, port, max)` in `std/net` shares connections between tasks and threads, for any protocol: `conn_pool_take`, then `conn_pool_give`. `http_pool_get` and `http_pool_send` use it to keep connections to a server open.
+
+### HTTPS and TLS
+
+`std/tls` uses the TLS that the system has: Network.framework on macOS and iOS, OpenSSL 1.1.1 or newer on Linux, Schannel on Windows. Only a program that depends on `std/tls` is linked with it. On Linux it is found when the program first needs it; if it is missing, the error names the package.
+
+```faro
+fn main() uses [Alloc, Async, Io, Net] {
+    let r = https_get("https://example.com/")
+    println(if r.ok { r.body } else { r.error })
+
+    // Connections that stay open.
+    let pool = https_pool("example.com", 443, 4, "")
+    println(f"{http_pool_get(pool, "/").await.status}")
+    conn_pool_close(pool)
+}
+```
+
+A server needs its certificate and key as PEM texts. It answers with HTTP/2 or HTTP/1.1, as the client likes:
+
+```faro
+fn serve(cert: str, key: str) uses [Alloc, Async, Clock, Io, Net] {
+    match https_listen("0.0.0.0", 8443, cert, key, http_default_limits()) {
+        Ok(server) => http_serve(server, |inout x: HttpExchange| answer(inout x)).await,
+        Err(why) => println(why),
+    }
+}
+```
+
+- The certificate of a server is always checked, with its name and dates. To reach a server with an authority of your own, or one that signs its own certificate, give that certificate as the last argument of `https_pool` or `tls_connect`.
+- `tls_connect(host, port, "")` and `tls_listen(host, port, cert, key)` are for other protocols. They give descriptors for `tcp_accept`, `tcp_read_chunk`, `tcp_write_all` and `tcp_close`.
+- Let a length say where a message ends, not the end of the connection. On macOS and iOS the system ends both directions at once, so no answer comes after `tcp_shutdown(fd, true)`, and it does not tell a connection that someone cut from one that ended. Elsewhere reading gives an error after a cut.
+- The oldest version is TLS 1.2. Windows has 1.3 since Windows 11 and Server 2022. While a server runs there, its key is in the key store of the user.
 
 ### Encryption and signatures
 
@@ -1039,7 +1071,7 @@ faroc build --target=ios --emit=lib --prefix primes --header build/primes_api.h 
 faroc test --target=ios-sim std/text      # in the simulator that is started
 ```
 
-`Process.exec`, `Process.exec_input` and `Process.run` are errors there, since iOS lets no program start another; `std/tls` needs them.
+`Process.exec`, `Process.exec_input` and `Process.run` are errors there, since iOS lets no program start another.
 
 `std/ui` works there with the controls of iOS: `faroc build --target=ios-sim -o Todo.app/todo examples/todo` makes the program, and a file `Info.plist` beside it makes the directory an app. It is the one of `examples/ios_app` with other names and without `UISceneConfigurations`. The window has the size of the screen without its edges and the keyboard. Menus are behind a button at the top, `ui_save_file` asks for a name in the documents of the app, and `ui_run` does not come back, since iOS ends an app from outside.
 
@@ -1054,7 +1086,7 @@ faroc build --target=android --emit=lib --prefix primes --header build/primes_ap
 faroc test --target=android-x64 std/text      # on the phone or emulator that adb finds
 ```
 
-An app sets `TMPDIR` to its cache directory before it uses `Env.temp_dir()`. Phones have no `curl`, which `std/tls` needs. `std/ui` opens no windows on Android yet.
+An app sets `TMPDIR` to its cache directory before it uses `Env.temp_dir()`. `std/tls` and windows do not work there yet: `std/ui` opens no windows on Android yet.
 
 See [examples/android_app/](../examples/android_app/) for a whole app.
 

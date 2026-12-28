@@ -1,0 +1,9 @@
+[package]
+name = "tls_peer"
+version = "0.1.0"
+kind = "bin"
+
+[dependencies]
+std_net = { path = "../../std/net" }
+std_http = { path = "../../std/http" }
+std_tls = { path = "../../std/tls" }

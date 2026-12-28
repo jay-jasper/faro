@@ -441,6 +441,33 @@ void faro_net_tcp_close(int32_t fd);
 /* Ends one direction: the peer sees the end of the data, or a waiting read here does. */
 void faro_net_tcp_shutdown(int32_t fd, bool is_write);
 
+/* What stands between a connection or a listener and the network, such as TLS. The functions above ask it
+ * for what it has. On failure these give -1 and set errno. */
+typedef struct FaroNetLayer {
+    _Atomic int64_t refs;
+    int64_t (*on_read)(struct FaroNetLayer *l, int fd, char *buf, size_t len);
+    /* Everything, or a failure. */
+    int64_t (*on_write)(struct FaroNetLayer *l, int fd, const char *buf, size_t len);
+    void (*on_shutdown)(struct FaroNetLayer *l, int fd, bool is_write);
+    int (*on_accept)(struct FaroNetLayer *l, int fd);
+    int32_t (*on_port)(struct FaroNetLayer *l);
+    /* The descriptor closes after this one. */
+    void (*on_close)(struct FaroNetLayer *l, int fd);
+    /* Nobody uses it any more. */
+    void (*on_free)(struct FaroNetLayer *l);
+} FaroNetLayer;
+
+/* Gives a descriptor its layer, until it is closed. */
+void faro_net_put_layer(int fd, FaroNetLayer *l);
+/* For layers: the network itself. The first two do not wait, but fail with EAGAIN. */
+int64_t faro_net_send_some(int fd, const char *buf, size_t len);
+int64_t faro_net_recv_some(int fd, char *buf, size_t len);
+int faro_net_accept_one(int fd);
+/* Never lets the thread stop in a call for this socket. */
+void faro_net_no_block(int fd);
+/* After EAGAIN: true to try again. Other tasks run meanwhile. */
+bool faro_net_wait(int fd, bool is_write);
+
 /* Io capability */
 void faro_io_print(FaroStr s);
 void faro_io_eprint(FaroStr s);
