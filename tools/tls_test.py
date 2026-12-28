@@ -239,7 +239,10 @@ def talk(port, version=None, end=True, alpn=None):
                 break
             got += more
         if end:
-            s.unwrap()
+            try:
+                s.unwrap()
+            except ConnectionError:
+                pass  # The server has closed, and on Windows its reset can overtake its goodbye.
         return got.decode(), version
 
 
