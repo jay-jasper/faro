@@ -220,10 +220,12 @@ module.exports = grammar({
       ),
 
     return_type: ($) =>
-      seq(
-        '->',
-        field('type', $._type),
-        optional(field('error', $.error_set)),
+      prec.right(
+        seq(
+          '->',
+          field('type', $._type),
+          optional(field('error', $.error_set)),
+        ),
       ),
 
     error_set: ($) =>
@@ -458,14 +460,20 @@ module.exports = grammar({
       choice(alias($.identifier, $.type_identifier), $.scoped_type_identifier),
 
     scoped_type_identifier: ($) =>
-      seq(
-        field('path', $._type_path),
-        '.',
-        field('name', alias($.identifier, $.type_identifier)),
+      prec(
+        1,
+        seq(
+          field('path', $._type_path),
+          '.',
+          field('name', alias($.identifier, $.type_identifier)),
+        ),
       ),
 
     generic_type: ($) =>
-      seq(field('type', $._type_path), field('type_arguments', $.type_arguments)),
+      prec(
+        1,
+        seq(field('type', $._type_path), field('type_arguments', $.type_arguments)),
+      ),
 
     type_arguments: ($) => seq('<', commaSep1Trailing(choice($._type, $.integer_literal)), '>'),
 
