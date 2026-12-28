@@ -2,35 +2,19 @@
 
 Native [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) grammar and editor query files for the **Faro** programming language.
 
-## Features
-
-- Full native Faro syntax in `grammar.js`:
-  - Comments (`//` line comments and nested `/* ... */` block comments)
-  - Attributes (`@test`, `@export("...")`, `@section("...")`, `@repr(C)`, `@panic_handler`, `@verify`, `@packed`, `@align(...)`, `@interrupt`)
-  - Declarations (`module`/`mod`, `import`, `use`, `pub`, `struct`/`unique struct`/`view struct`, `enum`, `impl`, `trait`, `cap`, `type`, `const`, `static`, `extern`, `comptime`, `fn` with `<T>`, `inout`/`take`/`mut`, `-> Ret ! Err`, `uses [...]`, `contract { require ...; ensure ...; invariant ...; decreases ...; onfail ...; }`)
-  - Statements & expressions (`let [mut]`, `if`/`else`, `while` with `invariant`/`decreases`, `for` with `..`/`..=`, `loop`, `match`, `return`, `break`, `continue`, `fail`, `defer`, `with`, `unsafe`, `comptime`, `?`, `.await`, closures, struct literals)
-- Native Tree-sitter queries in `queries/`:
-  - `highlights.scm`
-  - `indents.scm`
-  - `folds.scm`
-  - `brackets.scm`
-  - `outline.scm`
-  - `runnables.scm`
+- `grammar.js` follows `spec/grammar/faro.ebnf`. `src/scanner.c` finds the ends of lines that end a statement, and comments in comments.
+- `queries/` has highlights, indents, folds, brackets, an outline and the Run buttons.
 
 ## Building & Testing
 
-Install the Tree-sitter CLI (`npm install` or `cargo install tree-sitter-cli`), then run from `editors/tree-sitter-faro/`:
+With the [Tree-sitter CLI](https://tree-sitter.github.io/tree-sitter/creating-parsers/1-getting-started.html) 0.25 installed:
 
 ```bash
-# Generate the C parser from grammar.js
-tree-sitter generate
-
-# Run corpus tests (if corpus/ tests are added)
-tree-sitter test
-
-# Build the WASM grammar artifact (for Zed / web-tree-sitter)
-tree-sitter build --wasm
+# Makes src/parser.c, parses every .faro file of this repository, and checks the queries
+python3 tools/grammar_test.py
 ```
+
+It works in `build/tree-sitter-faro`, where `tree-sitter build --wasm` makes the file for web editors. CI runs the same test.
 
 ## Integrating with `zed-faro`
 

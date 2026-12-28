@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 faroc, want = sys.argv[1:]
 found = {"faroc --version": subprocess.run([faroc, "--version"], capture_output=True, text=True).stdout.strip().removeprefix("faroc ")}
-for name in ["compiler/faroc/faro.toml", "editors/vscode-faro/package.json", "editors/tree-sitter-faro/package.json",
+for name in ["compiler/faroc/faro.toml", "editors/vscode-faro/package.json", "editors/tree-sitter-faro/tree-sitter.json",
              "editors/zed-faro/extension.toml", "editors/zed-faro/Cargo.toml"]:
     found[name] = re.search(r'^\s*"?version"?\s*[=:]\s*"([^"]+)"', (ROOT / name).read_text(), re.M).group(1)
 wrong = {name: version for name, version in found.items() if version != want}

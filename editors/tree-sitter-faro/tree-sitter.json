@@ -1,0 +1,27 @@
+{
+  "grammars": [
+    {
+      "name": "faro",
+      "camelcase": "Faro",
+      "scope": "source.faro",
+      "path": ".",
+      "file-types": [
+        "faro"
+      ],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "2.0.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for the Faro programming language",
+    "authors": [
+      {
+        "name": "Faro Contributors"
+      }
+    ],
+    "links": {
+      "repository": "https://github.com/jay-jasper/faro"
+    }
+  }
+}

@@ -6,6 +6,7 @@
 (string_literal) @string
 (char_literal) @string
 (escape_sequence) @string.escape
+(interpolation ["{" "}"] @punctuation.special)
 
 ; Numbers & booleans
 (integer_literal) @number
@@ -46,7 +47,6 @@
   "while"
   "for"
   "in"
-  "loop"
   "match"
   "return"
   "break"
@@ -114,18 +114,16 @@
 (enum_variant name: (identifier) @constant)
 (const_item name: (identifier) @constant)
 (static_item name: (identifier) @constant)
-(struct_literal name: (identifier) @type)
-(struct_literal name: (field_expression field: (identifier) @type))
 
 ; Functions & methods
 (function_item name: (identifier) @function)
 (function_signature_item name: (identifier) @function)
 (call_expression function: (identifier) @function)
+(generic_function function: (identifier) @function)
 (call_expression function: (field_expression field: (identifier) @function.method))
 
 ; Fields & parameters
 (field_declaration name: (identifier) @property)
-(field_initializer name: (identifier) @property)
 (named_argument name: (identifier) @property)
 (field_expression field: (identifier) @property)
 (field_expression field: (tuple_index) @property)
@@ -138,7 +136,7 @@
   "+" "-" "*" "/" "%"
   "==" "!=" "<" "<=" ">" ">="
   "&&" "||" "!" "&" "|" "^" "<<" ">>"
-  "=" "+=" "-=" "*=" "/=" "%="
+  "="
   "->" "=>" ".." "..=" "?"
 ] @operator
 

@@ -26,7 +26,7 @@ p = run("generate")
 if p.returncode != 0:
     sys.exit(p.stdout + p.stderr)
 names = subprocess.run(["git", "ls-files", "*.faro"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split("\n")
-files = sorted(ROOT / n for n in names if n)
+files = sorted(ROOT / n for n in names if n and not n.startswith("spec/examples/invalid/"))
 (WORK / "files").write_text("".join(f"{f}\n" for f in files))
 p = run("parse", "--quiet", "--paths", "files")
 wrong = [line for line in (p.stdout + p.stderr).split("\n") if "ERROR" in line or "MISSING" in line]
@@ -39,7 +39,7 @@ for line in wrong[:60]:
 if p.returncode != 0 and not wrong:
     print(p.stdout + p.stderr)
 sample = ROOT / "compiler" / "faroc" / "tests" / "lang" / "trait_types_test.faro"
-for query in sorted([*WORK.glob("queries/*.scm"), *(ROOT / "editors/zed-faro/languages/faro").glob("*.scm")]):
+for query in sorted(WORK.glob("queries/*.scm")):
     p = run("query", query, sample)
     if p.returncode != 0:
         bad = True

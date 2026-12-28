@@ -885,9 +885,9 @@ fn unbox_val<T>(b: Box<T>) -> T {
 
 @test
 fn test_generics_struct_and_fn() {
-    let bi = Box<i64> { val: 42 }
-    let bi_inferred = Box { val: 99 }
-    let bs = Box<String> { val: "hello-generics".to_string() }
+    let bi = Box<i64>(val: 42)
+    let bi_inferred = Box(val: 99)
+    let bs = Box<String>(val: "hello-generics".to_string())
     assert(bi.val == 42)
     assert(bi_inferred.val == 99)
     assert(ast_str_eq(bs.val.as_str(), "hello-generics"))
