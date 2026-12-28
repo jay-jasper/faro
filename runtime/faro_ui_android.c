@@ -622,6 +622,13 @@ void faro_ui_loop(void) {
         /* ADJUST_RESIZE */
         call(call_obj(activity, "getWindow", "()Landroid/view/Window;"), "setSoftInputMode", "(I)V", 16);
         call(activity, "setContentView", "(Landroid/view/View;)V", root);
+        jobject settings = call_obj(
+            call_obj(activity, "getResources", "()Landroid/content/res/Resources;"), "getConfiguration", "()Landroid/content/res/Configuration;");
+        jclass c = (*env)->GetObjectClass(env, settings);
+        /* Dark signs in the bar of the system, unless it is night. */
+        if (((*env)->GetIntField(env, settings, (*env)->GetFieldID(env, c, "uiMode", "I")) & 0x30) != 0x20) {
+            call(root, "setSystemUiVisibility", "(I)V", 0x2000);
+        }
     }
     alarm_clock = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     ALooper *looper = ALooper_forThread();
@@ -726,6 +733,10 @@ void faro_ui_create(int64_t id, int64_t kind, int64_t parent) {
         }
         if (kind == FARO_UI_SELECT) {
             call(v, "setCompoundDrawablesRelativeWithIntrinsicBounds", "(IIII)V", 0, 0, resource("android/R$drawable", "arrow_down_float"), 0);
+            call(v, "setCompoundDrawableTintList", "(Landroid/content/res/ColorStateList;)V", color("textColorPrimary"));
+        } else if (kind == FARO_UI_TEXT) {
+            /* The usual color of a TextView is the weaker one. */
+            call(v, "setTextColor", "(Landroid/content/res/ColorStateList;)V", color("textColorPrimary"));
         }
         call(inside_of(parent), "addView", "(Landroid/view/View;)V", v);
         c->view = keep(v);
