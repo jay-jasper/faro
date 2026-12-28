@@ -4071,7 +4071,9 @@ void faro_rt_set_args(int argc, char **argv) {
         lim.rlim_cur = lim.rlim_max < want ? lim.rlim_max : want;
         (void)setrlimit(RLIMIT_STACK, &lim);
     }
-    faro_watch_main_stack(&lim, lim.rlim_cur < want ? (size_t)lim.rlim_cur : (size_t)want);
+    /* It can be far more, as on FreeBSD, or have no end. */
+    const rlim_t most = (rlim_t)1024u * 1024u * 1024u;
+    faro_watch_main_stack(&lim, (size_t)(lim.rlim_cur < most ? lim.rlim_cur : most));
 #endif
 }
 

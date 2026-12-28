@@ -993,7 +993,7 @@ fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, E
         more.libs.push("Cocoa")
         return
     }
-    if system == "Linux" {
+    if system == "Linux" || system.ends_with("BSD") {
         match Process.exec("pkg-config", ["--cflags", "--libs", "gtk4 >= 4.8"]) {
             Ok(out) => {
                 if out.code == 0 {
@@ -1014,7 +1014,7 @@ fn cli_add_ui_parts(rt_dir: str, target: str, inout more: CcMore) uses [Alloc, E
             },
             Err(_) => {},
         }
-        cli_eprint_err("a program with a window needs GTK 4.8 or newer and pkg-config; the packages are libgtk-4-dev and pkg-config on Debian and Ubuntu, gtk4-devel on Fedora, gtk4 on Arch")
+        cli_eprint_err("a program with a window needs GTK 4.8 or newer and pkg-config; the packages are libgtk-4-dev and pkg-config on Debian and Ubuntu, gtk4-devel on Fedora, gtk4 on Arch and FreeBSD")
         Io.exit(1)
     }
     cli_eprint_err(f"'ui_run' and 'ui_test' do not work on {system} yet; 'ui_render_html' and 'ui_render_ansi' do")

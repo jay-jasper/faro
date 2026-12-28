@@ -196,7 +196,8 @@ test-ui: build/faroc
 	$(CC) -std=c11 -Wall -Wextra -Werror -Wpedantic -O1 -Iruntime tools/ui/window_test.c runtime/faro_rt.c -pthread $$flags -o build/ui_window_test; \
 	$$run ./build/ui_window_test; \
 	$$run ./build/faroc test --rt runtime -o build/test_todo examples/todo; \
-	$$run ./build/faroc test --rt runtime -o build/test_controls tools/ui/controls
+	$$run ./build/faroc test --rt runtime -o build/test_controls tools/ui/controls; \
+	$$run ./build/faroc test --rt runtime -o build/test_windows tools/ui/windows
 
 # Builds for iOS where Xcode is, and runs the tests of std in a simulator that is started.
 test-ios: build/faroc

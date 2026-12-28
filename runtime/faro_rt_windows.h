@@ -4,6 +4,11 @@
 #ifndef FARO_RT_WINDOWS_H
 #define FARO_RT_WINDOWS_H
 
+#if defined(__GNUC__) && !defined(__clang__)
+/* Some versions of GCC take the block of the thread, which GetCurrentFiber reads, for an empty array. */
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#endif
+
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>

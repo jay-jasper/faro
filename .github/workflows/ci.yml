@@ -111,6 +111,26 @@ jobs:
           name: windows-window
           path: build/window.png
 
+  freebsd:
+    if: inputs.only == '' || inputs.only == 'freebsd'
+    name: FreeBSD
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          copyback: false
+          prepare: pkg install -y git gmake python3 node z3 pkgconf gtk4 xorg-vfbserver
+          run: |
+            # Its compiler has the headers for this processor only.
+            export ARM64_CC=true
+            gmake -k bootstrap verify-fixed-point test-compiler test-std test-lang test-c-abi test-os-primitives test-lsp test-mcp test-errors test-unique test-contracts test-http test-tls test-vectors test-examples test-rattle-verify test-wasi test-diff test-obj-cache test-watch test-pkg; tests=$?
+            Xvfb :9 > /dev/null 2>&1 &
+            sleep 2
+            DISPLAY=:9 FARO_UI_SHOW=1 gmake test-ui && exit $tests
+
   windows-arm64:
     if: inputs.only == '' || inputs.only == 'windows-arm64'
     name: Windows ARM64
@@ -126,7 +146,7 @@ jobs:
       - run: |
           curl -fsSL -o "$RUNNER_TEMP/mingw.zip" "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$LLVM_MINGW.zip"
           echo "229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6 *$RUNNER_TEMP/mingw.zip" | sha256sum -c
-          unzip -q "$RUNNER_TEMP/mingw.zip" -d "$RUNNER_TEMP"
+          "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$RUNNER_TEMP/mingw.zip")" -C "$(cygpath -w "$RUNNER_TEMP")"
           cygpath -w "$RUNNER_TEMP/$LLVM_MINGW/bin" >> "$GITHUB_PATH"
       # Z3 and Node are not looked for here; the job for x86-64 runs the rest.
       - run: mingw32-make -k bootstrap verify-fixed-point test-compiler test-lang test-c-abi test-os-primitives test-lsp test-errors test-unique test-http test-tls test-vectors test-examples test-obj-cache test-watch test-pkg

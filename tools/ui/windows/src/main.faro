@@ -1,0 +1,50 @@
+// Several windows with the same state, which only computers have.
+struct Shop {
+    name: Signal<String>,
+    is_editing: Signal<bool>,
+    is_helping: Signal<bool>,
+}
+
+impl Shop {
+    fn main_view(self) -> View uses [Alloc, Ui] {
+        return column([
+                text(f"Shop {Ui.read(self.name)}"),
+                button("Edit", || ui_window(App(title: "Edit", width: 200, height: 120), self.is_editing, || self.edit_view())),
+                button("Help", || ui_window(App(title: "Help", width: 300, height: 200), self.is_helping, || self.help_view())),
+                button("Close both", || {
+                        Ui.set(self.is_editing, false)
+                        Ui.set(self.is_helping, false)
+                }),
+        ])
+    }
+
+    fn edit_view(self) -> View uses [Alloc, Ui] {
+        return column([
+                text_field(Ui.read(self.name), |s| Ui.set(self.name, s)).label("Name"),
+                button("Done", || Ui.set(self.is_editing, false)),
+        ])
+    }
+
+    fn help_view(self) -> View uses [Alloc, Ui] {
+        return column([
+                text(f"Help for {Ui.read(self.name)}"),
+                button("Save it", || ui_spawn(|| Ui.set(self.name, "saved"))),
+        ])
+    }
+
+    fn dispose(self) uses [Alloc, Ui] {
+        Ui.dispose(self.name)
+        Ui.dispose(self.is_editing)
+        Ui.dispose(self.is_helping)
+    }
+}
+
+fn new_shop() -> Shop uses [Alloc, Ui] {
+    return Shop(name: Ui.signal("one"), is_editing: Ui.signal(false), is_helping: Ui.signal(false))
+}
+
+fn main() uses [Alloc, Ui] {
+    let shop = new_shop()
+    ui_run(App(title: "Shop", width: 300, height: 200), || shop.main_view())
+    shop.dispose()
+}
